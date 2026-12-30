@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["ProtectedCoreModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.protectedcore.ProtectedCoreModule"]
+  }
+}

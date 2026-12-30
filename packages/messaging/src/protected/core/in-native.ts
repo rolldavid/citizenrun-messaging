@@ -1,0 +1,52 @@
+import type { OpenCore, PhoneCore } from '../types.ts';
+import { ProtectedError } from '../types.ts';
+import { openBy } from './by-call.ts';
+import type { CoreDoor } from './by-call.ts';
+
+type Given = { answer?: string; error?: string; handle?: number };
+/** The module of the phones, as `requireNativeModule('ProtectedCore')` gives it. */
+export type NativeCore = {
+  open: (account: string, input: string, isKept: boolean, hasRecords: boolean) => Promise<Given>;
+  call: (handle: number, name: string, input: string) => Promise<Given>;
+  close: (handle: number) => Promise<Given>;
+  erase: (handle: number) => Promise<Given>;
+  storeDirectory: () => Promise<Given>;
+};
+
+const answerOf = ({ answer, error }: Given): string => {
+  if (answer === undefined) throw new Error(error ?? 'internal');
+  return answer;
+};
+
+function doorOf(native: NativeCore): CoreDoor {
+  let handle = 0;
+  return {
+    async open(input, keep) {
+      const { account, records } = JSON.parse(input) as { account: string; records: unknown[] };
+      const given = await native.open(account, input, keep === 'trusted', records.length > 0);
+      const device = answerOf(given);
+      handle = given.handle ?? 0;
+      return device;
+    },
+    call: async (name, input) => answerOf(await native.call(handle, name, input)),
+    async close() {
+      answerOf(await native.close(handle));
+    },
+    async erase() {
+      answerOf(await native.erase(handle));
+    },
+  };
+}
+
+/** The core of a phone. Its keys stay in the module; what comes through here are sealed records. */
+export function phoneCore(native: NativeCore): PhoneCore {
+  const open: OpenCore = openBy(() => doorOf(native));
+  return {
+    open,
+    async storeDirectory() {
+      const { answer } = await native.storeDirectory();
+      if (answer === undefined) throw new ProtectedError('internal');
+      return answer;
+    },
+  };
+}
