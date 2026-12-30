@@ -71,8 +71,12 @@ export const PROTECTED_LIMITS = {
   requestTexts: 3,
   requestLastsSeconds: 30 * DAY,
   changesPerHour: 20,
+  /** Unicode code points, as the ordinary messages count: an emoji is one. */
   textCharacters: 2_000,
+  sharedTitleCharacters: 200,
+  sharedSlugCharacters: 200,
   deviceNameCharacters: 60,
+  /** Each may have a small picture of its own, so a text has twice as many handles at most. */
   filesPerText: 10,
   filePieceBytes: 64 * KB,
   /** The largest file before it is encrypted. The application may allow less for a kind. */
@@ -103,7 +107,8 @@ export const PROTECTED_BYTES_MAX = {
   compareCode: 256,
   logProof: 256 * KB,
   recoveryKey: 8 * KB,
-  body: 16 * KB,
+  /** The longest words and ten files with the longest names, as JSON. */
+  body: 24 * KB,
 } as const;
 
 /** Every format of our own starts with its number and the version of its layout, 16 bits each. */
@@ -709,8 +714,17 @@ export type ProtectedFile = {
 
 export type ProtectedContent =
   | { t: 'text'; body: string | null; files: readonly ProtectedFile[] }
-  /** `user`: the profile of a member. */
-  | { t: 'shared'; body: string | null; kind: 'office' | 'person' | 'user'; id: Uuid }
+  /** `user`: the profile of a member. Where a press leads is built from kind, slug and id alone. */
+  | {
+      t: 'shared';
+      body: string | null;
+      kind: 'office' | 'person' | 'user';
+      id: Uuid;
+      /** The sender's word for what was shared, one line that is drawn as text and nothing else. */
+      title: string | null;
+      /** One part of an address of the application: small letters, digits, `-`, `_` and `.`. */
+      slug: string | null;
+    }
   /** From a device of the author. Only then is the text deleted elsewhere. */
   | { t: 'remove'; message: Uuid }
   | { t: 'group_name'; name: string }

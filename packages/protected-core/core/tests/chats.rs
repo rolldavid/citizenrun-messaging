@@ -32,6 +32,19 @@ fn two_people_write_the_second_after_accepting() {
 }
 
 #[test]
+fn the_longest_text_fits_and_one_sign_more_does_not() {
+    let (mut ann, mut ben, mut queue) = pair();
+    let longest = "🏛".repeat(2_000);
+    let sealed = ann.seal(1, &longest).unwrap();
+    println!("the longest text is {} bytes", sealed.envelope.0.len());
+    assert!(sealed.envelope.0.len() <= protected_core::limits::max::TEXT);
+    queue.text(&sealed);
+    assert_eq!(bodies(&ben.read(&queue)), [longest]);
+    let longer = "🏛".repeat(2_001);
+    assert_eq!(ann.seal(2, &longer).err(), Some(Error::Malformed));
+}
+
+#[test]
 fn the_first_text_waits_without_a_package_and_goes_with_the_start_otherwise() {
     let (mut ann, mut ben) = (Phone::new(ANN), Phone::new(BEN));
     ann.learn(&ben);
@@ -479,6 +492,54 @@ fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
     let refused = |ann: &mut Phone, files| ann.core.chat_seal(input(2, files)).err();
     assert_eq!(refused(&mut ann, files), Some(Error::FileDamaged));
     assert_eq!(refused(&mut ann, Vec::new()), Some(Error::Malformed));
+}
+
+/// Every file may have a small picture of its own, so ten files are twenty keys.
+#[test]
+fn ten_files_with_their_small_pictures_and_the_longest_words_arrive() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    let mut handles = Vec::new();
+    for _ in 0..22 {
+        let (stream, _) = ann.core.file_seal(9).unwrap();
+        ann.core.file_piece(stream, b"a picture").unwrap();
+        handles.push(Raw(ann.core.file_sealed(stream).unwrap()));
+    }
+    let note = |file: usize| {
+        json!({
+            "kind": "photo", "file": 2 * file, "thumb": 2 * file + 1, "name": "語".repeat(255),
+            "contentType": "a".repeat(255), "bytes": 262_144_000, "width": 100_000,
+            "height": 100_000, "durationMs": 9_007_199_254_740_991_u64
+        })
+    };
+    let input = |message: u8, count: usize| {
+        SealInput {
+        chat: CHAT,
+        message: Uid(id_of([message; 16])),
+        time: now(),
+        reply_to: None,
+        content: json!({
+            "t": "text", "body": "🏛".repeat(2_000), "files": (0..count).map(note).collect::<Vec<_>>()
+        })
+        .to_string(),
+        files: handles[..2 * count].to_vec(),
+    }
+    };
+    let sealed = ann.core.chat_seal(input(1, 10)).unwrap();
+    ann.keep();
+    println!("the largest text is {} bytes", sealed.envelope.0.len());
+    queue.text(&sealed);
+    for phone in [&mut ben, &mut ann] {
+        let item = phone.read(&queue).remove(0);
+        let Item::Text { files, .. } = item else {
+            panic!("{item:?}")
+        };
+        assert_eq!(files.len(), 20);
+    }
+    // One more is refused where it is written, and not first where it is read.
+    assert_eq!(
+        ann.core.chat_seal(input(2, 11)).err(),
+        Some(Error::Malformed)
+    );
 }
 
 /// The clock of a device stood far ahead when it renewed its keys. With the right time again it does not

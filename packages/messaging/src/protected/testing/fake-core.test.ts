@@ -600,7 +600,14 @@ describe('the core of tests', () => {
     for (const content of later) {
       await ann.send(CHAT, content as unknown as ProtectedContent);
     }
-    await ann.send(CHAT, { t: 'shared', body: null, kind: 'user', id: newId() });
+    await ann.send(CHAT, {
+      t: 'shared',
+      body: null,
+      kind: 'user',
+      id: newId(),
+      title: 'Ann',
+      slug: null,
+    });
     const from = { account: ANN };
     expect(await ben.read(CHAT)).toMatchObject([
       { type: 'unreadable', error: 'too_new', from },

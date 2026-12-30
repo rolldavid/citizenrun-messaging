@@ -27,7 +27,13 @@ pub const PACKAGES_AT_ONCE: usize = 100;
 pub const OWN_ENTRY_IN_LOG: u64 = 2 * DAY;
 pub const LOG_STATE_FRESH: u64 = 6 * 3_600;
 pub const ARCHIVE_STALE: u64 = 14 * DAY;
+/// The signs of a text, as Unicode counts them: an emoji is one and has four bytes.
+pub const TEXT_SIGNS: usize = 2_000;
+pub const TITLE_SIGNS: usize = 200;
+pub const SLUG: usize = 200;
 pub const FILES_PER_TEXT: usize = 10;
+/// Each of them may have a small picture of its own.
+pub const KEYS_PER_TEXT: usize = 2 * FILES_PER_TEXT;
 pub const DEVICE_NAME: usize = 60;
 pub const FILE_PIECE: usize = 64 * KB;
 /// How many files one device seals and opens at the same time.
@@ -62,7 +68,8 @@ pub mod max {
     /// Plain lines of one piece of the archive, and the whole piece.
     pub const ARCHIVE_LINES: usize = 1024 * KB;
     pub const ARCHIVE_PIECE: usize = ARCHIVE_LINES + 16 * KB;
-    pub const BODY: usize = 16 * KB;
+    /// The longest words and ten files with the longest names, as JSON.
+    pub const BODY: usize = 24 * KB;
 }
 
 /// Former identities a device remembers of one person.

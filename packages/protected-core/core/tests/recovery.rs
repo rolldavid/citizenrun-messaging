@@ -76,6 +76,32 @@ fn is_ready_only_after_the_passkey_opened_it() {
     );
 }
 
+/// The application stopped, or its screen went, between the answer of the passkey and that of the server.
+#[test]
+fn a_passkey_that_was_asked_before_makes_a_recovery_key_all_the_same() {
+    let (mut ann, _) = first(ANN);
+    let lost = ann.recovery_create(&passkey(9), NOW).unwrap();
+    let setup = ann.recovery_create(&passkey(9), NOW + 1).unwrap();
+    assert_ne!(lost.device, setup.device);
+    ann.list_accepted(&setup.entry, NOW + 1).unwrap();
+    assert_eq!(ann.recovery_check(&passkey(9), &lost.sealed), Ok(false));
+    assert_eq!(ann.recovery_check(&passkey(9), &setup.sealed), Ok(true));
+    assert_eq!(ann.recovery_state(NOW + 1), Ok(RecoveryState::Ready));
+
+    // The server had taken the entry and the rest never came about: that key goes, and the same passkey
+    // makes the next one. A refused question changes nothing.
+    assert_eq!(
+        ann.recovery_create(&passkey(9), NOW + 2).err(),
+        Some(Error::ListInvalid)
+    );
+    assert_eq!(ann.recovery_check(&passkey(9), &setup.sealed), Ok(true));
+    let gone = ann.recovery_remove(NOW + 2).unwrap().entry;
+    ann.list_accepted(&gone, NOW + 2).unwrap();
+    let other = ann.recovery_create(&passkey(9), NOW + 3).unwrap();
+    ann.list_accepted(&other.entry, NOW + 3).unwrap();
+    assert_eq!(ann.recovery_check(&passkey(9), &other.sealed), Ok(true));
+}
+
 #[test]
 fn a_passkey_that_gives_no_secret_is_refused() {
     let (mut ann, _) = first(ANN);

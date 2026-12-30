@@ -6,7 +6,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Error, Result};
 use crate::json::{Hex, Uid};
-use crate::limits::{max, COUNT_MAX, DEVICE_NAME, FILES_PER_TEXT, GROUP_PEOPLE, TURN_MAX};
+use crate::limits::{
+    max, COUNT_MAX, DEVICE_NAME, FILES_PER_TEXT, GROUP_PEOPLE, KEYS_PER_TEXT, SLUG, TEXT_SIGNS,
+    TITLE_SIGNS, TURN_MAX,
+};
 use crate::wire::{within, Format, Hash, Id, Reader, Writer};
 
 /// The key of one encrypted file. It stands only inside a text and in the sealed handle of a device.
@@ -152,7 +155,7 @@ impl Text {
                     root: Hex(r.array()?),
                 })
             })?,
-            files: r.list(FILES_PER_TEXT, FileKey::read)?,
+            files: r.list(KEYS_PER_TEXT, FileKey::read)?,
             body: r.vec()?.to_vec(),
         };
         r.end()?;
@@ -198,6 +201,8 @@ enum Content {
         body: Option<String>,
         kind: String,
         id: Uid,
+        title: Option<String>,
+        slug: Option<String>,
     },
     Remove {
         message: Uid,
@@ -296,9 +301,26 @@ pub enum Meaning {
     Newcomer,
 }
 
+fn is_short(words: Option<&String>) -> bool {
+    words.is_none_or(|words| words.chars().count() <= TEXT_SIGNS)
+}
+
+/// One line that is drawn as it is. Signs that change the direction could show other words than are there.
+fn is_title(title: &str) -> bool {
+    let turns = |c| matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    (1..=TITLE_SIGNS).contains(&title.chars().count())
+        && !title.chars().any(|c| c.is_control() || turns(c))
+}
+
+/// One part of an address of the application, never a whole one. Names of members have `_` and `.`.
+fn is_slug(slug: &str) -> bool {
+    let is_sign = |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.');
+    (1..=SLUG).contains(&slug.len()) && slug.bytes().all(is_sign) && slug != "." && slug != ".."
+}
+
 /// The words, checked for their shape and for the kind of chat they stand in.
 pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result<Meaning> {
-    if body.len() > max::BODY {
+    if body.len() > max::BODY || files > KEYS_PER_TEXT {
         return Err(Error::Malformed);
     }
     let value: Value = serde_json::from_slice(body).map_err(|_| Error::Malformed)?;
@@ -318,7 +340,8 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
             let inside = notes
                 .iter()
                 .all(|n| n.file < files && n.thumb.is_none_or(|t| t < files));
-            if !inside || (body.is_none() && notes.is_empty()) {
+            let is_empty = body.is_none() && notes.is_empty();
+            if !inside || is_empty || notes.len() > FILES_PER_TEXT || !is_short(body.as_ref()) {
                 return Err(Error::Malformed);
             }
             if notes.iter().any(|n| !FILE_KINDS.contains(&n.kind.as_str())) {
@@ -326,6 +349,15 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
             }
             Meaning::Plain
         }
+        Content::Shared {
+            body, title, slug, ..
+        } if !is_short(body.as_ref())
+            || !title.as_deref().is_none_or(is_title)
+            || !slug.as_deref().is_none_or(is_slug) =>
+        {
+            return Err(Error::Malformed)
+        }
+        Content::Help { body } if !is_short(Some(body)) => return Err(Error::Malformed),
         Content::Shared { kind, .. } if !SHARED_KINDS.contains(&kind.as_str()) => {
             return Err(Error::TooNew)
         }
@@ -449,6 +481,83 @@ mod tests {
         ] {
             assert_eq!(read(&broken), Err(Error::Malformed), "{broken}");
         }
+    }
+
+    #[test]
+    fn what_was_shared_carries_its_title_and_no_address() {
+        let read = |more: &str| {
+            let id = "01010101-0101-4101-8101-010101010101";
+            let word = format!(r#"{{"t":"shared","body":null,"kind":"office","id":"{id}"{more}}}"#);
+            read_content(word.as_bytes(), 0, false, false)
+        };
+        let title = |title: &str| read(&format!(r#","title":"{title}""#));
+        let slug = |slug: &str| read(&format!(r#","title":"Mayor","slug":"{slug}""#));
+        for good in ["", r#","title":null,"slug":null"#, r#","slug":"mayor""#] {
+            assert_eq!(read(good), Ok(Meaning::Plain), "{good}");
+        }
+        for good in [
+            "M",
+            "Mayor of Springfield",
+            "שלום",
+            r#"a \"quoted\" name"#,
+            &"🏛".repeat(200),
+        ] {
+            assert_eq!(title(good), Ok(Meaning::Plain), "{good}");
+        }
+        let long = "🏛".repeat(201);
+        let turned = "\u{061C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}";
+        let turned = turned.chars().map(|c| format!("May{c}or"));
+        let bad = ["", &long, r"a\nb", r"a\u0000", r"a\u007f", r"a\u009b"].map(str::to_owned);
+        for bad in bad.into_iter().chain(turned) {
+            assert_eq!(title(&bad), Err(Error::Malformed), "{bad:?}");
+        }
+        for good in ["mayor-of-springfield", "9", "ann_b.c", &"a".repeat(200)] {
+            assert_eq!(slug(good), Ok(Meaning::Plain), "{good}");
+        }
+        let long = "a".repeat(201);
+        for bad in [
+            "", ".", "..", "a/b", "A", "a b", "a%2fb", "a?b", "a#b", "é", "a:b", "a\\\\b", &long,
+        ] {
+            assert_eq!(slug(bad), Err(Error::Malformed), "{bad}");
+        }
+        assert_eq!(read(r#","title":7"#), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn a_text_has_two_thousand_signs_however_many_bytes_each_takes() {
+        let id = "01010101-0101-4101-8101-010101010101";
+        for sign in ["a", "é", "語", "🏛"] {
+            let long = |count: usize| sign.repeat(count);
+            let read = |count: usize| {
+                [
+                    format!(r#"{{"t":"text","body":"{}","files":[]}}"#, long(count)),
+                    format!(
+                        r#"{{"t":"shared","body":"{}","kind":"user","id":"{id}"}}"#,
+                        long(count)
+                    ),
+                    format!(r#"{{"t":"help","body":"{}"}}"#, long(count)),
+                ]
+                .map(|word| read_content(word.as_bytes(), 0, false, false))
+            };
+            assert_eq!(read(2_000), [Ok(Meaning::Plain); 3], "{sign}");
+            assert_eq!(read(2_001), [Err(Error::Malformed); 3], "{sign}");
+        }
+        // The longest of all, with ten files whose names are as long as they may be.
+        let file = format!(
+            r#"{{"kind":"photo","file":18,"thumb":19,"name":"{}","contentType":"{}","bytes":262144000,
+                "width":100000,"height":100000,"durationMs":9007199254740991}}"#,
+            "語".repeat(255),
+            "a".repeat(255)
+        );
+        let files = [&*file; 10].join(",");
+        let word = format!(
+            r#"{{"t":"text","body":"{}","files":[{files}]}}"#,
+            "🏛".repeat(2_000)
+        );
+        assert_eq!(
+            read_content(word.as_bytes(), 20, false, false),
+            Ok(Meaning::Plain)
+        );
     }
 
     #[test]
