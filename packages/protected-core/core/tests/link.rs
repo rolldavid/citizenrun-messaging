@@ -405,5 +405,27 @@ fn a_device_writes_the_archive_for_the_recovery_key_that_stands_and_for_no_other
         back.recovery_restore(&secret(2), all.collect(), &two.sealed, None, now())
             .unwrap();
         assert_eq!(back.recovery_read(&piece).unwrap(), "[]");
+
+        // Two words for the same recovery key: the later one stands. The device that made the key itself
+        // knows better than any word.
+        let other = RecoverySetup {
+            device: two.device,
+            ..one
+        };
+        let pass = |core: &mut Core, place| core.chat_skip(&OWN.0, place, false, now()).unwrap();
+        pass(&mut old, 5);
+        let word = said(&mut new, &other, 23, 6);
+        pass(&mut new, 6);
+        open(&mut old, word);
+        let piece = old.recovery_add("[]", 2, now()).unwrap();
+        assert_eq!(back.recovery_read(&piece).unwrap(), "[]");
+        let word = said(&mut old, &other, 24, 7);
+        open(&mut new, word);
+        let piece = new.recovery_add("[]", 3, now()).unwrap();
+        assert_eq!(back.recovery_read(&piece), Err(Error::ArchiveDamaged));
+        let word = said(&mut old, &two, 25, 8);
+        open(&mut new, word);
+        let piece = new.recovery_add("[]", 4, now()).unwrap();
+        assert_eq!(back.recovery_read(&piece).unwrap(), "[]");
     }
 }
