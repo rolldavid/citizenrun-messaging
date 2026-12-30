@@ -28,6 +28,7 @@ pub enum Format {
     LinkOffer = 17,
     RosterChange = 19,
     LogState = 20,
+    ListHead = 21,
 }
 const VERSION: u16 = 1;
 

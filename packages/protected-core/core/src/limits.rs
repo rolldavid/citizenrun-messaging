@@ -3,6 +3,12 @@
 
 pub const CONTRACT_VERSION: u16 = 1;
 pub const DEVICES_PER_ACCOUNT: usize = 5;
+/// Entries of one identity. The last ones are for taking devices out and for the recovery key.
+pub const LIST_ENTRIES: usize = 256;
+pub const LIST_RESERVE: usize = 16;
+/// The largest period of a chat and the largest epoch of a group or a log. At a change a minute one
+/// would come there after 4,000 years.
+pub const TURN_MAX: u64 = 2_147_483_647;
 /// The largest time or place: the largest whole number JavaScript counts exactly.
 pub const COUNT_MAX: u64 = 9_007_199_254_740_991;
 pub const GROUP_PEOPLE: usize = 1_000;
@@ -32,6 +38,7 @@ const KB: usize = 1024;
 pub mod max {
     use super::KB;
     pub const LIST_ENTRY: usize = 16 * KB;
+    pub const LIST_HEAD: usize = 32 * KB;
     pub const PACKAGE: usize = 12 * KB;
     pub const TEXT: usize = 32 * KB;
     pub const CHANGE: usize = 8 * 1024 * KB;

@@ -23,7 +23,7 @@ use crate::names::{Name, SUITE};
 use crate::state::{DeviceState, NamedState, Saved};
 use crate::text::{open_part, read_content, LogState, Meaning, Seen, Text, TextAt};
 use crate::tree::{cut_tree, cut_welcome, whole_tree, whole_welcome};
-use crate::wire::{id_text, Id, Writer, SUITE_NUMBER};
+use crate::wire::{id_text, within, Id, Writer, SUITE_NUMBER};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -941,6 +941,7 @@ impl Core {
 
     pub fn chat_start(&mut self, input: StartInput) -> Result<(PreparedStart, ChatBrief)> {
         self.must_be_active()?;
+        within(input.period.into(), TURN_MAX)?;
         let id = input.chat.0;
         if let Some(chat) = self.chats.get(&id) {
             let known = chat.binding.period;
@@ -1137,6 +1138,7 @@ impl Core {
             return Err(Error::DeviceNotActive);
         }
         let expected = &input.expected;
+        within(expected.period.into(), TURN_MAX)?;
         let id = expected.chat.0;
         // The same period again only for a device that was lost in it.
         let old = self.chats.get(&id);
@@ -1173,6 +1175,7 @@ impl Core {
         if context.ciphersuite() != SUITE {
             return Err(Error::WrongSuite);
         }
+        within(context.epoch().as_u64(), TURN_MAX)?;
         let binding = binding_of(context.extensions())?;
         binding.check(&self.crypto, &roster)?;
         let people = expected
@@ -1349,6 +1352,7 @@ impl Core {
         let period = chat.binding.period;
         let group = chat.group.as_mut().ok_or(Error::NotAMember)?;
         let epoch = group.epoch().as_u64();
+        within(epoch + 1, TURN_MAX)?;
         let signer = keys.signer(chat.provider.crypto());
         group.set_aad(open_part(&id, period, None));
         // Somebody who only comes in needs no new keys of the others; it keeps the change small.
@@ -1821,6 +1825,7 @@ impl Core {
         let before = chat.members()?;
         let period = chat.binding.period;
         let group = chat.group.as_mut().ok_or(Error::NotAMember)?;
+        within(group.epoch().as_u64() + 1, TURN_MAX)?;
         // Nobody can decrypt what they encrypted. An own change is known by its bytes.
         let pending = chat.meta.pending.as_ref().filter(|p| p.hash == hash);
         let (index, roster, staged) = match pending {

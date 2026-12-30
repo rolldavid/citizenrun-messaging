@@ -18,6 +18,15 @@ export const PROTECTED_LIMITS = {
    */
   suite: 0x0020,
   devicesPerAccount: 5,
+  /**
+   * Entries of one identity. A longer list is `list_full` for every device, before a signature is
+   * looked at. Whoever wants another device then begins a new identity: `lists.reset` always works.
+   */
+  listEntries: 256,
+  /** So many of them, the last ones, are only for taking devices off and for the recovery key. */
+  listReserve: 16,
+  /** The largest period of a chat and the largest epoch of a group or of the log. */
+  turnMax: 2_147_483_647,
   groupPeople: 1_000,
   groupDevices: 3_000,
   /** Devices added to a running group with one change. A start may bring in all at once. */
@@ -69,6 +78,8 @@ export const PROTECTED_LIMITS = {
 /** The most bytes of each thing that travels. Whatever is larger is refused before it is read. */
 export const PROTECTED_BYTES_MAX = {
   listEntry: 16 * KB,
+  /** What a server keeps beside the newest entry. No device gets it. */
+  listHead: 32 * KB,
   package: 12 * KB,
   text: 32 * KB,
   /** The first change after a start in the largest group, with a hundred devices added. */
@@ -109,6 +120,7 @@ export const PROTECTED_FORMATS = {
   linkOffer: { number: 17, version: 1 },
   rosterChange: { number: 19, version: 1 },
   logState: { number: 20, version: 1 },
+  listHead: { number: 21, version: 1 },
 } as const;
 
 // ---------------------------------------------------------------------------------------------------
@@ -229,6 +241,8 @@ export const PROTECTED_ERRORS = [
   'list_invalid',
   'list_older',
   'list_fraud',
+  /** More entries than one identity has. */
+  'list_full',
   'signature_invalid',
   'too_many_devices',
   'too_many_people',
@@ -1122,6 +1136,8 @@ export const PROTECTED_SERVER_ERRORS = {
   period_over: 409,
   members_changed: 409,
   list_changed: 409,
+  /** The entries of this identity are used up, or all but `listReserve` and this one is not for them. */
+  list_full: 409,
   state_old: 409,
   /** A readable private message. The server takes none. */
   chat_protected: 409,
@@ -1168,6 +1184,11 @@ export type ProtectedTables = {
     created_at: Date;
     list_number: number;
     list_hash: Uint8Array;
+    /**
+     * What the check of the list gave out at that number, written with it. Null, or `state_old` from
+     * `checkNext`: all entries are read once, and what that gives out is kept.
+     */
+    list_state: Uint8Array | null;
   };
   chat_key_packages: {
     id: Uuid;
@@ -1384,7 +1405,7 @@ export type ProtectedRoutes = {
     body: { device: Uuid; value: Base64Url; signature: Base64Url };
     answer: null;
   };
-  /** `expected` is the number of the entry before. 409 `list_changed`. */
+  /** `expected` is the number of the entry before. 409 `list_changed`, `list_full`. */
   'POST /chat-devices/entries': {
     body: { entry: Base64Url; expected: number; device: { signatureKey: Base64Url } | null };
     answer: { number: number };
