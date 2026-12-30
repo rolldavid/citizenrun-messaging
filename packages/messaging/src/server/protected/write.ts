@@ -705,7 +705,7 @@ export function protectedWrites(
     // index: chat_queues_pkey, chat_cursors_pkey, chat_invitations_pkey
     await tx.execute<never>(
       sql`update chat_queues
-          set period = ${start.period}, epoch = ${start.epoch}, head_place = ${place}
+          set period = ${start.period}, next_period = null, epoch = ${start.epoch}, head_place = ${place}
           where id = ${q}`,
     );
     // What waited for the old group is of no use. Who belongs into the chat may still fetch from it.
@@ -781,7 +781,7 @@ export function protectedWrites(
       return no('not_found');
     }
     // After a restore the devices may be some periods ahead of what the server has.
-    if (start.period <= queue.period || start.period > queue.period + PERIODS_AHEAD) {
+    if (start.period < queue.nextPeriod || start.period >= queue.nextPeriod + PERIODS_AHEAD) {
       return no('period_over');
     }
     if (start.previousPlace !== queue.head || !hasFirstEpoch(start)) {

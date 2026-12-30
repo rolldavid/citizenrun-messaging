@@ -9,10 +9,11 @@ import { deviceLists, readDeviceList, readDevices } from './devices.ts';
 import type { LostEntry, Replayed } from './devices.ts';
 import { countPackages } from './packages.ts';
 import { pairings } from './pairings.ts';
-import { readEnvelopes } from './read.ts';
+import { readQueue } from './queues.ts';
+import { readEnvelopes, readQueueOfDevice } from './read.ts';
 import { dropUsedOnce, markRestored } from './restore.ts';
 import { issueProofValue } from './sessions.ts';
-import { person, start, textOf, two, writes } from './testing/chats.ts';
+import { changeOf, person, start, textOf, two, writes } from './testing/chats.ts';
 import { backupOf } from './testing/copy.ts';
 import { SECONDS, deviceOf, firstPhone, host, phone, protectedDatabase } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
@@ -316,6 +317,41 @@ describe('the mark of a restore', () => {
     expect(await waitingFor(ann, chat, placeOf(now) + 10)).toMatchObject({
       head: placeOf(now) + 11,
     });
+  });
+
+  it('leaves the chat in its period, and gives the next one a number nobody can have', async () => {
+    const { ann, ben, chat } = await two(db());
+    const begin = async (period: number) => {
+      const queue = await readQueue(db(), chat);
+      const { invitation } = await changeOf(db(), chat, ann, { add: [ben] });
+      const device = await deviceOf(db(), ann);
+      const previousPlace = queue?.head ?? 0;
+      const next = { period, epoch: 1, previousPlace, invitation, text: null };
+      return db().transaction((tx) =>
+        writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
+      );
+    };
+    const restore = await backupOf(db());
+    expect(await begin(2)).toMatchObject({ ok: true, queue: { period: 2, nextPeriod: 3 } });
+    let last = 2;
+    for (const at of [200_000, 201_000]) {
+      await restore();
+      await markAll(later(at));
+      const queue = await readQueue(db(), chat);
+      expect(queue).toMatchObject({ period: 1 });
+      expect(queue?.nextPeriod).toBeGreaterThan(last);
+      expect(await send(ann, chat)).toMatchObject({ ok: true });
+      for (const lost of [2, last]) {
+        expect(await begin(lost)).toEqual({ ok: false, code: 'period_over' });
+      }
+      last = queue?.nextPeriod ?? 0;
+      const begun = await begin(last);
+      expect(begun).toMatchObject({ ok: true, queue: { period: last, nextPeriod: last + 1 } });
+      const { visibleTo: sees } = host.store;
+      const device = await deviceOf(db(), ben);
+      const of = { accountId: ben.account, deviceId: device.id, queueId: chat, sees };
+      expect(await readQueueOfDevice(db(), of)).toMatchObject({ nextPeriod: last + 1 });
+    }
   });
 
   it('wakes nobody, and is none of the texts somebody may send before an answer', async () => {

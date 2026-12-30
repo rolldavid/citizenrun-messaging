@@ -7,7 +7,7 @@ import type { PgInstant } from '../store/params.ts';
 import { idArray } from '../store/sql.ts';
 import type { ProtectedHost } from './host.ts';
 import { bytesOfHex, bytesParam, hexOf } from './bytes.ts';
-import { namedRequests, peopleOf } from './queues.ts';
+import { namedRequests, nextPeriodOf, peopleOf } from './queues.ts';
 import type { Queue } from './queues.ts';
 import { readPieces, treeBytesMax } from './trees.ts';
 import type { StoredPiece } from './trees.ts';
@@ -28,7 +28,16 @@ const REJOIN_BYTES = 1.5 * 1024 * 1024;
 
 export type QueueOfDevice = Pick<
   Queue,
-  'id' | 'kind' | 'conversationId' | 'roomId' | 'period' | 'epoch' | 'head' | 'ended' | 'lists'
+  | 'id'
+  | 'kind'
+  | 'conversationId'
+  | 'roomId'
+  | 'period'
+  | 'nextPeriod'
+  | 'epoch'
+  | 'head'
+  | 'ended'
+  | 'lists'
 > & {
   /** Up to where this device has said that it read. */
   fetched: number;
@@ -113,7 +122,7 @@ async function readSome(
           join chat_queues q on q.room_id = m.room_id
           where m.user_id = ${a} and m.status = 'active' and r.state <> 'hidden')
         select q.id, q.kind, q.conversation_id as "conversationId", q.room_id as "roomId", q.period,
-               q.epoch, q.head_place as head, q.ended_place as ended, q.lists,
+               ${nextPeriodOf(sql`q`)} as "nextPeriod", q.epoch, q.head_place as head, q.ended_place as ended, q.lists,
                coalesce(k.fetched_place, 0) as fetched,
                coalesce(k.status = 'active', false) as "isInside",
                (select max(w.place) from chat_welcomes w

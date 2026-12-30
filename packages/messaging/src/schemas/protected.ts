@@ -270,6 +270,8 @@ export const ProtectedQueueSchema = named(
     conversationId: id.nullable(),
     roomId: id.nullable(),
     period,
+    /** The lowest number the next period may have. Whoever begins one is above it, and above its own. */
+    nextPeriod: period.optional(),
     epoch: count,
     head: count,
     ended: count,

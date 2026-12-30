@@ -22,6 +22,8 @@ export type Queue = {
   roomId: Uuid | null;
   accountId: Uuid | null;
   period: number;
+  /** The lowest number the next period may have. */
+  nextPeriod: number;
   epoch: number;
   head: number;
   ended: number;
@@ -37,8 +39,12 @@ type QueueRow = Omit<Queue, 'epoch' | 'head' | 'ended' | 'lists'> & {
   lists: string;
 };
 
+/** SQL: above every number a device may know from before a restore. */
+export const nextPeriodOf = (q: SQL): SQL => sql`greatest(${q}.period + 1, ${q}.next_period)`;
+
 const COLUMNS = sql`q.id, q.kind, q.conversation_id as "conversationId", q.room_id as "roomId",
-  q.account_id as "accountId", q.period, q.epoch, q.head_place as head, q.ended_place as ended,
+  q.account_id as "accountId", q.period,
+  ${nextPeriodOf(sql`q`)} as "nextPeriod", q.epoch, q.head_place as head, q.ended_place as ended,
   q.lists, q.change_due as "changeDue"`;
 
 const queueOf = (row: QueueRow): Queue => ({

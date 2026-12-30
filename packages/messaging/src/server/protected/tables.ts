@@ -143,6 +143,8 @@ export const chatQueues = pgTable(
     roomId: uuid('room_id'),
     accountId: uuid('account_id'),
     period: integer('period').notNull().default(1),
+    /** The lowest number of the next period, where that is not simply one more: after a restore. */
+    nextPeriod: integer('next_period'),
     epoch: bigint('epoch', { mode: 'number' }).notNull().default(0),
     headPlace: bigint('head_place', { mode: 'number' }).notNull().default(0),
     lastText: bigint('last_text', { mode: 'number' }).notNull().default(0),

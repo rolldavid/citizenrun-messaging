@@ -102,6 +102,8 @@ create table chat_queues (
   room_id uuid references rooms (id) on delete cascade,
   account_id uuid references users (id) on delete cascade,
   period integer not null default 1,
+  -- The lowest number of the next period, where that is not simply one more: after a restore.
+  next_period integer,
   epoch bigint not null default 0,
   head_place bigint not null default 0,
   -- The place of the newest text; 0 while there is none.
