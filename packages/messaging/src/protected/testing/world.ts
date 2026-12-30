@@ -144,7 +144,19 @@ export class WorldAt<O extends OfficeOfTests> {
 export class World extends WorldAt<Office> {
   constructor() {
     super(new Office(kit().start()));
+    this.#takeClock();
+  }
+  /** Files of tests that run as one have made a world each. The clock goes with the one that is in use. */
+  #takeClock(): void {
     kit().goesBy?.(() => this.office.now);
+  }
+  override device(
+    name: string,
+    called?: string,
+    prepare?: (device: Device) => void,
+  ): Promise<Device> {
+    this.#takeClock();
+    return super.device(name, called, prepare);
   }
 }
 
