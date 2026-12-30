@@ -1346,9 +1346,8 @@ impl Core {
         let keys = self.device.keys.pair()?;
         let mut builder = KeyPackage::builder()
             .leaf_node_capabilities(Self::capabilities())
-            // An hour back, for a clock that is a little ahead.
             .key_package_lifetime(Lifetime::init(
-                now.saturating_sub(3_600),
+                now.saturating_sub(PACKAGE_BEGINS_BEFORE),
                 now + PACKAGE_LASTS,
             ));
         if last_resort {

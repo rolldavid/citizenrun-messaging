@@ -112,6 +112,8 @@ No renewal of keys in a chat touches the list. A person who changes a phone now 
 
 A change that breaks a rule is `change_refused`, counts for nobody and leaves the chat `broken`. One that names a list this device does not have yet makes `open` throw `list_older`: nothing has moved, the client learns the missing lists and opens the same place again. If the lists are the newest the log knows and it still fails, the client passes the place with `skip` and `lostChange`.
 
+**The time of a package.** It is good from two days before its maker's clock to 84 days after it. So a phone whose clock is up to two days ahead of whoever writes to it can be written to; the server takes packages from a clock up to one day ahead. Further apart, the package is refused (`signature_invalid`), and only setting the clock helps. **Whoever sends a change checks the time, whoever reads it does not** (RFC 9420, 7.3): the change may be read weeks later, when the package in it has ended, and the chat goes on.
+
 **Devices without a package.** A device on a list that has no package on the server (`absent`) is not `needed`: texts go on without it, and it is taken in once it has left one. If no device of the other person has a package, the first text waits. A server that says "no package" can so keep a device out. It cannot read anything by that.
 
 **Before a device writes** it makes the change that is due, if it may make it: `needed` names devices that came off a list or onto one, people who said `leave`, and, for an owner or admin, people whose account is stopped. What somebody else has to do stands in `waitsForLead`, and texts go on.

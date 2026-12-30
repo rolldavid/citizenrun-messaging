@@ -23,6 +23,9 @@ pub const LINK_SECONDS: u64 = 600;
 /// there for the new one until the end.
 pub const LINK_ANSWER_SECONDS: u64 = 2 * LINK_SECONDS;
 pub const PACKAGE_LASTS: u64 = 84 * DAY;
+/// A package begins so long before the clock of whoever makes it. Whose clock is ahead could not be written
+/// to otherwise, for a package is refused before it begins. Its end does not move.
+pub const PACKAGE_BEGINS_BEFORE: u64 = 2 * DAY;
 pub const PACKAGES_AT_ONCE: usize = 100;
 pub const OWN_ENTRY_IN_LOG: u64 = 2 * DAY;
 pub const LOG_STATE_FRESH: u64 = 6 * 3_600;
