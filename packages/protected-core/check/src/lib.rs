@@ -1,6 +1,7 @@
 //! The checks of a server: device lists, proofs of a device and packages. Everything here is
 //! public. There is no call that makes a key, signs or decrypts.
 
+use protected_core::binding::{Role, Roster};
 use protected_core::crypto::Crypto;
 use protected_core::error::{Error, Result};
 use protected_core::limits::{COUNT_MAX, LIST_AHEAD_HERE, LIST_ENTRIES};
@@ -44,6 +45,12 @@ struct ListView {
     devices: Vec<DeviceView>,
     newest: EntryView,
     state: String,
+}
+
+#[derive(Serialize)]
+struct PersonView {
+    account: String,
+    role: Role,
 }
 
 fn js<T>(result: Result<T>) -> std::result::Result<T, JsError> {
@@ -175,16 +182,17 @@ pub fn check_proof(
     })())
 }
 
-/// Throws when a package is not one of this device.
+/// Throws when a package is not one of this device, or not good by the clock of the server.
 #[wasm_bindgen(js_name = checkPackage)]
 pub fn check_package(
     account: &str,
     device: &str,
     signature_key: &[u8],
     package: &[u8],
+    now: f64,
 ) -> std::result::Result<(), JsError> {
     js((|| {
-        let (package, name) = read_package(&Crypto::default(), package)?;
+        let (package, name) = read_package(&Crypto::default(), package, seconds(now)?)?;
         let ours = name.account == id_from(account)?
             && name.device == id_from(device)?
             && package.leaf_node().signature_key().as_slice() == signature_key;
@@ -194,6 +202,19 @@ pub fn check_package(
             Err(Error::NotAMember)
         }
     })())
+}
+
+/// Who is in a group and as what, as the roster beside an invitation says, by account id. Whether it is the
+/// roster of that group only a device can tell: its hash stands in the keys, encrypted.
+#[wasm_bindgen(js_name = readRoster)]
+pub fn read_roster(roster: &[u8]) -> std::result::Result<String, JsError> {
+    js(Roster::read(roster).and_then(|roster| {
+        let people = roster.0.iter().map(|(account, person)| PersonView {
+            account: id_text(account),
+            role: person.role,
+        });
+        json(&people.collect::<Vec<_>>())
+    }))
 }
 
 /// The hash of an entry, for the log. It does not check the entry.

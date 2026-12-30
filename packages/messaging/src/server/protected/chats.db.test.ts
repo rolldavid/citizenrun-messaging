@@ -1179,10 +1179,10 @@ describe('a new period', () => {
 describe('a device that cannot follow any more', () => {
   it('asks the others, and goes out and in with one change', async () => {
     const { ann, ben, chat } = await two(db());
-    const askAgain = async (one: Phone, bytes: Uint8Array) => {
+    const askAgain = async (one: Phone, bytes: Uint8Array, now = NOW) => {
       const device = await deviceOf(db(), one);
       return db().transaction((tx) =>
-        writes.askAgain(tx, { queueId: chat, device, package: bytes, now: NOW }),
+        writes.askAgain(tx, { queueId: chat, device, package: bytes, now }),
       );
     };
     const packages = async (one: Phone) => {
@@ -1190,6 +1190,8 @@ describe('a device that cannot follow any more', () => {
       return made.packages[0]?.package ?? new Uint8Array();
     };
     expect(await askAgain(ben, await packages(ann))).toEqual(no('package_invalid'));
+    const late = new Date(NOW.getTime() + 85 * 86_400_000);
+    expect(await askAgain(ben, await packages(ben), late)).toEqual(no('clock_wrong'));
     expect(await change(db(), chat, ann, { add: [ben], remove: [ref(ben)] })).toEqual(
       no('members_changed'),
     );

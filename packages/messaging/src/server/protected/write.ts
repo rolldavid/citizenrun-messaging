@@ -29,6 +29,8 @@ import {
   settleChangeDue,
 } from './queues.ts';
 import type { ChangeDue, Queue } from './queues.ts';
+import { packageRefusal } from './packages.ts';
+import type { PackageRefusal } from './packages.ts';
 import { noteFetched } from './read.ts';
 import { MARK_HASH } from './restore.ts';
 import { holdPieces, treeBytesMax } from './trees.ts';
@@ -1014,13 +1016,13 @@ export function protectedWrites(
   async function askAgain(
     tx: Tx,
     input: { queueId: string; device: ActiveDevice; package: Uint8Array; now: Date },
-  ): Promise<{ ok: true } | { ok: false; code: 'package_invalid' } | WriteRefusal> {
+  ): Promise<{ ok: true } | { ok: false; code: PackageRefusal } | WriteRefusal> {
     const { queueId, device, package: bytes, now } = input;
     const { id, accountId: account, signatureKey } = device;
-    try {
-      host.checks.checkPackage({ account, device: id, signatureKey }, bytes);
-    } catch {
-      return { ok: false, code: 'package_invalid' };
+    const owner = { account, device: id, signatureKey };
+    const refusal = packageRefusal(host.checks, owner, bytes, now);
+    if (refusal !== null) {
+      return { ok: false, code: refusal };
     }
     if (bytes.length > PROTECTED_BYTES_MAX.package) {
       return { ok: false, code: 'package_invalid' };

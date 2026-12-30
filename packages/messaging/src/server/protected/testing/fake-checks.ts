@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { FAKE_MARK, fakeHash } from '../../../protected/testing/fake-core.ts';
+import { FAKE_MARK, fakeHash, isInTime } from '../../../protected/testing/fake-core.ts';
 import { PROTECTED_LIMITS, ProtectedError } from '../../../protected/types.ts';
 import type { DeviceClass, Hash, ListAction, Uuid } from '../../../protected/types.ts';
 import type { CheckedList, SignatureChecks } from '../host.ts';
@@ -164,10 +164,14 @@ export const fakeChecks: SignatureChecks = {
       refuse();
     }
   },
-  checkPackage: (owner, bytes) => {
-    const given = readFake<{ is: 'package'; account: Uuid; device: Uuid }>(bytes, 'package');
+  checkPackage: (owner, bytes, now) => {
+    const given = readFake<{ is: 'package'; account: Uuid; device: Uuid; expiresAt: number }>(
+      bytes,
+      'package',
+    );
     if (given.account !== owner.account || given.device !== owner.device) {
       refuse();
     }
+    if (!isInTime(given.expiresAt, now)) throw new ProtectedError('clock_wrong');
   },
 };

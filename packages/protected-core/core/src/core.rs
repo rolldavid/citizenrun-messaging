@@ -1408,8 +1408,8 @@ impl Core {
     }
 
     /// Who a package is of, when that device is on its person's list with that key.
-    pub(crate) fn known_package(&self, bytes: &[u8]) -> Result<(KeyPackage, Name)> {
-        let (package, name) = read_package(&self.crypto, bytes)?;
+    pub(crate) fn known_package(&self, bytes: &[u8], now: u64) -> Result<(KeyPackage, Name)> {
+        let (package, name) = read_package(&self.crypto, bytes, now)?;
         let list = self.known.list(&name.account).ok_or(Error::ListOlder)?;
         let listed = list.device(&name.device).ok_or(Error::ChangeRefused)?;
         let key = package.leaf_node().signature_key().as_slice();

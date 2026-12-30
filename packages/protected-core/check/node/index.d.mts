@@ -66,10 +66,25 @@ export declare function checkProof(
   value: Uint8Array,
   signature: Uint8Array,
 ): void;
-/** Throws when the package is not one of this device, or a signature in it does not hold. */
+/**
+ * Throws when the package is not one of this device, or a signature in it does not hold. `now`: whole
+ * seconds since 1970 by the clock of the server. `clock_wrong`: the signatures hold, but the time of the
+ * package has not begun or is over. A device that sends fresh ones of its own has a wrong clock then.
+ */
 export declare function checkPackage(
   device: { account: string; device: string; signatureKey: Uint8Array },
   bytes: Uint8Array,
+  now: number,
 ): void;
+/**
+ * Who is in a group and as what, from the roster beside an invitation, by account id. Refused as a device
+ * refuses it: `too_new` for a later version, `wrong_suite`, and `malformed` for all else.
+ *
+ * It says what whoever sent it claims. That it is the roster of that group only a device can tell, for the
+ * hash of it is encrypted: so it finds a mistake, and somebody who lies is stopped by the devices.
+ */
+export declare function readRoster(roster: Uint8Array): {
+  people: { account: string; role: 'owner' | 'admin' | 'member' | 'invited' }[];
+};
 /** For the log. It does not check the entry. */
 export declare function entryHash(entry: Uint8Array): string;

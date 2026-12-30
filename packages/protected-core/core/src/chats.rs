@@ -997,11 +997,15 @@ impl Core {
     }
 
     /// Packages of devices that stand on their person's list, under the names they were asked for.
-    fn read_packages(&self, packages: &[DevicePackage]) -> Result<Vec<(KeyPackage, Name)>> {
+    fn read_packages(
+        &self,
+        packages: &[DevicePackage],
+        now: u64,
+    ) -> Result<Vec<(KeyPackage, Name)>> {
         packages
             .iter()
             .map(|one| {
-                let (package, name) = self.known_package(&one.package.0)?;
+                let (package, name) = self.known_package(&one.package.0, now)?;
                 let is_asked = name.account == one.account.0 && name.device == one.device.0;
                 if is_asked {
                     Ok((package, name))
@@ -1061,7 +1065,7 @@ impl Core {
             return Err(Error::BindingMismatch);
         }
         let binding = unbound.with(&self.crypto, &roster)?;
-        let added = self.read_packages(&input.packages)?;
+        let added = self.read_packages(&input.packages, input.now)?;
         let is_reached = added.iter().any(|(_, name)| name.account != own.account);
         if input.kind == Kind::Dm && !is_reached {
             return Err(Error::Held);
@@ -1393,7 +1397,7 @@ impl Core {
         if input.add.len() > ADD_PER_CHANGE {
             return Err(Error::TooManyDevices);
         }
-        let added = self.read_packages(&input.add)?;
+        let added = self.read_packages(&input.add, input.now)?;
         let members = chat.members()?;
         let mut removed = Vec::new();
         for one in &input.remove {
@@ -2150,16 +2154,14 @@ impl Core {
         Ok(item)
     }
 
-    /// Whoever knows the roster of the period before holds the new one against it: a new period gives
+    /// Asked at every join of a chat that is known here, also when a lost device comes into the same period
+    /// again. Whoever knows the roster of the period before holds the new one against it: a new period gives
     /// nobody a role, but for the changes that are due. The server's word is not enough for that.
     fn check_new_period(&mut self, new: &Binding, roster: &Roster, by: &Id, at: u64) -> Result<()> {
         let Some(chat) = self.chats.get_mut(&new.chat) else {
             return Ok(());
         };
         let meta = &chat.meta;
-        if new.period <= chat.binding.period {
-            return Ok(());
-        }
         // The lists a chat goes by never go back. Not measured by the newest list there is: a start that
         // was true when it was made is often read after its author's list has moved on.
         let goes_back = roster.0.iter().any(|(account, person)| {

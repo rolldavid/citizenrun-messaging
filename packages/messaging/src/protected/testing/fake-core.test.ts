@@ -426,6 +426,59 @@ describe('the core of tests', () => {
     await expect(chats.openPage([], NOW)).rejects.toMatchObject({ code: 'malformed' });
   });
 
+  it('says of a package from another time that a clock is wrong', async () => {
+    const server = new Server();
+    const ann = await first(server, ANN);
+    const ben = await first(server, BEN);
+    await ann.learn(BEN);
+    const DAY = 86_400;
+    const startWith = async (now: number) => {
+      const [one] = (await ben.core.packages.make(1, false, now)).packages;
+      const { account, device } = ben.core.device;
+      const given = { account, device, package: one?.package ?? new Uint8Array() };
+      return ann.start(CHAT, 'dm', [given]);
+    };
+    for (const now of [NOW + 3 * DAY, NOW - 84 * DAY]) {
+      await expect(startWith(now)).rejects.toMatchObject({ code: 'clock_wrong' });
+    }
+    await startWith(NOW + 2 * DAY);
+  });
+
+  it('lets no phone that was lost bring anybody into the same period again', async () => {
+    const { server, ann, ben: lost } = await pair();
+    const begin = async (by: Device, period: number, previousPlace: number) => {
+      const [one] = (await ann.core.packages.make(1, false, NOW)).packages;
+      const { account, device: id } = ann.core.device;
+      const { prepared } = await by.core.chats.start({
+        chat: CHAT,
+        kind: 'dm',
+        period,
+        roster: TWO,
+        packages: [{ account, device: id, package: one?.package ?? new Uint8Array() }],
+        previousPlace,
+        now: NOW,
+      });
+      await by.core.chats.started(CHAT, NOW);
+      return ann.core.chats.join({
+        ...cutFor(prepared.invitation, ann),
+        place: previousPlace + 1,
+        expected: { chat: CHAT, kind: 'dm', period, people: [ANN, BEN] },
+        now: NOW,
+      });
+    };
+    server.entries.delete(BEN);
+    const ben = await first(server, BEN);
+    await ben.learn(ANN);
+    await ann.learn(BEN);
+    await begin(ben, 2, 1);
+
+    expect((await ann.core.chats.skip(CHAT, 3, true, NOW)).status.state).toBe('broken');
+    await lost.core.chats.forget(CHAT);
+    await expect(begin(lost, 2, 3)).rejects.toMatchObject({ code: 'change_refused' });
+    await begin(ben, 3, 4);
+    expect((await ann.core.chats.status(CHAT, NOW)).period).toBe(3);
+  });
+
   it('goes on after a restart from what was stored', async () => {
     const { ann, ben } = await pair();
     await ann.send(CHAT, say('one'));

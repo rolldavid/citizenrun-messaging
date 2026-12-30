@@ -162,10 +162,48 @@ for (const now of [undefined, Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY, 2 *
 
 const key = bytes(v.phoneKey);
 const device = { account: v.account, device: v.phone, signatureKey: key };
-checks.checkPackage(device, bytes(v.package));
-refuses(/^not_a_member$/, () =>
-  checks.checkPackage({ ...device, device: v.tablet }, bytes(v.package)),
+const given = (text, now = v.time, from = device) => checks.checkPackage(from, bytes(text), now);
+const [begins, ends] = [v.time - 2 * DAY, v.time + 84 * DAY];
+for (const now of [begins, v.time, ends - 1]) given(v.package, now);
+for (const now of [0, begins - 1, ends, ends + 1_000 * DAY]) {
+  refuses(/^clock_wrong$/, () => given(v.package, now));
+}
+refuses(/^malformed$/, () => given(v.longPackage));
+// As the core once made them: an hour ahead was all, and it is still.
+for (const ahead of [0, 1_200, 3_600]) given(v.earlierPackage, v.time - ahead);
+for (const ahead of [3_601, 20 * 3_600, 25 * 3_600]) {
+  refuses(/^clock_wrong$/, () => given(v.earlierPackage, v.time - ahead));
+  given(v.package, v.time - ahead);
+}
+refuses(/^not_a_member$/, () => given(v.package, v.time, { ...device, device: v.tablet }));
+// A signature that does not hold is no matter of the clock.
+refuses(/^signature_invalid$/, () =>
+  given(
+    v.package.replace(/.$/, (last) => (last === '0' ? '1' : '0')),
+    ends,
+  ),
 );
+for (const now of [undefined, Number.NaN, -1, 1.5]) {
+  refuses(/^malformed$/, () => checks.checkPackage(device, bytes(v.package), now));
+}
+
+// Who is in a group and as what, from the roster beside an invitation.
+const r = JSON.parse(readFileSync(new URL('../rosters.json', import.meta.url), 'utf8'));
+assert.deepEqual(checks.readRoster(bytes(r.roster)), { people: r.people });
+assert.deepEqual(
+  r.people.map(({ role }) => role),
+  ['owner', 'admin', 'member', 'invited', 'invited'],
+);
+const everybody = checks.readRoster(bytes(r.full)).people;
+assert.equal(new Set(everybody.map(({ account }) => account)).size, 1_000);
+for (const { what, code, roster } of r.refused) {
+  assert.deepEqual(
+    answerOf(() => checks.readRoster(bytes(roster))),
+    { code },
+    what,
+  );
+}
+refuses(/^malformed$/, () => checks.readRoster(new Uint8Array(2 ** 20)));
 
 const proof = bytes(v.proof.signature);
 const value = bytes(v.proof.value);

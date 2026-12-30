@@ -35,6 +35,8 @@ errors! {
     OwnListFraud = "own_list_fraud",
     EntryPending = "entry_pending",
     SignatureInvalid = "signature_invalid",
+    // A package that is good, but not at this time: one of two clocks is wrong.
+    ClockWrong = "clock_wrong",
     TooManyDevices = "too_many_devices",
     TooManyPeople = "too_many_people",
     Held = "held",
