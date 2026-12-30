@@ -19,7 +19,7 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
-import { fakeHash, fakeLogProof, readFake } from './fake-core.ts';
+import { kit } from './kit.ts';
 
 // The server of the client's tests, in memory, with the routes of `ProtectedRoutes`. It keeps the order
 // of a chat, refuses what the real one refuses, and loses any request or any answer a test wants lost.
@@ -70,9 +70,7 @@ export type Fault = 'lost' | 'unanswered' | ServerRefusal | null;
 const refuse = (status: number, code: string): never => {
   throw new ServerRefusal(status, code);
 };
-type EntryView = { identity: string; number: number; action: string; device: Uuid; by: Uuid };
-const read = (text: string): EntryView & { deviceClass: string } =>
-  readFake(fromBase64Url(text) ?? new Uint8Array()) as never;
+const bytesOf = (text: string): Uint8Array => fromBase64Url(text) ?? new Uint8Array();
 
 type Handlers = {
   [R in ProtectedRoute]?: (
@@ -162,8 +160,8 @@ export class Office {
 
   devicesOf(account: Uuid): Uuid[] {
     let devices: Uuid[] = [];
-    for (const entry of this.people.get(account)?.entries ?? []) {
-      const { action, device, by, deviceClass } = read(entry);
+    for (const { view } of this.#viewsOf(account)) {
+      const { action, device, by, deviceClass } = view;
       if (action === 'first') devices = [];
       if (action === 'replace') devices = devices.filter((one) => one !== by);
       if (action === 'remove') devices = devices.filter((one) => one !== device);
@@ -198,21 +196,16 @@ export class Office {
     return chat.envelopes.at(-1)?.place ?? chat.ended;
   }
   #viewsOf(account: Uuid) {
-    return (this.people.get(account)?.entries ?? []).map((entry) => ({ entry, view: read(entry) }));
+    const entries = this.people.get(account)?.entries ?? [];
+    const views = kit().read(account, entries.map(bytesOf));
+    return views.map((view, at) => ({ entry: entries[at] ?? '', view }));
   }
 
-  #proof(account: Uuid): LogProofAnswer {
-    const values = this.#viewsOf(account).map(({ view }) => ({
-      value: {
-        type: 'account' as const,
-        identity: view.identity,
-        number: view.number,
-        listHash: fakeHash(JSON.stringify(view)),
-      },
-      epoch: 1,
-    }));
-    const state = { epoch: 1, root: fakeHash('root 1') };
-    const proof = fakeLogProof({ type: 'account', account }, values, state, this.now);
+  #proof(account: Uuid): LogProofAnswer | null {
+    const prove = kit().proof;
+    const views = this.#viewsOf(account).map(({ view }) => view);
+    if (prove === null || views.length === 0) return null;
+    const proof = prove(account, views, this.now);
     return { ...proof, bytes: toBase64Url(proof.bytes) };
   }
   #lists(account: Uuid, known: number, identity: Hash | null): DeviceListAnswer {
@@ -226,7 +219,7 @@ export class Office {
           ({ view }) => view.identity === current && (identity !== current || view.number > known),
         )
         .map(({ entry }) => entry),
-      proof: views.length === 0 ? null : this.#proof(account),
+      proof: this.#proof(account),
       handleProof: null,
     };
   }
@@ -251,7 +244,7 @@ export class Office {
   }
   #keepPieces(pieces: readonly string[]): void {
     for (const piece of pieces) {
-      this.pieces.set(fakeHash((fromBase64Url(piece) ?? new Uint8Array()).join()), piece);
+      this.pieces.set(kit().hashOf(bytesOf(piece)), piece);
     }
   }
   #hasTree(invitation: InvitationBody | null): void {
@@ -499,7 +492,7 @@ export class Office {
     },
     'POST /chat-queues/{id}/removals': (me, { id, body }) => {
       const found = this.#mine(me, id).envelopes.find(({ message }) => message === body.message);
-      const hash = fakeHash((fromBase64Url(body.token) ?? new Uint8Array()).join());
+      const hash = kit().hashOf(bytesOf(body.token));
       if (found?.removeHash !== hash) return refuse(404, 'not_found');
       found.bytes = null;
       return null;

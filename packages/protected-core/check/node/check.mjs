@@ -1,4 +1,4 @@
-// Runs the built checks against check/vectors.json. `node check/node/check.mjs` after check/build.sh.
+// Runs the built checks against check/vectors.json. `node check/node/check.mjs` after `sh build.sh check`.
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import console from 'node:console';

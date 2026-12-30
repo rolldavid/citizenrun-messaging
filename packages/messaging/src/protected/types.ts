@@ -331,7 +331,10 @@ export type LearnInput = {
   account: Uuid;
   /** Every entry this device does not have yet, in order. Of a new identity, all. */
   entries: readonly Uint8Array[];
-  /** The account's newest list in the log. Null is allowed only for more devices of a known identity. */
+  /**
+   * The account's newest list in the log. Null is allowed for more devices of a known identity, and for
+   * everything while there is no log (`OpenInput.log` is null); a proof is refused then.
+   */
   proof: LogProof | null;
   /** With the first keys of a person: the handle on the screen and its entry. */
   handle: { handle: string; proof: LogProof } | null;

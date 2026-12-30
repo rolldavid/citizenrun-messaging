@@ -1,0 +1,184 @@
+// Two people, each with a core in a worker of its own, write to each other through a list that knows
+// only bytes. Then one device is closed and opened again from what it stored.
+import { openBy } from '/messaging/src/protected/core/by-call.ts';
+import { connect, startWorker } from '/protected-core/web/dist/index.mjs';
+
+const { crypto, fetch, indexedDB, performance, TextDecoder } = globalThis;
+const now = Math.floor(Date.now() / 1_000);
+const CHAT = crypto.randomUUID();
+const times = {};
+const passed = [];
+const timed = async (name, work) => {
+  const from = performance.now();
+  const answer = await work();
+  times[name] = Math.round((performance.now() - from) * 10) / 10;
+  return answer;
+};
+const check = (name, holds) => {
+  if (!holds) throw new Error(`failed: ${name}`);
+  passed.push(name);
+};
+const codeOf = (work) =>
+  work().then(
+    () => 'none',
+    (error) => error.code,
+  );
+const openCore = openBy(() => connect(startWorker()));
+
+class Phone {
+  account = crypto.randomUUID();
+  records = new Map();
+  entry = null;
+
+  /** Keeps what a call wants stored, as an application does before anything leaves the device. */
+  async keep(call) {
+    const answer = await call;
+    for (const { key, value } of answer.writes) {
+      if (value === null) this.records.delete(key);
+      else this.records.set(key, value);
+    }
+    return answer;
+  }
+  kept(chats) {
+    const of = [...this.records].filter(([key]) => key.startsWith('chat/') === chats);
+    return of.map(([key, value]) => ({ key, value }));
+  }
+  async open() {
+    const { account } = this;
+    this.core = await openCore({
+      account,
+      deviceClass: 'web',
+      keep: 'trusted',
+      records: this.kept(false),
+      log: null,
+    });
+  }
+  async enter() {
+    await this.open();
+    await this.keep(this.core.begin(now));
+    const { entry } = await this.keep(this.core.lists.first(now));
+    await this.keep(this.core.lists.accepted(entry));
+    this.entry = entry;
+  }
+  learn({ account, entry }) {
+    const input = { account, entries: [entry], proof: null, handle: null, now };
+    return this.keep(this.core.lists.learn(input));
+  }
+  write(body) {
+    const message = crypto.randomUUID();
+    const content = { t: 'text', body, files: [] };
+    const input = { chat: CHAT, message, time: now, replyTo: null, content, files: [] };
+    return this.keep(this.core.chats.seal(input));
+  }
+  async read({ message, period, envelope }, place) {
+    const one = { chat: CHAT, period, place, kind: 'text', message, bytes: envelope };
+    return (await this.keep(this.core.chats.open(one, now))).item;
+  }
+}
+
+async function story() {
+  const [ann, ben] = [new Phone(), new Phone()];
+  await timed('open', () => ann.enter());
+  await ben.enter();
+  check('the core is not the fake one', !ann.core.isFake);
+  await ann.learn(ben);
+  await ben.learn(ann);
+
+  const { packages } = await timed('package', () =>
+    ben.keep(ben.core.packages.make(1, false, now)),
+  );
+  const theirs = {
+    account: ben.account,
+    device: ben.core.device.device,
+    package: packages[0].package,
+  };
+  const people = [ann.account, ben.account];
+  const { prepared } = await timed('start', () =>
+    ann.keep(
+      ann.core.chats.start({
+        chat: CHAT,
+        kind: 'dm',
+        period: 1,
+        roster: people.map((account) => ({ account, role: 'member' })),
+        packages: [theirs],
+        previousPlace: null,
+        now,
+      }),
+    ),
+  );
+  const first = await timed('seal', () => ann.write('Grüße aus dem Browser 🌍'));
+  await ann.keep(ann.core.chats.started(CHAT, now));
+  const { welcome, roster, tree, devices } = prepared.invitation;
+  await timed('join', () =>
+    ben.keep(
+      ben.core.chats.join({
+        welcome,
+        secrets: devices[0].secrets,
+        tree: tree.map(({ bytes }) => bytes),
+        roster,
+        place: 1,
+        expected: { chat: CHAT, kind: 'dm', period: 1, people },
+        now,
+      }),
+    ),
+  );
+  const got = await timed('open text', () => ben.read(first, 2));
+  check('Ben reads what Ann wrote', got.content?.body === 'Grüße aus dem Browser 🌍');
+  check('it comes from Ann', got.from.account === ann.account);
+  check(
+    'the envelope shows no words',
+    !new TextDecoder().decode(first.envelope).includes('aus dem Browser'),
+  );
+
+  await ben.keep(ben.core.chats.acceptRequest(CHAT, now));
+  const second = await ben.write('And back');
+  check('Ann reads her own', (await ann.read(first, 2)).type === 'text');
+  check('Ann reads the answer', (await ann.read(second, 3)).content?.body === 'And back');
+
+  // A new page: a new worker, and nothing but what was stored.
+  await ben.core.close();
+  await timed('open again', () => ben.open());
+  await ben.core.chats.load(CHAT, ben.kept(true), now);
+  await ben.read(second, 3);
+  const third = await ann.write('Still there?');
+  check(
+    'Ben reads on after a new start',
+    (await ben.read(third, 4)).content?.body === 'Still there?',
+  );
+
+  const altered = { ...(await ann.write('altered')) };
+  altered.envelope = altered.envelope.with(-1, altered.envelope.at(-1) ^ 1);
+  check('an altered envelope is not read', (await ben.read(altered, 5)).type === 'unreadable');
+
+  check('the key in the browser is not given out', await isWrapped(ben.account));
+  await ben.core.erase();
+  check('after sign-out nothing opens', (await codeOf(() => ben.open())) === 'state_damaged');
+  await ann.core.close();
+  return { textBytes: first.envelope.length };
+}
+
+const isWrapped = (account) =>
+  new Promise((resolve, reject) => {
+    const opening = indexedDB.open('protected-core');
+    opening.onerror = () => reject(opening.error);
+    opening.onsuccess = () => {
+      const asked = opening.result.transaction('keys').objectStore('keys').get(account);
+      asked.onsuccess = () => {
+        opening.result.close();
+        const { wrap, wrapped } = asked.result;
+        crypto.subtle.exportKey('raw', wrap).then(
+          () => resolve(false),
+          () => resolve(wrapped.byteLength === 48),
+        );
+      };
+    };
+  });
+
+const report = await story().then(
+  (sizes) => ({ sizes }),
+  (error) => ({ error: `${error}\n${error?.stack ?? ''}` }),
+);
+await fetch('/', {
+  method: 'POST',
+  body: JSON.stringify({ passed, milliseconds: times, ...report }),
+});

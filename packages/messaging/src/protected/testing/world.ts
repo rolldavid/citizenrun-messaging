@@ -5,13 +5,12 @@ import type { Line } from '../client/rows.ts';
 import { memoryStore } from '../client/store-memory.ts';
 import type { DeviceStore } from '../client/store.ts';
 import type { OpenCore, ProtectedContent, Uuid } from '../types.ts';
-import { fakeCores } from './fake-core.ts';
+import { kit } from './kit.ts';
 import { Office } from './office.ts';
 
 // Devices, their clock and their server, all in memory. A device can be taken away at any moment, as a
 // system ends an application, and opened again from what it had stored by then.
 
-const START = 1_800_000_000;
 export const say = (body: string): ProtectedContent => ({ t: 'text', body, files: [] });
 
 /** Everything that was begun has ended, but for timers. */
@@ -21,22 +20,16 @@ export const settled = (): Promise<unknown> =>
   });
 
 export class World {
-  readonly office = new Office(START);
+  readonly office = new Office(kit().start());
   readonly openCore: OpenCore;
   readonly devices: Device[] = [];
   /** Errors nobody has thought of. A test that ends with one has failed. */
   readonly unforeseen: unknown[] = [];
   #timers: { at: number; work: () => void }[] = [];
   #ids = 0;
-  #seed = 7;
 
   constructor() {
-    this.openCore = fakeCores({
-      random: () => {
-        this.#seed = (this.#seed * 48_271) % 2_147_483_647;
-        return this.#seed / 2_147_483_647;
-      },
-    });
+    this.openCore = kit().cores();
   }
 
   newId(): Uuid {
