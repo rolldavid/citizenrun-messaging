@@ -3,7 +3,11 @@ import ExpoModulesCore
 /// Gives calls and answers on, and no key. Every answer is an object: a rejected promise would carry
 /// words of the system beside the code.
 public final class ProtectedCoreModule: Module {
+  /// The devices belong to this queue, and nothing on it waits for the system or for a person.
   private let queue = DispatchQueue(label: "protected-core", qos: .userInitiated)
+  /// Where the Keychain is waited for. It is another process, and it can hang.
+  private let waiting = DispatchQueue(label: "protected-core-waiting", qos: .userInitiated)
+  private let reach = Limited("protected-core-keys", seconds: 15)
   private var devices: [Int: (account: String, device: Device)] = [:]
   private var count = 0
 
@@ -47,7 +51,8 @@ public final class ProtectedCoreModule: Module {
     Task { @MainActor in
       do {
         guard let window = self.appContext?.utilities?.currentViewController()?.view.window else {
-          throw CodeError.internalError
+          // Before its first screen and after its last one the application has nobody to ask.
+          throw CodeError(code: "passkey_cancelled")
         }
         var (credential, output) = try await Passkey.ask(request, in: window)
         defer { output.resetBytes(in: 0..<output.count) }
@@ -66,18 +71,22 @@ public final class ProtectedCoreModule: Module {
       self.answer {
         var key: Data
         if isKept {
-          key = hasRecords ? try Keys.read(account) : try Keys.create(account)
+          key = try self.reach.run {
+            hasRecords ? try Keys.read(account) : try Keys.create(account)
+          }
         } else {
           guard !hasRecords else { throw CodeError(code: "keys_unavailable") }
           key = try Keys.fresh()
         }
         defer { key.resetBytes(in: 0..<key.count) }
-        let device = try Device(input: input, key: key)
-        self.count += 1
-        self.devices[self.count] = (account, device)
-        return ["handle": self.count, "answer": device.id]
+        return try self.queue.sync {
+          let device = try Device(input: input, key: key)
+          self.count += 1
+          self.devices[self.count] = (account, device)
+          return ["handle": self.count, "answer": device.id]
+        }
       }
-    }.runOnQueue(queue)
+    }.runOnQueue(waiting)
 
     AsyncFunction("call") { (handle: Int, name: String, input: String, promise: Promise) -> Void in
       self.call(handle, name, input) { promise.resolve($0) }
@@ -88,14 +97,15 @@ public final class ProtectedCoreModule: Module {
       return ["answer": ""]
     }.runOnQueue(queue)
 
+    // While the key is not erased the device stays open, so that it can be asked for again.
     AsyncFunction("erase") { (handle: Int) -> [String: Any] in
       self.answer {
-        let account = try self.find(handle).account
-        self.devices[handle] = nil
-        try Keys.delete(account)
+        let account = try self.queue.sync { try self.find(handle).account }
+        try self.reach.run { try Keys.delete(account) }
+        self.queue.sync { self.devices[handle] = nil }
         return ["answer": ""]
       }
-    }.runOnQueue(queue)
+    }.runOnQueue(waiting)
 
     AsyncFunction("storeDirectory") { () -> [String: Any] in
       self.answer { ["answer": try Store.directory().path] }

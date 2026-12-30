@@ -62,23 +62,150 @@ done
 echo "the emulator started after about $waited seconds"
 
 "$adb" install android/app/build/outputs/apk/release/app-release.apk
-"$adb" logcat -c
-"$adb" shell am start -W -n org.example.protectedcorecheck/.MainActivity
-result=
-tries=0
-while [ -z "$result" ] && [ "$tries" -lt 150 ]; do
-  sleep 2
-  tries=$((tries + 1))
-  result=$("$adb" logcat -d | grep -o 'protected-core-check: .*' | head -1 || true)
+app=org.example.protectedcorecheck
+silent=$PWD/silent
+mkdir -p "$silent"
+
+# Everything about an application that says nothing, before anything is done to it.
+look() {
+  echo "=== round $1, silent for $2 seconds"
+  "$adb" exec-out screencap -p > "$silent/round-$1-$2.png" || true
+  pid=$("$adb" shell pidof $app || true)
+  echo "--- the process: ${pid:-gone}"
+  "$adb" shell uptime || true
+  echo '--- its whole log'
+  [ -z "$pid" ] || "$adb" logcat -d --pid="$pid" | tail -150 || true
+  echo '--- what is resumed and has the focus'
+  "$adb" shell dumpsys activity activities \
+    | grep -E 'Resumed|mFocused|mSleeping|KeyguardShowing|mLastPaused' || true
+  "$adb" shell dumpsys window \
+    | grep -E 'mCurrentFocus|mFocusedApp|mFocusedWindow|KeyguardShowing|mAwake|mScreenOn' || true
+  "$adb" shell dumpsys power | grep -E 'mWakefulness=|mIsPowered|Display Power' || true
+  if [ -n "$pid" ]; then
+    echo '--- the threads'
+    "$adb" shell ps -T -p "$pid" -o TID,S,WCHAN:32,CMD || true
+    echo '--- the stacks of Java'
+    "$adb" shell kill -3 "$pid" || true
+    sleep 5
+    "$adb" shell 'cat "/data/anr/$(ls -t /data/anr | head -1)"' > "$silent/round-$1-$2-java.txt" || true
+    cat "$silent/round-$1-$2-java.txt"
+    echo '--- the stacks below Java'
+    "$adb" shell debuggerd -b "$pid" > "$silent/round-$1-$2-native.txt" || true
+    cat "$silent/round-$1-$2-native.txt"
+  fi
+  echo '--- the Keystore'
+  "$adb" shell 'debuggerd -b "$(pidof keystore2)"' | grep -vE '^$' | head -150 || true
+  "$adb" logcat -d > "$silent/round-$1-$2-log.txt" || true
+}
+
+# The window that has the screen. For a passkey the system opens one of its own, also when there is none,
+# and it waits for a person.
+on_top() {
+  "$adb" shell dumpsys activity activities | sed -n 's/.*topResumedActivity=.* u0 \([^ ]*\) .*/\1/p' | head -1
+}
+
+# The Android Keystore is a process of its own. Halted, it answers nobody.
+keystore() {
+  "$adb" shell "kill -$1 \$(pidof keystore2)"
+  halted=$2
+}
+
+# Does what a person does with that window, and in every round something else.
+# 1: the person closes it.
+# 2: it is taken away together with the application's own, which is what an update of its owner does, and
+#    the person comes back.
+# 3: the person closes it, and after the last one the Keystore answers nobody until the application has
+#    said so.
+# 4: what shows it ends by a fault.
+tend() {
+  if [ -n "$halted" ] && "$adb" logcat -d | grep -q 'protected-core-step: no keys'; then
+    keystore CONT ''
+    echo "round $1, the Keystore goes on"
+  fi
+  top=$(on_top || true)
+  case $top in
+    *[Cc]redential*Activity)
+      echo "round $1, a window waits: $top"
+      sleep 2
+      asked=$("$adb" logcat -d | grep -c 'protected-core-step: a passkey, asked' || true)
+      case $(($1 % 4)) in
+        1) "$adb" shell input keyevent KEYCODE_BACK ;;
+        2) "$adb" shell am force-stop "${top%%/*}" ;;
+        3)
+          if [ "$asked" -eq 2 ]; then
+            keystore STOP yes
+            echo "round $1, the Keystore is halted"
+          fi
+          "$adb" shell input keyevent KEYCODE_BACK
+          ;;
+        *)
+          shown_by=$("$adb" shell ps -A -o PID,NAME | awk 'tolower($2) ~ /credential/ { print $1 }')
+          # Without quotes: one number for each process.
+          "$adb" shell kill -9 $shown_by
+          ;;
+      esac
+      sleep 2
+      ;;
+    $app/*) ;;
+    *)
+      echo "round $1, in front is ${top:-nothing}: back to the application"
+      "$adb" shell am start -W -n $app/.MainActivity > /dev/null
+      ;;
+  esac
+}
+
+as_root() {
+  "$adb" root
+  sleep 3
+  "$adb" wait-for-device
+  booted=$(boot)
+}
+boot() { "$adb" shell cat /proc/sys/kernel/random/boot_id; }
+
+# On a busy machine adb loses the emulator now and then. That says nothing about the application, a system
+# that has begun anew does.
+reach() {
+  [ "$("$adb" get-state 2> /dev/null || true)" != device ] || return 0
+  echo "round $1, adb has lost the emulator"
+  timeout 120 "$adb" wait-for-device || return 1
+  if [ "$(boot)" = "$booted" ]; then
+    echo "round $1, it is back, and Android ran on"
+  else
+    echo "round $1, it is back, and Android has begun anew"
+    as_root
+  fi
+}
+
+as_root
+failed=0
+halted=
+round=1
+while [ "$round" -le "${ROUNDS:-4}" ]; do
+  reach "$round"
+  "$adb" shell am force-stop $app
+  "$adb" shell pm clear $app > /dev/null
+  "$adb" logcat -c
+  "$adb" shell am start -W -n $app/.MainActivity
+  started=$(date +%s)
+  result=
+  looked=
+  while [ -z "$result" ] && [ $(($(date +%s) - started)) -lt 200 ]; do
+    sleep 1
+    reach "$round" || break
+    result=$("$adb" logcat -d | grep -o 'protected-core-check: .*' | head -1 || true)
+    [ -n "$result" ] || tend "$round" || echo "round $round, the last step was not done"
+    if [ -z "$result" ] && [ -z "$looked" ] && [ $(($(date +%s) - started)) -ge 100 ]; then
+      look "$round" 100
+      looked=yes
+    fi
+  done
+  [ -z "$halted" ] || keystore CONT '' || true
+  echo "ROUND $round: ${result:-no result} (after $(($(date +%s) - started)) seconds)"
+  "$adb" logcat -d | grep -o 'protected-core-s.*' || true
+  case $result in
+    'protected-core-check: ok'*) ;;
+    *) failed=1 ;;
+  esac
+  round=$((round + 1))
 done
-echo "${result:-no result}"
-case $result in
-  'protected-core-check: ok'*) ;;
-  *)
-    "$adb" logcat -d '*:E' | tail -80
-    echo '--- what the application said, and whether it still runs'
-    "$adb" logcat -d | grep -E 'protected-core-|ReactNative|AndroidRuntime|SoLoader|ANR in' | tail -40 || true
-    "$adb" shell pidof org.example.protectedcorecheck || true
-    exit 1
-    ;;
-esac
+exit "$failed"
