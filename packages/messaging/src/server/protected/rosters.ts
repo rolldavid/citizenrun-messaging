@@ -204,12 +204,17 @@ export async function keepRoster(
  * Who has the group once its owner is gone, by the keys: whoever has been an admin longest, else whoever
  * has been a member longest, and of two with one number the smaller account. Nobody is passed over for a
  * suspension. The devices go by the same rule, so the room has to name the same person. Null while no
- * roster is known, or nobody in it is left: then the room alone decides. Call it with the group held.
+ * roster is known, or nobody in it is left: then the room alone decides. It holds the queue, so that no
+ * change alters the roster before the room has its new owner: call it with the room held.
  */
 export async function followerByKeys(
   tx: Tx,
   { roomId, ownerId }: { roomId: string; ownerId: string },
 ): Promise<Uuid | null> {
+  // index: chat_queues_room
+  await tx.execute<never>(
+    sql`select 1 from chat_queues where room_id = ${roomId}::uuid for no key update`,
+  );
   // index: chat_queues_room, chat_people_pkey, room_members_pkey, users_pkey
   const [next] = await tx.execute<{ id: string }>(
     sql`select said.account_id as id from chat_queues q

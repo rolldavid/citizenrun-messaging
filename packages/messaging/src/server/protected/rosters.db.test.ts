@@ -4,9 +4,9 @@ import { sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { Role, Uuid } from '../../protected/types.ts';
-import { DAY_MS, NOW, later, user } from '../store/testing/world.ts';
+import { DAY_MS, NOW, later, user, waiting } from '../store/testing/world.ts';
 import type { RosterPerson } from './host.ts';
-import { noteAccountMoved, noteRoomMoved, readPeople, readQueue } from './queues.ts';
+import { holdQueue, noteAccountMoved, noteRoomMoved, readPeople, readQueue } from './queues.ts';
 import { followerByKeys, hasGoodNumbers, keepRoster, takesRoster } from './rosters.ts';
 import {
   change,
@@ -273,6 +273,22 @@ it('gives the group to the longest member, and whoever was an admin in between s
   expect(await next()).toBe(cat.account);
   await leave(room, cat);
   expect(await next()).toBe(ben.account);
+});
+
+it('names who follows only once a change that is being stored has its end', async () => {
+  const [ann, ben, cat] = (await people(3)) as [Phone, Phone, Phone];
+  const { room, chat } = await group(db(), [ann, ben, cat]);
+  let next: Promise<string | null> | undefined;
+  await db().transaction(async (tx) => {
+    await holdQueue(tx, chat);
+    const roster = [as(ann, 'owner'), as(ben, 'member', 3), as(cat, 'admin', 2)];
+    await keepRoster(tx, chat, roster);
+    next = db().transaction((other) =>
+      followerByKeys(other, { roomId: room, ownerId: ann.account }),
+    );
+    await waiting(db());
+  });
+  expect(await next).toBe(cat.account);
 });
 
 describe('the roster of a new period', () => {
