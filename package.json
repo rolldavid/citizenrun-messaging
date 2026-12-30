@@ -20,6 +20,7 @@
     "check:release": "node scripts/check-release.ts",
     "compare:source": "node scripts/compare-source.ts",
     "pack:release": "node scripts/pack-release.ts",
+    "pack:preview": "node scripts/pack-preview.ts",
     "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm check:licenses && pnpm check:content && pnpm check:release"
   },
   "devDependencies": {
