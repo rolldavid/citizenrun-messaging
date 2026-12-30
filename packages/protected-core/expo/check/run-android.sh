@@ -81,9 +81,6 @@ look() {
   "$adb" shell dumpsys window \
     | grep -E 'mCurrentFocus|mFocusedApp|mFocusedWindow|KeyguardShowing|mAwake|mScreenOn' || true
   "$adb" shell dumpsys power | grep -E 'mWakefulness=|mIsPowered|Display Power' || true
-  "$adb" root > /dev/null || true
-  sleep 3
-  "$adb" wait-for-device
   if [ -n "$pid" ]; then
     echo '--- the threads'
     "$adb" shell ps -T -p "$pid" -o TID,S,WCHAN:32,CMD || true
@@ -101,9 +98,59 @@ look() {
   "$adb" logcat -d > "$silent/round-$1-$2-log.txt" || true
 }
 
+# The window that has the screen. For a passkey the system opens one of its own, also when there is none,
+# and it waits for a person.
+on_top() {
+  "$adb" shell dumpsys activity activities | sed -n 's/.*topResumedActivity=.* u0 \([^ ]*\) .*/\1/p' | head -1
+}
+
+# The Android Keystore is a process of its own. Halted, it answers nobody.
+keystore() {
+  "$adb" shell "kill -$1 \$(pidof keystore2)"
+  halted=$2
+}
+
+# Does what a person does with that window, and in every round something else.
+# 1: the person closes it.
+# 2: it is taken away together with the application's own, which is what an update of its owner does, and
+#    the person comes back.
+# 3: the person closes it, and the Keystore answers nobody until the application has said so.
+tend() {
+  if [ -n "$halted" ] && "$adb" logcat -d | grep -q 'protected-core-step: no keys'; then
+    keystore CONT ''
+    echo "round $1, the Keystore goes on"
+  fi
+  top=$(on_top || true)
+  case $top in
+    *[Cc]redential*Activity)
+      echo "round $1, a window waits: $top"
+      sleep 2
+      case $(($1 % 3)) in
+        1) "$adb" shell input keyevent KEYCODE_BACK ;;
+        2) "$adb" shell am force-stop "${top%%/*}" ;;
+        *)
+          keystore STOP yes
+          echo "round $1, the Keystore is halted"
+          "$adb" shell input keyevent KEYCODE_BACK
+          ;;
+      esac
+      sleep 2
+      ;;
+    $app/*) ;;
+    *)
+      echo "round $1, in front is ${top:-nothing}: back to the application"
+      "$adb" shell am start -W -n $app/.MainActivity > /dev/null
+      ;;
+  esac
+}
+
+"$adb" root
+sleep 3
+"$adb" wait-for-device
 failed=0
+halted=
 round=1
-while [ "$round" -le "${ROUNDS:-1}" ]; do
+while [ "$round" -le "${ROUNDS:-3}" ]; do
   "$adb" shell am force-stop $app
   "$adb" shell pm clear $app > /dev/null
   "$adb" logcat -c
@@ -114,11 +161,13 @@ while [ "$round" -le "${ROUNDS:-1}" ]; do
   while [ -z "$result" ] && [ $(($(date +%s) - started)) -lt 200 ]; do
     sleep 1
     result=$("$adb" logcat -d | grep -o 'protected-core-check: .*' | head -1 || true)
+    [ -n "$result" ] || tend "$round"
     if [ -z "$result" ] && [ -z "$looked" ] && [ $(($(date +%s) - started)) -ge 40 ]; then
       look "$round" 40
       looked=yes
     fi
   done
+  [ -z "$halted" ] || keystore CONT ''
   echo "ROUND $round: ${result:-no result} (after $(($(date +%s) - started)) seconds)"
   "$adb" logcat -d | grep -o 'protected-core-s.*' || true
   case $result in

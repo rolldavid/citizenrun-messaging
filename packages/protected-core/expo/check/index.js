@@ -39,16 +39,34 @@ async function askPasskey(core, handle) {
     );
   step('a wrong question');
   const wrong = await ask({ rpId: 'example.org' });
-  step('a passkey');
   expect(`a question without its parts: ${wrong.error}`, wrong.error === 'malformed');
   const options = { challenge: 'AQIDBAUGBwgJCgsMDQ4PEA', rpId: 'example.org' };
+  step('a passkey, asked');
   const none = await within(60, ask(options));
+  step('a passkey, answered');
   expect(
     `no passkey: ${JSON.stringify(none)}`,
     ['passkey_unsupported', 'passkey_cancelled'].includes(none.error) &&
       Object.keys(none).length === 1,
   );
   return none.error;
+}
+
+const pause = (seconds) =>
+  new Promise((resolve) => globalThis.setTimeout(resolve, seconds * 1_000));
+
+/** Keys that cannot be reached hold nobody for long, stop nothing else, and are there later. */
+async function openAt(core, open, what) {
+  for (let asked = 0; asked < 5; asked += 1) {
+    step(`${what}, asked`);
+    const given = await within(60, open());
+    if (given.error !== 'keys_unavailable') return answerOf(Promise.resolve(given), what);
+    step('no keys');
+    const { error } = await within(2, core.storeDirectory());
+    expect(`beside keys that cannot be reached: ${error}`, error === undefined);
+    await pause(5);
+  }
+  throw new Error(`${what}: keys_unavailable`);
 }
 
 async function run() {
@@ -65,7 +83,7 @@ async function run() {
   const open = (records, isKept = true) =>
     core.open(ANN, input(records), isKept, records.length > 0);
 
-  const first = await answerOf(open([]), 'open');
+  const first = await openAt(core, () => open([]), 'open');
   const start = Date.now();
   const begun = await answerOf(
     core.call(first.handle, 'begin', JSON.stringify({ now: NOW })),
@@ -78,7 +96,6 @@ async function run() {
   const wrong = await core.call(first.handle, 'begin', '{');
   expect('a code for what is refused', wrong.error === 'malformed' && !('answer' in wrong));
   const passkey = await askPasskey(core, first.handle);
-  step('a passkey, answered');
   await answerOf(core.close(first.handle), 'close');
   expect(
     'nothing after closing',
@@ -86,7 +103,7 @@ async function run() {
   );
 
   // The key is found again, and only this one opens the records.
-  const again = await answerOf(open(records), 'open again');
+  const again = await openAt(core, () => open(records), 'open again');
   expect('the same device', again.answer === first.answer);
   expect('no kept key', (await open(records, false)).error === 'keys_unavailable');
   await answerOf(core.erase(again.handle), 'erase');
@@ -100,19 +117,24 @@ async function run() {
   return `ok, begin took ${took} ms, without a passkey: ${passkey}`;
 }
 
+async function report() {
+  const text = await run().catch((error) => `failed, ${error.message}`);
+  globalThis.console.error(`protected-core-check: ${text}`);
+  // The simulator reaches the computer it runs on.
+  globalThis
+    .fetch('http://localhost:8099/', { method: 'POST', body: text })
+    .catch(() => undefined);
+  return text;
+}
+
+/** One check for each process: Android may end the screen and show a new one while it goes on. */
+let reported;
+
 function Check() {
   const [result, setResult] = useState('running');
   useEffect(() => {
-    run()
-      .catch((error) => `failed, ${error.message}`)
-      .then((text) => {
-        setResult(text);
-        globalThis.console.error(`protected-core-check: ${text}`);
-        // The simulator reaches the computer it runs on.
-        globalThis
-          .fetch('http://localhost:8099/', { method: 'POST', body: text })
-          .catch(() => undefined);
-      });
+    reported ??= report();
+    reported.then(setResult);
   }, []);
   return createElement(Text, { style: { marginTop: 100 } }, result);
 }
