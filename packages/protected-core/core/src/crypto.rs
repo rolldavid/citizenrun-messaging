@@ -17,13 +17,8 @@ const LABEL: &str = "ProtectedChat v1 ";
 
 pub type Key = Zeroizing<[u8; 32]>;
 
+#[derive(Default)]
 pub struct Crypto(pub OpenMlsRustCrypto);
-
-impl Default for Crypto {
-    fn default() -> Self {
-        Self(OpenMlsRustCrypto::default())
-    }
-}
 
 impl Crypto {
     pub fn random<const N: usize>(&self) -> Result<[u8; N]> {

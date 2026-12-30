@@ -1,0 +1,157 @@
+import { fromBase64Url, toBase64Url } from '../client/bytes.ts';
+import { PROTECTED_ERRORS, ProtectedError } from '../types.ts';
+import type {
+  Envelope,
+  LinkApproval,
+  Moved,
+  OpenCore,
+  Opened,
+  ProtectedCore,
+  ProtectedContent,
+  ProtectedErrorCode,
+  Uuid,
+} from '../types.ts';
+
+// The real core behind one door: the name of a call and its input as JSON. In a browser it stands in a
+// worker, on a phone in a native module. Keys never come through this door.
+
+export type CoreDoor = {
+  /** The key of the records is found or made on the other side. Answers with the id of the device. */
+  open: (input: string, keep: 'trusted' | 'session') => Promise<string>;
+  /** Fails with an error whose message is a code. */
+  call: (name: string, input: string) => Promise<string>;
+  close: () => Promise<void>;
+  erase: () => Promise<void>;
+};
+
+const CODES = new Set<string>(PROTECTED_ERRORS);
+const failure = (error: unknown): ProtectedError => {
+  const code = error instanceof Error ? error.message : '';
+  return new ProtectedError(CODES.has(code) ? (code as ProtectedErrorCode) : 'internal');
+};
+
+/** Bytes travel as `{ "$b": base64url }`. */
+const toText = (input: unknown): string =>
+  JSON.stringify(input, (_, value: unknown) =>
+    value instanceof Uint8Array ? { $b: toBase64Url(value) } : value,
+  );
+const fromText = (text: string): unknown =>
+  JSON.parse(text, (_, value: unknown) => {
+    if (typeof value !== 'object' || value === null || !('$b' in value)) return value;
+    const bytes = typeof value.$b === 'string' ? fromBase64Url(value.$b) : null;
+    if (bytes === null) throw new ProtectedError('internal');
+    return bytes;
+  });
+
+/** Texts come as they were written, in a string of their own: nothing in them is read as our form. */
+type OpenedAsText = Omit<Opened, 'item'> & {
+  item: Exclude<Opened['item'], { type: 'text' }> | { type: 'text'; content: string };
+};
+
+/** A core whose calls go through `connect`. Each opening gets a door of its own. */
+export function openBy(connect: () => CoreDoor): OpenCore {
+  return async ({ account, deviceClass, keep, records }) => {
+    const door = connect();
+    let device: Uuid;
+    try {
+      device = await door.open(toText({ account, deviceClass, records }), keep);
+    } catch (error) {
+      throw failure(error);
+    }
+
+    const ask = async <T>(name: string, input: object = {}): Promise<T> => {
+      try {
+        const { self, ...answer } = fromText(await door.call(name, toText(input))) as {
+          self: Uuid;
+        };
+        device = self;
+        return answer as T;
+      } catch (error) {
+        throw error instanceof ProtectedError ? error : failure(error);
+      }
+    };
+    const value = async <T>(name: string, input: object = {}): Promise<T> =>
+      (await ask<{ value: T }>(name, input)).value;
+    const notYet = <T>(): Promise<T> => Promise.reject(new ProtectedError('internal'));
+
+    const core: ProtectedCore = {
+      isFake: false,
+      get device() {
+        return { account, device, deviceClass };
+      },
+      begin: (now) => ask('begin', { now }),
+      close: () => door.close(),
+      erase: () => door.erase(),
+      lists: {
+        first: (now) => ask('lists.first', { now }),
+        reset: (now) => ask('lists.reset', { now }),
+        remove: (of, now) => ask('lists.remove', { device: of, now }),
+        replace: (now) => ask('lists.replace', { now }),
+        accepted: (entry) => ask('lists.accepted', { entry }),
+        learn: (input) => ask('lists.learn', input),
+        contact: (of, now) => value('lists.contact', { account: of, now }),
+        own: (now) => value('lists.own', { now }),
+      },
+      link: {
+        show: notYet,
+        read: notYet,
+        approve: () => notYet<LinkApproval>(),
+        finish: notYet,
+      },
+      packages: {
+        make: (count, withLastResort, now) => ask('packages.make', { count, withLastResort, now }),
+      },
+      chats: {
+        load: (chat, kept, now) => value('chats.load', { chat, records: kept, now }),
+        unload: async (chat) => {
+          await ask('chats.unload', { chat });
+        },
+        status: (chat, now) => value('chats.status', { chat, now }),
+        start: (input) => ask('chats.start', input),
+        started: (chat, now) => ask('chats.started', { chat, now }),
+        join: (input) => ask('chats.join', input),
+        acceptRequest: (chat, now) => ask('chats.acceptRequest', { chat, now }),
+        change: (input) => ask('chats.change', input),
+        absent: (chat, devices, now) => ask('chats.absent', { chat, devices, now }),
+        dropped: (chat) => ask('chats.dropped', { chat }),
+        seal: (input) => ask('chats.seal', { ...input, content: JSON.stringify(input.content) }),
+        unsent: (chat, message) => ask('chats.unsent', { chat, message }),
+        open: (envelope, now) => opened(envelope, now),
+        skip: (chat, toPlace, lostChange, now) =>
+          ask('chats.skip', { chat, toPlace, lostChange, now }),
+        askAgain: (chat, now) => ask('chats.askAgain', { chat, now }),
+        forget: (chat) => ask('chats.forget', { chat }),
+      },
+      numbers: { make: notYet, scan: notYet, confirm: notYet },
+      files: { seal: notYet, open: notYet },
+      recovery: {
+        state: notYet,
+        create: notYet,
+        check: notYet,
+        add: notYet,
+        restore: notYet,
+        read: notYet,
+        done: notYet,
+        remove: notYet,
+      },
+      log: {
+        lookup: (name, proof) => ask('log.lookup', { name, proof }),
+        own: (name, proof, now) => ask('log.own', { name, proof, now }),
+        unsettled: () => value('log.unsettled'),
+        settle: (state) => ask<Moved>('log.settle', { state }),
+        newest: () => value('log.newest'),
+      },
+      sealRecord: (kept) => value('sealRecord', { records: kept }),
+      openRecord: (kept) => value('openRecord', { records: kept }),
+      proveDevice: (input) => ask('proveDevice', input),
+    };
+    return core;
+
+    async function opened(envelope: Envelope, now: number): Promise<Opened> {
+      const { item, ...rest } = await ask<OpenedAsText>('chats.open', { envelope, now });
+      if (item.type !== 'text') return { ...rest, item };
+      const content = JSON.parse(item.content) as ProtectedContent;
+      return { ...rest, item: { ...item, content } as Opened['item'] };
+    }
+  };
+}

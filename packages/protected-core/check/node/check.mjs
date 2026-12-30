@@ -1,4 +1,4 @@
-// Runs the built checks against check/vectors.json. `node check/node/check.mjs` after check/build.sh.
+// Runs the built checks against check/vectors.json. `node check/node/check.mjs` after `sh build.sh check`.
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
@@ -21,6 +21,7 @@ assert.deepEqual(
 );
 assert.equal(two.devices[0].signatureKey, v.phoneKey);
 assert.equal(two.hash, checks.entryHash(entries[1]));
+assert.equal(two.newest.request, v.request);
 const three = checks.checkList(v.account, entries);
 assert.equal(three.newest.action, 'remove');
 assert.equal(three.devices.length, 1);

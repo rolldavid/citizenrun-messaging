@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { chatsOf } from '../../protected/client/chats.ts';
-import { START, WorldAt, say } from '../../protected/testing/world.ts';
+import { kit } from '../../protected/testing/kit.ts';
+import { WorldAt, say } from '../../protected/testing/world.ts';
 import type { Device } from '../../protected/testing/world.ts';
 import type { Uuid } from '../../protected/types.ts';
+import { checksOfTests } from './testing/checks.ts';
 import { Desk } from './testing/desk.ts';
 import { protectedDatabase } from './testing/world.ts';
 
@@ -14,7 +16,7 @@ let worlds = 0;
 const open: WorldAt<Desk>[] = [];
 function newWorld(): WorldAt<Desk> {
   worlds += 1;
-  const world = new WorldAt(new Desk(db(), START), worlds);
+  const world = new WorldAt(new Desk(db(), kit().start(), checksOfTests()), worlds);
   open.push(world);
   return world;
 }

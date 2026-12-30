@@ -351,9 +351,11 @@ export class Engine {
           : [{ chat, after: row.status.place }];
       });
       if (wanted.length === 0) return;
-      const given = await this.#post.arrived(wanted);
+      // The server takes so many in one request; the others come with the next.
+      const part = wanted.slice(0, PROTECTED_LIMITS.queuesPerRequest);
+      const given = await this.#post.arrived(part);
       const answered = new Set(given.chats.map(({ chat }) => chat));
-      for (const { chat } of wanted) if (!given.more && !answered.has(chat)) still.add(chat);
+      for (const { chat } of part) if (!given.more && !answered.has(chat)) still.add(chat);
       await this.#each(given.chats, async ({ chat, head, arrived }) => {
         this.#heads.set(chat, head);
         const before = this.#kept.chats.get(chat)?.status?.place;
@@ -570,6 +572,7 @@ export class Engine {
           content,
           files,
           state: 'sending',
+          contentHash: null,
           removeToken: null,
         },
         UNPLACED + number,
@@ -1296,11 +1299,15 @@ export class Engine {
   async tellFetched(): Promise<void> {
     const places = this.#toReport();
     if (places.length === 0) return;
-    await this.#post.fetched(places);
-    await this.#kept.move((move) => {
-      for (const { chat, place } of places) move.changeChat(chat, { reported: place });
-      return Promise.resolve();
-    });
+    const { queuesPerRequest } = PROTECTED_LIMITS;
+    for (let at = 0; at < places.length; at += queuesPerRequest) {
+      const part = places.slice(at, at + queuesPerRequest);
+      await this.#post.fetched(part);
+      await this.#kept.move((move) => {
+        for (const { chat, place } of part) move.changeChat(chat, { reported: place });
+        return Promise.resolve();
+      });
+    }
   }
 
   // The rest

@@ -2,6 +2,7 @@ import type {
   ChatBrief,
   ChatKind,
   DeviceRef,
+  Hash,
   HeldReason,
   OutgoingState,
   ProtectedContent,
@@ -87,6 +88,8 @@ export type TextRow = {
   /** Handles of its files, sealed for this device. */
   files: readonly Uint8Array[];
   state: 'read' | 'removed' | 'sending' | 'sent';
+  /** Over the words, the reply and the files; null until it was read from its place. */
+  contentHash: Hash | null;
   /** Of an own text: takes its bytes away from the server. */
   removeToken: Uint8Array | null;
 };

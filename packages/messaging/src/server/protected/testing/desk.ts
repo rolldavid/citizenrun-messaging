@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm';
 import { fromBase64Url, toBase64Url } from '../../../protected/client/bytes.ts';
 import { ServerRefusal } from '../../../protected/client/http-post.ts';
 import type { HttpPostHost, PostRequest } from '../../../protected/client/http-post.ts';
-import { fakeHash, fakeLogProof, readFake } from '../../../protected/testing/fake-core.ts';
+import { kit } from '../../../protected/testing/kit.ts';
 import { routeOf } from '../../../protected/testing/office.ts';
 import type { Fault, OfficeOfTests, SessionOfTests } from '../../../protected/testing/office.ts';
 import type {
@@ -20,7 +20,7 @@ import type {
 import type { Db, Tx } from '../../store/database.ts';
 import { directWrites } from '../../store/direct-writes.ts';
 import { deviceLists, readDeviceList, readDevices } from '../devices.ts';
-import type { ProtectedNote } from '../host.ts';
+import type { ProtectedHost, ProtectedNote, SignatureChecks } from '../host.ts';
 import { claimPackages, countPackages, keyPackages } from '../packages.ts';
 import { isInChat, readPeople, readQueue } from '../queues.ts';
 import type { Queue } from '../queues.ts';
@@ -38,17 +38,19 @@ import type { ActiveDevice } from '../sessions.ts';
 import { storePieces, treePieces } from '../trees.ts';
 import { ChatRaceError, ChatRefusedError, protectedWrites } from '../write.ts';
 import type { ChangeIn, ChatOf, InvitationIn, StartIn, TextIn, WriteRefusal } from '../write.ts';
-import { host } from './world.ts';
+import { host as testHost } from './world.ts';
 
 // The routes between the client's engine and the rules of the server, on a database of tests: what an
 // application does with a request, and no more. It loses requests and answers as a test wants it.
 
-const { addEntry, resetIdentity } = deviceLists(host);
-const { storePackages } = keyPackages(host);
-const { signInDevice } = deviceSignIns(host);
-const { namePieces } = treePieces(host);
-const { acceptConversation } = directWrites(host.store);
-const writes = protectedWrites(host);
+const { acceptConversation } = directWrites(testHost.store);
+const rulesOf = (host: ProtectedHost) => ({
+  ...deviceLists(host),
+  ...keyPackages(host),
+  ...deviceSignIns(host),
+  ...treePieces(host),
+  writes: protectedWrites(host),
+});
 
 const refuse = (status: number, code: string): never => {
   throw new ServerRefusal(status, code);
@@ -110,8 +112,12 @@ export class Desk implements OfficeOfTests {
   readonly #asked: { account: Uuid; route: string }[] = [];
   #underWay = 0;
 
-  constructor(db: Db, now: UnixSeconds) {
+  readonly #rules: ReturnType<typeof rulesOf>;
+
+  /** `checks`: of the core whose signatures come here. */
+  constructor(db: Db, now: UnixSeconds, checks: SignatureChecks = testHost.checks) {
     this.db = db;
+    this.#rules = rulesOf({ ...testHost, checks });
     this.now = now;
   }
 
@@ -221,7 +227,7 @@ export class Desk implements OfficeOfTests {
     if (!(await isInChat(this.db, chat, me.account))) refuse(404, 'not_found');
   }
   async #keepPieces(pieces: readonly string[]): Promise<void> {
-    const named = namePieces(pieces.map(bytesOf)) ?? refuse(409, 'too_large');
+    const named = this.#rules.namePieces(pieces.map(bytesOf)) ?? refuse(409, 'too_large');
     const input = {
       pieces: named.map((piece) => ({ ...piece, objectKey: null })),
       now: this.#date(),
@@ -236,23 +242,15 @@ export class Desk implements OfficeOfTests {
     const all = await readDeviceList(this.db, { accountId: account });
     const news = await readDeviceList(this.db, { accountId: account, known });
     if (all === null || news === null) return null;
-    // There is no log yet. This one says what the core of tests wants to hear.
-    const values = all.entries.map((entry, at) => ({
-      value: {
-        type: 'account' as const,
-        identity: all.identity,
-        number: at + 1,
-        listHash: fakeHash(JSON.stringify(readFake(entry))),
-      },
-      epoch: 1,
-    }));
-    const state = { epoch: 1, root: fakeHash('root 1') };
-    const proof = fakeLogProof({ type: 'account', account }, values, state, this.now);
+    // While there is no log a server has no proof. The core of tests wants one.
+    const prove = kit().proof;
+    const proof =
+      prove === null ? null : prove(account, kit().read(account, all.entries), this.now);
     return {
       account,
       identity: all.identity,
       entries: news.entries.map(toBase64Url),
-      proof: { ...proof, bytes: toBase64Url(proof.bytes) },
+      proof: proof === null ? null : { ...proof, bytes: toBase64Url(proof.bytes) },
       handleProof: null,
     };
   }
@@ -275,7 +273,7 @@ export class Desk implements OfficeOfTests {
   async #chatOf(me: SessionOfTests, person: Uuid | null): Promise<ChatOf> {
     if (person === null) return { kind: 'own' };
     const [found] = await this.db.execute<{ isSeen: boolean }>(
-      sql`select ${host.store.visibleTo(me.account, sql`u.id`)} as "isSeen"
+      sql`select ${testHost.store.visibleTo(me.account, sql`u.id`)} as "isSeen"
           from users u where u.id = ${person}::uuid`,
       'objects',
     );
@@ -321,7 +319,7 @@ export class Desk implements OfficeOfTests {
     },
     'POST /chat-devices/entries': async (me, { body }) => {
       const added = await this.db.transaction((tx) =>
-        addEntry(tx, {
+        this.#rules.addEntry(tx, {
           accountId: me.account,
           sessionId: me.session,
           entry: bytesOf(body.entry),
@@ -339,7 +337,7 @@ export class Desk implements OfficeOfTests {
         signedInAt: new Date((this.signedInAt ?? this.now) * 1_000),
         now: this.#date(),
       };
-      const done = await this.db.transaction((tx) => resetIdentity(tx, input));
+      const done = await this.db.transaction((tx) => this.#rules.resetIdentity(tx, input));
       return done.ok ? null : refuse(409, done.code);
     },
     'POST /chat-devices/proofs': async (me) => {
@@ -353,7 +351,7 @@ export class Desk implements OfficeOfTests {
     },
     'POST /chat-devices/proofs/answer': async (me, { body }) => {
       const signed = await this.db.transaction((tx) =>
-        signInDevice(tx, {
+        this.#rules.signInDevice(tx, {
           accountId: me.account,
           sessionId: me.session,
           device: body.device,
@@ -370,7 +368,7 @@ export class Desk implements OfficeOfTests {
         expiresAt: new Date(one.expiresAt * 1_000),
       }));
       const stored = await this.#as(me, (tx, device) =>
-        storePackages(tx, { device, packages, now: this.#date() }),
+        this.#rules.storePackages(tx, { device, packages, now: this.#date() }),
       );
       return stored.ok ? { left: stored.left } : refuse(400, stored.code);
     },
@@ -402,7 +400,13 @@ export class Desk implements OfficeOfTests {
       const start = startIn(body.start);
       const begun = await this.#begun(() =>
         this.#as(me, (tx, device) =>
-          writes.startChat(tx, { chat: body.chat, of, device, start, now: this.#date() }),
+          this.#rules.writes.startChat(tx, {
+            chat: body.chat,
+            of,
+            device,
+            start,
+            now: this.#date(),
+          }),
         ),
       );
       if (!begun.ok && begun.code === 'exists') return this.#queue(me, begun.queue);
@@ -434,7 +438,7 @@ export class Desk implements OfficeOfTests {
       const text = textIn(body);
       const stored = took(
         await this.#as(me, (tx, device) =>
-          writes.storeText(tx, { queueId: id, device, text, now: this.#date() }),
+          this.#rules.writes.storeText(tx, { queueId: id, device, text, now: this.#date() }),
         ),
       );
       return { place: stored.place, createdAt: stored.createdAt.toISOString() };
@@ -443,7 +447,7 @@ export class Desk implements OfficeOfTests {
       await this.#keepPieces(body.invitation?.pieces ?? []);
       const change = changeIn(body);
       const stored = await this.#as(me, (tx, device) =>
-        writes.storeChange(tx, { queueId: id, device, change, now: this.#date() }),
+        this.#rules.writes.storeChange(tx, { queueId: id, device, change, now: this.#date() }),
       );
       return { place: took(stored).place };
     },
@@ -452,7 +456,7 @@ export class Desk implements OfficeOfTests {
       const start = startIn(body);
       const begun = await this.#begun(() =>
         this.#as(me, (tx, device) =>
-          writes.startPeriod(tx, { queueId: id, device, start, now: this.#date() }),
+          this.#rules.writes.startPeriod(tx, { queueId: id, device, start, now: this.#date() }),
         ),
       );
       return this.#queue(me, took(begun).queue);
@@ -486,7 +490,7 @@ export class Desk implements OfficeOfTests {
       return null;
     },
     'POST /chat-queues/{id}/removals': async (me, { id, body }) => {
-      const tokenHash = fakeHash(bytesOf(body.token).join());
+      const tokenHash = kit().hashOf(bytesOf(body.token));
       await this.#as(me, (tx, device) =>
         removeText(tx, {
           accountId: me.account,

@@ -792,6 +792,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       replyTo: text.replyTo,
       content: text.content,
       files: text.files.map((handle) => toBytes(JSON.parse(handle))),
+      contentHash: fakeHash(JSON.stringify([text.content, text.replyTo, text.files])),
       missingBefore: isMine(text.from)
         ? 0
         : text.running - heard - 1 - text.void.filter(isVoid).length,

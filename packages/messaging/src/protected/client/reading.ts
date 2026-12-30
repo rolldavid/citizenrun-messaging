@@ -5,7 +5,6 @@ import type {
   Opened,
   OpenedChange,
   OpenedText,
-  ProtectedContent,
   ProtectedCore,
   UnixSeconds,
   Uuid,
@@ -51,13 +50,6 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
     readPlace: 0,
   };
 }
-
-/** Handles of files are sealed anew each time: of two texts with files nobody can say it. */
-const isSameText = (known: TextRow, content: ProtectedContent, text: OpenedText): boolean =>
-  known.files.length + text.files.length === 0 &&
-  known.replyTo === text.replyTo &&
-  known.content !== null &&
-  JSON.stringify(readContent(known.content, 0)) === JSON.stringify(content);
 
 /** Why reading stands still before a place. */
 export type Halt =
@@ -282,30 +274,40 @@ export class Reader {
       return;
     }
     const { key, row: known } = await move.textOf(chat, from.account, message);
+    const { contentHash } = text;
+    if (known?.place === place) {
+      // An own text whose place the server's answer has told already.
+      move.putText({ ...known, contentHash }, place);
+      return;
+    }
     if (known !== null && known.place !== null) {
       // The first one counts. The same again says nothing new; another text under its id is not passed
       // over in silence, or two people could be shown different texts without a trace.
-      if (!isSameText(known, content, text)) {
+      if (known.contentHash !== contentHash) {
         this.#note(move, { type: 'unreadable', chat, place, at });
       }
       return;
     }
     const isOwn = from.account === this.#core.device.account;
-    const row: TextRow = known ?? {
-      type: 'text',
-      key,
-      chat,
-      message,
-      from,
-      // Nobody writes from tomorrow to stand above all others.
-      time: Math.min(text.time, at),
-      place,
-      replyTo: text.replyTo,
-      content,
-      files: text.files,
-      state: isOwn ? 'sent' : 'read',
-      removeToken: null,
-    };
+    const row: TextRow =
+      known !== null
+        ? { ...known, contentHash }
+        : {
+            type: 'text',
+            key,
+            chat,
+            message,
+            from,
+            // Nobody writes from tomorrow to stand above all others.
+            time: Math.min(text.time, at),
+            place,
+            replyTo: text.replyTo,
+            content,
+            files: text.files,
+            state: isOwn ? 'sent' : 'read',
+            contentHash,
+            removeToken: null,
+          };
     this.placed(move, row, place);
     if (isOwn) return;
     move.changeChat(chat, { unread: (move.chat(chat)?.unread ?? 0) + 1 });

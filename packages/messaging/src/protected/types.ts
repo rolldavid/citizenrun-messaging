@@ -333,7 +333,10 @@ export type LearnInput = {
   account: Uuid;
   /** Every entry this device does not have yet, in order. Of a new identity, all. */
   entries: readonly Uint8Array[];
-  /** The account's newest list in the log. Null is allowed only for more devices of a known identity. */
+  /**
+   * The account's newest list in the log. Null is allowed for more devices of a known identity, and for
+   * everything while there is no log (`OpenInput.log` is null); a proof is refused then.
+   */
   proof: LogProof | null;
   /** With the first keys of a person: the handle on the screen and its entry. */
   handle: { handle: string; proof: LogProof } | null;
@@ -574,6 +577,11 @@ export type OpenedText = {
   content: ProtectedContent;
   /** Sealed for this device; `openFile` takes them. No key is in reach of the caller. */
   files: readonly Uint8Array[];
+  /**
+   * SHA-384 over the words, the reply and the files. The same text sealed again has the same one. It
+   * stays on the device and is never sent.
+   */
+  contentHash: Hash;
   /** Running numbers of this sender that never came. */
   missingBefore: number;
   /** The newest log state the sender has seen; compared already when this device knew that epoch. */

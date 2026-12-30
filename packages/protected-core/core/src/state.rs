@@ -1,0 +1,194 @@
+//! What a device keeps, and how it is sealed. The caller stores the records and cannot read them.
+
+use std::collections::{BTreeMap, HashMap};
+
+use openmls::prelude::tls_codec::{DeserializeBytes, Serialize as _};
+use openmls::prelude::OpenMlsProvider;
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::crypto::{Crypto, Key};
+use crate::error::{Error, Result};
+use crate::json::{Hex, Raw, Uid};
+use crate::text::LogState;
+use crate::wire::{Format, Id, Writer};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceState {
+    New,
+    Linking,
+    Waiting,
+    Active,
+    Removed,
+    Replaced,
+    StateOld,
+}
+
+/// A key pair as it stands in a record.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Keys {
+    public: Raw,
+    /// The pair in the library's own form.
+    pair: Raw,
+}
+impl Keys {
+    pub fn of(keys: &SignatureKeyPair) -> Result<Self> {
+        let pair = keys.tls_serialize_detached().map_err(|_| Error::Internal)?;
+        Ok(Self {
+            public: Raw(keys.public().to_vec()),
+            pair: Raw(pair),
+        })
+    }
+    pub fn pair(&self) -> Result<SignatureKeyPair> {
+        SignatureKeyPair::tls_deserialize_exact_bytes(&self.pair.0).map_err(|_| Error::StateDamaged)
+    }
+    pub fn public(&self) -> &[u8] {
+        &self.public.0
+    }
+}
+impl Drop for Keys {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.pair.0);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub device: Uid,
+    pub state: DeviceState,
+    pub keys: Keys,
+    /// Fresh keys for `replace`, or of a new identity, until the server has taken the entry.
+    pub next: Option<(Uid, Keys)>,
+    pub entries: Vec<Raw>,
+    pub states: Vec<LogState>,
+    pub unsettled: Vec<LogState>,
+    /// The newest entry of the own name and handle seen in the log.
+    pub own_seen: Option<u64>,
+    pub handle_seen: Option<u64>,
+    pub learned_at: Option<u64>,
+    /// Two logs were shown. It stays until the person has a new identity.
+    pub log_split: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ContactRecord {
+    pub entries: Vec<Raw>,
+    pub first_seen: u64,
+    pub identity_changed_at: Option<u64>,
+    pub compared: Option<Compared>,
+    pub fraud: bool,
+}
+#[derive(Serialize, Deserialize, Clone, Copy)]
+pub struct Compared {
+    pub at: u64,
+    pub identity: Hex<48>,
+}
+
+/// Seals the records of one device. Without the key they are waste.
+pub struct Sealer {
+    pub key: Key,
+    pub account: Id,
+}
+
+impl Sealer {
+    fn aad(&self, name: &str) -> Vec<u8> {
+        Writer::new(Format::Record)
+            .raw(&self.account)
+            .vec(name.as_bytes())
+            .done()
+    }
+    pub fn seal(&self, crypto: &Crypto, name: &str, plain: &[u8]) -> Result<Vec<u8>> {
+        crypto.seal(&self.key, plain, &self.aad(name))
+    }
+    pub fn open(&self, crypto: &Crypto, name: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        crypto
+            .open(&self.key, sealed, &self.aad(name))
+            .ok_or(Error::StateDamaged)
+    }
+    pub fn open_json<T: DeserializeOwned>(
+        &self,
+        crypto: &Crypto,
+        name: &str,
+        sealed: &[u8],
+    ) -> Result<T> {
+        serde_json::from_slice(&self.open(crypto, name, sealed)?).map_err(|_| Error::StateDamaged)
+    }
+}
+
+/// Values of the MLS library, and which of them changed since they were stored last.
+#[derive(Default)]
+pub struct Saved(pub HashMap<Vec<u8>, Vec<u8>>);
+
+impl Saved {
+    /// Puts back what was stored last.
+    pub fn restore(&self, provider: &OpenMlsRustCrypto) -> Result<()> {
+        let mut values = provider
+            .storage()
+            .values
+            .write()
+            .map_err(|_| Error::Internal)?;
+        *values = self.0.clone();
+        Ok(())
+    }
+
+    pub fn changes(
+        &mut self,
+        provider: &OpenMlsRustCrypto,
+        crypto: &Crypto,
+        sealer: &Sealer,
+        prefix: &str,
+        writes: &mut BTreeMap<String, Option<Vec<u8>>>,
+    ) -> Result<()> {
+        let values = provider
+            .storage()
+            .values
+            .read()
+            .map_err(|_| Error::Internal)?;
+        for (key, value) in values.iter() {
+            if self.0.get(key) != Some(value) {
+                let name = record_name(crypto, prefix, key)?;
+                let plain = Zeroizing::new(Writer::default().vec(key).vec(value).done());
+                writes.insert(name.clone(), Some(sealer.seal(crypto, &name, &plain)?));
+                self.0.insert(key.clone(), value.clone());
+            }
+        }
+        let gone: Vec<Vec<u8>> = self
+            .0
+            .keys()
+            .filter(|k| !values.contains_key(*k))
+            .cloned()
+            .collect();
+        for key in gone {
+            writes.insert(record_name(crypto, prefix, &key)?, None);
+            self.0.remove(&key);
+        }
+        Ok(())
+    }
+
+    pub fn read(
+        &mut self,
+        crypto: &Crypto,
+        sealer: &Sealer,
+        name: &str,
+        sealed: &[u8],
+    ) -> Result<()> {
+        let plain = sealer.open(crypto, name, sealed)?;
+        let mut r = crate::wire::Reader::plain(&plain);
+        let key = r.vec()?.to_vec();
+        let value = r.vec()?.to_vec();
+        r.end().map_err(|_| Error::StateDamaged)?;
+        self.0.insert(key, value);
+        Ok(())
+    }
+}
+
+fn record_name(crypto: &Crypto, prefix: &str, key: &[u8]) -> Result<String> {
+    Ok(format!(
+        "{prefix}{}",
+        crate::wire::hex(&crypto.hash(key)?[..16])
+    ))
+}

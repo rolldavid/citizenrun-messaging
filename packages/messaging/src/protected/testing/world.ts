@@ -5,14 +5,13 @@ import type { Line } from '../client/rows.ts';
 import { memoryStore } from '../client/store-memory.ts';
 import type { DeviceStore } from '../client/store.ts';
 import type { OpenCore, ProtectedContent, Uuid } from '../types.ts';
-import { fakeCores } from './fake-core.ts';
+import { kit } from './kit.ts';
 import { Office, messageIdAt } from './office.ts';
 import type { OfficeOfTests } from './office.ts';
 
 // Devices, their clock and their server, all in memory. A device can be taken away at any moment, as a
 // system ends an application, and opened again from what it had stored by then.
 
-export const START = 1_800_000_000;
 export const say = (body: string): ProtectedContent => ({ t: 'text', body, files: [] });
 
 /** Everything that was begun has ended, but for timers. */
@@ -35,13 +34,7 @@ export class WorldAt<O extends OfficeOfTests> {
   constructor(office: O, number = 0) {
     this.office = office;
     this.#number = number.toString(16).padStart(8, '0');
-    let seed = 7 + number * 1_009;
-    this.openCore = fakeCores({
-      random: () => {
-        seed = (seed * 48_271) % 2_147_483_647;
-        return seed / 2_147_483_647;
-      },
-    });
+    this.openCore = kit().cores(number);
   }
 
   newId(): Uuid {
@@ -102,7 +95,7 @@ export class WorldAt<O extends OfficeOfTests> {
 /** With the server in memory. */
 export class World extends WorldAt<Office> {
   constructor() {
-    super(new Office(START));
+    super(new Office(kit().start()));
   }
 }
 

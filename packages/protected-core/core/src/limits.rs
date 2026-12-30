@@ -13,9 +13,11 @@ pub const NEW_DEVICE_NOTICE: u64 = 7 * DAY;
 pub const LINK_SECONDS: u64 = 600;
 pub const PACKAGE_LASTS: u64 = 84 * DAY;
 pub const PACKAGES_AT_ONCE: usize = 100;
+pub const OWN_ENTRY_IN_LOG: u64 = 2 * DAY;
 pub const LOG_STATE_FRESH: u64 = 3 * DAY;
 pub const ARCHIVE_STALE: u64 = 14 * DAY;
-pub const FILES_PER_TEXT: usize = 20;
+pub const FILES_PER_TEXT: usize = 10;
+pub const DEVICE_NAME: usize = 60;
 pub const FILE_PIECE: usize = 64 * KB;
 pub const FILE_BYTES: u64 = 250 * 1024 * 1024;
 pub const DAY: u64 = 86_400;
@@ -47,3 +49,5 @@ pub mod max {
 pub const PADDING: usize = 256;
 /// Log states a device remembers, and those of others it has not checked yet.
 pub const LOG_STATES: usize = 200;
+/// Own texts whose place has not been read yet, and refused ones that might still arrive.
+pub const OUTBOX: usize = 200;

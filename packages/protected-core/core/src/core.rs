@@ -1,0 +1,1063 @@
+//! One device of one account: its keys, its lists and what it knows of other people.
+
+use std::collections::{BTreeMap, HashMap};
+
+use openmls::prelude::tls_codec::Serialize as _;
+use openmls::prelude::*;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use serde::{Deserialize, Serialize};
+
+use crate::binding::{Lists, EXTENSION, ROSTER_CHANGE};
+use crate::chats::Chat;
+use crate::crypto::{Crypto, Key};
+use crate::error::{Error, Result};
+use crate::json::{Hex, Raw, Uid};
+use crate::limits::*;
+use crate::lists::{self, Action, Class, Entry, List, Listed};
+use crate::log::{KeyLog, LogEntry, LogName, LogProof, LogValue, ProofType};
+use crate::names::{read_package, Name, SUITE};
+use crate::proof::DeviceProof;
+use crate::state::*;
+use crate::text::LogState;
+use crate::wire::{Hash, Id};
+
+pub type Writes = Vec<Write>;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Write {
+    pub key: String,
+    pub value: Option<Raw>,
+}
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Record {
+    pub key: String,
+    pub value: Raw,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceView {
+    pub device: Uid,
+    pub device_class: Class,
+    pub since: u64,
+    pub added_by: Uid,
+    pub is_new: bool,
+}
+#[derive(Debug, Serialize, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ListView {
+    pub account: Uid,
+    pub identity: Hex<48>,
+    pub number: u32,
+    pub hash: Hex<48>,
+    pub devices: Vec<DeviceView>,
+    pub has_recovery_key: bool,
+}
+#[derive(Debug, Serialize, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryView {
+    pub account: Uid,
+    pub identity: Hex<48>,
+    pub number: u32,
+    pub previous: Option<Hex<48>>,
+    pub hash: Hex<48>,
+    pub action: Action,
+    pub device: Uid,
+    pub device_class: Class,
+    pub by: Uid,
+    pub time: u64,
+}
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactState {
+    None,
+    FirstSeen,
+    Known,
+    Fraud,
+}
+#[derive(Debug, Serialize, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ComparedView {
+    pub at: u64,
+    pub still_true: bool,
+}
+#[derive(Debug, Serialize, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactView {
+    pub account: Uid,
+    pub state: ContactState,
+    pub list: Option<ListView>,
+    pub identity_changed_at: Option<u64>,
+    pub first_seen: Option<u64>,
+    pub compared: Option<ComparedView>,
+}
+
+pub struct SignedEntry {
+    pub entry: Vec<u8>,
+    pub view: EntryView,
+}
+pub struct Learned {
+    pub contact: ContactView,
+    pub news: Vec<EntryView>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandleProof {
+    pub handle: String,
+    pub proof: LogProof,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LearnInput {
+    pub account: Uid,
+    pub entries: Vec<Raw>,
+    pub proof: Option<LogProof>,
+    pub handle: Option<HandleProof>,
+    pub now: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnLog {
+    Fine,
+    NotThereYet,
+    ForeignEntry,
+}
+
+pub struct Contact {
+    pub record: ContactRecord,
+    pub list: List,
+}
+
+/// The lists a device goes by: its own and those of its contacts.
+pub struct Known {
+    pub account: Id,
+    pub own: Option<List>,
+    pub contacts: HashMap<Id, Contact>,
+}
+impl Lists for Known {
+    fn list(&self, account: &Id) -> Option<&List> {
+        if *account == self.account {
+            return self.own.as_ref();
+        }
+        self.contacts
+            .get(account)
+            .filter(|c| !c.record.fraud)
+            .map(|c| &c.list)
+    }
+}
+
+pub struct Core {
+    pub(crate) crypto: Crypto,
+    pub(crate) sealer: Sealer,
+    pub(crate) class: Class,
+    pub(crate) device: DeviceRecord,
+    pub(crate) known: Known,
+    pub(crate) chats: HashMap<Id, Chat>,
+    /// Private parts of the packages, until somebody has used one.
+    pub(crate) packages: OpenMlsRustCrypto,
+    pub(crate) packages_saved: Saved,
+    pub(crate) log: Option<Box<dyn KeyLog>>,
+    pub(crate) writes: BTreeMap<String, Option<Vec<u8>>>,
+    fresh: bool,
+}
+
+pub(crate) fn entry_view(entry: &Entry, hash: &Hash) -> EntryView {
+    EntryView {
+        account: Uid(entry.account),
+        identity: Hex(entry.identity.unwrap_or(*hash)),
+        number: entry.number,
+        previous: entry.previous.map(Hex),
+        hash: Hex(*hash),
+        action: entry.action,
+        device: Uid(entry.device),
+        device_class: entry.class,
+        by: Uid(entry.by),
+        time: entry.time,
+    }
+}
+
+impl Core {
+    /// `key` is that of the records. It comes out of the system's store, or is new for a session.
+    pub fn open(
+        account: Id,
+        class: Class,
+        key: Key,
+        records: Vec<Record>,
+        log: Option<Box<dyn KeyLog>>,
+    ) -> Result<Self> {
+        if class == Class::Recovery {
+            return Err(Error::Malformed);
+        }
+        let crypto = Crypto::default();
+        let sealer = Sealer { key, account };
+        let mut device: Option<DeviceRecord> = None;
+        let mut contacts = HashMap::new();
+        let mut packages_saved = Saved::default();
+        for Record { key, value } in &records {
+            let value = &value.0;
+            if key == "device" {
+                device = Some(sealer.open_json(&crypto, key, value)?);
+            } else if key.starts_with("package/") {
+                packages_saved.read(&crypto, &sealer, key, value)?;
+            } else if let Some(id) = key.strip_prefix("contact/") {
+                let id = crate::wire::id_from(id).map_err(|_| Error::StateDamaged)?;
+                let record: ContactRecord = sealer.open_json(&crypto, key, value)?;
+                let list =
+                    List::kept(&crypto, id, &record.entries).map_err(|_| Error::StateDamaged)?;
+                contacts.insert(id, Contact { record, list });
+            } else {
+                return Err(Error::StateDamaged);
+            }
+        }
+        // Records without the device they belong to are not a new device: something is missing.
+        if device.is_none() && !records.is_empty() {
+            return Err(Error::StateDamaged);
+        }
+        let fresh = device.is_none();
+        let device = match device {
+            Some(device) => device,
+            None => DeviceRecord {
+                device: Uid(crypto.id()?),
+                state: DeviceState::New,
+                keys: Keys::of(&crypto.new_keys()?)?,
+                next: None,
+                entries: Vec::new(),
+                states: Vec::new(),
+                unsettled: Vec::new(),
+                own_seen: None,
+                handle_seen: None,
+                learned_at: None,
+                log_split: false,
+            },
+        };
+        let own = if device.entries.is_empty() {
+            None
+        } else {
+            Some(List::kept(&crypto, account, &device.entries).map_err(|_| Error::StateDamaged)?)
+        };
+        let packages = OpenMlsRustCrypto::default();
+        packages_saved.restore(&packages)?;
+        Ok(Self {
+            crypto,
+            sealer,
+            class,
+            device,
+            known: Known {
+                account,
+                own,
+                contacts,
+            },
+            chats: HashMap::new(),
+            packages,
+            packages_saved,
+            log,
+            writes: BTreeMap::new(),
+            fresh,
+        })
+    }
+
+    /// What has to be stored after a call, before anything leaves the device.
+    pub fn take_writes(&mut self) -> Writes {
+        std::mem::take(&mut self.writes)
+            .into_iter()
+            .map(|(key, value)| Write {
+                key,
+                value: value.map(Raw),
+            })
+            .collect()
+    }
+
+    /// Of a call that was refused nothing is stored.
+    pub fn drop_writes(&mut self) {
+        self.writes.clear();
+    }
+
+    pub fn account(&self) -> Id {
+        self.known.account
+    }
+    pub fn name(&self) -> Name {
+        Name {
+            account: self.known.account,
+            device: self.device.device.0,
+        }
+    }
+    pub fn class(&self) -> Class {
+        self.class
+    }
+    pub fn state(&self) -> DeviceState {
+        self.device.state
+    }
+
+    pub(crate) fn save<T: Serialize>(&mut self, name: &str, value: &T) -> Result<()> {
+        let plain =
+            zeroize::Zeroizing::new(serde_json::to_vec(value).map_err(|_| Error::Internal)?);
+        let sealed = self.sealer.seal(&self.crypto, name, &plain)?;
+        self.writes.insert(name.to_owned(), Some(sealed));
+        Ok(())
+    }
+    pub(crate) fn save_device(&mut self) -> Result<()> {
+        let plain =
+            zeroize::Zeroizing::new(serde_json::to_vec(&self.device).map_err(|_| Error::Internal)?);
+        let sealed = self.sealer.seal(&self.crypto, "device", &plain)?;
+        self.writes.insert("device".to_owned(), Some(sealed));
+        Ok(())
+    }
+    fn save_contact(&mut self, account: &Id) -> Result<()> {
+        let Some(contact) = self.known.contacts.get(account) else {
+            return Ok(());
+        };
+        let record = contact.record.clone();
+        self.save(
+            &format!("contact/{}", crate::wire::id_text(account)),
+            &record,
+        )
+    }
+    pub(crate) fn save_packages(&mut self) -> Result<()> {
+        self.packages_saved.changes(
+            &self.packages,
+            &self.crypto,
+            &self.sealer,
+            "package/",
+            &mut self.writes,
+        )
+    }
+
+    pub fn begin(&mut self, now: u64) -> Result<(DeviceState, Option<ListView>)> {
+        if std::mem::take(&mut self.fresh) {
+            self.save_device()?;
+        }
+        Ok((self.device.state, self.own_list(now)))
+    }
+
+    pub(crate) fn must_be_active(&self) -> Result<()> {
+        match self.device.state {
+            DeviceState::Active => Ok(()),
+            DeviceState::StateOld => Err(Error::StateOld),
+            _ => Err(Error::DeviceNotActive),
+        }
+    }
+
+    pub(crate) fn own(&self) -> Result<&List> {
+        self.known.own.as_ref().ok_or(Error::DeviceNotActive)
+    }
+
+    // ------------------------------------------------------------------------------------- lists
+
+    pub(crate) fn view_list(&self, list: &List, now: u64) -> ListView {
+        let view = |d: &Listed| DeviceView {
+            device: Uid(d.device),
+            device_class: d.class,
+            since: d.since,
+            added_by: Uid(d.by),
+            is_new: is_new(d, now),
+        };
+        ListView {
+            account: Uid(list.account),
+            identity: Hex(list.identity),
+            number: list.number(),
+            hash: Hex(list.hash()),
+            devices: list.chatting().map(view).collect(),
+            has_recovery_key: list.devices.iter().any(|d| d.class == Class::Recovery),
+        }
+    }
+
+    pub fn own_list(&self, now: u64) -> Option<ListView> {
+        let list = self.known.own.as_ref()?;
+        Some(self.view_list(list, now))
+    }
+
+    pub(crate) fn list_view(&self, account: &Id, now: u64) -> Option<ListView> {
+        if *account == self.known.account {
+            return self.own_list(now);
+        }
+        let contact = self.known.contacts.get(account)?;
+        Some(self.view_list(&contact.list, now))
+    }
+
+    pub fn contact(&self, account: &Id, now: u64) -> ContactView {
+        let list = self.list_view(account, now);
+        let Some(contact) = self.known.contacts.get(account) else {
+            return ContactView {
+                account: Uid(*account),
+                state: if list.is_some() {
+                    ContactState::Known
+                } else {
+                    ContactState::None
+                },
+                list,
+                identity_changed_at: None,
+                first_seen: None,
+                compared: None,
+            };
+        };
+        let record = &contact.record;
+        ContactView {
+            account: Uid(*account),
+            state: if record.fraud {
+                ContactState::Fraud
+            } else if now.saturating_sub(record.first_seen) < DAY {
+                ContactState::FirstSeen
+            } else {
+                ContactState::Known
+            },
+            list,
+            identity_changed_at: record.identity_changed_at,
+            first_seen: Some(record.first_seen),
+            compared: record.compared.map(|c| ComparedView {
+                at: c.at,
+                still_true: !record.fraud && c.identity.0 == contact.list.identity,
+            }),
+        }
+    }
+
+    fn entry(&self, action: Action, device: Id, class: Class, key: &[u8], now: u64) -> Entry {
+        let list = self.known.own.as_ref().filter(|_| action != Action::First);
+        let by = if action == Action::First {
+            device
+        } else {
+            self.device.device.0
+        };
+        Entry {
+            account: self.known.account,
+            identity: list.map(|l| l.identity),
+            number: list.map_or(1, |l| l.number() + 1),
+            previous: list.map(List::hash),
+            action,
+            device,
+            class,
+            key: key.to_vec(),
+            by,
+            // The time never goes back, whatever this device's clock says.
+            time: list.map_or(now, |l| now.max(l.entries[l.entries.len() - 1].0.time)),
+            request: None,
+            contract: CONTRACT_VERSION,
+        }
+    }
+
+    /// Reads an entry this device made as everybody else will, before it goes out.
+    pub(crate) fn signed(&self, bytes: Vec<u8>) -> Result<SignedEntry> {
+        let (entry, first) = lists::claims(&bytes)?;
+        let list = if first {
+            List::begin(&self.crypto, self.known.account, &bytes)?
+        } else {
+            let mut list = self.own()?.clone();
+            list.next(&self.crypto, &bytes)?;
+            list
+        };
+        Ok(SignedEntry {
+            view: entry_view(&entry, &list.hash()),
+            entry: bytes,
+        })
+    }
+
+    pub(crate) fn sign_own(
+        &self,
+        action: Action,
+        device: Id,
+        class: Class,
+        key: &[u8],
+        comer: Option<(&[u8], Option<Id>)>,
+        now: u64,
+    ) -> Result<SignedEntry> {
+        let mut entry = self.entry(action, device, class, key, now);
+        entry.request = comer.and_then(|(_, request)| request);
+        let signature = comer.map(|(signature, _)| signature);
+        self.signed(entry.put(&self.crypto, &self.device.keys.pair()?, signature)?)
+    }
+
+    pub fn list_first(&mut self, now: u64) -> Result<SignedEntry> {
+        if self.known.own.is_some() {
+            return Err(Error::ListInvalid);
+        }
+        let keys = self.device.keys.pair()?;
+        let entry = self.entry(
+            Action::First,
+            self.device.device.0,
+            self.class,
+            keys.public(),
+            now,
+        );
+        self.signed(entry.sign(&self.crypto, &keys, None)?)
+    }
+
+    /// A new identity under fresh keys. It counts when `list_accepted` is called with the entry.
+    pub fn list_reset(&mut self, now: u64) -> Result<SignedEntry> {
+        let (id, keys) = (self.crypto.id()?, self.crypto.new_keys()?);
+        let entry = self.entry(Action::First, id, self.class, keys.public(), now);
+        let signed = self.signed(entry.sign(&self.crypto, &keys, None)?)?;
+        self.device.next = Some((Uid(id), Keys::of(&keys)?));
+        self.save_device()?;
+        Ok(signed)
+    }
+
+    pub fn list_remove(&mut self, device: Id, now: u64) -> Result<SignedEntry> {
+        self.must_be_active()?;
+        let list = self.own()?;
+        let place = |id: &Id| list.devices.iter().position(|d| &d.device == id);
+        let own = place(&self.device.device.0).ok_or(Error::DeviceNotActive)?;
+        let other = place(&device).ok_or(Error::ListInvalid)?;
+        if other < own && is_new(&list.devices[own], now) {
+            return Err(Error::ChangeRefused);
+        }
+        let Listed { class, key, .. } = list.devices[other].clone();
+        self.sign_own(Action::Remove, device, class, &key, None, now)
+    }
+
+    /// Fresh keys for this device, signed by the old ones. Allowed for one whose place is lost.
+    pub fn list_replace(&mut self, now: u64) -> Result<SignedEntry> {
+        if !matches!(
+            self.device.state,
+            DeviceState::Active | DeviceState::StateOld
+        ) {
+            return Err(Error::DeviceNotActive);
+        }
+        let (id, keys) = (self.crypto.id()?, self.crypto.new_keys()?);
+        let comer = lists::sign_comer(
+            &self.crypto,
+            &keys,
+            self.known.account,
+            id,
+            self.class,
+            None,
+        )?;
+        let signed = self.sign_own(
+            Action::Replace,
+            id,
+            self.class,
+            keys.public(),
+            Some((&comer, None)),
+            now,
+        )?;
+        self.device.next = Some((Uid(id), Keys::of(&keys)?));
+        self.save_device()?;
+        Ok(signed)
+    }
+
+    pub fn list_accepted(&mut self, entry: &[u8], now: u64) -> Result<ListView> {
+        let (claim, first) = lists::claims(entry)?;
+        let list = if first {
+            List::begin(&self.crypto, self.known.account, entry)?
+        } else {
+            let mut list = self.own()?.clone();
+            list.next(&self.crypto, entry)?;
+            list
+        };
+        let fresh = self
+            .device
+            .next
+            .as_ref()
+            .is_some_and(|(id, _)| id.0 == claim.device);
+        if first && !fresh && claim.device != self.device.device.0 {
+            return Err(Error::ListInvalid);
+        }
+        if fresh {
+            // Under new keys nothing of the old ones is left: no chat and no package.
+            let (id, keys) = self.device.next.take().ok_or(Error::Internal)?;
+            self.device.device = id;
+            self.device.keys = keys;
+            self.forget_keys()?;
+            self.device.state = if first {
+                DeviceState::Active
+            } else {
+                DeviceState::Waiting
+            };
+        } else if first {
+            self.device.state = DeviceState::Active;
+        }
+        if first {
+            self.device.entries.clear();
+            self.device.log_split = false;
+            self.device.own_seen = None;
+            self.writes.insert("recovery".to_owned(), None);
+        }
+        self.device.entries.push(Raw(entry.to_vec()));
+        self.set_own(list);
+        self.save_device()?;
+        self.own_list(now).ok_or(Error::Internal)
+    }
+
+    pub(crate) fn set_own(&mut self, list: List) {
+        let stands = list
+            .device(&self.device.device.0)
+            .is_some_and(|d| d.key == self.device.keys.public() && d.class == self.class);
+        if !stands && !matches!(self.device.state, DeviceState::New | DeviceState::Linking) {
+            self.device.state = DeviceState::Removed;
+        }
+        self.known.own = Some(list);
+    }
+
+    /// The caller deletes every record of the chats: their keys belong to a device that is gone.
+    fn forget_keys(&mut self) -> Result<()> {
+        self.chats.clear();
+        self.packages = OpenMlsRustCrypto::default();
+        self.save_packages()
+    }
+
+    fn checker(&self) -> Result<&dyn KeyLog> {
+        self.log.as_deref().ok_or(Error::LogProofInvalid)
+    }
+
+    /// The newest value of a name, out of either kind of proof.
+    fn newest_value(&self, name: &LogName, proof: &LogProof) -> Result<LogValue> {
+        let checker = self.checker()?;
+        match proof.kind {
+            ProofType::Lookup => Ok(checker.lookup(&proof.state, name, &proof.bytes.0)?.value),
+            ProofType::History => {
+                let history = checker.history(&proof.state, name, &proof.bytes.0, None)?;
+                Ok(history.entries.first().ok_or(Error::LogProofInvalid)?.value)
+            }
+        }
+    }
+
+    pub fn learn(&mut self, input: LearnInput) -> Result<Learned> {
+        let LearnInput {
+            account,
+            entries,
+            proof,
+            handle,
+            now,
+        } = input;
+        let account = account.0;
+        let mut states = Vec::new();
+        if let Some(HandleProof { handle, proof }) = &handle {
+            let value = self.newest_value(
+                &LogName::Handle {
+                    handle: handle.clone(),
+                },
+                proof,
+            )?;
+            if value
+                != (LogValue::Handle {
+                    account: Uid(account),
+                })
+            {
+                return Err(Error::LogProofInvalid);
+            }
+            states.push(proof.state);
+        }
+        let named = match &proof {
+            None => None,
+            Some(proof) => {
+                states.push(proof.state);
+                match self.newest_value(
+                    &LogName::Account {
+                        account: Uid(account),
+                    },
+                    proof,
+                )? {
+                    LogValue::Account {
+                        identity,
+                        number,
+                        list_hash,
+                    } => Some((identity.0, number, list_hash.0)),
+                    LogValue::Handle { .. } => return Err(Error::LogProofInvalid),
+                }
+            }
+        };
+        let before = self.known_entries(&account);
+        let mut list = before.as_ref().map(|(list, _)| list.clone());
+        let mut kept: Vec<Raw> = before.as_ref().map(|(_, e)| e.clone()).unwrap_or_default();
+        let mut news = Vec::new();
+        let mut changed = false;
+        let mut fraud = false;
+        for bytes in &entries {
+            let (claim, first) = lists::claims(&bytes.0)?;
+            let hash = lists::hash_of(&self.crypto, &bytes.0)?;
+            let identity = claim.identity.unwrap_or(hash);
+            match &mut list {
+                Some(list) if list.identity == identity => {
+                    if claim.number <= list.number() && claim.number > 0 {
+                        if list.entries[claim.number as usize - 1].1 == hash {
+                            continue;
+                        }
+                        // Another entry under a number that is taken. Only a true signature makes it a
+                        // proof; anybody can write a false one.
+                        let earlier = &kept[..claim.number as usize - 1];
+                        if earlier.is_empty() {
+                            return Err(Error::ListInvalid);
+                        }
+                        List::read(&self.crypto, account, earlier)?.next(&self.crypto, &bytes.0)?;
+                        fraud = true;
+                        break;
+                    }
+                    list.next(&self.crypto, &bytes.0)?;
+                    kept.push(bytes.clone());
+                }
+                current => {
+                    // The first keys of a person, or another identity. Only the log makes them count.
+                    // Before there is a log, the server's word has to do: comparing finds a false one.
+                    let is_named = match named {
+                        Some((named, _, _)) => named == identity,
+                        None => self.log.is_none(),
+                    };
+                    if !first || !is_named {
+                        return Err(if first {
+                            Error::LogProofInvalid
+                        } else {
+                            Error::ListInvalid
+                        });
+                    }
+                    changed = current.is_some();
+                    news.clear();
+                    kept = vec![bytes.clone()];
+                    *current = Some(List::begin(&self.crypto, account, &bytes.0)?);
+                }
+            }
+            news.push(entry_view(&claim, &hash));
+        }
+        let list = list.ok_or(Error::ListInvalid)?;
+        if let (Some((identity, number, hash)), false) = (named, fraud) {
+            if identity != list.identity {
+                return Err(Error::ListInvalid);
+            }
+            if number > list.number() {
+                return Err(Error::ListOlder);
+            }
+            if number == 0 || list.entries[number as usize - 1].1 != hash {
+                return Err(Error::ListFraud);
+            }
+        }
+        // Everything holds: from here on nothing is refused.
+        for state in states {
+            self.learn_state(state)?;
+            self.device.learned_at = Some(now);
+        }
+        if account == self.known.account {
+            return self.learn_own(list, kept, news, changed, now);
+        }
+        let old = self.known.contacts.remove(&account).map(|c| c.record);
+        let record = ContactRecord {
+            entries: kept,
+            first_seen: old
+                .as_ref()
+                .filter(|_| !changed)
+                .map_or(now, |o| o.first_seen),
+            identity_changed_at: if changed {
+                Some(now)
+            } else {
+                old.as_ref().and_then(|o| o.identity_changed_at)
+            },
+            compared: old.as_ref().and_then(|o| o.compared),
+            fraud: fraud || old.as_ref().is_some_and(|o| o.fraud && !changed),
+        };
+        self.known
+            .contacts
+            .insert(account, Contact { record, list });
+        self.save_contact(&account)?;
+        self.save_device()?;
+        Ok(Learned {
+            contact: self.contact(&account, now),
+            news,
+        })
+    }
+
+    fn known_entries(&self, account: &Id) -> Option<(List, Vec<Raw>)> {
+        if *account == self.known.account {
+            return self
+                .known
+                .own
+                .clone()
+                .map(|own| (own, self.device.entries.clone()));
+        }
+        self.known
+            .contacts
+            .get(account)
+            .map(|c| (c.list.clone(), c.record.entries.clone()))
+    }
+
+    fn learn_own(
+        &mut self,
+        list: List,
+        kept: Vec<Raw>,
+        news: Vec<EntryView>,
+        changed: bool,
+        now: u64,
+    ) -> Result<Learned> {
+        if self.known.own.is_none() {
+            // A device that is not on the list learns it by linking alone.
+            return Err(Error::DeviceNotActive);
+        }
+        self.device.entries = kept;
+        self.set_own(list);
+        if changed {
+            self.device.state = DeviceState::Replaced;
+        }
+        self.save_device()?;
+        Ok(Learned {
+            contact: self.contact(&self.known.account.clone(), now),
+            news,
+        })
+    }
+
+    // ----------------------------------------------------------------------------------- the log
+
+    fn split(&mut self) -> Result<()> {
+        self.device.log_split = true;
+        // This one is stored although the call is refused: the caller stores what `take_writes` has.
+        self.writes.clear();
+        self.save_device()?;
+        Err(Error::LogSplit)
+    }
+
+    fn learn_state(&mut self, state: LogState) -> Result<()> {
+        let other = |known: &&LogState| known.epoch == state.epoch && known.root != state.root;
+        if self.device.states.iter().find(other).is_some()
+            || self.device.unsettled.iter().find(other).is_some()
+        {
+            return self.split();
+        }
+        self.device.unsettled.retain(|s| s.epoch != state.epoch);
+        if !self.device.states.contains(&state) {
+            self.device.states.push(state);
+            self.device.states.sort_by_key(|s| s.epoch);
+            if self.device.states.len() > LOG_STATES {
+                self.device.states.remove(0);
+            }
+        }
+        Ok(())
+    }
+
+    /// A state that somebody named in a text. Whether it is true is not known yet.
+    pub(crate) fn hear_state(&mut self, state: LogState) -> Result<()> {
+        if let Some(known) = self.device.states.iter().find(|s| s.epoch == state.epoch) {
+            if known.root != state.root {
+                return self.split();
+            }
+            return Ok(());
+        }
+        if self
+            .device
+            .unsettled
+            .iter()
+            .any(|s| s.epoch == state.epoch && s.root != state.root)
+        {
+            return self.split();
+        }
+        let known = self.device.unsettled.contains(&state);
+        if !known && self.device.unsettled.len() < LOG_STATES {
+            self.device.unsettled.push(state);
+        }
+        Ok(())
+    }
+
+    pub fn log_lookup(&mut self, name: &LogName, proof: &LogProof) -> Result<LogValue> {
+        let value = self.newest_value(name, proof)?;
+        self.learn_state(proof.state)?;
+        self.save_device()?;
+        Ok(value)
+    }
+
+    pub fn log_own(
+        &mut self,
+        name: &LogName,
+        proof: &LogProof,
+        now: u64,
+    ) -> Result<(OwnLog, Vec<LogEntry>)> {
+        let is_account =
+            matches!(name, LogName::Account { account } if account.0 == self.known.account);
+        if proof.kind != ProofType::History
+            || (matches!(name, LogName::Account { .. }) && !is_account)
+        {
+            return Err(Error::LogProofInvalid);
+        }
+        let seen = if is_account {
+            self.device.own_seen
+        } else {
+            self.device.handle_seen
+        };
+        let history = self
+            .checker()?
+            .history(&proof.state, name, &proof.bytes.0, seen)?;
+        self.learn_state(proof.state)?;
+        let own = self.own()?;
+        // Entries of an identity that was replaced are not foreign: the person did that. They are told
+        // apart by the state of the device, which is `replaced` where it did not.
+        let mine = |value: &LogValue| match value {
+            LogValue::Handle { account } => account.0 == self.known.account,
+            LogValue::Account {
+                identity,
+                number,
+                list_hash,
+            } => {
+                identity.0 != own.identity
+                    || own
+                        .entries
+                        .get((*number as usize).wrapping_sub(1))
+                        .is_some_and(|e| e.1 == list_hash.0)
+            }
+        };
+        let newest = history.entries.first().ok_or(Error::LogProofInvalid)?.value;
+        let current =
+            matches!(newest, LogValue::Account { identity, .. } if identity.0 != own.identity);
+        let result = if !history.entries.iter().all(|e| mine(&e.value))
+            || (is_account && current && seen.is_some())
+        {
+            OwnLog::ForeignEntry
+        } else if is_account
+            && now.saturating_sub(own.entries[own.entries.len() - 1].0.time) >= OWN_ENTRY_IN_LOG
+            && !matches!(newest, LogValue::Account { list_hash, .. } if list_hash.0 == own.hash())
+        {
+            OwnLog::NotThereYet
+        } else {
+            OwnLog::Fine
+        };
+        if is_account {
+            self.device.own_seen = Some(history.newest);
+        } else {
+            self.device.handle_seen = Some(history.newest);
+        }
+        self.device.learned_at = Some(now);
+        self.save_device()?;
+        Ok((result, history.entries))
+    }
+
+    pub fn log_unsettled(&self) -> &[LogState] {
+        &self.device.unsettled
+    }
+    pub fn log_settle(&mut self, state: LogState) -> Result<()> {
+        self.learn_state(state)?;
+        self.save_device()
+    }
+    pub fn log_newest(&self) -> Option<LogState> {
+        self.device.states.last().copied()
+    }
+
+    // ---------------------------------------------------------------------------- packages
+
+    pub(crate) fn capabilities() -> Capabilities {
+        Capabilities::new(
+            None,
+            Some(&[SUITE]),
+            Some(&[ExtensionType::Unknown(EXTENSION), ExtensionType::LastResort]),
+            Some(&[ProposalType::Custom(ROSTER_CHANGE)]),
+            Some(&[CredentialType::Basic]),
+        )
+    }
+
+    pub(crate) fn credential(&self) -> CredentialWithKey {
+        CredentialWithKey {
+            credential: self.name().credential(),
+            signature_key: self.device.keys.public().into(),
+        }
+    }
+
+    pub(crate) fn package(&mut self, last_resort: bool, now: u64) -> Result<Vec<u8>> {
+        let keys = self.device.keys.pair()?;
+        let mut builder = KeyPackage::builder()
+            .leaf_node_capabilities(Self::capabilities())
+            // An hour back, for a clock that is a little ahead.
+            .key_package_lifetime(Lifetime::init(
+                now.saturating_sub(3_600),
+                now + PACKAGE_LASTS,
+            ));
+        if last_resort {
+            builder = builder.mark_as_last_resort();
+        }
+        let bundle = builder
+            .build(
+                SUITE,
+                &self.packages,
+                &keys.signer(self.packages.crypto()),
+                self.credential(),
+            )
+            .map_err(|_| Error::Internal)?;
+        MlsMessageOut::from(bundle.key_package().clone())
+            .tls_serialize_detached()
+            .map_err(|_| Error::Internal)
+    }
+
+    pub fn packages(
+        &mut self,
+        count: usize,
+        last_resort: bool,
+        now: u64,
+    ) -> Result<Vec<(Vec<u8>, bool, u64)>> {
+        if count > PACKAGES_AT_ONCE {
+            return Err(Error::Malformed);
+        }
+        if !matches!(
+            self.device.state,
+            DeviceState::Active | DeviceState::Waiting
+        ) {
+            return Err(Error::DeviceNotActive);
+        }
+        let mut out = Vec::new();
+        for at in 0..count + usize::from(last_resort) {
+            out.push((
+                self.package(at == count, now)?,
+                at == count,
+                now + PACKAGE_LASTS,
+            ));
+        }
+        self.save_packages()?;
+        Ok(out)
+    }
+
+    /// For a device that still has its keys and signs in again.
+    pub fn prove(&self, value: &[u8], account: Id, session: Id) -> Result<Vec<u8>> {
+        if account != self.known.account || self.known.own.is_none() {
+            return Err(Error::NotAMember);
+        }
+        let value = value.try_into().map_err(|_| Error::Malformed)?;
+        let proof = DeviceProof {
+            value,
+            name: self.name(),
+            session,
+        };
+        proof.sign(&self.crypto, &self.device.keys.pair()?)
+    }
+
+    /// Who a package is of, when that device is on its person's list with that key.
+    pub(crate) fn known_package(&self, bytes: &[u8]) -> Result<(KeyPackage, Name)> {
+        let (package, name) = read_package(&self.crypto, bytes)?;
+        let list = self.known.list(&name.account).ok_or(Error::ListOlder)?;
+        let listed = list.device(&name.device).ok_or(Error::ChangeRefused)?;
+        let key = package.leaf_node().signature_key().as_slice();
+        if listed.key != key || listed.class == Class::Recovery {
+            return Err(Error::ChangeRefused);
+        }
+        Ok((package, name))
+    }
+
+    // ---------------------------------------------------------------------------- client's records
+
+    pub fn seal_records(&self, records: Vec<Record>) -> Result<Vec<Record>> {
+        records
+            .into_iter()
+            .map(|Record { key, value }| {
+                app_name(&key)?;
+                let sealed = self.sealer.seal(&self.crypto, &key, &value.0)?;
+                Ok(Record {
+                    key,
+                    value: Raw(sealed),
+                })
+            })
+            .collect()
+    }
+
+    pub fn open_records(&self, records: Vec<Record>) -> Result<Vec<Record>> {
+        records
+            .into_iter()
+            .map(|Record { key, value }| {
+                app_name(&key)?;
+                let plain = self.sealer.open(&self.crypto, &key, &value.0)?;
+                Ok(Record {
+                    key,
+                    value: Raw(plain.to_vec()),
+                })
+            })
+            .collect()
+    }
+}
+
+fn app_name(key: &str) -> Result<()> {
+    if key.starts_with("app/") {
+        Ok(())
+    } else {
+        Err(Error::Malformed)
+    }
+}
+
+fn is_new(device: &Listed, now: u64) -> bool {
+    device.by != device.device && now.saturating_sub(device.since) < NEW_DEVICE_NOTICE
+}
