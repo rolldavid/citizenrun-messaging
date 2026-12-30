@@ -6,6 +6,7 @@ import type {
   Moved,
   OpenCore,
   Opened,
+  OpenedPage,
   ProtectedCore,
   ProtectedContent,
   ProtectedErrorCode,
@@ -47,6 +48,12 @@ const fromText = (text: string): unknown =>
 type OpenedAsText = Omit<Opened, 'item'> & {
   item: Exclude<Opened['item'], { type: 'text' }> | { type: 'text'; content: string };
 };
+
+function readable(item: OpenedAsText['item']): Opened['item'] {
+  if (item.type !== 'text') return item;
+  const content = JSON.parse(item.content) as ProtectedContent;
+  return { ...item, content } as Opened['item'];
+}
 
 /** A core whose calls go through `connect`. Each opening gets a door of its own. */
 export function openBy(connect: () => CoreDoor): OpenCore {
@@ -130,6 +137,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         seal: (input) => ask('chats.seal', { ...input, content: JSON.stringify(input.content) }),
         unsent: (chat, message) => ask('chats.unsent', { chat, message }),
         open: (envelope, now) => opened(envelope, now),
+        openPage: (envelopes, now) => openedPage(envelopes, now),
         skip: (chat, toPlace, lostChange, now) =>
           ask('chats.skip', { chat, toPlace, lostChange, now }),
         askAgain: (chat, now) => ask('chats.askAgain', { chat, now }),
@@ -199,9 +207,12 @@ export function openBy(connect: () => CoreDoor): OpenCore {
 
     async function opened(envelope: Envelope, now: number): Promise<Opened> {
       const { item, ...rest } = await ask<OpenedAsText>('chats.open', { envelope, now });
-      if (item.type !== 'text') return { ...rest, item };
-      const content = JSON.parse(item.content) as ProtectedContent;
-      return { ...rest, item: { ...item, content } as Opened['item'] };
+      return { ...rest, item: readable(item) };
+    }
+    async function openedPage(envelopes: readonly Envelope[], now: number): Promise<OpenedPage> {
+      type AsText = Omit<OpenedPage, 'items'> & { items: OpenedAsText['item'][] };
+      const { items, ...rest } = await ask<AsText>('chats.openPage', { envelopes, now });
+      return { ...rest, items: items.map(readable) };
     }
   };
 }
