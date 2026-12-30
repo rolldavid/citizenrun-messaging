@@ -207,9 +207,10 @@ export class Office implements OfficeOfTests {
   devicesOf(account: Uuid): Uuid[] {
     let devices: Uuid[] = [];
     for (const { view } of this.#viewsOf(account)) {
-      const { action, device, by, deviceClass } = view;
+      const { action, device, by, gone, deviceClass } = view;
       if (action === 'first') devices = [];
       if (action === 'replace') devices = devices.filter((one) => one !== by);
+      if (action === 'recovery_replace') devices = devices.filter((one) => one !== gone);
       if (action === 'remove') devices = devices.filter((one) => one !== device);
       else if (deviceClass !== 'recovery') devices.push(device);
     }

@@ -27,6 +27,8 @@ export type CheckedList = {
     device: Uuid;
     deviceClass: DeviceClass;
     by: Uuid;
+    /** Whose place was taken: for `recovery_replace` alone. */
+    gone: Uuid | null;
     time: number;
     /** The pairing it answers. */
     request: Uuid | null;

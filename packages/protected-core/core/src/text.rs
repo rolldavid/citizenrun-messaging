@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Error, Result};
 use crate::json::{Hex, Uid};
@@ -9,7 +10,7 @@ use crate::limits::{max, DEVICE_NAME, FILES_PER_TEXT, GROUP_PEOPLE};
 use crate::wire::{Format, Hash, Id, Reader, Writer};
 
 /// The key of one encrypted file. It stands only inside a text and in the sealed handle of a device.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct FileKey {
     pub key: [u8; 32],
     pub nonce: [u8; 7],
@@ -258,6 +259,7 @@ pub enum Meaning {
     Plain,
     Leave,
     Summary,
+    Archive,
     /// What a device may write before the others have told it everything.
     Newcomer,
 }
@@ -292,6 +294,7 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
         Content::OwnHistory { .. } if files != 1 => return Err(Error::Malformed),
         Content::Leave => Meaning::Leave,
         Content::OwnSummary { .. } => Meaning::Summary,
+        Content::OwnArchive { .. } => Meaning::Archive,
         Content::OwnPackages { count, .. } if *count != files => return Err(Error::Malformed),
         Content::OwnPackages { .. } | Content::OwnHistoryWanted { .. } => Meaning::Newcomer,
         Content::OwnDevice { name, .. } if name.chars().count() > DEVICE_NAME => {

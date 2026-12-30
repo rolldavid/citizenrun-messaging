@@ -30,6 +30,7 @@ fn main() {
         time: TIME,
         request: None,
         contract: 1,
+        gone: None,
     };
     let first = entry(None, Action::First, phone, Class::Ios, &keys)
         .sign(&c, &keys, None)

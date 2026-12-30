@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::json::{Raw, Uid};
 use crate::lists::claims;
 use crate::log::{LogName, LogProof};
+use crate::recovery::PasskeySecret;
 use crate::text::LogState;
 
 fn read<T: DeserializeOwned>(input: Value) -> Result<T> {
@@ -295,6 +296,74 @@ impl Core {
                 let of: OfAccount = read(input)?;
                 compared(self.compare(&of.account.0, None, of.now)?)
             }
+            "files.seal" => {
+                let (stream, bytes) = self.file_seal(read::<FileSize>(input)?.plain_bytes)?;
+                Ok(json!({ "value": { "stream": stream, "sealedBytes": bytes } }))
+            }
+            "files.open" => {
+                let (stream, bytes) = self.file_open(&read::<FileHandle>(input)?.handle.0)?;
+                Ok(json!({ "value": { "stream": stream, "plainBytes": bytes } }))
+            }
+            "files.piece" => {
+                let of: FilePiece = read(input)?;
+                Ok(json!({ "value": answer(Raw(self.file_piece(of.stream, &of.piece.0)?))? }))
+            }
+            "files.sealed" => {
+                let handle = self.file_sealed(read::<FileStream>(input)?.stream)?;
+                Ok(json!({ "value": answer(Raw(handle))? }))
+            }
+            "files.opened" => {
+                self.file_opened(read::<FileStream>(input)?.stream)?;
+                Ok(Value::Object(Map::new()))
+            }
+            "files.cancel" => {
+                self.file_cancel(read::<FileStream>(input)?.stream);
+                Ok(Value::Object(Map::new()))
+            }
+            "recovery.state" => {
+                Ok(json!({ "value": answer(self.recovery_state(read::<Now>(input)?.now)?)? }))
+            }
+            "recovery.create" => {
+                let of: WithPasskey = read(input)?;
+                let made = self.recovery_create(&of.secret, of.now.ok_or(Error::Malformed)?)?;
+                Ok(json!({
+                    "entry": answer(Raw(made.entry))?,
+                    "key": answer(Raw(made.key))?,
+                    "sealed": answer(Raw(made.sealed))?,
+                    "credential": made.credential,
+                }))
+            }
+            "recovery.check" => {
+                let of: WithPasskey = read(input)?;
+                Ok(json!({ "opens": self.recovery_check(&of.secret, &of.sealed()?.0)? }))
+            }
+            "recovery.add" => {
+                let of: Lines = read(input)?;
+                let bytes = self.recovery_add(&of.lines, of.number, of.now)?;
+                Ok(json!({ "number": of.number, "bytes": answer(Raw(bytes))? }))
+            }
+            "recovery.restore" => {
+                let mut of: WithPasskey = read(input)?;
+                let (sealed, entries) = (of.sealed()?.clone(), std::mem::take(&mut of.entries));
+                let now = of.now.ok_or(Error::Malformed)?;
+                let entry = self.recovery_restore(
+                    &of.secret,
+                    entries,
+                    &sealed.0,
+                    of.gone.map(|g| g.0),
+                    now,
+                )?;
+                Ok(json!({ "entry": answer(Raw(entry))? }))
+            }
+            "recovery.read" => {
+                let lines = self.recovery_read(&read::<ArchiveBytes>(input)?.bytes.0)?;
+                Ok(json!({ "lines": lines }))
+            }
+            "recovery.done" => {
+                self.recovery_done()?;
+                Ok(Value::Object(Map::new()))
+            }
+            "recovery.remove" => signed_entry(self.recovery_remove(read::<Now>(input)?.now)?),
             "log.lookup" => {
                 let of: OfLog = read(input)?;
                 Ok(json!({ "value": answer(self.log_lookup(&of.name, &of.proof)?)? }))
@@ -325,6 +394,50 @@ impl Core {
             _ => Err(Error::Internal),
         }
     }
+}
+
+#[derive(Deserialize)]
+struct WithPasskey {
+    secret: PasskeySecret,
+    sealed: Option<Raw>,
+    #[serde(default)]
+    entries: Vec<Raw>,
+    gone: Option<Uid>,
+    now: Option<u64>,
+}
+impl WithPasskey {
+    fn sealed(&self) -> Result<&Raw> {
+        self.sealed.as_ref().ok_or(Error::Malformed)
+    }
+}
+#[derive(Deserialize)]
+struct Lines {
+    /// As one text, so that nothing in them is read as a form of ours.
+    lines: String,
+    number: u32,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct ArchiveBytes {
+    bytes: Raw,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileSize {
+    plain_bytes: u64,
+}
+#[derive(Deserialize)]
+struct FileHandle {
+    handle: Raw,
+}
+#[derive(Deserialize)]
+struct FilePiece {
+    stream: u32,
+    piece: Raw,
+}
+#[derive(Deserialize)]
+struct FileStream {
+    stream: u32,
 }
 
 fn signed_entry(signed: crate::core::SignedEntry) -> Result<Value> {

@@ -65,6 +65,8 @@ pub struct EntryView {
     pub device: Uid,
     pub device_class: Class,
     pub by: Uid,
+    /// Whose place was taken with the recovery key.
+    pub gone: Option<Uid>,
     pub time: u64,
 }
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +168,8 @@ pub struct Core {
     pub(crate) log: Option<Box<dyn KeyLog>>,
     pub(crate) writes: BTreeMap<String, Option<Vec<u8>>>,
     pub(crate) requests: crate::link::Requests,
+    pub(crate) files: crate::files::Files,
+    pub(crate) recovery: Option<crate::recovery::RecoveryRecord>,
     fresh: bool,
 }
 
@@ -180,6 +184,7 @@ pub(crate) fn entry_view(entry: &Entry, hash: &Hash) -> EntryView {
         device: Uid(entry.device),
         device_class: entry.class,
         by: Uid(entry.by),
+        gone: entry.gone.map(Uid),
         time: entry.time,
     }
 }
@@ -201,10 +206,13 @@ impl Core {
         let mut device: Option<DeviceRecord> = None;
         let mut contacts = HashMap::new();
         let mut packages_saved = Saved::default();
+        let mut recovery = None;
         for Record { key, value } in &records {
             let value = &value.0;
             if key == "device" {
                 device = Some(sealer.open_json(&crypto, key, value)?);
+            } else if key == "recovery" {
+                recovery = Some(sealer.open_json(&crypto, key, value)?);
             } else if key.starts_with("package/") {
                 packages_saved.read(&crypto, &sealer, key, value)?;
             } else if let Some(id) = key.strip_prefix("contact/") {
@@ -274,6 +282,8 @@ impl Core {
             log,
             writes: BTreeMap::new(),
             requests: Default::default(),
+            files: Default::default(),
+            recovery,
             fresh,
         })
     }
@@ -464,6 +474,7 @@ impl Core {
             time: list.map_or(now, |l| now.max(l.entries[l.entries.len() - 1].0.time)),
             request: None,
             contract: CONTRACT_VERSION,
+            gone: None,
         }
     }
 
@@ -567,6 +578,10 @@ impl Core {
     }
 
     pub fn list_accepted(&mut self, entry: &[u8], now: u64) -> Result<ListView> {
+        // Said twice, as after an answer that was lost.
+        if self.device.next.is_none() && self.device.entries.last().is_some_and(|e| e.0 == entry) {
+            return self.own_list(now).ok_or(Error::Internal);
+        }
         let (claim, first) = lists::claims(entry)?;
         let list = if first {
             List::begin(&self.crypto, self.known.account, entry)?
@@ -601,8 +616,8 @@ impl Core {
             self.device.entries.clear();
             self.device.log_split = false;
             self.device.own_seen = None;
-            self.writes.insert("recovery".to_owned(), None);
         }
+        self.recovery_follow(claim.action);
         self.device.entries.push(Raw(entry.to_vec()));
         self.set_own(list);
         self.save_device()?;

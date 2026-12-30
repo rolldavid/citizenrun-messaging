@@ -28,7 +28,7 @@ macro_rules! coded {
 pub(crate) use coded;
 
 coded!(Class { Ios = 1, Android = 2, Web = 3, Recovery = 4, });
-coded!(Action { First = 1, Add = 2, Remove = 3, Replace = 4, RecoveryAdd = 5, RecoveryRemove = 6, });
+coded!(Action { First = 1, Add = 2, Remove = 3, Replace = 4, RecoveryAdd = 5, RecoveryRemove = 6, RecoveryReplace = 7, });
 
 impl Action {
     pub fn brings(self) -> bool {
@@ -51,11 +51,13 @@ pub struct Entry {
     pub time: u64,
     pub request: Option<Id>,
     pub contract: u16,
+    /// The device whose place is taken. Only `RecoveryReplace` has it.
+    pub gone: Option<Id>,
 }
 
 impl Entry {
     fn content(&self) -> Vec<u8> {
-        Writer::new(Format::ListEntry)
+        let content = Writer::new(Format::ListEntry)
             .raw(&self.account)
             .opt(self.identity.as_ref().map(|h| h.as_slice()))
             .u32(self.number)
@@ -67,13 +69,16 @@ impl Entry {
             .raw(&self.by)
             .u64(self.time)
             .opt(self.request.as_ref().map(|r| r.as_slice()))
-            .u16(self.contract)
-            .done()
+            .u16(self.contract);
+        match self.gone {
+            Some(gone) => content.raw(&gone).done(),
+            None => content.done(),
+        }
     }
 
     fn read_content(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(Format::ListEntry, bytes, max::LIST_ENTRY)?;
-        let entry = Self {
+        let mut entry = Self {
             account: r.array()?,
             identity: r.opt(Reader::array)?,
             number: r.u32()?,
@@ -86,7 +91,11 @@ impl Entry {
             time: r.u64()?,
             request: r.opt(Reader::array)?,
             contract: r.u16()?,
+            gone: None,
         };
+        if entry.action == Action::RecoveryReplace {
+            entry.gone = Some(r.array()?);
+        }
         r.end()?;
         Ok(entry)
     }
@@ -222,6 +231,10 @@ impl List {
         self.devices.iter().filter(|d| d.class != Class::Recovery)
     }
 
+    pub fn is_full(&self) -> bool {
+        self.chatting().count() >= DEVICES_PER_ACCOUNT
+    }
+
     /// Reads the first entry of an account.
     pub fn begin(crypto: &Crypto, account: Id, bytes: &[u8]) -> Result<Self> {
         let signed = Signed::read(bytes)?;
@@ -270,7 +283,8 @@ impl List {
         if !shape {
             return Err(Error::ListInvalid);
         }
-        // The recovery key brings a device back and takes itself out. It does nothing else.
+        // The recovery key brings a device back and takes itself out. In a full list the one that comes
+        // back takes the place of another. It does nothing else.
         let recovery = by.class == Class::Recovery;
         let known = self.device(&entry.device);
         let used = self
@@ -289,6 +303,14 @@ impl List {
                     && !recovery
                     && entry.class == Class::Recovery
                     && !self.devices.iter().any(|d| d.class == Class::Recovery)
+            }
+            Action::RecoveryReplace => {
+                let goes = entry.gone.and_then(|gone| self.device(&gone));
+                recovery
+                    && !used
+                    && entry.class != Class::Recovery
+                    && goes.is_some_and(|d| d.class != Class::Recovery)
+                    && self.is_full()
             }
             Action::RecoveryRemove => {
                 known.is_some_and(|d| d.class == Class::Recovery && d.key == entry.key)
@@ -320,6 +342,10 @@ impl List {
             Action::Remove | Action::RecoveryRemove => devices.retain(|d| d.device != entry.device),
             Action::Replace => {
                 devices.retain(|d| d.device != entry.by);
+                devices.push(listed(&entry));
+            }
+            Action::RecoveryReplace => {
+                devices.retain(|d| Some(d.device) != entry.gone);
                 devices.push(listed(&entry));
             }
             _ => devices.push(listed(&entry)),
@@ -382,6 +408,10 @@ impl List {
                 }
                 Action::Replace => {
                     devices.retain(|d| d.device != entry.by);
+                    devices.push(listed(entry));
+                }
+                Action::RecoveryReplace => {
+                    devices.retain(|d| Some(d.device) != entry.gone);
                     devices.push(listed(entry));
                 }
                 _ => devices.push(listed(entry)),

@@ -16,6 +16,10 @@ serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 base64ct.workspace = true
+# Files in pieces. The cipher and the hash are those the provider uses, in its versions.
+aead-stream = { version = "=0.6.0", default-features = false, features = ["alloc"] }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+sha2 = { version = "=0.11.3", default-features = false }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 openmls = { workspace = true, features = ["js"] }

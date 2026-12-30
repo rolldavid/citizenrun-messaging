@@ -246,6 +246,9 @@ export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSe
     if (newest.action === 'replace') {
       await removeDevices(tx, { which: sql`id = ${newest.by}::uuid`, keep: sessionId, now });
     }
+    if (newest.action === 'recovery_replace') {
+      await removeDevices(tx, { which: sql`id = ${newest.gone}::uuid`, keep: null, now });
+    }
     if (newest.deviceClass !== 'recovery' && newest.action !== 'remove') {
       const comer = letIn?.sessionId ?? sessionId;
       if (!(await insertDevice(tx, { accountId, newest, sessionId: comer, now }))) {
