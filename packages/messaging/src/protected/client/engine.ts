@@ -758,16 +758,22 @@ export class Engine {
   // Changes
 
   /** Brings the group to the lists of its people, or gives it new keys. */
-  async #change({ chat, needed }: ChatStatus): Promise<'went'> {
+  async #change({ chat, needed, absent }: ChatStatus): Promise<'went'> {
     const adding = needed?.add.slice(0, PROTECTED_LIMITS.addPerChange) ?? [];
     const remove = needed?.remove ?? [];
     const add = adding.length === 0 ? [] : await this.#post.packages(chat, adding);
-    if (add.length === 0 && adding.length > 0 && remove.length === 0) {
-      throw new Waits('keys_missing', adding[0]?.account ?? null);
-    }
+    const missing = adding.filter(({ device }) => !add.some((one) => one.device === device));
     await this.#kept.move(async (move) => {
       await this.#kept.open(chat);
       const now = this.#host.now();
+      if (missing.length > 0) {
+        // Texts go on without them. They are taken in once they have left a package.
+        const { status } = move.took(
+          await this.#core.chats.absent(chat, [...absent, ...missing], now),
+        );
+        move.changeChat(chat, { status });
+        if (add.length === 0 && remove.length === 0) return;
+      }
       const { prepared } = move.took(
         await this.#core.chats.change({ chat, add, remove, roster: [], now }),
       );
@@ -786,8 +792,7 @@ export class Engine {
       ({ place } = await this.#post.change(chat, prepared, lists));
     } catch (error) {
       if (!(error instanceof PostError)) throw error;
-      const isRenewal = prepared.invitation === null && prepared.removed.length === 0;
-      if (isRenewal && error.code === 'later') {
+      if (prepared.isRenewal && error.code === 'later') {
         // Enough others had their turn today. Nobody has to know, and no text waits for it.
         const { renewalPutOffSeconds } = CLIENT_PACE;
         this.#noRenewalBefore.set(chat, this.#host.now() + renewalPutOffSeconds);
@@ -1092,6 +1097,10 @@ export class Engine {
       if (error instanceof PostError) {
         const isDevice = error.code === 'state_old' || error.code === 'device_gone';
         this.#setState(isDevice ? 'device' : 'offline');
+        if (error.code === 'device_gone' && this.#failures === 0) {
+          this.#devices.doubt();
+          this.#retryLater(null);
+        }
         if (!isDevice) this.#retryLater(error.afterSeconds);
       } else if (error instanceof StoreError) {
         this.#setState('full');

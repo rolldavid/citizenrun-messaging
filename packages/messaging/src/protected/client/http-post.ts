@@ -45,6 +45,8 @@ export type HttpPostHost = {
   download: (url: string) => Promise<Uint8Array>;
   /** The application's own way to accept a request. */
   accept: (conversation: Uuid | null, chat: Uuid) => Promise<void>;
+  /** This device, as the core names it. */
+  device: () => DeviceRef;
   now: () => UnixSeconds;
 };
 
@@ -58,6 +60,7 @@ const CODES: Readonly<Record<string, PostErrorCode>> = {
   list_changed: 'read_first',
   state_old: 'state_old',
   device_not_active: 'device_gone',
+  proof_invalid: 'device_gone',
   protected_paused: 'later',
   too_many_changes: 'later',
 };
@@ -225,7 +228,7 @@ export function httpPost(host: HttpPostHost): Post {
 
     text: (chat, text) => send('POST /chat-queues/{id}/texts', { id: chat, body: textOf(text) }),
     async change(chat, prepared, lists) {
-      const { period, epoch, change, removed, sendNumber } = prepared;
+      const { period, epoch, change, removed, sendNumber, isRenewal } = prepared;
       const invitation = await invite(prepared.invitation);
       const body = {
         period,
@@ -235,6 +238,7 @@ export function httpPost(host: HttpPostHost): Post {
         removed,
         sendNumber,
         lists,
+        isRenewal,
       };
       return send('POST /chat-queues/{id}/changes', { id: chat, body });
     },
@@ -262,8 +266,8 @@ export function httpPost(host: HttpPostHost): Post {
       const query: Record<string, number> = since === 0 ? {} : { known: since };
       const answer = await send('GET /chat-queues/{id}/people', { id: chat, query });
       if (answer === null) return null;
-      const people = answer.people.flatMap(({ account, role, listNumber }) =>
-        role === 'invited' || listNumber === null ? [] : [{ account, number: listNumber }],
+      const people = answer.people.flatMap(({ account, role, listNumber, absent, isClosed }) =>
+        role === 'invited' ? [] : [{ account, number: listNumber, absent, isClosed }],
       );
       return { lists: answer.lists, people };
     },
@@ -274,10 +278,9 @@ export function httpPost(host: HttpPostHost): Post {
         known: number,
       }));
       const { lists } = await send('POST /chat-identities', { body: { people, handles: false } });
-      return lists.map(({ account, entries, confirmation, proof }) => ({
+      return lists.map(({ account, entries, proof }) => ({
         account,
         entries: entries.map(bytesOf),
-        confirmation: confirmation === null ? null : bytesOf(confirmation),
         proof: proofOf(proof),
         handle: null,
       }));
@@ -297,17 +300,20 @@ export function httpPost(host: HttpPostHost): Post {
     },
 
     async ownDevices() {
-      const { entries, packagesLeft } = await send('GET /chat-devices', {});
-      return { entries: entries.map(bytesOf), packagesLeft };
+      const { entries, packagesLeft, devices } = await send('GET /chat-devices', {});
+      const isTied = devices.some(({ isThis }) => isThis);
+      return { entries: entries.map(bytesOf), packagesLeft, isTied };
     },
     async entry(entry, expected) {
       const body = { entry: toBase64Url(entry), expected, device: null };
       await send('POST /chat-devices/entries', { body });
     },
-    async confirm(confirmation) {
-      await send('POST /chat-devices/confirm', {
-        body: { confirmation: toBase64Url(confirmation) },
-      });
+    async tie(prove) {
+      const { value, session } = await send('POST /chat-devices/proofs', { body: null });
+      const { account, device } = host.device();
+      const { signature } = await prove({ value: bytesOf(value), account, session });
+      const body = { device, value, signature: toBase64Url(signature) };
+      await send('POST /chat-devices/proofs/answer', { body });
     },
     async givePackages(packages) {
       await send('POST /chat-devices/packages', {

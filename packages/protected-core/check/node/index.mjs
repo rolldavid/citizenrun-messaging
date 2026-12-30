@@ -34,12 +34,10 @@ const all = (entries) => {
 
 export const checkList = (account, entries) =>
   run(() => JSON.parse(built.checkList(account, all(entries))));
-export const checkConfirmation = (account, entries, confirmation, now) =>
-  run(() => built.checkConfirmation(account, all(entries), confirmation, now) ?? null);
-export const checkAct = (key, act, signature) =>
+export const checkProof = (device, session, value, signature) =>
   run(() => {
-    const { act: name, chat, challenge, count, bodyHash } = act;
-    built.checkAct(key, name, chat ?? undefined, challenge, count, bodyHash, signature);
+    const { account, device: id, signatureKey } = device;
+    built.checkProof(account, id, signatureKey, session, value, signature);
   });
 export const checkPackage = (device, bytes) =>
   run(() => built.checkPackage(device.account, device.device, device.signatureKey, bytes));

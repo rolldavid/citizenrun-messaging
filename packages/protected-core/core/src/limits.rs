@@ -3,10 +3,11 @@
 
 pub const CONTRACT_VERSION: u16 = 1;
 pub const DEVICES_PER_ACCOUNT: usize = 5;
-pub const GROUP_PEOPLE: usize = 32;
-pub const GROUP_DEVICES: usize = 160;
-pub const ADD_PER_CHANGE: usize = 40;
-pub const CONFIRMATION_LASTS: u64 = 35 * DAY;
+pub const GROUP_PEOPLE: usize = 1_000;
+pub const GROUP_DEVICES: usize = 3_000;
+pub const ADD_PER_CHANGE: usize = 100;
+pub const RENEW_ON_ENTERING: usize = 32;
+pub const RENEWALS_PER_DAY: u64 = 8;
 pub const RENEW_AFTER: u64 = 14 * DAY;
 pub const NEW_DEVICE_NOTICE: u64 = 7 * DAY;
 pub const LINK_SECONDS: u64 = 600;
@@ -25,19 +26,19 @@ const KB: usize = 1024;
 pub mod max {
     use super::KB;
     pub const LIST_ENTRY: usize = 16 * KB;
-    pub const CONFIRMATION: usize = 6 * KB;
-    pub const PACKAGE: usize = 20 * KB;
+    pub const PACKAGE: usize = 12 * KB;
     pub const TEXT: usize = 32 * KB;
-    pub const CHANGE: usize = 1024 * KB;
-    pub const WELCOME: usize = 512 * KB;
-    pub const TREE: usize = 3 * 1024 * KB;
+    pub const CHANGE: usize = 8 * 1024 * KB;
+    pub const WELCOME: usize = 16 * KB;
+    pub const WELCOME_SECRETS: usize = 4 * KB;
+    pub const ROSTER: usize = 96 * KB;
+    pub const TREE_PIECE: usize = 512 * KB;
+    pub const TREE: usize = 24 * 1024 * KB;
     pub const LINK_CODE: usize = 256;
-    pub const LINK_OFFER: usize = 32 * KB;
-    pub const LINK_ANSWER: usize = 16 * KB;
+    pub const LINK_OFFER: usize = 16 * KB;
+    pub const LINK_ANSWER: usize = 4 * KB;
     pub const COMPARE_CODE: usize = 256;
     pub const LOG_PROOF: usize = 256 * KB;
-    pub const ARCHIVE_HEAD: usize = 8 * KB;
-    pub const ARCHIVE_INDEX: usize = KB;
     pub const ARCHIVE_PIECE: usize = 1024 * KB;
     pub const BODY: usize = 16 * KB;
 }
@@ -46,5 +47,3 @@ pub mod max {
 pub const PADDING: usize = 256;
 /// Log states a device remembers, and those of others it has not checked yet.
 pub const LOG_STATES: usize = 200;
-/// Message ids a chat remembers, to know a repeated one.
-pub const SEEN: usize = 2_000;

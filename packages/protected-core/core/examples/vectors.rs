@@ -1,13 +1,13 @@
-//! Prints a list, a confirmation, an act and a package that hold, as JSON, for checks elsewhere. The
+//! Prints a list, a proof of a device and a package that hold, as JSON, for checks elsewhere. The
 //! private keys are thrown away.
 
 use openmls::prelude::tls_codec::Serialize;
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
-use protected_core::acts::Act;
 use protected_core::crypto::Crypto;
-use protected_core::lists::{confirm, Action, Class, Entry, List};
+use protected_core::lists::{Action, Class, Entry, List};
 use protected_core::names::{Name, SUITE};
+use protected_core::proof::DeviceProof;
 use protected_core::wire::{hex, id_text};
 
 const TIME: u64 = 1_800_000_000;
@@ -39,17 +39,16 @@ fn main() {
         .sign(&c, &keys, Some(&other))
         .unwrap();
     list.next(&c, &add).unwrap();
-    let confirmation = confirm(&c, &other, &list, tablet, TIME).unwrap();
     let remove = entry(Some(&list), Action::Remove, tablet, Class::Web, &other)
         .sign(&c, &keys, None)
         .unwrap();
-    let body = r#"{"place":1}"#;
-    let act = Act {
-        act: Act::code("fetched").unwrap(),
-        chat: Some(account),
-        challenge: [7; 32],
-        count: 1,
-        body: c.hash(body.as_bytes()).unwrap(),
+    let proof = DeviceProof {
+        value: c.random().unwrap(),
+        name: Name {
+            account,
+            device: phone,
+        },
+        session: c.id().unwrap(),
     };
     let long = Lifetime::init(TIME - 100_000_000, TIME + 1_000_000_000);
     let package = KeyPackage::builder()
@@ -71,16 +70,23 @@ fn main() {
     let package = MlsMessageOut::from(package.key_package().clone())
         .tls_serialize_detached()
         .unwrap();
-    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
-        "note": "All hexadecimal. Made once by the core; the private keys were thrown away.",
-        "account": id_text(&account),
-        "phone": id_text(&phone),
-        "tablet": id_text(&tablet),
-        "phoneKey": hex(keys.public()),
-        "time": TIME,
-        "entries": [hex(&first), hex(&add), hex(&remove)],
-        "confirmationOfTwo": hex(&confirmation),
-        "act": { "act": "fetched", "chat": id_text(&account), "challenge": hex(&act.challenge), "count": 1, "body": body, "signature": hex(&act.sign(&c, &keys).unwrap()) },
-        "package": hex(&package),
-    })).unwrap());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "note": "All hexadecimal. Made once by the core; the private keys were thrown away.",
+            "account": id_text(&account),
+            "phone": id_text(&phone),
+            "tablet": id_text(&tablet),
+            "phoneKey": hex(keys.public()),
+            "time": TIME,
+            "entries": [hex(&first), hex(&add), hex(&remove)],
+            "proof": {
+                "value": hex(&proof.value),
+                "session": id_text(&proof.session),
+                "signature": hex(&proof.sign(&c, &keys).unwrap()),
+            },
+            "package": hex(&package),
+        }))
+        .unwrap()
+    );
 }

@@ -61,7 +61,7 @@ type Chat = {
   /** Of a request: who has not accepted yet. */
   asked: Uuid | null;
 };
-type Person = { entries: string[]; confirmation: string | null; version: number };
+type Person = { entries: string[]; version: number };
 type Session = { account: Uuid; device: () => Uuid; onFrame: (frame: ProtectedFrame) => void };
 
 /** What a test does to a request: it never arrives, its answer never does, or the server says no. */
@@ -89,6 +89,8 @@ export class Office {
   now: UnixSeconds;
   readonly people = new Map<Uuid, Person>();
   readonly packages = new Map<Uuid, { package: string; lastResort: boolean }[]>();
+  /** Devices whose session is known to be theirs. */
+  readonly tied = new Set<Uuid>();
   readonly chats = new Map<Uuid, Chat>();
   readonly pieces = new Map<Hash, string>();
   readonly #asked: { account: Uuid; route: string }[] = [];
@@ -111,7 +113,7 @@ export class Office {
     account: Uuid,
     device: () => Uuid,
     onFrame: (frame: ProtectedFrame) => void = () => undefined,
-  ): HttpPostHost {
+  ): Omit<HttpPostHost, 'device'> {
     const me: Session = { account, device, onFrame };
     this.#sessions.add(me);
     return {
@@ -216,7 +218,6 @@ export class Office {
           ({ view }) => view.identity === current && (identity !== current || view.number > known),
         )
         .map(({ entry }) => entry),
-      confirmation: this.people.get(account)?.confirmation ?? null,
       proof: views.length === 0 ? null : this.#proof(account),
       handleProof: null,
     };
@@ -275,7 +276,8 @@ export class Office {
     return this.#store(chat, { kind: 'text', period, epoch, message, bytes, removeHash });
   }
   #check(chat: Chat, me: Session, body: TextBody | ChangeBody): void {
-    if (!this.devicesOf(me.account).includes(me.device())) refuse(403, 'device_not_active');
+    const isActive = this.devicesOf(me.account).includes(me.device()) && this.tied.has(me.device());
+    if (!isActive) refuse(403, 'device_not_active');
     if (chat.asked === me.account) refuse(403, 'request_not_accepted');
     if (!chat.members.some(({ device }) => device === me.device())) refuse(404, 'not_found');
     if (body.period !== chat.period) refuse(409, 'period_over');
@@ -308,22 +310,26 @@ export class Office {
         device,
         deviceClass: 'ios',
         lastSeenOn: null,
-        isThis: device === me.device(),
+        isThis: device === me.device() && this.tied.has(device),
       })),
       packagesLeft: this.packages.get(me.device())?.length ?? 0,
     }),
     'POST /chat-devices/entries': (me, { body }) => {
-      const person = this.people.get(me.account) ?? { entries: [], confirmation: null, version: 0 };
+      const person = this.people.get(me.account) ?? { entries: [], version: 0 };
       if (person.entries.length !== body.expected) refuse(409, 'list_changed');
       this.#version += 1;
       const entries = [...person.entries, body.entry];
       this.people.set(me.account, { ...person, entries, version: this.#version });
+      this.tied.add(me.device());
       return { number: entries.length };
     },
-    'POST /chat-devices/confirm': (me, { body }) => {
-      const person = this.people.get(me.account);
-      if (person === undefined) return refuse(404, 'not_found');
-      person.confirmation = body.confirmation;
+    'POST /chat-devices/proofs': (me) => {
+      const value = toBase64Url(Uint8Array.from({ length: 32 }, (_, at) => at));
+      return { value, session: me.account, expiresAt: new Date(this.now * 1_000).toISOString() };
+    },
+    'POST /chat-devices/proofs/answer': (me, { body }) => {
+      if (!this.devicesOf(me.account).includes(body.device)) refuse(403, 'proof_invalid');
+      this.tied.add(body.device);
       return null;
     },
     'POST /chat-devices/packages': (me, { body }) => {
@@ -400,6 +406,8 @@ export class Office {
           role: 'member',
           listNumber: this.people.get(account)?.entries.length ?? null,
           devices: chat.members.filter((one) => one.account === account).map((one) => one.device),
+          absent: this.devicesOf(account).filter((device) => !this.packages.has(device)),
+          isClosed: false,
         })),
       };
     },

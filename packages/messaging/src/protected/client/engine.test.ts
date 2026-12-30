@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { toBase64Url } from './bytes.ts';
 import { ServerRefusal } from './http-post.ts';
 import { World, settled } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
@@ -109,6 +110,32 @@ describe('two people', () => {
     await world.pass(60);
     expect(await ann.reads(one)).toEqual(['me: from ann', 'other: from ben']);
     expect(await ben.reads(one)).toEqual(['other: from ann', 'me: from ben']);
+  });
+});
+
+describe('a session', () => {
+  it('is tied to the device again when the person signs in and the keys are still here', async () => {
+    const { ann, ben, chat } = await pair();
+    world.office.tied.delete(ann.id);
+    await ann.restart();
+    expect(world.office.tied.has(ann.id)).toBe(true);
+    // Also while the application is open.
+    world.office.tied.delete(ann.id);
+    await ann.write(chat, 'still here');
+    await world.pass(30);
+    expect(ann.engine.state).toBe('ready');
+    expect(await ben.reads(chat)).toEqual(['other: first', 'other: still here']);
+  });
+
+  it('says that a device is no longer one of the account', async () => {
+    const { ann, chat } = await pair();
+    world.office.people.delete(ann.account);
+    world.office.tied.delete(ann.id);
+    await ann.restart();
+    await ann.write(chat, 'stays here');
+    await world.pass(3_600);
+    expect(ann.engine.state).toBe('device');
+    expect(await ann.reads(chat)).toEqual(['me: first', 'me: stays here ...']);
   });
 });
 
@@ -426,6 +453,60 @@ describe('reading', () => {
     await world.pass(30);
     expect((await ben.reads(chat)).at(-1)).toBe('other: four');
     expect(await ben.reads(chat)).toHaveLength(4);
+  });
+
+  it('finds out by itself what no frame told', async () => {
+    const { ann, ben, chat } = await pair();
+    world.office.hasFrames = false;
+    await ann.write(chat, 'one');
+    expect(await ben.reads(chat)).toEqual(['other: first']);
+    await ben.engine.sync();
+    expect(await ben.reads(chat)).toEqual(['other: first', 'other: one']);
+  });
+
+  it('takes one of two changes that were made at once, and the texts of both', async () => {
+    const { ann, ben, chat } = await pair();
+    // Both want new keys, and each holds a change of its own that has not arrived.
+    world.office.now += 15 * 86_400;
+    world.office.fault = (route) => (route.endsWith('/changes') ? 'lost' : null);
+    await Promise.all([ann.restart(), ben.restart()]);
+    expect([ann, ben].map((one) => one.chat(chat).pending?.way)).toEqual(['change', 'change']);
+    world.office.fault = () => null;
+    await Promise.all([ann.write(chat, 'from ann'), ben.write(chat, 'from ben')]);
+    await world.pass(600);
+    const words = (await ann.reads(chat)).map((line) => line.replace(/^\w+: /, ''));
+    expect([...words].sort()).toEqual(['first', 'from ann', 'from ben']);
+    expect((await ben.reads(chat)).map((line) => line.replace(/^\w+: /, ''))).toEqual(words);
+    expect(ann.chat(chat).status?.epoch).toBe(ben.chat(chat).status?.epoch);
+    expect([ann, ben].map((one) => one.chat(chat).pending)).toEqual([null, null]);
+  });
+
+  it('does not show a text under an id that another person used', async () => {
+    const { ann, ben, chat } = await pair();
+    const message = await ann.write(chat, 'mine');
+    const { period, epoch, envelope } = await ben.engine.core.chats.seal({
+      chat,
+      message,
+      time: world.office.now,
+      replyTo: null,
+      content: { t: 'text', body: 'forged', files: [] },
+      files: [],
+    });
+    const queue = world.office.chats.get(chat);
+    queue?.envelopes.push({
+      place: queue.envelopes.length + 1,
+      kind: 'text',
+      period,
+      epoch,
+      message,
+      bytes: toBase64Url(envelope),
+      removeHash: null,
+      at: world.office.now,
+    });
+    await ann.engine.sync();
+    expect(ann.chat(chat).status?.place).toBe(queue?.envelopes.length);
+    expect(await ann.reads(chat)).toEqual(['me: first', 'me: mine']);
+    expect(await ann.engine.kept.lines(chat)).toHaveLength(2);
   });
 
   it('begins anew after a change was lost, and both sides read on', async () => {

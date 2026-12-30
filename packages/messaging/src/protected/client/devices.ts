@@ -38,16 +38,24 @@ export class DeviceSetup {
     const begun = await this.#kept.move(async (move) =>
       move.took(await this.#core.begin(this.#now())),
     );
-    const { entries, packagesLeft } = await this.#post.ownDevices();
+    const { entries, packagesLeft, isTied } = await this.#post.ownDevices();
     if (begun.state === 'new') {
       const isFirst = await this.#first(entries);
       if (!isFirst) return false;
     } else if (begun.state !== 'active') {
       return false;
+    } else if (!isTied) {
+      // Signed in again, with the keys still here.
+      await this.#post.tie((given) => this.#core.proveDevice(given));
     }
     if (packagesLeft < PROTECTED_LIMITS.packagesPerDevice / 2) await this.#givePackages();
     this.#isReady = true;
     return true;
+  }
+
+  /** The server does not take this session for the device any more: the next round looks again. */
+  doubt(): void {
+    this.#isReady = false;
   }
 
   /** The first device of an account. False when the account has devices, and this is none of them. */
@@ -65,15 +73,12 @@ export class DeviceSetup {
     if (first === undefined) await this.#post.entry(entry, 0);
     else if (!isSame(first, entry)) return false;
     const accepted = entry;
-    const confirmation = await this.#kept.move(async (move) => {
+    await this.#kept.move(async (move) => {
       move.took(await this.#core.lists.accepted(accepted));
       const { account } = this.#core.device;
-      const chat = this.#newId();
-      move.putChat({ ...newChat(chat, 'own'), isNew: true, people: [account] });
+      move.putChat({ ...newChat(this.#newId(), 'own'), isNew: true, people: [account] });
       move.put('notes', 'entry', '', 0, null);
-      return move.took(await this.#core.lists.confirm(this.#now())).confirmation;
     });
-    await this.#post.confirm(confirmation);
     return true;
   }
 

@@ -7,6 +7,7 @@ import type {
   LearnInput,
   PreparedChange,
   PreparedStart,
+  ProtectedCore,
   SealedText,
   UnixSeconds,
   Uuid,
@@ -110,8 +111,19 @@ export type KnownList = { account: Uuid; identity: Hash | null; number: number }
 export type OwnDevices = {
   entries: readonly Uint8Array[];
   packagesLeft: number;
+  /** The server knows that this session belongs to this device. */
+  isTied: boolean;
 };
 
+export type PersonOfChat = {
+  account: Uuid;
+  /** Of the newest list. Null: this person has none. */
+  number: number | null;
+  /** Listed devices without a package. Texts go on without them. */
+  absent: readonly Uuid[];
+  /** Suspended or closed: an owner's or admin's device takes the person out. */
+  isClosed: boolean;
+};
 export interface Post {
   /** Every chat of this device. */
   chats(): Promise<readonly ChatNews[]>;
@@ -151,7 +163,7 @@ export interface Post {
   people(
     chat: Uuid,
     since: number,
-  ): Promise<{ lists: number; people: readonly { account: Uuid; number: number }[] } | null>;
+  ): Promise<{ lists: number; people: readonly PersonOfChat[] } | null>;
   /** What is new of the lists of these people. Who has no protected device is left out. */
   lists(known: readonly KnownList[]): Promise<readonly PersonsLists[]>;
   /** One package for each device. A device without any is left out. */
@@ -161,7 +173,8 @@ export interface Post {
   ownDevices(): Promise<OwnDevices>;
   /** `expected` is the number of the entry before it. */
   entry(entry: Uint8Array, expected: number): Promise<void>;
-  confirm(confirmation: Uint8Array): Promise<void>;
+  /** Ties this session to the device, which signs a value of the server for it. */
+  tie(prove: ProtectedCore['proveDevice']): Promise<void>;
   givePackages(
     packages: readonly { package: Uint8Array; lastResort: boolean; expiresAt: UnixSeconds }[],
   ): Promise<void>;

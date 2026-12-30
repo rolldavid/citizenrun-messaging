@@ -2,7 +2,6 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { URL } from 'node:url';
@@ -28,7 +27,7 @@ assert.equal(three.devices.length, 1);
 refuses(/^list_invalid$/, () => checks.checkList(v.account, [entries[0], entries[2]]));
 refuses(/^list_invalid$/, () => checks.checkList(v.tablet, entries));
 refuses(/^list_invalid$/, () => checks.checkList(v.account, []));
-for (const at of [0, 9, 200, 3000, 8000]) {
+for (const at of [0, 9, 200, 2000, 5000]) {
   const bad = entries[1].slice();
   bad[at] ^= 1;
   refuses(/^(malformed|list_invalid|signature_invalid|too_new|wrong_suite)$/, () =>
@@ -36,32 +35,21 @@ for (const at of [0, 9, 200, 3000, 8000]) {
   );
 }
 
-const confirmation = bytes(v.confirmationOfTwo);
-assert.equal(
-  checks.checkConfirmation(v.account, entries.slice(0, 2), confirmation, v.time),
-  v.time,
-);
-assert.equal(checks.checkConfirmation(v.account, entries, confirmation, v.time), null);
-refuses(/^list_older$/, () =>
-  checks.checkConfirmation(v.account, entries.slice(0, 1), confirmation, v.time),
-);
-
 const key = bytes(v.phoneKey);
-const act = {
-  ...v.act,
-  challenge: bytes(v.act.challenge),
-  bodyHash: createHash('sha384').update(v.act.body).digest('hex'),
-};
-const signature = bytes(v.act.signature);
-checks.checkAct(key, act, signature);
-refuses(/^signature_invalid$/, () => checks.checkAct(key, { ...act, count: 2 }, signature));
-refuses(/^malformed$/, () => checks.checkAct(key, { ...act, act: 'other' }, signature));
-
 const device = { account: v.account, device: v.phone, signatureKey: key };
 checks.checkPackage(device, bytes(v.package));
 refuses(/^not_a_member$/, () =>
   checks.checkPackage({ ...device, device: v.tablet }, bytes(v.package)),
 );
+
+const proof = bytes(v.proof.signature);
+const value = bytes(v.proof.value);
+checks.checkProof(device, v.proof.session, value, proof);
+refuses(/^signature_invalid$/, () => checks.checkProof(device, v.tablet, value, proof));
+refuses(/^signature_invalid$/, () =>
+  checks.checkProof({ ...device, device: v.tablet }, v.proof.session, value, proof),
+);
+refuses(/^malformed$/, () => checks.checkProof(device, v.proof.session, proof, proof));
 
 const started = performance.now();
 for (let turn = 0; turn < 50; turn += 1) {

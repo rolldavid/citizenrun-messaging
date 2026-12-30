@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result};
 
-pub const SUITE_NUMBER: u16 = 0x0022;
+pub const SUITE_NUMBER: u16 = crate::names::SUITE as u16;
 
 pub type Id = [u8; 16];
 pub type Hash = [u8; 48];
@@ -13,21 +13,20 @@ pub type Hash = [u8; 48];
 pub enum Format {
     DeviceName = 1,
     ListEntry = 2,
-    Confirmation = 3,
+    Roster = 4,
     Binding = 5,
     Text = 6,
     LinkCode = 7,
-    LinkSymbols = 8,
     LinkAnswer = 9,
     CompareCode = 10,
-    DeviceAct = 11,
     File = 12,
-    ArchiveHead = 13,
+    DeviceProof = 11,
+    RecoveryKey = 13,
     ArchivePiece = 14,
     Record = 15,
     LogValue = 16,
     LinkOffer = 17,
-    ArchiveIndex = 18,
+    RosterChange = 19,
 }
 const VERSION: u16 = 1;
 

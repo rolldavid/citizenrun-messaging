@@ -11,8 +11,9 @@ use crate::error::{Error, Result};
 use crate::limits::max;
 use crate::wire::{Format, Id, Reader, Writer};
 
-/// ML-KEM-1024, AES-256-GCM, SHA-384, ML-DSA-87. The number on the wire is what counts.
-pub const SUITE: Ciphersuite = Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87;
+/// ML-KEM-768 with X25519, ChaCha20-Poly1305, SHA-384, ML-DSA-44. Every key and signature, those of
+/// our own formats as well, is of this suite, and no format fixes its length.
+pub const SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Name {

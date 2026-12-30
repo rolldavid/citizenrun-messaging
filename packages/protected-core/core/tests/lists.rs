@@ -1,8 +1,9 @@
 use openmls_basic_credential::SignatureKeyPair;
-use protected_core::acts::Act;
 use protected_core::crypto::Crypto;
 use protected_core::error::Error;
-use protected_core::lists::{confirm, confirmed, sign_comer, Action, Class, Entry, List};
+use protected_core::lists::{sign_comer, Action, Class, Entry, List};
+use protected_core::names::Name;
+use protected_core::proof::DeviceProof;
 
 const ANN: [u8; 16] = [1; 16];
 const BEN: [u8; 16] = [2; 16];
@@ -169,48 +170,22 @@ fn a_device_takes_new_keys_for_itself_alone() {
 }
 
 #[test]
-fn a_confirmation_holds_for_the_newest_list_alone() {
-    let c = Crypto::default();
-    let (phone, tablet) = (dev(&c, Class::Ios), dev(&c, Class::Web));
-    let mut list = List::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
-    let old = confirm(&c, &phone.keys, &list, phone.id, NOW).unwrap();
-    assert_eq!(confirmed(&c, &list, &old, NOW), Ok(Some(NOW)));
-    assert_eq!(confirmed(&c, &list, &old, NOW - 50), Ok(Some(NOW - 50)));
-    let forged = confirm(&c, &tablet.keys, &list, phone.id, NOW).unwrap();
-    assert_eq!(
-        confirmed(&c, &list, &forged, NOW),
-        Err(Error::SignatureInvalid)
-    );
-    let shorter = list.clone();
-    list.next(&c, &with(&c, &list, Action::Add, &tablet, &phone))
-        .unwrap();
-    assert_eq!(confirmed(&c, &list, &old, NOW), Ok(None));
-    let new = confirm(&c, &tablet.keys, &list, tablet.id, NOW).unwrap();
-    assert_eq!(confirmed(&c, &shorter, &new, NOW), Err(Error::ListOlder));
-}
-
-#[test]
-fn an_act_holds_for_its_body_challenge_and_count() {
+fn a_proof_holds_for_one_value_account_device_and_session() {
     let c = Crypto::default();
     let phone = dev(&c, Class::Ios);
-    let act = |count, body| Act {
-        act: 2,
-        chat: Some(BEN),
-        challenge: [7; 32],
-        count,
-        body: [body; 48],
+    let proof = |value, account, device, session| DeviceProof {
+        value: [value; 32],
+        name: Name { account, device },
+        session,
     };
-    let signature = act(1, 1).sign(&c, &phone.keys).unwrap();
-    assert_eq!(act(1, 1).check(&c, phone.keys.public(), &signature), Ok(()));
-    assert!(act(2, 1)
-        .check(&c, phone.keys.public(), &signature)
-        .is_err());
-    assert!(act(1, 2)
-        .check(&c, phone.keys.public(), &signature)
-        .is_err());
-    assert!(act(1, 1)
-        .check(&c, dev(&c, Class::Ios).keys.public(), &signature)
-        .is_err());
+    let holds =
+        |p: DeviceProof, signature: &[u8]| p.check(&c, phone.keys.public(), signature).is_ok();
+    let signature = proof(7, ANN, phone.id, BEN).sign(&c, &phone.keys).unwrap();
+    assert!(holds(proof(7, ANN, phone.id, BEN), &signature));
+    assert!(!holds(proof(8, ANN, phone.id, BEN), &signature));
+    assert!(!holds(proof(7, BEN, phone.id, BEN), &signature));
+    assert!(!holds(proof(7, ANN, BEN, BEN), &signature));
+    assert!(!holds(proof(7, ANN, phone.id, ANN), &signature));
 }
 
 #[test]
@@ -234,6 +209,5 @@ fn a_changed_byte_anywhere_and_random_bytes_are_refused() {
             part.copy_from_slice(&c.random::<32>().unwrap()[..part.len()]);
         }
         assert!(List::begin(&c, ANN, &noise).is_err());
-        assert!(confirmed(&c, &list, &noise, NOW).is_err());
     }
 }

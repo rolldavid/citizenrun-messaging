@@ -35,15 +35,23 @@ export class Lists {
     if (news === null) return 'known';
     const wanted: KnownList[] = [];
     for (const { account, number } of news.people) {
-      if (account === this.#core.device.account) continue;
+      if (number === null || account === this.#core.device.account) continue;
       const known = await this.#known(account);
       if (known.identity === null || known.number !== number || isAgain) wanted.push(known);
     }
     const learned = await this.learn(wanted);
     if (learned === 'known') {
-      await this.#kept.move((move) => {
-        move.changeChat(chat, { lists: news.lists });
-        return Promise.resolve();
+      await this.#kept.move(async (move) => {
+        const row = move.chat(chat);
+        if (row === null) return;
+        move.changeChat(chat, { lists: news.lists, wantsChange: true });
+        if (row.status === null || row.status.state === 'broken') return;
+        const absent = news.people.flatMap(({ account, absent: devices }) =>
+          devices.map((device) => ({ account, device })),
+        );
+        await this.#kept.open(chat);
+        const { status } = move.took(await this.#core.chats.absent(chat, absent, this.#now()));
+        move.changeChat(chat, { status });
       });
     }
     return learned;
