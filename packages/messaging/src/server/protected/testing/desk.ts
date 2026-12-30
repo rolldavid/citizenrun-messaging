@@ -415,15 +415,10 @@ export class Desk implements OfficeOfTests {
           entry: bytesOf(body.entry),
           expected: body.expected,
           answer: bytesOf(body.answer),
-          alongside: async () => {
-            const [own] = await tx.execute<{ id: Uuid }>(
-              sql`select id from chat_queues where account_id = ${me.account}::uuid`,
-              'objects',
-            );
-            if (own === undefined) return refuse(404, 'not_found');
-            // The list went on in this transaction, and the number of the group's lists with it.
-            const { lists } = (await readQueue(tx, own.id)) ?? refuse(404, 'not_found');
-            const change = { ...changeIn(body.ownChange), lists };
+          lists: body.ownChange.lists,
+          alongside: async (own) => {
+            if (own === null) return refuse(404, 'not_found');
+            const change = { ...changeIn(body.ownChange), lists: own.lists };
             const now = this.#date();
             return took(
               await this.#rules.writes.storeChange(tx, { queueId: own.id, device, change, now }),
