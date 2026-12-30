@@ -2,6 +2,13 @@ import type { UnixSeconds, Uuid } from '../types.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { ServerFault } from './post.ts';
 
+/**
+ * Seconds until a time that was noted before. One that lies further ahead than any pause is was noted by a
+ * clock that went wrong since, or is right again: nobody waits for it.
+ */
+export const pauseUntil = (at: UnixSeconds, now: UnixSeconds, longest: number): number =>
+  at - now > longest ? 0 : Math.max(0, at - now);
+
 /** What fails of a chat: its row in the list, reading it, what it has to say, or a word about it. */
 export type Failing = 'row' | 'accepting' | 'reading' | 'writing' | 'report' | 'errand';
 
@@ -45,7 +52,8 @@ export class Rests {
     return [...all].sort((a, b) => rank(a) - rank(b));
   }
   isResting(what: Failing, chat: Uuid): boolean {
-    return (this.#all.get(`${what}/${chat}`)?.until ?? 0) > this.#now();
+    const until = this.#all.get(`${what}/${chat}`)?.until ?? 0;
+    return pauseUntil(until, this.#now(), Math.max(...CLIENT_PACE.restSeconds)) > 0;
   }
   /**
    * Seconds until the first of them is tried again; null when there is none. One whose rest was over

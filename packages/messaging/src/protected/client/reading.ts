@@ -110,13 +110,16 @@ export class Reader {
       return null;
     }
     if (item.period > row.status.period) return { step: 'join', place, period: item.period };
-    if (item.type === 'start') {
+    const isBefore = item.period < row.status.period;
+    if (item.type === 'start' || isBefore || row.status.state === 'broken') {
       await this.#skip(move, row, place, false);
-      return null;
-    }
-    if (item.period < row.status.period || row.status.state === 'broken') {
-      await this.#skip(move, row, place, false);
-      if (item.kind === 'text') this.#note(move, { type: 'unreadable', chat, place, at });
+      if (item.type === 'envelope' && item.kind === 'text') {
+        this.#note(move, { type: 'unreadable', chat, place, at });
+      } else if (item.type === 'start' || isBefore) {
+        // An honest server hands out nothing of this kind here. A text may have stood there.
+        const since = row.last?.time ?? null;
+        this.#note(move, { type: 'missing', chat, place, at, texts: 1, since, message: null });
+      }
       return null;
     }
     let opened: Opened;
@@ -174,7 +177,9 @@ export class Reader {
     const since = move.chat(chat)?.last?.time ?? null;
     const lines = await move.lines(chat, { after: place - 0.1, before: place + 0.1 });
     // An own text whose place the server's answer has told already.
-    if (lines.some(({ line }) => line.type === 'text' && line.place === place)) return;
+    const isOwn = ({ line }: { line: Line }): boolean =>
+      line.type === 'text' && line.place === place && line.message === message;
+    if (lines.some(isOwn)) return;
     let named = message;
     if (message !== null) {
       if ((await move.get('notes', keyOfDropped(message))) !== null) {
@@ -190,6 +195,11 @@ export class Reader {
     this.#note(move, { type: 'missing', chat, place, at, texts: 1, since, message: named });
   }
 
+  /**
+   * Lines that warn: something is missing, cannot be read, or goes by other keys. Nothing a server can
+   * cause ever takes one away. Only its author's own word explains a text that is missing, and only the
+   * person's own "Delete conversation" removes the rest.
+   */
   #note(move: Move, note: NoteRow): void {
     if (note.place <= (move.chat(note.chat)?.cleared ?? 0)) return;
     // What is missing stands above the text that tells of it. No two lines have the same order.
@@ -496,6 +506,7 @@ export class Reader {
       people,
       isNew: false,
       outside: null,
+      notJoined: null,
       takenAt: status.place,
       trouble: null,
       ...CHANGE_IS_IN,

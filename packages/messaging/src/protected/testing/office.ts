@@ -471,7 +471,8 @@ export class Office implements OfficeOfTests {
       for (const { people } of this.chats.values()) {
         if (people.has(me.account)) people.set(me.account, this.#version);
       }
-      this.tied.add(me.device());
+      // The device the new list names. The real core has made another one for it, and says so afterwards.
+      for (const device of this.devicesOf(me.account)) this.tied.add(device);
       this.#tell(me.account, { type: 'chat_devices' });
       return null;
     },

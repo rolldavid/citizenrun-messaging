@@ -412,6 +412,38 @@ describe('several devices of one person', () => {
     expect(await known()).toBe(3);
   });
 
+  it('accept a request together, by the word of the one that was asked', async () => {
+    const { ann, web } = await linked();
+    const cleo = await world.device('cleo');
+    const chat = await cleo.engine.begin(ann.account);
+    await cleo.write(chat, 'hello');
+    await world.pass(30);
+    const asks = async (who: Device) =>
+      (await chatsOf(who.engine).list(null)).find((one) => one.chat === chat)?.isRequest;
+    expect([await asks(ann), await asks(web)]).toEqual([true, true]);
+    // The server has the yes. What the one device says to the other does not get there yet.
+    world.office.fault = (route) => (route.endsWith('/texts') ? 'lost' : null);
+    await ann.engine.accept(chat);
+    await world.settled();
+    await web.engine.sync();
+    expect([await asks(ann), await asks(web)]).toEqual([false, true]);
+    world.office.fault = () => null;
+    await world.pass(600);
+    expect(await asks(web)).toBe(false);
+    await web.write(chat, 'from the browser');
+    await world.pass(30);
+    expect(await cleo.reads(chat)).toEqual(['me: hello', 'other: from the browser']);
+    // One that is linked later is not asked about her again.
+    const pad = await world.device('ann', 'iPad');
+    await link(web, pad);
+    await world.pass(60);
+    expect(await asks(pad)).toBe(false);
+    await cleo.write(chat, 'to all');
+    await world.pass(60);
+    expect(await pad.reads(chat)).toEqual(['other: to all']);
+    expect(await asks(pad)).toBe(false);
+  });
+
   it('delete nothing by the word of the server', async () => {
     const { ann, ben, chat, web } = await linked();
     await ben.write(chat, 'two');

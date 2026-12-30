@@ -2013,6 +2013,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         return false;
       }
       const list = listFor(person.account, join.now);
+      // A start that was true when it was made is often read after its author's list has moved on.
+      const { former = [] } = contacts.get(person.account) ?? {};
+      if (list !== null && former.includes(person.identity)) return false;
       return list?.identity !== person.identity || list.number < (person.listNumber ?? 0);
     });
     if (isUnknown) refuse('list_older');

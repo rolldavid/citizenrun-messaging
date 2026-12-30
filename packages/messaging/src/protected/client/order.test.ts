@@ -113,6 +113,8 @@ describe('the order of the texts', () => {
     await fresh.engine.startFresh();
     await ann.write(chat, 'on your new phone');
     await world.pass(600);
+    // A device that begins anew knows nobody. The server's word that it is no request is not enough.
+    await fresh.engine.accept(chat);
     await fresh.write(chat, 'yes');
     await world.pass(60);
     expect((await ann.reads(chat)).at(-1)).toBe('other: yes');

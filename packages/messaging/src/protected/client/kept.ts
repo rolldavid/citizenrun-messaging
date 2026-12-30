@@ -186,9 +186,9 @@ export class Kept {
     table: AppTable,
     group: string,
     part?: Part,
-  ): Promise<{ order: number; value: unknown }[]> {
+  ): Promise<{ key: string; order: number; value: unknown }[]> {
     const rows = await this.#store.list(table, group, part);
-    return rows.map(({ order, bytes }) => ({ order, value: unpack(bytes) }));
+    return rows.map(({ key, order, bytes }) => ({ key, order, value: unpack(bytes) }));
   }
   async get(table: AppTable, key: string): Promise<unknown> {
     const row = await this.#store.get(table, key);

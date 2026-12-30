@@ -87,6 +87,13 @@ export type ChatRow = {
   isCleared: boolean;
   /** Declined here, or gone on the server: the next text of a chat of two begins another one. */
   isOver: boolean;
+  /** The person has accepted whoever began it, here or on another own device. The server never says so. */
+  isAccepted: boolean;
+  /**
+   * A period this device stays out of: it went by older lists than the chat of the same two people before
+   * it. A later one is looked at again. Nobody sees the chat meanwhile.
+   */
+  notJoined: number | null;
   /** The chat this one is to follow, as long as the server has not taken it. Nobody sees it before. */
   previous: Uuid | null;
 };
@@ -126,6 +133,8 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
     clearTo: null,
     isCleared: false,
     isOver: false,
+    isAccepted: false,
+    notJoined: null,
     previous: null,
   };
 }

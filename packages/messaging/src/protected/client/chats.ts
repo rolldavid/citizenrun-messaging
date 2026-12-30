@@ -7,7 +7,7 @@ import type {
   Uuid,
 } from '../types.ts';
 import type { Engine } from './engine.ts';
-import { namesOf, noteNames } from './names.ts';
+import { isAlsoNamed, namesOf, noteNames } from './names.ts';
 import type { NamesView } from './names.ts';
 import { AskedError } from './one-of-many.ts';
 import type { Engine as AskedEngine, OneOfMany } from './one-of-many.ts';
@@ -113,8 +113,10 @@ type Question = keyof ProtectedChats;
 const personView = (
   { account, identityChangedAt, compared }: ContactView,
   named: NamesView | null,
+  alsoNamed: boolean,
 ): PersonView => ({
   named,
+  alsoNamed,
   account,
   changedAt: identityChangedAt,
   compared: compared === null ? null : { at: compared.at, stillTrue: compared.stillTrue },
@@ -124,7 +126,11 @@ const personView = (
 export function chatsOf(engine: Engine): ProtectedChats {
   const { core, kept } = engine;
   const personOf = async (account: Uuid): Promise<PersonView> =>
-    personView(await core.lists.contact(account, engine.now()), await namesOf(kept, account));
+    personView(
+      await core.lists.contact(account, engine.now()),
+      await namesOf(kept, account),
+      await isAlsoNamed(kept, account),
+    );
   return {
     device: () =>
       Promise.resolve({

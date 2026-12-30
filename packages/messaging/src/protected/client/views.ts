@@ -140,6 +140,11 @@ export type PersonView = {
   /** Somebody has another identity since then: one quiet line. */
   changedAt: UnixSeconds | null;
   compared: { at: UnixSeconds; stillTrue: boolean } | null;
+  /**
+   * Another account is known here under the same handle: one quiet line, in the chat of either. False as
+   * well while `sawNames` has not told enough.
+   */
+  alsoNamed: boolean;
   /** What `sawNames` was told. Null: nothing yet. */
   named: NamesView | null;
 };
@@ -242,8 +247,9 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
 /** Newest first. A chat somebody has begun and not written in is not among them, nor a deleted one. */
 export async function listView(kept: Kept): Promise<ChatView[]> {
   const rows = [...kept.chats.values()].filter(
-    ({ status, trouble, last, hasOutgoing, outside, isCleared, previous }) =>
+    ({ status, trouble, last, hasOutgoing, outside, isCleared, previous, notJoined }) =>
       !isCleared &&
+      (notJoined === null || status !== null || hasOutgoing) &&
       previous === null &&
       (status !== null || outside !== null || trouble !== null || last !== null || hasOutgoing),
   );

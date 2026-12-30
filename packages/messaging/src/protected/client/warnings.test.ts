@@ -1,0 +1,413 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { EnvelopeAnswer, ProtectedRoutes, Uuid } from '../types.ts';
+import { World, lyingServer } from '../testing/world.ts';
+import type { Device } from '../testing/world.ts';
+import { chatsOf } from './chats.ts';
+import { ServerRefusal } from './http-post.ts';
+
+// A server that lies: it withholds a text, turns the order round, gives false keys, brings a former
+// device back. It can do so. It cannot do so without a line that says so, and once the line is there,
+// nothing the server does takes it away.
+
+type Queues = ProtectedRoutes['GET /chat-queues']['answer'];
+type Fetched = ProtectedRoutes['POST /chat-queues/envelopes']['answer'];
+type Lie = (account: Uuid, route: string, answer: never) => unknown;
+
+let world = new World();
+let lie: Lie | null = null;
+beforeEach(() => {
+  world = new World();
+  lie = null;
+  lyingServer(world, (account, route, answer) => lie?.(account, route, answer) ?? answer);
+});
+afterEach(() => {
+  expect(world.unforeseen).toEqual([]);
+});
+
+const rounds = async (...all: Device[]): Promise<void> => {
+  for (const one of all) {
+    await one.engine.sync();
+    await world.settled();
+  }
+};
+async function two() {
+  const ann = await world.device('ann');
+  const ben = await world.device('ben', 'Old laptop');
+  const chat = await ann.engine.begin(ben.account);
+  await ann.write(chat, 'one');
+  await rounds(ben);
+  await ben.engine.accept(chat);
+  await world.settled();
+  await ben.write(chat, 'two');
+  await world.pass(30);
+  world.office.hasFrames = false;
+  return { ann, ben, chat };
+}
+/** Somebody is given other envelopes than there are. */
+const given =
+  (who: Device, change: (one: EnvelopeAnswer) => EnvelopeAnswer): Lie =>
+  (account, route, answer) => {
+    if (account !== who.account || route !== 'POST /chat-queues/envelopes') return answer;
+    const { queues, more } = answer as Fetched;
+    return {
+      queues: queues.map((one) => ({ ...one, envelopes: one.envelopes.map(change) })),
+      more,
+    };
+  };
+const numbersMatch = async (who: Device, person: Uuid): Promise<void> => {
+  const chats = chatsOf(who.engine);
+  const { code } = await chats.numbers({ person });
+  await chats.match({ person, code });
+};
+const thread = (who: Device, chat: Uuid) =>
+  chatsOf(who.engine).thread({ chat, before: null, limit: 50 });
+
+describe('a text the server withholds', () => {
+  const WAYS: Record<string, (one: EnvelopeAnswer) => EnvelopeAnswer> = {
+    'as one that is gone': (one) => ({ ...one, message: null, bytes: null }),
+    'as the start of this period': (one) => ({
+      ...one,
+      kind: 'start',
+      message: null,
+      bytes: null,
+    }),
+    'as a change of a period before': (one) => ({
+      ...one,
+      kind: 'change',
+      period: 0,
+      message: null,
+    }),
+  };
+  it.each(Object.keys(WAYS))('leaves a line: %s', async (name) => {
+    const { ann, ben, chat } = await two();
+    const victim = await ann.write(chat, 'Do NOT send the money');
+    const how = WAYS[name];
+    lie = given(ben, (one) => (one.message === victim ? (how?.(one) ?? one) : one));
+    await ann.write(chat, 'I will explain on Monday');
+    await rounds(ben);
+    expect(await ben.reads(chat)).toEqual([
+      'other: one',
+      'me: two',
+      '(missing)',
+      'other: I will explain on Monday',
+    ]);
+    // It is said once.
+    await ben.write(chat, 'ok');
+    await rounds(ann);
+    await ann.write(chat, 'see you');
+    await rounds(ben);
+    const lines = await ben.reads(chat);
+    expect(lines.filter((line) => line === '(missing)')).toHaveLength(1);
+  });
+
+  it('leaves a line when it is the first one of a request', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    world.office.hasFrames = false;
+    const chat = await ann.engine.begin(ben.account);
+    const victim = await ann.write(chat, 'first');
+    lie = given(ben, (one) =>
+      one.message === victim ? { ...one, kind: 'start', message: null, bytes: null } : one,
+    );
+    await ann.write(chat, 'second');
+    await rounds(ben);
+    expect(await ben.reads(chat)).toEqual(['(missing)', 'other: second']);
+  });
+
+  it('leaves a line where an own text is said to stand', async () => {
+    const { ann, ben, chat } = await two();
+    await ann.write(chat, 'About the money');
+    const victim = await ann.write(chat, 'Do NOT send it');
+    const place = world.office.chats.get(chat)?.envelopes.at(-1)?.place ?? 0;
+    // Ben's own text is said to have the place of hers.
+    lie = (account, route, answer) => {
+      if (account !== ben.account) return answer;
+      if (route.endsWith('/texts')) return { place };
+      return given(ben, (one) => (one.message === victim ? { ...one, bytes: null } : one))(
+        account,
+        route,
+        answer,
+      );
+    };
+    world.office.fault = (route) => (route.endsWith('/envelopes') ? 'lost' : null);
+    await ben.write(chat, 'three');
+    world.office.fault = () => null;
+    await world.pass(30);
+    await rounds(ben);
+    expect(await ben.reads(chat)).toContain('(missing)');
+  });
+
+  it('is told on both sides when an empty place hides that the order was turned', async () => {
+    const { ann, ben, chat } = await two();
+    await ann.write(chat, 'Shall I keep the house?');
+    await rounds(ben);
+    const at = (world.office.chats.get(chat)?.envelopes.at(-1)?.place ?? 0) + 1;
+    // "Yes" and "sell" change places for Ann, and both devices are given one empty place more.
+    const placeFor = (who: Uuid, place: number): number => {
+      if (place < at) return place;
+      if (who !== ann.account) return place + 1;
+      return place === at ? at + 1 : place === at + 1 ? at : place + 1;
+    };
+    lie = (account, route, answer) => {
+      if (route.endsWith('/texts') || route.endsWith('/changes')) {
+        return { place: placeFor(account, (answer as { place: number }).place) };
+      }
+      if (route === 'GET /chat-queues') {
+        const { queues, nextCursor } = answer as Queues;
+        return { queues: queues.map((one) => ({ ...one, head: one.head + 1 })), nextCursor };
+      }
+      if (route !== 'POST /chat-queues/envelopes') return answer;
+      const known = (account === ann.account ? ann : ben).chat(chat).status?.place ?? 0;
+      const empty = account === ann.account ? at + 2 : at;
+      const all: EnvelopeAnswer[] = (world.office.chats.get(chat)?.envelopes ?? []).map((one) => ({
+        ...one,
+        place: placeFor(account, one.place),
+        createdAt: new Date(one.at * 1_000).toISOString(),
+      }));
+      const [any] = all;
+      if (any === undefined) return answer;
+      all.push({ ...any, place: empty, period: 1, kind: 'start', message: null, bytes: null });
+      const envelopes = all.filter(({ place }) => place > known).sort((a, b) => a.place - b.place);
+      const { queues, more } = answer as Fetched;
+      const head = Math.max(...all.map(({ place }) => place));
+      return { queues: queues.map((one) => ({ ...one, head, envelopes })), more };
+    };
+    await ben.write(chat, 'Yes');
+    await ann.write(chat, 'Or shall I sell it?');
+    await rounds(ann, ben);
+    await ann.write(chat, 'Thanks');
+    await rounds(ann, ben);
+    await ben.write(chat, 'Bye');
+    await rounds(ben, ann);
+    const isTold = async (who: Device) =>
+      (await who.reads(chat)).includes('(missing)') || who.chat(chat).orderDiffersAt !== null;
+    expect([await isTold(ann), await isTold(ben)]).toEqual([true, true]);
+  });
+});
+
+describe('a chat the server says it does not know any more', () => {
+  it('keeps the lines that warn when another one follows it', async () => {
+    const { ann, ben, chat } = await two();
+    const victim = await ann.write(chat, 'Do NOT send the money');
+    lie = given(ben, (one) =>
+      one.message === victim ? { ...one, message: null, bytes: null } : one,
+    );
+    await ann.write(chat, 'I will explain on Monday');
+    await rounds(ben);
+    const before = await ben.reads(chat);
+    expect(before).toContain('(missing)');
+    await ben.engine.kept.move((move) => {
+      move.changeChat(chat, { orderDiffersAt: 5 });
+      return Promise.resolve();
+    });
+    world.office.chats.delete(chat);
+    await ben.write(chat, 'ok');
+    await world.pass(30);
+    await rounds(ben, ann, ben);
+    // Where the old one ended a line says so: what was withheld last has a trace.
+    expect(await ben.reads(chat)).toEqual([...before, '(restarted)', 'me: ok']);
+    const { chat: now } = ben.chat(chat);
+    expect(now).not.toBe(chat);
+    expect((await thread(ben, chat))?.chat.orderDiffers).toBe(true);
+    const lines = (await thread(ben, chat))?.lines ?? [];
+    const orders = lines.map(({ order }) => order);
+    expect(orders).toEqual([...orders].sort((a, b) => a - b));
+    expect(new Set(lines.map(({ key }) => key)).size).toBe(lines.length);
+
+    // The same once more, and then the person's own word takes everything away.
+    world.office.chats.delete(now);
+    await ben.write(chat, 'still there?');
+    await world.pass(30);
+    await rounds(ben, ann, ben);
+    expect((await ben.reads(chat)).slice(0, before.length)).toEqual(before);
+    expect((await thread(ben, chat))?.chat.orderDiffers).toBe(true);
+    await chatsOf(ben.engine).deleteChat({ chat });
+    expect(await ben.reads(chat)).toEqual([]);
+    expect(ben.chat(chat).orderDiffersAt).toBeNull();
+  });
+
+  it.each([false, true])('says that the keys are others, forgotten: %s', async (isForgotten) => {
+    const { ann, ben, chat } = await two();
+    await numbersMatch(ann, ben.account);
+    // The server has put keys of its own in Ben's place.
+    const own = await world.device('ben', 'False one');
+    await own.engine.startFresh();
+    if (isForgotten) world.office.chats.delete(chat);
+    await ann.write(chat, 'my address is ...');
+    await world.pass(60);
+    await rounds(ann, own, ann);
+    const lines = await ann.reads(chat);
+    expect(lines).toContain('(new_keys)');
+    expect(lines.indexOf('(new_keys)')).toBeLessThan(lines.indexOf('me: my address is ...'));
+    expect(lines.indexOf('(new_keys)')).toBeGreaterThan(lines.indexOf('other: two'));
+    expect((await thread(ann, chat))?.people[0]?.compared?.stillTrue).toBe(false);
+  });
+
+  it('says it also when the new keys were learned while this device had no chat to say it in', async () => {
+    const { ann, ben, chat } = await two();
+    const own = await world.device('ben', 'False one');
+    await own.engine.startFresh();
+    // The keys are known here, and the chat still goes by the old ones: the server keeps the change back.
+    // The line is gone, as if an earlier version had not written it.
+    world.office.fault = (route) => (route.endsWith('/changes') ? 'lost' : null);
+    await ann.write(chat, 'my address is ...');
+    await world.settled();
+    world.office.fault = () => null;
+    await ann.engine.kept.move(async (move) => {
+      for (const { key, order, line } of await move.lines(chat)) {
+        if (line.type === 'new_keys') move.put('texts', key, chat, order, null);
+      }
+    });
+    world.office.chats.delete(chat);
+    await ann.write(chat, 'another');
+    await world.pass(60);
+    await rounds(ann, own, ann);
+    expect(ann.chat(chat).chat).not.toBe(chat);
+    const lines = await ann.reads(chat);
+    expect(lines.filter((line) => line === '(new_keys)')).toHaveLength(1);
+    expect(ben.account).toBe(own.account);
+  });
+});
+
+describe('a former device that begins another chat', () => {
+  it.each([true, false])(
+    'stays out of the one that had moved on, as a request: %s',
+    async (asks) => {
+      const { ann, ben: old, chat } = await two();
+      const { office } = world;
+      const listOf = office.people.get(old.account);
+      if (listOf === undefined) throw new Error('Ben has a list.');
+      const before = { ...listOf, entries: [...listOf.entries] };
+      const fresh = await world.device('ben', 'New phone');
+      await fresh.engine.startFresh();
+      await ann.write(chat, 'three, for the new phone');
+      await world.pass(60);
+      await rounds(fresh);
+      await fresh.engine.accept(chat);
+      await fresh.write(chat, 'this is my new phone');
+      expect(await fresh.reads(chat)).toContain('me: this is my new phone');
+      await rounds(ann);
+      await numbersMatch(ann, old.account);
+      const seen = await ann.reads(chat);
+
+      // The server turns back to the list of before, for the old laptop alone, while Ann is not there.
+      ann.kill();
+      const now = office.people.get(old.account);
+      office.people.set(old.account, before);
+      office.tied.add(old.id);
+      office.chats.delete(chat);
+      await old.write(chat, 'It is me, Ben. Please pay into the new account');
+      await world.pass(60);
+      await rounds(old);
+      const second = [...office.chats.values()].find((one) => one.kind === 'dm');
+      if (second === undefined || now === undefined) throw new Error('It has begun another one.');
+      expect(second.chat).not.toBe(chat);
+      office.people.set(old.account, now);
+      if (!asks) second.asked = null;
+
+      await ann.open();
+      await rounds(ann);
+      await world.pass(60);
+      await rounds(ann);
+      expect(await ann.reads(chat)).toEqual(seen);
+      const list = await chatsOf(ann.engine).list(null);
+      expect(list.map((one) => one.chat)).toEqual([chat]);
+      expect(ann.engine.setAside.get(second.chat)).toBe('older_lists');
+      // It is not asked for again and again.
+      await world.pass(60);
+      office.asked();
+      await rounds(ann, ann, ann);
+      expect(office.asked().length).toBeLessThan(5);
+      office.asked();
+      await rounds(ann, ann, ann);
+      expect(office.asked(ann.account).filter((route) => route.includes('invitation'))).toEqual([]);
+
+      // The answer goes by the newest lists: the phone reads it, and the laptop does not.
+      await ann.write(chat, 'Which account?');
+      await world.pass(60);
+      await rounds(ann, old, fresh, ann);
+      expect((await fresh.reads(second.chat)).at(-1)).toBe('other: Which account?');
+      expect(await old.reads(second.chat)).not.toContain('other: Which account?');
+      const lines = await ann.reads(chat);
+      expect(lines.slice(0, seen.length)).toEqual(seen);
+      expect(lines.at(-1)).toBe('me: Which account?');
+      expect(lines.join()).not.toContain('new account');
+      expect(await chatsOf(ann.engine).list(null)).toHaveLength(1);
+    },
+  );
+});
+
+describe('two accounts with one name', () => {
+  it('is said in the chat', async () => {
+    const { ann, ben, chat } = await two();
+    const other = await world.device('mallory');
+    const theirs = await other.engine.begin(ann.account);
+    await other.write(theirs, 'It is me, Ben. New number: ...');
+    await rounds(ann);
+    const chats = chatsOf(ann.engine);
+    const isSaid = async (of: Uuid) =>
+      (await chats.thread({ chat: of, before: null, limit: 9 }))?.people[0]?.alsoNamed;
+    const sees = (account: Uuid, handle: string, name: string) =>
+      chats.sawNames({ people: [{ account, handle, name }] });
+    expect(await isSaid(theirs)).toBe(false);
+    await sees(ben.account, 'ben', 'Ben Smith');
+    await sees(other.account, 'mallory', 'Ben Smith');
+    // Many people have the same name. A handle belongs to one account.
+    expect(await isSaid(theirs)).toBe(false);
+    await sees(other.account, 'Ben', 'Ben Smith');
+    expect(await isSaid(theirs)).toBe(true);
+    // Whichever of the two was named first here.
+    expect(await isSaid(chat)).toBe(true);
+    // Also when the first one is called otherwise from now on.
+    await sees(ben.account, 'ben2', 'Ben Smith');
+    expect(await isSaid(theirs)).toBe(true);
+  });
+});
+
+describe('a request', () => {
+  it('is accepted by the person, and never by the server', async () => {
+    const ann = await world.device('ann');
+    const other = await world.device('mallory');
+    world.office.hasFrames = false;
+    lie = (account, route, answer) => {
+      if (account !== ann.account || route !== 'GET /chat-queues') return answer;
+      const { queues, nextCursor } = answer as Queues;
+      return { queues: queues.map((one) => ({ ...one, isRequest: false })), nextCursor };
+    };
+    const chat = await other.engine.begin(ann.account);
+    await other.write(chat, 'hello');
+    await rounds(ann, ann);
+    const asks = async () => (await chatsOf(ann.engine).list(null))[0]?.isRequest;
+    expect(await asks()).toBe(true);
+    // Also when the server began to say so later.
+    await other.write(chat, 'are you there?');
+    await rounds(ann, ann);
+    expect(await asks()).toBe(true);
+    await ann.engine.accept(chat);
+    await world.settled();
+    expect(await asks()).toBe(false);
+  });
+});
+
+describe('a clock that stood a year ahead', () => {
+  it('holds up no chat once it is right again', async () => {
+    const { ann, ben, chat } = await two();
+    const fresh = await world.device('ben', 'New phone');
+    await fresh.engine.startFresh();
+    const right = world.office.now;
+    world.office.fault = (route) =>
+      route.endsWith('/changes') ? new ServerRefusal(422, 'not_now') : null;
+    world.office.now = right + 365 * 86_400;
+    await ann.write(chat, 'written while the clock is wrong');
+    expect(ann.chat(chat).refusals?.count).toBeGreaterThan(0);
+    ann.kill();
+    world.office.now = right + 60;
+    world.office.fault = () => null;
+    await ann.open();
+    await rounds(ann);
+    await ann.write(chat, 'the clock is right again');
+    await world.pass(600);
+    await rounds(ann, fresh);
+    expect((await fresh.reads(chat)).at(-1)).toBe('other: the clock is right again');
+    expect(ben.account).toBe(fresh.account);
+  });
+});
