@@ -11,13 +11,7 @@ const NOW = Math.floor(Date.now() / 1000);
 function expect(what, isRight) {
   if (!isRight) throw new Error(what);
 }
-async function answerOf(promise, what) {
-  const { answer, error, handle } = await promise;
-  expect(`${what}: ${error}`, error === undefined);
-  return { answer, handle };
-}
-
-/** A window nobody closes must not be waited for. */
+/** What gives no answer must not be waited for, a window nobody closes for one. */
 const within = (seconds, promise) =>
   Promise.race([
     promise,
@@ -25,6 +19,12 @@ const within = (seconds, promise) =>
       globalThis.setTimeout(() => resolve({ error: 'no answer' }), seconds * 1_000),
     ),
   ]);
+async function answerOf(promise, what) {
+  const { answer, error, handle } = await within(60, promise);
+  expect(`${what}: ${error}`, error === undefined);
+  return { answer, handle };
+}
+
 /** No passkey is there: what counts is a code of ours, and that nothing of the system comes with it. */
 async function askPasskey(core, handle) {
   const ask = (options) =>
@@ -46,6 +46,7 @@ async function askPasskey(core, handle) {
 }
 
 async function run() {
+  globalThis.console.error('protected-core-started');
   const core = requireNativeModule('ProtectedCore');
   const input = (records) => JSON.stringify({ account: ANN, deviceClass: 'ios', records });
   const open = (records, isKept = true) =>

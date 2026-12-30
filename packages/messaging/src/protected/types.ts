@@ -250,10 +250,15 @@ export const PROTECTED_ERRORS = [
   /** More entries than one identity has. */
   'list_full',
   /**
-   * A new entry from more than a day ahead. The clock of this device is behind, or that of the one that
+   * A new entry from more than two days ahead, on a server from more than one. The clock of this device is behind, or that of the one that
    * signed it was wrong. It says nothing against the person: wait, and ask again later.
    */
   'list_ahead',
+  /**
+   * There are two lists of the own account, and nothing new is built on one of them: no device and no
+   * recovery key. Reading and writing go on. `lists.reset` ends it.
+   */
+  'own_list_fraud',
   'signature_invalid',
   'too_many_devices',
   'too_many_people',
@@ -360,7 +365,10 @@ export type ContactView = {
   state: ContactState;
   /** The newest list known. */
   list: ListView | null;
-  /** When another identity took the place of the known one: one quiet line in the chat. */
+  /**
+   * When another identity took the place of the known one, one of before included: one quiet line in the
+   * chat. Of the own account: when the server gave it another identity, or its own one back.
+   */
   identityChangedAt: UnixSeconds | null;
   firstSeen: UnixSeconds | null;
   /** True as long as the person has the same identity. A new device does not end it. */
@@ -1053,6 +1061,11 @@ export interface ProtectedCore {
         entries: readonly Uint8Array[];
         sealed: Uint8Array;
         /**
+         * The last piece of the archive, null when there is none. It says up to which entry the list went:
+         * when the server gives a shorter one, `restore` throws `list_older` and signs nothing.
+         */
+        newest: Uint8Array | null;
+        /**
          * The one device the person gives up for this one. Only a full list allows it, and wants it:
          * without it `restore` throws `too_many_devices` there.
          */
@@ -1062,7 +1075,8 @@ export interface ProtectedCore {
     ): Promise<RecoveredDevice>;
     /**
      * From 1 on, in order. A piece that is refused is passed: its writer was no device of this
-     * account, or the bytes were changed.
+     * account, or the bytes were changed. But `list_older` ends the restoring: the piece was written
+     * on a longer list than the one the server gave.
      */
     read(bytes: Uint8Array): Promise<Moved & { lines: readonly ArchiveLine[] }>;
     /** After the last piece: the device is `active`. */

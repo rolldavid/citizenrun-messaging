@@ -837,7 +837,11 @@ describe('the core of tests', () => {
     } as const;
     const piece = await ann.core.recovery.add([line], 1, NOW);
     const phone = await device(server, ANN);
-    const given = { entries: server.entries.get(ANN) ?? [], sealed: setup.sealed };
+    const given = {
+      entries: server.entries.get(ANN) ?? [],
+      sealed: setup.sealed,
+      newest: piece.bytes,
+    };
     expect(await ann.core.recovery.check(PASSKEY, setup.sealed)).toMatchObject({ opens: true });
     const wrong = { ...PASSKEY, output: Uint8Array.from([9]) };
     await expect(phone.core.recovery.restore(wrong, given, NOW)).rejects.toMatchObject({

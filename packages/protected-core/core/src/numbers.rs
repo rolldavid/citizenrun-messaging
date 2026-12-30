@@ -89,6 +89,8 @@ impl Core {
                     at: now,
                     identity: Hex(number.other.identity.0),
                     own: Hex(number.own.identity.0),
+                    is_over: false,
+                    turns: self.device.turns,
                 },
             )?;
         }

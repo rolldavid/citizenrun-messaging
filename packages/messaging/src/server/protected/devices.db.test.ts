@@ -520,7 +520,7 @@ describe('the recovery key', () => {
     const lost = await phone(one.account, 'android');
     const back = await lost.core.recovery.restore(
       secret,
-      { entries: list?.entries ?? [], sealed: setup.sealed },
+      { entries: list?.entries ?? [], sealed: setup.sealed, newest: null },
       SECONDS,
     );
     expect(await hand(lost, { ...back, view: undefined as never }, 2)).toEqual({
@@ -582,6 +582,7 @@ describe('the recovery key', () => {
       const given = {
         entries: list?.entries ?? [],
         sealed: setup.sealed,
+        newest: null,
         ...(gone === undefined ? {} : { gone }),
       };
       const restored = await comer.core.recovery.restore(secret, given, SECONDS);

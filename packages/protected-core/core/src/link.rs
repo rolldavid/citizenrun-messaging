@@ -268,6 +268,7 @@ impl Core {
     /// The old device: `text` is what the camera read, `offer` what the server gave for it.
     pub fn link_read(&mut self, text: &str, offer: &[u8], now: u64) -> Result<LinkRequestView> {
         self.must_be_active()?;
+        self.must_be_one_list()?;
         let code = Code::read(text)?;
         if self.crypto.hash(offer)? != code.offer {
             return Err(Error::LinkMismatch);
@@ -295,6 +296,7 @@ impl Core {
     /// has refused what came out of it.
     pub fn link_approve(&mut self, request: &Id, now: u64) -> Result<LinkApproval> {
         self.must_be_active()?;
+        self.must_be_one_list()?;
         let (offer, secret) = self
             .requests
             .get(request)

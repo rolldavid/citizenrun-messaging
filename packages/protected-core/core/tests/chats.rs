@@ -8,6 +8,7 @@ use protected_core::binding::Kind;
 use protected_core::chats::*;
 use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
+use protected_core::limits::DAY;
 use protected_core::wire::id_of;
 use serde_json::json;
 
@@ -478,4 +479,22 @@ fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
     let refused = |ann: &mut Phone, files| ann.core.chat_seal(input(2, files)).err();
     assert_eq!(refused(&mut ann, files), Some(Error::FileDamaged));
     assert_eq!(refused(&mut ann, Vec::new()), Some(Error::Malformed));
+}
+
+/// The clock of a device stood far ahead when it renewed its keys. With the right time again it does not
+/// wait until then.
+#[test]
+fn a_clock_that_was_wrong_does_not_put_off_new_keys() {
+    let (mut ann, _, mut queue) = accepted();
+    let ahead = now() + 400 * DAY;
+    queue.change(&ann.renew());
+    ann.core
+        .chat_open(queue.at(queue.0.len() as u64), ahead)
+        .unwrap();
+    let brief = |at| ann.core.brief(&CHAT.0, at).unwrap().renew_at;
+    let every = brief(ahead) - ahead;
+    assert!((7 * DAY..40 * DAY).contains(&every));
+    assert_eq!(brief(ahead + DAY), ahead + every);
+    // Due now, and not in more than a year.
+    assert_eq!(brief(now()), now());
 }

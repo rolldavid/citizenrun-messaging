@@ -8,6 +8,7 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use serde::{Deserialize, Serialize};
 
 use crate::binding::{Lists, EXTENSION, ROSTER_CHANGE};
+use crate::books::{Book, Shelf, Told};
 use crate::chats::Chat;
 use crate::crypto::{Crypto, Key};
 use crate::error::{Error, Result};
@@ -137,50 +138,36 @@ enum Whose {
     Nobodys,
 }
 
-/// All a device knows of the lists of one account.
-#[derive(Clone)]
-struct Book {
-    list: List,
-    kept: Vec<Raw>,
-    /// Two true entries under one number were seen.
-    fraud: bool,
-}
-impl Book {
-    /// Whether another true entry stands under a number of this list. Only a true signature makes it a
-    /// proof: anybody can write a false one. `None`: the list does not reach that far yet.
-    fn differs(
-        &self,
-        crypto: &Crypto,
-        number: u32,
-        hash: Hash,
-        bytes: &[u8],
-    ) -> Result<Option<bool>> {
-        if number == 0 || number > self.list.number() {
-            return Ok(None);
-        }
-        let before = number as usize - 1;
-        if self.list.entries[before].1 == hash {
-            return Ok(Some(false));
-        }
-        List::read(crypto, self.list.account, &self.kept[..before])?.next(crypto, bytes)?;
-        Ok(Some(true))
-    }
-}
-/// What an answer comes to, when all of it holds.
-struct Told {
-    book: Book,
-    /// Lists of identities given up, the newest last, and before them those kept by name alone.
-    former: Vec<Book>,
-    left: Vec<Hex<48>>,
-    news: Vec<EntryView>,
-    changed: bool,
-}
-
 pub struct Contact {
     pub record: ContactRecord,
     pub list: List,
     /// As `former` of the record: the list, and whether two were shown.
     pub former: Vec<(List, bool)>,
+}
+
+impl Contact {
+    fn open(
+        crypto: &Crypto,
+        sealer: &Sealer,
+        key: &str,
+        id: &str,
+        value: &[u8],
+    ) -> Result<(Id, Self)> {
+        let id = crate::wire::id_from(id)?;
+        let record: ContactRecord = sealer.open_json(crypto, key, value)?;
+        let list = List::kept(crypto, id, &record.entries)?;
+        let former = record.former.iter();
+        let former = former.map(|one| Ok((List::kept(crypto, id, &one.entries)?, one.fraud)));
+        let former = former.collect::<Result<_>>()?;
+        Ok((
+            id,
+            Self {
+                record,
+                list,
+                former,
+            },
+        ))
+    }
 }
 
 /// The lists a device goes by: its own and those of its contacts.
@@ -197,9 +184,9 @@ impl Known {
         }
         let place = |identity: &Hash| {
             let contact = self.contacts.get(account)?;
-            let left = contact.record.left.iter().map(|left| &left.0);
+            let past = contact.record.past.iter().map(|past| &past.identity.0);
             let former = contact.former.iter().map(|(list, _)| &list.identity);
-            left.chain(former)
+            past.chain(former)
                 .chain([&contact.list.identity])
                 .position(|known| known == identity)
         };
@@ -240,6 +227,8 @@ pub struct Core {
     pub(crate) files: crate::files::Files,
     pub(crate) recovery: Option<crate::recovery::RecoveryRecord>,
     fresh: bool,
+    /// Records of contacts that could not be read: they go with the next beginning.
+    lost: Vec<String>,
 }
 
 pub(crate) fn entry_view(entry: &Entry, hash: &Hash) -> EntryView {
@@ -276,6 +265,7 @@ impl Core {
         let mut contacts = HashMap::new();
         let mut packages_saved = Saved::default();
         let mut recovery = None;
+        let mut lost = Vec::new();
         for Record { key, value } in &records {
             let value = &value.0;
             if key == "device" {
@@ -285,23 +275,11 @@ impl Core {
             } else if key.starts_with("package/") {
                 packages_saved.read(&crypto, &sealer, key, value)?;
             } else if let Some(id) = key.strip_prefix("contact/") {
-                let id = crate::wire::id_from(id).map_err(|_| Error::StateDamaged)?;
-                let record: ContactRecord = sealer.open_json(&crypto, key, value)?;
-                let list =
-                    List::kept(&crypto, id, &record.entries).map_err(|_| Error::StateDamaged)?;
-                let former = record.former.iter().map(|before| {
-                    let list = List::kept(&crypto, id, &before.entries);
-                    Ok((list.map_err(|_| Error::StateDamaged)?, before.fraud))
-                });
-                let former = former.collect::<Result<_>>()?;
-                contacts.insert(
-                    id,
-                    Contact {
-                        record,
-                        list,
-                        former,
-                    },
-                );
+                match Contact::open(&crypto, &sealer, key, id, value) {
+                    Ok((id, contact)) => drop(contacts.insert(id, contact)),
+                    // One person less, and not the whole device: this one is learned anew.
+                    Err(_) => lost.push(key.clone()),
+                }
             } else {
                 return Err(Error::StateDamaged);
             }
@@ -311,7 +289,7 @@ impl Core {
             return Err(Error::StateDamaged);
         }
         let fresh = device.is_none();
-        let device = match device {
+        let mut device = match device {
             Some(device) => device,
             None => DeviceRecord {
                 device: Uid(crypto.id()?),
@@ -325,11 +303,18 @@ impl Core {
                 handle_seen: None,
                 learned_at: None,
                 link: None,
-                former: Vec::new(),
+                past: Vec::new(),
+                turns: 0,
+                was: None,
+                changed_at: None,
+                lost: Vec::new(),
                 fraud: false,
                 archive: None,
             },
         };
+        let lost_ids = lost.iter().filter_map(|key| key.strip_prefix("contact/"));
+        let lost_ids = lost_ids.filter_map(|id| crate::wire::id_from(id).ok());
+        device.lost.extend(lost_ids.map(Uid));
         let own = if device.entries.is_empty() {
             None
         } else {
@@ -356,6 +341,7 @@ impl Core {
             files: Default::default(),
             recovery,
             fresh,
+            lost,
         })
     }
 
@@ -434,9 +420,11 @@ impl Core {
         if is_over {
             self.device.link = None;
         }
-        if std::mem::take(&mut self.fresh) || is_over {
+        let lost = std::mem::take(&mut self.lost);
+        if std::mem::take(&mut self.fresh) || is_over || !lost.is_empty() {
             self.save_device()?;
         }
+        self.writes.extend(lost.into_iter().map(|key| (key, None)));
         Ok((self.device.state, self.own_list(now)))
     }
 
@@ -446,6 +434,15 @@ impl Core {
             DeviceState::StateOld => Err(Error::StateOld),
             _ => Err(Error::DeviceNotActive),
         }
+    }
+
+    /// Nothing is built on an own list there are two of: a new device or a recovery key would stand on one
+    /// of them alone.
+    pub(crate) fn must_be_one_list(&self) -> Result<()> {
+        if self.device.fraud {
+            return Err(Error::OwnListFraud);
+        }
+        Ok(())
     }
 
     pub(crate) fn own(&self) -> Result<&List> {
@@ -498,7 +495,10 @@ impl Core {
                     ContactState::None
                 },
                 list,
-                identity_changed_at: None,
+                identity_changed_at: self
+                    .device
+                    .changed_at
+                    .filter(|_| *account == self.known.account),
                 first_seen: None,
                 compared: None,
             };
@@ -519,6 +519,8 @@ impl Core {
             compared: record.compared.map(|c| ComparedView {
                 at: c.at,
                 still_true: !record.fraud
+                    && !c.is_over
+                    && c.turns == self.device.turns
                     && c.identity.0 == contact.list.identity
                     && self
                         .known
@@ -700,10 +702,15 @@ impl Core {
             self.device.state = DeviceState::Active;
         }
         if first {
-            let before = self.known.own.as_ref().map(|own| Hex(own.identity));
-            self.device
-                .former
-                .extend(before.filter(|b| b.0 != list.identity));
+            // Ended by this device itself, so it knows for certain that it is over.
+            let before = self.shelf(&self.known.account).book;
+            if let Some(before) = before.filter(|b| b.list.identity != list.identity) {
+                self.device.past.push(before.past(true));
+                crate::books::forget(&mut self.device.past);
+                self.device.turns += 1;
+            }
+            self.device.was = None;
+            self.device.changed_at = None;
             self.device.entries.clear();
             self.device.own_seen = None;
             self.device.fraud = false;
@@ -721,7 +728,12 @@ impl Core {
         let stands = list
             .device(&self.device.device.0)
             .is_some_and(|d| d.key == self.device.keys.public() && d.class == self.class);
-        if !stands && !matches!(self.device.state, DeviceState::New | DeviceState::Linking) {
+        let is_out = [
+            DeviceState::New,
+            DeviceState::Linking,
+            DeviceState::Replaced,
+        ];
+        if !stands && !is_out.contains(&self.device.state) {
             self.device.state = DeviceState::Removed;
         }
         if self.device.state != DeviceState::Linking {
@@ -837,7 +849,12 @@ impl Core {
             Some((named, _, _)) => named == identity,
             None => self.log.is_none(),
         };
-        let told = self.told(&account, &entries, is_named, now)?;
+        if account == self.known.account && self.known.own.is_none() {
+            // A device that is not on the list learns it by linking alone.
+            return Err(Error::DeviceNotActive);
+        }
+        let shelf = self.shelf(&account);
+        let told = shelf.told(&self.crypto, account, &entries, is_named, now)?;
         let list = &told.book.list;
         if let (Some((identity, number, hash)), false) = (named, told.book.fraud) {
             if identity != list.identity {
@@ -861,10 +878,16 @@ impl Core {
         let Told {
             book,
             former,
-            left,
+            past,
             news,
             changed,
         } = told;
+        // What was known of a person is lost, so nobody can say that nothing has changed.
+        let was_lost = self.device.lost.contains(&Uid(account));
+        if was_lost {
+            self.device.lost.retain(|one| one.0 != account);
+        }
+        let changed = changed || was_lost;
         let old = self.known.contacts.remove(&account).map(|c| c.record);
         let record = ContactRecord {
             entries: book.kept,
@@ -877,7 +900,10 @@ impl Core {
             } else {
                 old.as_ref().and_then(|o| o.identity_changed_at)
             },
-            compared: old.as_ref().and_then(|o| o.compared),
+            compared: old.as_ref().and_then(|o| o.compared).map(|c| Compared {
+                is_over: c.is_over || changed,
+                ..c
+            }),
             fraud: book.fraud,
             former: former
                 .iter()
@@ -886,7 +912,7 @@ impl Core {
                     fraud: before.fraud,
                 })
                 .collect(),
-            left,
+            past,
         };
         self.known.contacts.insert(
             account,
@@ -907,147 +933,65 @@ impl Core {
         })
     }
 
-    /// Reads an answer about somebody's lists, beside what is known of them. **Nothing known is given up
-    /// for something that came in:** an identity that was left never comes back, whatever stands in front
-    /// of it; a list gets longer and never shorter; two true entries under one number stay a proof. An
-    /// answer that would undo any of that counts for nothing, but for the proof that may be in it.
-    fn told(
-        &self,
-        account: &Id,
-        entries: &[Raw],
-        is_named: impl Fn(&Hash) -> bool,
-        now: u64,
-    ) -> Result<Told> {
-        let (known, known_former, known_left) = self.books(account);
-        let (mut book, mut former) = (known.clone(), known_former.clone());
-        let mut news = Vec::new();
-        let (mut changed, mut goes_back) = (false, false);
-        let mut proof = None;
-        for bytes in entries {
-            let (claim, first) = lists::claims(&bytes.0)?;
-            let hash = lists::hash_of(&self.crypto, &bytes.0)?;
-            let identity = claim.identity.unwrap_or(hash);
-            let is_current = book.as_ref().is_some_and(|b| b.list.identity == identity);
-            if known_left.iter().any(|left| left.0 == identity) {
-                goes_back = true;
-                continue;
-            }
-            let of_it = former.iter().chain(&book);
-            if let Some(of_it) = of_it.rev().find(|b| b.list.identity == identity) {
-                match of_it.differs(&self.crypto, claim.number, hash, &bytes.0)? {
-                    Some(true) => {
-                        proof = Some(identity);
-                        break;
-                    }
-                    Some(false) => {
-                        // Said again: nothing new, unless another identity was named in between.
-                        goes_back |= changed && !is_current;
-                        continue;
-                    }
-                    None if !is_current => {
-                        goes_back = true;
-                        continue;
-                    }
-                    None => {}
-                }
-            }
-            if let (Some(book), true) = (&mut book, is_current) {
-                book.list.next(&self.crypto, &bytes.0)?;
-                lists::not_ahead(claim.time, now)?;
-                book.kept.push(bytes.clone());
-            } else {
-                // The first keys of a person, or another identity. Only the log makes them count.
-                // Before there is a log, the server's word has to do: comparing finds a false one.
-                if !first {
-                    return Err(Error::ListInvalid);
-                }
-                if !is_named(&identity) {
-                    return Err(Error::LogProofInvalid);
-                }
-                let begun = Book {
-                    list: List::begin(&self.crypto, *account, &bytes.0)?,
-                    kept: vec![bytes.clone()],
-                    fraud: false,
-                };
-                lists::not_ahead(claim.time, now)?;
-                if let Some(before) = book.replace(begun) {
-                    former.push(before);
-                    changed = true;
-                }
-                news.clear();
-            }
-            news.push(entry_view(&claim, &hash));
-        }
-        if let Some(identity) = proof {
-            let is_it = |b: &Book| b.list.identity == identity;
-            if !book.as_ref().is_some_and(is_it) {
-                // Of an identity that this answer went away from: the proof is all that is kept of it.
-                (book, former) = (known, known_former);
-                news.clear();
-                changed = false;
-            }
-            let mut of_it = book.iter_mut().chain(&mut former);
-            let of_it = of_it.find(|b| is_it(b)).ok_or(Error::ListInvalid)?;
-            of_it.fraud = true;
-        } else if goes_back {
-            return Err(Error::ListOlder);
-        }
-        let mut left = known_left;
-        let by_name = former.len().saturating_sub(FORMER_LISTS);
-        left.extend(former.drain(..by_name).map(|b| Hex(b.list.identity)));
-        if left.len() + former.len() >= IDENTITIES {
-            return Err(Error::ListFull);
-        }
-        Ok(Told {
-            book: book.ok_or(Error::ListInvalid)?,
-            former,
-            left,
-            news,
-            changed,
-        })
-    }
-
-    /// The list of an account, those before it, and the names of the ones before those.
-    fn books(&self, account: &Id) -> (Option<Book>, Vec<Book>, Vec<Hex<48>>) {
+    /// What is known of the lists of an account. Of the own ones before, the end alone.
+    fn shelf(&self, account: &Id) -> Shelf {
         if *account == self.known.account {
             let own = self.known.own.clone().map(|list| Book {
                 list,
                 kept: self.device.entries.clone(),
                 fraud: self.device.fraud,
             });
-            return (own, Vec::new(), self.device.former.clone());
+            return Shelf {
+                book: own,
+                former: Vec::new(),
+                past: self.device.past.clone(),
+            };
         }
         let Some(contact) = self.known.contacts.get(account) else {
-            return (None, Vec::new(), Vec::new());
+            return Shelf::default();
         };
         let record = &contact.record;
-        let book = Book {
-            list: contact.list.clone(),
-            kept: record.entries.clone(),
-            fraud: record.fraud,
-        };
         let former = contact.former.iter().zip(&record.former);
         let former = former.map(|((list, fraud), before)| Book {
             list: list.clone(),
             kept: before.entries.clone(),
             fraud: *fraud,
         });
-        (Some(book), former.collect(), record.left.clone())
+        Shelf {
+            book: Some(Book {
+                list: contact.list.clone(),
+                kept: record.entries.clone(),
+                fraud: record.fraud,
+            }),
+            former: former.collect(),
+            past: record.past.clone(),
+        }
     }
 
     fn learn_own(&mut self, told: Told, now: u64) -> Result<Learned> {
-        if self.known.own.is_none() {
-            // A device that is not on the list learns it by linking alone.
-            return Err(Error::DeviceNotActive);
-        }
         self.device.entries = told.book.kept;
         self.device.fraud = told.book.fraud;
-        self.device.former = told.left;
-        let before = told.former.iter().map(|b| Hex(b.list.identity));
-        self.device.former.extend(before);
+        self.device.past = told.past;
+        let before = told.former.iter().map(|book| book.past(false));
+        self.device.past.extend(before);
+        crate::books::forget(&mut self.device.past);
+        if told.changed {
+            // The device is out while the account has another identity, and what it was when that goes.
+            let was = self.device.state;
+            let was = *self.device.was.get_or_insert(was);
+            self.device.state = was;
+            self.device.turns += 1;
+            self.device.changed_at = Some(now);
+        }
         self.set_own(told.book.list)?;
         if told.changed {
-            self.device.state = DeviceState::Replaced;
+            let mine = self.device.device.0;
+            let mut own = self.known.own.iter().flat_map(|own| &own.entries);
+            if own.any(|(entry, _)| entry.device == mine) {
+                self.device.was = None;
+            } else {
+                self.device.state = DeviceState::Replaced;
+            }
         }
         self.save_device()?;
         Ok(Learned {
@@ -1399,4 +1343,89 @@ fn app_name(key: &str) -> Result<()> {
 
 fn is_new(device: &Listed, now: u64) -> bool {
     device.by != device.device && now.saturating_sub(device.since) < NEW_DEVICE_NOTICE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::id_of;
+
+    const NOW: u64 = 1_800_000_000;
+    const PEOPLE: [Id; 3] = [id_of([1; 16]), id_of([2; 16]), id_of([3; 16])];
+
+    fn open(account: Id, records: Vec<Record>) -> Result<Core> {
+        Core::open(
+            account,
+            Class::Ios,
+            zeroize::Zeroizing::new([5; 32]),
+            records,
+            None,
+        )
+    }
+    fn first(account: Id) -> (Core, Raw) {
+        let mut core = open(account, Vec::new()).unwrap();
+        core.begin(NOW).unwrap();
+        let entry = core.list_first(NOW).unwrap().entry;
+        core.list_accepted(&entry, NOW).unwrap();
+        (core, Raw(entry))
+    }
+
+    /// As when a rule gets stricter, or a record is damaged.
+    #[test]
+    fn a_contact_that_does_not_read_costs_that_contact_and_not_the_device() {
+        let [ann, ben, cat] = PEOPLE;
+        let mut core = first(ann).0;
+        let learn = |core: &mut Core, account: Id, entry: &Raw| {
+            let entries = vec![entry.clone()];
+            core.learn(LearnInput {
+                account: Uid(account),
+                entries,
+                proof: None,
+                handle: None,
+                now: NOW,
+            })
+            .unwrap()
+            .contact
+        };
+        let (of_ben, of_cat) = (first(ben).1, first(cat).1);
+        learn(&mut core, ben, &of_ben);
+        learn(&mut core, cat, &of_cat);
+        let mut record = core.known.contacts[&ben].record.clone();
+        let last = record.entries[0].0.len() - 1;
+        record.entries[0].0.truncate(last);
+        core.save(&format!("contact/{}", crate::wire::id_text(&ben)), &record)
+            .unwrap();
+        let mut store = BTreeMap::new();
+        let mut keep = |core: &mut Core| {
+            for Write { key, value } in core.take_writes() {
+                match value {
+                    Some(value) => drop(store.insert(key, value)),
+                    None => drop(store.remove(&key)),
+                }
+            }
+            let of = store.iter().map(|(key, value)| Record {
+                key: key.clone(),
+                value: value.clone(),
+            });
+            of.collect::<Vec<_>>()
+        };
+        let mut core = open(ann, keep(&mut core)).unwrap();
+        assert_eq!(core.begin(NOW).unwrap().0, DeviceState::Active);
+        let mut core = open(ann, keep(&mut core)).unwrap();
+        assert!(core.lost.is_empty());
+        assert_eq!(core.contact(&ben, NOW).state, ContactState::None);
+        assert!(core.contact(&cat, NOW).identity_changed_at.is_none());
+        // Learned again, with a line: what was known before is lost.
+        let seen = learn(&mut core, ben, &of_ben);
+        assert_eq!(seen.identity_changed_at, Some(NOW));
+        let mut core = open(ann, keep(&mut core)).unwrap();
+        assert_eq!(core.contact(&ben, NOW), seen);
+        assert!(core.device.lost.is_empty());
+        // The record of the device itself is another matter.
+        let mut records = keep(&mut core);
+        for one in records.iter_mut().filter(|one| one.key == "device") {
+            one.value.0[20] ^= 1;
+        }
+        assert!(open(ann, records).is_err());
+    }
 }
