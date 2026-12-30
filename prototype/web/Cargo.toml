@@ -1,0 +1,15 @@
+[package]
+name = "private-chat-web"
+description = "Prototype. Browser binding of the core, meant to run in a web worker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+private-chat-core = { path = "../core" }
+wasm-bindgen = "=0.2.131"

@@ -1,0 +1,21 @@
+[package]
+name = "private-chat-core"
+description = "Prototype. Group messaging state for one device, on top of an existing MLS implementation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+openmls.workspace = true
+openmls_traits.workspace = true
+openmls_rust_crypto.workspace = true
+openmls_basic_credential.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+openmls = { workspace = true, features = ["js"] }
+
+[dev-dependencies]
+openmls_libcrux_crypto.workspace = true
+serde_json = "1"
