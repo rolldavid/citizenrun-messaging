@@ -34,12 +34,11 @@ export class Lists {
     const news = await this.#post.people(chat, since);
     if (news === null) return 'known';
     const wanted: KnownList[] = [];
-    for (const { account, number } of news.people) {
+    for (const { account, identity, number } of news.people) {
       if (number === null || account === this.#core.device.account) continue;
       const known = await this.#known(account);
       // A new identity counts from 1 again, so its number may be the one that is known.
-      const isPair = this.#kept.chats.get(chat)?.kind === 'dm';
-      if (isPair || known.identity === null || known.number !== number || isAgain) {
+      if (known.identity !== identity || known.number !== number || isAgain) {
         wanted.push(known);
       }
     }

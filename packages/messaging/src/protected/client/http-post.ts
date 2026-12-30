@@ -290,8 +290,8 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
       const answer = await send('GET /chat-queues/{id}/people', { id: chat, query });
       if (answer === null) return null;
       const people = answer.people.flatMap(
-        ({ account, role, listNumber, devices, absent, isClosed }) =>
-          role === 'invited' ? [] : [{ account, number: listNumber, devices, absent, isClosed }],
+        ({ account, role, identity, listNumber: number, devices, absent, isClosed }) =>
+          role === 'invited' ? [] : [{ account, identity, number, devices, absent, isClosed }],
       );
       return { lists: answer.lists, people };
     },

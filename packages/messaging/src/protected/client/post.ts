@@ -127,6 +127,8 @@ export type OwnDevices = {
 
 export type PersonOfChat = {
   account: Uuid;
+  /** Whose list it is: a new identity counts from 1 again. Null: this person has none. */
+  identity: Hash | null;
   /** Of the newest list. Null: this person has none. */
   number: number | null;
   /** Those in the group, by the server's book. */
