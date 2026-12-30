@@ -14,3 +14,4 @@ await import('../client/learn.test.ts');
 await import('../client/pace.test.ts');
 await import('../client/two-versions.test.ts');
 await import('../client/strangers.test.ts');
+await import('../client/false-identity.test.ts');

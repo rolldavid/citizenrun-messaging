@@ -765,6 +765,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const gone = new Set(change.removed.map(keyOf));
     const members = [...chat.members.filter((member) => !gone.has(keyOf(member))), ...change.added];
     const accounts = new Set(people.map((person) => person.account));
+    // Another identity: only the one this device knows as the present one.
+    for (const { account: of, identity } of people) {
+      const old = chat.binding.roster.find((person) => person.account === of)?.identity ?? null;
+      const known = identityOf(of === account ? own : contacts.get(of));
+      if (identity !== null && old !== null && identity !== old && identity !== known) {
+        return refuse('list_older');
+      }
+    }
     const before = new Map(chat.binding.roster.map((person) => [person.account, person.role]));
     const role = before.get(change.by.account);
     const isLed =
