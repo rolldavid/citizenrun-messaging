@@ -183,7 +183,10 @@ export type ChatState =
   /** Made here; the server has not taken it yet. Texts are sealed already. */
   | 'starting'
   | 'active'
-  /** Other people's request: read, and nothing put into the queue before it is accepted. */
+  /**
+   * Other people's request: read, and nothing put into the queue before it is accepted. It stays one
+   * through a loss and through every new period, whoever begins it.
+   */
   | 'request'
   /** A change must go first: `neededChange` says which. */
   | 'change_needed'
@@ -993,7 +996,10 @@ export interface ProtectedCore {
     /** The server took the start. */
     started(chat: Uuid, now: UnixSeconds): Promise<Joined>;
     join(input: JoinInput): Promise<Joined>;
-    /** After "Accept" in a request. From here on this device may put something into the queue. */
+    /**
+     * After "Accept" in a request, in every state. From here on this device may put something into the
+     * queue. Said again, or of a chat that was begun here, it changes nothing.
+     */
     acceptRequest(chat: Uuid, now: UnixSeconds): Promise<Joined>;
     /** Without anything to add or remove it renews the keys. */
     change(input: ChangeInput): Promise<Prepared>;

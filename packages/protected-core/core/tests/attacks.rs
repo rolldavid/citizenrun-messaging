@@ -1077,3 +1077,150 @@ fn an_entry_from_days_ahead_waits_and_accuses_nobody() {
     // The own list goes on when the own clock is behind again.
     ben.core.recovery_remove(now()).unwrap();
 }
+
+fn a_change() -> ChangeInput {
+    ChangeInput {
+        chat: CHAT,
+        add: vec![],
+        remove: vec![],
+        roster: vec![],
+        now: now(),
+    }
+}
+/// Ben has not said yes: he is asked, and nothing leaves his device, also when it starts anew.
+fn is_asked(ben: &mut Phone) {
+    *ben = ben.again();
+    assert_eq!(ben.state(), ChatState::Request);
+    assert_eq!(ben.seal(90, "from nobody").err(), Some(Error::Held));
+    let change = ben.core.chat_change(a_change());
+    assert_eq!(change.err(), Some(Error::Held));
+}
+fn loses_a_change(ben: &mut Phone, to: u64) {
+    let brief = ben.core.chat_skip(&CHAT.0, to, true, now()).unwrap();
+    ben.keep();
+    assert_eq!(brief.state, ChatState::Broken);
+    *ben = ben.again();
+    assert_eq!(ben.seal(90, "from nobody").err(), Some(Error::Held));
+}
+
+/// A server that loses a change on purpose, or a stranger who begins anew, must not say yes for Ben.
+#[test]
+fn a_request_stays_one_through_every_period_the_other_side_begins() {
+    let (mut ann, mut ben, _) = pair();
+    is_asked(&mut ben);
+    loses_a_change(&mut ben, 2);
+    let prepared = begin_again(&mut ann, &mut ben, 2, 2).unwrap();
+    let brief = join_again(&mut ben, &prepared, 2, 3).unwrap();
+    assert_eq!(brief.state, ChatState::Request);
+    is_asked(&mut ben);
+    // Without a loss as well, and after a second one.
+    let prepared = begin_again(&mut ann, &mut ben, 3, 3).unwrap();
+    join_again(&mut ben, &prepared, 3, 4).unwrap();
+    is_asked(&mut ben);
+    loses_a_change(&mut ben, 5);
+    let prepared = begin_again(&mut ann, &mut ben, 4, 5).unwrap();
+    join_again(&mut ben, &prepared, 4, 6).unwrap();
+    is_asked(&mut ben);
+    // The words he is asked with can be read, and his yes opens the chat.
+    let text = ann.seal(1, "do you know me").unwrap();
+    let words = Envelope {
+        chat: CHAT,
+        period: 4,
+        place: 7,
+        kind: EnvelopeKind::Text,
+        message: Some(text.message),
+        bytes: text.envelope,
+    };
+    assert_eq!(open(&mut ben, words), "do you know me");
+    is_asked(&mut ben);
+    let brief = ben.core.chat_accept(&CHAT.0, now()).unwrap();
+    assert_eq!(brief.state, ChatState::Active);
+    ben.keep();
+    ben = ben.again();
+    ben.seal(2, "now I do").unwrap();
+}
+
+#[test]
+fn a_request_stays_one_when_the_device_was_taken_out_and_in_again() {
+    let (mut ann, mut ben, mut queue) = pair();
+    let device = ben.core.name().into();
+    let change = ann.core.chat_change(ChangeInput {
+        add: vec![ben.package()],
+        remove: vec![device],
+        ..a_change()
+    });
+    let change = change.unwrap();
+    ann.keep();
+    queue.change(&change);
+    assert_eq!(bodies(&ben.read(&queue)), ["out"]);
+    ben = ben.again();
+    assert_eq!(ben.state(), ChatState::Out);
+    let prepared = PreparedStart {
+        chat: CHAT,
+        period: 1,
+        place: 0,
+        epoch: 0,
+        invitation: change.invitation,
+    };
+    join_again(&mut ben, &prepared, 1, 2).unwrap();
+    is_asked(&mut ben);
+}
+
+#[test]
+fn a_request_stays_one_through_a_period_of_the_own_device() {
+    let (mut ann, mut ben, _) = pair();
+    loses_a_change(&mut ben, 2);
+    let role = |account| RoleOf {
+        account,
+        role: Role::Member,
+    };
+    let (prepared, _) = ben
+        .core
+        .chat_start(StartInput {
+            chat: CHAT,
+            kind: Kind::Dm,
+            period: 2,
+            roster: vec![role(ANN), role(BEN)],
+            packages: vec![ann.package()],
+            previous_place: Some(2),
+            now: now(),
+        })
+        .unwrap();
+    ben.keep();
+    // Not even with the start.
+    assert_eq!(ben.seal(90, "from nobody").err(), Some(Error::Held));
+    ben.core.chat_started(&CHAT.0, now()).unwrap();
+    ben.keep();
+    is_asked(&mut ben);
+    // For Ann, who began it all, the chat goes on.
+    let brief = join_again(&mut ann, &prepared, 2, 3).unwrap();
+    assert_eq!(brief.state, ChatState::Active);
+}
+
+/// Ann comes back with another phone and other keys: she is no more accepted than before.
+#[test]
+fn a_request_stays_one_when_the_other_person_has_a_new_identity() {
+    let (_, mut ben, _) = pair();
+    let mut again = Phone::new(ANN);
+    again.learn(&ben);
+    ben.learn(&again);
+    is_asked(&mut ben);
+    loses_a_change(&mut ben, 2);
+    let prepared = begin_again(&mut again, &mut ben, 2, 2).unwrap();
+    join_again(&mut ben, &prepared, 2, 3).unwrap();
+    is_asked(&mut ben);
+}
+
+#[test]
+fn a_yes_counts_in_a_chat_that_has_to_begin_anew_first() {
+    let (mut ann, mut ben, _) = pair();
+    loses_a_change(&mut ben, 2);
+    let brief = ben.core.chat_accept(&CHAT.0, now()).unwrap();
+    assert_eq!(brief.state, ChatState::Broken);
+    ben.keep();
+    ben = ben.again();
+    let prepared = begin_again(&mut ann, &mut ben, 2, 2).unwrap();
+    let brief = join_again(&mut ben, &prepared, 2, 3).unwrap();
+    assert_eq!(brief.state, ChatState::Active);
+    ben.seal(1, "hello").unwrap();
+}
