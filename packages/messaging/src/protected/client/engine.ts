@@ -22,7 +22,7 @@ import { Errands, putErrand } from './errands.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
 import { isShown, maySend, readOwnWord } from './content.ts';
-import { Kept } from './kept.ts';
+import { Kept, neverOpened } from './kept.ts';
 import type { Move } from './kept.ts';
 import { requestOf } from './link-code.ts';
 import { Lists } from './lists.ts';
@@ -423,6 +423,7 @@ export class Engine {
         gone.push(...before.filter(isGone));
         this.#unnamed = new Set(before.filter(isGone).map(({ chat }) => chat));
         await this.#takeBack(all.filter(({ chat }) => this.#unnamed.has(this.#kept.chatOf(chat))));
+        for (const one of all) if (this.#isUnled(one)) await this.#unlead(one.chat);
         news = all.filter((one) => this.#isHeard(one));
       } catch (error) {
         if (!(error instanceof ServerFault)) throw error;
@@ -718,6 +719,22 @@ export class Engine {
     const isAccepted = status !== null && !waitsForYes;
     move.putChat({ ...newChat(chat, 'dm'), people, status, isAccepted, waitsForYes });
   }
+  /**
+   * A chat that never opened here was taken for one with somebody, and the chat with that person followed
+   * it. The server names another one now: it stands by itself again, and its group says who is in it.
+   */
+  #isUnled({ chat, person }: ChatNews): boolean {
+    if (this.#kept.chats.has(chat) || this.#kept.moved.get(chat)?.isUnproven !== true) return false;
+    const { people = [] } = this.#kept.chats.get(this.#kept.chatOf(chat)) ?? {};
+    return person !== null && !people.includes(person);
+  }
+  async #unlead(chat: Uuid): Promise<void> {
+    this.setAside.delete(chat);
+    await this.#kept.move((move) => {
+      move.comesBack(chat);
+      return Promise.resolve();
+    });
+  }
   /** An id that another chat has followed is never taken for a new one: a screen may still hold it. */
   #isHeard({ chat, person }: ChatNews): boolean {
     if (this.#kept.chats.has(chat) || !this.#kept.moved.has(chat)) return true;
@@ -755,8 +772,7 @@ export class Engine {
   #isRenamed({ chat, person }: ChatNews): boolean {
     const row = this.#kept.chats.get(chat);
     if (row?.kind !== 'dm' || person === null || row.people.length === 0) return false;
-    const isUnproven = row.status === null && !row.isNew && row.pending === null;
-    return isUnproven && row.previous === null && !row.people.includes(person);
+    return neverOpened(row) && row.previous === null && !row.people.includes(person);
   }
   async #hear(move: Move, news: ChatNews): Promise<void> {
     const { account } = this.#core.device;
@@ -3067,7 +3083,8 @@ export class Engine {
       await this.#reader.remove(move, to, message, by.account);
     }
     const next = move.chat(to);
-    const conversation = next?.conversation ?? old.conversation;
+    // Of one that never opened here the server alone had said whose conversation it is.
+    const conversation = next?.conversation ?? (neverOpened(old) ? null : old.conversation);
     const differs = old.orderDiffersAt === null ? null : old.orderDiffersAt - above;
     const orderDiffersAt = differs ?? next?.orderDiffersAt ?? null;
     move.changeChat(to, { previous: null, conversation, orderDiffersAt });

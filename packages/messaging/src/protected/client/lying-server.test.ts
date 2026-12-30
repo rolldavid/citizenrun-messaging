@@ -401,6 +401,74 @@ describe('who a chat is with', () => {
     expect(await listOf(ann)).toMatchObject([request]);
   });
 
+  it.each([
+    ['opens nothing', false],
+    ['opens nothing', true],
+    ['is not there', false],
+    ['is not there', true],
+  ])(
+    'is heard once the server is honest, although a text went to the one it had named: the invitation %s, opened again: %s',
+    async (given, isRestarted) => {
+      const { ann, ben, eve } = await people();
+      // It calls the chat of a stranger one with somebody else, and no request.
+      lieTo(ann, {
+        queue: (queue) =>
+          queue.person === eve.account
+            ? {
+                ...queue,
+                person: ben.account,
+                isRequest: false,
+                invitedAt: given === 'is not there' ? null : queue.invitedAt,
+              }
+            : queue,
+        invitation: (one) => ({ ...one, welcome: one.secrets }),
+      });
+      const hours = async (count: number): Promise<void> => {
+        for (let hour = 0; hour < count; hour += 1) {
+          for (const who of [ann, ben, eve]) {
+            await who.engine.look();
+            await world.settled();
+          }
+          await world.pass(3_600);
+        }
+      };
+      const hers = await eve.engine.begin(ann.account);
+      await eve.write(hers, 'let me in');
+      await hours(3);
+      const held = await ann.engine.begin(ben.account);
+      expect(held).toBe(hers);
+      await ann.write(held, 'for ben only');
+      await hours(3);
+      if (isRestarted) await ann.restart();
+      // From now on it says what is true.
+      lies = null;
+      await hours(24);
+      const list = await listOf(ann);
+      expect(list.filter(({ other }) => other === eve.account)).toMatchObject([
+        { chat: hers, isRequest: true, state: 'request' },
+      ]);
+      expect(await ann.reads(hers)).toEqual(['other: let me in']);
+      const his = list.filter(({ other }) => other === ben.account);
+      expect(his).toMatchObject([{ isRequest: false }]);
+      expect(await ann.reads(his[0]?.chat ?? '')).toEqual(['me: for ben only']);
+      // A screen that still says "Ben" over the id of before sends nothing to her.
+      const late = { t: 'text', body: 'for ben as well', files: [] } as const;
+      await expect(
+        chatsOf(ann.engine).send({
+          chat: held,
+          person: ben.account,
+          message: world.newMessage(),
+          content: late,
+          replyTo: null,
+        }),
+      ).rejects.toMatchObject({ code: 'wrong_person' });
+      await ann.engine.accept(hers);
+      await ann.write(hers, 'hello');
+      await hours(3);
+      expect(await eve.reads(hers)).toEqual(['me: let me in', 'other: hello']);
+    },
+  );
+
   it('keeps the conversation it was first under', async () => {
     const { ann, ben } = await people();
     lieTo(ann, { queue: (queue) => ({ ...queue, conversationId: CONVERSATION }) });

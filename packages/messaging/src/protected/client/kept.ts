@@ -100,9 +100,11 @@ export class Move {
 
   /** Whoever still asks for the first chat gets the second. `up`: so far its lines were moved up there. */
   leaveFor(from: Uuid, to: Uuid, up = 0): void {
-    const { status = null, waitsForYes = true } = this.chat(from) ?? {};
+    const row = this.chat(from);
+    const { status = null, waitsForYes = true } = row ?? {};
+    const isUnproven = row !== null && neverOpened(row);
     this.dropChat(from);
-    this.lead(from, { to, up, status, waitsForYes });
+    this.lead(from, { to, up, status, waitsForYes, isUnproven });
   }
   lead(from: Uuid, followed: Followed): void {
     this.moved.set(from, followed);
@@ -189,6 +191,10 @@ export class Move {
 }
 
 const BLOCKED = 'blocked';
+/** Neither opened nor begun here. Who is in it is known from the server alone. */
+export const neverOpened = ({ status, isNew, pending }: ChatRow): boolean =>
+  status === null && !isNew && pending === null;
+
 /** Another chat stands in its place, and what stood in it so far above. */
 export type Followed = {
   to: Uuid;
@@ -197,6 +203,8 @@ export type Followed = {
   status: ChatBrief | null;
   /** Whether that chat still waited for this person's yes. */
   waitsForYes: boolean;
+  /** It never opened here: only the server had said whose it was. */
+  isUnproven: boolean;
 };
 
 export class Kept {
@@ -249,8 +257,9 @@ export class Kept {
         up = 0,
         status = null,
         waitsForYes = waitedForYes({ status }),
+        isUnproven = false,
       } = value as Partial<Followed> & { from: Uuid; to: Uuid };
-      this.moved.set(from, { to, up, status, waitsForYes });
+      this.moved.set(from, { to, up, status, waitsForYes, isUnproven });
     }
   }
 
