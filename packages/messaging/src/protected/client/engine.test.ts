@@ -751,9 +751,19 @@ describe('a chat after a declined request', () => {
     await ben.engine.accept(one?.chat ?? '');
     await ben.write(one?.chat ?? '', 'yes');
     await world.pass(60);
-    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: are you there', 'me: once more', 'other: yes']);
+    expect(await ann.reads(chat)).toEqual([
+      'me: hello',
+      'me: are you there',
+      'me: once more',
+      'other: yes',
+    ]);
     await ann.restart();
-    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: are you there', 'me: once more', 'other: yes']);
+    expect(await ann.reads(chat)).toEqual([
+      'me: hello',
+      'me: are you there',
+      'me: once more',
+      'other: yes',
+    ]);
   });
 
   it('is one when both begin at the same moment', async () => {
