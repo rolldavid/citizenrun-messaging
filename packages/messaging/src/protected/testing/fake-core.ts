@@ -250,6 +250,11 @@ type StoredDevice = {
   former: Former[];
   /** How often the own identity has changed. */
   turns: number;
+  /**
+   * The identity whose list this device came onto. Another one in its place is a foreign list, whoever
+   * stands on it.
+   */
+  identity: string | null;
   /** What this device was before the server gave its account another identity. */
   was: DeviceState | null;
   /** When the server gave the account another identity, or its own one back. */
@@ -420,6 +425,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     fraud: false,
     former: [],
     turns: 0,
+    identity: null,
     was: null,
     changedAt: null,
     lost: [],
@@ -1205,15 +1211,17 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       }
       if (isOwn) {
         if (isChanged) {
-          own.was ??= own.state;
-          own.state = own.was;
           own.turns += 1;
           own.changedAt = learnt.now;
         }
+        if (identityOf(book) === own.identity) {
+          own.state = own.was ?? own.state;
+          own.was = null;
+        } else {
+          own.was ??= own.state;
+          own.state = 'replaced';
+        }
         const writes = setOwn({ ...book, former });
-        const isMine = own.entries.some(({ device }) => device === own.device);
-        if (isChanged && !isMine) own.state = 'replaced';
-        else if (isChanged) own.was = null;
         writes.push(ownRecord());
         return { writes, contact: viewContact(account, learnt.now), news };
       }
@@ -1319,7 +1327,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (current !== null) former.push({ ...current, isOut: false });
     return {
       book,
-      former: former.slice(-IDENTITIES),
+      // The one whose list this device came onto is never forgotten.
+      former: former.filter(
+        (one, place) => place >= former.length - IDENTITIES || identityOf(one) === own.identity,
+      ),
       news: book.entries.map(viewOf),
       isChanged: current !== null,
     };
@@ -1464,6 +1475,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }),
       replace: (now) =>
         call(() => {
+          if (own.state !== 'state_old') mustBeActive();
           const before = own.device;
           const entry = { ...sign('replace', id(), deviceClass, now), by: before };
           return signed(entry);
@@ -1479,6 +1491,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           // It stood on the list already.
           if (own.entries.some((one) => entryHash(one) === entryHash(entry))) return answer([]);
           if (isFirst && entry.device !== own.device) return refuse('list_invalid');
+          // On a foreign list nothing of this device is taken.
+          if (!isFirst && own.state === 'replaced') return refuse('list_invalid');
           const next = isFirst ? [entry] : [...own.entries, entry];
           devicesOf(next);
           const former = [...own.former];
@@ -1488,6 +1502,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             own.turns += 1;
           }
           if (isFirst) {
+            // While the server shows a foreign list, the one this device came onto is not that one.
+            for (const one of former) one.isOut ||= identityOf(one) === own.identity;
+            own.identity = entry.identity;
             own.state = 'active';
             own.checked.account = null;
             own.link = null;
@@ -1599,6 +1616,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           own.entries = entries;
           own.link = null;
           own.state = 'waiting';
+          own.identity = identityOf(own);
           joinChat({ ...given.join, now });
           return {
             writes: [ownRecord(), chatRecord(given.join.expected.chat)],
@@ -2036,6 +2054,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           }
           own.entries = entries;
           own.state = 'waiting';
+          own.identity = identityOf(own);
           recovery = { device: last.device, key, isHeard: false, read: 0, time: now };
           const next = signed({
             ...sign(isTaken ? 'recovery_replace' : 'add', own.device, deviceClass, now),

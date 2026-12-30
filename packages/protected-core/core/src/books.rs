@@ -62,6 +62,8 @@ pub struct Shelf {
     /// Lists of identities before, the newest last, and before those the ones of which the end alone is kept.
     pub former: Vec<Book>,
     pub past: Vec<Past>,
+    /// The identity that is never forgotten: the one whose list this device came onto.
+    pub keep: Option<Hash>,
 }
 /// What an answer comes to, when all of it holds.
 pub struct Told {
@@ -201,7 +203,7 @@ impl Shelf {
         let over = self.former.len().saturating_sub(FORMER_LISTS);
         let over = self.former.drain(..over).map(|book| book.past(false));
         self.past.extend(over);
-        forget(&mut self.past);
+        forget(&mut self.past, self.keep);
         Ok(Told {
             book,
             former: self.former,
@@ -214,9 +216,13 @@ impl Shelf {
 
 /// Of so many the oldest is forgotten. Nobody is shut out by that, and nothing comes back unseen: a
 /// forgotten identity that is shown again is a new one, with its line.
-pub fn forget(past: &mut Vec<Past>) {
-    let over = past.len().saturating_sub(IDENTITIES);
-    past.drain(..over);
+pub fn forget(past: &mut Vec<Past>, keep: Option<Hash>) {
+    let mut over = past.len().saturating_sub(IDENTITIES);
+    past.retain(|one| {
+        let goes = over > 0 && Some(one.identity.0) != keep;
+        over -= usize::from(goes);
+        !goes
+    });
 }
 
 /// Puts what is new of a list to what is known of it. True: there are two true entries under one number,
