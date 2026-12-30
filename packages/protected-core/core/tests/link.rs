@@ -896,3 +896,14 @@ fn a_recovery_key_that_has_brought_a_device_back_is_whole() {
     again(&mut old, &mut store);
     assert_eq!(old.recovery_state(now()), Ok(RecoveryState::Ready));
 }
+
+#[test]
+fn a_phone_with_a_wrong_clock_hears_that_it_is_the_clock() {
+    let day = 86_400;
+    let (mut old, _) = first(ANN);
+    let mut new = device(ANN);
+    let code = new.link_show(now() + 3 * day).unwrap();
+    assert_eq!(read(&mut old, &code), Err(Error::ClockWrong));
+    let code = new.link_show(now() + day).unwrap();
+    read(&mut old, &code).unwrap();
+}

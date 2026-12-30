@@ -200,7 +200,7 @@ fn a_group_in_an_epoch_no_group_can_have_is_not_entered() {
         let (mut ann, _, mut cat, _) = chat();
         at_epoch(&mut ann, epoch);
         let (package, _, _) = cat.packages(1, false, now()).unwrap().remove(0);
-        let (package, _) = read_package(&cat.crypto, &package).unwrap();
+        let (package, _) = read_package(&cat.crypto, &package, now()).unwrap();
         // Ann's own change stops at the last epoch.
         let own = ann.chat_change(ChangeInput {
             chat: CHAT,

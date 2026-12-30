@@ -45,6 +45,7 @@ const STEPS: Record<ProtectedErrorCode, Step> = {
   list_fraud: 'stop',
   list_full: 'learn',
   list_ahead: 'wait',
+  clock_wrong: 'wait',
   own_list_fraud: 'stop',
   entry_pending: 'wait',
   log_split: 'stop',

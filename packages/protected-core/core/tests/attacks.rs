@@ -259,6 +259,57 @@ fn a_device_of_a_former_identity_or_of_an_older_list_begins_no_new_period() {
     assert_eq!(refused, Some(Error::ChangeRefused));
 }
 
+/// A server hands Ann rubbish, or keeps a change back, so that she has to come in again. Then it gives her a
+/// start of the very period she is in, made with the keys of a phone Ben has lost.
+#[test]
+fn a_device_that_was_taken_off_does_not_bring_anybody_into_the_same_period_again() {
+    let lose = |ann: &mut Phone, place, is_rubbish| {
+        if is_rubbish {
+            let envelope = Envelope {
+                chat: CHAT,
+                period: 2,
+                place,
+                kind: EnvelopeKind::Change,
+                message: None,
+                bytes: Raw(vec![7; 300]),
+            };
+            assert!(open(ann, envelope).starts_with("unreadable"));
+        } else {
+            ann.core.chat_skip(&CHAT.0, place, true, now()).unwrap();
+            ann.keep();
+        }
+    };
+    for (is_rubbish, is_new_identity) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let (mut ann, mut ben, _) = accepted();
+        let mut lost = ben.again();
+        if is_new_identity {
+            ben = Phone::new(BEN);
+            ben.learn(&ann);
+        } else {
+            longer_list(&mut ben, 1);
+        }
+        ann.learn(&ben);
+        let prepared = begin_again(&mut ben, &mut ann, 2, 1).unwrap();
+        join_again(&mut ann, &prepared, 2, 2).unwrap();
+        lose(&mut ann, 3, is_rubbish);
+        assert_eq!(ann.state(), ChatState::Broken);
+
+        lost.core.chat_forget(&CHAT.0).unwrap();
+        lost.keep();
+        let theirs = begin_again(&mut lost, &mut ann, 2, 3).unwrap();
+        for mut ann in [ann.again(), ann] {
+            let refused = join_again(&mut ann, &theirs, 2, 4).err();
+            assert_eq!(refused, Some(Error::ChangeRefused));
+            assert_eq!(ann.state(), ChatState::Broken);
+            // The true Ben gets her out of it.
+            let prepared = begin_again(&mut ben.again(), &mut ann, 3, 4).unwrap();
+            join_again(&mut ann, &prepared, 3, 5).unwrap();
+        }
+    }
+}
+
 /// Whoever opens the app late knows newer lists than those that stood when the period was begun. Its texts
 /// were true when they were written, and nothing in the chat goes back.
 #[test]
@@ -529,9 +580,10 @@ fn a_phone_whose_clock_is_wrong_by_up_to_two_days_can_be_written_to() {
     for time in clocks {
         assert_eq!(made_at(time).unwrap(), ["to a wrong clock"], "{time}");
     }
-    // The end does not move, and a clock that is further ahead is still refused.
-    assert!(made_at(now() + 3 * DAY).is_err());
-    assert!(made_at(now() - 84 * DAY - 60).is_err());
+    // The end does not move. A clock that is further off is told apart from a package that is not good.
+    for time in [now() + 2 * DAY + 60, now() + 400 * DAY, now() - 84 * DAY] {
+        assert_eq!(made_at(time), Err(Error::ClockWrong), "{time}");
+    }
 }
 
 #[test]
@@ -549,7 +601,13 @@ fn an_old_package_does_not_get_in() {
         device,
         package: Raw(bytes),
     };
-    assert!(start(&mut ann, vec![package(old)]).is_err());
+    // Whether a package is good is looked at before its time.
+    let mut spoiled = old.clone();
+    *spoiled.last_mut().unwrap() ^= 1;
+    let refused = start(&mut ann, vec![package(spoiled)]);
+    assert_eq!(refused.err(), Some(Error::SignatureInvalid));
+    let refused = start(&mut ann, vec![package(old)]);
+    assert_eq!(refused.err(), Some(Error::ClockWrong));
     let mut fresh = ben.package().package.0;
     let good = fresh.clone();
     // Bytes 6 and 7 name the suite. The others are real ones, with and without a post-quantum part.

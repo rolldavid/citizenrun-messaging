@@ -5,6 +5,7 @@ use openmls::prelude::tls_codec::Serialize;
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use protected_core::crypto::Crypto;
+use protected_core::limits::{PACKAGE_BEGINS_BEFORE, PACKAGE_LASTS};
 use protected_core::lists::{Action, Class, Entry, List};
 use protected_core::names::{Name, SUITE};
 use protected_core::proof::DeviceProof;
@@ -67,26 +68,31 @@ fn main() {
         },
         session: c.id().unwrap(),
     };
-    let long = Lifetime::init(TIME - 100_000_000, TIME + 1_000_000_000);
-    let package = KeyPackage::builder()
-        .key_package_lifetime(long)
-        .build(
-            SUITE,
-            &c.0,
-            &keys.signer(c.0.crypto()),
-            CredentialWithKey {
-                credential: Name {
-                    account,
-                    device: phone,
-                }
-                .credential(),
-                signature_key: keys.public().into(),
-            },
-        )
-        .unwrap();
-    let package = MlsMessageOut::from(package.key_package().clone())
-        .tls_serialize_detached()
-        .unwrap();
+    // Whoever reads them says what time it is, so they never run out. The second lasts a second too long, and
+    // the third begins an hour before its maker's clock, as the core once made them.
+    let (begins, ends) = (TIME - PACKAGE_BEGINS_BEFORE, TIME + PACKAGE_LASTS);
+    let times = [(begins, ends), (begins, ends + 1), (TIME - 3_600, ends)];
+    let [package, long, earlier] = times.map(|(begins, ends)| {
+        let package = KeyPackage::builder()
+            .key_package_lifetime(Lifetime::init(begins, ends))
+            .build(
+                SUITE,
+                &c.0,
+                &keys.signer(c.0.crypto()),
+                CredentialWithKey {
+                    credential: Name {
+                        account,
+                        device: phone,
+                    }
+                    .credential(),
+                    signature_key: keys.public().into(),
+                },
+            )
+            .unwrap();
+        MlsMessageOut::from(package.key_package().clone())
+            .tls_serialize_detached()
+            .unwrap()
+    });
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -105,6 +111,8 @@ fn main() {
                 "signature": hex(&proof.sign(&c, &keys).unwrap()),
             },
             "package": hex(&package),
+            "longPackage": hex(&long),
+            "earlierPackage": hex(&earlier),
         }))
         .unwrap()
     );

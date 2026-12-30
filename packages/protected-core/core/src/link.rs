@@ -56,7 +56,7 @@ impl Offer {
     }
 
     /// Reads an offer and checks what the device claims about itself.
-    pub fn read(crypto: &Crypto, bytes: &[u8]) -> Result<Self> {
+    pub fn read(crypto: &Crypto, bytes: &[u8], now: u64) -> Result<Self> {
         let mut r = Reader::new(Format::LinkOffer, bytes, max::LINK_OFFER)?;
         let offer = Self {
             request: r.id()?,
@@ -85,7 +85,7 @@ impl Offer {
             &offer.key,
         );
         crypto.verify(&offer.key, COMER, &content, &offer.comer)?;
-        let (package, name) = read_package(crypto, &offer.package)?;
+        let (package, name) = read_package(crypto, &offer.package, now)?;
         let is_its = name == offer.name
             && package.leaf_node().signature_key().as_slice() == offer.key
             && offer.class != Class::Recovery;
@@ -273,7 +273,7 @@ impl Core {
         if self.crypto.hash(offer)? != code.offer {
             return Err(Error::LinkMismatch);
         }
-        let offer = Offer::read(&self.crypto, offer)?;
+        let offer = Offer::read(&self.crypto, offer, now)?;
         if offer.request != code.request || offer.name.account != self.known.account {
             return Err(Error::LinkMismatch);
         }
