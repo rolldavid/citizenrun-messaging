@@ -107,7 +107,7 @@ export function fakeHash(text: string): string {
 
 const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-type Entry = { is: 'entry' } & Omit<ListEntryView, 'hash'>;
+type Entry = { is: 'entry'; request?: Uuid } & Omit<ListEntryView, 'hash'>;
 type Confirmation = {
   is: 'confirmation';
   account: Uuid;
@@ -1061,7 +1061,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (found.offer.expiresAt < now) {
             return refuse('link_expired');
           }
-          const entry = sign('add', found.offer.device, found.offer.deviceClass, now);
+          const entry = {
+            ...sign('add', found.offer.device, found.offer.deviceClass, now),
+            request,
+          };
           const next = signed(entry);
           const group = [...chats.entries()].find(([, chat]) => chat.binding.kind === 'own');
           if (group === undefined) {
