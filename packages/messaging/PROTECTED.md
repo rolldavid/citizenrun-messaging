@@ -306,7 +306,7 @@ Measured with this suite where the row says so. The rest is **calculated** from 
 - **A renewal sends no pieces of the tree.** Whoever adds the first person after the first renewals sends nearly the whole tree once, which is the 5.2 MB above. The next one sends only what is new.
 - **Reading the first renewals of a full group writes 180 MB**, because each writes the tree anew. It is work for the background.
 - **250 people with four devices each** cost what 1,000 people with one cost, except for taking a person out (0.3 MB), the lists (5.7 MB) and what is stored (16 MB).
-- **At the usual sizes**, with the processor slowed down: with 15, 50 and 150 people, entering and writing the first text takes 0.1, 0.3 and 0.6 seconds and loads 0.1, 0.4 and 0.9 MB. Adding the first person after the renewals takes 0.1, 0.3 and 0.5 seconds and sends 0.1, 0.4 and 0.9 MB.
+- **At the usual sizes**, measured on a computer nearly twice as fast and slowed down in the same way: with 15, 50 and 150 people, entering and writing the first text takes 0.1, 0.3 and 0.6 seconds and loads 0.1, 0.4 and 0.9 MB. Adding the first person after the renewals takes 0.1, 0.3 and 0.5 seconds and sends 0.1, 0.4 and 0.9 MB.
 - `groupPeople` and `groupDevices` are values, so that they can be lowered when phones have been measured.
 
 ## 9. The core of tests
