@@ -1,14 +1,14 @@
 import { Buffer } from 'node:buffer';
 import { list, long, Reader, u8 } from './bytes.ts';
 import type { LogPool, Query } from './database.ts';
-import { bytes, whole, writing } from './database.ts';
+import { bytes, reading, whole, writing } from './database.ts';
 import { LogError } from './error.ts';
 import type { JournalPage, LogStore } from './journal.ts';
 import { epochOfKey, journalKey, openPage, sealPage } from './journal.ts';
 import type { NameSecret, StateSigner } from './keys.ts';
 import { certain, KeyLogModule } from './module.ts';
 import type { LogName, LogValue } from './names.ts';
-import { nameBytes, readValue, released, valueBytes } from './names.ts';
+import { nameBytes, readName, readValue, released, valueBytes } from './names.ts';
 import { answers } from './rows.ts';
 
 export const LOG_LIMITS = {
@@ -85,6 +85,9 @@ class Stopped extends Error {
   }
 }
 
+/** A page of this epoch arrived outside after it was looked for. The next step makes its epoch. */
+class Overtaken extends Error {}
+
 type Head = { epoch: number; vrf: Buffer; stopped: Stop | null };
 
 const isLocked = (error: unknown): boolean =>
@@ -150,7 +153,11 @@ export async function beginLog(
 
 type Made = { epoch: number; page: JournalPage };
 
-/** Puts entries into the tree as the next epoch. Null when every value stood there already. */
+/**
+ * Puts entries into the tree as the next epoch. Null when every value stood there already. Its page goes
+ * outside before anybody can see the epoch: a database that is set back comes forward to all that was
+ * shown. When the epoch is not committed after that, the next step makes it out of the page.
+ */
 async function publish(
   query: Query,
   writer: LogWriter,
@@ -158,7 +165,7 @@ async function publish(
   entries: readonly { name: Buffer; value: Buffer }[],
   again: JournalPage | null,
 ): Promise<Made | null> {
-  const { names, signer, now } = writer;
+  const { names, signer, store, now } = writer;
   const [last] = await query('SELECT root, signed_at FROM log_epochs WHERE epoch = $1', [
     head.epoch,
   ]);
@@ -197,13 +204,9 @@ async function publish(
   }
   await query(
     `INSERT INTO log_epochs (epoch, root, entries, made_at, step, signed_at, signer, signature,
-       journal, journal_state)
-     VALUES ($1, $2, $3, $4, $5, $4, $6, $7, $8, $9)`,
-    [
-      ...[epoch, root, entries.length, time, step, page.signer, page.signature],
-      again === null ? sealPage(names, head.vrf, page) : null,
-      again === null ? 'held' : 'stored',
-    ],
+       journal_state)
+     VALUES ($1, $2, $3, $4, $5, $4, $6, $7, 'stored')`,
+    [epoch, root, entries.length, time, step, page.signer, page.signature],
   );
   const gone = entries.filter(({ value }) =>
     [released('account'), released('handle')].some((empty) => empty.equals(value)),
@@ -213,6 +216,13 @@ async function publish(
       `UPDATE log_values SET value = '' WHERE name = ANY($1) AND epoch < $2 AND value <> ''`,
       [gone.map(({ name }) => names.row(name)), epoch],
     );
+  }
+  // The last thing before the commit.
+  if (again === null) {
+    const put = await store.put(journalKey(epoch), sealPage(names, head.vrf, page));
+    if (put === 'exists') {
+      throw new Overtaken();
+    }
   }
   return { epoch, page };
 }
@@ -240,35 +250,21 @@ async function settle(query: Query, writer: LogWriter, head: Head): Promise<bool
     return true;
   }
 
-  const rootOf = async (epoch: number): Promise<Buffer> =>
-    bytes((await query('SELECT root FROM log_epochs WHERE epoch = $1', [epoch]))[0], 'root');
-  const isSame = async (epoch: number): Promise<boolean> => {
-    const sealed = await store.get(journalKey(epoch));
-    return (
-      sealed !== null && openPage(names, head.vrf, epoch, sealed).root.equals(await rootOf(epoch))
-    );
-  };
-  if (outside > 0 && !(await isSame(outside))) {
-    throw new Stopped('split');
+  if (outside > 0) {
+    const sealed = await store.get(journalKey(outside));
+    const [row] = await query('SELECT root FROM log_epochs WHERE epoch = $1', [outside]);
+    if (
+      sealed === null ||
+      !openPage(names, head.vrf, outside, sealed).root.equals(bytes(row, 'root'))
+    ) {
+      throw new Stopped('split');
+    }
   }
   const [stored] = await query(
     `SELECT coalesce(max(epoch), 0) AS epoch FROM log_epochs WHERE journal_state = 'stored'`,
   );
   if (whole(stored, 'epoch') > outside) {
     throw new Stopped('journal_gap');
-  }
-  const held = await query(
-    `SELECT epoch, journal FROM log_epochs WHERE journal_state = 'held' ORDER BY epoch`,
-  );
-  for (const row of held) {
-    const epoch = whole(row, 'epoch');
-    const put = await store.put(journalKey(epoch), bytes(row, 'journal'));
-    if (put === 'exists' && !(await isSame(epoch))) {
-      throw new Stopped('split');
-    }
-    await query(`UPDATE log_epochs SET journal = NULL, journal_state = 'stored' WHERE epoch = $1`, [
-      epoch,
-    ]);
   }
   return false;
 }
@@ -421,7 +417,6 @@ async function step(writer: LogWriter, module: KeyLogModule): Promise<StepDone> 
 export async function runLog(writer: LogWriter): Promise<LogRun> {
   const module = new KeyLogModule();
   const run: LogRun = { end: 'more', epochs: 0, entries: 0, caughtUp: 0, refused: 0 };
-  // The journal of an epoch is written with the step after it.
   for (let steps = 0; steps < LOG_LIMITS.steps; steps += 1) {
     let done: StepDone;
     try {
@@ -429,6 +424,9 @@ export async function runLog(writer: LogWriter): Promise<LogRun> {
     } catch (error) {
       if (isLocked(error)) {
         return { ...run, end: 'busy' };
+      }
+      if (error instanceof Overtaken) {
+        continue;
       }
       if (!(error instanceof Stopped)) {
         throw error;
@@ -469,10 +467,40 @@ export async function acceptLostJournal(pool: LogPool): Promise<void> {
        WHERE stopped = 'journal_gap' RETURNING epoch`,
     );
     if (rows.length > 0) {
-      await query(
-        `UPDATE log_epochs SET journal = NULL, journal_state = 'dropped'
-         WHERE journal_state = 'stored'`,
-      );
+      await query(`UPDATE log_epochs SET journal_state = 'dropped' WHERE journal_state = 'stored'`);
     }
   });
+}
+
+/**
+ * The names that changed in the log since a time, each once. For an application whose own database was set
+ * back: it wants every one of them again, with what is true there now. The time may reach back as far as
+ * the journal is kept; `gap` when pages are missing.
+ */
+export async function changedSince(
+  { pool, names, store }: Pick<LogWriter, 'pool' | 'names' | 'store'>,
+  since: number,
+): Promise<LogName[]> {
+  const { vrf, epochs } = await reading(pool, async (query) => {
+    const [head] = await query('SELECT vrf FROM log_head');
+    if (head === undefined) {
+      throw new LogError('no_log');
+    }
+    const rows = await query(
+      'SELECT epoch FROM log_epochs WHERE epoch > 0 AND made_at >= $1 ORDER BY epoch',
+      [since],
+    );
+    return { vrf: bytes(head, 'vrf'), epochs: rows.map((row) => whole(row, 'epoch')) };
+  });
+  const changed = new Map<string, LogName>();
+  for (const epoch of epochs) {
+    const sealed = await store.get(journalKey(epoch));
+    if (sealed === null) {
+      throw new LogError('gap');
+    }
+    for (const { name } of openPage(names, vrf, epoch, sealed).entries) {
+      changed.set(name.toString('hex'), readName(name));
+    }
+  }
+  return [...changed.values()];
 }

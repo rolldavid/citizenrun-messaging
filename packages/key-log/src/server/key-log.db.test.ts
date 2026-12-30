@@ -20,7 +20,7 @@ import {
 } from './testing/world.ts';
 import type { SignedState } from './keys.ts';
 import type { World } from './testing/world.ts';
-import { acceptLostJournal, beginLog, LOG_LIMITS, runLog } from './writer.ts';
+import { acceptLostJournal, beginLog, changedSince, LOG_LIMITS, runLog } from './writer.ts';
 
 const databases = new Databases();
 afterAll(() => databases.end());
@@ -357,6 +357,41 @@ describe('a log that was set back', () => {
     ).toBe(6);
   });
 
+  it('comes forward to every epoch that anybody was shown', async () => {
+    const made = await databases.make();
+    const secrets = newSecrets();
+    const at = await world(made.pool, secrets);
+    at.app.set(ADA, listOf('ada', 1));
+    await databases.close(made.pool);
+    const copy = await databases.make(made.name);
+    const on = { ...at, pool: databases.connect(made.name) };
+    // The process ends as the page goes outside, somebody asks, and then the database is lost.
+    const put = at.shelf.put.bind(at.shelf);
+    at.shelf.put = () => Promise.reject(new Error('the process ended'));
+    await expect(runLog(on)).rejects.toThrow('the process ended');
+    const shown = there(await readerOf(on).state());
+    at.shelf.put = put;
+    // After the restore somebody else is the first to change something.
+    const back = await world(copy.pool, secrets, at.shelf);
+    await log(back, [BEN, listOf('ben', 1)]);
+    const { state } = there(await readerOf(back).state(shown.state.epoch));
+    expect(state).toEqual(shown.state);
+  });
+
+  it('names what changed since a time, to be asked for again', async () => {
+    const { at, back } = await setBack();
+    await runLog(back);
+    const since = there(await readerOf(at).state(2)).time + 1;
+    const named = await changedSince(back, since);
+    expect(named).toHaveLength(3);
+    expect(named).toEqual(expect.arrayContaining([ADA, BEN, handleName('ada')]));
+    expect(await changedSince(back, at.clock.now + 1)).toEqual([]);
+    expect(await changedSince(back, at.clock.now)).toEqual([BEN]);
+    // Without the pages nobody can say it.
+    back.shelf.pages.clear();
+    await expect(changedSince(back, since)).rejects.toEqual(fails('gap'));
+  });
+
   it('stands still when the pages in between are gone, until a person decides', async () => {
     const { back } = await setBack();
     const keys = [...back.shelf.pages.keys()].sort();
@@ -472,18 +507,68 @@ describe('writing', () => {
     expect(await rows(at, 'SELECT epoch::int FROM log_values')).toEqual([{ epoch: 1 }]);
   });
 
-  it('makes no further epoch while the one before is not outside', async () => {
+  it('shows no epoch whose page is not outside', async () => {
     const at = await fresh();
     at.app.set(ADA, listOf('ada', 1));
     const put = at.shelf.put.bind(at.shelf);
     at.shelf.put = () => Promise.reject(new Error('the store is away'));
     await expect(runLog(at)).rejects.toThrow('the store is away');
-    at.app.set(BEN, listOf('ben', 1));
-    await expect(runLog(at)).rejects.toThrow('the store is away');
-    expect(there(await readerOf(at).state()).state.epoch).toBe(1);
+    expect(there(await readerOf(at).state()).state.epoch).toBe(0);
     at.shelf.put = put;
     expect(await runLog(at)).toMatchObject({ end: 'quiet', epochs: 1 });
-    expect(at.shelf.pages.size).toBe(2);
+    expect(at.shelf.pages.size).toBe(1);
+  });
+
+  it('makes the epoch of a page that is outside, whatever was wished since', async () => {
+    const at = await fresh();
+    at.app.set(ADA, listOf('ada', 1));
+    const put = at.shelf.put.bind(at.shelf);
+    // It arrived, and the answer did not.
+    at.shelf.put = async (...page) => {
+      await put(...page);
+      throw new Error('no answer');
+    };
+    await expect(runLog(at)).rejects.toThrow('no answer');
+    expect(there(await readerOf(at).state()).state.epoch).toBe(0);
+    at.shelf.put = put;
+    at.app.set(ADA, listOf('ada', 2));
+    expect(await runLog(at)).toMatchObject({ end: 'quiet', caughtUp: 1, epochs: 1 });
+    const { entries } = await checkHistory(
+      await keysOf(at),
+      ADA,
+      there(await readerOf(at).history(ADA)),
+    );
+    expect(entries.map(({ value, epoch }) => [value, epoch])).toEqual([
+      [listOf('ada', 2), 2],
+      [listOf('ada', 1), 1],
+    ]);
+  });
+
+  it('takes a page that arrived late for its epoch, and not its own', async () => {
+    const at = await fresh();
+    at.app.set(ADA, listOf('ada', 1));
+    const [put, first] = [at.shelf.put.bind(at.shelf), at.shelf.first.bind(at.shelf)];
+    const late: { key: string; page: Uint8Array }[] = [];
+    at.shelf.put = (key, page) => {
+      late.push({ key, page });
+      return Promise.reject(new Error('no answer'));
+    };
+    await expect(runLog(at)).rejects.toThrow('no answer');
+    at.shelf.put = put;
+    // It comes in after this run has looked what is outside.
+    at.shelf.first = async () => {
+      const seen = await first();
+      const { key, page } = there(late.pop());
+      await put(key, page);
+      at.shelf.first = first;
+      return seen;
+    };
+    at.app.set(BEN, listOf('ben', 1));
+    expect(await runLog(at)).toMatchObject({ end: 'quiet', caughtUp: 1, epochs: 1 });
+    expect(await rows(at, 'SELECT epoch::int, version::int FROM log_values ORDER BY 1')).toEqual([
+      { epoch: 1, version: 1 },
+      { epoch: 2, version: 1 },
+    ]);
   });
 
   it('refuses a fork and an identity that was replaced', async () => {
