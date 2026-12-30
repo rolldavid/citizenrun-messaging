@@ -18,6 +18,10 @@
       "types": "./dist/messages/index.d.ts",
       "default": "./dist/messages/index.js"
     },
+    "./protected": {
+      "types": "./dist/protected/index.d.ts",
+      "default": "./dist/protected/index.js"
+    },
     "./rooms": {
       "types": "./dist/rooms/index.d.ts",
       "default": "./dist/rooms/index.js"

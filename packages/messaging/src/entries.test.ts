@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { describe, expect, it } from 'vitest';
 import * as client from './client/index.ts';
 import * as messages from './messages/index.ts';
+import * as protectedChats from './protected/index.ts';
 import * as rooms from './rooms/index.ts';
 import * as schemas from './schemas/index.ts';
 import * as ids from './server/ids.ts';
@@ -65,10 +66,34 @@ describe('the entries', () => {
     expect(packages).not.toContain('drizzle-orm/node-postgres');
   });
 
-  it('no name means two things', () => {
-    const names = [client, messages, rooms, schemas, server, rules, ids, store].flatMap((entry) =>
-      Object.keys(entry),
+  it('the interface of protected chats loads no library, and no entry reaches the core of tests', () => {
+    expect([...loaded('./protected/index.ts')]).toEqual([
+      './protected/index.ts',
+      './protected/types.ts',
+    ]);
+    const manifest = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    const { exports } = JSON.parse(manifest) as { exports: Record<string, { default: string }> };
+    const entries = Object.values(exports).map((entry) =>
+      entry.default.replace('./dist/', './').replace(/\.js$/, '.ts'),
     );
+    expect(entries).toContain('./protected/index.ts');
+    for (const entry of entries) {
+      expect([...loaded(entry)].filter((name) => name.includes('/testing/'))).toEqual([]);
+    }
+  });
+
+  it('no name means two things', () => {
+    const names = [
+      client,
+      messages,
+      protectedChats,
+      rooms,
+      schemas,
+      server,
+      rules,
+      ids,
+      store,
+    ].flatMap((entry) => Object.keys(entry));
     expect(names.filter((name, at) => names.indexOf(name) !== at)).toEqual([]);
   });
 
