@@ -54,7 +54,9 @@ pub mod max {
 pub const FORMER_LISTS: usize = 5;
 /// Text is padded to a multiple of this, so that its length says less.
 pub const PADDING: usize = 256;
-/// Log states a device remembers, and those of others it has not checked yet.
+/// Log states a device remembers.
 pub const LOG_STATES: usize = 200;
+/// Words of others on the log that wait for its answer. The oldest goes first.
+pub const NAMED_STATES: usize = 100;
 /// Own texts whose place has not been read yet, and refused ones that might still arrive.
 pub const OUTBOX: usize = 200;

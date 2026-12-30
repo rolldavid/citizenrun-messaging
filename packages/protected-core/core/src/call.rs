@@ -378,8 +378,8 @@ impl Core {
             }
             "log.unsettled" => Ok(json!({ "value": answer(self.log_unsettled())? })),
             "log.settle" => {
-                self.log_settle(&read::<Settle>(input)?.given)?;
-                Ok(Value::Object(Map::new()))
+                let split = self.log_settle(&read::<Settle>(input)?.given)?;
+                Ok(json!({ "split": answer(split)? }))
             }
             "log.checked" => Ok(json!({ "value": self.log_checked(&read::<OfName>(input)?.name) })),
             "log.newest" => Ok(json!({ "value": answer(self.log_newest())? })),

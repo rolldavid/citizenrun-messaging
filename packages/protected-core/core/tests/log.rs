@@ -484,10 +484,15 @@ fn a_handle_may_have_been_another_persons_before() {
 }
 /// Ann and Ben in one chat, each with the state of their own log.
 fn chat(kind: Kind, server: &mut Server) -> (Phone, Phone) {
+    let other = state(server.state.epoch, 77);
+    chat_with(kind, server, other)
+}
+/// The same, and Ben knows this state alone.
+fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone) {
     let (mut ann, mut ben) = (Phone::new(server, ANN), Phone::new(server, BEN));
     ann.learn(&ben, Some(server.lookup(&account(BEN), ben.value(1))))
         .unwrap();
-    server.state = state(server.state.epoch, 77);
+    server.state = of_ben;
     ben.learn(&ann, Some(server.lookup(&account(ANN), ann.value(1))))
         .unwrap();
     let (package, _, _) = ben.core.packages(1, false, now()).unwrap().remove(0);
@@ -570,13 +575,67 @@ fn in_a_group_one_false_word_does_not_stop_the_others() {
     let (mut ann, mut ben) = chat(Kind::Group, &mut Server::new());
     let bytes = seal(&mut ann, 2);
     let (item, place) = open(&mut ben, 2, &bytes).unwrap();
-    let Item::Unreadable { error, .. } = item else {
+    let Item::Unreadable { error, from, .. } = item else {
         panic!("{item:?}")
     };
     assert_eq!((error, place), ("log_split", 2));
+    // The client counts how many say so.
+    assert_eq!(from.map(|from| from.account), Some(ANN));
     let own = seal(&mut ben, 3);
     let (own, _) = open(&mut ben, 3, &own).unwrap();
     assert!(matches!(own, Item::Text { .. }));
+}
+
+#[test]
+fn whoever_named_another_root_is_told_when_the_log_answers() {
+    for is_other in [false, true] {
+        let mut server = Server::new();
+        let (mut ann, mut ben) = chat_with(Kind::Group, &mut server, state(11, 77));
+        for place in 2..4 {
+            let bytes = seal(&mut ann, place);
+            let (item, _) = open(&mut ben, place, &bytes).unwrap();
+            assert!(matches!(item, Item::Text { .. }));
+        }
+        let named = ben.core.log_unsettled().to_vec();
+        // One word for each person in a chat, however many texts there are.
+        assert_eq!(named.len(), 1);
+        assert_eq!((named[0].chat, named[0].account), (CHAT, ANN));
+
+        server.state = named[0].state;
+        if is_other {
+            server.state = state(server.state.epoch, 55);
+        }
+        let split = ben.core.log_settle(&server.signed()).unwrap();
+        assert_eq!(split, if is_other { named } else { vec![] });
+        assert!(ben.core.log_unsettled().is_empty());
+        // Told once.
+        assert_eq!(ben.core.log_settle(&server.signed()).unwrap(), []);
+    }
+}
+
+#[test]
+fn what_one_person_names_never_stands_against_the_word_of_the_log() {
+    let mut server = Server::new();
+    let (mut ann, mut ben) = chat_with(Kind::Group, &mut server, state(11, 77));
+    let bytes = seal(&mut ben, 2);
+    assert!(matches!(
+        open(&mut ann, 2, &bytes).unwrap().0,
+        Item::Text { .. }
+    ));
+    server.state = state(11, 33);
+    let known = server.lookup(&account(BEN), ben.value(1));
+    ann.learn(&ben, Some(known)).unwrap();
+    // The word of Ben is not forgotten by that, and the next one is known to be another.
+    assert_eq!(ann.core.log_settle(&server.signed()).unwrap().len(), 1);
+    let bytes = seal(&mut ben, 3);
+    let (item, _) = open(&mut ann, 3, &bytes).unwrap();
+    assert!(matches!(
+        item,
+        Item::Unreadable {
+            error: "log_split",
+            ..
+        }
+    ));
 }
 
 #[test]

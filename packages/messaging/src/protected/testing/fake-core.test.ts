@@ -596,6 +596,25 @@ describe('the core of tests', () => {
     await expect(look(old)).rejects.toMatchObject({ code: 'list_older' });
   });
 
+  it('tells who named another root once the log has answered', async () => {
+    const { ann, ben, server } = await pair();
+    server.epoch = 2;
+    await ann.learn(BEN);
+    const { state } = ann.proof(ANN);
+    await ann.send(CHAT, say('one'));
+    await ann.send(CHAT, say('two'));
+    expect(bodies(await ben.read(CHAT))).toEqual(['one', 'two']);
+    const named = [{ state, chat: CHAT, account: ANN, since: NOW }];
+    expect(await ben.core.log.unsettled()).toEqual(named);
+    // What a person says does not stand against the log.
+    const other = fakeLogState({ epoch: 2, root: fakeHash('another') }, NOW);
+    expect((await ben.core.log.settle(other)).split).toEqual(named);
+    expect((await ben.core.log.settle(other)).split).toEqual([]);
+    expect(await ben.core.log.unsettled()).toEqual([]);
+    await ann.send(CHAT, say('three'));
+    await expect(ben.read(CHAT)).rejects.toMatchObject({ code: 'log_split' });
+  });
+
   it('finds what somebody else wrote under the own name', async () => {
     const { ann, server } = await pair();
     const name: LogName = { type: 'account', account: ANN };

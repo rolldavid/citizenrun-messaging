@@ -24,6 +24,7 @@ import {
   type LogName,
   type LogProof,
   type LogState,
+  type NamedLogState,
   type LogValue,
   type SignedLogState,
   type Moved,
@@ -225,7 +226,7 @@ type StoredDevice = {
   entries: Entry[];
   packages: number;
   log: LogState[];
-  unsettled: LogState[];
+  unsettled: NamedLogState[];
   /** How many entries of a name were checked: of the account, and of one handle. */
   checked: { account: number | null; handle: { handle: string; count: number } | null };
   link: { offer: Offer; secret: string } | null;
@@ -810,20 +811,26 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   };
 
   const notSplit = (state: LogState): void => {
-    const known = [...own.log, ...own.unsettled].find((one) => one.epoch === state.epoch);
+    const known = own.log.find((one) => one.epoch === state.epoch);
     if (known !== undefined && known.root !== state.root) {
       refuse('log_split');
     }
   };
-  const hear = (state: LogState): void => {
+  const hear = (state: LogState, chat: Uuid, account: Uuid, now: UnixSeconds): void => {
     notSplit(state);
-    if (![...own.log, ...own.unsettled].some((one) => one.epoch === state.epoch)) {
-      own.unsettled.push(state);
-    }
+    if (own.log.some((one) => one.epoch === state.epoch)) return;
+    const isSame = (one: NamedLogState): boolean => one.chat === chat && one.account === account;
+    const since = own.unsettled.find(isSame)?.since ?? now;
+    own.unsettled = [
+      ...own.unsettled.filter((one) => !isSame(one)),
+      { state, chat, account, since },
+    ];
   };
   const learnState = (state: LogState): void => {
     notSplit(state);
-    own.unsettled = own.unsettled.filter((one) => one.epoch !== state.epoch);
+    own.unsettled = own.unsettled.filter(
+      (one) => one.state.epoch !== state.epoch || one.state.root !== state.root,
+    );
     if (!own.log.some((one) => one.epoch === state.epoch)) {
       own.log = [...own.log, state].sort((one, two) => one.epoch - two.epoch);
     }
@@ -956,7 +963,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       return refuse('repeated');
     }
     if (text.logState !== null) {
-      hear(text.logState);
+      hear(text.logState, chatId, text.from.account, now);
     }
     if (text.from.device === me().device) {
       chat.onTheirWay = chat.onTheirWay.filter(({ message }) => message !== text.message);
@@ -1623,6 +1630,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               place: envelope.place,
               kind: envelope.kind,
               error: error.code,
+              from:
+                error.code === 'log_split' || error.code === 'repeated'
+                  ? fromBytes<Text>(envelope.bytes, 'text').from
+                  : null,
             };
             if (envelope.kind === 'change') {
               chat.state = 'broken';
@@ -1821,7 +1832,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         call(() => {
           checkSigned(given);
           learnState(given.state);
-          return { writes: [ownRecord()] };
+          const isOfEpoch = (one: NamedLogState): boolean => one.state.epoch === given.state.epoch;
+          const split = own.unsettled.filter(isOfEpoch);
+          own.unsettled = own.unsettled.filter((one) => !isOfEpoch(one));
+          return { writes: [ownRecord()], split: plain(split) };
         }),
       newest: () => call(() => own.log.at(-1) ?? null),
     },

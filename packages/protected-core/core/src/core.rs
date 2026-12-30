@@ -890,18 +890,20 @@ impl Core {
 
     // ----------------------------------------------------------------------------------- the log
 
-    /// Two roots of one epoch are two logs. Neither is taken back, so that both are found again.
+    /// Two roots of one epoch are two logs. Neither is taken back, so that both are found again. Only
+    /// what the log signed counts here: a state that somebody named could be false.
     fn not_split(&self, state: &LogState) -> Result<()> {
-        let mut known = self.device.states.iter().chain(&self.device.unsettled);
+        let mut known = self.device.states.iter();
         if known.any(|known| known.epoch == state.epoch && known.root != state.root) {
             return Err(Error::LogSplit);
         }
         Ok(())
     }
 
+    /// A state the log signed. Who named another root of the epoch stays noted until `log_settle` tells.
     fn learn_state(&mut self, state: LogState) -> Result<()> {
         self.not_split(&state)?;
-        self.device.unsettled.retain(|s| s.epoch != state.epoch);
+        self.device.unsettled.retain(|named| named.state != state);
         if !self.device.states.contains(&state) {
             self.device.states.push(state);
             self.device.states.sort_by_key(|s| s.epoch);
@@ -913,12 +915,22 @@ impl Core {
     }
 
     /// A state that somebody named in a text. Whether it is true is not known yet.
-    pub(crate) fn hear_state(&mut self, state: LogState) -> Result<()> {
-        self.not_split(&state)?;
-        let mut known = self.device.states.iter().chain(&self.device.unsettled);
-        if !known.any(|known| *known == state) && self.device.unsettled.len() < LOG_STATES {
-            self.device.unsettled.push(state);
+    pub(crate) fn hear_state(&mut self, mut named: NamedState) -> Result<()> {
+        self.not_split(&named.state)?;
+        if self.device.states.contains(&named.state) {
+            return Ok(());
         }
+        let unsettled = &mut self.device.unsettled;
+        let before = unsettled
+            .iter()
+            .position(|before| (before.chat, before.account) == (named.chat, named.account));
+        if let Some(at) = before {
+            named.since = unsettled.remove(at).since;
+        }
+        if unsettled.len() >= NAMED_STATES {
+            unsettled.remove(0);
+        }
+        unsettled.push(named);
         Ok(())
     }
 
@@ -1061,14 +1073,21 @@ impl Core {
         }
     }
 
-    pub fn log_unsettled(&self) -> &[LogState] {
+    pub fn log_unsettled(&self) -> &[NamedState] {
         &self.device.unsettled
     }
-    /// The log's own word on an epoch that a text named. It may be of long ago.
-    pub fn log_settle(&mut self, given: &SignedState) -> Result<()> {
+    /// The log's own word on an epoch that a text named. It may be of long ago. Gives those who named
+    /// another root, once.
+    pub fn log_settle(&mut self, given: &SignedState) -> Result<Vec<NamedState>> {
         self.log()?.signed(&self.crypto, given)?;
         self.learn_state(given.state)?;
-        self.save_device()
+        let unsettled = std::mem::take(&mut self.device.unsettled);
+        let (split, others) = unsettled
+            .into_iter()
+            .partition(|named| named.state.epoch == given.state.epoch);
+        self.device.unsettled = others;
+        self.save_device()?;
+        Ok(split)
     }
     pub fn log_newest(&self) -> Option<LogState> {
         self.device.states.last().copied()

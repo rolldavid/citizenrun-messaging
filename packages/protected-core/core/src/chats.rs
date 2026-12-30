@@ -20,7 +20,7 @@ use crate::json::{Hex, Raw, Uid};
 use crate::limits::*;
 use crate::lists::{Class, List};
 use crate::names::{Name, SUITE};
-use crate::state::{DeviceState, Saved};
+use crate::state::{DeviceState, NamedState, Saved};
 use crate::text::{open_part, read_content, LogState, Meaning, Text};
 use crate::tree::{cut_tree, cut_welcome, whole_tree, whole_welcome};
 use crate::wire::{id_text, Id, Writer, SUITE_NUMBER};
@@ -380,6 +380,8 @@ pub enum Item {
         place: u64,
         kind: &'static str,
         error: &'static str,
+        /// Who wrote the text, where that much was certain.
+        from: Option<DeviceRef>,
     },
 }
 
@@ -1557,13 +1559,14 @@ impl Core {
             });
         }
         let before = self.chat(&id)?.meta.clone();
+        let mut author = None;
         let opened = if self.chat(&id)?.group.is_none() {
             Err(Error::NotAMember)
         } else if envelope.period != self.chat(&id)?.binding.period {
             Err(Error::WrongPeriod)
         } else {
             match envelope.kind {
-                EnvelopeKind::Text => self.open_text(&id, &envelope),
+                EnvelopeKind::Text => self.open_text(&id, &envelope, &mut author, now),
                 EnvelopeKind::Change => self.open_change(&id, &envelope, now),
             }
         };
@@ -1587,7 +1590,12 @@ impl Core {
                     chat.meta.state = ChatState::Broken;
                 }
                 let (kind, error) = (kind_name(envelope.kind), error.code());
-                Item::Unreadable { place, kind, error }
+                Item::Unreadable {
+                    place,
+                    kind,
+                    error,
+                    from: author,
+                }
             }
         };
         self.chat_mut(&id)?.meta.place = place;
@@ -1624,7 +1632,13 @@ impl Core {
         Ok(message)
     }
 
-    fn open_text(&mut self, id: &Id, envelope: &Envelope) -> Result<Item> {
+    fn open_text(
+        &mut self,
+        id: &Id,
+        envelope: &Envelope,
+        author: &mut Option<DeviceRef>,
+        now: u64,
+    ) -> Result<Item> {
         let message = envelope.message.ok_or(Error::Malformed)?;
         let hash = Hex(self.crypto.hash(&envelope.bytes.0)?);
         let own = DeviceRef::from(self.name());
@@ -1677,6 +1691,7 @@ impl Core {
         if !is_listed(&devices(&self.known, &from.account, person)?, leaf) {
             return Err(Error::NotAMember);
         }
+        *author = Some(DeviceRef::from(from));
         let text = Text::read(&zeroize::Zeroizing::new(text.into_bytes()))?;
         let chat = self.chat_mut(id)?;
         let from = DeviceRef::from(from);
@@ -1702,6 +1717,14 @@ impl Core {
                 0
             }
         };
+        if let Some(state) = text.log {
+            self.hear_state(NamedState {
+                state,
+                chat: Uid(*id),
+                account: from.account,
+                since: now,
+            })?;
+        }
         self.item(id, envelope.place, message, from, text, missing)
     }
 
@@ -1721,9 +1744,6 @@ impl Core {
             kind == Kind::Own,
             kind == Kind::Group,
         )?;
-        if let Some(state) = text.log {
-            self.hear_state(state)?;
-        }
         match meaning {
             Meaning::Leave => {
                 let leaving = &mut self.chat_mut(id)?.meta.leaving;

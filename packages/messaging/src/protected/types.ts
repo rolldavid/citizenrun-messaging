@@ -50,6 +50,8 @@ export const PROTECTED_LIMITS = {
   ownEntryInLogSeconds: 2 * DAY,
   /** An older log state says nothing about now: the server is asked again. An honest log signs each hour. */
   logStateFreshSeconds: 6 * HOUR,
+  /** So long the server may take to settle a state that somebody named. Then it counts as another log. */
+  namedStateSeconds: 1 * DAY,
   deviceProofSeconds: 600,
   requestTexts: 3,
   requestLastsSeconds: 30 * DAY,
@@ -633,7 +635,14 @@ export type Opened = Moved & {
     /** This device was taken out; its keys for the chat are gone. */
     | { type: 'out'; place: number; by: DeviceRef }
     /** Could not be read. The place is passed; a change of this kind makes the chat `broken`. */
-    | { type: 'unreadable'; place: number; kind: Envelope['kind']; error: ProtectedErrorCode };
+    | {
+        type: 'unreadable';
+        place: number;
+        kind: Envelope['kind'];
+        error: ProtectedErrorCode;
+        /** Who wrote the text, where that much was certain: always with `log_split`. */
+        from: DeviceRef | null;
+      };
   status: ChatBrief;
 };
 
@@ -797,6 +806,14 @@ export type RecoveredDevice = Moved & {
 // The log
 
 /** A state as the log signed it. The core checks the signature and nobody else has to. */
+/** What somebody named in a text. It is that person's word: the log has not confirmed it. */
+export type NamedLogState = {
+  state: LogState;
+  chat: Uuid;
+  account: Uuid;
+  /** Since when a word of this person waits for the log. */
+  since: UnixSeconds;
+};
 export type SignedLogState = {
   state: LogState;
   /** When this was the newest state, by the log's word. */
@@ -1022,10 +1039,16 @@ export interface ProtectedCore {
     own(name: LogName, proof: LogProof, now: UnixSeconds): Promise<OwnLogCheck>;
     /** The number of the newest entry checked, for the query of `GET /chat-log/own`. */
     checked(name: LogName): Promise<number | null>;
-    /** States that texts named and this device never saw. The server is asked for each. */
-    unsettled(): Promise<readonly LogState[]>;
-    /** The server's state of that epoch. Throws `log_split` when a text named another root. */
-    settle(given: SignedLogState): Promise<Moved>;
+    /**
+     * States that texts named and this device never saw: the newest word of each person in each chat.
+     * The server is asked for each epoch.
+     */
+    unsettled(): Promise<readonly NamedLogState[]>;
+    /**
+     * The server's state of that epoch. `split`: who named another root of it, told once. Throws
+     * `log_split` when the log itself signed two roots of one epoch.
+     */
+    settle(given: SignedLogState): Promise<Moved & { split: readonly NamedLogState[] }>;
     newest(): Promise<LogState | null>;
   };
 

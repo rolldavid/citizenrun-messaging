@@ -182,7 +182,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         own: (name, proof, now) => ask('log.own', { name, proof, now }),
         unsettled: () => value('log.unsettled'),
         checked: (name) => value('log.checked', { name }),
-        settle: (given) => ask<Moved>('log.settle', { given }),
+        settle: (given) => ask('log.settle', { given }),
         newest: () => value('log.newest'),
       },
       sealRecord: (kept) => value('sealRecord', { records: kept }),

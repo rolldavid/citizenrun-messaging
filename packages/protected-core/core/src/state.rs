@@ -62,6 +62,16 @@ impl Drop for Keys {
     }
 }
 
+/// A state somebody named in a text. It is that person's word and nothing more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedState {
+    pub state: LogState,
+    pub chat: Uid,
+    pub account: Uid,
+    /// Since when a word of this person waits for the log.
+    pub since: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct DeviceRecord {
     pub device: Uid,
@@ -73,7 +83,8 @@ pub struct DeviceRecord {
     pub link: Option<crate::link::Shown>,
     pub entries: Vec<Raw>,
     pub states: Vec<LogState>,
-    pub unsettled: Vec<LogState>,
+    /// What others named and this device never saw: one word for each person in each chat.
+    pub unsettled: Vec<NamedState>,
     /// The number of the newest entry in the log that was checked, of the account and of one handle.
     pub own_seen: Option<u64>,
     pub handle_seen: Option<(String, u64)>,

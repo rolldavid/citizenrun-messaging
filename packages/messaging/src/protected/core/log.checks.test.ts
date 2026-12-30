@@ -160,7 +160,8 @@ describe('the real core and the real log', () => {
     await write([nameOf(cat.core.device.account), inLog(there(cat.entries[0]).view)]);
     const known = there(await readerOf(log).state(1));
     const given = { ...known, signature: new Uint8Array(known.signature) };
-    await cat.core.log.settle(given);
+    expect((await cat.core.log.settle(given)).split).toEqual([]);
+    expect(await cat.core.log.unsettled()).toEqual([]);
     expect(await cat.core.log.newest()).toEqual(known.state);
     await expect(
       cat.core.log.settle({ ...given, state: { ...known.state, epoch: 2 } }),
