@@ -26,6 +26,15 @@ export const CLIENT_PACE = {
   coresInARow: 3,
   /** Waits before the next round after no answer came; the last one is repeated. */
   retrySeconds: [2, 5, 15, 60, 300],
+  /** Chats, or parts of a request, in a row on which the server fails. Then it is ill itself. */
+  faultsInARow: 12,
+  /**
+   * So often in one round the others are asked for after such a row. Once this many rounds have failed
+   * as well, once in a round is enough: then it is not a few chats, but the server.
+   */
+  rowsOfFaultsPerRound: 3,
+  /** Rests of a chat on which the server fails; the last one is repeated. */
+  restSeconds: [2, 15, 60, 300, 1_800],
   /** A text older than this is not sent without a question to the server, and then to the person. */
   askAgainAfterSeconds: 24 * 3_600,
   /** The server takes no message id that is a day old. One older than this gets a new one. */

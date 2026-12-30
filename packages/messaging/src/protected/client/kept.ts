@@ -343,13 +343,19 @@ export class Kept {
     this.#open.clear();
   }
 
+  /** The core does not answer any more, and no other one is opened for now. */
+  isBroken = false;
+
   /** After an error of the core outside a move: whether it still answers, and another one if not. */
   mendIfBroken(): Promise<void> {
     const mended = this.#turn.then(async () => {
       try {
         await this.core.lists.own(this.#now());
+        this.isBroken = false;
       } catch (error) {
-        if (error instanceof ProtectedError && error.code === 'internal') await this.#mend();
+        if (!(error instanceof ProtectedError) || error.code !== 'internal') return;
+        this.isBroken = this.#brokenInARow >= CLIENT_PACE.coresInARow;
+        await this.#mend();
       }
     });
     this.#turn = mended.catch(() => undefined);

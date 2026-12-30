@@ -83,7 +83,7 @@ export type PostErrorCode =
 export class PostError extends Error {
   override readonly name = 'PostError';
   readonly code: PostErrorCode;
-  /** With `refused`, the server's own code for the screen; else null. */
+  /** With `refused`, the server's own code for the screen. With `later` it may be `PAUSED`. */
   readonly reason: string | null;
   readonly afterSeconds: number | null;
   /** What was asked, without any id of it. */
@@ -101,6 +101,15 @@ export class PostError extends Error {
     this.route = route;
   }
 }
+
+/** The server answered, and failed or made no sense. That may be so for this one question alone. */
+export class ServerFault extends PostError {
+  constructor(afterSeconds: number | null = null, route: string | null = null) {
+    super('no_answer', null, afterSeconds, route);
+  }
+}
+/** The reason of `later` while protected chats are closed. */
+export const PAUSED = 'paused';
 
 /** A change or a start as it waits on this device and is posted, the same each time. */
 export type OutgoingChange =
@@ -169,13 +178,21 @@ export type PersonOfChat = {
 };
 export interface Post {
   /** Every chat of this device. */
-  chats(): Promise<readonly ChatNews[]>;
+  chats(): Promise<{
+    chats: readonly ChatNews[];
+    /** There as well, but what is said of them makes no sense. */
+    broken: readonly Uuid[];
+    /** False: some may be missing, so that one which is not named may still be there. */
+    isWhole: boolean;
+  }>;
   /**
    * What came after a place, of many chats at once and in its order. With `more` there is something
    * left, and the engine asks again from where it is then.
    */
   arrived(wanted: readonly { chat: Uuid; after: number }[]): Promise<{
     chats: readonly { chat: Uuid; head: number; arrived: readonly Arrived[] }[];
+    /** Those of which the answer makes no sense. */
+    broken: readonly Uuid[];
     more: boolean;
   }>;
   /** The server may forget what stands up to these places. */
@@ -220,7 +237,11 @@ export interface Post {
     since: number,
   ): Promise<{ lists: number; people: readonly PersonOfChat[] } | null>;
   /** What is new of the lists of these people. Who has no protected device is left out. */
-  lists(known: readonly KnownList[]): Promise<readonly PersonsLists[]>;
+  lists(known: readonly KnownList[]): Promise<{
+    lists: readonly PersonsLists[];
+    /** Whose list makes no sense, or is longer than any may be. */
+    broken: readonly Uuid[];
+  }>;
   /** One package for each device. A device without any is left out. */
   packages(chat: Uuid | null, devices: readonly DeviceRef[]): Promise<readonly DevicePackage[]>;
 

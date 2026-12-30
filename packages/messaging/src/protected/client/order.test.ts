@@ -24,6 +24,8 @@ beforeEach(() => {
     const { queues, ...rest } = answer as Fetched;
     const turned = queues.map((queue) => ({
       ...queue,
+      // One who lies about the order does not contradict himself in the same answer.
+      head: Math.max(queue.head, ...queue.envelopes.map((one) => other(one.place))),
       envelopes: queue.envelopes
         .map((one) => ({ ...one, place: other(one.place) }))
         .sort((a, b) => a.place - b.place),

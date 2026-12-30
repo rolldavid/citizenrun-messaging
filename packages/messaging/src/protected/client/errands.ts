@@ -1,7 +1,8 @@
 import type { Uuid } from '../types.ts';
 import type { Kept, Move } from './kept.ts';
-import { PostError } from './post.ts';
+import { PostError, ServerFault } from './post.ts';
 import type { Post } from './post.ts';
+import type { Rests } from './rests.ts';
 
 /** What the server still has to be told beside texts and changes. It is stored, and tried again quietly. */
 export type Errand =
@@ -37,9 +38,11 @@ export function putErrand(move: Move, errand: Errand): void {
 export class Errands {
   readonly #kept: Kept;
   readonly #post: Post;
-  constructor(kept: Kept, post: Post) {
+  readonly #rests: Rests;
+  constructor(kept: Kept, post: Post, rests: Rests) {
     this.#kept = kept;
     this.#post = post;
+    this.#rests = rests;
   }
 
   /** One that fails does not hold up the others. The first failure is told at the end. */
@@ -47,10 +50,17 @@ export class Errands {
     const failures: unknown[] = [];
     for (const { value } of await this.#kept.list('notes', GROUP)) {
       const errand = value as Errand;
+      const about = 'chat' in errand ? errand.chat : errand.person;
+      if (this.#rests.isResting('errand', about)) continue;
       try {
         await this.#do(errand);
+        this.#rests.went('errand', about);
       } catch (error) {
         if (!(error instanceof PostError)) throw error;
+        if (error instanceof ServerFault) {
+          this.#rests.failed('errand', about);
+          continue;
+        }
         // What the server refuses it refuses the next time as well.
         if (error.code !== 'refused') {
           failures.push(error);

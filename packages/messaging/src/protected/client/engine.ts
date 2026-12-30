@@ -27,7 +27,9 @@ import { Lists } from './lists.ts';
 import { LiveCore } from './live-core.ts';
 import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
-import { PostError } from './post.ts';
+import { PAUSED, PostError, ServerFault } from './post.ts';
+import { Rests, inParts } from './rests.ts';
+import type { Failing, InParts } from './rests.ts';
 import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './post.ts';
 import { Reader } from './reading.ts';
 import type { Halt } from './reading.ts';
@@ -120,6 +122,10 @@ export class Engine {
   #round: Promise<void> | null = null;
   #isRoundWanted = false;
   #failures = 0;
+  /** Chats on which the server failed one after the other. */
+  #faultsInARow = 0;
+  /** The last list of the chats came. What fails since then is not the server as a whole. */
+  #isWell = false;
   #cancelRetry: (() => void) | null = null;
   #retryAt: UnixSeconds = 0;
   #cancelReport: (() => void) | null = null;
@@ -130,6 +136,8 @@ export class Engine {
   lastRefusal: Refusal | null = null;
   /** For tests and for whoever looks for a fault, as well. */
   readonly setAside = new Map<Uuid, SetAside>();
+  /** Chats on which the server fails: see `Rests`. */
+  readonly rests: Rests;
   /** Chats the server did not know for one question, and named again when another one was to follow. */
   readonly #stands = new Set<Uuid>();
 
@@ -190,7 +198,8 @@ export class Engine {
       ownNote: (move, text) => this.#ownWord(move, text),
     });
     this.#devices = new DeviceSetup({ core, kept, post, now, newId: host.newId });
-    this.#errands = new Errands(kept, post);
+    this.rests = new Rests(now);
+    this.#errands = new Errands(kept, post, this.rests);
     kept.onStored = (chats) => {
       onNews({ type: 'chats', chats });
     };
@@ -314,6 +323,7 @@ export class Engine {
       return;
     }
     await this.#settleOwnStep();
+    const begun = this.#host.now();
     // A no to one question does not keep the texts of the others waiting.
     const refusals: PostError[] = [];
     const gone: ChatRow[] = [];
@@ -321,23 +331,36 @@ export class Engine {
       try {
         await work();
       } catch (error) {
-        if (!(error instanceof PostError) || error.code !== 'refused') throw error;
+        const isPassed = error instanceof ServerFault;
+        if (!(error instanceof PostError) || (error.code !== 'refused' && !isPassed)) throw error;
         refusals.push(error);
       }
     };
     let news: readonly ChatNews[] = [];
     const before = [...this.#kept.chats.values()].filter(({ isNew }) => !isNew);
     await unlessRefused(async () => {
-      const all = await this.#post.chats();
-      news = all.filter((one) => this.#isHeard(one));
-      const there = new Set(all.map(({ chat }) => chat));
-      gone.push(...before.filter(({ kind, chat }) => kind === 'dm' && !there.has(chat)));
+      try {
+        const { chats: all, broken, isWhole } = await this.#post.chats();
+        this.#isWell = true;
+        news = all.filter((one) => this.#isHeard(one));
+        for (const { chat } of all) this.rests.went('row', chat);
+        for (const chat of broken) this.rests.failed('row', chat);
+        const there = new Set([...all.map(({ chat }) => chat), ...broken]);
+        const isGone = ({ kind, chat }: ChatRow) => isWhole && kind === 'dm' && !there.has(chat);
+        gone.push(...before.filter(isGone));
+      } catch (error) {
+        if (!(error instanceof ServerFault)) throw error;
+        this.#isWell = false;
+        refusals.push(error);
+      }
     });
     await this.#kept.move(async (move) => {
       for (const one of news) await this.#hear(move, one);
     });
     for (const { chat, head } of news) this.#knowHead(chat, head);
-    for (const { chat, isRequest } of news) if (!isRequest) await this.#acceptedElsewhere(chat);
+    for (const { chat, isRequest } of news) {
+      if (!isRequest) await this.#byItself('accepting', chat, () => this.#acceptedElsewhere(chat));
+    }
     for (const one of news) {
       const status = this.#kept.chats.get(one.chat)?.status;
       const isInvited =
@@ -345,16 +368,20 @@ export class Engine {
         (status == null || (one.invitedAt > status.place && one.period > status.period));
       if (isInvited && status == null) {
         await unlessRefused(() =>
-          this.#inTurn(one.chat, async () => {
-            await this.#lists.read(one.chat);
-            await this.#join(one.chat, one.invitedAt ?? 0, one.period);
-          }),
+          this.#byItself('reading', one.chat, () =>
+            this.#inTurn(one.chat, async () => {
+              await this.#lists.read(one.chat);
+              await this.#join(one.chat, one.invitedAt ?? 0, one.period);
+            }),
+          ),
         );
       }
     }
     await this.#gather();
     await this.#leave(gone);
-    await unlessRefused(() => this.#fetch(news.map(({ chat }) => chat)));
+    // Without a list of the chats the ones that are known go on all the same.
+    const known = this.#isWell ? news.map(({ chat }) => chat) : [...this.#kept.chats.keys()];
+    await unlessRefused(() => this.#fetch(known, !this.#isWell));
     let renewals = 0;
     const work = [...this.#kept.chats.values()].map((row) => {
       const isDue = this.#isRenewalDue(row);
@@ -362,12 +389,61 @@ export class Engine {
       return { chat: row.chat, isRenewal: isDue && renewals <= CLIENT_PACE.renewalsPerRound };
     });
     await this.#each(work, ({ chat, isRenewal }) =>
-      this.#inBothTurns(chat, () => this.#work(chat, isRenewal)),
+      this.#byItself('writing', chat, () =>
+        this.#inBothTurns(chat, () => this.#work(chat, isRenewal)),
+      ),
     );
     await this.#errands.run();
     this.#reportLater();
+    const pause = this.rests.nextAfter(begun);
+    if (pause !== null) this.#roundIn(pause);
+    if (this.#kept.isBroken) throw new ProtectedError('internal');
     const [refusal] = refusals;
     if (refusal !== undefined) throw refusal;
+  }
+
+  /**
+   * Work on one chat that never stops that on the others. What the server fails on, or what the core or
+   * this application did not foresee, is tried again after a rest. Without a connection everything stops.
+   */
+  async #byItself(
+    what: Failing,
+    chat: Uuid,
+    work: () => Promise<void>,
+    isWanted = false,
+  ): Promise<void> {
+    if (!isWanted && this.rests.isResting(what, chat)) return;
+    try {
+      await work();
+      this.rests.went(what, chat);
+      this.#faultsInARow = 0;
+    } catch (error) {
+      const isOfAll =
+        error instanceof StoreError ||
+        this.#isClosed ||
+        (error instanceof PostError && !(error instanceof ServerFault)) ||
+        (error instanceof ProtectedError &&
+          ['locked', 'renew_device'].includes(stepAfter(error.code)));
+      if (isOfAll) throw error;
+      if (error instanceof ProtectedError) {
+        if (error.code === 'internal') await this.#kept.mendIfBroken();
+      } else if (!(error instanceof PostError)) this.#host.onUnforeseen(error);
+      this.#fails(what, chat);
+      this.#faultsInARow += 1;
+      const isIll = !this.#isWell && this.#faultsInARow > CLIENT_PACE.faultsInARow;
+      if (isIll || this.#kept.isBroken) throw error;
+    }
+  }
+  /** When nothing at all came, and the server failed too often to go on, it is not one chat's fault. */
+  #isOfAll(what: Failing, came: InParts<{ chat: Uuid }, unknown>): boolean {
+    const { given, alone, left } = came;
+    if (given.length > 0 || alone.length === 0 || (this.#isWell && left.length === 0)) return false;
+    for (const { chat } of alone) this.rests.doubted(what, chat);
+    return true;
+  }
+  #fails(what: Failing, chat: Uuid): void {
+    this.rests.failed(what, chat);
+    this.#roundIn(this.rests.nextAfter(this.#host.now()) ?? 0);
   }
 
   /** A request this device has is none any more: the person has accepted it on another one. */
@@ -538,15 +614,20 @@ export class Engine {
     return heard.catch(() => this.#guarded(() => heard));
   }
 
-  /** What came to these chats, asked for together. */
-  async #fetch(chats: readonly Uuid[]): Promise<void> {
+  /**
+   * What came to these chats, asked for together. `isAll`: the server did not say where they stand, so
+   * each is asked for.
+   */
+  async #fetch(chats: readonly Uuid[], isAll = false): Promise<void> {
     // Whatever stands still does so for a reason, and waits for the next round.
     const still = new Set<Uuid>();
+    let rowsOfFaults = 0;
     for (let answers = 0; answers < CLIENT_PACE.answersPerRound; answers += 1) {
       const wanted = chats.flatMap((chat) => {
         const row = this.#kept.chats.get(chat);
-        const head = this.#heads.get(chat) ?? 0;
+        const head = this.#heads.get(chat) ?? (isAll ? Infinity : 0);
         return row?.status == null ||
+          this.rests.isResting('reading', chat) ||
           row.trouble !== null ||
           still.has(chat) ||
           row.status.place >= head
@@ -555,16 +636,40 @@ export class Engine {
       });
       if (wanted.length === 0) return;
       // The server takes so many in one request; the others come with the next.
-      const part = wanted.slice(0, PROTECTED_LIMITS.queuesPerRequest);
-      const given = await this.#post.arrived(part);
-      const answered = new Set(given.chats.map(({ chat }) => chat));
-      for (const { chat } of part) if (!given.more && !answered.has(chat)) still.add(chat);
-      await this.#each(given.chats, async ({ chat, head, arrived }) => {
+      const part = this.rests
+        .inOrder('reading', wanted)
+        .slice(0, PROTECTED_LIMITS.queuesPerRequest);
+      const failed = (chat: Uuid): void => {
+        this.#fails('reading', chat);
+        still.add(chat);
+      };
+      const came = await inParts(part, (some) => this.#post.arrived(some));
+      if (this.#isOfAll('reading', came)) {
+        rowsOfFaults += 1;
+        const { rowsOfFaultsPerRound: most } = CLIENT_PACE;
+        const isEnough = rowsOfFaults >= (this.#failures > most ? 1 : most);
+        if (!this.#isWell || isEnough) throw new ServerFault();
+        for (const { chat } of came.alone) still.add(chat);
+        continue;
+      }
+      for (const { chat } of came.alone) failed(chat);
+      const { given: answers } = came;
+      const notAsked = new Set(came.left.map(({ chat }) => chat));
+      const hasMore = answers.some(({ more }) => more);
+      const given = answers.flatMap((answer) => answer.chats);
+      for (const chat of answers.flatMap(({ broken }) => broken)) failed(chat);
+      const answered = new Set(given.map(({ chat }) => chat));
+      for (const { chat } of part) {
+        if (!hasMore && !answered.has(chat) && !notAsked.has(chat)) still.add(chat);
+      }
+      await this.#each(given, async ({ chat, head, arrived }) => {
         this.#knowHead(chat, head);
         const before = this.#kept.chats.get(chat)?.status?.place;
-        await this.#inTurn(chat, () => this.#read(chat, arrived));
+        await this.#byItself('reading', chat, () =>
+          this.#inTurn(chat, () => this.#read(chat, arrived)),
+        );
         const hasMoved = this.#kept.chats.get(chat)?.status?.place !== before;
-        if (!hasMoved && !(given.more && arrived.length === 0)) still.add(chat);
+        if (!hasMoved && !(hasMore && arrived.length === 0)) still.add(chat);
       });
     }
     this.#wantRound();
@@ -780,7 +885,12 @@ export class Engine {
       const before = await this.#kept.outgoing(chat);
       await this.#put(move, { ...input, chat }, (before.at(-1)?.number ?? 0) + 1);
     });
-    void this.#guarded(() => this.#inTurn(chat, () => this.#work(chat, false)));
+    void this.#guarded(() => this.#workNow(chat));
+  }
+  /** The person waits for it: it is tried at once, also where the server failed a moment ago. */
+  #workNow(chat: Uuid): Promise<void> {
+    const work = () => this.#inTurn(chat, () => this.#work(chat, false));
+    return this.#byItself('writing', chat, work, true);
   }
   /** Within a move. `number`: its place among those that wait. */
   async #put(move: Move, input: Parameters<Engine['send']>[0], number: number): Promise<void> {
@@ -858,7 +968,7 @@ export class Engine {
       move.changeChat(row.chat, { refusals: null });
       return row.chat;
     });
-    if (chat !== null) await this.#guarded(() => this.#inTurn(chat, () => this.#work(chat, false)));
+    if (chat !== null) await this.#guarded(() => this.#workNow(chat));
   }
 
   /** "Discard". One whose answer is not known stays: it may have been sent. */
@@ -1061,7 +1171,9 @@ export class Engine {
         return;
       }
       if (error instanceof PostError && (error.code === 'no_answer' || error.code === 'later')) {
-        await this.#letWait(chat, new Waits(error.code === 'later' ? 'later' : 'offline'));
+        const reason =
+          error.reason === PAUSED ? PAUSED : error.code === 'later' ? 'later' : 'offline';
+        await this.#letWait(chat, new Waits(reason));
       }
       throw error;
     }
@@ -1902,7 +2014,7 @@ export class Engine {
 
   /** A chat of two is over: its next text begins another one, which follows it once the server has it. */
   async #beginAnew({ chat: previous, people }: ChatRow, next: OutgoingRow): Promise<'went'> {
-    // The server hears of a decline first. Else it would name the old chat.
+    // The server hears of a decline first. Else it would name the old chat, and is asked again.
     await this.#errands.run();
     const chat = this.#host.newId();
     const row = { ...newChat(chat, 'dm'), isNew: true, people, previous, hasOutgoing: true };
@@ -2053,8 +2165,7 @@ export class Engine {
   ): Promise<'went' | 'read_first'> {
     const { chat } = row;
     const { place, period } = pending.prepared;
-    const { chats } = await this.#post.arrived([{ chat, after: place - 1 }]);
-    const [first] = chats[0]?.arrived ?? [];
+    const [first] = (await this.#arrivedIn(chat, place - 1))?.arrived ?? [];
     const isBegun = first?.type === 'start' && first.place === place;
     if (isBegun && pending.isUnanswered && !(await this.#isInvited(chat, place))) {
       // It is this device's own: the answer was lost.
@@ -2153,13 +2264,18 @@ export class Engine {
     });
   }
 
+  /** Of one chat. What makes no sense is not taken for nothing. */
+  async #arrivedIn(chat: Uuid, after: number) {
+    const { chats, broken } = await this.#post.arrived([{ chat, after }]);
+    if (broken.length > 0) throw new ServerFault();
+    return chats[0];
+  }
   /** Reads a chat to its end, within its turn. */
   async #readFirst(chat: Uuid): Promise<void> {
     for (let answers = 0; answers < CLIENT_PACE.answersPerRound; answers += 1) {
       const after = this.#kept.chats.get(chat)?.status?.place;
       if (after === undefined) return;
-      const { chats } = await this.#post.arrived([{ chat, after }]);
-      const [given] = chats;
+      const given = await this.#arrivedIn(chat, after);
       if (given === undefined) return;
       this.#knowHead(chat, given.head);
       await this.#read(chat, given.arrived);
@@ -2181,21 +2297,28 @@ export class Engine {
   }
   #toReport() {
     return [...this.#kept.chats.values()].flatMap(({ chat, status, reported }) =>
-      status !== null && status.place > reported ? [{ chat, place: status.place }] : [],
+      status !== null && status.place > reported && !this.rests.isResting('report', chat)
+        ? [{ chat, place: status.place }]
+        : [],
     );
   }
   /** Tells the server in one request what stands on this device. */
   async tellFetched(): Promise<void> {
-    const places = this.#toReport();
+    const places = this.rests.inOrder('report', this.#toReport());
     if (places.length === 0) return;
     const { queuesPerRequest } = PROTECTED_LIMITS;
     for (let at = 0; at < places.length; at += queuesPerRequest) {
+      const tell = async (part: typeof places): Promise<void> => {
+        await this.#post.fetched(part);
+        await this.#kept.move((move) => {
+          for (const { chat, place } of part) move.changeChat(chat, { reported: place });
+          return Promise.resolve();
+        });
+      };
       const part = places.slice(at, at + queuesPerRequest);
-      await this.#post.fetched(part);
-      await this.#kept.move((move) => {
-        for (const { chat, place } of part) move.changeChat(chat, { reported: place });
-        return Promise.resolve();
-      });
+      const came = await inParts(part, (some) => tell([...some]));
+      if (this.#isOfAll('report', came)) throw new ServerFault();
+      for (const { chat } of came.alone) this.#fails('report', chat);
     }
   }
 

@@ -198,6 +198,8 @@ export type WaitReason =
   | HeldReason
   | 'offline'
   | 'later'
+  /** Protected chats are closed for now. Nothing goes another way meanwhile. */
+  | 'paused'
   /** A person's device has handed in no keys to begin with. */
   | 'keys_missing'
   | 'request'

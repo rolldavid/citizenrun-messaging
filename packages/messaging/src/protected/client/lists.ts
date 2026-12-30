@@ -2,12 +2,16 @@ import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type { ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
 import { stepAfter } from './errors.ts';
 import type { Kept, Move } from './kept.ts';
+import { ServerFault } from './post.ts';
 import type { KnownList, PersonsLists, Post } from './post.ts';
 import { keyOfNote } from './rows.ts';
 import type { NoteRow } from './rows.ts';
+import { inParts } from './rests.ts';
 
 /** What came of learning somebody's list. */
 export type Learned = 'known' | 'held' | 'stopped';
+
+const held = (before: Learned): Learned => (before === 'stopped' ? before : 'held');
 
 /** The lists of the people this device writes to. The core judges them; this only carries them. */
 export class Lists {
@@ -109,7 +113,13 @@ export class Lists {
     for (let at = 0; at < wanted.length; at += peoplePerRequest) {
       const part = wanted.slice(at, at + peoplePerRequest);
       const doubtful: KnownList[] = [];
-      for (const person of await this.#post.lists(part)) {
+      const ask = (some: readonly KnownList[]) => this.#post.lists(some);
+      const { given: first, alone, left } = await inParts(part, ask);
+      if (first.length === 0 && part.length > 0) throw new ServerFault();
+      // Whose list cannot be read is not written to for now. Nobody else has to wait for it.
+      const broken = first.flatMap((answer) => answer.broken);
+      if (alone.length + left.length + broken.length > 0) worst = held(worst);
+      for (const person of first.flatMap(({ lists }) => lists)) {
         const learned = await this.#take(person);
         if (learned === 'stopped') worst = learned;
         if (learned === 'held')
@@ -117,7 +127,9 @@ export class Lists {
       }
       // An answer that does not fit is asked for once more, from the beginning.
       if (doubtful.length === 0) continue;
-      for (const person of await this.#post.lists(doubtful)) {
+      const again = await this.#post.lists(doubtful);
+      if (again.broken.length > 0) worst = held(worst);
+      for (const person of again.lists) {
         const learned = await this.#take(person);
         if (learned !== 'known' && worst !== 'stopped') worst = learned;
       }
