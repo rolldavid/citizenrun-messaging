@@ -307,6 +307,7 @@ impl Core {
                 link: None,
                 past: Vec::new(),
                 turns: 0,
+                identity: None,
                 was: None,
                 changed_at: None,
                 lost: Vec::new(),
@@ -327,7 +328,7 @@ impl Core {
         };
         let packages = OpenMlsRustCrypto::default();
         packages_saved.restore(&packages)?;
-        Ok(Self {
+        let mut core = Self {
             crypto,
             sealer,
             class,
@@ -347,7 +348,13 @@ impl Core {
             recovery,
             fresh,
             lost,
-        })
+        };
+        if let Some(own) = core.known.own.take() {
+            core.find_identity(&own);
+            core.judge_place(&own);
+            core.known.own = Some(own);
+        }
+        Ok(core)
     }
 
     /// What has to be stored after a call, before anything leaves the device.
@@ -713,6 +720,10 @@ impl Core {
         let own = self.known.own.as_ref();
         let known = own.filter(|own| own.entries.iter().any(|(_, known)| *known == hash));
         let is_known = known.is_some();
+        // On a foreign list nothing of this device is taken, even if its entry stands there.
+        if !first && self.device.state == DeviceState::Replaced {
+            return Err(Error::ListInvalid);
+        }
         let next = self.device.next.as_ref();
         let fresh = next.is_some_and(|(id, _)| id.0 == claim.device);
         if fresh && next.is_none_or(|(_, keys)| keys.public() != claim.key) {
@@ -754,15 +765,21 @@ impl Core {
             let before = self.shelf(&self.known.account).book;
             if let Some(before) = before.filter(|b| b.list.identity != list.identity) {
                 self.device.past.push(before.past(true));
-                crate::books::forget(&mut self.device.past);
                 self.device.turns += 1;
             }
+            // While the server shows a foreign list, the one this device came onto is not that one.
+            for past in &mut self.device.past {
+                past.is_out |= Some(past.identity) == self.device.identity;
+            }
+            crate::books::forget(&mut self.device.past, None);
+            self.device.identity = Some(Hex(list.identity));
             self.device.was = None;
             self.device.changed_at = None;
             self.device.entries.clear();
             self.device.own_seen = None;
             self.device.fraud = false;
             self.device.is_own_second = false;
+            self.recovery_forget()?;
         }
         if !is_known || first {
             self.device.entries.push(Raw(entry.to_vec()));
@@ -774,6 +791,44 @@ impl Core {
 
     /// The own list has moved. What went by the one before goes with it.
     pub(crate) fn set_own(&mut self, list: List) -> Result<()> {
+        self.judge_place(&list);
+        if self.device.state != DeviceState::Linking {
+            self.device.link = None;
+        }
+        self.requests
+            .retain(|_, (offer, _)| list.device(&offer.name.device).is_none());
+        self.known.own = Some(list);
+        self.recovery_follow()
+    }
+
+    /// Whether the list this device goes by is the one it came onto.
+    pub(crate) fn is_on_own_list(&self) -> bool {
+        let own = self.known.own.as_ref();
+        own.is_some_and(|own| self.device.identity == Some(Hex(own.identity)))
+    }
+
+    /// A store of an older core does not say whose list this device came onto. It is the one with an entry
+    /// that brought this very key.
+    fn find_identity(&mut self, list: &List) {
+        if self.device.identity.is_some() {
+            return;
+        }
+        let brought = |entry: &Entry| {
+            entry.device == self.device.device.0
+                && entry.key == self.device.keys.public()
+                && entry.action.brings()
+        };
+        if list.entries.iter().any(|(entry, _)| brought(entry)) {
+            self.device.identity = Some(Hex(list.identity));
+        }
+    }
+
+    /// What this device is on the list it came onto, by its id and its key. On any other list nothing is
+    /// judged.
+    fn judge_place(&mut self, list: &List) {
+        if self.device.identity != Some(Hex(list.identity)) {
+            return;
+        }
         let stands = list
             .device(&self.device.device.0)
             .is_some_and(|d| d.key == self.device.keys.public() && d.class == self.class);
@@ -785,13 +840,10 @@ impl Core {
         if !stands && !is_out.contains(&self.device.state) {
             self.device.state = DeviceState::Removed;
         }
-        if self.device.state != DeviceState::Linking {
-            self.device.link = None;
+        // Nobody comes onto a list twice. An older core took a foreign list for the end of this device.
+        if stands && self.device.state == DeviceState::Removed {
+            self.device.state = DeviceState::Active;
         }
-        self.requests
-            .retain(|_, (offer, _)| list.device(&offer.name.device).is_none());
-        let before = self.known.own.replace(list);
-        self.recovery_follow(before.as_ref())
     }
 
     /// Codes that nobody can use any more. The secret of a code this device shows goes with the record.
@@ -1000,6 +1052,7 @@ impl Core {
                 book: own,
                 former: Vec::new(),
                 past: self.device.past.clone(),
+                keep: self.device.identity.map(|identity| identity.0),
             };
         }
         let Some(contact) = self.known.contacts.get(account) else {
@@ -1020,6 +1073,7 @@ impl Core {
             }),
             former: former.collect(),
             past: record.past.clone(),
+            keep: None,
         }
     }
 
@@ -1030,25 +1084,23 @@ impl Core {
         self.device.past = told.past;
         let before = told.former.iter().map(|book| book.past(false));
         self.device.past.extend(before);
-        crate::books::forget(&mut self.device.past);
         if told.changed {
-            // The device is out while the account has another identity, and what it was when that goes.
-            let was = self.device.state;
-            let was = *self.device.was.get_or_insert(was);
-            self.device.state = was;
             self.device.turns += 1;
             self.device.changed_at = Some(now);
         }
-        self.set_own(told.book.list)?;
-        if told.changed {
-            let mine = self.device.device.0;
-            let mut own = self.known.own.iter().flat_map(|own| &own.entries);
-            if own.any(|(entry, _)| entry.device == mine) {
-                self.device.was = None;
-            } else {
-                self.device.state = DeviceState::Replaced;
-            }
+        let list = told.book.list;
+        self.find_identity(&list);
+        let keep = self.device.identity.map(|identity| identity.0);
+        crate::books::forget(&mut self.device.past, keep);
+        if keep == Some(list.identity) {
+            self.device.state = self.device.was.take().unwrap_or(self.device.state);
+        } else {
+            // Out while the account has another identity, whoever stands on that list: and what it was
+            // before when that goes.
+            self.device.was.get_or_insert(self.device.state);
+            self.device.state = DeviceState::Replaced;
         }
+        self.set_own(list)?;
         self.save_device()?;
         Ok(Learned {
             contact: self.contact(&self.known.account.clone(), now),
@@ -1483,5 +1535,77 @@ mod tests {
             one.value.0[20] ^= 1;
         }
         assert!(open(ann, records).is_err());
+    }
+
+    /// A store of an older core: what it says of the identity goes, and the state is what it had written.
+    fn older(core: &mut Core, state: Option<DeviceState>, was: Option<DeviceState>) -> Core {
+        core.device.identity = None;
+        if let Some(state) = state {
+            core.device.state = state;
+        }
+        core.device.was = was;
+        core.save_device().unwrap();
+        let writes = core.take_writes().into_iter();
+        let records = writes.filter(|w| w.key == "device").map(|w| Record {
+            key: w.key,
+            value: w.value.unwrap(),
+        });
+        open(core.account(), records.collect()).unwrap()
+    }
+
+    #[test]
+    fn a_store_of_an_older_core_knows_its_own_list_by_its_key() {
+        use crate::lists::Entry;
+        let account = PEOPLE[0];
+        let mut core = open(account, Vec::new()).unwrap();
+        let first = core.list_first(NOW).unwrap().entry;
+        core.list_accepted(&first, NOW).unwrap();
+        let home = core.device.identity;
+        assert!(home.is_some());
+        let keys = core.crypto.new_keys().unwrap();
+        let false_one = Entry {
+            key: keys.public().to_vec(),
+            time: NOW + 1,
+            ..core.entry(Action::First, core.device.device.0, Class::Ios, &[], NOW)
+        };
+        let false_one = false_one.sign(&core.crypto, &keys, None).unwrap();
+        let learn = |core: &mut Core, entry: &[u8]| {
+            let input = LearnInput {
+                account: Uid(account),
+                entries: vec![Raw(entry.to_vec())],
+                proof: None,
+                handle: None,
+                now: NOW,
+            };
+            core.learn(input).unwrap();
+            core.state()
+        };
+
+        // On its own list: as it was, and as the older core left it after a false list.
+        let mut core = older(&mut core, None, None);
+        assert_eq!(
+            (core.state(), core.device.identity),
+            (DeviceState::Active, home)
+        );
+        let mut core = older(&mut core, Some(DeviceState::Removed), None);
+        assert_eq!(
+            (core.state(), core.device.identity),
+            (DeviceState::Active, home)
+        );
+        assert_eq!(learn(&mut core, &false_one), DeviceState::Replaced);
+        assert_eq!(learn(&mut core, &first), DeviceState::Active);
+
+        // On a foreign one: nothing is known of the own list until it comes.
+        for (state, was) in [
+            (DeviceState::Removed, None),
+            (DeviceState::Replaced, Some(DeviceState::Active)),
+        ] {
+            learn(&mut core, &false_one);
+            core = older(&mut core, Some(state), was);
+            assert_eq!((core.state(), core.device.identity), (state, None));
+            assert_eq!(learn(&mut core, &false_one), DeviceState::Replaced);
+            assert_eq!(learn(&mut core, &first), DeviceState::Active);
+            assert_eq!(core.device.identity, home);
+        }
     }
 }

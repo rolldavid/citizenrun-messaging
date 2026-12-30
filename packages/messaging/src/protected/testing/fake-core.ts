@@ -250,6 +250,11 @@ type StoredDevice = {
   former: Former[];
   /** How often the own identity has changed. */
   turns: number;
+  /**
+   * The identity whose list this device came onto. Another one in its place is a foreign list, whoever
+   * stands on it.
+   */
+  identity: string | null;
   /** What this device was before the server gave its account another identity. */
   was: DeviceState | null;
   /** When the server gave the account another identity, or its own one back. */
@@ -456,6 +461,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     fraud: false,
     former: [],
     turns: 0,
+    identity: null,
     was: null,
     changedAt: null,
     lost: [],
@@ -1256,8 +1262,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       }
       if (isOwn) {
         if (isChanged) {
-          own.was ??= own.state;
-          own.state = own.was;
           own.turns += 1;
           own.changedAt = learnt.now;
         }
@@ -1265,10 +1269,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           own.released.includes(entryHash(entry)),
         );
         own.isOwnSecond = book.fraud && (own.isOwnSecond || isGivenUp);
+        if (identityOf(book) === own.identity) {
+          own.state = own.was ?? own.state;
+          own.was = null;
+        } else {
+          own.was ??= own.state;
+          own.state = 'replaced';
+        }
         const writes = setOwn({ ...book, former });
-        const isMine = own.entries.some(({ device }) => device === own.device);
-        if (isChanged && !isMine) own.state = 'replaced';
-        else if (isChanged) own.was = null;
         writes.push(ownRecord());
         return { writes, contact: viewContact(account, learnt.now), news };
       }
@@ -1374,7 +1382,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (current !== null) former.push({ ...current, isOut: false });
     return {
       book,
-      former: former.slice(-IDENTITIES),
+      // The one whose list this device came onto is never forgotten.
+      former: former.filter(
+        (one, place) => place >= former.length - IDENTITIES || identityOf(one) === own.identity,
+      ),
       news: book.entries.map(viewOf),
       isChanged: current !== null,
     };
@@ -1384,29 +1395,31 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   const setOwn = (next: Book & { former: Former[] }): StateWrite[] => {
     const devices = devicesOf(next.entries);
     const isOn = (device: Uuid): boolean => devices.some((one) => one.device === device);
-    const was = own.entries.length === 0 ? [] : devicesOf(own.entries);
-    const isGone =
-      recovery !== null &&
-      !isOn(recovery.device) &&
-      (was.some(({ device }) => device === recovery?.device) ||
-        identityOf(own) !== identityOf(next));
     Object.assign(own, next);
     if (!isOn(own.device) && own.state !== 'replaced') own.state = 'removed';
     for (const [request, { offer }] of requests) if (isOn(offer.device)) requests.delete(request);
+    // A foreign list says nothing of the recovery key of the one this device came onto.
+    if (!isOnOwnList()) return [];
+    const key = recovery?.device;
+    const came = next.entries.some(
+      ({ device, action }) => device === key && action !== 'recovery_remove',
+    );
+    const isGone = key !== undefined && came && !isOn(key);
+    // Whoever signed for the list with this key had opened it with the passkey.
+    const isOpened = recovery?.isChecked === false && next.entries.some(({ by }) => by === key);
     if (isGone) recovery = null;
+    else if (recovery !== null && isOpened) recovery = { ...recovery, isChecked: true };
     const isHeard = hearArchive();
-    return isGone && !isHeard
-      ? [{ key: 'recovery', value: null }]
-      : isHeard
-        ? [keptRecovery()]
-        : [];
+    if (isHeard || (isOpened && !isGone)) return [keptRecovery()];
+    return isGone ? [{ key: 'recovery', value: null }] : [];
   };
+  const isOnOwnList = (): boolean => own.identity !== null && identityOf(own) === own.identity;
   const keptRecovery = (): StateWrite => keep('recovery', recovery);
 
   /** The word on the archive counts once the recovery key it names stands on the own list. */
   const hearArchive = (): boolean => {
     const said = own.archive;
-    if (said === null) return false;
+    if (said === null || !isOnOwnList()) return false;
     const listed = devicesOf(own.entries).find(({ device }) => device === said.device);
     if (listed?.deviceClass !== 'recovery') return false;
     own.archive = null;
@@ -1466,7 +1479,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   const recoveryState = (now: number) => {
     const list = listOf(own.entries, now);
     const listed = own.entries.length === 0 ? [] : devicesOf(own.entries);
-    const isOn = listed.some(({ device }) => device === recovery?.device);
+    const isOn = isOnOwnList() && listed.some(({ device }) => device === recovery?.device);
     if (list?.hasRecoveryKey === true && !isOn) return 'unavailable_here' as const;
     if (recovery === null || !isOn) {
       return (list?.devices.length ?? 0) > 1 ? ('off' as const) : ('only_this_device' as const);
@@ -1527,7 +1540,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }),
       replace: (now) =>
         call(() => {
-          if (own.state !== 'active' && own.state !== 'state_old') refuse('device_not_active');
+          if (own.state !== 'state_old') mustBeActive();
           const before = own.device;
           const entry = { ...sign('replace', id(), deviceClass, now), by: before };
           return signed(entry);
@@ -1543,6 +1556,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           // It stood on the list already.
           if (own.entries.some((one) => entryHash(one) === entryHash(entry))) return answer([]);
           if (isFirst && entry.device !== own.device) return refuse('list_invalid');
+          // On a foreign list nothing of this device is taken.
+          if (!isFirst && own.state === 'replaced') return refuse('list_invalid');
           const next = isFirst ? [entry] : [...own.entries, entry];
           devicesOf(next);
           const former = [...own.former];
@@ -1551,7 +1566,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             former.push({ entries: own.entries, fraud: own.fraud, isOut: true });
             own.turns += 1;
           }
+          const isEnded = isFirst && recovery !== null;
           if (isFirst) {
+            recovery = null;
+            // While the server shows a foreign list, the one this device came onto is not that one.
+            for (const one of former) one.isOut ||= identityOf(one) === own.identity;
+            own.identity = entry.identity;
             own.state = 'active';
             own.checked.account = null;
             own.link = null;
@@ -1564,7 +1584,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             own.state = 'waiting';
             chats.clear();
           }
-          return answer(setOwn({ entries: next, fraud: !isFirst && own.fraud, former }));
+          const moved = setOwn({ entries: next, fraud: !isFirst && own.fraud, former });
+          return answer(isEnded ? [{ key: 'recovery', value: null }, ...moved] : moved);
         }),
       release: (bytes) =>
         call(() => {
@@ -1678,6 +1699,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           own.entries = entries;
           own.link = null;
           own.state = 'waiting';
+          own.identity = identityOf(own);
           joinChat({ ...given.join, now });
           return {
             writes: [ownRecord(), chatRecord(given.join.expected.chat)],
@@ -2077,6 +2099,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }),
       check: (secret, sealed) =>
         call(() => {
+          mustBeActive();
           const { key, device } = fromBytes<{ is: 'recovery'; device: Uuid; key: string }>(
             sealed,
             'recovery',
@@ -2089,6 +2112,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }),
       add: (lines, number, now) =>
         call(() => {
+          mustBeActive();
           const listed = own.entries.length === 0 ? [] : devicesOf(own.entries);
           const kept = recovery ?? refuse('archive_damaged');
           if (!listed.some(({ device }) => device === kept.device)) refuse('archive_damaged');
@@ -2127,6 +2151,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (pending !== null && pending.gone !== gone) return refuse('entry_pending');
           own.entries = entries;
           own.state = 'waiting';
+          own.identity = identityOf(own);
           recovery = {
             device: last.device,
             key,
@@ -2146,6 +2171,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }),
       read: (bytes) =>
         call(() => {
+          if (!isOnOwnList()) refuse('device_not_active');
           const kept = recovery ?? refuse('archive_damaged');
           const piece = pieceOf(bytes, kept.key, own.entries);
           if (piece.number <= kept.read) return refuse('archive_damaged');
