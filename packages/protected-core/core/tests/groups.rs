@@ -483,6 +483,19 @@ fn somebody_who_leaves_is_taken_out_by_whoever_writes_next() {
     assert!(!matches!(world.next(CAT).unwrap(), Item::Out { .. }));
     assert_eq!(body(&world.next(CAT).unwrap()), "Cat is going");
     assert!(matches!(world.next(CAT).unwrap(), Item::Out { .. }));
+    // What a server still hands it after that is passed, and leaves it out: it is not lost.
+    let item = world.next(CAT).unwrap();
+    assert!(
+        matches!(
+            item,
+            Item::Unreadable {
+                error: "not_a_member",
+                ..
+            }
+        ),
+        "{item:?}"
+    );
+    assert_eq!(world.status(CAT).brief.state, ChatState::Out);
     assert_eq!(world.status(CAT).brief.state, ChatState::Out);
 }
 
