@@ -101,6 +101,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         learn: (input) => ask('lists.learn', input),
         contact: (of, now) => value('lists.contact', { account: of, now }),
         own: (now) => value('lists.own', { now }),
+        ownFrom: (after) => value('lists.ownFrom', { after }),
       },
       link: {
         show: (now) => ask('link.show', { now }),

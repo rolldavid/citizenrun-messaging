@@ -741,6 +741,32 @@ describe('the core of tests', () => {
     ).rejects.toMatchObject({ code: 'log_split' });
   });
 
+  it('gives back the own entries after a number, for a server that lost them', async () => {
+    const { ann } = await pair();
+    const { lists } = ann.core;
+    expect(await lists.ownFrom(1)).toEqual([]);
+    const [first] = await lists.ownFrom(0);
+    const second = (await ann.core.recovery.create(PASSKEY, NOW)).entry;
+    // What is signed and not yet taken is no part of the list.
+    expect(await lists.ownFrom(1)).toEqual([]);
+    ann.keep((await lists.accepted(second)).writes);
+    expect(await lists.ownFrom(1)).toEqual([second]);
+    expect(await lists.ownFrom(0)).toEqual([first, second]);
+    for (const after of [2, 3, 4_294_967_295]) expect(await lists.ownFrom(after)).toEqual([]);
+    // A server that lost the second one shows the first alone. Nothing is forgotten by that.
+    const shown = { account: ANN, proof: null, handle: null, now: NOW };
+    await lists.learn({ ...shown, entries: [first ?? new Uint8Array()] });
+    expect(await lists.ownFrom(1)).toEqual([second]);
+    // Nothing that was given up, and nothing at all of a list there are two of.
+    const third = await lists.remove(ann.core.device.device, NOW);
+    ann.keep((await lists.release(third.entry)).writes);
+    expect(await lists.ownFrom(1)).toEqual([second]);
+    const twin = await lists.remove(ann.core.device.device, NOW + 1);
+    await lists.learn({ ...shown, entries: [twin.entry, third.entry] });
+    expect((await lists.contact(ANN, NOW)).state).toBe('fraud');
+    expect(await lists.ownFrom(0)).toEqual([]);
+  });
+
   it('takes no entry with an id that no answer of a server can say', async () => {
     const { ann, ben } = await pair();
     const { entry } = await ann.core.lists.replace(NOW);

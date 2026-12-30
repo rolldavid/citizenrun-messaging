@@ -31,6 +31,10 @@ struct OfChat {
     now: u64,
 }
 #[derive(Deserialize)]
+struct After {
+    after: u32,
+}
+#[derive(Deserialize)]
 struct OfAccount {
     account: Uid,
     now: u64,
@@ -201,6 +205,10 @@ impl Core {
                 Ok(json!({ "contact": answer(learned.contact)?, "news": answer(learned.news)? }))
             }
             "lists.own" => Ok(json!({ "value": answer(self.own_list(read::<Now>(input)?.now))? })),
+            "lists.ownFrom" => {
+                let after = read::<After>(input)?.after;
+                Ok(json!({ "value": answer(self.list_own_from(after))? }))
+            }
             "lists.contact" => {
                 let of: OfAccount = read(input)?;
                 Ok(json!({ "value": answer(self.contact(&of.account.0, of.now))? }))

@@ -486,6 +486,16 @@ impl Core {
         Some(self.view_list(list, now))
     }
 
+    /// The entries of the own list after a number, for a server that has lost them. Only what the list
+    /// holds: nothing that waits to be taken or was given up, and nothing of a list there are two of.
+    pub fn list_own_from(&self, after: u32) -> Vec<Raw> {
+        if self.device.fraud {
+            return Vec::new();
+        }
+        let known = self.device.entries.iter();
+        known.skip(after as usize).cloned().collect()
+    }
+
     pub(crate) fn list_view(&self, account: &Id, now: u64) -> Option<ListView> {
         if *account == self.known.account {
             return self.own_list(now);
