@@ -27,24 +27,11 @@ export declare class CheckError extends Error {
 }
 /** Every entry of one identity, from the first on. Throws `CheckError` for a list that does not hold. */
 export declare function checkList(account: string, entries: readonly Uint8Array[]): CheckedList;
-/** The time it holds from, never later than `now`; null for one of an older list. */
-export declare function checkConfirmation(
-  account: string,
-  entries: readonly Uint8Array[],
-  confirmation: Uint8Array,
-  now: number,
-): number | null;
-/** `key` comes from the row of the device. Throws when the signature is not of this device and act. */
-export declare function checkAct(
-  key: Uint8Array,
-  act: {
-    act: string;
-    chat: string | null;
-    challenge: Uint8Array;
-    count: number;
-    /** SHA-384 of the body's text, made by the server itself. */
-    bodyHash: string;
-  },
+/** `value` and `session` are the server's own, never those of the request. */
+export declare function checkProof(
+  device: { account: string; device: string; signatureKey: Uint8Array },
+  session: string,
+  value: Uint8Array,
   signature: Uint8Array,
 ): void;
 /** Throws when the package is not one of this device, or a signature in it does not hold. */

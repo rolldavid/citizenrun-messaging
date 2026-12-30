@@ -109,13 +109,7 @@ export function fakeHash(text: string): string {
 const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
 type Entry = { is: 'entry'; request?: Uuid } & Omit<ListEntryView, 'hash'>;
-type Confirmation = {
-  is: 'confirmation';
-  account: Uuid;
-  identity: string;
-  hash: string;
-  time: number;
-};
+type Answer = { is: 'answer'; request: Uuid; hash: string; welcome: string; secret: string };
 type Offer = {
   is: 'offer';
   request: Uuid;
@@ -171,8 +165,8 @@ type Piece = {
   is: 'piece';
   /** Which passkey opens it. */
   key: string;
+  account: Uuid;
   number: number;
-  previous: string | null;
   lines: ArchiveLine[];
 };
 type Proof = {
@@ -195,12 +189,13 @@ type StoredChat = {
   pending: { change: Change; id: Uuid } | null;
   /** People who said that they leave. */
   leaving: Uuid[];
+  /** Listed devices without a package. */
+  absent: string[];
   renewAt: number;
 };
 type StoredContact = {
   entries: Entry[];
   identity: string | null;
-  confirmedAt: number | null;
   changedAt: number | null;
   firstSeen: number;
   compared: { at: number; identity: string } | null;
@@ -210,17 +205,16 @@ type StoredDevice = {
   device: Uuid;
   state: DeviceState;
   entries: Entry[];
-  confirmedAt: number | null;
   packages: number;
   log: LogState[];
   unsettled: LogState[];
-  link: Offer | null;
+  link: { offer: Offer; secret: string } | null;
 };
 type StoredRecovery = {
   device: Uuid;
   key: string;
-  pieces: number;
-  last: string | null;
+  /** Pieces read while the device is being brought back. */
+  read: number;
   time: number;
 };
 
@@ -281,11 +275,7 @@ function devicesOf(entries: readonly Entry[]): ListedDevice[] {
   return devices;
 }
 
-function listOf(
-  entries: readonly Entry[],
-  confirmedAt: number | null,
-  now: number,
-): ListView | null {
+function listOf(entries: readonly Entry[], now: number): ListView | null {
   const last = entries.at(-1);
   if (last === undefined) {
     return null;
@@ -305,7 +295,6 @@ function listOf(
           now - device.since < PROTECTED_LIMITS.newDeviceNoticeSeconds,
       })),
     hasRecoveryKey: devices.some((device) => device.deviceClass === 'recovery'),
-    confirmedAt,
   };
 }
 
@@ -344,7 +333,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     device: id(),
     state: 'new',
     entries: [],
-    confirmedAt: null,
     packages: 0,
     log: [],
     unsettled: [],
@@ -442,17 +430,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         compared: null,
       };
     }
-    const list = listOf(currentEntries(contact), contact.confirmedAt, now);
-    const isOld =
-      contact.confirmedAt === null ||
-      now - contact.confirmedAt > PROTECTED_LIMITS.confirmationLastsSeconds;
+    const list = listOf(currentEntries(contact), now);
     const state = contact.fraud
       ? 'fraud'
-      : isOld
-        ? 'unconfirmed'
-        : now - contact.firstSeen < 86_400
-          ? 'first_seen'
-          : 'known';
+      : now - contact.firstSeen < 86_400
+        ? 'first_seen'
+        : 'known';
     return {
       account: of,
       state,
@@ -470,7 +453,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   };
 
   const listFor = (of: Uuid, now: number): ListView | null =>
-    of === account ? listOf(own.entries, own.confirmedAt, now) : viewContact(of, now).list;
+    of === account ? listOf(own.entries, now) : viewContact(of, now).list;
 
   const withList = (of: Uuid, role: RosterMember['role'], now: number): RosterMember => {
     const list = role === 'invited' ? null : listFor(of, now);
@@ -481,6 +464,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       listNumber: list?.number ?? null,
     };
   };
+
+  const unlisted = (chat: StoredChat, now: number): Uuid[] =>
+    chat.binding.roster
+      .filter((person) => person.role !== 'invited' && listFor(person.account, now) === null)
+      .map((person) => person.account);
 
   const waits = (chat: StoredChat, now: number): ChatStatus['waitsFor'] => {
     const reasons: { reason: HeldReason; account: Uuid | null }[] = [];
@@ -493,15 +481,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       }
       const contact = viewContact(person.account, now);
       const reason: HeldReason | null =
-        contact.state === 'none'
+        contact.state === 'none' && chat.binding.kind === 'dm'
           ? 'lists_missing'
           : contact.state === 'fraud'
             ? 'fraud'
-            : contact.state === 'unconfirmed' && chat.binding.kind === 'dm'
-              ? 'list_unconfirmed'
-              : contact.list?.devices.length === 0
-                ? 'no_protected_device'
-                : null;
+            : contact.list?.devices.length === 0 ||
+                (chat.binding.kind === 'dm' && !isReachable(chat, person.account, now))
+              ? 'no_protected_device'
+              : null;
       if (reason !== null) {
         reasons.push({ reason, account: person.account });
       }
@@ -509,17 +496,32 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return reasons;
   };
 
+  /** In a chat of two: whether any device of the person is in it or could come in. */
+  const isReachable = (chat: StoredChat, of: Uuid, now: number): boolean =>
+    chat.members.some((member) => member.account === of) ||
+    (listFor(of, now)?.devices ?? []).some(
+      ({ device }) => !chat.absent.includes(keyOf({ account: of, device })),
+    );
+
   const needed = (chat: StoredChat, now: number): NeededChange | null => {
     const wanted = new Set<string>();
     const add: DeviceRef[] = [];
     for (const person of chat.binding.roster) {
-      for (const { device } of listFor(person.account, now)?.devices ?? []) {
+      const list = listFor(person.account, now);
+      if (list === null) {
+        // Nothing is known of this person yet: nobody is taken out for that.
+        for (const member of chat.members.filter((one) => one.account === person.account)) {
+          wanted.add(keyOf(member));
+        }
+      }
+      for (const { device } of list?.devices ?? []) {
         if (person.role === 'invited') {
           continue;
         }
         const ref = { account: person.account, device };
         wanted.add(keyOf(ref));
-        if (!chat.members.some((member) => keyOf(member) === keyOf(ref))) {
+        const isIn = chat.members.some((member) => keyOf(member) === keyOf(ref));
+        if (!isIn && !chat.absent.includes(keyOf(ref))) {
           add.push(ref);
         }
       }
@@ -565,13 +567,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       binding: chat.binding,
       devices: chat.members,
       needed: change,
-      unconfirmed:
-        chat.binding.kind === 'group'
-          ? chat.binding.roster
-              .map((person) => person.account)
-              .filter((of) => of !== account && viewContact(of, now).state === 'unconfirmed')
-          : [],
+      absent: chat.absent.map(refOf),
       renewAt: chat.renewAt,
+      unchecked: chat.binding.kind === 'group' ? unlisted(chat, now) : [],
       hasWebDevice: chat.members.some((member) => member.deviceClass === 'web'),
     });
   };
@@ -701,6 +699,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         sendNumber: sent,
         invitation: invite(after, add),
         removed: remove,
+        isRenewal: add.length + remove.length === 0 && roster === null,
       },
     };
   };
@@ -814,7 +813,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     chats.set(chatId, {
       ...after,
       pending: null,
-      renewAt: isOwn ? now + PROTECTED_LIMITS.renewAfterSeconds : after.renewAt,
+      renewAt: isOwn ? now + renewEvery(after.members.length) : after.renewAt,
     });
     return {
       type: 'change',
@@ -835,7 +834,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   };
 
   /** Requests this device has read and may approve. */
-  const requests = new Map<Uuid, Offer>();
+  const requests = new Map<Uuid, { offer: Offer; secret: string }>();
   const newOffer = (now: number): Offer => ({
     is: 'offer',
     request: id(),
@@ -872,6 +871,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     });
   };
 
+  const sealedKey = (device: Uuid, key: string) => toBytes({ is: 'recovery', device, key });
+
   const recoveryId = (key: string): Uuid =>
     `${key.slice(0, 8)}-${key.slice(8, 12)}-4${key.slice(12, 15)}-8${key.slice(15, 18)}-${key.slice(18, 30)}`;
 
@@ -897,7 +898,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         before ?? {
           entries: [],
           identity: first?.identity ?? null,
-          confirmedAt: null,
           changedAt: null,
           firstSeen: learnt.now,
           compared: null,
@@ -913,7 +913,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }
         contact.identity = other.identity;
         contact.entries = [];
-        contact.confirmedAt = null;
         contact.changedAt = learnt.now;
       }
       const news: ListEntryView[] = [];
@@ -945,12 +944,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }
         if (value.number === newest.number && value.listHash !== entryHash(newest)) {
           return refuse('log_proof_invalid');
-        }
-      }
-      if (learnt.confirmation !== null) {
-        const confirmation = fromBytes<Confirmation>(learnt.confirmation, 'confirmation');
-        if (newest !== undefined && confirmation.hash === entryHash(newest)) {
-          contact.confirmedAt = Math.max(contact.confirmedAt ?? 0, confirmation.time);
         }
       }
       contacts.set(learnt.account, contact);
@@ -989,7 +982,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
 
   const recoveryState = (now: number) => {
     if (recovery === null) {
-      return (listOf(own.entries, null, now)?.devices.length ?? 0) > 1
+      return (listOf(own.entries, now)?.devices.length ?? 0) > 1
         ? ('off' as const)
         : ('only_this_device' as const);
     }
@@ -1006,7 +999,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       call(() => {
         const writes = isKnown ? [] : [ownRecord()];
         isKnown = true;
-        return { writes, state: own.state, list: listOf(own.entries, own.confirmedAt, now) };
+        return { writes, state: own.state, list: listOf(own.entries, now) };
       }),
     close: () =>
       call(() => {
@@ -1031,7 +1024,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       remove: (device, now) =>
         call(() => {
           mustBeActive();
-          const list = listOf(own.entries, own.confirmedAt, now);
+          const list = listOf(own.entries, now);
           const order = list?.devices.map((one) => one.device) ?? [];
           const self = list?.devices.find((one) => one.device === own.device);
           const other = list?.devices.find((one) => one.device === device);
@@ -1068,40 +1061,25 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           }
           return {
             writes: [ownRecord()],
-            list: listOf(own.entries, own.confirmedAt, entry.time) ?? refuse('list_invalid'),
-          };
-        }),
-      confirm: (now) =>
-        call(() => {
-          mustBeActive();
-          const last = own.entries.at(-1) ?? refuse('device_not_active');
-          own.confirmedAt = now;
-          return {
-            writes: [ownRecord()],
-            confirmation: toBytes({
-              is: 'confirmation',
-              account,
-              identity: last.identity,
-              hash: entryHash(last),
-              time: now,
-            } satisfies Confirmation),
+            list: listOf(own.entries, entry.time) ?? refuse('list_invalid'),
           };
         }),
       learn,
       contact: (of, now) => call(() => plain(viewContact(of, now))),
-      own: (now) => call(() => listOf(own.entries, own.confirmedAt, now)),
+      own: (now) => call(() => listOf(own.entries, now)),
     },
 
     link: {
       show: (now) =>
         call(() => {
           const offer = newOffer(now);
-          own.link = offer;
+          const secret = fakeHash(id());
+          own.link = { offer, secret };
           own.state = 'linking';
           return {
             writes: [ownRecord()],
             request: offer.request,
-            text: `fake-link:${offer.request}:${fakeHash(JSON.stringify(offer))}`,
+            text: `fake-link:${offer.request}:${fakeHash(JSON.stringify(offer))}:${secret}`,
             offer: toBytes(offer),
             expiresAt: offer.expiresAt,
           };
@@ -1109,9 +1087,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       read: (text, bytes, now) =>
         call(() => {
           mustBeActive();
-          const [kind, request, hash] = text.split(':');
+          const [kind, request, hash, secret] = text.split(':');
           const offer = fromBytes<Offer>(bytes, 'offer');
-          if (kind !== 'fake-link' || hash === undefined) {
+          if (kind !== 'fake-link' || secret === undefined) {
             return refuse('malformed');
           }
           if (
@@ -1124,13 +1102,13 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (offer.expiresAt < now) {
             return refuse('link_expired');
           }
-          requests.set(offer.request, offer);
+          requests.set(offer.request, { offer, secret });
           return linkView(offer);
         }),
       approve: (request, now) =>
         call(() => {
           mustBeActive();
-          const found = requests.get(request) ?? refuse('link_mismatch');
+          const { offer: found, secret } = requests.get(request) ?? refuse('link_mismatch');
           if (found.expiresAt < now) {
             return refuse('link_expired');
           }
@@ -1152,6 +1130,13 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           return {
             writes: [...next.writes, ...writes],
             entry: next.entry,
+            answer: toBytes({
+              is: 'answer',
+              request,
+              hash: entryHash(entry),
+              welcome: fakeHash(prepared.invitation?.welcome.join() ?? ''),
+              secret,
+            } satisfies Answer),
             ownChange: prepared,
           };
         }),
@@ -1159,14 +1144,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         call(() => {
           const link = own.link ?? refuse('link_mismatch');
           const entries = given.entries.map((bytes) => fromBytes<Entry>(bytes, 'entry'));
-          const name: LogName = { type: 'account', account };
-          const value = checkProof(name, given.proof).values.at(-1)?.value;
-          if (value?.type !== 'account' || value.identity !== entries[0]?.identity) {
-            return refuse('log_proof_invalid');
-          }
+          const answer = fromBytes<Answer>(given.answer, 'answer');
+          const named = entries.find((entry) => entryHash(entry) === answer.hash);
           if (
-            link.expiresAt < now ||
-            !entries.some((entry) => entry.action === 'add' && entry.device === own.device)
+            link.offer.expiresAt < now ||
+            answer.request !== link.offer.request ||
+            answer.secret !== link.secret ||
+            answer.welcome !== fakeHash(given.join.welcome.join()) ||
+            named?.device !== own.device
           ) {
             return refuse('link_mismatch');
           }
@@ -1177,7 +1162,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           joinChat({ ...given.join, now });
           return {
             writes: [ownRecord(), chatRecord(given.join.expected.chat)],
-            list: listOf(own.entries, null, now) ?? refuse('list_invalid'),
+            list: listOf(own.entries, now) ?? refuse('list_invalid'),
             own: briefOf(given.join.expected.chat, now),
           };
         }),
@@ -1238,10 +1223,15 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             seen: [],
             pending: null,
             leaving: [],
+            absent: [],
             renewAt: start.now + PROTECTED_LIMITS.renewAfterSeconds,
           };
           const added = readPackages(start.packages, start.now);
-          const chat =
+          const others = start.roster.filter((person) => person.account !== account);
+          if (start.kind === 'dm' && !added.some((one) => one.account === others[0]?.account)) {
+            return refuse('held');
+          }
+          const chat: StoredChat =
             added.length === 0
               ? begun
               : applied(begun, {
@@ -1256,6 +1246,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
                   id: id(),
                 });
           chats.set(start.chat, chat);
+          chat.absent = (needed(chat, start.now)?.add ?? []).map(keyOf);
           return {
             writes: [chatRecord(start.chat)],
             prepared: {
@@ -1318,6 +1309,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             refreshed(chat, change.now, roster),
           );
         }),
+      absent: (of, devices, now) =>
+        call(() => {
+          chatOf(of).absent = devices.map(keyOf);
+          return { writes: [chatRecord(of)], status: briefOf(of, now) };
+        }),
       dropped: (chat) =>
         call(() => {
           chatOf(chat).pending = null;
@@ -1325,11 +1321,17 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }),
       seal: (seal: SealInput) =>
         call(() => {
-          mustBeActive();
+          const isWaiting =
+            own.state === 'waiting' &&
+            (seal.content.t === 'own_packages' || seal.content.t === 'own_history_wanted');
+          if (!isWaiting) {
+            mustBeActive();
+          }
           const chat = chatOf(seal.chat);
           const status = briefOf(seal.chat, seal.time);
           const canSend = chat.state === 'active' || chat.state === 'starting';
-          if (!canSend || status.waitsFor.length > 0 || status.isChangeNeeded) {
+          const isHeld = status.waitsFor.some(({ reason }) => reason !== 'device_waiting');
+          if (!canSend || isHeld || status.isChangeNeeded) {
             return refuse('held');
           }
           if (chat.pending !== null) {
@@ -1370,6 +1372,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const chat = chatOf(envelope.chat);
           if (envelope.place !== chat.place + 1) {
             return refuse(envelope.place <= chat.place ? 'repeated' : 'text_mismatch');
+          }
+          const from = envelope.kind === 'text' ? senderOf(envelope.bytes) : null;
+          if (from !== null && unlisted(chat, now).includes(from)) {
+            return refuse('list_older');
           }
           let item: Opened['item'];
           try {
@@ -1485,8 +1491,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           recovery = {
             device: recoveryId(secretOf(secret)),
             key: secretOf(secret),
-            pieces: 0,
-            last: null,
+            read: 0,
             time: now,
           };
           const next = signed(sign('recovery_add', recovery.device, 'recovery', now));
@@ -1494,56 +1499,64 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             writes: [...next.writes, keep('recovery', recovery)],
             entry: next.entry,
             key: toBytes({ is: 'key', key: recovery.key }),
+            sealed: sealedKey(recovery.device, recovery.key),
             credential: secret.type === 'prf' ? secret.credential : 'ZmFrZQ',
           };
         }),
-      check: (secret) => call(() => ({ writes: [], opens: recovery?.key === secretOf(secret) })),
-      add: (lines, after, now) =>
+      check: (secret, sealed) =>
+        call(() => {
+          const { key, device } = fromBytes<{ is: 'recovery'; device: Uuid; key: string }>(
+            sealed,
+            'recovery',
+          );
+          return { writes: [], opens: recovery?.device === device && key === secretOf(secret) };
+        }),
+      add: (lines, number, now) =>
         call(() => {
           const kept = recovery ?? refuse('archive_damaged');
           const piece: Piece = {
             is: 'piece',
             key: kept.key,
-            number: after.pieces + 1,
-            previous: after.last,
+            account,
+            number,
             lines: plain(lines) as ArchiveLine[],
           };
           const bytes = toBytes(piece);
-          const hash = fakeHash(bytes.join());
-          recovery = { ...kept, pieces: piece.number, last: hash, time: now };
-          return { writes: [keep('recovery', recovery)], number: piece.number, hash, bytes };
+          recovery = { ...kept, time: now };
+          return { writes: [keep('recovery', recovery)], number, bytes };
         }),
       restore: (secret, given, now) =>
         call(() => {
-          const entries = given.map((bytes) => fromBytes<Entry>(bytes, 'entry'));
+          const entries = given.entries.map((bytes) => fromBytes<Entry>(bytes, 'entry'));
           const key = secretOf(secret);
+          const sealed = fromBytes<{ is: 'recovery'; key: string }>(given.sealed, 'recovery');
           const last = devicesOf(entries).find((one) => one.deviceClass === 'recovery');
-          // The real core knows its recovery key by its public half; here the id stands for it.
-          if (last?.device !== recoveryId(key)) {
+          if (sealed.key !== key || last?.device !== recoveryId(key)) {
             return refuse('archive_damaged');
           }
           own.entries = entries;
           own.state = 'waiting';
-          recovery = { device: last.device, key, pieces: 0, last: null, time: now };
+          recovery = { device: last.device, key, read: 0, time: now };
           const next = signed({ ...sign('add', own.device, deviceClass, now), by: last.device });
           return { writes: [...next.writes, keep('recovery', recovery)], entry: next.entry };
         }),
-      read: (bytes, isLast) =>
+      read: (bytes) =>
         call(() => {
           const piece = fromBytes<Piece>(bytes, 'piece');
           const kept = recovery ?? refuse('archive_damaged');
-          if (
-            piece.key !== kept.key ||
-            piece.number !== kept.pieces + 1 ||
-            piece.previous !== kept.last
-          ) {
+          if (piece.key !== kept.key || piece.account !== account || piece.number <= kept.read) {
             return refuse('archive_damaged');
           }
-          recovery = { ...kept, pieces: piece.number, last: fakeHash(bytes.join()) };
-          if (isLast && own.state === 'waiting') {
-            own.state = 'active';
+          recovery = { ...kept, read: piece.number };
+          return { writes: [keep('recovery', recovery)], lines: piece.lines };
+        }),
+      done: () =>
+        call(() => {
+          if (recovery === null || own.state !== 'waiting') {
+            return refuse('device_not_active');
           }
-          return { writes: [ownRecord(), keep('recovery', recovery)], lines: piece.lines };
+          own.state = 'active';
+          return { writes: [ownRecord()] };
         }),
       remove: (now) =>
         call(() => {
@@ -1560,7 +1573,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         call(() => ({
           value: checkProof(name, proof).values.at(-1)?.value ?? refuse('log_proof_invalid'),
         })),
-      own: (name, proof) =>
+      own: (name, proof, now) =>
         call(() => {
           const { values } = checkProof(name, proof);
           const hashes = new Set(own.entries.map(entryHash));
@@ -1570,6 +1583,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const last = own.entries.at(-1);
           const isThere =
             name.type === 'handle' ||
+            now - (last?.time ?? now) < PROTECTED_LIMITS.ownEntryInLogSeconds ||
             values.some(
               ({ value }) =>
                 last !== undefined &&
@@ -1608,8 +1622,30 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }),
       ),
 
-    signAct: (act) => call(() => ({ signature: toBytes({ is: 'act', act, by: me() }) })),
+    proveDevice: (input) =>
+      call(() =>
+        input.account !== account || input.value.length !== 32
+          ? refuse('not_a_member')
+          : {
+              signature: toBytes({
+                is: 'proof of device',
+                ...input,
+                value: Array.from(input.value),
+              }),
+            },
+      ),
   };
+
+  function refOf(key: string): DeviceRef {
+    const [of = '', device = ''] = key.split('/');
+    return { account: of, device };
+  }
+
+  /** So long between two renewals of one device, that all together keep to `renewalsPerDay`. */
+  function renewEvery(devices: number): number {
+    const spread = Math.ceil((devices * 86_400) / PROTECTED_LIMITS.renewalsPerDay);
+    return Math.max(PROTECTED_LIMITS.renewAfterSeconds, spread);
+  }
 
   function appName(key: string): string {
     return key.startsWith('app/') ? key : refuse('malformed');
@@ -1648,7 +1684,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const old = chats.get(binding.chat);
     const isRequest = old === undefined && binding.kind === 'dm' && tree.by.account !== account;
     const at = tree.members.findIndex(isMine);
-    const { renewOnEntering, renewSpreadSeconds } = PROTECTED_LIMITS;
+    const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
     chats.set(binding.chat, {
       binding,
       epoch: tree.epoch,
@@ -1661,8 +1697,17 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       seen: [],
       pending: null,
       leaving: [],
-      renewAt: join.now + (at < renewOnEntering ? 0 : Math.floor(random() * renewSpreadSeconds)),
+      absent: [],
+      renewAt: join.now + (isFirst ? 0 : Math.floor(random() * renewEvery(tree.members.length))),
     });
+  }
+
+  function senderOf(bytes: Uint8Array): Uuid | null {
+    try {
+      return fromBytes<Text>(bytes, 'text').from.account;
+    } catch {
+      return null;
+    }
   }
 
   /** A copy, so that a caller holds nothing of the core. Bytes stay bytes. */
