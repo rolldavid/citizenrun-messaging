@@ -95,7 +95,8 @@ export function errorOf(error: unknown, route: string): PostError {
   const known = CODES[code] ?? (status === 429 || status === 401 ? 'later' : 'refused');
   const isOut = status === 401 && known === 'later' && code !== 'proof_invalid';
   const hasReason = known === 'refused' || known === 'later';
-  return new PostError(known, isOut ? SIGNED_OUT : hasReason ? code : null, afterSeconds, route);
+  const reason = isOut ? SIGNED_OUT : hasReason ? code : null;
+  return new PostError(known, reason, afterSeconds, route, code);
 }
 
 /** Bytes of the server. What is no base64url is no answer. */
@@ -302,12 +303,21 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
         }
         const { chat, envelopes, head, ended, lostChange } = row;
         const arrived = envelopes.map((one): Arrived => {
-          const { place, period, kind, message } = one;
+          const { place, period, epoch, kind, message } = one;
           const at = secondsOf(one.createdAt);
           if (kind === 'start') return { type: 'start', place, at, period };
           return one.bytes === null
             ? { type: 'gone', place, at, kind, message }
-            : { type: 'envelope', place, at, kind, period, message, bytes: bytesOf(one.bytes) };
+            : {
+                type: 'envelope',
+                place,
+                at,
+                kind,
+                period,
+                epoch,
+                message,
+                bytes: bytesOf(one.bytes),
+              };
         });
         if (ended > (from.get(chat) ?? ended)) {
           const at = arrived[0]?.at ?? host.now();

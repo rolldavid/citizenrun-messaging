@@ -53,6 +53,8 @@ export type Arrived = { place: number; at: UnixSeconds } & (
       type: 'envelope';
       kind: 'text' | 'change';
       period: number;
+      /** The server's word, for one thing alone: whether a change is missing here. */
+      epoch: number;
       message: Uuid | null;
       bytes: Uint8Array;
     }
@@ -89,13 +91,17 @@ export class PostError extends Error {
   readonly afterSeconds: number | null;
   /** What was asked, without any id of it. */
   readonly route: string | null;
+  /** The server's code, whatever this application makes of it. */
+  readonly said: string | null;
   constructor(
     code: PostErrorCode,
     reason: string | null = null,
     afterSeconds: number | null = null,
     route: string | null = null,
+    said: string | null = reason,
   ) {
     super(code);
+    this.said = said;
     this.code = code;
     this.reason = reason;
     this.afterSeconds = afterSeconds;
@@ -157,6 +163,8 @@ export type OutgoingText = Pick<
   uploads: readonly Uuid[];
   /** The server said no to it for now: it has nothing of it, and gets the same once more. */
   isBack?: boolean;
+  /** So often it said that a change came first, and gave none. */
+  overs?: number;
 };
 
 export type PersonsLists = Omit<LearnInput, 'now'>;

@@ -207,6 +207,11 @@ async function run(seed: number): Promise<void> {
   };
   const forgotten: Parameters<typeof office.chats.set>[] = [];
   const honest = (): void => {
+    // Two people have one chat, and the server cannot keep two: the later one stays.
+    const shared = [...office.chats.values()]
+      .filter(({ people }) => both.every(({ account }) => people.has(account)))
+      .sort((one, two) => two.since - one.since);
+    for (const { chat } of shared.slice(1)) office.chats.delete(chat);
     Object.assign(lies, { envelopes: null, queues: null, place: 0, faults: 0, to: null });
     for (const [account, entries] of truth) {
       if (office.people.get(account)?.entries.join() !== entries?.join()) {
@@ -297,6 +302,23 @@ async function run(seed: number): Promise<void> {
       await who.engine.look();
       await world.settled();
       await accept(who);
+    }
+    await world.pass(3 * 3_600);
+  }
+  // Whoever reads that a text may not have been read sends it again.
+  for (const who of both) {
+    const chat = await chatOf(who);
+    const thread = await chatsOf(who.engine).thread({ chat, before: null, limit: 500 });
+    for (const line of thread?.lines ?? []) {
+      const body = line.type === 'text' && line.content?.t === 'text' ? line.content.body : null;
+      if (line.type !== 'text' || !line.mayBeUnread || !last.includes(body ?? '')) continue;
+      await chatsOf(who.engine).sendAgain({ message: line.message });
+    }
+  }
+  for (let hour = 0; hour < 4; hour += 1) {
+    for (const who of both) {
+      await who.engine.look();
+      await world.settled();
     }
     await world.pass(3 * 3_600);
   }

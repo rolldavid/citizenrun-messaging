@@ -78,6 +78,7 @@ export class Reader {
     const row = move.chat(chat);
     if (row?.status == null || item.place <= row.status.place) return null;
     const { place, at } = item;
+    await this.#compareTold(move, chat, item);
     if (item.type === 'ended') {
       await this.#skip(move, row, place, item.lostChange);
       this.#note(move, {
@@ -144,7 +145,31 @@ export class Reader {
     move.took(opened);
     move.changeChat(chat, { status: opened.status });
     await this.#take(move, chat, item.at, opened);
+    if (opened.item.type === 'unreadable' && opened.item.error === 'wrong_epoch') {
+      // A text of a later epoch: a change stood before it, and this device was not given that.
+      const isBehind = item.kind === 'text' && item.epoch > row.status.epoch;
+      const now = move.chat(chat);
+      if (isBehind && now !== null) await this.#skip(move, now, place, true);
+    }
     return null;
+  }
+
+  /**
+   * An own text stands where the server said when it took it. When the queue has something else there,
+   * nobody can say where the text is, or whether it was read.
+   */
+  async #compareTold(move: Move, chat: Uuid, item: Arrived): Promise<void> {
+    const { place } = item;
+    for (const { order, line } of await move.lines(chat, {
+      after: place - 0.1,
+      before: place + 0.1,
+    })) {
+      if (line.type !== 'text' || line.place !== place || line.contentHash !== null) continue;
+      if (line.from.device !== this.#core.device.device) continue;
+      const isIt =
+        (item.type === 'envelope' || item.type === 'gone') && item.message === line.message;
+      if (!isIt) move.putText({ ...line, isUnsure: 'place' }, order);
+    }
   }
 
   /** A place this device cannot read, whatever it does. A change there ends the period. */
@@ -324,16 +349,14 @@ export class Reader {
         // Else it was sealed once more after this device had read it, and is not the same one.
         text.authorRead?.message !== message
       ) {
-        // An own text stands in two places: what stood in one of them the server has kept back.
-        const missing = {
-          type: 'missing',
-          chat,
-          at,
-          texts: 1,
-          since: known.time,
-          message: null,
-        } as const;
-        for (const one of [known.place, place]) this.#note(move, { ...missing, place: one });
+        // The place the server told for it was another one. It stands where the queue has it, and what stood
+        // in the place that was told and passed has not been seen.
+        this.placed(move, known, place);
+        if (known.place < place) {
+          const since = known.time;
+          const missing = { type: 'missing', chat, at, texts: 1, since, message: null } as const;
+          this.#note(move, { ...missing, place: known.place });
+        }
       }
       return;
     }

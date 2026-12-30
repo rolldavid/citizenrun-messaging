@@ -306,6 +306,8 @@ export class Office implements OfficeOfTests {
     const { welcome, roster, tree } = invitation;
     for (const { device, secrets } of invitation.devices) {
       chat.invitations.set(device, { place, welcome, roster, tree, secrets });
+      // Its numbers begin again with its keys.
+      chat.sendNumbers.delete(device);
     }
   }
   #keepPieces(pieces: readonly string[]): void {
@@ -321,6 +323,7 @@ export class Office implements OfficeOfTests {
     this.#hasTree(body.invitation);
     chat.period = body.period;
     chat.epoch = body.epoch;
+    chat.sendNumbers.delete(me.device());
     chat.members = [
       { account: me.account, device: me.device() },
       ...(body.invitation?.devices ?? []).map(({ account, device }) => ({ account, device })),

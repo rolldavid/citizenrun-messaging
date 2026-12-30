@@ -1,5 +1,6 @@
 import { ProtectedError } from '../types.ts';
 import type {
+  ChatBrief,
   DeviceRef,
   Hash,
   Moved,
@@ -49,7 +50,7 @@ export class Move {
   readonly writes = new Map<string, StateWrite>();
   readonly changes = new Map<string, Change>();
   readonly chats = new Map<Uuid, ChatRow | null>();
-  readonly moved = new Map<Uuid, Followed>();
+  readonly moved = new Map<Uuid, Followed | null>();
   constructor(kept: Kept) {
     this.#kept = kept;
   }
@@ -98,12 +99,27 @@ export class Move {
 
   /** Whoever still asks for the first chat gets the second. `up`: so far its lines were moved up there. */
   leaveFor(from: Uuid, to: Uuid, up = 0): void {
+    const { status = null } = this.chat(from) ?? {};
     this.dropChat(from);
-    this.lead(from, to, up);
+    this.lead(from, { to, up, status });
   }
-  lead(from: Uuid, to: Uuid, up: number): void {
-    this.moved.set(from, { to, up });
-    this.put('notes', `moved/${from}`, 'moved', 0, { from, to, up });
+  lead(from: Uuid, followed: Followed): void {
+    this.moved.set(from, followed);
+    this.put('notes', `moved/${from}`, 'moved', 0, { from, ...followed });
+  }
+  /**
+   * The server goes on with a chat another one had followed. Its id is that of a chat again, and what led
+   * to it leads to the other one. Gives where this device stood in it: the core has kept that.
+   */
+  comesBack(chat: Uuid): ChatBrief | null {
+    const followed = this.#kept.moved.get(chat);
+    if (followed === undefined) return null;
+    for (const [from, one] of this.#kept.moved) {
+      if (one.to === chat) this.lead(from, { ...one, to: followed.to, up: one.up + followed.up });
+    }
+    this.moved.set(chat, null);
+    this.put('notes', `moved/${chat}`, 'moved', 0, null);
+    return followed.status;
   }
 
   /** The lines of a chat, with what this move has written there. */
@@ -162,7 +178,12 @@ export class Move {
 
 const BLOCKED = 'blocked';
 /** Another chat stands in its place, and what stood in it so far above. */
-export type Followed = { to: Uuid; up: number };
+export type Followed = {
+  to: Uuid;
+  up: number;
+  /** Where this device stood there, for the case that it comes back. Null: it was not in it. */
+  status: ChatBrief | null;
+};
 
 export class Kept {
   readonly core: ProtectedCore;
@@ -207,8 +228,8 @@ export class Kept {
     }
     this.blocked = new Set((await this.get('notes', BLOCKED)) as Uuid[] | null);
     for (const { value } of await this.list('notes', 'moved')) {
-      const { from, to, up = 0 } = value as { from: Uuid; to: Uuid; up?: number };
-      this.moved.set(from, { to, up });
+      const { from, to, up, status } = value as Partial<Followed> & { from: Uuid; to: Uuid };
+      this.moved.set(from, { to, up: up ?? 0, status: status ?? null });
     }
   }
 
@@ -323,7 +344,10 @@ export class Kept {
           if (row === null) this.chats.delete(chat);
           else this.chats.set(chat, row);
         }
-        for (const [from, followed] of move.moved) this.moved.set(from, followed);
+        for (const [from, followed] of move.moved) {
+          if (followed === null) this.moved.delete(from);
+          else this.moved.set(from, followed);
+        }
         return { given, touched: this.#touchedBy(move) };
       } catch (error) {
         await this.#undo(move);

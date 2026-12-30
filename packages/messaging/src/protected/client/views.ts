@@ -163,7 +163,8 @@ export type LineView = {
       state: OutgoingState | Extract<IncomingState, 'read' | 'blocked' | 'removed'>;
       /**
        * Only with `sent`: "May not have been read", with "Send again" (`sendAgain`). It was written for keys
-       * that were not that person's, or are not any more, or the chat began anew before they answered.
+       * that were not that person's, or are not any more, the chat began anew before they answered, or the
+       * server took it and it never came in the queue.
        */
       mayBeUnread: boolean;
       waitsFor: WaitReason | null;
