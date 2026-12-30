@@ -1,0 +1,283 @@
+import { sql } from 'drizzle-orm';
+import {
+  bigint,
+  boolean,
+  bytea,
+  customType,
+  date,
+  integer,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  unique,
+  uniqueIndex,
+  uuid,
+} from 'drizzle-orm/pg-core';
+
+// The tables of protected chats, as the statements here rely on them. The application makes them, in
+// migrations of its own; `requireDatabase(db, PROTECTED_STORE_TABLES)` compares.
+
+const time = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
+const places = customType<{ data: string }>({ dataType: () => 'int8multirange' });
+const byteaList = customType<{ data: Uint8Array[] }>({ dataType: () => 'bytea[]' });
+
+/** A device of an account. The recovery key stands on the list alone: it is in no chat. */
+export const chatDevices = pgTable(
+  'chat_devices',
+  {
+    id: uuid('id').primaryKey(),
+    accountId: uuid('account_id').notNull(),
+    deviceClass: text('device_class').notNull(),
+    signatureKey: bytea('signature_key').notNull(),
+    status: text('status').notNull().default('active'),
+    sessionId: uuid('session_id'),
+    lastSeenOn: date('last_seen_on', { mode: 'string' }),
+    createdAt: time('created_at').notNull().defaultNow(),
+    removedAt: time('removed_at'),
+  },
+  (table) => [
+    uniqueIndex('chat_devices_session')
+      .on(table.sessionId)
+      .where(sql`${table.sessionId} is not null`),
+  ],
+);
+
+/** The first entry of a list names an identity; one of an account is current. */
+export const chatIdentities = pgTable(
+  'chat_identities',
+  {
+    accountId: uuid('account_id').notNull(),
+    identity: bytea('identity').notNull(),
+    state: text('state').notNull().default('current'),
+    createdAt: time('created_at').notNull().defaultNow(),
+    listNumber: integer('list_number').notNull(),
+    listHash: bytea('list_hash').notNull(),
+  },
+  (table) => [
+    primaryKey({ name: 'chat_identities_pkey', columns: [table.accountId, table.identity] }),
+    uniqueIndex('chat_identities_current')
+      .on(table.accountId)
+      .where(sql`${table.state} = 'current'`),
+  ],
+);
+
+/** The signed entries, which are only ever added. */
+export const chatDeviceLists = pgTable(
+  'chat_device_lists',
+  {
+    accountId: uuid('account_id').notNull(),
+    identity: bytea('identity').notNull(),
+    number: integer('number').notNull(),
+    hash: bytea('hash').notNull(),
+    entry: bytea('entry').notNull(),
+    createdAt: time('created_at').notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({
+      name: 'chat_device_lists_pkey',
+      columns: [table.accountId, table.identity, table.number],
+    }),
+  ],
+);
+
+/** A package goes with its use; the last resort one stays, and `claimed_at` says that it was used. */
+export const chatKeyPackages = pgTable(
+  'chat_key_packages',
+  {
+    id: uuid('id').primaryKey(),
+    deviceId: uuid('device_id').notNull(),
+    package: bytea('package').notNull(),
+    lastResort: boolean('last_resort').notNull().default(false),
+    expiresAt: time('expires_at').notNull(),
+    claimedAt: time('claimed_at'),
+  },
+  (table) => [
+    uniqueIndex('chat_key_packages_last')
+      .on(table.deviceId)
+      .where(sql`${table.lastResort}`),
+  ],
+);
+
+/** A device that asks to be let in. `session_id` is its own session. */
+export const chatPairings = pgTable(
+  'chat_pairings',
+  {
+    id: uuid('id').primaryKey(),
+    accountId: uuid('account_id').notNull(),
+    sessionId: uuid('session_id').notNull(),
+    offer: bytea('offer').notNull(),
+    answer: bytea('answer'),
+    place: bigint('place', { mode: 'number' }),
+    expiresAt: time('expires_at').notNull(),
+    usedAt: time('used_at'),
+  },
+  (table) => [uniqueIndex('chat_pairings_session').on(table.sessionId)],
+);
+
+/** What a device signs once after a new sign-in, to be the device of that session. */
+export const chatDeviceProofs = pgTable('chat_device_proofs', {
+  sessionId: uuid('session_id').primaryKey(),
+  accountId: uuid('account_id').notNull(),
+  value: bytea('value').notNull(),
+  expiresAt: time('expires_at').notNull(),
+});
+
+/**
+ * One for each chat. `lists` is one higher whenever somebody comes or goes or the devices of somebody in
+ * it change, and `change_due` says who, if anybody, has to make a change before the next text.
+ *
+ * Both only save a sender a useless text. What decides who can read is inside the encryption: every
+ * device compares the lists itself. Nothing that has to be safe may lean on these two.
+ */
+export const chatQueues = pgTable(
+  'chat_queues',
+  {
+    id: uuid('id').primaryKey(),
+    kind: text('kind').notNull(),
+    conversationId: uuid('conversation_id'),
+    roomId: uuid('room_id'),
+    accountId: uuid('account_id'),
+    period: integer('period').notNull().default(1),
+    epoch: bigint('epoch', { mode: 'number' }).notNull().default(0),
+    headPlace: bigint('head_place', { mode: 'number' }).notNull().default(0),
+    endedPlace: bigint('ended_place', { mode: 'number' }).notNull().default(0),
+    endedChange: bigint('ended_change', { mode: 'number' }).notNull().default(0),
+    lists: bigint('lists', { mode: 'number' }).notNull().default(1),
+    changeDue: text('change_due').notNull().default('all'),
+    renewalsFirst: integer('renewals_first').notNull().default(0),
+    renewalsOn: date('renewals_on', { mode: 'string' }),
+    renewals: integer('renewals').notNull().default(0),
+    changesHour: time('changes_hour'),
+    changes: integer('changes').notNull().default(0),
+    createdAt: time('created_at').notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('chat_queues_conversation')
+      .on(table.conversationId)
+      .where(sql`${table.conversationId} is not null`),
+    uniqueIndex('chat_queues_room')
+      .on(table.roomId)
+      .where(sql`${table.roomId} is not null`),
+    uniqueIndex('chat_queues_account')
+      .on(table.accountId)
+      .where(sql`${table.accountId} is not null`),
+  ],
+);
+
+/** What waits to be fetched, once for all devices. Nothing says who sent it. */
+export const chatEnvelopes = pgTable(
+  'chat_envelopes',
+  {
+    queueId: uuid('queue_id').notNull(),
+    place: bigint('place', { mode: 'number' }).notNull(),
+    period: integer('period').notNull(),
+    epoch: bigint('epoch', { mode: 'number' }).notNull(),
+    kind: text('kind').notNull(),
+    messageId: uuid('message_id'),
+    removeHash: bytea('remove_hash'),
+    bytes: bytea('bytes'),
+    createdAt: time('created_at').notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ name: 'chat_envelopes_pkey', columns: [table.queueId, table.place] }),
+    uniqueIndex('chat_envelopes_message')
+      .on(table.messageId, table.queueId)
+      .where(sql`${table.messageId} is not null`),
+  ],
+);
+
+/**
+ * How far each device has read, and the last number it sent. `out`: not in the group of this period; it
+ * may still fetch what it has not read.
+ */
+export const chatCursors = pgTable(
+  'chat_cursors',
+  {
+    queueId: uuid('queue_id').notNull(),
+    deviceId: uuid('device_id').notNull(),
+    status: text('status').notNull().default('active'),
+    fetchedPlace: bigint('fetched_place', { mode: 'number' }).notNull().default(0),
+    sendNumber: bigint('send_number', { mode: 'number' }).notNull().default(0),
+    pausedPlace: bigint('paused_place', { mode: 'number' }),
+    skipped: places('skipped').notNull().default('{}'),
+    rejoinPackage: bytea('rejoin_package'),
+  },
+  (table) => [primaryKey({ name: 'chat_cursors_pkey', columns: [table.queueId, table.deviceId] })],
+);
+
+/** Encrypted objects. The store of objects has the bytes, and nothing says what they are. */
+export const chatSealedFiles = pgTable(
+  'chat_sealed_files',
+  {
+    id: uuid('id').primaryKey(),
+    queueId: uuid('queue_id'),
+    messageId: uuid('message_id'),
+    accountId: uuid('account_id'),
+    objectKey: text('object_key').notNull(),
+    sealedBytes: bigint('sealed_bytes', { mode: 'number' }).notNull(),
+    state: text('state').notNull().default('uploading'),
+    createdAt: time('created_at').notNull().defaultNow(),
+  },
+  (table) => [unique('chat_sealed_files_object_key_key').on(table.objectKey)],
+);
+
+/** The pieces of the trees of all groups, by the hash of their bytes. A change alters few of them. */
+export const chatTreePieces = pgTable(
+  'chat_tree_pieces',
+  {
+    hash: bytea('hash').primaryKey(),
+    body: bytea('body'),
+    objectKey: text('object_key'),
+    bytes: integer('bytes').notNull(),
+    createdAt: time('created_at').notNull().defaultNow(),
+  },
+  (table) => [unique('chat_tree_pieces_object_key_key').on(table.objectKey)],
+);
+
+/** What a start or a change has for all devices it brings in. It goes with the last that took it. */
+export const chatInvitations = pgTable(
+  'chat_invitations',
+  {
+    queueId: uuid('queue_id').notNull(),
+    place: bigint('place', { mode: 'number' }).notNull(),
+    welcome: bytea('welcome').notNull(),
+    roster: bytea('roster').notNull(),
+    tree: byteaList('tree').notNull(),
+    createdAt: time('created_at').notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ name: 'chat_invitations_pkey', columns: [table.queueId, table.place] })],
+);
+
+/** What one of them needs beside it, until it has taken it. */
+export const chatWelcomes = pgTable(
+  'chat_welcomes',
+  {
+    queueId: uuid('queue_id').notNull(),
+    place: bigint('place', { mode: 'number' }).notNull(),
+    deviceId: uuid('device_id').notNull(),
+    secrets: bytea('secrets').notNull(),
+  },
+  (table) => [
+    primaryKey({
+      name: 'chat_welcomes_pkey',
+      columns: [table.queueId, table.place, table.deviceId],
+    }),
+  ],
+);
+
+export const PROTECTED_STORE_TABLES = [
+  chatDevices,
+  chatIdentities,
+  chatDeviceLists,
+  chatKeyPackages,
+  chatPairings,
+  chatDeviceProofs,
+  chatQueues,
+  chatEnvelopes,
+  chatCursors,
+  chatSealedFiles,
+  chatTreePieces,
+  chatInvitations,
+  chatWelcomes,
+] as const;

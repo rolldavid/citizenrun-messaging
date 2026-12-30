@@ -19,6 +19,7 @@ Messages are not end-to-end encrypted. That is being built and is in no release;
 | `@citizenrun/messaging/server/rules`      | what a server decides out of facts it has read, and turns at its database                 |
 | `@citizenrun/messaging/server/ids`        | ids of rooms; needs Node                                                                  |
 | `@citizenrun/messaging/server/store`      | rooms in a Postgres database; needs `drizzle-orm`                                         |
+| `@citizenrun/messaging/server/protected`  | protected chats at a server, which can read none of them; needs `drizzle-orm`             |
 
 The first three load no other package. An entry never loads more than it says, so that a page without a chat stays small.
 

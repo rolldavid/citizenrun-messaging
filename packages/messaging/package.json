@@ -50,6 +50,10 @@
       "types": "./dist/server/ids.d.ts",
       "default": "./dist/server/ids.js"
     },
+    "./server/protected": {
+      "types": "./dist/server/protected/index.d.ts",
+      "default": "./dist/server/protected/index.js"
+    },
     "./server/store": {
       "types": "./dist/server/store/index.d.ts",
       "default": "./dist/server/store/index.js"
