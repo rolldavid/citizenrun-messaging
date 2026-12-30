@@ -33,6 +33,18 @@ export type EntryRefusal =
   | 'device_not_active';
 export type EntryResult = { ok: true; number: number } | { ok: false; code: EntryRefusal };
 
+/** An entry as the log beside the backups has it. */
+export type LostEntry = {
+  accountId: Uuid;
+  identity: Hash;
+  number: number;
+  entry: Uint8Array;
+  /** When it was stored first. */
+  at: Date;
+};
+/** `gap`: one before it is missing, and may still come. `refused`: it does not fit what is there. */
+export type Replayed = 'applied' | 'unchanged' | 'gap' | 'refused' | 'account_missing';
+
 type Current = {
   identity: Uint8Array;
   listNumber: number;
@@ -178,9 +190,16 @@ export function deviceLists(
   /** Takes these devices away with everything that is kept for them. `keep`: a session that goes on. */
   async function removeDevices(
     tx: Tx,
-    input: { accountId: string; which: SQL; keep: string | null; now: Date },
+    input: {
+      accountId: string;
+      which: SQL;
+      keep: string | null;
+      now: Date;
+      /** After a restore: which sessions have ended is not said by the list. */
+      leavesSessions?: boolean;
+    },
   ): Promise<void> {
-    const { accountId, which, keep, now } = input;
+    const { accountId, which, keep, now, leavesSessions = false } = input;
     // index: chat_devices_pkey, chat_devices_account
     const gone = await tx.execute<{ id: string; sessionId: string | null }>(
       sql`select id, session_id as "sessionId" from chat_devices
@@ -209,7 +228,7 @@ export function deviceLists(
     const sessions = gone.flatMap(({ sessionId }) =>
       sessionId === null || sessionId === keep ? [] : [sessionId],
     );
-    if (sessions.length > 0) {
+    if (sessions.length > 0 && !leavesSessions) {
       // index: chat_device_proofs_pkey, chat_pairings_session
       const ended = sql`${sql.param(sessions)}::uuid[]`;
       await tx.execute<never>(sql`delete from chat_device_proofs where session_id = any(${ended})`);
@@ -218,16 +237,23 @@ export function deviceLists(
     }
   }
 
-  /** The new device of an entry, with its session. False when its id is somebody's already. */
+  /** The new device of an entry, with its session if that is known. False when its id is somebody's already. */
   async function insertDevice(
     tx: Tx,
-    input: { accountId: string; newest: CheckedList['newest']; sessionId: string; now: Date },
+    input: {
+      accountId: string;
+      newest: CheckedList['newest'];
+      sessionId: string | null;
+      now: Date;
+    },
   ): Promise<boolean> {
     const { accountId, newest, sessionId, now } = input;
-    // index: chat_devices_session
-    await tx.execute<never>(
-      sql`update chat_devices set session_id = null where session_id = ${sessionId}::uuid`,
-    );
+    if (sessionId !== null) {
+      // index: chat_devices_session
+      await tx.execute<never>(
+        sql`update chat_devices set session_id = null where session_id = ${sessionId}::uuid`,
+      );
+    }
     // index: chat_devices_pkey
     const made = await tx.execute<never>(
       sql`insert into chat_devices
@@ -238,6 +264,110 @@ export function deviceLists(
           on conflict do nothing`,
     );
     return made.rowCount === 1;
+  }
+
+  /** Puts a list of a new identity in the place of the old one. Every device of the account goes. */
+  async function startAnew(
+    tx: Tx,
+    input: {
+      list: CheckedList;
+      entry: Uint8Array;
+      sessionId: string | null;
+      now: Date;
+      leavesSessions?: boolean;
+    },
+  ): Promise<boolean> {
+    const { list, entry, sessionId, now, leavesSessions = false } = input;
+    const accountId = list.account;
+    // index: chat_identities_current
+    await tx.execute<never>(
+      sql`update chat_identities set state = 'replaced'
+          where account_id = ${accountId}::uuid and state = 'current'`,
+    );
+    if (!(await insertIdentity(tx, list, now))) {
+      return false;
+    }
+    await insertEntry(tx, list, entry, now);
+    await removeDevices(tx, {
+      accountId,
+      which: sql`account_id = ${accountId}::uuid`,
+      keep: sessionId,
+      now,
+      leavesSessions,
+    });
+    if (!(await insertDevice(tx, { accountId, newest: list.newest, sessionId, now }))) {
+      throw new DeviceIdTakenError();
+    }
+    return true;
+  }
+
+  /**
+   * Stores a checked entry and does what it says to the devices. `comer`: the session of the device it
+   * brings; `sessionId`: the one that hands it in. False when another list was first. It throws for a
+   * device id that somebody has already.
+   */
+  async function carryOut(
+    tx: Tx,
+    input: {
+      list: CheckedList;
+      entry: Uint8Array;
+      isFirst: boolean;
+      comer: string | null;
+      sessionId: string | null;
+      now: Date;
+      leavesSessions?: boolean;
+    },
+  ): Promise<boolean> {
+    const { list, entry, isFirst, comer, sessionId, now, leavesSessions = false } = input;
+    const { account: accountId, newest } = list;
+    if (isFirst) {
+      if (!(await insertIdentity(tx, list, now))) {
+        return false;
+      }
+    } else {
+      // index: chat_identities_pkey
+      await tx.execute<never>(
+        sql`update chat_identities
+            set list_number = ${list.number}, list_hash = ${hex(list.hash)},
+                list_state = ${bytesParam(list.state)},
+                has_recovery_key = ${hasRecoveryKeyOn(list)}
+            where account_id = ${accountId}::uuid and identity = ${hex(list.identity)}`,
+      );
+    }
+    await insertEntry(tx, list, entry, now);
+    if (newest.action === 'remove') {
+      await removeDevices(tx, {
+        accountId,
+        which: sql`id = ${newest.device}::uuid`,
+        keep: null,
+        now,
+        leavesSessions,
+      });
+    }
+    if (newest.action === 'replace') {
+      await removeDevices(tx, {
+        accountId,
+        which: sql`id = ${newest.by}::uuid`,
+        keep: sessionId,
+        now,
+        leavesSessions,
+      });
+    }
+    if (newest.action === 'recovery_replace') {
+      await removeDevices(tx, {
+        accountId,
+        which: sql`id = ${newest.gone}::uuid`,
+        keep: null,
+        now,
+        leavesSessions,
+      });
+    }
+    if (newest.deviceClass !== 'recovery' && newest.action !== 'remove') {
+      if (!(await insertDevice(tx, { accountId, newest, sessionId: comer, now }))) {
+        throw new DeviceIdTakenError();
+      }
+    }
+    return true;
   }
 
   /**
@@ -315,50 +445,9 @@ export function deviceLists(
         return { ok: false, code: 'device_not_active' };
       }
     }
-    if (current === null) {
-      if (!(await insertIdentity(tx, list, now))) {
-        return { ok: false, code: 'list_changed' };
-      }
-    } else {
-      // index: chat_identities_pkey
-      await tx.execute<never>(
-        sql`update chat_identities
-            set list_number = ${list.number}, list_hash = ${hex(list.hash)},
-                list_state = ${bytesParam(list.state)},
-                has_recovery_key = ${hasRecoveryKeyOn(list)}
-            where account_id = ${accountId}::uuid and identity = ${hex(list.identity)}`,
-      );
-    }
-    await insertEntry(tx, list, entry, now);
-    if (newest.action === 'remove') {
-      await removeDevices(tx, {
-        accountId,
-        which: sql`id = ${newest.device}::uuid`,
-        keep: null,
-        now,
-      });
-    }
-    if (newest.action === 'replace') {
-      await removeDevices(tx, {
-        accountId,
-        which: sql`id = ${newest.by}::uuid`,
-        keep: sessionId,
-        now,
-      });
-    }
-    if (newest.action === 'recovery_replace') {
-      await removeDevices(tx, {
-        accountId,
-        which: sql`id = ${newest.gone}::uuid`,
-        keep: null,
-        now,
-      });
-    }
-    if (newest.deviceClass !== 'recovery' && newest.action !== 'remove') {
-      const comer = letIn?.sessionId ?? sessionId;
-      if (!(await insertDevice(tx, { accountId, newest, sessionId: comer, now }))) {
-        throw new DeviceIdTakenError();
-      }
+    const comer = letIn?.sessionId ?? sessionId;
+    if (!(await carryOut(tx, { list, entry, isFirst: current === null, comer, sessionId, now }))) {
+      return { ok: false, code: 'list_changed' };
     }
     await noteAccountMoved(tx, accountId);
     await host.emit(tx, { t: 'chat_devices', u: accountId });
@@ -400,30 +489,76 @@ export function deviceLists(
     if (known !== undefined) {
       return { ok: false, code: 'list_changed' };
     }
-    // index: chat_identities_current
-    await tx.execute<never>(
-      sql`update chat_identities set state = 'replaced'
-          where account_id = ${accountId}::uuid and state = 'current'`,
-    );
-    if (!(await insertIdentity(tx, list, now))) {
+    if (!(await startAnew(tx, { list, entry, sessionId, now }))) {
       return { ok: false, code: 'list_changed' };
-    }
-    await insertEntry(tx, list, entry, now);
-    await removeDevices(tx, {
-      accountId,
-      which: sql`account_id = ${accountId}::uuid`,
-      keep: sessionId,
-      now,
-    });
-    if (!(await insertDevice(tx, { accountId, newest: list.newest, sessionId, now }))) {
-      throw new DeviceIdTakenError();
     }
     await noteAccountMoved(tx, accountId);
     await host.emit(tx, { t: 'chat_devices', u: accountId });
     return { ok: true };
   }
 
-  return { addEntry, resetIdentity };
+  /**
+   * An entry that was stored once and that a restore of the database has lost, from the log that is kept
+   * beside the backups. Its signatures are checked as when it came. What is missing here is what a
+   * restore cannot know: the session it came from, which has to be a device of the list and a recent
+   * sign-in when it is written, and the sessions it ended, which have a log of their own. The devices it
+   * brings have no session until they prove themselves in one.
+   *
+   * A second run finds everything there and changes nothing.
+   */
+  async function replayEntry(tx: Tx, input: LostEntry & { now: Date }): Promise<Replayed> {
+    const { accountId, identity, number, entry, at: storedAt, now } = input;
+    // index: users_pkey
+    const [person] = await tx.execute<{ one: number }>(
+      sql`select 1 as one from users where id = ${accountId}::uuid for key share`,
+      'objects',
+    );
+    if (person === undefined) {
+      return 'account_missing';
+    }
+    const current = await holdIdentity(tx, accountId);
+    // index: chat_device_lists_pkey
+    const [there] = await tx.execute<{ isSame: boolean }>(
+      sql`select entry = ${bytesParam(entry)} as "isSame" from chat_device_lists
+          where account_id = ${accountId}::uuid and identity = ${hex(identity)}
+            and number = ${number}`,
+      'objects',
+    );
+    if (there !== undefined) {
+      return there.isSame ? 'unchanged' : 'refused';
+    }
+    const isCurrent = current !== null && hexOf(current.identity) === identity;
+    if (!isCurrent) {
+      // index: chat_identities_pkey
+      const [replaced] = await tx.execute<{ one: number }>(
+        sql`select 1 as one from chat_identities
+            where account_id = ${accountId}::uuid and identity = ${hex(identity)}`,
+        'objects',
+      );
+      if (replaced !== undefined) {
+        return 'unchanged';
+      }
+    }
+    if (number !== (isCurrent ? current.listNumber : 0) + 1) {
+      return 'gap';
+    }
+    const list = await checkedWith(tx, accountId, isCurrent ? current : null, entry, now);
+    if (typeof list === 'string' || list.identity !== identity) {
+      return 'refused';
+    }
+    const stored = { list, entry, sessionId: null, now: storedAt, leavesSessions: true };
+    const isStored =
+      current === null || isCurrent
+        ? await carryOut(tx, { ...stored, isFirst: current === null, comer: null })
+        : await startAnew(tx, stored);
+    if (!isStored) {
+      return 'refused';
+    }
+    await noteAccountMoved(tx, accountId);
+    return 'applied';
+  }
+
+  return { addEntry, replayEntry, resetIdentity };
 }
 
 /** A device id that is taken: random ids never meet, so somebody chose it. */

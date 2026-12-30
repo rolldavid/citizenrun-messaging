@@ -30,6 +30,7 @@ import {
 } from './queues.ts';
 import type { ChangeDue, Queue } from './queues.ts';
 import { noteFetched } from './read.ts';
+import { MARK_HASH } from './restore.ts';
 import { holdPieces, treeBytesMax } from './trees.ts';
 
 // What a device puts into a chat: a text, a change of the group's keys, the start of a chat or period.
@@ -163,12 +164,16 @@ export function protectedWrites(
       : { ok: true, place: Number(row.place), createdAt: toDate(row.createdAt) };
   }
 
-  /** The texts in a queue. While a request waits none of them ends, so this is how many were sent. */
+  /**
+   * The texts in a queue, but for the marks of a restore. While a request waits none of them ends, so this
+   * is how many were sent.
+   */
   async function countTexts(tx: Tx, queueId: string): Promise<number> {
     // index: chat_envelopes_pkey
     const [row] = await tx.execute<{ n: number }>(
       sql`select count(*)::int as n from chat_envelopes
-          where queue_id = ${queueId}::uuid and kind = 'text'`,
+          where queue_id = ${queueId}::uuid and kind = 'text'
+            and not (bytes is null and remove_hash = ${bytesParam(MARK_HASH)})`,
       'objects',
     );
     return row?.n ?? 0;
