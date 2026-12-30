@@ -16,6 +16,7 @@ const isId = (value: unknown): value is Uuid =>
 
 const BODY = PROTECTED_LIMITS.textCharacters;
 const NAME = 255;
+const DEVICE_NAME = 120;
 
 function fileOf(value: unknown, handles: number): ProtectedFile | null {
   if (!isFields(value)) return null;
@@ -40,6 +41,18 @@ function fileOf(value: unknown, handles: number): ProtectedFile | null {
 /** What stands in a chat as a bubble. The rest does something, and is not shown on its way. */
 export const isShown = ({ t }: ProtectedContent): boolean =>
   t === 'text' || t === 'shared' || t === 'help';
+
+/** What the devices of one person tell each other, as far as this application reads it. */
+export type OwnWord = Extract<ProtectedContent, { t: 'own_summary' | 'own_device' }>;
+export function readOwnWord(value: unknown): OwnWord | null {
+  if (!isFields(value)) return null;
+  const { t, contacts, chats, device, name } = value;
+  if (t === 'own_summary')
+    return isCount(contacts) && isCount(chats) ? { t, contacts, chats } : null;
+  return t === 'own_device' && isId(device) && isText(name, DEVICE_NAME)
+    ? { t, device, name }
+    : null;
+}
 
 /** What people write to each other. `null` when it is something else, or not whole. */
 export function readContent(value: unknown, handles: number): ProtectedContent | null {

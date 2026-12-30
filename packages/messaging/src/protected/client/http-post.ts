@@ -1,11 +1,13 @@
 import { PROTECTED_BYTES_MAX } from '../types.ts';
 import type {
+  ChangeBody,
   DeviceRef,
   DevicePackage,
   Invitation,
   InvitationBody,
   LogProof,
   LogProofAnswer,
+  PreparedChange,
   ProtectedRoute,
   ProtectedRoutes,
   QueueAnswer,
@@ -165,6 +167,20 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
       roster: toBase64Url(roster),
     };
   };
+  const changeOf = async (prepared: PreparedChange, lists: number): Promise<ChangeBody> => {
+    const { period, epoch, change, removed, sendNumber, isRenewal } = prepared;
+    const invitation = await invite(prepared.invitation);
+    return {
+      period,
+      epoch,
+      change: toBase64Url(change),
+      invitation,
+      removed,
+      sendNumber,
+      lists,
+      isRenewal,
+    };
+  };
 
   return {
     async chats() {
@@ -251,18 +267,7 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
 
     text: (chat, text) => send('POST /chat-queues/{id}/texts', { id: chat, body: textOf(text) }),
     async change(chat, prepared, lists) {
-      const { period, epoch, change, removed, sendNumber, isRenewal } = prepared;
-      const invitation = await invite(prepared.invitation);
-      const body = {
-        period,
-        epoch,
-        change: toBase64Url(change),
-        invitation,
-        removed,
-        sendNumber,
-        lists,
-        isRenewal,
-      };
+      const body = await changeOf(prepared, lists);
       return send('POST /chat-queues/{id}/changes', { id: chat, body });
     },
     async start(chat, { way, prepared, previousPlace, kind, person, room, text }) {
@@ -329,10 +334,19 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
         if (error instanceof PostError && error.reason === 'not_found') return null;
         throw error;
       });
-      if (answer === null) return { entries: [], packagesLeft: 0, isTied: false };
-      const { entries, packagesLeft, devices } = answer;
+      if (answer === null) {
+        return { entries: [], proof: null, packagesLeft: 0, isTied: false, lastSeen: [] };
+      }
+      const { entries, proof, packagesLeft, devices } = answer;
       const isTied = devices.some(({ isThis }) => isThis);
-      return { entries: entries.map(bytesOf), packagesLeft, isTied };
+      const lastSeen = devices.map(({ device, lastSeenOn: on }) => ({ device, on }));
+      return {
+        entries: entries.map(bytesOf),
+        proof: proofOf(proof),
+        packagesLeft,
+        isTied,
+        lastSeen,
+      };
     },
     async entry(entry, expected) {
       const body = { entry: toBase64Url(entry), expected, device: null };
@@ -347,6 +361,35 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
       const { signature } = await prove({ value: bytesOf(value), account, session });
       const body = { device, value, signature: toBase64Url(signature) };
       await send('POST /chat-devices/proofs/answer', { body });
+    },
+    async offer(request, offer) {
+      await send('POST /chat-devices/pairings', { body: { request, offer: toBase64Url(offer) } });
+    },
+    async pairing(request) {
+      try {
+        const found = await send('GET /chat-devices/pairings/{id}', { id: request });
+        const { offer, entries, answer, place } = found;
+        return {
+          offer: bytesOf(offer),
+          entries: entries.map(bytesOf),
+          answer: answer === null ? null : bytesOf(answer),
+          place,
+        };
+      } catch (error) {
+        if (error instanceof PostError && error.reason === 'not_found') return null;
+        throw error;
+      }
+    },
+    async letIn(request, { entry, expected, answer, ownChange, lists }) {
+      await send('POST /chat-devices/pairings/{id}', {
+        id: request,
+        body: {
+          entry: toBase64Url(entry),
+          expected,
+          answer: toBase64Url(answer),
+          ownChange: await changeOf(ownChange, lists),
+        },
+      });
     },
     async givePackages(packages) {
       await send('POST /chat-devices/packages', {

@@ -82,8 +82,8 @@ export class WorldAt<O extends OfficeOfTests> {
   }
 
   /** A device that is open and has done its first round. */
-  async device(name: string): Promise<Device> {
-    const device = new Device(this, this.account(name));
+  async device(name: string, called?: string): Promise<Device> {
+    const device = new Device(this, this.account(name), called);
     this.devices.push(device);
     await device.open();
     await device.engine.sync();
@@ -104,6 +104,8 @@ export class Device {
   /** Of the sign-in. Another one after the person has signed in again. */
   session: Uuid;
   readonly account: Uuid;
+  /** What the person's other devices call it. */
+  readonly name: string;
   /** What is on the disk. */
   disk: DeviceStore = memoryStore();
   readonly news: EngineNews[] = [];
@@ -113,8 +115,9 @@ export class Device {
   #life = { isOver: false };
   #engine: Engine | null = null;
 
-  constructor(world: WorldAt<OfficeOfTests>, account: Uuid) {
+  constructor(world: WorldAt<OfficeOfTests>, account: Uuid, name = 'iPhone') {
     this.world = world;
+    this.name = name;
     this.session = world.newId();
     this.account = account;
   }
@@ -175,6 +178,7 @@ export class Device {
         const engine = life.isOver ? null : this.#engine;
         if (engine === null) return;
         if (frame.type === 'chat_queue') engine.heard(frame.chat, frame.head);
+        if (frame.type === 'chat_devices') void engine.heardDevices();
         if (frame.type === 'chat_read') {
           void engine.heardRead(frame.chat, frame.message, frame.isOwn);
         }
@@ -198,6 +202,7 @@ export class Device {
         newId: () => world.newId(),
         newMessageId: () => world.newMessage(),
         onUnforeseen: (error) => world.unforeseen.push(error),
+        deviceName: this.name,
       },
       { account, deviceClass: 'ios', keep: 'trusted', onNews: (news) => this.news.push(news) },
     );

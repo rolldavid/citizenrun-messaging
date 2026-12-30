@@ -1,12 +1,25 @@
 import { ProtectedError } from '../types.ts';
-import type { ContactView, ProtectedContent, Uuid } from '../types.ts';
+import type {
+  ContactView,
+  LinkRequestView,
+  ProtectedContent,
+  UnixSeconds,
+  Uuid,
+} from '../types.ts';
 import type { Engine } from './engine.ts';
 import { AskedError } from './one-of-many.ts';
 import type { Engine as AskedEngine, OneOfMany } from './one-of-many.ts';
 import { PostError } from './post.ts';
 import { StoreError } from './store.ts';
 import { listView, threadView } from './views.ts';
-import type { ChatView, NumbersView, PersonView, ThisDevice, ThreadView } from './views.ts';
+import type {
+  ChatView,
+  DeviceView,
+  NumbersView,
+  PersonView,
+  ThisDevice,
+  ThreadView,
+} from './views.ts';
 
 /**
  * What an application asks of the protected chats. The same in the page that runs the engine and in the
@@ -61,11 +74,28 @@ export interface ProtectedChats {
    */
   startFresh: (ask: null) => Promise<null>;
 
+  /**
+   * On a new device: the code to show, as a QR code alone. It lets this device read everything, so it is
+   * never written down or sent. When it has run out, another one is asked for. `device` says how it goes:
+   * `linking`, then `waiting`, then `active`.
+   */
+  showCode: (ask: null) => Promise<{ text: string; expiresAt: UnixSeconds }>;
+  /** On a device in use: what the camera read. Fails with `link_expired`, `link_mismatch` or `malformed`. */
+  readCode: (ask: { text: string }) => Promise<LinkRequestView>;
+  /** "Connect", for the code that was read last, once the person has unlocked the device. */
+  connect: (ask: { request: Uuid }) => Promise<null>;
+  /** The person's own, in the order in which they came. */
+  devices: (ask: null) => Promise<DeviceView[]>;
+  /** Not this one: that is signing out. Fails with `change_refused` while this one is new itself. */
+  removeDevice: (ask: { device: Uuid }) => Promise<null>;
+
   sync: (ask: null) => Promise<null>;
   /** A frame of the server: a chat has something new. */
   heard: (ask: { chat: Uuid; head: number }) => Promise<null>;
   /** The frame `chat_read`. `isOwn`: another device of this person has shown it. */
   heardRead: (ask: { chat: Uuid; message: Uuid; isOwn: boolean }) => Promise<null>;
+  /** The frame `chat_devices`. */
+  heardDevices: (ask: null) => Promise<null>;
   /** The frame `chat_cleared`. */
   heardCleared: (ask: { chat: Uuid; place: number }) => Promise<null>;
 }
@@ -142,6 +172,28 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.startFresh();
       return null;
     },
+    showCode: () => engine.showCode(),
+    readCode: ({ text }) => engine.readCode(text),
+    async connect({ request }) {
+      await engine.connect(request);
+      return null;
+    },
+    async devices() {
+      const { list, lastSeen, names } = await engine.devices();
+      return (list?.devices ?? []).map(({ device, deviceClass, since, isNew }) => ({
+        device,
+        deviceClass,
+        name: names.get(device) ?? null,
+        isThis: device === core.device.device,
+        since,
+        lastSeenOn: lastSeen.find((one) => one.device === device)?.on ?? null,
+        isNew,
+      }));
+    },
+    async removeDevice({ device }) {
+      await engine.removeDevice(device);
+      return null;
+    },
     async sync() {
       await engine.sync();
       return null;
@@ -152,6 +204,10 @@ export function chatsOf(engine: Engine): ProtectedChats {
     },
     async heardRead({ chat, message, isOwn }) {
       await engine.heardRead(chat, message, isOwn);
+      return null;
+    },
+    async heardDevices() {
+      await engine.heardDevices();
       return null;
     },
     async heardCleared({ chat, place }) {
@@ -205,9 +261,15 @@ const QUESTIONS = {
   match: true,
   scan: true,
   startFresh: true,
+  showCode: true,
+  readCode: true,
+  connect: true,
+  devices: true,
+  removeDevice: true,
   sync: true,
   heard: true,
   heardRead: true,
+  heardDevices: true,
   heardCleared: true,
 } as const satisfies Record<Question, true>;
 

@@ -21,6 +21,8 @@ export const CLIENT_PACE = {
   renewalPutOffSeconds: 12 * 3_600,
   /** Chats that get new keys in one round without anybody writing. */
   renewalsPerRound: 3,
+  /** While a code is shown, the server is asked again so often whether it was answered. */
+  linkAskSeconds: 5,
   /** So long the server waits to hear what this device has. Several chats go together. */
   reportAfterSeconds: 5,
 } as const;

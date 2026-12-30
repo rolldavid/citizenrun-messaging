@@ -70,6 +70,14 @@ type Chat = {
   cleared: Map<Uuid, number>;
 };
 type Person = { entries: string[]; version: number };
+type Pairing = {
+  account: Uuid;
+  device: Uuid;
+  offer: string;
+  answer: string | null;
+  place: number | null;
+  expiresAt: UnixSeconds;
+};
 /** One device's way to a server, as the server sees it. */
 export type SessionOfTests = {
   account: Uuid;
@@ -123,6 +131,7 @@ export class Office implements OfficeOfTests {
   readonly tied = new Set<Uuid>();
   readonly chats = new Map<Uuid, Chat>();
   readonly pieces = new Map<Hash, string>();
+  readonly pairings = new Map<Uuid, Pairing>();
   readonly #asked: { account: Uuid; route: string }[] = [];
   /** Envelopes in one answer. */
   answerSize = 200;
@@ -300,6 +309,28 @@ export class Office implements OfficeOfTests {
     const { period, epoch, message, envelope: bytes, removeHash } = text;
     return this.#store(chat, { kind: 'text', period, epoch, message, bytes, removeHash });
   }
+  #change(chat: Chat, me: Session, body: ChangeBody): number {
+    this.#hasTree(body.invitation);
+    const gone = new Set(body.removed.map(({ device }) => device));
+    chat.members = [
+      ...chat.members.filter(({ device }) => !gone.has(device)),
+      ...(body.invitation?.devices ?? []).map(({ account, device }) => ({ account, device })),
+    ];
+    chat.sendNumbers.set(me.device(), body.sendNumber);
+    chat.epoch = body.epoch + 1;
+    const { period, epoch, change: bytes } = body;
+    const envelope = { kind: 'change', period, epoch, message: null, bytes } as const;
+    const place = this.#store(chat, { ...envelope, removeHash: null });
+    this.#invite(chat, body.invitation, place);
+    return place;
+  }
+  /** Those that are over are as if they had never been. */
+  #pairing(me: Session, id: Uuid): Pairing {
+    const found = this.pairings.get(id);
+    return found?.account === me.account && found.expiresAt > this.now
+      ? found
+      : refuse(404, 'not_found');
+  }
   #check(chat: Chat, me: Session, body: TextBody | ChangeBody): void {
     const isActive = this.devicesOf(me.account).includes(me.device()) && this.tied.has(me.device());
     if (!isActive) refuse(403, 'device_not_active');
@@ -374,7 +405,40 @@ export class Office implements OfficeOfTests {
       const entries = [...person.entries, body.entry];
       this.people.set(me.account, { ...person, entries, version: this.#version });
       this.tied.add(me.device());
+      this.#tell(me.account, { type: 'chat_devices' });
       return { number: entries.length };
+    },
+    'POST /chat-devices/pairings': (me, { body }) => {
+      const expiresAt = this.now + PROTECTED_LIMITS.linkSeconds;
+      const of = { account: me.account, device: me.device(), offer: body.offer };
+      this.pairings.set(body.request, { ...of, answer: null, place: null, expiresAt });
+      this.#tell(me.account, { type: 'chat_devices' });
+      return { expiresAt: new Date(expiresAt * 1_000).toISOString() };
+    },
+    'GET /chat-devices/pairings/{id}': (me, { id }) => {
+      const { offer, answer, place } = this.#pairing(me, id);
+      const entries = answer === null ? [] : this.#lists(me.account, 0, null).entries;
+      return { offer, entries, answer, place };
+    },
+    'POST /chat-devices/pairings/{id}': (me, { id, body }) => {
+      const pairing = this.#pairing(me, id);
+      if (pairing.answer !== null) refuse(404, 'not_found');
+      const person = this.people.get(me.account) ?? { entries: [], version: 0 };
+      if (person.entries.length !== body.expected) refuse(409, 'list_changed');
+      const own = [...this.chats.values()].find(
+        ({ kind, people }) => kind === 'own' && people.has(me.account),
+      );
+      if (own === undefined) return refuse(404, 'not_found');
+      this.#check(own, me, body.ownChange);
+      const place = this.#change(own, me, body.ownChange);
+      this.#version += 1;
+      const entries = [...person.entries, body.entry];
+      this.people.set(me.account, { entries, version: this.#version });
+      this.tied.add(pairing.device);
+      const expiresAt = this.now + PROTECTED_LIMITS.linkSeconds;
+      this.pairings.set(id, { ...pairing, answer: body.answer, place, expiresAt });
+      this.#tell(me.account, { type: 'chat_devices' });
+      return { place };
     },
     'POST /chat-devices/proofs': (me) => {
       const value = toBase64Url(Uint8Array.from({ length: 32 }, (_, at) => at));
@@ -509,19 +573,7 @@ export class Office implements OfficeOfTests {
     'POST /chat-queues/{id}/changes': (me, { id, body }) => {
       const chat = this.#mine(me, id);
       this.#check(chat, me, body);
-      this.#hasTree(body.invitation);
-      const gone = new Set(body.removed.map(({ device }) => device));
-      chat.members = [
-        ...chat.members.filter(({ device }) => !gone.has(device)),
-        ...(body.invitation?.devices ?? []).map(({ account, device }) => ({ account, device })),
-      ];
-      chat.sendNumbers.set(me.device(), body.sendNumber);
-      chat.epoch = body.epoch + 1;
-      const { period, epoch, change: bytes } = body;
-      const envelope = { kind: 'change', period, epoch, message: null, bytes } as const;
-      const place = this.#store(chat, { ...envelope, removeHash: null });
-      this.#invite(chat, body.invitation, place);
-      return { place };
+      return { place: this.#change(chat, me, body) };
     },
     'POST /chat-queues/{id}/periods': (me, { id, body }) => {
       const chat = this.#mine(me, id);

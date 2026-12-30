@@ -13,11 +13,20 @@ export class Lists {
   readonly #kept: Kept;
   readonly #post: Post;
   readonly #now: () => UnixSeconds;
-  constructor(input: { core: ProtectedCore; kept: Kept; post: Post; now: () => UnixSeconds }) {
+  /** Another device of this person changed the own list. */
+  readonly #ownMoved: () => Promise<void>;
+  constructor(input: {
+    core: ProtectedCore;
+    kept: Kept;
+    post: Post;
+    now: () => UnixSeconds;
+    ownMoved: () => Promise<void>;
+  }) {
     this.#core = input.core;
     this.#kept = input.kept;
     this.#post = input.post;
     this.#now = input.now;
+    this.#ownMoved = input.ownMoved;
   }
 
   async #known(account: Uuid): Promise<KnownList> {
@@ -35,7 +44,12 @@ export class Lists {
     if (news === null) return 'known';
     const wanted: KnownList[] = [];
     for (const { account, identity, number } of news.people) {
-      if (number === null || account === this.#core.device.account) continue;
+      if (number === null) continue;
+      if (account === this.#core.device.account) {
+        const own = await this.#core.lists.own(this.#now());
+        if (own?.identity !== identity || own.number !== number) await this.#ownMoved();
+        continue;
+      }
       const known = await this.#known(account);
       // A new identity counts from 1 again, so its number may be the one that is known.
       if (known.identity !== identity || known.number !== number || isAgain) {

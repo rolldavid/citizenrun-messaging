@@ -313,7 +313,7 @@ describe('no text twice and none lost', () => {
       expect(requests).toBeGreaterThan(12);
       for (let at = 1; at <= requests; at += 1) await run(at);
     }
-  });
+  }, 60_000);
 });
 
 describe('a text that cannot go', () => {

@@ -1,4 +1,6 @@
 import type { Role, StoppedAccount } from '../types.ts';
+import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from '../client/bytes.ts';
+import { requestOf } from '../client/link-code.ts';
 import {
   PROTECTED_LIMITS,
   ProtectedError,
@@ -910,6 +912,18 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
 
   /** Requests this device has read and may approve. */
   const requests = new Map<Uuid, { offer: Offer; secret: string }>();
+  /** The outer form of the real code: the id of the request stands behind six bytes. */
+  const codeOf = (request: Uuid, hash: string, secret: string): string => {
+    const id = request.replaceAll('-', '').match(/../g) ?? [];
+    const head = [0, 0, 0, 0, 0, 0, ...id.map((byte) => Number.parseInt(byte, 16))];
+    return `pc-link1:${toBase64Url(new Uint8Array([...head, ...toUtf8(`${hash}:${secret}`)]))}`;
+  };
+  const readCode = (text: string) => {
+    const request = requestOf(text) ?? refuse('malformed');
+    const bytes = fromBase64Url(text.slice('pc-link1:'.length)) ?? refuse('malformed');
+    const [hash, secret] = fromUtf8(bytes.slice(22)).split(':');
+    return secret === undefined ? refuse('malformed') : { request, hash, secret };
+  };
   const newOffer = (now: number): Offer => ({
     is: 'offer',
     request: id(),
@@ -951,11 +965,44 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   const recoveryId = (key: string): Uuid =>
     `${key.slice(0, 8)}-${key.slice(8, 12)}-4${key.slice(12, 15)}-8${key.slice(15, 18)}-${key.slice(18, 30)}`;
 
+  /** What another device of this person did to the own list. */
+  const learnOwn = (entries: readonly Entry[], now: number): LearnedList => {
+    if (own.entries.length === 0) {
+      return refuse('device_not_active');
+    }
+    const identity = own.entries.at(-1)?.identity;
+    const first = entries[0];
+    const isOther = first !== undefined && first.identity !== identity;
+    if (isOther && first.action !== 'first') {
+      return refuse('list_invalid');
+    }
+    const before = isOther ? [] : own.entries;
+    for (const [at, entry] of entries.entries()) {
+      const one = before[at];
+      if (one !== undefined && entryHash(one) !== entryHash(entry)) {
+        return refuse('list_invalid');
+      }
+    }
+    const news = entries.filter(({ number }) => number > before.length);
+    const next = [...before, ...news];
+    const devices = devicesOf(next);
+    own.entries = next;
+    if (isOther) own.state = 'replaced';
+    else if (!devices.some(({ device }) => device === own.device)) own.state = 'removed';
+    return {
+      writes: [ownRecord()],
+      contact: viewContact(account, now),
+      news: news.map(viewOf),
+    };
+  };
   const learn: ProtectedCore['lists']['learn'] = (learnt) =>
     call((): LearnedList => {
       const entries = learnt.entries.map((bytes) => fromBytes<Entry>(bytes, 'entry'));
       if (entries.some((entry) => entry.account !== learnt.account)) {
         return refuse('list_invalid');
+      }
+      if (learnt.account === account) {
+        return learnOwn(entries, learnt.now);
       }
       const before = contacts.get(learnt.account);
       const first = entries[0];
@@ -1155,7 +1202,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           return {
             writes: [ownRecord()],
             request: offer.request,
-            text: `fake-link:${offer.request}:${fakeHash(JSON.stringify(offer))}:${secret}`,
+            text: codeOf(offer.request, fakeHash(JSON.stringify(offer)), secret),
             offer: toBytes(offer),
             expiresAt: offer.expiresAt,
           };
@@ -1163,11 +1210,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       read: (text, bytes, now) =>
         call(() => {
           mustBeActive();
-          const [kind, request, hash, secret] = text.split(':');
+          const { request, hash, secret } = readCode(text);
           const offer = fromBytes<Offer>(bytes, 'offer');
-          if (kind !== 'fake-link' || secret === undefined) {
-            return refuse('malformed');
-          }
           if (
             offer.request !== request ||
             offer.account !== account ||
@@ -1194,7 +1238,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (group === undefined) {
             return refuse('chat_not_open');
           }
-          requests.delete(request);
           const member = { account, device: entry.device, deviceClass: entry.deviceClass };
           const { prepared, writes } = prepare(
             group[0],

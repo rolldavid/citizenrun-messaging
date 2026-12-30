@@ -5,6 +5,7 @@ import type {
   Hash,
   JoinInput,
   LearnInput,
+  LogProof,
   PreparedChange,
   PreparedStart,
   ProtectedCore,
@@ -120,9 +121,21 @@ export type PersonsLists = Omit<LearnInput, 'now'>;
 export type KnownList = { account: Uuid; identity: Hash | null; number: number };
 export type OwnDevices = {
   entries: readonly Uint8Array[];
+  proof: LogProof | null;
   packagesLeft: number;
   /** The server knows that this session belongs to this device. */
   isTied: boolean;
+  /** When each was last there, by the day. */
+  lastSeen: readonly { device: Uuid; on: string | null }[];
+};
+/** What the device that scanned a code hands in, all of it at once. */
+export type LetIn = {
+  entry: Uint8Array;
+  /** The number of the entry before it. */
+  expected: number;
+  answer: Uint8Array;
+  ownChange: PreparedChange;
+  lists: number;
 };
 
 export type PersonOfChat = {
@@ -202,6 +215,17 @@ export interface Post {
   reset(entry: Uint8Array): Promise<void>;
   /** Ties this session to the device, which signs a value of the server for it. */
   tie(prove: ProtectedCore['proveDevice']): Promise<void>;
+  /** Leaves what a new device offers, for whoever scans its code. */
+  offer(request: Uuid, offer: Uint8Array): Promise<void>;
+  /** What stands under a code. `answer` and `place` once somebody let the device in. Null: it is over. */
+  pairing(request: Uuid): Promise<{
+    offer: Uint8Array;
+    entries: readonly Uint8Array[];
+    answer: Uint8Array | null;
+    /** Of the invitation into the own group. */
+    place: number | null;
+  } | null>;
+  letIn(request: Uuid, given: LetIn): Promise<void>;
   givePackages(
     packages: readonly { package: Uint8Array; lastResort: boolean; expiresAt: UnixSeconds }[],
   ): Promise<void>;

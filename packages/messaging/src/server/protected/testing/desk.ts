@@ -22,6 +22,7 @@ import { directWrites } from '../../store/direct-writes.ts';
 import { deviceLists, readDeviceList, readDevices } from '../devices.ts';
 import type { ProtectedHost, ProtectedNote, SignatureChecks } from '../host.ts';
 import { claimPackages, countPackages, keyPackages } from '../packages.ts';
+import { pairings, readPairing } from '../pairings.ts';
 import { chatPoints } from '../people.ts';
 import { isInChat, readPeople, readQueue } from '../queues.ts';
 import type { Queue } from '../queues.ts';
@@ -51,6 +52,7 @@ const rulesOf = (host: ProtectedHost) => ({
   ...deviceSignIns(host),
   ...treePieces(host),
   ...chatPoints(host),
+  ...pairings(host),
   writes: protectedWrites(host),
 });
 
@@ -216,6 +218,11 @@ export class Desk implements OfficeOfTests {
           );
         }
       }
+      if (note.t === 'chat_devices') {
+        for (const { account, onFrame } of this.#sessions.values()) {
+          if (note.u === account) onFrame({ type: 'chat_devices' });
+        }
+      }
       if (note.t !== 'chat_queue') continue;
       for (const { account, onFrame } of this.#sessions.values()) {
         if (note.u === null || note.u.includes(account)) {
@@ -376,6 +383,60 @@ export class Desk implements OfficeOfTests {
         }),
       );
       return signed.ok ? null : refuse(403, signed.code);
+    },
+    'POST /chat-devices/pairings': async (me, { body }) => {
+      const { request, offer } = body;
+      const at = { accountId: me.account, sessionId: me.session, now: this.#date() };
+      const opened = await this.db.transaction((tx) =>
+        this.#rules.openPairing(tx, { ...at, request, offer: bytesOf(offer) }),
+      );
+      return opened.ok
+        ? { expiresAt: opened.expiresAt.toISOString() }
+        : refuse(409, opened.code === 'list_changed' ? opened.code : 'validation_failed');
+    },
+    'GET /chat-devices/pairings/{id}': async (me, { id }) => {
+      const at = { accountId: me.account, sessionId: me.session, now: this.#date() };
+      const found =
+        (await readPairing(this.db, { ...at, request: id })) ?? refuse(404, 'not_found');
+      return {
+        offer: toBase64Url(found.offer),
+        entries: found.entries.map(toBase64Url),
+        answer: found.answer === null ? null : toBase64Url(found.answer),
+        place: found.place,
+      };
+    },
+    'POST /chat-devices/pairings/{id}': async (me, { id, body }) => {
+      await this.#keepPieces(body.ownChange.invitation?.pieces ?? []);
+      const done = await this.#as(me, (tx, device) =>
+        this.#rules.approvePairing(tx, {
+          accountId: me.account,
+          sessionId: me.session,
+          request: id,
+          entry: bytesOf(body.entry),
+          expected: body.expected,
+          answer: bytesOf(body.answer),
+          alongside: async () => {
+            const [own] = await tx.execute<{ id: Uuid }>(
+              sql`select id from chat_queues where account_id = ${me.account}::uuid`,
+              'objects',
+            );
+            if (own === undefined) return refuse(404, 'not_found');
+            // The list went on in this transaction, and the number of the group's lists with it.
+            const { lists } = (await readQueue(tx, own.id)) ?? refuse(404, 'not_found');
+            const change = { ...changeIn(body.ownChange), lists };
+            const now = this.#date();
+            return took(
+              await this.#rules.writes.storeChange(tx, { queueId: own.id, device, change, now }),
+            ).place;
+          },
+          now: this.#date(),
+        }),
+      );
+      if (done.ok) return { place: done.place };
+      return refuse(
+        done.code === 'pairing_over' ? 404 : 409,
+        done.code === 'pairing_over' ? 'not_found' : done.code,
+      );
     },
     'POST /chat-devices/packages': async (me, { body }) => {
       const packages = body.packages.map((one) => ({

@@ -1,6 +1,7 @@
 import type {
   ChatKind,
   ChatState,
+  DeviceClass,
   DeviceState,
   HeldReason,
   IncomingState,
@@ -21,8 +22,24 @@ export type ThisDevice = {
   state: DeviceState;
   /** The account has devices, and this one is none of them: it can be added. */
   hasOthers: boolean;
+  /** Somebody answered the code of this device, and it did not fit: nothing was connected. */
+  hasCodeFailed: boolean;
   /** How the last round with the server ended. */
   round: 'ready' | 'offline' | 'full' | 'locked' | 'device' | 'failed';
+};
+
+/** One of the person's own devices. */
+export type DeviceView = {
+  device: Uuid;
+  deviceClass: DeviceClass;
+  /** Null until it has said what it is called. */
+  name: string | null;
+  isThis: boolean;
+  since: UnixSeconds;
+  /** A day, or null when it is not known. */
+  lastSeenOn: string | null;
+  /** In its first days it cannot remove the ones before it. */
+  isNew: boolean;
 };
 
 export type ChatView = {

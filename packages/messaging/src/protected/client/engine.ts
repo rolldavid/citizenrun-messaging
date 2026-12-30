@@ -4,7 +4,11 @@ import type {
   Comparison,
   DeviceState,
   DeviceRef,
+  LinkRequestView,
+  ListView,
   OpenCore,
+  OpenedText,
+  PreparedChange,
   ProtectedContent,
   ProtectedCore,
   SealedText,
@@ -15,9 +19,10 @@ import { DeviceSetup } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
-import { isShown } from './content.ts';
+import { isShown, readOwnWord } from './content.ts';
 import { Kept } from './kept.ts';
 import type { Move } from './kept.ts';
+import { requestOf } from './link-code.ts';
 import { Lists } from './lists.ts';
 import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
@@ -44,6 +49,8 @@ export type EngineHost = {
   newMessageId: () => Uuid;
   /** An error nobody has thought of. Its words may hold what a person wrote: they go into no log. */
   onUnforeseen: (error: unknown) => void;
+  /** "iPhone" or "Chrome on Mac": what the person's other devices call this one. 60 letters at most. */
+  deviceName: string;
 };
 export type EngineNews =
   /** Something of these chats was stored. */
@@ -96,6 +103,7 @@ export class Engine {
   #failures = 0;
   #cancelRetry: (() => void) | null = null;
   #cancelReport: (() => void) | null = null;
+  #cancelAsk: (() => void) | null = null;
   #isClosed = false;
   #state: EngineState = 'ready';
 
@@ -135,12 +143,21 @@ export class Engine {
     this.#kept = kept;
     this.#post = post;
     this.#onNews = onNews;
-    this.#lists = new Lists({ core, kept, post, now });
+    this.#lists = new Lists({
+      core,
+      kept,
+      post,
+      now,
+      ownMoved: async () => {
+        this.#devices.doubt();
+        await this.#devices.ready();
+      },
+    });
     this.#reader = new Reader({
       core,
       kept,
       now,
-      ownNote: () => Promise.resolve(),
+      ownNote: (move, text) => this.#ownWord(move, text),
     });
     this.#devices = new DeviceSetup({ core, kept, post, now, newId: host.newId });
     this.#errands = new Errands(kept, post);
@@ -155,9 +172,9 @@ export class Engine {
   get kept(): Kept {
     return this.#kept;
   }
-  get device(): { state: DeviceState; hasOthers: boolean } {
-    const { state, hasOthers } = this.#devices;
-    return { state, hasOthers };
+  get device(): { state: DeviceState; hasOthers: boolean; hasCodeFailed: boolean } {
+    const { state, hasOthers, hasCodeFailed } = this.#devices;
+    return { state, hasOthers, hasCodeFailed };
   }
   now(): UnixSeconds {
     return this.#host.now();
@@ -187,6 +204,7 @@ export class Engine {
     this.#isClosed = true;
     this.#cancelRetry?.();
     this.#cancelReport?.();
+    this.#cancelAsk?.();
     await this.#round;
     await Promise.all(this.#turns.values());
     await this.#kept.settled();
@@ -199,7 +217,10 @@ export class Engine {
     if ((this.#kept.chats.get(chat)?.status?.place ?? -1) >= head) return;
     this.#heads.set(chat, Math.max(head, this.#heads.get(chat) ?? 0));
     this.#heardOf.add(chat);
-    if (this.#isListening) return;
+    this.#listen();
+  }
+  #listen(): void {
+    if (this.#isListening || this.#isClosed) return;
     this.#isListening = true;
     void this.#guarded(async () => {
       while (this.#heardOf.size > 0 && !this.#isClosed) {
@@ -213,6 +234,8 @@ export class Engine {
       this.#reportLater();
     }).finally(() => {
       this.#isListening = false;
+      // One may have come between the last look and here.
+      if (this.#heardOf.size > 0) this.#listen();
     });
   }
 
@@ -243,7 +266,11 @@ export class Engine {
   }
 
   async #oneRound(): Promise<void> {
-    if (!(await this.#devices.ready())) return;
+    if (!(await this.#devices.ready())) {
+      this.#askForAnswer();
+      return;
+    }
+    await this.#settleOwnStep();
     const news = await this.#post.chats();
     await this.#kept.move(async (move) => {
       for (const one of news) await this.#hear(move, one);
@@ -496,7 +523,7 @@ export class Engine {
     const now = this.#host.now();
     try {
       await this.#kept.move(async (move) => {
-        const known = move.chat(chat);
+        let known = move.chat(chat);
         if (known === null) return;
         const expected = {
           chat,
@@ -516,6 +543,7 @@ export class Engine {
         if ((known.kind === 'dm' && !isPair) || (known.kind === 'own' && !isOwn)) {
           throw new ProtectedError('binding_mismatch');
         }
+        if (this.#devices.isLinked && known.status === null) known = { ...known, outside: null };
         if (status.state === 'request' && !known.isRequest) {
           ({ status } = move.took(await this.#core.chats.acceptRequest(chat, now)));
         }
@@ -553,58 +581,58 @@ export class Engine {
     files?: readonly Uint8Array[];
     uploads?: readonly Uuid[];
   }): Promise<void> {
-    const { message, content, replyTo = null, files = [], uploads = [] } = input;
-    if (!MESSAGE_ID.test(message)) throw new AskedError('message_id_invalid');
-    const time = this.#host.now();
-    const chat = await this.#kept.move(async (move) => {
-      const chat = this.#kept.chatOf(input.chat);
+    if (!MESSAGE_ID.test(input.message)) throw new AskedError('message_id_invalid');
+    const chat = this.#kept.chatOf(input.chat);
+    await this.#kept.move(async (move) => {
       if (!this.#kept.chats.has(chat)) throw new ProtectedError('unknown_chat');
-      if ((await move.outgoing(message)) !== null || (await move.ownText(message)) !== null) {
-        return chat;
-      }
       const before = await this.#kept.outgoing(chat);
-      const number = (before.at(-1)?.number ?? 0) + 1;
-      move.putOutgoing({
+      await this.#put(move, { ...input, chat }, (before.at(-1)?.number ?? 0) + 1);
+    });
+    void this.#guarded(() => this.#inTurn(chat, () => this.#work(chat, false)));
+  }
+  /** Within a move. `number`: its place among those that wait. */
+  async #put(move: Move, input: Parameters<Engine['send']>[0], number: number): Promise<void> {
+    const { chat, message, content, replyTo = null, files = [], uploads = [] } = input;
+    const time = this.#host.now();
+    if ((await move.outgoing(message)) !== null || (await move.ownText(message)) !== null) return;
+    move.putOutgoing({
+      chat,
+      message,
+      number,
+      time,
+      state: 'not_sent',
+      waitsFor: null,
+      refusal: null,
+      isWanted: false,
+      isDropped: false,
+      replyTo,
+      content,
+      files,
+      uploads,
+      sealed: null,
+    });
+    move.changeChat(chat, { hasOutgoing: true });
+    if (!isShown(content)) return;
+    move.changeChat(chat, { isCleared: false });
+    const from = { account: this.#core.device.account, device: this.#core.device.device };
+    move.putText(
+      {
+        type: 'text',
+        key: message,
         chat,
         message,
-        number,
+        from,
         time,
-        state: 'not_sent',
-        waitsFor: null,
-        refusal: null,
-        isWanted: false,
-        isDropped: false,
+        place: null,
         replyTo,
         content,
         files,
-        uploads,
-        sealed: null,
-      });
-      move.changeChat(chat, { hasOutgoing: true });
-      if (!isShown(content)) return chat;
-      move.changeChat(chat, { isCleared: false });
-      const from = { account: this.#core.device.account, device: this.#core.device.device };
-      move.putText(
-        {
-          type: 'text',
-          key: message,
-          chat,
-          message,
-          from,
-          time,
-          place: null,
-          replyTo,
-          content,
-          files,
-          state: 'sending',
-          contentHash: null,
-          removeToken: null,
-        },
-        UNPLACED + number,
-      );
-      return chat;
-    });
-    void this.#guarded(() => this.#inTurn(chat, () => this.#work(chat, false)));
+        state: 'sending',
+        contentHash: null,
+        removeToken: null,
+      },
+      UNPLACED + number,
+    );
   }
 
   /** The first chat with somebody: it begins with its first text. The chat's id is made here. */
@@ -832,6 +860,11 @@ export class Engine {
       return 'went';
     }
     const next = (await this.#kept.outgoing(chat)).find(({ state }) => !isStuck(state));
+    if (this.#devices.state === 'waiting') {
+      // The other devices have not told this one everything yet.
+      if (next === undefined) return 'nothing_left';
+      throw new Waits('device_waiting');
+    }
     if (row.trouble !== null) {
       if (next === undefined) return 'nothing_left';
       throw new Waits(row.trouble);
@@ -1096,6 +1129,227 @@ export class Engine {
         move.putOutgoing({ ...row, state, waitsFor: { reason, account } });
       }
     });
+  }
+
+  // The person's own devices
+
+  get #own(): Uuid | null {
+    return [...this.#kept.chats.values()].find(({ kind }) => kind === 'own')?.chat ?? null;
+  }
+
+  /** The code for a device the person uses already. It has to be asked for again when it runs out. */
+  async showCode(): Promise<{ text: string; expiresAt: UnixSeconds }> {
+    const code = await this.#devices.showCode();
+    this.#askForAnswer();
+    return code;
+  }
+  /** A frame says so as well. It may be lost, and somebody is looking at the code. */
+  #askForAnswer(): void {
+    const { codeUntil } = this.#devices;
+    if (codeUntil === null || codeUntil < this.now() || this.#isClosed) return;
+    this.#cancelAsk?.();
+    this.#cancelAsk = this.#host.later(CLIENT_PACE.linkAskSeconds, () => {
+      this.#cancelAsk = null;
+      void this.sync();
+    });
+  }
+  /** A frame of the server: a code was answered, or the devices of this person are others now. */
+  heardDevices(): Promise<void> {
+    this.#devices.doubt();
+    return this.sync();
+  }
+
+  /** What the camera read. Shown to the person before anything is done. */
+  async readCode(text: string): Promise<LinkRequestView> {
+    await this.#mustBeActive();
+    const request = requestOf(text);
+    if (request === null) throw new ProtectedError('malformed');
+    const found = await this.#post.pairing(request);
+    if (found === null || found.answer !== null) throw new ProtectedError('link_expired');
+    return this.#core.link.read(text, found.offer, this.now());
+  }
+  /** "Connect", after the person has unlocked this device. */
+  async connect(request: Uuid): Promise<void> {
+    await this.#mustBeActive();
+    await this.#ownStep(async (move, own) => {
+      const { entry, answer, ownChange } = move.took(
+        await this.#core.link.approve(request, this.now()),
+      );
+      const lists = move.chat(own)?.lists ?? 0;
+      return { do: 'let_in', request, entry, answer, ownChange, lists };
+    });
+  }
+  async removeDevice(device: Uuid): Promise<void> {
+    await this.#mustBeActive();
+    if (device === this.#core.device.device) throw new ProtectedError('change_refused');
+    await this.#ownStep(async (move) => {
+      const { entry } = move.took(await this.#core.lists.remove(device, this.now()));
+      return { do: 'remove', entry };
+    });
+  }
+  async #mustBeActive(): Promise<void> {
+    if (!(await this.#devices.ready()) || this.#devices.state !== 'active') {
+      throw new ProtectedError('device_not_active');
+    }
+  }
+
+  /** What this person's devices are, and when each was there. The latter only with a connection. */
+  async devices(): Promise<{
+    list: ListView | null;
+    lastSeen: readonly { device: Uuid; on: string | null }[];
+    names: ReadonlyMap<Uuid, string>;
+  }> {
+    if (this.#devices.state === 'active') {
+      this.#devices.doubt();
+      await this.#devices.ready().catch((error: unknown) => {
+        if (!(error instanceof PostError)) throw error;
+      });
+    }
+    const names = await this.#kept.list('notes', NAMES);
+    const { device } = this.#core.device;
+    return {
+      list: await this.#core.lists.own(this.now()),
+      lastSeen: this.#devices.lastSeen,
+      names: new Map([
+        ...names.map(({ value }) => value as [Uuid, string]),
+        [device, this.#host.deviceName],
+      ]),
+    };
+  }
+
+  /**
+   * Changes the own list, one step at a time: signed and stored, then sent. The server takes a step whole
+   * or not at all, and what it says of the list decides when an answer is lost.
+   */
+  async #ownStep(sign: (move: Move, own: Uuid) => Promise<SignedStep>): Promise<void> {
+    const own = this.#own;
+    if (own === null) throw new ProtectedError('device_not_active');
+    await this.#inTurn(own, async () => {
+      for (let tries = 0; tries < CLIENT_PACE.triesInARow; tries += 1) {
+        await this.#settleStep(own);
+        // Keys of the own group that are on their way go first.
+        await this.#work(own, false);
+        const step = await this.#kept.move(async (move): Promise<OwnStep> => {
+          await this.#kept.open(own);
+          const list = await this.#core.lists.own(this.now());
+          const signed = { ...(await sign(move, own)), expected: list?.number ?? 0 };
+          move.put('notes', OWN_STEP, '', 0, signed);
+          return signed;
+        });
+        try {
+          if (step.do === 'let_in') await this.#post.letIn(step.request, step);
+          else await this.#post.entry(step.entry, step.expected);
+        } catch (error) {
+          if (!(error instanceof PostError)) throw error;
+          if (error.code === 'no_answer') {
+            if (await this.#settleStep(own)) return;
+            continue;
+          }
+          await this.#dropStep(own, step);
+          if (error.code !== 'read_first') throw error;
+          this.#devices.doubt();
+          await this.#devices.ready();
+          await this.#readFirst(own);
+          continue;
+        }
+        await this.#tookStep(own, step, true);
+        return;
+      }
+      throw new PostError('later');
+    });
+    this.#wantRound();
+    void this.sync();
+  }
+  /** A step from before the application ended. */
+  async #settleOwnStep(): Promise<void> {
+    const own = this.#own;
+    if (own === null || (await this.#kept.get('notes', OWN_STEP)) === null) return;
+    await this.#inTurn(own, () => this.#settleStep(own));
+  }
+  /** Whether the step that is under way was taken. Throws while nobody can say. */
+  async #settleStep(own: Uuid): Promise<boolean> {
+    const step = (await this.#kept.get('notes', OWN_STEP)) as OwnStep | null;
+    if (step === null) return false;
+    this.#devices.doubt();
+    await this.#devices.ready();
+    const taken = this.#devices.entries[step.expected];
+    if (taken !== undefined && isSame(taken, step.entry)) {
+      await this.#tookStep(own, step, false);
+      return true;
+    }
+    await this.#dropStep(own, step);
+    return false;
+  }
+  #dropStep(own: Uuid, step: OwnStep): Promise<void> {
+    return this.#kept.move(async (move) => {
+      move.put('notes', OWN_STEP, '', 0, null);
+      if (step.do !== 'let_in') return;
+      await this.#kept.open(own);
+      move.took(await this.#core.chats.dropped(own));
+    });
+  }
+  /** `isNews`: this device has not read it in its list yet. */
+  async #tookStep(own: Uuid, step: OwnStep, isNews: boolean): Promise<void> {
+    await this.#kept.move(async (move) => {
+      if (isNews) move.took(await this.#core.lists.accepted(step.entry));
+      move.put('notes', OWN_STEP, '', 0, null);
+      if (step.do === 'remove') {
+        this.#bringUpToDate(move);
+        return;
+      }
+      // The new device waits for these words.
+      const before = await this.#kept.outgoing(own);
+      const number = before.at(-1)?.number ?? 0;
+      const chats = [...this.#kept.chats.values()].filter(({ kind }) => kind !== 'own').length;
+      await this.#tellOwn(move, own, this.#nameWord(), number + 1);
+      await this.#tellOwn(move, own, { t: 'own_summary', contacts: 0, chats }, number + 2);
+    });
+    if (step.do === 'let_in') await this.#readFirst(own);
+  }
+  #nameWord(): ProtectedContent {
+    const { device } = this.#core.device;
+    return { t: 'own_device', device, name: this.#host.deviceName };
+  }
+  #tellOwn(move: Move, chat: Uuid, content: ProtectedContent, number: number): Promise<void> {
+    return this.#put(move, { chat, message: this.#host.newMessageId(), content }, number);
+  }
+  /** Every chat is brought to the own list, although nobody writes. */
+  #bringUpToDate(move: Move): void {
+    for (const { chat, status } of this.#kept.chats.values()) {
+      if (status !== null) move.changeChat(chat, { wantsChange: true });
+    }
+  }
+
+  /** What another device of this person says, in the own group. */
+  async #ownWord(move: Move, { content, from }: OpenedText): Promise<void> {
+    const word = readOwnWord(content);
+    const self = this.#core.device.device;
+    const own = this.#own;
+    if (word === null || own === null || from.device === self) return;
+    if (word.t === 'own_summary') {
+      if (this.#devices.state !== 'waiting') return;
+      this.#devices.state = 'active';
+      await this.#tellOwn(move, own, this.#nameWord(), 1);
+      this.#wantRound();
+      return;
+    }
+    if (word.device !== from.device) return;
+    const key = `${NAMES}/${word.device}`;
+    const isNew = (await this.#kept.get('notes', key)) === null;
+    move.put('notes', key, NAMES, 0, [word.device, word.name]);
+    const devices = (await this.#core.lists.own(this.now()))?.devices ?? [];
+    const at = devices.findIndex(({ device }) => device === word.device);
+    const added = devices[at];
+    if (added === undefined) return;
+    if (added.addedBy === self) {
+      // It is here, and has left packages. Whoever let it in brings it into the chats.
+      this.#bringUpToDate(move);
+    } else if (isNew && at > devices.findIndex(({ device }) => device === self)) {
+      // It has not heard this one's name yet; whoever let it in has told theirs.
+      const before = await this.#kept.outgoing(own);
+      await this.#tellOwn(move, own, this.#nameWord(), (before.at(-1)?.number ?? 0) + 1);
+    }
+    this.#wantRound();
   }
 
   // Changes
@@ -1465,7 +1719,7 @@ export class Engine {
     try {
       await work();
       this.#failures = 0;
-      this.#setState('ready');
+      this.#setState(this.#devices.isOut ? 'device' : 'ready');
     } catch (error) {
       if (error instanceof PostError) {
         const isDevice = error.code === 'state_old' || error.code === 'device_gone';
@@ -1507,6 +1761,25 @@ export class Engine {
     });
   }
 }
+
+/** Names of the person's devices, as each told the others. */
+const NAMES = 'device-names';
+const OWN_STEP = 'own-step';
+type SignedStep =
+  | {
+      do: 'let_in';
+      request: Uuid;
+      entry: Uint8Array;
+      answer: Uint8Array;
+      ownChange: PreparedChange;
+      lists: number;
+    }
+  | { do: 'remove'; entry: Uint8Array };
+/** `expected`: the number of the entry before it. */
+type OwnStep = SignedStep & { expected: number };
+
+const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
+  one.length === two.length && one.every((byte, at) => byte === two[at]);
 
 /** A version 7 uuid, as the server reads it. */
 const MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
