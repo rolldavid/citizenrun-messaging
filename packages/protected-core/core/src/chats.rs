@@ -11,8 +11,8 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use serde::{Deserialize, Serialize};
 
 use crate::binding::{
-    check_change, check_members, devices, is_listed, Binding, Change, Kind, Leaf, Lists, Person,
-    Role, Roster, EXTENSION, ROSTER_CHANGE,
+    check_change, check_members, check_people, devices, is_listed, Binding, Change, Gone, Kind,
+    Leaf, Lists, Person, Role, Roster, EXTENSION, ROSTER_CHANGE,
 };
 use crate::core::{Core, Record};
 use crate::error::{Error, Result};
@@ -99,6 +99,8 @@ struct Meta {
     leaving: Vec<Uid>,
     absent: Vec<DeviceRef>,
     stopped: Vec<Stopped>,
+    /// A change was lost on the way here: the roster may be older than the group's.
+    is_behind: bool,
     renew_at: u64,
 }
 
@@ -117,6 +119,8 @@ pub struct Chat {
     meta: Meta,
     pub(crate) binding: Binding,
     roster: Roster,
+    /// A change or start that was seen here and did not count. Passing its place loses nothing.
+    refused: Option<u64>,
 }
 
 // ------------------------------------------------------------------------- shapes of the interface
@@ -575,6 +579,7 @@ impl Core {
                 meta,
                 binding,
                 roster,
+                refused: None,
             },
         );
         self.brief(&id, now)
@@ -1037,6 +1042,7 @@ impl Core {
                 meta,
                 binding,
                 roster,
+                refused: None,
             },
         );
         // Whoever is on a list and was not given has no package.
@@ -1072,6 +1078,7 @@ impl Core {
             leaving: Vec::new(),
             absent: Vec::new(),
             stopped: Vec::new(),
+            is_behind: false,
             renew_at: 0,
         };
         match old {
@@ -1155,6 +1162,7 @@ impl Core {
             .map(|p| p.iter().map(|a| a.0).collect::<BTreeSet<_>>());
         let is_expected = binding.chat == id
             && binding.kind == expected.kind
+            && old.is_none_or(|c| c.binding.kind == binding.kind)
             && binding.period == expected.period
             && *context.group_id() == group_id(&id, expected.period)
             && people.is_none_or(|people| people.iter().eq(roster.0.keys()));
@@ -1171,6 +1179,7 @@ impl Core {
         }
         let all: Vec<Leaf> = members.iter().map(|(_, leaf)| leaf.clone()).collect();
         let unchecked = check_members(&self.known, &roster, &all)?;
+        self.check_new_period(&binding, &roster, &by.name.account, input.place)?;
         // In a group the lists of strangers may come later, but not that of whoever invites.
         let mut may_wait = unchecked
             .iter()
@@ -1207,6 +1216,7 @@ impl Core {
                 meta,
                 binding,
                 roster,
+                refused: None,
             },
         );
         self.save_packages()?;
@@ -1565,6 +1575,7 @@ impl Core {
                 chat.reset()?;
                 // Nothing has moved: the caller learns the list and opens the same place again.
                 if matches!(error, Error::ListOlder | Error::LogSplit | Error::Internal) {
+                    chat.refused = Some(place);
                     return Err(error);
                 }
                 if envelope.kind == EnvelopeKind::Change && chat.group.is_some() {
@@ -1883,6 +1894,31 @@ impl Core {
         Ok(item)
     }
 
+    /// Whoever knows the roster of the period before holds the new one against it: a new period gives
+    /// nobody a role, but for the changes that are due. The server's word is not enough for that.
+    fn check_new_period(&mut self, new: &Binding, roster: &Roster, by: &Id, at: u64) -> Result<()> {
+        let Some(chat) = self.chats.get_mut(&new.chat) else {
+            return Ok(());
+        };
+        let meta = &chat.meta;
+        let is_known = !meta.is_behind && meta.state != ChatState::Out;
+        if new.kind != Kind::Group || new.period <= chat.binding.period || !is_known {
+            return Ok(());
+        }
+        let leaving: Vec<Id> = meta.leaving.iter().map(|a| a.0).collect();
+        let stopped: Vec<Id> = meta.stopped.iter().map(|s| s.account.0).collect();
+        let gone = Gone {
+            leaving: &leaving,
+            closed: &meta.closed(),
+            stopped: &stopped,
+        };
+        let checked = check_people(new.kind, &chat.roster, roster, by, &gone);
+        if checked.is_err() {
+            chat.refused = Some(at);
+        }
+        checked
+    }
+
     pub fn chat_skip(
         &mut self,
         id: &Id,
@@ -1891,9 +1927,11 @@ impl Core {
         now: u64,
     ) -> Result<ChatBrief> {
         let chat = self.chat_mut(id)?;
+        let was_seen = chat.refused == Some(to) && to == chat.meta.place + 1;
         chat.meta.place = chat.meta.place.max(to);
         if lost_change && chat.group.is_some() {
             chat.meta.state = ChatState::Broken;
+            chat.meta.is_behind |= !was_seen;
         }
         self.save_chat(id)?;
         self.brief(id, now)

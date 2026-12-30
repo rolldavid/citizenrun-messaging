@@ -89,12 +89,19 @@ impl World {
         self.phones[who].name().into()
     }
     fn start(&mut self, roles: &[Role]) -> Invitation {
-        let packages = (1..roles.len()).map(|who| self.package(who)).collect();
+        let invitation = self.begin(ANN, roles, 1, 0);
+        self.queue.push(None);
+        invitation
+    }
+    /// A period begun by anybody, as if the server took it.
+    fn begin(&mut self, by: usize, roles: &[Role], period: u32, after: u64) -> Invitation {
+        let others = (0..roles.len()).filter(|who| *who != by);
+        let packages = others.map(|who| self.package(who)).collect();
         let people = roles.iter().enumerate();
         let input = StartInput {
             chat: CHAT,
             kind: Kind::Group,
-            period: 1,
+            period,
             roster: people
                 .map(|(who, role)| RoleOf {
                     account: id(who),
@@ -102,15 +109,23 @@ impl World {
                 })
                 .collect(),
             packages,
-            previous_place: None,
+            previous_place: (period > 1).then_some(after),
             now: now(),
         };
-        let (prepared, _) = self.phones[ANN].chat_start(input).unwrap();
-        self.phones[ANN].chat_started(&CHAT.0, now()).unwrap();
-        self.queue.push(None);
+        let (prepared, _) = self.phones[by].chat_start(input).unwrap();
+        self.phones[by].chat_started(&CHAT.0, now()).unwrap();
         prepared.invitation.unwrap()
     }
     fn join(&mut self, who: usize, invitation: &Invitation, place: u64) -> Result<(), Error> {
+        self.join_period(who, invitation, place, 1)
+    }
+    fn join_period(
+        &mut self,
+        who: usize,
+        invitation: &Invitation,
+        place: u64,
+        period: u32,
+    ) -> Result<(), Error> {
         let device = self.device(who).device;
         let ours = invitation.devices.iter().find(|one| one.device == device);
         let input = JoinInput {
@@ -122,7 +137,7 @@ impl World {
             expected: Expected {
                 chat: CHAT,
                 kind: Kind::Group,
-                period: 1,
+                period,
                 people: None,
             },
             now: now(),
@@ -415,4 +430,50 @@ fn an_admin_leads_nobody_who_leads() {
     assert!(give(DAN, Some(Role::Admin)).is_err());
     assert!(give(BEN, Some(Role::Owner)).is_err());
     assert!(give(DAN, None).is_ok());
+}
+
+#[test]
+fn a_new_period_gives_nobody_a_role_even_if_the_server_lets_it_through() {
+    let mut world = World::group(&GROUP);
+    world.write(ANN, "before").unwrap();
+    for who in [ANN, BEN, CAT, DAN] {
+        world.read(who);
+    }
+    // Dan's device lost a change on the way, so it cannot know how the roles were in the end.
+    world.phones[DAN]
+        .chat_skip(&CHAT.0, 3, true, now())
+        .unwrap();
+
+    // Ben begins a new period with himself as the owner, and the server takes it.
+    let taken = [Role::Member, Role::Owner, Role::Member, Role::Member];
+    let invitation = world.begin(BEN, &taken, 2, 2);
+    let refused = world.join_period(CAT, &invitation, 3, 2);
+    assert_eq!(refused, Err(Error::ListOlder));
+    // Ben gives the role to Cat, who did not ask for it.
+    let given = [Role::Owner, Role::Member, Role::Owner, Role::Member];
+    let mut other = World::group(&GROUP);
+    other.write(ANN, "before").unwrap();
+    other.read(CAT);
+    let gift = other.begin(BEN, &given, 2, 2);
+    assert_eq!(
+        other.join_period(CAT, &gift, 3, 2),
+        Err(Error::ChangeRefused)
+    );
+    // Out of the group by way of a new period: neither may a member do that.
+    let short = other.begin(BEN, &[Role::Owner, Role::Member, Role::Member], 3, 2);
+    assert_eq!(
+        other.join_period(CAT, &short, 3, 3),
+        Err(Error::ChangeRefused)
+    );
+
+    // The place is passed like that of a wrong change, and the former roster still counts.
+    let brief = world.phones[CAT].chat_skip(&CHAT.0, 3, true, now());
+    assert_eq!(brief.unwrap().state, ChatState::Broken);
+    assert!(world.join_period(CAT, &invitation, 3, 2).is_err());
+    // One with the true roles is taken.
+    let right = world.begin(ANN, &GROUP, 3, 3);
+    world.join_period(CAT, &right, 4, 3).unwrap();
+    world.join_period(DAN, &right, 4, 3).unwrap();
+    assert_eq!(world.role(CAT, ANN), Some(Role::Owner));
+    assert_eq!(world.role(CAT, BEN), Some(Role::Member));
 }

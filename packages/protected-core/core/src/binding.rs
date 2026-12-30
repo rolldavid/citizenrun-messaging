@@ -320,6 +320,64 @@ pub struct Change<'a> {
     pub closed: &'a [Id],
 }
 
+/// People who are on their way out, as this device knows it.
+pub struct Gone<'a> {
+    /// Who said so in the chat.
+    pub leaving: &'a [Id],
+    /// Whose account is closed for good, by the server's word.
+    pub closed: &'a [Id],
+    /// With a new period they may simply be missing: whose account the server has stopped.
+    pub stopped: &'a [Id],
+}
+
+/// Whether `by` may make one set of people and roles into the other.
+pub fn check_people(
+    kind: Kind,
+    before: &Roster,
+    after: &Roster,
+    by: &Id,
+    gone: &Gone<'_>,
+) -> Result<()> {
+    let role_after = |account: &Id| after.0.get(account).map(|p| p.role);
+    let mut role = before.0.get(by).ok_or(Error::ChangeRefused)?.role;
+    let left: BTreeSet<Id> = gone.leaving.iter().copied().collect();
+    // Once every owner has said that they leave, anybody may name the one who follows.
+    let heir = before.heir(&left);
+    if role != Role::Owner && role_after(by) == Some(Role::Owner) && heir != Some(*by) {
+        // That the last owner's account is closed is the server's word, and nobody but the one who
+        // follows acts on it. A device that has not heard of it asks the server first.
+        let all = left.iter().chain(gone.closed.iter()).copied().collect();
+        if before.heir(&all) != Some(*by) {
+            return Err(Error::ListOlder);
+        }
+        role = Role::Owner;
+    }
+    let may_all = role == Role::Owner;
+    let may_place = |person: &Person| may_all || (role == Role::Admin && !person.role.leads());
+    let is_right = |account: &Id, person: &Person| match before.0.get(account) {
+        None => kind == Kind::Group && may_place(person),
+        Some(old) => {
+            let joins = old.role == Role::Invited && person.role == Role::Member;
+            let follows = person.role == Role::Owner && heir == Some(*account);
+            old.role == person.role || joins || follows || may_all
+        }
+    };
+    let may_go = |account: &Id, old: &Person| {
+        kind == Kind::Group
+            && (may_place(old) || left.contains(account) || gone.stopped.contains(account))
+    };
+    let all_right = after.0.iter().all(|(account, p)| is_right(account, p))
+        && before
+            .0
+            .iter()
+            .all(|(account, p)| after.0.contains_key(account) || may_go(account, p));
+    if all_right {
+        Ok(())
+    } else {
+        Err(Error::ChangeRefused)
+    }
+}
+
 /// Whether a change is one its author may make. The same rule for the own ones before they are sent.
 /// Only people the change is about are looked up: `ListOlder` names a list that is not here yet.
 pub fn check_change(lists: &impl Lists, change: &Change<'_>) -> Result<()> {
@@ -336,72 +394,45 @@ pub fn check_change(lists: &impl Lists, change: &Change<'_>) -> Result<()> {
     } = change;
     let refused = Err(Error::ChangeRefused);
     after.check(*kind)?;
-    let mut role = before.0.get(&by.account).ok_or(Error::ChangeRefused)?.role;
-    let left: BTreeSet<Id> = leaving.iter().copied().collect();
-    let gone: BTreeSet<Id> = left.iter().chain(closed.iter()).copied().collect();
-    // Once every owner has said that they leave, anybody may name the one who follows.
-    let heir = before.heir(&left);
-    let takes_over = role != Role::Owner
-        && after
-            .0
-            .get(&by.account)
-            .is_some_and(|p| p.role == Role::Owner)
-        && heir != Some(by.account);
-    if takes_over {
-        // That the last owner's account is closed is the server's word, and nobody but the one who
-        // follows acts on it. A device that has not heard of it asks the server first.
-        if before.heir(&gone) != Some(by.account) {
-            return Err(Error::ListOlder);
-        }
-        role = Role::Owner;
-    }
+    check_people(
+        *kind,
+        before,
+        after,
+        &by.account,
+        &Gone {
+            leaving,
+            closed,
+            stopped: &[],
+        },
+    )?;
     for (account, person) in &after.0 {
-        match before.0.get(account) {
-            None => {
-                let may = role == Role::Owner || (role == Role::Admin && !person.role.leads());
-                if *kind != Kind::Group || !may || person.since != before.next_since() {
-                    return refused;
-                }
-            }
-            Some(old) => {
-                let joins = old.role == Role::Invited && person.role == Role::Member;
-                let follows = person.role == Role::Owner && heir == Some(*account);
-                if old.role != person.role && !joins && !follows && role != Role::Owner {
-                    return refused;
-                }
-                let since = if old.role == person.role {
-                    old.since
-                } else {
-                    before.next_since()
-                };
-                if person.since != since {
-                    return refused;
-                }
-                match (old.list, person.list) {
-                    (Some((identity, number)), Some((now, next))) if identity == now => {
-                        if next < number {
-                            return refused;
-                        }
-                    }
-                    // Another identity: only the one this device knows as the current one.
-                    (Some(_), Some((now, _)))
-                        if lists.list(account).ok_or(Error::ListOlder)?.identity != now =>
-                    {
-                        return Err(Error::ListOlder);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    for (account, old) in &before.0 {
-        if !after.0.contains_key(account) {
-            let may = role == Role::Owner
-                || (role == Role::Admin && !old.role.leads())
-                || leaving.contains(account);
-            if *kind != Kind::Group || !may {
+        let Some(old) = before.0.get(account) else {
+            if person.since != before.next_since() {
                 return refused;
             }
+            continue;
+        };
+        let since = if old.role == person.role {
+            old.since
+        } else {
+            before.next_since()
+        };
+        if person.since != since {
+            return refused;
+        }
+        match (old.list, person.list) {
+            (Some((identity, number)), Some((now, next))) if identity == now => {
+                if next < number {
+                    return refused;
+                }
+            }
+            // Another identity: only the one this device knows as the current one.
+            (Some(_), Some((now, _)))
+                if lists.list(account).ok_or(Error::ListOlder)?.identity != now =>
+            {
+                return Err(Error::ListOlder);
+            }
+            _ => {}
         }
     }
     if leaves.len() > GROUP_DEVICES {
