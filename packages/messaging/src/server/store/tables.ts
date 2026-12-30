@@ -3,6 +3,7 @@ import {
   bigint,
   boolean,
   integer,
+  jsonb,
   pgTable,
   primaryKey,
   text,
@@ -12,15 +13,17 @@ import {
   uuid,
 } from 'drizzle-orm/pg-core';
 import type { BuildAliasTable } from 'drizzle-orm/pg-core';
+import type { MessageMediaJson } from '../message-copies.ts';
 
 // The tables the store reads and writes, as it relies on them: their columns, and the keys that settle
 // which of two writers was first. The application makes them, in migrations of its own, with more rules
 // and indexes than these; databaseProblems compares a database with what is written here.
 
-/** Of the application's own table of accounts, the only two columns the store reads. */
+/** Of the application's own table of accounts, the only three columns the store reads. */
 export const users = pgTable('users', {
   id: uuid('id').primaryKey(),
   status: text('status').notNull(),
+  dmPolicy: text('dm_policy').notNull(),
 });
 
 export type UsersTable = typeof users | BuildAliasTable<typeof users, string>;
@@ -190,6 +193,63 @@ export const roomMessages = pgTable(
   ],
 );
 
+/** The conversation of two people, `user_a` the smaller id. `last_*` describe the newest message. */
+export const conversations = pgTable(
+  'conversations',
+  {
+    id: uuid('id').primaryKey(),
+    userA: uuid('user_a').notNull(),
+    userB: uuid('user_b').notNull(),
+    status: text('status').notNull(),
+    requestedBy: uuid('requested_by').notNull(),
+    declinedAt: timestamp('declined_at', { withTimezone: true, mode: 'date' }),
+    lastMessageAt: timestamp('last_message_at', { withTimezone: true, mode: 'date' }),
+    lastMessageId: uuid('last_message_id'),
+    lastSenderId: uuid('last_sender_id'),
+    lastPreview: text('last_preview'),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [unique('conversations_pair_key').on(table.userA, table.userB)],
+);
+
+export type ConversationsTable =
+  typeof conversations | BuildAliasTable<typeof conversations, string>;
+
+/** Each member's read marker, mute, and the time up to which they deleted the conversation. */
+export const conversationMembers = pgTable(
+  'conversation_members',
+  {
+    conversationId: uuid('conversation_id').notNull(),
+    userId: uuid('user_id').notNull(),
+    lastReadId: uuid('last_read_id'),
+    muted: boolean('muted').notNull().default(false),
+    clearedAt: timestamp('cleared_at', { withTimezone: true, mode: 'date' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({
+      name: 'conversation_members_pkey',
+      columns: [table.conversationId, table.userId],
+    }),
+  ],
+);
+
+/** A message between two people: text, one photo, video or file, or a shared record. */
+export const messages = pgTable('messages', {
+  id: uuid('id').primaryKey(),
+  conversationId: uuid('conversation_id').notNull(),
+  senderId: uuid('sender_id').notNull(),
+  body: text('body'),
+  uploadId: uuid('upload_id'),
+  mediaKey: text('media_key'),
+  media: jsonb('media').$type<MessageMediaJson>(),
+  sharedType: text('shared_type'),
+  sharedId: uuid('shared_id'),
+  status: text('status').notNull().default('sent'),
+  deletedAt: timestamp('deleted_at', { withTimezone: true, mode: 'date' }),
+  createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+});
+
 /** The one photo, video or file of a message, in a room or between two people. */
 export const chatAttachments = pgTable(
   'chat_attachments',
@@ -234,5 +294,8 @@ export const STORE_TABLES = [
   roomInvitations,
   roomJoinIntents,
   roomMessages,
+  conversations,
+  conversationMembers,
+  messages,
   chatAttachments,
 ] as const;

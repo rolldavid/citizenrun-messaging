@@ -1,11 +1,11 @@
 import ts from 'typescript';
 
 // What people wrote (the body of a message, the name of a group, of its invitations and of a file) is
-// read and written in one file of the store, so that there is one place to look at. This finds a
-// statement of any other file that names it.
+// read and written in one file of the store for rooms and in one for two people, so that there are two
+// places to look at. This finds a statement of any other file that names it.
 
-/** The one file that may, and the one that says which columns there are. */
-const ALLOWED = /\/server\/store\/(?:text|tables)\.ts$/;
+/** The files that may, for rooms and for two people, and the one that says which columns there are. */
+const ALLOWED = /\/server\/store\/(?:text|direct-text|tables)\.ts$/;
 const CHECKED = /^packages\/[^/]+\/src\/server\/store\/(?!testing\/).*(?<!\.test)\.ts$/;
 
 /** Columns whose name alone tells what they hold. */
@@ -38,7 +38,9 @@ export function textOutside(name: string, source: string): string[] {
   const problems: string[] = [];
   const found = (node: ts.Node, what: string): void => {
     const { line } = file.getLineAndCharacterOfPosition(node.getStart());
-    problems.push(`${name}:${String(line + 1)} ${what}; that belongs in store/text.ts`);
+    problems.push(
+      `${name}:${String(line + 1)} ${what}; that belongs in store/text.ts or store/direct-text.ts`,
+    );
   };
   const visit = (node: ts.Node): void => {
     if (ts.isTemplateLiteral(node) || ts.isStringLiteral(node)) {

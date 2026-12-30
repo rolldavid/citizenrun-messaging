@@ -45,7 +45,7 @@ describe('a database', () => {
     const refused = await requireDatabase(empty()).catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(DatabaseShapeError);
     const { problems, message } = refused as DatabaseShapeError;
-    expect(problems).toHaveLength(9);
+    expect(problems).toHaveLength(12);
     expect(problems).toContain('room_messages is not there');
     expect(message).toContain('room_seats is not there');
   });

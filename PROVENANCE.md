@@ -13,7 +13,7 @@ No third-party source code is included. The package's dependencies are installed
 
 ## Files taken over
 
-Everything here was compared last with commit `527da42e88666606018646973504502540df88f4`; what had changed there until then has been taken over. `pnpm compare:source <a clone> [commit]` says what has changed since, in every file that something here was taken from.
+Everything here was compared last with commit `0b9ab84088de9184c053757ff004c27fe38d72c7`; what had changed there until then has been taken over. `pnpm compare:source <a clone> [commit]` says what has changed since, in every file that something here was taken from.
 
 The shared rules and shapes were taken from commit `01defccbae3218d5f9ea4d6c012dff0cacd47fe1`.
 
@@ -56,31 +56,35 @@ The rules of a server come from commit `f40760144303397f9fdcf78c44dcfaff3ce11160
 | `server/subject.ts`                 | `packages/db/src/rooms/subjects.ts`                                                                  | the key and the types alone                                     |
 | `server/standing.ts`                | `apps/api/src/services/rooms/{member,reads}.ts`, `packages/db/src/rooms/state.ts`                    | the decisions alone, on facts that are passed in                |
 | `server/direct.ts`, with its test   | `apps/api/src/services/messages/{send,queries}.ts`, `apps/api/src/services/limits/first-contacts.ts` | the decisions alone; a refused id is an answer and not an error |
-| `server/ids.ts`                     | `packages/shared/src/rooms/ids.ts`                                                                   | made with Node instead of a library; the ids are the same       |
+| `server/ids.ts`                     | `packages/shared/src/rooms/ids.ts`, `packages/shared/src/ids.ts`                                     | made with Node instead of a library; the ids are the same       |
 
-The store comes from the same commit, with what had changed until the one compared last. What a table is relied on for is written here; making it stays in the application. The statements were not changed. Of the 186 parts they are made of, 185 are the same text as before, and one takes the switch for sending from the application. Both versions were then run side by side on the application's own tables, function by function: 8,000 calls gave the same statements with the same parameters, in the same order, and the same results. Paths in the middle are under `packages/db/` of the application.
+The store comes from the same commit, with what had changed until the one compared last. What a table is relied on for is written here; making it stays in the application. The statements were not changed. Of the 254 parts they are made of, 251 are the same text as before; the others take the switch for sending, and who follows whom, from the application. Both versions were then run side by side on the application's own tables: 8,000 calls about rooms and 7,178 about conversations gave the same statements with the same parameters, in the same order, and the same results. Only the job for a photo is queued a few statements earlier in its transaction. Paths in the middle are under `packages/db/` of the application; those that begin with `messages/` are under `apps/api/src/services/`.
 
-| File here                         | Taken from                                                       | Changed                                                                                                |
-| --------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `server/store/tables.ts`          | `src/schema/rooms.ts`                                            | the columns and the unique keys alone                                                                  |
-| `server/store/sql.ts`             | `src/room-body.ts`                                               | two parts of statements alone                                                                          |
-| `server/store/enter.ts`           | `src/rooms/enter.ts`                                             | what is known about records is passed in                                                               |
-| `server/store/leave.ts`           | `src/rooms/leave.ts`                                             | how other servers are told is passed in                                                                |
-| `server/store/intents.ts`         | `src/rooms/intents.ts`                                           | who may be added without asking is passed in                                                           |
-| `server/store/text.ts`            | `src/room-body.ts`                                               | who may see whom is passed in; without the types in `room-message.ts`                                  |
-| `server/store/visible.ts`         | `src/sql/visibility.ts`                                          | the four conditions of rooms; the rule about blocks is passed in                                       |
-| `server/store/send.ts`            | `src/rooms/send.ts`                                              | the switch, and the end of reports about a removed message, are passed in                              |
-| `server/store/live.ts`            | `src/rooms/live.ts`                                              | how other servers are told is passed in                                                                |
-| `server/store/groups.ts`          | `src/rooms/groups.ts`                                            | the same, the rule about blocks, new ids and the end of a notice                                       |
-| `server/store/readers.ts`         | `src/rooms/readers.ts`                                           | without blocks among many and what a reader follows; the records and the end of a notice are passed in |
-| `server/store/inbox.ts`           | `src/rooms/inbox.ts`                                             | what is known about records, and who may see whom, are passed in                                       |
-| `server/store/door.ts`            | `src/rooms/state.ts`                                             | the two that read one room                                                                             |
-| `server/store/held.ts`            | `src/rooms/held.ts`                                              | how the reason is noted is passed in                                                                   |
-| `server/store/notices.ts`         | `src/rooms/events.ts`                                            | how the notifications are told is passed in                                                            |
-| `server/store/enter.db.test.ts`   | `src/rooms/rooms.int.test.ts`                                    | on small tables of its own, with more races                                                            |
-| `server/store/send.db.test.ts`    | `messages.int.test.ts` and others of the API                     | the races, without requests                                                                            |
-| `server/store/groups.db.test.ts`  | `groups.int.test.ts` of the API, a test of the worker            | the races, without requests                                                                            |
-| `server/store/readers.db.test.ts` | `reads.int.test.ts` and `messages.int.test.ts` of the API        | the same, on small tables, with more races                                                             |
-| `server/store/testing/schema.sql` | `migrations/`, those that add rooms, messages of rooms and files | with stand-ins for the tables of the application                                                       |
+| File here                         | Taken from                                                | Changed                                                                                                  |
+| --------------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `server/store/tables.ts`          | `src/schema/{rooms,messages}.ts`                          | the columns and the unique keys alone                                                                    |
+| `server/store/sql.ts`             | `src/room-body.ts`                                        | two parts of statements alone                                                                            |
+| `server/store/enter.ts`           | `src/rooms/enter.ts`                                      | what is known about records is passed in                                                                 |
+| `server/store/leave.ts`           | `src/rooms/leave.ts`                                      | how other servers are told is passed in                                                                  |
+| `server/store/intents.ts`         | `src/rooms/intents.ts`                                    | who may be added without asking is passed in                                                             |
+| `server/store/text.ts`            | `src/room-body.ts`                                        | who may see whom is passed in; without the types in `room-message.ts`                                    |
+| `server/store/visible.ts`         | `src/sql/visibility.ts`                                   | the conditions of rooms and conversations; the rule about blocks is passed in                            |
+| `server/store/send.ts`            | `src/rooms/send.ts`                                       | the switch, and the end of reports about a removed message, are passed in                                |
+| `server/store/live.ts`            | `src/rooms/live.ts`                                       | how other servers are told is passed in                                                                  |
+| `server/store/groups.ts`          | `src/rooms/groups.ts`                                     | the same, the rule about blocks, new ids and the end of a notice                                         |
+| `server/store/readers.ts`         | `src/rooms/readers.ts`                                    | without blocks among many and what a reader follows; the records and the end of a notice are passed in   |
+| `server/store/inbox.ts`           | `src/rooms/inbox.ts`                                      | what is known about records, and who may see whom, are passed in                                         |
+| `server/store/door.ts`            | `src/rooms/state.ts`                                      | the two that read one room                                                                               |
+| `server/store/held.ts`            | `src/rooms/held.ts`                                       | how the reason is noted is passed in                                                                     |
+| `server/store/notices.ts`         | `src/rooms/events.ts`                                     | how the notifications are told is passed in                                                              |
+| `server/store/direct-text.ts`     | `src/message-body.ts`                                     | without reports, legal holds, exports and the end of accounts                                            |
+| `server/store/direct-reads.ts`    | `messages/{read,queries,send,state,unread}.ts`            | the statements alone; who follows whom is passed in                                                      |
+| `server/store/direct-writes.ts`   | `messages/{start,send,state,remove}.ts`                   | a refusal is an answer and not an error; content, uploads, daily limits and offers of help are passed in |
+| `server/store/enter.db.test.ts`   | `src/rooms/rooms.int.test.ts`                             | on small tables of its own, with more races                                                              |
+| `server/store/send.db.test.ts`    | `messages.int.test.ts` and others of the API              | the races, without requests                                                                              |
+| `server/store/groups.db.test.ts`  | `groups.int.test.ts` of the API, a test of the worker     | the races, without requests                                                                              |
+| `server/store/readers.db.test.ts` | `reads.int.test.ts` and `messages.int.test.ts` of the API | the same, on small tables, with more races                                                               |
+| `server/store/direct.db.test.ts`  | the tests of `messages/` and of its routes                | the races, without requests, with more of them                                                           |
+| `server/store/testing/schema.sql` | `migrations/`, those that add messages, rooms and files   | with stand-ins for the tables of the application                                                         |
 
 Everything else in this repository was written here.

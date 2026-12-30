@@ -2,6 +2,9 @@
 // what each statement says. The application gives its connection, its tables and a Host.
 export * from './check.ts';
 export * from './database.ts';
+export * from './direct-reads.ts';
+export * from './direct-text.ts';
+export * from './direct-writes.ts';
 export * from './door.ts';
 export * from './enter.ts';
 export * from './groups.ts';

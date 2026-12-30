@@ -2,13 +2,13 @@
 // their tests. As long as the application has them too, a change there belongs here as well.
 
 /** Up to this commit of the application every change to them has been taken over or needs nothing here. */
-export const COMPARED = '527da42e88666606018646973504502540df88f4';
+export const COMPARED = '0b9ab84088de9184c053757ff004c27fe38d72c7';
 
 const at = (folder: string, names: string): string[] =>
   names.split(' ').map((name) => `${folder}/${name}.ts`);
 
 export const SOURCES: readonly string[] = [
-  ...at('packages/shared/src', 'errors'),
+  ...at('packages/shared/src', 'errors ids'),
   ...at(
     'packages/shared/src/messages',
     'constants content content.test policy policy.test stored stored.test',
@@ -21,18 +21,22 @@ export const SOURCES: readonly string[] = [
     'packages/shared/src/schemas',
     'attachments chats common discussions dm-policy groups messages messages.test realtime-rooms realtime-rooms.test room-messages rooms',
   ),
-  ...at('packages/db/src', 'room-body'),
+  ...at('packages/db/src', 'message-body room-body'),
   ...at(
     'packages/db/src/rooms',
     'enter events groups held inbox intents leave live readers rooms.int.test send shown state subjects',
   ),
-  ...at('packages/db/src/schema', 'rooms'),
+  ...at('packages/db/src/schema', 'messages rooms'),
   ...at('packages/db/src/sql', 'visibility'),
   ...at('apps/api/src/services/limits', 'first-contacts'),
-  ...at('apps/api/src/services/messages', 'queries send send.test'),
+  ...at(
+    'apps/api/src/services/messages',
+    'queries read remove remove.int.test send send.int.test send.test start state state.int.test unread',
+  ),
   ...at(
     'apps/api/src/services/rooms',
     'crowd.test gate gate.test member pace reads reads.int.test together together.test',
   ),
+  ...at('apps/api/src/routes/messages', 'send-message.int.test start-conversation.int.test'),
   ...at('apps/api/src/routes/rooms', 'groups.int.test messages.int.test'),
 ];

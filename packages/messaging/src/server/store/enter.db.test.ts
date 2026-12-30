@@ -537,7 +537,7 @@ describe('waiting joins', () => {
     const viewer = await user(db());
     const follow = db().transaction(async (tx) => {
       await tx.execute(
-        sql`insert into follows (follower_id, target_id) values (${viewer}::uuid, ${subject.id}::uuid)`,
+        sql`insert into follows (follower_id, target_type, target_id) values (${viewer}::uuid, 'office', ${subject.id}::uuid)`,
       );
       await noteJoinIntent(tx, { userId: viewer, subject, source: 'follow', now: NOW });
     });
@@ -555,7 +555,7 @@ describe('waiting joins', () => {
     const viewer = await user(db());
     const { roomId, subject } = await discussionOf(db(), [await user(db())]);
     await db().execute(
-      sql`insert into follows (follower_id, target_id) values (${viewer}::uuid, ${subject.id}::uuid)`,
+      sql`insert into follows (follower_id, target_type, target_id) values (${viewer}::uuid, 'office', ${subject.id}::uuid)`,
     );
     await note(viewer, subject);
     await db().transaction(async (tx) => {

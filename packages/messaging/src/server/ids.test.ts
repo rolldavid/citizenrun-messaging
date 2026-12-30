@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { groupIdOf, newDiscussionId } from './ids.ts';
+import { groupIdOf, newDiscussionId, uuidFloor } from './ids.ts';
 
 const USER = '0195a7e0-0000-7000-8000-000000000001';
 const KEY = '0195a7e0-0000-7000-8000-0000000000aa';
@@ -22,5 +22,20 @@ describe('the ids of rooms', () => {
     const id = newDiscussionId();
     expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(newDiscussionId()).not.toBe(id);
+  });
+});
+
+describe('the smallest id of a time', () => {
+  it('is below every id of its millisecond and above every id before it', () => {
+    const at = new Date('2027-01-02T03:04:05.678Z');
+    expect(parseInt(uuidFloor(at).replaceAll('-', '').slice(0, 12), 16)).toBe(at.getTime());
+    expect(uuidFloor(at)).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7000-8000-000000000000$/);
+    expect(uuidFloor(new Date(at.getTime() - 1)) < uuidFloor(at)).toBe(true);
+    expect(uuidFloor(new Date(0))).toBe('00000000-0000-7000-8000-000000000000');
+  });
+
+  it('is not given for no time', () => {
+    expect(() => uuidFloor(new Date(Number.NaN))).toThrow(RangeError);
+    expect(() => uuidFloor(new Date(-1))).toThrow(RangeError);
   });
 });

@@ -1,11 +1,11 @@
 import { sql } from 'drizzle-orm';
-import type { SQL } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { LAST_VISIBLE_SEARCH_REQUEST, LAST_VISIBLE_SEARCH_ROOM } from '../../rooms/limits.ts';
 import { subjectKey } from '../subject.ts';
 import type { DiscussionRecord, DiscussionSubjectRef } from '../subject.ts';
 import type { Db } from './database.ts';
 import type { Host } from './host.ts';
+import { microInstant } from './sql.ts';
 import { roomMessages, users } from './tables.ts';
 import { visibility } from './visible.ts';
 
@@ -15,11 +15,6 @@ import { visibility } from './visible.ts';
 
 const m = alias(roomMessages, 'm');
 const au = alias(users, 'au');
-
-/** An instant with microseconds, as the list of direct messages orders by. */
-export function microInstant(column: SQL): SQL {
-  return sql`to_char(${column} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
-}
 
 export type InboxRoom = {
   id: string;

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { expect } from 'vitest';
 import { refusalOf, slowModeEnd } from '../../standing.ts';
+import { uuidFloor } from '../../ids.ts';
 import { subjectKey } from '../../subject.ts';
 import type {
   DiscussionRecord,
@@ -76,15 +77,28 @@ async function tell(tx: Tx, note: object): Promise<void> {
   await tx.execute(sql`insert into test_told (note) values (${JSON.stringify(note)}::jsonb)`);
 }
 
+let ids = 0;
+
+/** A version 7 uuid later than every one made before it here. */
+export function newId(): string {
+  ids += 1;
+  const count = (ids % 0x1000).toString(16).padStart(3, '0');
+  return `${uuidFloor(new Date(Date.now() + ids)).slice(0, 15)}${count}${randomUUID().slice(18)}`;
+}
+
 export const host: Host = {
   records,
-  newId: randomUUID,
+  newId,
   visibleTo: (viewerId, authorId) =>
     viewerId === null
       ? sql`(true)`
       : sql`(not exists (select 1 from blocks b
                where (b.blocker_id = ${viewerId}::uuid and b.blocked_id = ${authorId})
                   or (b.blocker_id = ${authorId} and b.blocked_id = ${viewerId}::uuid)))`,
+  followsUser: (followerId, userId) =>
+    sql`exists (select 1 from follows f
+                where f.follower_id = ${followerId} and f.target_type = 'user' and f.target_id = ${userId})`,
+  awaitsReply: () => Promise.resolve(false),
   sendsOpen: sql`coalesce((select t.enabled from test_switches t where t.key = 'sends'), true)`,
   mayFillNow: (_tx, { userIds }) => Promise.resolve(userIds),
   emit: tell,
@@ -99,6 +113,7 @@ export const host: Host = {
         await tell(tx, { repliesOf: userId, roomId, position });
       }
     }),
+  settleNewChat: (tx, input) => tell(tx, { began: input.conversationId, to: input.userId }),
   settleInvitation: (tx, input) => tell(tx, { noticeOf: input.invitationId }),
 };
 

@@ -36,8 +36,8 @@ Two rows of a room are held to the end of a transaction, always in this order:
 1. the room (`lockRoom`), by every message, removal, sanction and closing;
 2. its seats, by everything that changes who is in it. Seats of several rooms are taken in the order of their ids.
 
-A change of a group holds both (`lockGroup`). Whatever was read before a lock is read again under it. A server sets `lock_timeout` for each request and takes its turn with `./server/rules` first, so that a crowd at one room holds up no other.
+A change of a group holds both (`lockGroup`). Whatever was read before a lock is read again under it. A conversation of two people has one row, held from the first look at it to the end. A server sets `lock_timeout` for each request and takes its turn with `./server/rules` first, so that a crowd at one room holds up no other.
 
-Only `text.ts` reads or writes what people wrote: the text of messages and the names of groups, invitations and files.
+Only `text.ts` and `direct-text.ts` read or write what people wrote: the text of messages, previews, and the names of groups, invitations and files.
 
 Licensed under the Apache License 2.0.

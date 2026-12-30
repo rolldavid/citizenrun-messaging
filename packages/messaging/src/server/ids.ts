@@ -35,3 +35,16 @@ function uuidOfName(name: string, namespace: string): string {
 export function groupIdOf(userId: string, createKey: string): string {
   return uuidOfName(`${userId}:${createKey}`.toLowerCase(), GROUP_IDS);
 }
+
+/**
+ * The smallest version 7 uuid of the millisecond of `at`, which turns "rows since this time" into a
+ * range of a primary key. Throws RangeError for an invalid date or a time before 1970.
+ */
+export function uuidFloor(at: Date): string {
+  const ms = at.getTime();
+  if (Number.isNaN(ms) || ms < 0) {
+    throw new RangeError('uuidFloor needs a valid date from 1970 on');
+  }
+  const hex = ms.toString(16).padStart(12, '0');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-7000-8000-000000000000`;
+}
