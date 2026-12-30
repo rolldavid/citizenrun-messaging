@@ -1,4 +1,4 @@
-import type { Role, StoppedAccount } from '../types.ts';
+import type { DevicePackage, Role, StoppedAccount } from '../types.ts';
 import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from '../client/bytes.ts';
 import { requestOf } from '../client/link-code.ts';
 import {
@@ -768,10 +768,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
   };
 
-  const readPackages = (packages: readonly { package: Uint8Array }[], now: number): Member[] =>
+  const readPackages = (packages: readonly DevicePackage[], now: number): Member[] =>
     packages.map((one) => {
       const found = fromBytes<Package>(one.package, 'package');
       const list = listFor(found.account, now);
+      // Under the name they were asked for.
+      if (keyOf(found) !== keyOf(one)) return refuse('change_refused');
       if (found.expiresAt < now || !list?.devices.some(({ device }) => device === found.device)) {
         return refuse('change_refused');
       }
