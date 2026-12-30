@@ -3030,8 +3030,12 @@ export class Engine {
     }
     const outgoing = new Set((await move.waiting(from)).map(({ message }) => message));
     const above = Math.floor(Math.max(0, ...lines.map(({ line }) => line.place ?? 0))) + 1;
+    const gone: TextRow[] = [];
     for (const { order, line } of lines) {
       if (line.type === 'text') {
+        // The other chat may have brought the word already that takes this text back.
+        const isGone = await this.#reader.isTakenBack(move, line.from.account, line.message);
+        if (isGone && !outgoing.has(line.message)) gone.push(line);
         // It may have come once more before the two were one. The first one counts, as within a chat.
         const twin = await move.textOf(to, line.from.account, line.message);
         if (
@@ -3039,6 +3043,7 @@ export class Engine {
           twin.key !== line.key &&
           twin.row.contentHash === line.contentHash
         ) {
+          if (twin.row.state === 'removed') gone.push(line);
           move.put('texts', twin.key, to, 0, null);
         }
       }
@@ -3057,6 +3062,9 @@ export class Engine {
     const { last } = old;
     if (last !== null && move.chat(to)?.last === null) {
       move.changeChat(to, { last: { ...last, place: last.place - above } });
+    }
+    for (const { message, from: by } of gone) {
+      await this.#reader.remove(move, to, message, by.account);
     }
     const next = move.chat(to);
     const conversation = next?.conversation ?? old.conversation;

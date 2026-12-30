@@ -581,6 +581,10 @@ export class Reader {
     if (isOwn && row.newestOther !== null) this.hasRead(move, chat, row.newestOther.message);
   }
 
+  /** Whether its author has taken a text away, in a word that was read before the text stood where it does. */
+  async isTakenBack(move: Move, by: Uuid, message: Uuid): Promise<boolean> {
+    return (await move.get('notes', keyOfDeleted(by, message))) === TAKEN_BACK;
+  }
   /** Only its author takes a text away. */
   async remove(move: Move, chat: Uuid, message: Uuid, by: Uuid): Promise<void> {
     const { row: text } = await move.textOf(chat, by, message);

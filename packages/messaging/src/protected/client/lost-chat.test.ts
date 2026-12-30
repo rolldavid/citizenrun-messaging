@@ -44,6 +44,17 @@ const lose = (): void => {
     if (kind === 'dm') world.office.chats.delete(id);
   }
 };
+/** One request in three takes longer than those after it, and each another time. */
+const unevenly = (seed: number): (() => Promise<void>) => {
+  let state = seed;
+  const next = (below: number): number => {
+    state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0;
+    return (state >>> 16) % below;
+  };
+  return async () => {
+    for (let turns = next(3) === 0 ? next(400) : 0; turns > 0; turns -= 1) await Promise.resolve();
+  };
+};
 const chatWith = async (who: Device, other: Device): Promise<Uuid> =>
   who.engine.begin(other.account);
 /** What the author wrote and what the other one reads, each in its order. */
@@ -247,6 +258,58 @@ describe('a text its author took back', () => {
     await hours(1, ann, ben);
     expect(await read(ben, ann)).not.toContain('other: too late');
   });
+  // The word of it is read in the chat both have begun, before what stood in the lost one has gone there.
+  it.each([
+    ['and a new one is written', 'three', 1],
+    ['and nothing more', null, 1],
+    ['once it was on its way again', 'three', 90],
+  ])(
+    'is gone for the other one however the requests pass each other, %s',
+    async (_name, next, first) => {
+      const isLater = first > 1;
+      const left: string[] = [];
+      for (let seed = first; seed < first + 35; seed += 1) {
+        const { ann, ben, chat } = await pair();
+        world.office.hasFrames = true;
+        const secret = await ann.write(chat, 'my secret plan');
+        await world.pass(60);
+        await rounds(ben);
+        lose();
+        const wait = unevenly(seed);
+        world.office.onItsWay = wait;
+        const remove = (): Promise<unknown> => ann.engine.remove(chat, secret);
+        const all = isLater ? [] : [remove()];
+        all.push(ben.write(chat, 'hello'));
+        if (next !== null) all.push(ann.write(chat, next));
+        if (isLater) {
+          await new Promise<void>((done) => {
+            world.office.onItsWay = async (route, device, isAnswer) => {
+              const [there] = [...world.office.chats.values()].filter(({ kind }) => kind === 'dm');
+              const isRead = route === 'POST /chat-queues/envelopes' && device === ben.id;
+              if (isRead && isAnswer && (there?.envelopes.length ?? 0) > 2) done();
+              await wait();
+            };
+            setTimeout(done, 5);
+          });
+          all.push(remove());
+        }
+        await world.settled();
+        await Promise.allSettled(all);
+        await hours(30, ann, ben);
+        const seen = await read(ben, ann);
+        const list = await chatsOf(ben.engine).list(null);
+        if (`${seen.join(', ')}${JSON.stringify(list)}`.includes('secret')) {
+          left.push(`${String(seed)}: ${seen.join(', ')}`);
+        }
+        const own = await read(ann, ben);
+        if (own.some((line) => line.includes('secret'))) left.push(`${String(seed)}: hers`);
+        expect(world.unforeseen).toEqual([]);
+        for (const one of [ann, ben]) one.kill();
+        world = new World();
+      }
+      expect(left).toEqual([]);
+    },
+  );
   it('can be taken back while it waits to go once more', async () => {
     const { ann, ben, chat } = await pair();
     const three = await ann.write(chat, 'three');
