@@ -1049,6 +1049,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (!isMine(text.from) && text.running <= heard) {
       return refuse('repeated');
     }
+    // The keys of an own text are used up as well once it was read back.
+    const isBack = !chat.onTheirWay.some(({ message }) => message === text.message);
+    if (text.from.device === me().device && isBack) {
+      return refuse('repeated');
+    }
     if (text.logState !== null) {
       hear(text.logState, chatId, text.from.account, now);
     }

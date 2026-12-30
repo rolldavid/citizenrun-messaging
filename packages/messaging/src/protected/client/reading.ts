@@ -147,6 +147,13 @@ export class Reader {
     }
     move.took(opened);
     move.changeChat(chat, { status: opened.status });
+    const isAgain = opened.item.type === 'unreadable' && opened.item.error === 'repeated';
+    if (
+      isAgain &&
+      item.message !== null &&
+      (await this.#standsHere(move, chat, item.message, item))
+    )
+      return null;
     await this.#take(move, chat, item.at, opened);
     if (opened.item.type === 'unreadable' && opened.item.error === 'wrong_epoch') {
       // A text of a later epoch: a change stood before it, and this device was not given that.
@@ -173,6 +180,33 @@ export class Reader {
         (item.type === 'envelope' || item.type === 'gone') && item.message === line.message;
       if (!isIt) move.putText({ ...line, isUnsure: 'place' }, order);
     }
+  }
+
+  /**
+   * An own text was read already, in the place the server had told for it, and the queue has it in another
+   * one. It stands where the queue has it, and what stood in the place that was told has not been seen.
+   */
+  async #standsHere(
+    move: Move,
+    chat: Uuid,
+    message: Uuid,
+    { place, at }: Pick<Arrived, 'place' | 'at'>,
+  ): Promise<boolean> {
+    const text = await move.ownText(message);
+    const told = text?.place ?? 0;
+    const isOwn = text?.chat === chat && text.from.device === this.#core.device.device;
+    if (text === null || !isOwn || told <= 0 || told >= place) return false;
+    this.placed(move, text, place);
+    this.#note(move, {
+      type: 'missing',
+      chat,
+      place: told,
+      at,
+      texts: 1,
+      since: text.time,
+      message: null,
+    });
+    return true;
   }
 
   /** A place this device cannot read, whatever it does. A change there ends the period. */
@@ -346,20 +380,6 @@ export class Reader {
       // over in silence, or two people could be shown different texts without a trace.
       if (known.contentHash !== contentHash) {
         this.#note(move, { type: 'unreadable', chat, place, at });
-      } else if (
-        from.device === this.#core.device.device &&
-        known.chat === chat &&
-        // Else it was sealed once more after this device had read it, and is not the same one.
-        text.authorRead?.message !== message
-      ) {
-        // The place the server told for it was another one. It stands where the queue has it, and what stood
-        // in the place that was told and passed has not been seen.
-        this.placed(move, known, place);
-        if (known.place < place) {
-          const since = known.time;
-          const missing = { type: 'missing', chat, at, texts: 1, since, message: null } as const;
-          this.#note(move, { ...missing, place: known.place });
-        }
       }
       return;
     }
