@@ -1,0 +1,23 @@
+node_modules/
+dist/
+out/
+coverage/
+*.tsbuildinfo
+*.log
+.DS_Store
+.idea/
+.vscode/
+
+# never committed
+.env
+.env.*
+CLAUDE.md
+.claude/
+plans/
+*.pem
+*.p8
+*.p12
+*.key
+*.jks
+*.keystore
+*.mobileprovision

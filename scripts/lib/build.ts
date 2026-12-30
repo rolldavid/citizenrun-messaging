@@ -1,0 +1,108 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative, sep } from 'node:path';
+import { PACKAGE_DIR, ROOT, output } from './repo.ts';
+import { tarball } from './tarball.ts';
+
+export type Manifest = {
+  name: string;
+  version: string;
+  description?: string;
+  license?: string;
+  repository?: unknown;
+  type?: string;
+  sideEffects?: boolean;
+  exports?: Record<string, { types: string; default: string }>;
+  dependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
+};
+
+export type Build = {
+  manifest: Manifest;
+  /** The files of the package by their paths inside it. */
+  files: ReadonlyMap<string, Buffer>;
+  fileName: string;
+  bytes: Buffer;
+};
+
+/** The manifest as it is written in the workspace. */
+export function readManifest(): Manifest {
+  return JSON.parse(readFileSync(join(PACKAGE_DIR, 'package.json'), 'utf8')) as Manifest;
+}
+
+/** What of the manifest is published: no script and nothing only a developer needs. */
+export function publishedManifest(manifest: Manifest): Manifest {
+  const { name, version, description, license, repository, type, sideEffects } = manifest;
+  const { exports, dependencies, peerDependencies } = manifest;
+  return {
+    name,
+    version,
+    ...(description === undefined ? {} : { description }),
+    ...(license === undefined ? {} : { license }),
+    ...(repository === undefined ? {} : { repository }),
+    ...(type === undefined ? {} : { type }),
+    ...(sideEffects === undefined ? {} : { sideEffects }),
+    ...(exports === undefined ? {} : { exports }),
+    ...(dependencies === undefined ? {} : { dependencies }),
+    ...(peerDependencies === undefined ? {} : { peerDependencies }),
+  };
+}
+
+/** Compiles the package into a folder of its own and packs it. */
+export function build(): Build {
+  const folder = mkdtempSync(join(tmpdir(), 'messaging-'));
+  try {
+    if (existsSync(join(PACKAGE_DIR, 'src'))) {
+      const compiler = join(ROOT, 'node_modules/typescript/bin/tsc');
+      const config = join(PACKAGE_DIR, 'tsconfig.build.json');
+      output(process.execPath, [compiler, '-p', config, '--outDir', folder]);
+    }
+    const manifest = readManifest();
+    const files = new Map<string, Buffer>([
+      ['package.json', Buffer.from(`${JSON.stringify(publishedManifest(manifest), null, 2)}\n`)],
+      ['README.md', readFileSync(join(PACKAGE_DIR, 'README.md'))],
+      ['LICENSE', readFileSync(join(ROOT, 'LICENSE'))],
+      ['NOTICE', readFileSync(join(ROOT, 'NOTICE'))],
+    ]);
+    for (const entry of readdirSync(folder, { recursive: true, withFileTypes: true })) {
+      if (entry.isFile()) {
+        const path = join(entry.parentPath, entry.name);
+        const inside = relative(folder, path).split(sep).join('/');
+        files.set(`dist/${inside}`, readFileSync(path));
+      }
+    }
+    const fileName = `${manifest.name.replace('@', '').replace('/', '-')}-${manifest.version}.tgz`;
+    return { manifest, files, fileName, bytes: tarball(files) };
+  } finally {
+    rmSync(folder, { recursive: true });
+  }
+}
+
+export type Checksums = {
+  version: string;
+  file: string;
+  sha256: string;
+  /** As a lockfile writes it. */
+  integrity: string;
+  files: Record<string, string>;
+};
+
+const digest = (kind: 'sha256' | 'sha512', bytes: Buffer, as: 'hex' | 'base64'): string =>
+  createHash(kind).update(bytes).digest(as);
+
+export function checksums(built: Build): Checksums {
+  const names = [...built.files.keys()].sort((a, b) => (a < b ? -1 : 1));
+  return {
+    version: built.manifest.version,
+    file: built.fileName,
+    sha256: digest('sha256', built.bytes, 'hex'),
+    integrity: `sha512-${digest('sha512', built.bytes, 'base64')}`,
+    files: Object.fromEntries(
+      names.map((name) => [
+        name,
+        digest('sha256', built.files.get(name) ?? Buffer.alloc(0), 'hex'),
+      ]),
+    ),
+  };
+}
