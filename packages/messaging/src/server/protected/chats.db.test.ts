@@ -13,6 +13,7 @@ import {
   readEnvelopes,
   readInvitation,
   readMessagePlace,
+  readQueueOfDevice,
   readQueues,
   removeText,
 } from './read.ts';
@@ -49,7 +50,15 @@ const { acceptConversation, declineConversation } = directWrites(host.store);
 const at = (one: Phone) => ({ accountId: one.account, deviceId: one.core.device.device });
 const no = (code: string) => ({ ok: false, code });
 
-const listOf = async (one: Phone) => (await readQueues(db(), { ...at(one), after: null })).queues;
+const listOf = async (one: Phone) => {
+  const { queues } = await readQueues(db(), { ...at(one), after: null });
+  // One asked for alone is the same, and nobody else gets it.
+  for (const queue of queues) {
+    expect(await readQueueOfDevice(db(), { ...at(one), queueId: queue.id })).toEqual(queue);
+  }
+  expect(await readQueueOfDevice(db(), { ...at(one), queueId: randomUUID() })).toBeNull();
+  return queues;
+};
 
 /** The places that wait for a device, each with whether it has bytes. */
 async function waitingFor(one: Phone, chat: string, after = 0): Promise<string[]> {
