@@ -259,6 +259,57 @@ fn a_device_of_a_former_identity_or_of_an_older_list_begins_no_new_period() {
     assert_eq!(refused, Some(Error::ChangeRefused));
 }
 
+/// A server hands Ann rubbish, or keeps a change back, so that she has to come in again. Then it gives her a
+/// start of the very period she is in, made with the keys of a phone Ben has lost.
+#[test]
+fn a_device_that_was_taken_off_does_not_bring_anybody_into_the_same_period_again() {
+    let lose = |ann: &mut Phone, place, is_rubbish| {
+        if is_rubbish {
+            let envelope = Envelope {
+                chat: CHAT,
+                period: 2,
+                place,
+                kind: EnvelopeKind::Change,
+                message: None,
+                bytes: Raw(vec![7; 300]),
+            };
+            assert!(open(ann, envelope).starts_with("unreadable"));
+        } else {
+            ann.core.chat_skip(&CHAT.0, place, true, now()).unwrap();
+            ann.keep();
+        }
+    };
+    for (is_rubbish, is_new_identity) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let (mut ann, mut ben, _) = accepted();
+        let mut lost = ben.again();
+        if is_new_identity {
+            ben = Phone::new(BEN);
+            ben.learn(&ann);
+        } else {
+            longer_list(&mut ben, 1);
+        }
+        ann.learn(&ben);
+        let prepared = begin_again(&mut ben, &mut ann, 2, 1).unwrap();
+        join_again(&mut ann, &prepared, 2, 2).unwrap();
+        lose(&mut ann, 3, is_rubbish);
+        assert_eq!(ann.state(), ChatState::Broken);
+
+        lost.core.chat_forget(&CHAT.0).unwrap();
+        lost.keep();
+        let theirs = begin_again(&mut lost, &mut ann, 2, 3).unwrap();
+        for mut ann in [ann.again(), ann] {
+            let refused = join_again(&mut ann, &theirs, 2, 4).err();
+            assert_eq!(refused, Some(Error::ChangeRefused));
+            assert_eq!(ann.state(), ChatState::Broken);
+            // The true Ben gets her out of it.
+            let prepared = begin_again(&mut ben.again(), &mut ann, 3, 4).unwrap();
+            join_again(&mut ann, &prepared, 3, 5).unwrap();
+        }
+    }
+}
+
 /// Whoever opens the app late knows newer lists than those that stood when the period was begun. Its texts
 /// were true when they were written, and nothing in the chat goes back.
 #[test]
