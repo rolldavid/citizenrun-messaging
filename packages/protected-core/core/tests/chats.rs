@@ -249,6 +249,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
             epoch: 0,
             place: 2,
             invitation: change.invitation,
+            unusable: vec![],
         },
         package.device,
     );
@@ -440,6 +441,7 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
         place: 0,
         epoch: 0,
         invitation: change.invitation,
+        unusable: vec![],
     };
     let mut join = join_input(&prepared, Uid(again.core.name().device));
     join.place = 3;

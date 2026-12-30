@@ -4,23 +4,28 @@
   "people": [
     {
       "account": "00000000-0707-4707-8707-070707070707",
-      "role": "owner"
+      "role": "owner",
+      "since": 0
     },
     {
       "account": "00000001-0707-4707-8707-070707070707",
-      "role": "admin"
+      "role": "admin",
+      "since": 1
     },
     {
       "account": "00000002-0707-4707-8707-070707070707",
-      "role": "member"
+      "role": "member",
+      "since": 2
     },
     {
       "account": "00000003-0707-4707-8707-070707070707",
-      "role": "invited"
+      "role": "invited",
+      "since": 3
     },
     {
       "account": "00000004-0707-4707-8707-070707070707",
-      "role": "invited"
+      "role": "invited",
+      "since": 4
     }
   ],
   "refused": [

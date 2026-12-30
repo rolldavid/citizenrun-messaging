@@ -233,6 +233,8 @@ struct World {
     counts: BTreeMap<&'static str, usize>,
     trace: Vec<String>,
     texts: usize,
+    /// Every person says yes to the group as it is.
+    takes_all: bool,
 }
 
 /// How a server gives something out that is not as it was.
@@ -262,6 +264,7 @@ impl World {
             counts: BTreeMap::new(),
             trace: Vec::new(),
             texts: 0,
+            takes_all: false,
         };
         for who in 0..PEOPLE {
             world.fresh(who);
@@ -358,6 +361,7 @@ impl World {
             roster: vec![RoleOf {
                 account: id(who),
                 role,
+                since: None,
             }],
             packages: Vec::new(),
             previous_place: None,
@@ -513,6 +517,22 @@ impl World {
         let status = self.devices[at].core.chat_status(&CHAT.0, self.now);
         self.must("the state is told", status)
     }
+    /// The people of the chat as this device knows them: as what, since when and with which list.
+    fn people_of(&self, at: usize) -> BTreeMap<Uid, (u32, Option<Vec<u8>>)> {
+        if self.devices[at].book.stand == Stand::Outside {
+            return BTreeMap::new();
+        }
+        let roster = self.status(at).binding.roster.into_iter();
+        roster
+            .map(|p| (p.account, (p.since, p.identity.map(|i| i.0.to_vec()))))
+            .collect()
+    }
+    /// Who said that they leave does so in the next period too, but for somebody who came in anew.
+    fn still_leave(&mut self, at: usize, before: &BTreeMap<Uid, (u32, Option<Vec<u8>>)>) {
+        let after = self.people_of(at);
+        let leaving = &mut self.devices[at].book.leaving;
+        leaving.retain(|of| after.get(of).is_some_and(|now| before.get(of) == Some(now)));
+    }
     /// Whoever comes into an epoch sees what all others there see. Else the group had split unseen.
     fn sees(&mut self, at: usize) {
         let status = self.status(at);
@@ -590,6 +610,7 @@ impl World {
         let packages = self.packages(&others);
         let (now, period) = (self.now, self.devices[at].book.period + 1);
         let before = self.devices[at].book.clone();
+        let people_before = self.people_of(at);
         let input = StartInput {
             chat: CHAT,
             kind: Kind::Group,
@@ -599,6 +620,7 @@ impl World {
                 .map(|(who, role)| RoleOf {
                     account: id(*who),
                     role: *role,
+                    since: None,
                 })
                 .collect(),
             packages,
@@ -630,12 +652,12 @@ impl World {
             epoch: Some(to),
             period,
             place: prepared.place,
-            leaving: BTreeSet::new(),
             pending: None,
             ..before.clone()
         };
         device.before_start = Some((records, before));
         self.note(format!("{at} begins period {period} as epoch {to}"));
+        self.still_leave(at, &people_before);
         self.sees(at);
     }
     /// A change that waits to be sent.
@@ -738,11 +760,15 @@ impl World {
             && !device.book.leaving.contains(&id(device.who))
     }
     fn write(&mut self, at: usize, leaves: bool) {
-        if !self.is_ready(at) {
-            return;
+        if self.is_ready(at) {
+            self.write_text(at, leaves);
         }
+    }
+    fn write_text(&mut self, at: usize, leaves: bool) {
         // The server can keep to itself that a list has moved. Then the text goes to those of before.
-        if !(self.is_false && self.random.is(30)) {
+        let is_silent = self.is_false && self.random.is(30);
+        // But for the list of a stranger the device asks until it has it.
+        if !is_silent || !self.status(at).unchecked.is_empty() {
             self.learn_all(at);
         }
         if self.makes_what_is_due(at) {
@@ -1203,20 +1229,11 @@ impl World {
             }
             (Some(Item::Unreadable { .. }), Some(why)) => self.count(why),
             // Its author has another identity by now, and this device never knew the former one.
-            (None, None) if self.has_new_identity(author) => {
+            (Some(Item::Unreadable { from: None, .. }), None) if self.has_new_identity(author) => {
                 self.count("texts whose author cannot be checked any more");
-                self.pass(at);
             }
             (item, why) => self.fail(&format!("{at} opens {slot}, expected {why:?}: {item:?}")),
         }
-    }
-    fn pass(&mut self, at: usize) {
-        let now = self.now;
-        let device = &mut self.devices[at];
-        let to = device.book.place + 1;
-        device.core.chat_skip(&CHAT.0, to, false, now).unwrap();
-        device.keep();
-        device.book.place = to;
     }
     /// The list the server has now does not hold this device, nor the entry that took it off.
     fn has_new_identity(&self, of: DeviceRef) -> bool {
@@ -1307,9 +1324,9 @@ impl World {
             (made.period, made.from, made.to)
         };
         let inviter = self.slots[slot].author;
-        for asked in 0..3 {
-            let book = &self.devices[at].book;
-            let place = book.place + 1;
+        let place = self.devices[at].book.place + 1;
+        let people_before = self.people_of(at);
+        for asked in 0..4 {
             let invitation = self.slots[slot].invitation.as_ref().unwrap();
             let input = join_input(invitation, name, place, CHAT, period, now);
             let joined = self.devices[at].core.chat_join(input);
@@ -1320,6 +1337,13 @@ impl World {
             let is_other = book.epoch != from || !self.slots[slot].leaving.is_subset(&book.leaving);
             if let Err(error) = &joined {
                 self.trace.push(format!("  {at} is not let in: {error:?}"));
+            }
+            // What a person is shown is of this invitation and of no other.
+            let is_known = book.stand != Stand::Outside;
+            let offered = is_known.then(|| self.status(at).offered).flatten();
+            let is_judged = matches!(joined, Err(Error::RosterDiffers | Error::ListOlder));
+            if is_judged && offered.as_ref().is_some_and(|o| o.period != period) {
+                self.fail(&format!("{at} is shown another period than {period}"));
             }
             match joined {
                 Ok(_) => {
@@ -1339,12 +1363,37 @@ impl World {
                         period,
                         place,
                         pending: None,
-                        leaving: BTreeSet::new(),
                         ..device.book.clone()
                     };
                     self.note(format!("  and {at} is in epoch {to}"));
+                    self.still_leave(at, &people_before);
                     self.sees(at);
                     return self.count("devices that came in");
+                }
+                // Its person is shown who is in it, and takes it or leaves it. What was shown is taken.
+                // `ListOlder` when it has asked and it is still so: an owner whose account may be closed.
+                Err(error @ (Error::RosterDiffers | Error::ListOlder))
+                    if is_other
+                        && (error == Error::RosterDiffers || asked > 0 && offered.is_some()) =>
+                {
+                    let offered = offered.unwrap();
+                    self.count("starts out of another epoch");
+                    if self.devices[at].book.place < place {
+                        self.lost_a_change(at);
+                    }
+                    if !(self.takes_all || self.random.is(30)) {
+                        return;
+                    }
+                    self.count("people who took the group as it is");
+                    let device = &mut self.devices[at];
+                    let yes = device.core.chat_ask_again(&CHAT.0, Some(offered.hash), now);
+                    yes.unwrap();
+                    device.keep();
+                }
+                // Somebody in it has had two other identities since, and this device knows the last alone.
+                Err(Error::ListOlder) if asked > 0 && self.names_somebody_gone(at, slot) => {
+                    self.count("starts with somebody who cannot be checked any more");
+                    return self.lost_a_change(at);
                 }
                 Err(Error::ListOlder) => {
                     if self.has_new_identity(inviter) {
@@ -1379,6 +1428,15 @@ impl World {
             }
         }
         self.fail("a device asks for lists without an end");
+    }
+    fn names_somebody_gone(&self, at: usize, slot: usize) -> bool {
+        let roster = &self.slots[slot].invitation.as_ref().unwrap().roster;
+        let roster = protected_core::binding::Roster::read(&roster.0).unwrap();
+        roster.0.iter().any(|(account, person)| {
+            let known = self.devices[at].core.contact(account, self.now).list;
+            let named = person.list.map(|list| list.0);
+            known.is_some_and(|known| named.is_some_and(|named| named != known.identity.0))
+        })
     }
     /// The private part of the package is gone, or was never in this copy of the device.
     fn is_used(&self, at: usize, slot: usize) -> bool {
@@ -1575,7 +1633,7 @@ impl World {
         let package = if device.book.stand == Stand::Outside {
             device.core.packages(1, false, now).unwrap().remove(0).0
         } else {
-            device.core.chat_ask_again(&CHAT.0, false, now).unwrap()
+            device.core.chat_ask_again(&CHAT.0, None, now).unwrap()
         };
         device.keep();
         let name = device.name;
@@ -1594,14 +1652,6 @@ impl World {
                 now,
             },
         );
-    }
-    /// A device refuses a period whose roster does not follow from the one it knows, and nobody can tell it
-    /// that the changes between were true ones. Its person decides.
-    fn takes_it_as_it_is(&mut self, at: usize) {
-        self.count("people who took the group as it is");
-        let device = &mut self.devices[at];
-        device.core.chat_ask_again(&CHAT.0, true, self.now).unwrap();
-        device.keep();
     }
     fn begin_again(&mut self, at: usize) {
         if self.devices[at].is_ghost || self.is_stopped(at) || self.devices[at].outgoing.is_some() {
@@ -1685,6 +1735,17 @@ impl World {
             }) {
                 continue;
             }
+            // Nobody who is in it by now has heard that word: it is said again in the new period.
+            let unheard = live.iter().copied().find(|at| {
+                let Device { book, who, .. } = &self.devices[*at];
+                let is_there = book.stand == Stand::In && book.epoch == Some(self.head);
+                is_there && book.leaving.contains(&id(*who))
+            });
+            if let Some(at) = unheard {
+                self.count("people who said again that they leave");
+                self.write_text(at, true);
+                continue;
+            }
             let status = self.status(first);
             let missing = status.devices.iter().any(|one| {
                 live.iter().any(|at| {
@@ -1693,14 +1754,7 @@ impl World {
                 })
             });
             if missing {
-                if round == 8 {
-                    for at in live.iter().copied() {
-                        let stand = self.devices[at].book.stand;
-                        if !stands(self, at) && matches!(stand, Stand::Broken | Stand::Out) {
-                            self.takes_it_as_it_is(at);
-                        }
-                    }
-                }
+                self.takes_all |= round == 8;
                 if round % 4 == 3 {
                     self.begin_again(first);
                 } else {

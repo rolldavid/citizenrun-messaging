@@ -169,6 +169,8 @@ for (const now of [0, begins - 1, ends, ends + 1_000 * DAY]) {
   refuses(/^clock_wrong$/, () => given(v.package, now));
 }
 refuses(/^malformed$/, () => given(v.longPackage));
+// It lacks what our groups demand: whoever takes it into a change loses the whole change.
+refuses(/^malformed$/, () => given(v.barePackage));
 // As the core once made them: an hour ahead was all, and it is still.
 for (const ahead of [0, 1_200, 3_600]) given(v.earlierPackage, v.time - ahead);
 for (const ahead of [3_601, 20 * 3_600, 25 * 3_600]) {
@@ -186,6 +188,8 @@ refuses(/^signature_invalid$/, () =>
 for (const now of [undefined, Number.NaN, -1, 1.5]) {
   refuses(/^malformed$/, () => checks.checkPackage(device, bytes(v.package), now));
 }
+
+assert.equal(given(v.package).expiresAt, v.time + 84 * 86_400);
 
 // Who is in a group and as what, from the roster beside an invitation.
 const r = JSON.parse(readFileSync(new URL('../rosters.json', import.meta.url), 'utf8'));

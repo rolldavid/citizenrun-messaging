@@ -497,7 +497,11 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
     ben.learn(&ann, Some(server.lookup(&account(ANN), ann.value(1))))
         .unwrap();
     let (package, _, _) = ben.core.packages(1, false, now()).unwrap().remove(0);
-    let role = |account, role| RoleOf { account, role };
+    let role = |account, role| RoleOf {
+        account,
+        role,
+        since: None,
+    };
     let lead = if kind == Kind::Group {
         Role::Owner
     } else {

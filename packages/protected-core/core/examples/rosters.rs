@@ -22,7 +22,7 @@ fn roster(people: usize) -> Roster {
     Roster((0..people).map(|who| (id(who), person(who))).collect())
 }
 fn people(roster: &Roster) -> Value {
-    let one = |(account, person): (&Id, &Person)| json!({ "account": id_text(account), "role": person.role });
+    let one = |(account, person): (&Id, &Person)| json!({ "account": id_text(account), "role": person.role, "since": person.since });
     roster.0.iter().map(one).collect()
 }
 

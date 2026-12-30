@@ -25,6 +25,7 @@ const STEPS: Record<ProtectedErrorCode, Step> = {
   wrong_epoch: 'pass',
   wrong_period: 'pass',
   change_refused: 'pass',
+  roster_differs: 'pass',
   binding_mismatch: 'pass',
   file_damaged: 'pass',
   archive_damaged: 'pass',

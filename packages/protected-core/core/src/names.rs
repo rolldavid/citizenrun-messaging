@@ -2,10 +2,12 @@
 
 use openmls::prelude::tls_codec::DeserializeBytes;
 use openmls::prelude::{
-    BasicCredential, Ciphersuite, Credential, KeyPackage, KeyPackageVerifyError,
-    LeafNodeLifetimePolicy, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider, ProtocolVersion,
+    BasicCredential, Ciphersuite, Credential, CredentialType, ExtensionType, KeyPackage,
+    KeyPackageVerifyError, LeafNodeLifetimePolicy, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
+    ProposalType, ProtocolVersion,
 };
 
+use crate::binding::{EXTENSION, ROSTER_CHANGE};
 use crate::crypto::Crypto;
 use crate::error::{Error, Result};
 use crate::limits::{max, PACKAGE_BEGINS_BEFORE, PACKAGE_LASTS};
@@ -72,6 +74,19 @@ pub fn read_package(crypto: &Crypto, bytes: &[u8], now: u64) -> Result<(KeyPacka
     let lifetime = package.life_time();
     let lasts = lifetime.not_after().saturating_sub(lifetime.not_before());
     if lasts > PACKAGE_BEGINS_BEFORE + PACKAGE_LASTS {
+        return Err(Error::Malformed);
+    }
+    // A group takes nobody in who lacks what every one of our chats demands, and says so only when the whole
+    // change is made.
+    let able = package.leaf_node().capabilities();
+    if !able
+        .extensions()
+        .contains(&ExtensionType::Unknown(EXTENSION))
+        || !able
+            .proposals()
+            .contains(&ProposalType::Custom(ROSTER_CHANGE))
+        || !able.credentials().contains(&CredentialType::Basic)
+    {
         return Err(Error::Malformed);
     }
     let name = Name::read(package.leaf_node().credential())?;

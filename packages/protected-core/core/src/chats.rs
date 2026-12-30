@@ -103,6 +103,9 @@ struct Meta {
     stopped: Vec<Stopped>,
     /// A change was lost on the way here: the roster may be older than the group's.
     is_behind: bool,
+    /// The people and roles that somebody was shown and takes, although they do not follow from the roster.
+    #[serde(default)]
+    takes: Option<Hex<48>>,
     /// Somebody else began this chat of two, and the person has not said yes. Only their yes ends it: no
     /// state of the chat and no period does.
     waits_for_yes: bool,
@@ -133,9 +136,13 @@ pub struct Chat {
     roster: Roster,
     /// A change or start that was seen here and did not count. Passing its place loses nothing.
     refused: Option<u64>,
+    offered: Option<Offered>,
 }
 
 // ------------------------------------------------------------------------- shapes of the interface
+
+/// A package that brings its device in, and whose it is.
+type Newcomer = (KeyPackage, Name);
 
 #[derive(Deserialize, Clone)]
 pub struct DevicePackage {
@@ -143,10 +150,34 @@ pub struct DevicePackage {
     pub device: Uid,
     pub package: Raw,
 }
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct RoleOf {
     pub account: Uid,
     pub role: Role,
+    /// Which change of roles gave it, as the server has copied it from the rosters. Without it the device
+    /// goes by what it knows itself.
+    pub since: Option<u32>,
+}
+/// A period of a group that was refused, since its people or roles do not follow from those known here.
+/// The person may take it all the same, by its `hash`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Offered {
+    pub period: u32,
+    pub by: Uid,
+    pub hash: Hex<48>,
+    pub roster: Vec<RoleOf>,
+    /// Who comes, goes or gets another role, against what this device knows.
+    pub changes: Vec<RoleView>,
+    /// This device missed changes, so all of it may have come about in the ordinary way.
+    pub is_behind: bool,
+}
+/// A device whose package brought nobody in, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Unusable {
+    pub account: Uid,
+    pub device: Uid,
+    pub error: &'static str,
 }
 /// Somebody whose account the server has stopped: suspended, or closed for good.
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +298,7 @@ pub struct PreparedStart {
     pub epoch: u64,
     pub place: u64,
     pub invitation: Option<Invitation>,
+    pub unusable: Vec<Unusable>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -277,6 +309,9 @@ pub struct PreparedChange {
     pub change: Raw,
     pub invitation: Option<Invitation>,
     pub removed: Vec<DeviceRef>,
+    /// The roster it leads to, when people or roles change and no invitation brings it.
+    pub roster: Option<Raw>,
+    pub unusable: Vec<Unusable>,
     pub send_number: u32,
     pub is_renewal: bool,
 }
@@ -335,6 +370,7 @@ pub struct MemberView {
 pub struct RosterView {
     pub account: Uid,
     pub role: Role,
+    pub since: u32,
     pub identity: Option<Hex<48>>,
     pub list_number: Option<u32>,
 }
@@ -360,6 +396,7 @@ pub struct ChatStatus {
     pub absent: Vec<DeviceRef>,
     pub waits_for_lead: Vec<Uid>,
     pub unchecked: Vec<Uid>,
+    pub offered: Option<Offered>,
     pub has_web_device: bool,
 }
 #[derive(Debug, Clone, Serialize)]
@@ -387,6 +424,8 @@ pub enum Item {
         missing_before: u32,
         /// The last text its author had read, own ones included. The author's word, which nothing here judges.
         author_read: Option<TextAt>,
+        /// Written by a device that is not on its person's list as this device knows it by now.
+        is_former: bool,
         log_state: Option<LogState>,
         newer_lists: bool,
     },
@@ -651,6 +690,7 @@ impl Core {
                 binding,
                 roster,
                 refused: None,
+                offered: None,
             },
         );
         self.brief(&id, now)
@@ -689,11 +729,7 @@ impl Core {
     /// The person with the list known here. The invited have none.
     /// Somebody in a new roster. `before` is the one it follows, if any.
     fn person(&self, before: Option<&Roster>, account: &Id, role: Role) -> Result<Person> {
-        let old = before.and_then(|roster| roster.0.get(account));
-        let since = match old.filter(|person| person.role == role) {
-            Some(same) => same.since,
-            None => before.map_or(1, Roster::next_since),
-        };
+        let since = before.map_or(1, |roster| roster.since_with(account, role));
         if role == Role::Invited {
             return Ok(Person {
                 role,
@@ -709,19 +745,29 @@ impl Core {
         })
     }
 
-    /// The list of somebody in the chat, if this device knows it at the number the group goes by, or
-    /// knows a newer identity than the group.
+    /// The list of somebody in the chat, if this device knows it, and not only an older state of it than
+    /// the group goes by. One of another identity is always the newer: nobody comes into a group that names
+    /// an identity other than the known one, and of a stranger the list is asked for afterwards.
     fn list_in(&self, account: &Id, person: &Person) -> Option<&List> {
-        match devices(&self.known, account, person) {
-            Ok(_) | Err(Error::ListFraud) => self.known.list(account),
-            Err(_) => None,
-        }
+        let list = self.known.list(account)?;
+        let is_older = person
+            .list
+            .is_some_and(|(identity, number)| list.identity == identity && number > list.number());
+        (!is_older).then_some(list)
     }
 
+    fn is_fraud(&self, account: &Id) -> bool {
+        let contact = self.known.contacts.get(account);
+        contact.is_some_and(|contact| contact.record.fraud)
+    }
+
+    /// People whose list has to be asked for. Two lists of one person are no reason to ask again.
     fn unlisted(&self, chat: &Chat) -> Vec<Uid> {
+        let is_group = chat.binding.kind == Kind::Group;
         let people = chat.roster.0.iter();
         people
             .filter(|(a, person)| person.list.is_some() && self.list_in(a, person).is_none())
+            .filter(|(a, _)| !(is_group && self.is_fraud(a)))
             .map(|(a, _)| Uid(*a))
             .collect()
     }
@@ -772,7 +818,7 @@ impl Core {
             let stopped = chat.meta.stopped.iter().find(|s| s.account.0 == *account);
             let is_gone = *account != own
                 && chat.binding.kind == Kind::Group
-                && (left.contains(account) || stopped.is_some());
+                && (left.contains(account) || stopped.is_some() || self.is_fraud(account));
             // The one owner of a group keeps it while the account is only suspended.
             let keeps = person.role == Role::Owner
                 && !gone.contains(account)
@@ -833,6 +879,18 @@ impl Core {
                 account: None,
             });
         }
+        // Nobody is held up in a group by somebody else, but for the one question who a stranger is: a
+        // false device under their name would read what is written now.
+        if chat.binding.kind == Kind::Group {
+            let gone = chat.meta.stopped.iter().map(|one| one.account);
+            let gone: BTreeSet<Uid> = gone.chain(chat.meta.leaving.iter().copied()).collect();
+            let unlisted = self.unlisted(chat).into_iter();
+            out.extend(unlisted.filter(|a| !gone.contains(a)).map(|account| Waits {
+                reason: HeldReason::ListsMissing,
+                account: Some(account),
+            }));
+            return Ok(out);
+        }
         let is_dm = chat.binding.kind == Kind::Dm;
         let members = chat.members()?;
         for (account, person) in &chat.roster.0 {
@@ -880,7 +938,7 @@ impl Core {
         let waits_for = self.waits_for(chat, needed.as_ref())?;
         let state = match chat.meta.state() {
             ChatState::Active if !waits_for.is_empty() => ChatState::Held,
-            ChatState::Active if needed.is_some() => ChatState::ChangeNeeded,
+            ChatState::Active if Self::goes_first(chat, needed.as_ref()) => ChatState::ChangeNeeded,
             state => state,
         };
         let brief = ChatBrief {
@@ -894,6 +952,12 @@ impl Core {
             renew_at: chat.renew_at(now),
         };
         Ok((brief, needed))
+    }
+
+    /// Whether a change has to come before the next text. In a group a device that only has to come in
+    /// holds nothing up: a package that nobody can use would silence everybody.
+    fn goes_first(chat: &Chat, needed: Option<&NeededChange>) -> bool {
+        needed.is_some_and(|due| chat.binding.kind != Kind::Group || !due.remove.is_empty())
     }
 
     pub fn chat_status(&self, id: &Id, now: u64) -> Result<ChatStatus> {
@@ -925,6 +989,7 @@ impl Core {
                     .map(|(account, person)| RosterView {
                         account: Uid(*account),
                         role: person.role,
+                        since: person.since,
                         identity: person.list.map(|(identity, _)| Hex(identity)),
                         list_number: person.list.map(|(_, number)| number),
                     })
@@ -937,6 +1002,7 @@ impl Core {
             absent: chat.meta.absent.clone(),
             waits_for_lead: self.due(chat)?.waits_for_lead,
             unchecked: self.unlisted(chat),
+            offered: chat.offered.clone(),
         })
     }
 
@@ -996,24 +1062,40 @@ impl Core {
         })
     }
 
-    /// Packages of devices that stand on their person's list, under the names they were asked for.
+    /// The package of a device that stands on its person's list, under the name it was asked for.
+    fn read_package_of(&self, one: &DevicePackage, now: u64) -> Result<Newcomer> {
+        let asked = Name {
+            account: one.account.0,
+            device: one.device.0,
+        };
+        self.known_package(&one.package.0, &asked, now)
+    }
+    /// The first reason, when nothing is left to do.
+    fn why_unusable(&self, packages: &[DevicePackage], now: u64) -> Error {
+        let mut read = packages.iter().map(|one| self.read_package_of(one, now));
+        read.find_map(Result::err).unwrap_or(Error::Internal)
+    }
+    /// Those that bring their device in, and the others with the reason. One bad package is its device's
+    /// own matter and keeps nobody else out.
     fn read_packages(
         &self,
         packages: &[DevicePackage],
         now: u64,
-    ) -> Result<Vec<(KeyPackage, Name)>> {
-        packages
-            .iter()
-            .map(|one| {
-                let (package, name) = self.known_package(&one.package.0, now)?;
-                let is_asked = name.account == one.account.0 && name.device == one.device.0;
-                if is_asked {
-                    Ok((package, name))
-                } else {
-                    Err(Error::ChangeRefused)
-                }
-            })
-            .collect()
+    ) -> Result<(Vec<Newcomer>, Vec<Unusable>)> {
+        let (mut good, mut unusable) = (Vec::new(), Vec::new());
+        for one in packages {
+            match self.read_package_of(one, now) {
+                Ok(package) => good.push(package),
+                // That is about this device, which has to learn a list first.
+                Err(Error::ListOlder) => return Err(Error::ListOlder),
+                Err(error) => unusable.push(Unusable {
+                    account: one.account,
+                    device: one.device,
+                    error: error.code(),
+                }),
+            }
+        }
+        Ok((good, unusable))
     }
 
     pub fn chat_start(&mut self, input: StartInput) -> Result<(PreparedStart, ChatBrief)> {
@@ -1041,12 +1123,10 @@ impl Core {
         // Who has led longest stays known through a new period.
         let before = self.chats.get(&id).map(|chat| &chat.roster);
         let mut roster = Roster::default();
-        for RoleOf { account, role } in &input.roster {
-            if roster
-                .0
-                .insert(account.0, self.person(before, &account.0, *role)?)
-                .is_some()
-            {
+        for one in &input.roster {
+            let mut person = self.person(before, &one.account.0, one.role)?;
+            person.since = one.since.unwrap_or(person.since);
+            if roster.0.insert(one.account.0, person).is_some() {
                 return Err(Error::Malformed);
             }
         }
@@ -1065,7 +1145,10 @@ impl Core {
             return Err(Error::BindingMismatch);
         }
         let binding = unbound.with(&self.crypto, &roster)?;
-        let added = self.read_packages(&input.packages, input.now)?;
+        let (added, unusable) = self.read_packages(&input.packages, input.now)?;
+        if input.kind != Kind::Group && !unusable.is_empty() {
+            return Err(self.why_unusable(&input.packages, input.now));
+        }
         let is_reached = added.iter().any(|(_, name)| name.account != own.account);
         if input.kind == Kind::Dm && !is_reached {
             return Err(Error::Held);
@@ -1127,7 +1210,7 @@ impl Core {
             state: ChatState::Starting,
             place,
             renew_at: input.now + Self::renew_every(members.len()),
-            ..Self::meta(old, &binding, &roster)
+            ..Self::meta(old, &binding, &roster)?
         };
         let saved = self.saved_of(&id);
         let epoch = group.epoch().as_u64();
@@ -1141,6 +1224,7 @@ impl Core {
                 binding,
                 roster,
                 refused: None,
+                offered: None,
             },
         );
         // Whoever is on a list and was not given has no package.
@@ -1156,12 +1240,13 @@ impl Core {
             epoch,
             place,
             invitation,
+            unusable,
         };
         Ok((prepared, self.brief(&id, input.now)?))
     }
 
     /// Numbers and what was seen go on through a new period.
-    fn meta(old: Option<Meta>, binding: &Binding, roster: &Roster) -> Meta {
+    fn meta(old: Option<Meta>, binding: &Binding, roster: &Roster) -> Result<Meta> {
         let fresh = Meta {
             state: ChatState::Starting,
             binding: Raw(binding.bytes()),
@@ -1178,24 +1263,35 @@ impl Core {
             absent: Vec::new(),
             stopped: Vec::new(),
             is_behind: false,
+            takes: None,
             waits_for_yes: false,
             renew_at: 0,
         };
-        match old {
-            None => fresh,
-            Some(old) => Meta {
-                sent: old.sent,
-                running: old.running,
-                total: old.total,
-                heard: old.heard,
-                last_text: old.last_text,
-                outbox: old.outbox,
-                absent: old.absent,
-                stopped: old.stopped,
-                waits_for_yes: old.waits_for_yes,
-                ..fresh
-            },
-        }
+        let Some(old) = old else {
+            return Ok(fresh);
+        };
+        // Who said that they leave still does, unless they have gone and come again since.
+        let before = Roster::read(&old.roster.0)?;
+        let is_same = |account: &Uid| {
+            let now = roster.0.get(&account.0);
+            let old = before.0.get(&account.0);
+            let of = |person: &Person| (person.since, person.list.map(|list| list.0));
+            now.is_some() && now.map(of) == old.map(of)
+        };
+        let leaving = old.leaving.iter().copied().filter(is_same);
+        Ok(Meta {
+            leaving: leaving.collect(),
+            sent: old.sent,
+            running: old.running,
+            total: old.total,
+            heard: old.heard,
+            last_text: old.last_text,
+            outbox: old.outbox,
+            absent: old.absent,
+            stopped: old.stopped,
+            waits_for_yes: old.waits_for_yes,
+            ..fresh
+        })
     }
 
     /// What is stored of the period before, so that its records are taken away.
@@ -1283,6 +1379,10 @@ impl Core {
             return Err(Error::NotAMember);
         }
         let all: Vec<Leaf> = members.iter().map(|(_, leaf)| leaf.clone()).collect();
+        // What was shown of an earlier one is not of this one.
+        if let Some(chat) = self.chats.get_mut(&id) {
+            chat.offered = None;
+        }
         let unchecked = check_members(&self.known, &roster, &all)?;
         self.check_new_period(&binding, &roster, &by.name.account, input.place)?;
         // Whoever is in the chat hears of every period. Only a device that lost its place may have missed some.
@@ -1315,7 +1415,7 @@ impl Core {
             waits_for_yes,
             place: input.place,
             renew_at,
-            ..Self::meta(old, &binding, &roster)
+            ..Self::meta(old, &binding, &roster)?
         };
         let saved = self.saved_of(&id);
         self.chats.insert(
@@ -1328,6 +1428,7 @@ impl Core {
                 binding,
                 roster,
                 refused: None,
+                offered: None,
             },
         );
         self.save_packages()?;
@@ -1397,10 +1498,21 @@ impl Core {
         if input.add.len() > ADD_PER_CHANGE {
             return Err(Error::TooManyDevices);
         }
-        let added = self.read_packages(&input.add, input.now)?;
+        let (added, unusable) = self.read_packages(&input.add, input.now)?;
+        // Somebody who was to be taken in again by a bad package stays as they are.
+        let is_unusable = |one: &DeviceRef| {
+            let named = |bad: &Unusable| (bad.account, bad.device) == (one.account, one.device);
+            unusable.iter().any(named)
+        };
+        let remove = input.remove.iter().filter(|one| !is_unusable(one));
+        let remove: Vec<DeviceRef> = remove.copied().collect();
+        if !unusable.is_empty() && added.is_empty() && remove.is_empty() && input.roster.is_empty()
+        {
+            return Err(self.why_unusable(&input.add, input.now));
+        }
         let members = chat.members()?;
         let mut removed = Vec::new();
-        for one in &input.remove {
+        for one in &remove {
             let found = members
                 .iter()
                 .find(|(_, leaf)| leaf.name == Name::from(*one));
@@ -1518,6 +1630,7 @@ impl Core {
                 closed: &closed,
             },
         )?;
+        let chat_roster = chat.roster.clone();
         let send_number = chat.meta.sent + 1;
         chat.meta.sent = send_number;
         chat.meta.pending = Some(Pending {
@@ -1531,6 +1644,9 @@ impl Core {
                 Some(self.invitation(&welcome, tree, &after, &added)?)
             }
         };
+        // The server keeps role and number of everybody as they stand in the keys. It sees no change.
+        let is_role_new = !roster_views(&chat_roster, &after).is_empty();
+        let roster = (invitation.is_none() && is_role_new).then(|| Raw(after.bytes()));
         Ok(PreparedChange {
             chat: input.chat,
             period,
@@ -1538,7 +1654,9 @@ impl Core {
             change: Raw(commit),
             is_renewal: invitation.is_none() && removed.is_empty() && !has_roster,
             invitation,
-            removed: input.remove.clone(),
+            removed: remove,
+            roster,
+            unusable,
             send_number,
         })
     }
@@ -1595,7 +1713,8 @@ impl Core {
         if !(self.state() == DeviceState::Waiting && meaning == Meaning::Newcomer) {
             self.must_be_active()?;
         }
-        let brief = self.brief(&id, input.time)?;
+        let (brief, needed) = self.brief_and_needed(&id, input.time)?;
+        let goes_first = Self::goes_first(self.chat(&id)?, needed.as_ref());
         let own = self.own()?;
         let own_list = (own.number(), own.hash());
         let log = self.log_newest();
@@ -1607,7 +1726,7 @@ impl Core {
             .waits_for
             .iter()
             .any(|w| w.reason != HeldReason::DeviceWaiting);
-        if !can_send || is_held || brief.is_change_needed {
+        if !can_send || is_held || goes_first {
             return Err(Error::Held);
         }
         if chat.meta.pending.is_some() {
@@ -1910,9 +2029,20 @@ impl Core {
         let leaf = members.iter().find(|(_, leaf)| leaf.name == from);
         let (_, leaf) = leaf.ok_or(Error::NotAMember)?;
         let person = chat.roster.0.get(&from.account).ok_or(Error::NotAMember)?;
-        if !is_listed(&devices(&self.known, &from.account, person)?, leaf) {
+        let listed = devices(&self.known, &from.account, person).map_err(|error| {
+            // The list is here, and it is not the one the group goes by: nobody answers for that device.
+            let is_known = self.list_in(&from.account, person).is_some();
+            if error == Error::ListOlder && is_known {
+                Error::NotAMember
+            } else {
+                error
+            }
+        })?;
+        if !is_listed(&listed, leaf) {
             return Err(Error::NotAMember);
         }
+        let list = self.known.list(&from.account);
+        let is_former = list.is_some_and(|list| !is_listed(&list.devices, leaf));
         *author = Some(DeviceRef::from(from));
         let text = Text::read(&zeroize::Zeroizing::new(text.into_bytes()))?;
         let chat = self.chat_mut(id)?;
@@ -1947,7 +2077,11 @@ impl Core {
                 since: now,
             })?;
         }
-        self.item(id, envelope.place, message, from, text, missing)
+        let mut item = self.item(id, envelope.place, message, from, text, missing)?;
+        if let Item::Text { is_former: of, .. } = &mut item {
+            *of = is_former;
+        }
+        Ok(item)
     }
 
     fn item(
@@ -2003,6 +2137,7 @@ impl Core {
                 Seen::Text(text) => text,
                 Seen::Place(_) => None,
             },
+            is_former: false,
             log_state: text.log,
             newer_lists: text.own_list.0 > known,
         })
@@ -2122,6 +2257,8 @@ impl Core {
             chat.group = None;
             chat.meta.state = ChatState::Out;
             chat.meta.outbox.clear();
+            // With this it compares when it is taken in again.
+            chat.set(binding, roster);
             return Ok(Item::Out {
                 place,
                 by: by.name.into(),
@@ -2164,6 +2301,10 @@ impl Core {
         let meta = &chat.meta;
         // The lists a chat goes by never go back. Not measured by the newest list there is: a start that
         // was true when it was made is often read after its author's list has moved on.
+        let is_as_before = roster.0.keys().eq(chat.roster.0.keys());
+        if new.kind == Kind::Dm && !is_as_before {
+            return Err(Error::BindingMismatch);
+        }
         let goes_back = roster.0.iter().any(|(account, person)| {
             let before = chat.roster.0.get(account).and_then(|p| p.list);
             let ranks = before.zip(person.list);
@@ -2173,9 +2314,22 @@ impl Core {
             chat.refused = Some(at);
             return Err(Error::ChangeRefused);
         }
-        let is_known = !meta.is_behind && meta.state != ChatState::Out;
-        if new.kind != Kind::Group || !is_known {
+        if new.kind != Kind::Group {
             return Ok(());
+        }
+        let hash = Hex(roster.people_hash(&self.crypto)?);
+        if meta.takes == Some(hash) {
+            return Ok(());
+        }
+        // Somebody who was in it with another identity, and of whom nothing is known here.
+        let is_other = |(account, person): (&Id, &Person)| {
+            let before = chat.roster.0.get(account).and_then(|p| p.list);
+            let ranks = before.zip(person.list);
+            ranks.is_some_and(|(before, after)| before.0 != after.0)
+                && self.known.list(account).is_none()
+        };
+        if roster.0.iter().any(is_other) {
+            return Err(Error::ListOlder);
         }
         let leaving: Vec<Id> = meta.leaving.iter().map(|a| a.0).collect();
         let stopped: Vec<Id> = meta.stopped.iter().map(|s| s.account.0).collect();
@@ -2184,11 +2338,29 @@ impl Core {
             closed: &meta.closed(),
             stopped: &stopped,
         };
-        let checked = check_people(new.kind, &chat.roster, roster, by, &gone);
-        if checked.is_err() {
-            chat.refused = Some(at);
-        }
-        checked
+        let checked = match check_people(new.kind, &chat.roster, roster, by, &gone) {
+            Ok(()) if chat.roster.numbers_follow(roster) => return Ok(()),
+            Err(Error::ListOlder) => Error::ListOlder,
+            Ok(()) | Err(_) => Error::RosterDiffers,
+        };
+        chat.refused = Some(at);
+        chat.offered = Some(Offered {
+            period: new.period,
+            by: Uid(*by),
+            hash,
+            roster: roster
+                .0
+                .iter()
+                .map(|(account, person)| RoleOf {
+                    account: Uid(*account),
+                    role: person.role,
+                    since: Some(person.since),
+                })
+                .collect(),
+            changes: roster_views(&chat.roster, roster),
+            is_behind: meta.is_behind,
+        });
+        Err(checked)
     }
 
     pub fn chat_skip(
@@ -2209,17 +2381,17 @@ impl Core {
         self.brief(id, now)
     }
 
-    /// `as_it_is`: the person takes the group as it is by now, with a roster that does not follow from the
-    /// one this device knows. The device never says so by itself: whoever broke the group on purpose could
-    /// lead the new one.
-    pub fn chat_ask_again(&mut self, id: &Id, as_it_is: bool, now: u64) -> Result<Vec<u8>> {
+    /// `takes`: the person was shown the people and roles with this hash (`offered`) and takes them, although
+    /// they do not follow from the ones this device knows. No others pass by that. The device never says so
+    /// by itself: whoever broke the group on purpose could lead the new one.
+    pub fn chat_ask_again(&mut self, id: &Id, takes: Option<Hex<48>>, now: u64) -> Result<Vec<u8>> {
         self.must_be_active()?;
         let chat = self.chat_mut(id)?;
-        if as_it_is {
+        if takes.is_some() {
             if !matches!(chat.meta.state, ChatState::Broken | ChatState::Out) {
                 return Err(Error::Held);
             }
-            chat.meta.is_behind = true;
+            chat.meta.takes = takes;
         }
         let package = self.package(false, now)?;
         self.save_packages()?;

@@ -204,6 +204,7 @@ pub fn start(ann: &mut Phone, packages: Vec<DevicePackage>) -> Result<PreparedSt
     let role = |account| RoleOf {
         account,
         role: Role::Member,
+        since: None,
     };
     let started = ann.core.chat_start(StartInput {
         chat: CHAT,

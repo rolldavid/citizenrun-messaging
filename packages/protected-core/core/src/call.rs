@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use crate::chats::{ChangeInput, DeviceRef, Envelope, JoinInput, SealInput, StartInput, Stopped};
 use crate::core::{Core, LearnInput, Record};
 use crate::error::{Error, Result};
-use crate::json::{Raw, Uid};
+use crate::json::{Hex, Raw, Uid};
 use crate::limits::COUNT_MAX;
 use crate::lists::claims;
 use crate::log::{LogName, LogProof, SignedState};
@@ -34,8 +34,7 @@ struct OfChat {
 #[serde(rename_all = "camelCase")]
 struct AskAgain {
     chat: Uid,
-    #[serde(default)]
-    as_it_is: bool,
+    as_it_is: Option<Hex<48>>,
     now: u64,
 }
 #[derive(Deserialize)]

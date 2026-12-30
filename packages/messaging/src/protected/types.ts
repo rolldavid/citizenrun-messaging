@@ -257,6 +257,8 @@ export const PROTECTED_ERRORS = [
   'not_a_member',
   /** A change brings in or takes out somebody it must not. */
   'change_refused',
+  // A period of a group with people or roles that do not follow from those known here.
+  'roster_differs',
   /** The binding does not fit the chat, its people or its lists. */
   'binding_mismatch',
   /** The header inside a text does not fit where it was found. */
@@ -466,6 +468,8 @@ export type Role = 'owner' | 'admin' | 'member' | 'invited';
 export type RosterMember = {
   account: Uuid;
   role: Role;
+  /** Which change of roles gave it: the smaller, the longer in the role. It decides who follows an owner. */
+  since: number;
   /**
    * Null only for `invited`. Any member's change brings it up to date with the person's list; people
    * and roles are changed by an owner or an admin alone.
@@ -517,12 +521,22 @@ export type PreparedChange = {
   invitation: Invitation | null;
   /** Devices it takes out, for the server's own book. */
   removed: readonly DeviceRef[];
+  /**
+   * The roster it leads to, when people or roles change and no invitation brings it: the server sees no
+   * change, and keeps role and `since` of everybody by it.
+   */
+  roster: Uint8Array | null;
+  /** Devices of `add` whose package brings nobody in. Everybody else comes in without them. */
+  unusable: readonly UnusableDevice[];
   /** One higher with each text or change of this device in this chat. */
   sendNumber: number;
   /** Nothing but new keys. Of these the server takes `renewalsPerDay` in one chat, then says `later`. */
   isRenewal: boolean;
 };
 export type Prepared = Moved & { prepared: PreparedChange };
+
+/** The client counts it as `absent` until the server has another package of it. */
+export type UnusableDevice = DeviceRef & { error: ProtectedErrorCode };
 
 /**
  * A new chat or period. `seal` works at once, and the first text goes to the server in the same request.
@@ -536,6 +550,8 @@ export type PreparedStart = {
   /** The place it takes: one after `previousPlace`, or 1. */
   place: number;
   invitation: Invitation | null;
+  /** In a group alone. In a chat of two such a package refuses the start. */
+  unusable: readonly UnusableDevice[];
 };
 export type Started = Moved & { prepared: PreparedStart; status: ChatBrief };
 
@@ -544,8 +560,11 @@ export type StartInput = {
   kind: ChatKind;
   /** 1 for the first group of a chat, one more for each new start. Places and send numbers go on. */
   period: number;
-  /** The core fills in identities and list numbers. */
-  roster: readonly { account: Uuid; role: Role }[];
+  /**
+   * The core fills in identities and list numbers. `since` as the server keeps it: a device that missed
+   * changes would go by old numbers, and all others would refuse the start.
+   */
+  roster: readonly { account: Uuid; role: Role; since?: number | null }[];
   /** Listed devices that are missing here count as `absent`. */
   packages: readonly DevicePackage[];
   previousPlace: number | null;
@@ -602,7 +621,10 @@ export type ChatBrief = {
   /** The last place read. */
   place: number;
   waitsFor: readonly { reason: HeldReason; account: Uuid | null }[];
-  /** `status` says which. */
+  /**
+   * `status` says which. In a group it holds texts up, as `change_needed`, only when a device has to go:
+   * one that only has to come in reads from then on.
+   */
   isChangeNeeded: boolean;
   renewAt: UnixSeconds;
 };
@@ -619,11 +641,30 @@ export type ChatStatus = ChatBrief & {
    */
   waitsForLead: readonly Uuid[];
   /**
-   * In a group: people whose list is not known here yet. The device that invited has checked them; a
-   * text of theirs is opened once their list is here, and never shown before.
+   * In a group: people whose list is not known here yet. A text of theirs is opened once their list is
+   * here, and never shown before. No own text goes out before either (`held`, `lists_missing`): whoever
+   * invited could have put a device of their own under that name.
    */
   unchecked: readonly Uuid[];
+  /** The last period of a group that was refused here for its people or roles. Not stored. */
+  offered: OfferedPeriod | null;
   hasWebDevice: boolean;
+};
+
+/**
+ * A period of a group with people or roles that do not follow from those known here. It may be true, when
+ * this device missed changes (`isBehind`), or somebody took the group over. The person is shown who leads
+ * and who is in it, and says yes with `askAgain`, or leaves it.
+ */
+export type OfferedPeriod = {
+  period: number;
+  /** Who began it, or brought this device in. */
+  by: Uuid;
+  hash: Hash;
+  roster: readonly { account: Uuid; role: Role; since: number }[];
+  /** Against what this device knows. `role` null: somebody who is not in it any more. */
+  changes: readonly { account: Uuid; role: Role | null }[];
+  isBehind: boolean;
 };
 
 export type SealInput = {
@@ -689,6 +730,11 @@ export type OpenedText = {
   logState: LogState | null;
   /** The sender's own list is newer than the one known here: it is fetched before anything is sent. */
   newerLists: boolean;
+  /**
+   * Its device is not on its person's list any more, as this device knows it: a phone that was lost, or
+   * changed since. The text may still be a true one of before that.
+   */
+  isFormer: boolean;
 };
 export type OpenedChange = {
   type: 'change';
@@ -1053,6 +1099,11 @@ export interface ProtectedCore {
     start(input: StartInput): Promise<Started>;
     /** The server took the start. */
     started(chat: Uuid, now: UnixSeconds): Promise<Joined>;
+    /**
+     * `roster_differs`: `status` says in `offered` how. `list_older`: a list is missing. Said again after
+     * all lists and stopped accounts were asked for it is final: either `offered` is there, or somebody in
+     * it has another identity than the one known here, and this device stays out.
+     */
     join(input: JoinInput): Promise<Joined>;
     /**
      * After "Accept" in a request, in every state. From here on this device may put something into the
@@ -1093,14 +1144,15 @@ export interface ProtectedCore {
     /** Places the server no longer has. A missing change makes the chat `broken`. */
     skip(chat: Uuid, toPlace: number, lostChange: boolean, now: UnixSeconds): Promise<Joined>;
     /**
-     * A package with which any device of the chat takes this one in again: `POST …/rejoin`. `asItIs` only
-     * after the person said so: the group is taken with people and roles that do not follow from those
-     * this device knows. `held` unless the chat is `broken` or `out`.
+     * A package with which any device of the chat takes this one in again: `POST …/rejoin`. `asItIs`, the
+     * `hash` of what was `offered`, only after the person was shown that and said so: these people and
+     * roles are taken, and no others. The invitation that was refused can be tried once more then. `held`
+     * unless the chat is `broken` or `out`.
      */
     askAgain(
       chat: Uuid,
       now: UnixSeconds,
-      asItIs?: boolean,
+      asItIs?: Hash | null,
     ): Promise<Moved & { package: Uint8Array }>;
     /** Takes away all keys of a chat on this device. */
     forget(chat: Uuid): Promise<Moved>;

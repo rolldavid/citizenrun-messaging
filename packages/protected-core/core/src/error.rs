@@ -24,6 +24,8 @@ errors! {
     WrongPeriod = "wrong_period",
     NotAMember = "not_a_member",
     ChangeRefused = "change_refused",
+    // A period of a group with people or roles that do not follow from those known here.
+    RosterDiffers = "roster_differs",
     BindingMismatch = "binding_mismatch",
     TextMismatch = "text_mismatch",
     Repeated = "repeated",
