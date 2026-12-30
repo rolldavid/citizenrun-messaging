@@ -22,14 +22,15 @@ export const PROTECTED_LIMITS = {
   groupDevices: 3_000,
   /** Devices added to a running group with one change. A start may bring in all at once. */
   addPerChange: 100,
-  /** A list without a confirmation for this long holds back the texts of contacts. */
-  confirmEverySeconds: 14 * DAY,
-  confirmationLastsSeconds: 35 * DAY,
   /** Keys are renewed after this time, in chats where texts came since. */
   renewAfterSeconds: 14 * DAY,
-  /** So many devices renew as soon as they are in. The others follow by chance within the time below. */
+  /** So many devices renew as soon as they are in. */
   renewOnEntering: 32,
-  renewSpreadSeconds: 7 * DAY,
+  /**
+   * After them so many a day in one chat, the longest waiting first. In a group of more than about 110
+   * devices each one therefore renews less often than `renewAfterSeconds` says.
+   */
+  renewalsPerDay: 8,
   /** So long a new device counts as new on the own list and cannot remove older ones. */
   newDeviceNoticeSeconds: 7 * DAY,
   linkSeconds: 600,
@@ -43,13 +44,16 @@ export const PROTECTED_LIMITS = {
   packageLastsSeconds: 84 * DAY,
   ownLogCheckSeconds: DAY,
   contactLogCheckSeconds: 3 * DAY,
+  /** So long the log may lack the newest own entry before the person is warned. */
+  ownEntryInLogSeconds: 2 * DAY,
   /** A log state older than this starts no new chat. */
   logStateFreshSeconds: 3 * DAY,
+  deviceProofSeconds: 600,
   requestTexts: 3,
   requestLastsSeconds: 30 * DAY,
   changesPerHour: 20,
-  challengeSeconds: 600,
   textCharacters: 2_000,
+  deviceNameCharacters: 60,
   filesPerText: 10,
   filePieceBytes: 64 * KB,
   /** The largest file before it is encrypted. The application may allow less for a kind. */
@@ -61,7 +65,6 @@ export const PROTECTED_LIMITS = {
 /** The most bytes of each thing that travels. Whatever is larger is refused before it is read. */
 export const PROTECTED_BYTES_MAX = {
   listEntry: 16 * KB,
-  confirmation: 6 * KB,
   package: 12 * KB,
   text: 32 * KB,
   /** The first change after a start in the largest group, with a hundred devices added. */
@@ -74,9 +77,11 @@ export const PROTECTED_BYTES_MAX = {
   tree: 24 * MB,
   linkCode: 256,
   linkOffer: 16 * KB,
+  deviceProof: 4 * KB,
+  linkAnswer: 4 * KB,
   compareCode: 256,
-  deviceAct: 6 * KB,
   logProof: 256 * KB,
+  recoveryKey: 8 * KB,
   body: 16 * KB,
 } as const;
 
@@ -84,14 +89,15 @@ export const PROTECTED_BYTES_MAX = {
 export const PROTECTED_FORMATS = {
   deviceName: { number: 1, version: 1 },
   listEntry: { number: 2, version: 1 },
-  confirmation: { number: 3, version: 1 },
   roster: { number: 4, version: 1 },
   binding: { number: 5, version: 1 },
   text: { number: 6, version: 1 },
   linkCode: { number: 7, version: 1 },
+  linkAnswer: { number: 9, version: 1 },
   compareCode: { number: 10, version: 1 },
-  deviceAct: { number: 11, version: 1 },
+  deviceProof: { number: 11, version: 1 },
   file: { number: 12, version: 1 },
+  recoveryKey: { number: 13, version: 1 },
   archivePiece: { number: 14, version: 1 },
   record: { number: 15, version: 1 },
   logValue: { number: 16, version: 1 },
@@ -144,8 +150,6 @@ export type ContactState =
   /** The first keys of this person, seen today. */
   | 'first_seen'
   | 'known'
-  /** No confirmation for `confirmationLastsSeconds`. */
-  | 'unconfirmed'
   /** Two valid entries with one number, or two roots of one log epoch. Only a new identity ends it. */
   | 'fraud';
 
@@ -170,12 +174,7 @@ export type ChatState =
   | 'out';
 
 export type HeldReason =
-  | 'lists_missing'
-  | 'list_unconfirmed'
-  | 'fraud'
-  | 'log_old'
-  | 'no_protected_device'
-  | 'device_waiting';
+  'lists_missing' | 'fraud' | 'log_old' | 'no_protected_device' | 'device_waiting';
 
 /** What the sender sees of a text. `sent` means that it reached the server and no more. */
 export type OutgoingState =
@@ -316,7 +315,6 @@ export type ListView = {
   hash: Hash;
   devices: readonly ListedDevice[];
   hasRecoveryKey: boolean;
-  confirmedAt: UnixSeconds | null;
 };
 
 export type ContactView = {
@@ -335,7 +333,6 @@ export type LearnInput = {
   account: Uuid;
   /** Every entry this device does not have yet, in order. Of a new identity, all. */
   entries: readonly Uint8Array[];
-  confirmation: Uint8Array | null;
   /** The account's newest list in the log. Null is allowed only for more devices of a known identity. */
   proof: LogProof | null;
   /** With the first keys of a person: the handle on the screen and its entry. */
@@ -352,8 +349,9 @@ export type SignedEntry = Moved & { entry: Uint8Array; view: ListEntryView };
 // Linking a device
 
 /**
- * The code the new device shows; `text` goes into the QR code and holds no secret, only the hash of
- * `offer`. That goes to the server: keys, a package for the own group and the new device's signature.
+ * The code the new device shows; `text` goes into the QR code. It holds the hash of `offer` and a random
+ * secret that no server ever sees. `offer` goes to the server: keys, a package for the own group and the
+ * new device's signature.
  */
 export type LinkCode = Moved & {
   request: Uuid;
@@ -374,6 +372,8 @@ export type LinkRequestView = {
 /** What the old device hands to the server. */
 export type LinkApproval = Moved & {
   entry: Uint8Array;
+  /** Only the device that showed the code can open it, and only one that saw the code can make it. */
+  answer: Uint8Array;
   /** The change that brings the new device into the own group. */
   ownChange: PreparedChange;
 };
@@ -439,6 +439,8 @@ export type PreparedChange = {
   removed: readonly DeviceRef[];
   /** One higher with each text or change of this device in this chat. */
   sendNumber: number;
+  /** Nothing but new keys. Of these the server takes `renewalsPerDay` in one chat, then says `later`. */
+  isRenewal: boolean;
 };
 export type Prepared = Moved & { prepared: PreparedChange };
 
@@ -464,6 +466,7 @@ export type StartInput = {
   period: number;
   /** The core fills in identities and list numbers. */
   roster: readonly { account: Uuid; role: Role }[];
+  /** Listed devices that are missing here count as `absent`. */
   packages: readonly DevicePackage[];
   previousPlace: number | null;
   now: UnixSeconds;
@@ -493,7 +496,10 @@ export type ChangeInput = {
   now: UnixSeconds;
 };
 
-/** What must change before this device may send: devices off a list, on a list, or people who left. */
+/**
+ * What must change before this device may send: devices off a list, on a list, or people who left. A
+ * listed device without a package on the server is not among them (`absent`).
+ */
 export type NeededChange = { add: readonly DeviceRef[]; remove: readonly DeviceRef[] };
 
 /** What comes back with every call. */
@@ -514,8 +520,13 @@ export type ChatStatus = ChatBrief & {
   binding: ChatBinding;
   devices: readonly (DeviceRef & { deviceClass: DeviceClass })[];
   needed: NeededChange | null;
-  /** In a group: people without a fresh confirmation. They hold nobody back. */
-  unconfirmed: readonly Uuid[];
+  /** Listed devices the server has no package of. Texts go on without them. */
+  absent: readonly DeviceRef[];
+  /**
+   * In a group: people whose list is not known here yet. The device that invited has checked them; a
+   * text of theirs is opened once their list is here, and never shown before.
+   */
+  unchecked: readonly Uuid[];
   hasWebDevice: boolean;
 };
 
@@ -628,7 +639,8 @@ export type ProtectedContent =
    * it. The history follows.
    */
   | { t: 'own_summary'; contacts: number; chats: number }
-  | { t: 'own_device_name'; device: Uuid; name: string }
+  /** What a device is called, 60 letters at most, for the person's other devices alone. */
+  | { t: 'own_device'; device: Uuid; name: string }
   /** What this person has read, sent together after a pause. */
   | { t: 'own_read'; chats: readonly { chat: Uuid; place: number }[] }
   | { t: 'own_draft'; chat: Uuid; body: string | null; time: UnixSeconds }
@@ -728,11 +740,14 @@ export type RecoverySetup = Moved & {
   entry: Uint8Array;
   /** What the archive is written to: goes to the other own devices as `own_archive`. */
   key: Uint8Array;
+  /**
+   * The recovery key: random, and sealed for a key that only the passkey gives. The server keeps it
+   * beside the archive.
+   */
+  sealed: Uint8Array;
   credential: Base64Url;
 };
-/** Where an archive stands, by the server's word: the next piece names it. */
-export type ArchivePlace = { pieces: number; last: Hash | null };
-export type ArchivePiece = Moved & { number: number; hash: Hash; bytes: Uint8Array };
+export type ArchivePiece = Moved & { number: number; bytes: Uint8Array };
 export type ArchiveLine =
   | { a: 'contact'; note: OwnContactNote }
   | { a: 'chat'; note: OwnChatNote }
@@ -769,7 +784,7 @@ export type LogKeys = {
 export type OwnLogCheck = Moved & {
   result:
     | 'fine'
-    /** The newest own entry is not in the log yet. */
+    /** After `ownEntryInLogSeconds` the log still lacks the newest own entry: the person is warned. */
     | 'not_there_yet'
     /** An entry under this name that none of the own devices made. */
     | 'foreign_entry';
@@ -814,7 +829,6 @@ export interface ProtectedCore {
     replace(now: UnixSeconds): Promise<SignedEntry>;
     /** The own entry stands: the server took it. */
     accepted(entry: Uint8Array): Promise<Moved & { list: ListView }>;
-    confirm(now: UnixSeconds): Promise<Moved & { confirmation: Uint8Array }>;
     learn(input: LearnInput): Promise<LearnedList>;
     contact(account: Uuid, now: UnixSeconds): Promise<ContactView>;
     own(now: UnixSeconds): Promise<ListView | null>;
@@ -831,8 +845,7 @@ export interface ProtectedCore {
     finish(
       input: {
         entries: readonly Uint8Array[];
-        /** The own account in the log. */
-        proof: LogProof;
+        answer: Uint8Array;
         join: Omit<JoinInput, 'now'>;
       },
       now: UnixSeconds,
@@ -865,6 +878,11 @@ export interface ProtectedCore {
     acceptRequest(chat: Uuid, now: UnixSeconds): Promise<Joined>;
     /** Without anything to add or remove it renews the keys. */
     change(input: ChangeInput): Promise<Prepared>;
+    /**
+     * All listed devices of the people in this chat that have no package on the server, by its word. A
+     * device that is no longer named is `needed` again.
+     */
+    absent(chat: Uuid, devices: readonly DeviceRef[], now: UnixSeconds): Promise<Joined>;
     /** The server took another change first, or refused this one. */
     dropped(chat: Uuid): Promise<Moved>;
     seal(input: SealInput): Promise<SealedText>;
@@ -896,21 +914,28 @@ export interface ProtectedCore {
     /** One passkey, one archive: another passkey begins a new one. */
     create(secret: PasskeySecret, now: UnixSeconds): Promise<RecoverySetup>;
     /** Whether the passkey really opens the archive. "Ready" is shown only after it. */
-    check(secret: PasskeySecret): Promise<Moved & { opens: boolean }>;
+    check(secret: PasskeySecret, sealed: Uint8Array): Promise<Moved & { opens: boolean }>;
     /** Two devices may write at once: the server takes one, and the other calls again. */
     add(
       lines: readonly ArchiveLine[],
-      after: ArchivePlace,
+      /** One more than the pieces the server has. */
+      number: number,
       now: UnixSeconds,
     ): Promise<ArchivePiece>;
     /** A device without any other one: opens the archive and signs itself in. */
     restore(
       secret: PasskeySecret,
-      entries: readonly Uint8Array[],
+      given: { entries: readonly Uint8Array[]; sealed: Uint8Array },
       now: UnixSeconds,
     ): Promise<RecoveredDevice>;
-    /** From 1 on, in order. The device is `active` after the last. */
-    read(bytes: Uint8Array, isLast: boolean): Promise<Moved & { lines: readonly ArchiveLine[] }>;
+    /**
+     * From 1 on, in order. A piece that is refused is passed: its writer was no device of this
+     * account, or the bytes were changed.
+     */
+    read(bytes: Uint8Array): Promise<Moved & { lines: readonly ArchiveLine[] }>;
+    /** After the last piece: the device is `active`. */
+    done(): Promise<Moved>;
+    /** The entry takes the recovery key off the list, and the server deletes the archive with it. */
     remove(now: UnixSeconds): Promise<SignedEntry>;
   };
 
@@ -932,9 +957,16 @@ export interface ProtectedCore {
   sealRecord(records: readonly StateRecord[]): Promise<readonly StateRecord[]>;
   openRecord(records: readonly StateRecord[]): Promise<readonly StateRecord[]>;
 
-  /** Signs what a device does at the server beside sending texts. */
-  signAct(act: DeviceAct): Promise<{ signature: Uint8Array }>;
+  /** For a device that still has its keys and signs in again. The core refuses another account. */
+  proveDevice(input: ProofInput): Promise<{ signature: Uint8Array }>;
 }
+
+export type ProofInput = {
+  /** 32 random bytes of the server, for this session and one use. */
+  value: Uint8Array;
+  account: Uuid;
+  session: Uuid;
+};
 
 export type OpenCore = (input: OpenInput) => Promise<ProtectedCore>;
 
@@ -950,34 +982,6 @@ export type PhoneCore = {
 
 // ---------------------------------------------------------------------------------------------------
 // The server
-
-export const DEVICE_ACTS = [
-  'packages',
-  'change',
-  'period',
-  'fetched',
-  'invitation_taken',
-  'archive_write',
-  'archive_remove',
-  'rejoin',
-] as const;
-export type DeviceActName = (typeof DEVICE_ACTS)[number];
-export type DeviceAct = {
-  act: DeviceActName;
-  /** The chat, or null for the account and for `fetched`, which names many. */
-  chat: Uuid | null;
-  /** From `GET /chat-devices/challenge`. */
-  challenge: Base64Url;
-  /** One higher with each act under one challenge. */
-  count: number;
-  /** `body` of the signed request, letter for letter. The core hashes it. */
-  body: string;
-};
-/** What a signed route is sent: `body` is the JSON of the request as text, and SHA-384 of its UTF-8 is what is signed. */
-export type SignedRequest = {
-  act: { device: Uuid; challenge: Base64Url; count: number; signature: Base64Url };
-  body: string;
-};
 
 export const PROTECTED_SWITCHES = [
   /** On: the server refuses every readable private message. */
@@ -1004,9 +1008,11 @@ export const PROTECTED_SERVER_ERRORS = {
   /** Names the pieces the server does not have. */
   tree_missing: 409,
   archive_moved: 409,
-  act_invalid: 403,
+  proof_invalid: 403,
   device_not_active: 403,
   too_many_changes: 429,
+  /** One renewal more than `renewalsPerDay`: `dropped`, and again on another day. */
+  later: 429,
   protected_paused: 503,
 } as const satisfies Record<string, number>;
 export type ProtectedServerError = keyof typeof PROTECTED_SERVER_ERRORS;
@@ -1042,8 +1048,6 @@ export type ProtectedTables = {
     created_at: Date;
     list_number: number;
     list_hash: Uint8Array;
-    confirmation: Uint8Array | null;
-    confirmed_at: Date | null;
   };
   chat_key_packages: {
     id: Uuid;
@@ -1059,6 +1063,7 @@ export type ProtectedTables = {
     /** Of the new device. */
     session_id: Uuid;
     offer: Uint8Array;
+    answer: Uint8Array | null;
     /** The entry that answered it. */
     list_number: number | null;
     expires_at: Date;
@@ -1142,11 +1147,14 @@ export type ProtectedTables = {
     identity: Uint8Array;
     credential: Uint8Array;
     pieces: number;
-    last_hash: Uint8Array | null;
+    /** The recovery key the archive belongs to, and its sealed private half. */
+    recovery: Uuid;
+    sealed_key: Uint8Array;
     updated_at: Date;
   };
+  /** One for each session, taken away when it is used. */
+  chat_device_proofs: { session_id: Uuid; value: Uint8Array; expires_at: Date };
   chat_archive_pieces: { account_id: Uuid; number: number; object_key: string; bytes: number };
-  chat_challenges: { session_id: Uuid; challenge: Uint8Array; count: number; expires_at: Date };
   /** A report says who, and nothing else. */
   chat_reports: {
     /** Random, made by the app: the same report sent twice is one. */
@@ -1163,7 +1171,6 @@ export type DeviceListAnswer = {
   identity: Hash;
   /** From the number asked for on. */
   entries: readonly Base64Url[];
-  confirmation: Base64Url | null;
   proof: LogProofAnswer | null;
   handleProof: LogProofAnswer | null;
 };
@@ -1190,6 +1197,7 @@ export type ChangeBody = {
   sendNumber: number;
   /** `lists` of the chat as this device knows it. Another number: `list_changed`. */
   lists: number;
+  isRenewal: boolean;
 };
 export type StartBody = {
   period: number;
@@ -1251,13 +1259,20 @@ export type ProtectedRoutes = {
       packagesLeft: number;
     };
   };
-  'GET /chat-devices/challenge': { answer: { challenge: Base64Url; expiresAt: string } };
+  /** Ties a new session to a device that still has its keys: `proveDevice`. */
+  'POST /chat-devices/proofs': {
+    body: null;
+    answer: { value: Base64Url; session: Uuid; expiresAt: string };
+  };
+  'POST /chat-devices/proofs/answer': {
+    body: { device: Uuid; value: Base64Url; signature: Base64Url };
+    answer: null;
+  };
   /** `expected` is the number of the entry before. 409 `list_changed`. */
   'POST /chat-devices/entries': {
     body: { entry: Base64Url; expected: number; device: { signatureKey: Base64Url } | null };
     answer: { number: number };
   };
-  'POST /chat-devices/confirm': { body: { confirmation: Base64Url }; answer: null };
   'POST /chat-devices/packages': {
     body: {
       packages: readonly { package: Base64Url; lastResort: boolean; expiresAt: UnixSeconds }[];
@@ -1268,18 +1283,18 @@ export type ProtectedRoutes = {
     body: { request: Uuid; offer: Base64Url };
     answer: { expiresAt: string };
   };
-  /** `entries` and `place` come once it was answered. */
+  /** `entries`, `answer` and `place` come once it was answered. */
   'GET /chat-devices/pairings/{id}': {
     answer: {
       offer: Base64Url;
       entries: readonly Base64Url[];
-      proof: LogProofAnswer | null;
+      answer: Base64Url | null;
       place: number | null;
     };
   };
   /** The entry and the change of the own group are stored together, or neither. */
   'POST /chat-devices/pairings/{id}': {
-    body: { entry: Base64Url; expected: number; ownChange: ChangeBody };
+    body: { entry: Base64Url; expected: number; answer: Base64Url; ownChange: ChangeBody };
     answer: { place: number };
   };
   /** Needs a sign-in of the last ten minutes. */
@@ -1328,6 +1343,13 @@ export type ProtectedRoutes = {
         listNumber: number | null;
         /** In the group by the server's book. */
         devices: readonly Uuid[];
+        /** On the list, and without a package. The first one it leaves raises `lists`. */
+        absent: readonly Uuid[];
+        /**
+         * The account is suspended or closed, and its devices get nothing more. The next device of an
+         * owner or admin takes the person out with an ordinary change; until then the others write on.
+         */
+        isClosed: boolean;
       }[];
     } | null;
   };
@@ -1390,25 +1412,25 @@ export type ProtectedRoutes = {
   'GET /chat-archive': {
     answer: {
       credential: Base64Url;
+      sealed: Base64Url;
       pieces: number;
-      last: Hash | null;
       updatedAt: string;
     } | null;
   };
+  /** Once for each recovery key on the list: a second one for the same key is refused. */
   'POST /chat-archive': {
-    body: { credential: Base64Url };
+    body: { credential: Base64Url; sealed: Base64Url };
     answer: null;
   };
   /** `number` is the next one, or 409 `archive_moved`. It counts once the upload is there. */
   'POST /chat-archive/pieces': {
-    body: { number: number; bytes: number; hash: Hash };
+    body: { number: number; bytes: number };
     answer: { upload: { url: string; fields: Record<string, string> } };
   };
   'GET /chat-archive/pieces': {
     query: { from: number };
     answer: { pieces: readonly { number: number; url: string }[] };
   };
-  'POST /chat-archive/remove': { body: null; answer: null };
   /** Never a text, a file or a part of one: nobody but the people in a chat ever sees any. */
   'POST /protected-reports': {
     body: { id: Uuid; person: Uuid };
@@ -1423,19 +1445,6 @@ export type ProtectedRoutes = {
   'GET /chat-log/follow': { query: { from: number; to: number }; answer: { proof: Base64Url } };
 };
 export type ProtectedRoute = keyof ProtectedRoutes;
-
-/** The routes that need a signed act, and its name. */
-export const SIGNED_ROUTES = {
-  'POST /chat-devices/packages': 'packages',
-  'POST /chat-queues/{id}/changes': 'change',
-  'POST /chat-queues/{id}/periods': 'period',
-  'POST /chat-queues/fetched': 'fetched',
-  'POST /chat-queues/{id}/invitation/taken': 'invitation_taken',
-  'POST /chat-archive': 'archive_write',
-  'POST /chat-archive/pieces': 'archive_write',
-  'POST /chat-archive/remove': 'archive_remove',
-  'POST /chat-queues/{id}/rejoin': 'rejoin',
-} as const satisfies Partial<Record<ProtectedRoute, DeviceActName>>;
 
 /** Frames over the open socket. No sender, no size, no text. */
 export type ProtectedFrame =

@@ -5,10 +5,10 @@
 //! of the messaging package names each and describes every format. Nobody outside has examined this.
 #![forbid(unsafe_code)]
 
-pub mod acts;
 pub mod crypto;
 pub mod error;
 pub mod limits;
 pub mod lists;
 pub mod names;
+pub mod proof;
 pub mod wire;

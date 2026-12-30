@@ -10,7 +10,6 @@ use openmls_basic_credential::SignatureKeyPair;
 
 const SIGNER: &str = "ListEntry";
 const COMER: &str = "ListEntry new device";
-const CONFIRMATION: &str = "Confirmation";
 
 macro_rules! coded {
     ($name:ident { $($variant:ident = $code:literal,)* }) => {
@@ -348,6 +347,28 @@ impl List {
         Ok(list)
     }
 
+    /// Reads entries out of a sealed record. They were checked when they came in, and nobody without
+    /// the key of the records can have changed one, so their signatures are not checked again.
+    pub(crate) fn kept(crypto: &Crypto, account: Id, entries: &[impl AsRef<[u8]>]) -> Result<Self> {
+        let mut read = Vec::with_capacity(entries.len());
+        for bytes in entries {
+            let signed = Signed::read(bytes.as_ref())?;
+            read.push((
+                Entry::read_content(signed.content)?,
+                crypto.hash(signed.content)?,
+            ));
+        }
+        let identity = read.first().ok_or(Error::ListInvalid)?.1;
+        let mut list = Self {
+            account,
+            identity,
+            entries: read,
+            devices: Vec::new(),
+        };
+        list.devices = list.at(list.number()).ok_or(Error::ListInvalid)?;
+        Ok(list)
+    }
+
     /// The devices as they were at a number.
     pub fn at(&self, number: u32) -> Option<Vec<Listed>> {
         if number == 0 || number > self.number() {
@@ -390,57 +411,4 @@ pub fn claims(bytes: &[u8]) -> Result<(Entry, bool)> {
 
 pub fn hash_of(crypto: &Crypto, bytes: &[u8]) -> Result<Hash> {
     crypto.hash(Signed::read(bytes)?.content)
-}
-
-pub fn confirm(
-    crypto: &Crypto,
-    keys: &SignatureKeyPair,
-    list: &List,
-    device: Id,
-    time: u64,
-) -> Result<Vec<u8>> {
-    let content = Writer::new(Format::Confirmation)
-        .raw(&list.account)
-        .raw(&list.identity)
-        .u32(list.number())
-        .raw(&list.hash())
-        .raw(&device)
-        .u64(time)
-        .done();
-    let signature = crypto.sign(keys, CONFIRMATION, &content)?;
-    Ok(Writer::default().vec(&content).vec(&signature).done())
-}
-
-/// When a device of the list said that this is the newest one. Of an older list it says nothing.
-pub fn confirmed(crypto: &Crypto, list: &List, bytes: &[u8], now: u64) -> Result<Option<u64>> {
-    if bytes.len() > max::CONFIRMATION {
-        return Err(Error::Malformed);
-    }
-    let mut outer = Reader::plain(bytes);
-    let content = outer.vec()?;
-    let signature = outer.vec()?;
-    outer.end()?;
-    let mut r = Reader::new(Format::Confirmation, content, max::CONFIRMATION)?;
-    let (account, identity, number) = (r.array::<16>()?, r.array::<48>()?, r.u32()?);
-    let (hash, device, time) = (r.array::<48>()?, r.array::<16>()?, r.u64()?);
-    r.end()?;
-    if account != list.account || identity != list.identity {
-        return Err(Error::ListInvalid);
-    }
-    if number > list.number() {
-        return Err(Error::ListOlder);
-    }
-    if number < list.number() {
-        return Ok(None);
-    }
-    if hash != list.hash() {
-        return Err(Error::ListFraud);
-    }
-    let by = list.device(&device).ok_or(Error::ListInvalid)?;
-    if by.class == Class::Recovery {
-        return Err(Error::ListInvalid);
-    }
-    crypto.verify(&by.key, CONFIRMATION, content, signature)?;
-    // A clock that is ahead must not make a confirmation last longer.
-    Ok(Some(time.min(now)))
 }

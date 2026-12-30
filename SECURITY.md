@@ -10,7 +10,17 @@ The project has one maintainer. You will hear back once the report has been read
 
 ## What this code protects today
 
-Messages handled by this package are **not end-to-end encrypted**. The server that hosts it can read them. Encryption is being evaluated apart from the package, and nothing under `prototype/` is part of a build or a release.
+Messages handled by this package are **not end-to-end encrypted**. The server that hosts it can read them.
+
+End-to-end encryption is being built in this repository. `packages/messaging/PROTECTED.md` says what it will do, what it will not do, and which library does each step. As it stands:
+
+- It is unfinished, and no release contains it.
+- Nobody outside the project has examined it, or the way it uses the libraries.
+- It builds on a draft standard for its algorithms, and on libraries whose own pages have to be read for what they say about their state.
+- `src/protected/testing/` holds a core for tests that protects nothing. The build leaves it out.
+- Nothing under `prototype/` is part of a build or a release.
+
+Do not rely on any of it for a real conversation.
 
 ## Supported versions
 

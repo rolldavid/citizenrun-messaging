@@ -2,7 +2,7 @@
 
 Rules and shapes of direct messages, private groups and moderated discussions.
 
-Messages are not end-to-end encrypted.
+Messages are not end-to-end encrypted. That is being built and is in no release; [`PROTECTED.md`](./PROTECTED.md) describes it.
 
 | Entry                                     | What it holds                                                                             |
 | ----------------------------------------- | ----------------------------------------------------------------------------------------- |

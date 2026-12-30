@@ -4,7 +4,7 @@ The messaging code of CitizenRun as a package of its own: direct messages, priva
 
 It holds the rules and the shapes of messaging and nothing of the application round it. Accounts, sessions, routes, the database connection, push credentials, people and public records stay in the application, which passes in what the package needs.
 
-Messages are not end-to-end encrypted yet. See `SECURITY.md`.
+Messages are not end-to-end encrypted yet. Encryption is being built in `packages/protected-core` and `packages/messaging/src/protected`; no release contains it, and nobody outside has examined it. See `SECURITY.md`.
 
 ## Layout
 

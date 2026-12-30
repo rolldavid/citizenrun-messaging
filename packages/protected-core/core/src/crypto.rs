@@ -5,10 +5,11 @@ use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::signatures::Signer;
-use openmls_traits::types::{AeadType, HashType, SignatureScheme};
+use openmls_traits::types::{AeadType, HashType};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
+use crate::names::SUITE;
 use crate::wire::{Hash, Writer};
 
 const AEAD: AeadType = AeadType::Aes256Gcm;
@@ -85,7 +86,7 @@ impl Crypto {
     }
 
     pub fn new_keys(&self) -> Result<SignatureKeyPair> {
-        SignatureKeyPair::generate(self.0.crypto(), SignatureScheme::MLDSA87)
+        SignatureKeyPair::generate(self.0.crypto(), SUITE.signature_algorithm())
             .map_err(|_| Error::Internal)
     }
 
@@ -100,7 +101,7 @@ impl Crypto {
         self.0
             .crypto()
             .verify_signature(
-                SignatureScheme::MLDSA87,
+                SUITE.signature_algorithm(),
                 &sign_content(label, content),
                 key,
                 signature,
@@ -114,9 +115,4 @@ pub fn sign_content(label: &str, content: &[u8]) -> Vec<u8> {
         .vec(format!("MLS 1.0 {LABEL}{label}").as_bytes())
         .vec(content)
         .done()
-}
-
-/// Compares without telling by the time it takes where the difference is.
-pub fn same(one: &[u8], two: &[u8]) -> bool {
-    one.len() == two.len() && one.iter().zip(two).fold(0, |sum, (a, b)| sum | (a ^ b)) == 0
 }
