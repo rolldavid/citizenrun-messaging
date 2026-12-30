@@ -223,6 +223,8 @@ async function run(seed: number, story: string[]): Promise<void> {
   // screen. This run keeps it by itself, and holds the client to it.
   const yes = new Set<string>();
   const yesOf = (account: Uuid, person: Uuid): string => `${account} to ${person}`;
+  /** Said to a chat of which only the server had told whose it is. */
+  const unopened = new Set<string>();
   const unasked: string[] = [];
   const host = office.host.bind(office);
   office.host = (session) => {
@@ -231,6 +233,7 @@ async function run(seed: number, story: string[]): Promise<void> {
     const isTold = (what: string, chat: Uuid | undefined): void => {
       const [, there] = [...office.chats, ...forgotten].find(([id]) => id === chat) ?? [];
       const person = [...(there?.people.keys() ?? [])].find((one) => one !== account);
+      if (what === 'accept' && unopened.has(`${account} in ${String(chat)}`)) return;
       if (person !== undefined && there?.kind === 'dm' && !yes.has(yesOf(account, person))) {
         unasked.push(`${what} for ${yesOf(account, person)}`);
       }
@@ -310,6 +313,11 @@ async function run(seed: number, story: string[]): Promise<void> {
     for (const { chat, other: person, isRequest } of await chatsOf(who.engine).list(null)) {
       if (isRequest && person === other(who).account) {
         yes.add(yesOf(who.account, person));
+        // Of a chat this device could not open yet only the server has said who asks. The person said yes in
+        // that very chat, and the server hears it. Whom it counts for is for the group to say: under
+        // another name it stands as a request, and nobody there learns what was read.
+        const { chats } = who.engine.kept;
+        if (chats.get(chat)?.status == null) unopened.add(`${who.account} in ${chat}`);
         await who.engine.accept(chat).catch(() => undefined);
       }
     }
