@@ -63,7 +63,11 @@ export type ProtectedNote =
   /** The chat `q` has something at the place `h`. `u`: whose it is; null for a group, which is looked up. */
   | { t: 'chat_queue'; q: string; h: number; u: readonly string[] | null }
   /** The account `u` is no longer in the chat `q`. */
-  | { t: 'chat_out'; u: string; q: string };
+  | { t: 'chat_out'; u: string; q: string }
+  /** Somebody has read up to the message `m`. `o`: it was `u`, on another device. */
+  | { t: 'chat_read'; u: string; q: string; m: string; o: boolean }
+  /** `u` deleted the chat `q` up to the place `h`. */
+  | { t: 'chat_cleared'; u: string; q: string; h: number };
 
 /**
  * A text came to a chat. `from` is who sent it, so that they are not woken by it: it is used for that

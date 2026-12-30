@@ -51,12 +51,24 @@ const at = (one: Phone) => ({ accountId: one.account, deviceId: one.core.device.
 const no = (code: string) => ({ ok: false, code });
 
 const listOf = async (one: Phone) => {
-  const { queues } = await readQueues(db(), { ...at(one), after: null });
+  const { queues } = await readQueues(db(), {
+    ...at(one),
+    after: null,
+    sees: host.store.visibleTo,
+  });
   // One asked for alone is the same, and nobody else gets it.
   for (const queue of queues) {
-    expect(await readQueueOfDevice(db(), { ...at(one), queueId: queue.id })).toEqual(queue);
+    expect(
+      await readQueueOfDevice(db(), { ...at(one), queueId: queue.id, sees: host.store.visibleTo }),
+    ).toEqual(queue);
   }
-  expect(await readQueueOfDevice(db(), { ...at(one), queueId: randomUUID() })).toBeNull();
+  expect(
+    await readQueueOfDevice(db(), {
+      ...at(one),
+      queueId: randomUUID(),
+      sees: host.store.visibleTo,
+    }),
+  ).toBeNull();
   return queues;
 };
 
@@ -660,6 +672,7 @@ describe('a group', () => {
     expect(news?.people.find(({ account }) => account === cat.account)).toEqual({
       account: cat.account,
       role: 'member',
+      identity: expect.any(String) as string,
       listNumber: 1,
       devices: [],
       absent: [],

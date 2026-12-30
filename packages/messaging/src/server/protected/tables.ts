@@ -141,6 +141,7 @@ export const chatQueues = pgTable(
     period: integer('period').notNull().default(1),
     epoch: bigint('epoch', { mode: 'number' }).notNull().default(0),
     headPlace: bigint('head_place', { mode: 'number' }).notNull().default(0),
+    lastText: bigint('last_text', { mode: 'number' }).notNull().default(0),
     endedPlace: bigint('ended_place', { mode: 'number' }).notNull().default(0),
     endedChange: bigint('ended_change', { mode: 'number' }).notNull().default(0),
     lists: bigint('lists', { mode: 'number' }).notNull().default(1),
@@ -204,6 +205,21 @@ export const chatCursors = pgTable(
     rejoinPackage: bytea('rejoin_package'),
   },
   (table) => [primaryKey({ name: 'chat_cursors_pkey', columns: [table.queueId, table.deviceId] })],
+);
+
+/**
+ * What a person has said about a chat of two: up to which message it was read, and up to which place it
+ * was deleted. Who and when, and never what.
+ */
+export const chatPeople = pgTable(
+  'chat_people',
+  {
+    queueId: uuid('queue_id').notNull(),
+    accountId: uuid('account_id').notNull(),
+    readMessage: uuid('read_message'),
+    clearedPlace: bigint('cleared_place', { mode: 'number' }).notNull().default(0),
+  },
+  (table) => [primaryKey({ name: 'chat_people_pkey', columns: [table.queueId, table.accountId] })],
 );
 
 /** Encrypted objects. The store of objects has the bytes, and nothing says what they are. */
@@ -276,6 +292,7 @@ export const PROTECTED_STORE_TABLES = [
   chatQueues,
   chatEnvelopes,
   chatCursors,
+  chatPeople,
   chatSealedFiles,
   chatTreePieces,
   chatInvitations,

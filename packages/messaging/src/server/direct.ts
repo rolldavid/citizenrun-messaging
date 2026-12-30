@@ -47,6 +47,15 @@ export function normaliseMessageInput(input: MessageInput): NormalisedMessage {
 
 export type MessageIdProblem = 'invalid_format' | 'id_out_of_window';
 
+/** The first 48 bits of a version 7 uuid are the Unix time in milliseconds. */
+const timeOfId = (id: string): number => parseInt(id.replaceAll('-', '').slice(0, 12), 16);
+
+/** An id that a message may have by now, however old it is. */
+export function isIdUntilNow(id: string, now: Date): boolean {
+  const last = now.getTime() + MESSAGE_ID_MAX_FUTURE_MINUTES * MINUTE_MS;
+  return MESSAGE_ID.test(id) && timeOfId(id) <= last;
+}
+
 /**
  * Why a client's id is refused, or null: it is a lower-case version 7 uuid, and its time is from 24
  * hours before to 5 minutes after now, both bounds inclusive.
@@ -55,8 +64,7 @@ export function messageIdProblem(id: string, now: Date): MessageIdProblem | null
   if (!MESSAGE_ID.test(id)) {
     return 'invalid_format';
   }
-  // The first 48 bits are the Unix time in milliseconds.
-  const at = parseInt(id.replaceAll('-', '').slice(0, 12), 16);
+  const at = timeOfId(id);
   const nowMs = now.getTime();
   return at < nowMs - MESSAGE_ID_MAX_AGE_HOURS * HOUR_MS ||
     at > nowMs + MESSAGE_ID_MAX_FUTURE_MINUTES * MINUTE_MS

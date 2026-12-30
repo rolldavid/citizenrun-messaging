@@ -22,6 +22,7 @@ import { directWrites } from '../../store/direct-writes.ts';
 import { deviceLists, readDeviceList, readDevices } from '../devices.ts';
 import type { ProtectedHost, ProtectedNote, SignatureChecks } from '../host.ts';
 import { claimPackages, countPackages, keyPackages } from '../packages.ts';
+import { chatPoints } from '../people.ts';
 import { isInChat, readPeople, readQueue } from '../queues.ts';
 import type { Queue } from '../queues.ts';
 import {
@@ -49,6 +50,7 @@ const rulesOf = (host: ProtectedHost) => ({
   ...keyPackages(host),
   ...deviceSignIns(host),
   ...treePieces(host),
+  ...chatPoints(host),
   writes: protectedWrites(host),
 });
 
@@ -204,6 +206,16 @@ export class Desk implements OfficeOfTests {
     );
     if (!this.hasFrames) return;
     for (const { note } of told) {
+      if (note.t === 'chat_read' || note.t === 'chat_cleared') {
+        for (const { account, onFrame } of this.#sessions.values()) {
+          if (note.u !== account) continue;
+          onFrame(
+            note.t === 'chat_read'
+              ? { type: 'chat_read', chat: note.q, message: note.m, isOwn: note.o }
+              : { type: 'chat_cleared', chat: note.q, place: note.h },
+          );
+        }
+      }
       if (note.t !== 'chat_queue') continue;
       for (const { account, onFrame } of this.#sessions.values()) {
         if (note.u === null || note.u.includes(account)) {
@@ -262,7 +274,11 @@ export class Desk implements OfficeOfTests {
   async #queues(me: SessionOfTests): Promise<QueueAnswer[]> {
     const device = await this.#as(me, (_tx, one) => Promise.resolve(one));
     const at = { accountId: me.account, deviceId: device.id };
-    const { queues } = await readQueues(this.db, { ...at, after: null });
+    const { queues } = await readQueues(this.db, {
+      ...at,
+      after: null,
+      sees: testHost.store.visibleTo,
+    });
     return queues.map((queue) => ({
       ...queue,
       chat: queue.id,
@@ -488,6 +504,18 @@ export class Desk implements OfficeOfTests {
     'POST /chat-queues/fetched': async (me, { body }) => {
       await this.#as(me, (tx, { id }) => noteFetched(tx, { deviceId: id, queues: body.queues }));
       return null;
+    },
+    'POST /chat-queues/{id}/read': async (me, { id, body }) => {
+      const input = { queueId: id, accountId: me.account, message: body.message };
+      const read = await this.#as(me, (tx) =>
+        this.#rules.noteRead(tx, { ...input, now: this.#date() }),
+      );
+      return read.ok ? null : refuse(statusOf(read.code), read.code);
+    },
+    'POST /chat-queues/{id}/cleared': async (me, { id, body }) => {
+      const input = { queueId: id, accountId: me.account, place: body.place };
+      const cleared = await this.#as(me, (tx) => this.#rules.clearChat(tx, input));
+      return cleared.ok ? null : refuse(404, cleared.code);
     },
     'POST /chat-queues/{id}/removals': async (me, { id, body }) => {
       const tokenHash = kit().hashOf(bytesOf(body.token));

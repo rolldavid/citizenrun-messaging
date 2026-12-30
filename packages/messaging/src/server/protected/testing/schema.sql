@@ -100,6 +100,8 @@ create table chat_queues (
   period integer not null default 1,
   epoch bigint not null default 0,
   head_place bigint not null default 0,
+  -- The place of the newest text; 0 while there is none.
+  last_text bigint not null default 0,
   ended_place bigint not null default 0,
   -- The last change among the places that ended; 0 while there is none.
   ended_change bigint not null default 0,
@@ -163,6 +165,15 @@ create table chat_cursors (
   constraint chat_cursors_pkey primary key (queue_id, device_id),
   constraint chat_cursors_status_check check (status in ('active', 'out'))
 ) with (fillfactor = 80);
+create table chat_people (
+  queue_id uuid not null references chat_queues (id) on delete cascade,
+  account_id uuid not null references users (id) on delete cascade,
+  read_message uuid,
+  cleared_place bigint not null default 0,
+  constraint chat_people_pkey primary key (queue_id, account_id),
+  constraint chat_people_cleared_check check (cleared_place >= 0)
+);
+create index chat_people_account on chat_people (account_id);
 create index chat_cursors_device on chat_cursors (device_id, queue_id);
 create index chat_cursors_out on chat_cursors (queue_id, device_id) where status = 'out';
 create index chat_cursors_rejoin on chat_cursors (queue_id) where rejoin_package is not null;

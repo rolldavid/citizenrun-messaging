@@ -328,6 +328,11 @@ export class Office implements OfficeOfTests {
       fetched: chat.fetched.get(me.device()) ?? 0,
       invitedAt: chat.invitations.get(me.device())?.place ?? null,
       isRequest: chat.asked === me.account,
+      person: null,
+      read: null,
+      otherRead: null,
+      cleared: 0,
+      isCleared: false,
       lists: this.#versionOf(chat),
       rejoins: [],
     };
@@ -435,6 +440,7 @@ export class Office implements OfficeOfTests {
         people: [...chat.people.keys()].map((account) => ({
           account,
           role: 'member',
+          identity: this.#lists(account, 0, null).identity || null,
           listNumber: this.people.get(account)?.entries.length ?? null,
           devices: chat.members.filter((one) => one.account === account).map((one) => one.device),
           absent: this.devicesOf(account).filter((device) => !this.packages.has(device)),

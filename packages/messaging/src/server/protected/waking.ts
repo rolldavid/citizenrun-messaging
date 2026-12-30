@@ -37,7 +37,8 @@ export async function peopleToWake(
  */
 export async function sessionsToWake(db: Db | Tx, accountId: string): Promise<Uuid[]> {
   const a = sql`${accountId}::uuid`;
-  // index: chat_devices_account, chat_cursors_device, chat_queues_pkey, chat_envelopes_pkey
+  // index: chat_devices_account, chat_cursors_device, chat_queues_pkey, chat_envelopes_pkey,
+  // chat_people_pkey
   const rows = await db.execute<{ id: string }>(
     sql`select d.session_id as id from chat_devices d
         where d.account_id = ${a} and d.status = 'active' and d.session_id is not null
@@ -49,7 +50,9 @@ export async function sessionsToWake(db: Db | Tx, accountId: string): Promise<Uu
               and exists (select 1 from ${peopleOf(sql`q`)} p where p.account_id = ${a})
               and not ${mutedBy(a)}
               and exists (select 1 from chat_envelopes e
-                          where e.queue_id = q.id and e.place > k.fetched_place
+                          where e.queue_id = q.id and e.place > greatest(k.fetched_place,
+                                  (select mine.cleared_place from chat_people mine
+                                   where mine.queue_id = q.id and mine.account_id = ${a}))
                             and e.kind = 'text' and e.bytes is not null
                             and not e.place <@ k.skipped))
         order by d.created_at, d.id`,

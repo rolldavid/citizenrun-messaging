@@ -5,6 +5,7 @@ import type { Db, Tx } from '../store/database.ts';
 import { toDate } from '../store/params.ts';
 import type { PgInstant } from '../store/params.ts';
 import { idArray } from '../store/sql.ts';
+import type { ProtectedHost } from './host.ts';
 import { bytesOfHex, bytesParam, hexOf } from './bytes.ts';
 import { peopleOf } from './queues.ts';
 import type { Queue } from './queues.ts';
@@ -35,11 +36,23 @@ export type QueueOfDevice = Pick<
   invitedAt: number | null;
   /** Somebody asks, and this person has not answered. */
   isRequest: boolean;
+  /** In a chat of two: the other one. */
+  person: Uuid | null;
+  /** The newest message this person has read, and the other one, by their ids. */
+  read: Uuid | null;
+  otherRead: Uuid | null;
+  /** This person deleted the chat up to that place. */
+  cleared: number;
+  /** No text came since. */
+  isCleared: boolean;
   /** Devices that ask to be taken in again, for whoever makes the next change. */
   rejoins: (DeviceRef & { package: Uint8Array })[];
 };
 
-type Numbered = 'epoch' | 'head' | 'ended' | 'lists' | 'fetched';
+type Numbered = 'epoch' | 'head' | 'ended' | 'lists' | 'fetched' | 'cleared';
+
+/** SQL: whether somebody sees the account of an expression now; nobody sees a person they blocked. */
+type Sees = ProtectedHost['store']['visibleTo'];
 
 /**
  * The chats of an account as one of its devices finds them, by id. A request that this person declined
@@ -47,7 +60,7 @@ type Numbered = 'epoch' | 'head' | 'ended' | 'lists' | 'fetched';
  */
 export async function readQueues(
   db: Db | Tx,
-  input: { accountId: string; deviceId: string; after: Uuid | null },
+  input: { accountId: string; deviceId: string; after: Uuid | null; sees: Sees },
 ): Promise<{ queues: QueueOfDevice[]; next: Uuid | null }> {
   const { after } = input;
   const found = await readSome(db, input, sql`${after}::uuid is null or q.id > ${after}::uuid`);
@@ -58,7 +71,7 @@ export async function readQueues(
 /** One of them; null when it is not among them. */
 export async function readQueueOfDevice(
   db: Db | Tx,
-  input: { accountId: string; deviceId: string; queueId: string },
+  input: { accountId: string; deviceId: string; queueId: string; sees: Sees },
 ): Promise<QueueOfDevice | null> {
   const [found] = await readSome(db, input, sql`q.id = ${input.queueId}::uuid`);
   return found ?? null;
@@ -66,13 +79,13 @@ export async function readQueueOfDevice(
 
 async function readSome(
   db: Db | Tx,
-  input: { accountId: string; deviceId: string },
+  input: { accountId: string; deviceId: string; sees: Sees },
   which: SQL,
 ): Promise<QueueOfDevice[]> {
   const a = sql`${input.accountId}::uuid`;
   const d = sql`${input.deviceId}::uuid`;
   // index: chat_queues_account, conversations_user_a, conversations_user_b, room_members_user,
-  // chat_cursors_pkey, chat_welcomes_device
+  // chat_cursors_pkey, chat_welcomes_device, conversations_pkey, chat_people_pkey
   const rows = await db.execute<
     Omit<QueueOfDevice, Numbered | 'invitedAt' | 'rejoins'> &
       Record<Numbered, string> & { invitedAt: string | null }
@@ -96,9 +109,18 @@ async function readSome(
                (select max(w.place) from chat_welcomes w
                 where w.device_id = ${d} and w.queue_id = q.id) as "invitedAt",
                coalesce((select c.status = 'request' and c.requested_by <> ${a}
-                         from conversations c where c.id = q.conversation_id), false) as "isRequest"
+                         from conversations c where c.id = q.conversation_id), false) as "isRequest",
+               other.id as person, said.read_message as read, coalesce(said.cleared_place, 0) as cleared,
+               coalesce(said.cleared_place, 0) > 0 and q.last_text <= said.cleared_place as "isCleared",
+               case when other.is_seen then theirs.read_message end as "otherRead"
         from mine join chat_queues q on q.id = mine.id
         left join chat_cursors k on k.queue_id = q.id and k.device_id = ${d}
+        left join lateral (
+          select two.id, two.status = 'active' and ${input.sees(input.accountId, sql`two.id`)} as is_seen
+          from (select case when c.user_a = ${a} then c.user_b else c.user_a end as id, c.status
+                from conversations c where c.id = q.conversation_id) two) other on true
+        left join chat_people said on said.queue_id = q.id and said.account_id = ${a}
+        left join chat_people theirs on theirs.queue_id = q.id and theirs.account_id = other.id
         where ${which}
         order by q.id limit ${QUEUES_PAGE + 1}`,
     'objects',
@@ -114,6 +136,7 @@ async function readSome(
     ended: Number(row.ended),
     lists: Number(row.lists),
     fetched: Number(row.fetched),
+    cleared: Number(row.cleared),
     invitedAt: row.invitedAt === null ? null : Number(row.invitedAt),
     rejoins: asking.get(row.id) ?? [],
   }));
@@ -197,9 +220,14 @@ export async function readEnvelopes(
     endedChange: string;
     /** Texts from the time of a suspension. Their places are named, and nothing else of them. */
     skipped: string;
+    /** The person deleted the chat up to here. Of texts before it, too, the places alone are named. */
+    cleared: string;
   }>(
     sql`select q.id as chat, q.head_place as head, q.ended_place as ended,
-               q.ended_change as "endedChange", k.skipped::text as skipped
+               q.ended_change as "endedChange", k.skipped::text as skipped,
+               coalesce((select said.cleared_place from chat_people said
+                         where said.queue_id = q.id and said.account_id = ${input.accountId}::uuid),
+                        0) as cleared
         from ${readable(input, [...asked.keys()])}`,
     'objects',
   );
@@ -234,7 +262,8 @@ export async function readEnvelopes(
                  case when kept.is_given then e.message_id end as message,
                  case when kept.is_given then e.bytes end as bytes, e.created_at as "createdAt"
           from chat_envelopes e
-          cross join lateral (select e.kind <> 'text' or not e.place <@ ${state.skipped}::int8multirange
+          cross join lateral (select e.kind <> 'text' or (e.place > ${state.cleared}
+                                and not e.place <@ ${state.skipped}::int8multirange)
                                 as is_given) kept
           join sized on sized.place = e.place and sized.before < ${left}
           where e.queue_id = ${chat}::uuid order by e.place`,

@@ -341,7 +341,8 @@ export function protectedWrites(
     await useFiles(tx, files);
     // index: chat_queues_pkey, chat_cursors_pkey
     await tx.execute<never>(
-      sql`update chat_queues set head_place = ${place} where id = ${queue.id}::uuid`,
+      sql`update chat_queues set head_place = ${place}, last_text = ${place}
+          where id = ${queue.id}::uuid`,
     );
     await tx.execute<never>(
       sql`update chat_cursors set send_number = ${text.sendNumber}

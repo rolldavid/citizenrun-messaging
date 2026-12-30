@@ -278,7 +278,11 @@ export class App {
   async sync(): Promise<Opened['item'][]> {
     const { core } = this.me;
     const items: Opened['item'][] = [];
-    const { queues } = await readQueues(this.db, { ...this.at(), after: null });
+    const { queues } = await readQueues(this.db, {
+      ...this.at(),
+      after: null,
+      sees: host.store.visibleTo,
+    });
     for (const { id: chat, invitedAt, isRequest } of queues) {
       if (invitedAt !== null) {
         const join = await this.join(chat, invitedAt);

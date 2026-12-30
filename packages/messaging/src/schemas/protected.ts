@@ -273,6 +273,11 @@ export const ProtectedQueueSchema = named(
     fetched: count,
     invitedAt: place.nullable(),
     isRequest: z.boolean(),
+    person: id.nullable(),
+    read: id.nullable(),
+    otherRead: id.nullable(),
+    cleared: count,
+    isCleared: z.boolean(),
     lists: count,
     rejoins: z.array(z.object({ ...deviceRef, package: answered })),
   }),
@@ -302,6 +307,7 @@ export const ProtectedPeopleSchema = named(
         z.object({
           account: id,
           role: z.enum(['owner', 'admin', 'member', 'invited']),
+          identity: hash.nullable(),
           listNumber: count.nullable(),
           devices: z.array(id),
           absent: z.array(id),
@@ -381,6 +387,7 @@ export const ProtectedInvitationSchema = named(
   }),
 );
 export const ProtectedPlaceBodySchema = named('ProtectedPlaceBody', z.strictObject({ place }));
+export const ProtectedReadBodySchema = named('ProtectedReadBody', z.strictObject({ message: id }));
 export const ProtectedRejoinBodySchema = named(
   'ProtectedRejoinBody',
   z.strictObject({ package: some(PROTECTED_BYTES_MAX.package) }),
@@ -397,5 +404,12 @@ export const ProtectedFrameSchema = named(
     z.object({ type: z.literal('chat_queue'), chat: id, head: count }),
     z.object({ type: z.literal('chat_devices') }),
     z.object({ type: z.literal('chat_out'), chat: id }),
+    z.object({
+      type: z.literal('chat_read'),
+      chat: id,
+      message: id,
+      isOwn: z.boolean(),
+    }),
+    z.object({ type: z.literal('chat_cleared'), chat: id, place: count }),
   ]),
 );

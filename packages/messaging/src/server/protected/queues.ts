@@ -274,6 +274,8 @@ export async function emitQueue(
 export type PersonInChat = {
   account: Uuid;
   role: 'owner' | 'admin' | 'member';
+  /** Whose list it is; null while there is none. */
+  identity: string | null;
   /** The newest entry of this person's list; null while there is none. */
   listNumber: number | null;
   /** In the group by this book. */
@@ -301,7 +303,8 @@ export async function readPeople(
   // index: chat_queues_pkey, room_members_room, users_pkey, chat_identities_current,
   // chat_devices_account, chat_cursors_pkey, chat_key_packages_next
   const people = await db.execute<PersonInChat>(
-    sql`select p.id as account, p.role, i.list_number as "listNumber", p.is_closed as "isClosed",
+    sql`select p.id as account, p.role, encode(i.identity, 'hex') as identity,
+               i.list_number as "listNumber", p.is_closed as "isClosed",
                array(select k.device_id::text from chat_devices d
                      join chat_cursors k on k.device_id = d.id and k.queue_id = p.queue_id
                      where d.account_id = p.id and k.status = 'active'

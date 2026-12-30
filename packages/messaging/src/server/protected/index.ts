@@ -7,6 +7,7 @@ export * from './ending.ts';
 export * from './host.ts';
 export * from './packages.ts';
 export * from './pairings.ts';
+export * from './people.ts';
 export * from './queues.ts';
 export * from './read.ts';
 export * from './tables.ts';

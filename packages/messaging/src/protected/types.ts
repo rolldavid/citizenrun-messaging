@@ -1255,6 +1255,16 @@ export type QueueAnswer = {
   /** A welcome waits for this device at that place. */
   invitedAt: number | null;
   isRequest: boolean;
+  /** In a chat of two: the other one, also while this device is not in it yet. */
+  person: Uuid | null;
+  /** In a chat of two: the newest message this person has read, by its id. */
+  read: Uuid | null;
+  /** That of the other one. Null in a request, and while one of them has blocked the other. */
+  otherRead: Uuid | null;
+  /** This person deleted the chat up to that place: the devices erase what they hold of it. 0: never. */
+  cleared: number;
+  /** No text came since, so it stands in no list. */
+  isCleared: boolean;
   /** A hint when to ask for the people and their lists. What binds is the core's own check. */
   lists: number;
   /** Devices that ask to be taken in again, for whoever makes the next change. */
@@ -1354,6 +1364,8 @@ export type ProtectedRoutes = {
       people: readonly {
         account: Uuid;
         role: Role;
+        /** Whose list it is: with another one it began anew. Null while there is none. */
+        identity: Hash | null;
         listNumber: number | null;
         /** In the group by the server's book. */
         devices: readonly Uuid[];
@@ -1407,6 +1419,13 @@ export type ProtectedRoutes = {
     body: { queues: readonly { chat: Uuid; place: number }[] };
     answer: null;
   };
+  /** A chat of two. The id of a message of the other one; it only ever moves on. */
+  'POST /chat-queues/{id}/read': { body: { message: Uuid }; answer: null };
+  /**
+   * Deletes a chat of two for this person: `place` is the last one that was on the screen. A request
+   * that waits for this person is declined with it.
+   */
+  'POST /chat-queues/{id}/cleared': { body: { place: number }; answer: null };
   'POST /chat-queues/{id}/periods': {
     body: StartBody;
     answer: QueueAnswer;
@@ -1465,4 +1484,8 @@ export type ProtectedFrame =
   | { type: 'chat_queue'; chat: Uuid; head: number }
   /** The own list, a pairing or a new identity changed. */
   | { type: 'chat_devices' }
-  | { type: 'chat_out'; chat: Uuid };
+  | { type: 'chat_out'; chat: Uuid }
+  /** Somebody has read up to a message: this person on another device, or the other one. */
+  | { type: 'chat_read'; chat: Uuid; message: Uuid; isOwn: boolean }
+  /** This person deleted the chat up to that place, on another device. */
+  | { type: 'chat_cleared'; chat: Uuid; place: number };
