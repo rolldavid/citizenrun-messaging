@@ -1,0 +1,9 @@
+# Built by the scripts in ../phone.
+ios/ProtectedCoreRust.xcframework/
+android/src/main/jniLibs/
+android/build/
+# Made for the application that tries the module.
+check/ios/
+check/android/
+check/.expo/
+check/emulator.log

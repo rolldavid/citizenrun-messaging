@@ -1,0 +1,9 @@
+{
+  "expo": {
+    "name": "ProtectedCoreCheck",
+    "slug": "protected-core-check",
+    "version": "0.0.0",
+    "ios": { "bundleIdentifier": "org.example.protectedcorecheck" },
+    "android": { "package": "org.example.protectedcorecheck" }
+  }
+}

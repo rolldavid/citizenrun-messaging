@@ -1,0 +1,17 @@
+{
+  "name": "protected-core-check",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "main": "index.js",
+  "dependencies": {
+    "expo": "58.1.4",
+    "react": "19.3.0",
+    "react-native": "0.88.2"
+  },
+  "expo": {
+    "autolinking": {
+      "nativeModulesDir": "../.."
+    }
+  }
+}

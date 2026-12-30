@@ -1115,10 +1115,10 @@ export class Engine {
           await this.#core.chats.absent(chat, [...absent, ...missing], now),
         );
         move.changeChat(chat, { status });
-        if (add.length === 0 && remove.length === 0) return;
+        if (add.length + remove.length + (needed?.roster.length ?? 0) === 0) return;
       }
       const { prepared } = move.took(
-        await this.#core.chats.change({ chat, add, remove, roster: [], now }),
+        await this.#core.chats.change({ chat, add, remove, roster: needed?.roster ?? [], now }),
       );
       const lists = move.chat(chat)?.lists ?? 0;
       move.changeChat(chat, { pending: { way: 'change', prepared, lists } });

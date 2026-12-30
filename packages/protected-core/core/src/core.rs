@@ -126,6 +126,8 @@ pub enum OwnLog {
 pub struct Contact {
     pub record: ContactRecord,
     pub list: List,
+    /// As `former` of the record: the list, and whether two were shown.
+    pub former: Vec<(List, bool)>,
 }
 
 /// The lists a device goes by: its own and those of its contacts.
@@ -143,6 +145,11 @@ impl Lists for Known {
             .get(account)
             .filter(|c| !c.record.fraud)
             .map(|c| &c.list)
+    }
+    fn former(&self, account: &Id, identity: &Hash) -> Option<(&List, bool)> {
+        let former = &self.contacts.get(account)?.former;
+        let found = former.iter().find(|(list, _)| list.identity == *identity);
+        found.map(|(list, fraud)| (list, *fraud))
     }
 }
 
@@ -205,7 +212,19 @@ impl Core {
                 let record: ContactRecord = sealer.open_json(&crypto, key, value)?;
                 let list =
                     List::kept(&crypto, id, &record.entries).map_err(|_| Error::StateDamaged)?;
-                contacts.insert(id, Contact { record, list });
+                let former = record.former.iter().map(|before| {
+                    let list = List::kept(&crypto, id, &before.entries);
+                    Ok((list.map_err(|_| Error::StateDamaged)?, before.fraud))
+                });
+                let former = former.collect::<Result<_>>()?;
+                contacts.insert(
+                    id,
+                    Contact {
+                        record,
+                        list,
+                        former,
+                    },
+                );
             } else {
                 return Err(Error::StateDamaged);
             }
@@ -739,7 +758,22 @@ impl Core {
         if account == self.known.account {
             return self.learn_own(list, kept, news, changed, now);
         }
-        let old = self.known.contacts.remove(&account).map(|c| c.record);
+        let (mut lists, mut former) = (Vec::new(), Vec::new());
+        let old = self.known.contacts.remove(&account).map(|contact| {
+            lists = contact.former;
+            former = contact.record.former.clone();
+            if changed {
+                lists.push((contact.list, contact.record.fraud));
+                former.push(FormerRecord {
+                    entries: contact.record.entries.clone(),
+                    fraud: contact.record.fraud,
+                });
+            }
+            contact.record
+        });
+        let too_many = former.len().saturating_sub(FORMER_LISTS);
+        lists.drain(..too_many);
+        former.drain(..too_many);
         let record = ContactRecord {
             entries: kept,
             first_seen: old
@@ -753,10 +787,16 @@ impl Core {
             },
             compared: old.as_ref().and_then(|o| o.compared),
             fraud: fraud || old.as_ref().is_some_and(|o| o.fraud && !changed),
+            former,
         };
-        self.known
-            .contacts
-            .insert(account, Contact { record, list });
+        self.known.contacts.insert(
+            account,
+            Contact {
+                record,
+                list,
+                former: lists,
+            },
+        );
         self.save_contact(&account)?;
         self.save_device()?;
         Ok(Learned {

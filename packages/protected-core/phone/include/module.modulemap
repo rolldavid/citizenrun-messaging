@@ -1,0 +1,4 @@
+module ProtectedCoreRust {
+  header "protected_core.h"
+  export *
+}

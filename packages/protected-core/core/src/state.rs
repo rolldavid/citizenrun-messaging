@@ -83,6 +83,14 @@ pub struct ContactRecord {
     pub identity_changed_at: Option<u64>,
     pub compared: Option<Compared>,
     pub fraud: bool,
+    /// Lists of identities this person had before, the newest last.
+    #[serde(default)]
+    pub former: Vec<FormerRecord>,
+}
+#[derive(Serialize, Deserialize, Clone)]
+pub struct FormerRecord {
+    pub entries: Vec<Raw>,
+    pub fraud: bool,
 }
 #[derive(Serialize, Deserialize, Clone, Copy)]
 pub struct Compared {

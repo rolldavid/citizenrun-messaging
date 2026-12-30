@@ -4,3 +4,5 @@ export { openBy } from './by-call.ts';
 export type { CoreDoor } from './by-call.ts';
 export { connect, startWorker } from './in-worker.ts';
 export type { CoreWorker } from './in-worker.ts';
+export { phoneCore } from './in-native.ts';
+export type { NativeCore } from './in-native.ts';

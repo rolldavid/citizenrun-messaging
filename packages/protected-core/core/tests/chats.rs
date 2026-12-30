@@ -651,3 +651,50 @@ fn random_bytes_are_refused_everywhere() {
         assert!(protected_core::binding::Roster::read(&bytes).is_err());
     }
 }
+
+#[test]
+fn a_new_identity_takes_the_place_of_the_lost_device() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    // The last text of the lost phone is on its way when Ann hears of the new identity.
+    queue.text(&ben.seal(1, "on the train").unwrap());
+    let mut again = Phone::new(BEN);
+    ann.learn(&again);
+    ann = ann.again();
+    assert_eq!(bodies(&ann.read(&queue)), ["on the train"]);
+
+    // Ann writes nothing before the lost phone is out and the new one in.
+    let status = ann.core.chat_status(&CHAT.0, now()).unwrap();
+    let needed = status.needed.unwrap();
+    assert_eq!(needed.remove[0].device.0, ben.core.name().device);
+    assert_eq!(needed.add[0].device.0, again.core.name().device);
+    assert_eq!(ann.seal(2, "are you back").err(), Some(Error::Held));
+    let change = ann.core.chat_change(ChangeInput {
+        chat: CHAT,
+        add: vec![again.package()],
+        remove: needed.remove,
+        roster: vec![],
+        now: now(),
+    });
+    let change = change.unwrap();
+    ann.keep();
+    queue.change(&change);
+    ann.read(&queue);
+
+    again.learn(&ann);
+    let prepared = PreparedStart {
+        chat: CHAT,
+        period: 1,
+        place: 0,
+        epoch: 0,
+        invitation: change.invitation,
+    };
+    let mut join = join_input(&prepared, Uid(again.core.name().device));
+    join.place = 3;
+    again.core.chat_join(join).unwrap();
+    queue.text(&ann.seal(3, "are you back").unwrap());
+    again.keep();
+    assert_eq!(bodies(&again.read(&queue)), ["are you back"]);
+    // The lost phone hears of it as well, and is out.
+    ben.learn(&again);
+    assert_eq!(bodies(&ben.read(&queue))[1], "out");
+}
