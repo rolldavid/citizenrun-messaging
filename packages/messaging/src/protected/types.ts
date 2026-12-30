@@ -1349,6 +1349,11 @@ export type DeviceListAnswer = {
   entries: readonly Base64Url[];
   proof: LogProofAnswer | null;
   handleProof: LogProofAnswer | null;
+  /**
+   * Which handle `handleProof` is for: the one the account had when it was read, in lower case. There only
+   * beside such a proof. One that a device shows and that differs is out of date, and no lie.
+   */
+  provenHandle?: string | undefined;
 };
 export type SignedLogStateAnswer = Omit<SignedLogState, 'signature'> & { signature: Base64Url };
 export type LogProofAnswer = SignedLogStateAnswer & { type: LogProof['type']; bytes: Base64Url };

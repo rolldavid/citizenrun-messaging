@@ -115,6 +115,7 @@ const deviceList = {
   entries: z.array(answered),
   proof: LogProofSchema.nullable(),
   handleProof: LogProofSchema.nullable(),
+  provenHandle: z.string().optional(),
 };
 export const ProtectedDeviceListSchema = named('ProtectedDeviceList', z.object(deviceList));
 
