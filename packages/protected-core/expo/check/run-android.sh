@@ -154,13 +154,34 @@ tend() {
   esac
 }
 
-"$adb" root
-sleep 3
-"$adb" wait-for-device
+as_root() {
+  "$adb" root
+  sleep 3
+  "$adb" wait-for-device
+  booted=$(boot)
+}
+boot() { "$adb" shell cat /proc/sys/kernel/random/boot_id; }
+
+# On a busy machine adb loses the emulator now and then. That says nothing about the application, a system
+# that has begun anew does.
+reach() {
+  [ "$("$adb" get-state 2> /dev/null || true)" != device ] || return 0
+  echo "round $1, adb has lost the emulator"
+  timeout 120 "$adb" wait-for-device || return 1
+  if [ "$(boot)" = "$booted" ]; then
+    echo "round $1, it is back, and Android ran on"
+  else
+    echo "round $1, it is back, and Android has begun anew"
+    as_root
+  fi
+}
+
+as_root
 failed=0
 halted=
 round=1
 while [ "$round" -le "${ROUNDS:-4}" ]; do
+  reach "$round"
   "$adb" shell am force-stop $app
   "$adb" shell pm clear $app > /dev/null
   "$adb" logcat -c
@@ -170,14 +191,15 @@ while [ "$round" -le "${ROUNDS:-4}" ]; do
   looked=
   while [ -z "$result" ] && [ $(($(date +%s) - started)) -lt 200 ]; do
     sleep 1
+    reach "$round" || break
     result=$("$adb" logcat -d | grep -o 'protected-core-check: .*' | head -1 || true)
-    [ -n "$result" ] || tend "$round"
+    [ -n "$result" ] || tend "$round" || echo "round $round, the last step was not done"
     if [ -z "$result" ] && [ -z "$looked" ] && [ $(($(date +%s) - started)) -ge 100 ]; then
       look "$round" 100
       looked=yes
     fi
   done
-  [ -z "$halted" ] || keystore CONT ''
+  [ -z "$halted" ] || keystore CONT '' || true
   echo "ROUND $round: ${result:-no result} (after $(($(date +%s) - started)) seconds)"
   "$adb" logcat -d | grep -o 'protected-core-s.*' || true
   case $result in
