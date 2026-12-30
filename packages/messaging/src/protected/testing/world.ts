@@ -160,11 +160,11 @@ export class Device {
       {
         openCore: world.openCore,
         store,
-        post: httpPost({
-          ...office,
-          device: () => this.engine.core.device,
-          request: (request) => mortal(() => office.request(request)),
-        }),
+        openPost: (device) =>
+          httpPost(
+            { ...office, request: (request) => mortal(() => office.request(request)) },
+            device,
+          ),
         now: () => world.office.now,
         later: (seconds, work) =>
           world.later(seconds, () => {

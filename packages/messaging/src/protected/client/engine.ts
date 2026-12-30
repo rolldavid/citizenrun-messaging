@@ -29,7 +29,8 @@ import { coreSealer, sealedStore } from './store-sealed.ts';
 export type EngineHost = {
   openCore: OpenCore;
   store: DeviceStore;
-  post: Post;
+  /** The way to the server, for the device the core names. */
+  openPost: (device: () => DeviceRef) => Post;
   now: () => UnixSeconds;
   /** Calls once after so many seconds; the answer takes it back. */
   later: (seconds: number, work: () => void) => () => void;
@@ -119,7 +120,8 @@ export class Engine {
     kept: Kept,
     onNews: (news: EngineNews) => void,
   ) {
-    const { post, now } = host;
+    const { now } = host;
+    const post = host.openPost(() => core.device);
     this.#host = host;
     this.#core = core;
     this.#kept = kept;

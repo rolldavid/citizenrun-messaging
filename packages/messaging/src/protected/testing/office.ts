@@ -113,7 +113,7 @@ export class Office {
     account: Uuid,
     device: () => Uuid,
     onFrame: (frame: ProtectedFrame) => void = () => undefined,
-  ): Omit<HttpPostHost, 'device'> {
+  ): HttpPostHost {
     const me: Session = { account, device, onFrame };
     this.#sessions.add(me);
     return {

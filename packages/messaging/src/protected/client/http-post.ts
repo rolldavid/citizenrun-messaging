@@ -45,8 +45,6 @@ export type HttpPostHost = {
   download: (url: string) => Promise<Uint8Array>;
   /** The application's own way to accept a request. */
   accept: (conversation: Uuid | null, chat: Uuid) => Promise<void>;
-  /** This device, as the core names it. */
-  device: () => DeviceRef;
   now: () => UnixSeconds;
 };
 
@@ -106,7 +104,7 @@ const textOf = (text: OutgoingText): TextBody => ({
 });
 
 /** The way over the routes of `ProtectedRoutes`. */
-export function httpPost(host: HttpPostHost): Post {
+export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post {
   const send = async <R extends ProtectedRoute>(
     route: R,
     input: {
@@ -310,7 +308,7 @@ export function httpPost(host: HttpPostHost): Post {
     },
     async tie(prove) {
       const { value, session } = await send('POST /chat-devices/proofs', { body: null });
-      const { account, device } = host.device();
+      const { account, device } = thisDevice();
       const { signature } = await prove({ value: bytesOf(value), account, session });
       const body = { device, value, signature: toBase64Url(signature) };
       await send('POST /chat-devices/proofs/answer', { body });

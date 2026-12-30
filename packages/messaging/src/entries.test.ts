@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import * as client from './client/index.ts';
 import * as hooks from './client/react/index.ts';
 import * as messages from './messages/index.ts';
+import * as protectedClient from './protected/client/index.ts';
 import * as protectedChats from './protected/index.ts';
 import * as rooms from './rooms/index.ts';
 import * as schemas from './schemas/index.ts';
@@ -101,12 +102,19 @@ describe('the entries', () => {
     }
   });
 
+  it('the engine of protected chats loads no library and nothing of a server', () => {
+    const files = [...loaded('./protected/client/index.ts')];
+    expect(files).toContain('./protected/client/engine.ts');
+    expect(files.filter((name) => !name.startsWith('./protected/'))).toEqual([]);
+  });
+
   it('no name means two things', () => {
     const all = [
       client,
       hooks,
       messages,
       protectedChats,
+      protectedClient,
       rooms,
       schemas,
       server,

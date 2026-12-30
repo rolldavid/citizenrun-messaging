@@ -26,6 +26,10 @@
       "types": "./dist/protected/index.d.ts",
       "default": "./dist/protected/index.js"
     },
+    "./protected/client": {
+      "types": "./dist/protected/client/index.d.ts",
+      "default": "./dist/protected/client/index.js"
+    },
     "./rooms": {
       "types": "./dist/rooms/index.d.ts",
       "default": "./dist/rooms/index.js"

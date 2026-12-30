@@ -13,6 +13,8 @@ Messages are not end-to-end encrypted. That is being built and is in no release;
 | `@citizenrun/messaging/schemas/dm-policy` | who may write to a person, apart from the rest                                            |
 | `@citizenrun/messaging/client`            | what an app shows of its chats: the part of a room it holds, the list, what is on its way |
 | `@citizenrun/messaging/client/react`      | the same as hooks; needs `react` and `@tanstack/react-query`                              |
+| `@citizenrun/messaging/protected`         | the interface of protected chats: shapes, limits and names                                |
+| `@citizenrun/messaging/protected/client`  | the protected chats of one device: keeping, reading, sending; needs a core                |
 | `@citizenrun/messaging/server`            | what only a server needs                                                                  |
 | `@citizenrun/messaging/server/rules`      | what a server decides out of facts it has read, and turns at its database                 |
 | `@citizenrun/messaging/server/ids`        | ids of rooms; needs Node                                                                  |
@@ -56,3 +58,29 @@ Only `text.ts` and `direct-text.ts` read or write what people wrote: the text of
 Reports and holds are the application's. It says in `Host.keeps`, as conditions of SQL, what they still need. Before a removed text is cleared that is asked again under the row of its room or conversation, which the copy for a report holds too: the application stores a report and its copy in one transaction.
 
 Licensed under the Apache License 2.0.
+
+## Protected chats on a device
+
+`protected/client` is the part between the core, which holds the keys, and the screens. It is not finished: two people can write texts to each other; files, more than one device, groups and the archive are missing.
+
+```ts
+const engine = await Engine.open(
+  {
+    openCore,
+    store,
+    openPost: (device) => httpPost(connection, device),
+    now,
+    later,
+    newId,
+    onUnforeseen,
+  },
+  { account, deviceClass: 'ios', keep: 'trusted', onNews },
+);
+await engine.sync();
+```
+
+- **One engine for an account and a device.** Two of them use a key twice. In a browser `oneOfMany` lets one page run it and the others ask that page.
+- **Where rows lie.** `sqliteStore` for a phone, in a file outside every backup; the core seals each row. `indexedDbStore` for a browser the person trusts, sealed by the browser. `memoryStore` for a session alone. Ids, places and times stay readable; no word of a text does.
+- **What was stored is sent.** `send` is answered once the text is on the device. From then on it goes by itself, once, also after the application was closed.
+- **Frames are hints.** `heard` makes the engine look; what counts is what it reads in the order of the chat.
+- `onUnforeseen` gets errors whose words may hold what a person wrote. They belong in no log.
