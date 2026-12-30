@@ -127,6 +127,10 @@ export function problemsOfPackage(
     }
     const text = content.toString('utf8');
     problems.push(...privateIn(name, text));
+    // The core of tests protects nothing. Neither it nor a name of its folder is ever in a release.
+    if (/(?:^|\/)testing\//.test(name) || /FAKE CORE|\/testing\//.test(text)) {
+      problems.push(`${name} holds a part of the tests`);
+    }
     if (name !== 'LICENSE') {
       problems.push(...found(FOREIGN, name, text));
     }

@@ -97,6 +97,12 @@ describe('a built package', () => {
     expect(check('dist/a.js', text)).not.toEqual([]);
   });
 
+  it('never holds the core that protects nothing', () => {
+    expect(check('dist/protected/testing/fake-core.js', '')).toHaveLength(1);
+    expect(check('dist/a.js', "import { x } from './testing/x.js';")).toHaveLength(1);
+    expect(check('dist/a.js', "const MARK = 'FAKE CORE, NOT PROTECTED';")).toHaveLength(1);
+  });
+
   it('is no place for data', () => {
     expect(check('dist/a.js', 'x'.repeat(200_001))).toHaveLength(1);
   });
