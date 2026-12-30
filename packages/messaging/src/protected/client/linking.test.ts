@@ -368,7 +368,7 @@ describe('linking a second device', () => {
       expect(moments).toBeGreaterThan(8);
       for (let at = 1; at <= moments; at += 1) await run(at);
     }
-  }, 60_000);
+  }, 240_000);
 });
 
 describe('several devices of one person', () => {

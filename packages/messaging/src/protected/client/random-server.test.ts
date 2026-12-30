@@ -162,7 +162,7 @@ const TROUBLES = [
 /** How many runs ended with somebody who had to press "Send again". */
 let pressed = 0;
 
-async function run(seed: number): Promise<void> {
+async function run(seed: number, story: string[]): Promise<void> {
   const random = randomFrom(seed);
   const isTrue = seed % 3 === 0;
   const world = new World();
@@ -294,44 +294,44 @@ async function run(seed: number): Promise<void> {
     }
   };
 
-  const LIES: (() => void)[] = [
-    () => (lies.envelopes = random.of(Object.keys(ENVELOPES))),
-    () => (lies.envelopes = random.of(Object.keys(ENVELOPES))),
-    () => (lies.queues = random.of(Object.keys(QUEUES))),
-    () => (lies.place = random(7) - 3),
-    () => (lies.faults = random.of([5, 20, 60, 100])),
-    () => (lies.to = random.of([null, ann.account, ben.account])),
-    () => {
+  const LIES: Record<string, () => void> = {
+    'changes envelopes': () => (lies.envelopes = random.of(Object.keys(ENVELOPES))),
+    'changes envelopes again': () => (lies.envelopes = random.of(Object.keys(ENVELOPES))),
+    'changes the list of chats': () => (lies.queues = random.of(Object.keys(QUEUES))),
+    'tells another place': () => (lies.place = random(7) - 3),
+    'has faults': () => (lies.faults = random.of([5, 20, 60, 100])),
+    'lies to one of them': () => (lies.to = random.of([null, ann.account, ben.account])),
+    'loses a chat': () => {
       const [entry] = [...office.chats].filter(([, { kind }]) => kind === 'dm').slice(random(2));
       if (entry === undefined) return;
       office.chats.delete(entry[0]);
       if (random(2) === 0) forgotten.push(entry);
     },
-    () => {
+    'has a lost chat again': () => {
       const again = forgotten.pop();
       if (again !== undefined && !office.chats.has(again[0])) office.chats.set(...again);
     },
-    () => {
+    'names a device of its own': () => {
       const { account } = random.of(both);
       name(account, [random.of(falseLists.get(account) ?? [''])]);
     },
-    () => {
+    'names an own device under another key': () => {
       // Its own id under another key, for both of them alike.
       const at = random(2);
       const { account } = random.of(both);
       const of = both[at] ?? ann;
       name(account, [falseLists.get(of.account)?.[1 + at] ?? '']);
     },
-    () => {
+    'gives the list of the other one': () => {
       // The list of the one under the name of the other.
       const { account } = random.of(both);
       const [theirs] = both.filter((who) => who.account !== account);
       name(account, truth.get(theirs?.account ?? account) ?? []);
     },
-    () => (lies.packages = random.of(Object.keys(PACKAGES))),
-    () => (lies.invitation = true),
-    honest,
-  ];
+    'gives other keys': () => (lies.packages = random.of(Object.keys(PACKAGES))),
+    'gives another invitation': () => (lies.invitation = true),
+    'is honest': honest,
+  };
   /** Time goes by while it is done: some of it waits for an answer that never comes. */
   const meanwhile = async (work: Promise<unknown>): Promise<void> => {
     const now = { isDone: false };
@@ -356,25 +356,25 @@ async function run(seed: number): Promise<void> {
         full.has(who) ? Promise.reject(new StoreError('full')) : disk.write(changes),
     };
   }
-  const BAD: (() => void)[] = [
-    () => (lies.faults = random.of([5, 20, 60, 100])),
-    () => (lies.faults = 0),
-    () => {
+  const BAD: Record<string, () => void> = {
+    'has faults': () => (lies.faults = random.of([5, 20, 60, 100])),
+    'has none': () => (lies.faults = 0),
+    'has a full disk, or none': () => {
       if (random(2) === 0) full.clear();
       else full.add(random.of(both));
     },
     // The page ends anywhere in what it does next.
-    () => {
+    'ends a page': () => {
       const who = random.of(both);
       who.diesAt = who.moments + 1 + random(40);
     },
-    () => {
+    'loses the chat': () => {
       const [entry] = [...office.chats].filter(([, { kind }]) => kind === 'dm');
       if (entry === undefined || !isKnown()) return;
       office.chats.delete(entry[0]);
       forgotten.push(entry);
     },
-    () => {
+    'has the lost chat again': () => {
       const again = forgotten.pop();
       if (again === undefined || office.chats.has(again[0])) return;
       for (const [chat, { kind, people }] of office.chats) {
@@ -383,29 +383,30 @@ async function run(seed: number): Promise<void> {
       }
       office.chats.set(...again);
     },
-  ];
+  };
   /** A server loses what it has, and nobody loses more than that: both had read all of it. */
   const isKnown = (): boolean =>
     both.every((who) => [...who.engine.kept.chats.values()].some((one) => one.isAccepted));
-  const DOES: (() => Promise<unknown>)[] = [
-    () => write(random.of(both)),
-    () => write(random.of(both)),
-    () => random.of(both).engine.look(),
-    async () => {
+  const DOES: Record<string, () => Promise<unknown>> = {
+    'one writes': () => write(random.of(both)),
+    'one writes again': () => write(random.of(both)),
+    'one looks': () => random.of(both).engine.look(),
+    'both read and accept': async () => {
       for (const who of both) {
         await who.engine.sync();
         await world.settled();
         await accept(who);
       }
     },
-    () => openAgain(random.of(both)),
-    async () => {
+    'one opens the page again': () => openAgain(random.of(both)),
+    'a stranger writes': async () => {
       const eve = await world.device(`eve${String(strangers.length)}`);
       strangers.push(eve);
       await eve.write(await eve.engine.begin(random.of(both).account), 'buy this');
     },
-    () => Promise.resolve((office.hasFrames = random(2) === 0)),
-  ];
+    'the server says what is new, or not': () =>
+      Promise.resolve((office.hasFrames = random(2) === 0)),
+  };
 
   // Half of them know each other before.
   if (random(2) === 0) {
@@ -418,11 +419,16 @@ async function run(seed: number): Promise<void> {
   const warnings = new Map(both.map((who) => [who, 0]));
   const steps = 6 + random(12);
   for (let step = 0; step < steps; step += 1) {
-    if (random(2) === 0) random.of(isTrue ? BAD : LIES)();
+    const lie = random(2) === 0 ? random.of(Object.keys(isTrue ? BAD : LIES)) : null;
+    if (lie !== null) (isTrue ? BAD : LIES)[lie]?.();
     if (isTrue) {
       for (const who of both) if (who.isOver) await openAgain(who);
     }
-    const done = random.of(DOES)();
+    const deed = random.of(Object.keys(DOES));
+    story.push(
+      `${String(step)}: ${lie === null ? '' : `the server ${lie}, `}${deed} ${JSON.stringify(lies)}`,
+    );
+    const done = DOES[deed]?.() ?? Promise.resolve();
     if (isTrue) {
       // It may wait for an answer that never comes, or end with its page.
       void done.catch(() => undefined);
@@ -562,7 +568,11 @@ describe('a server that lies at random, and is honest again', () => {
   it.each(Array.from({ length: COUNT }, (_, at) => FROM + at))(
     'keeps every rule: seed %s',
     async (seed) => {
-      await run(seed);
+      const story: string[] = [];
+      await run(seed, story).catch((error: unknown) => {
+        console.info([`seed ${String(seed)}`, ...story].join('\n'));
+        throw error;
+      });
     },
     20_000,
   );
