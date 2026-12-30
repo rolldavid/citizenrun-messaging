@@ -163,7 +163,7 @@ export class App {
       epoch: prepared.epoch,
       previousPlace: null,
       invitation: await this.invitation(prepared.invitation),
-      roster: null,
+      roster: prepared.roster,
       text: body === null ? null : await this.seal(chat, body),
     };
     const device = await deviceOf(this.db, this.me);

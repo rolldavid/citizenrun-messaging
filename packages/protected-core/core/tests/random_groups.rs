@@ -98,6 +98,8 @@ enum Stand {
     Broken,
     Out,
 }
+/// Since when somebody is in a group, under which identity and as what.
+type People = BTreeMap<Uid, (u32, Option<Vec<u8>>, Role)>;
 /// What the book says of one device.
 #[derive(Clone, Default)]
 struct Book {
@@ -115,6 +117,10 @@ struct Book {
     /// An own change on its way.
     pending: Option<usize>,
     leaving: BTreeSet<Uid>,
+    /// Others put the person into it, who has not said yes on this device.
+    is_asked: bool,
+    /// The people and roles the person said yes to.
+    takes: Option<Vec<u8>>,
     /// What the server still has for this device, in the order it will give it.
     queue: VecDeque<usize>,
 }
@@ -365,6 +371,7 @@ impl World {
             }],
             packages: Vec::new(),
             previous_place: None,
+            is_accepted: false,
             now,
         };
         device.core.chat_start(start).unwrap();
@@ -518,17 +525,39 @@ impl World {
         self.must("the state is told", status)
     }
     /// The people of the chat as this device knows them: as what, since when and with which list.
-    fn people_of(&self, at: usize) -> BTreeMap<Uid, (u32, Option<Vec<u8>>)> {
+    fn people_of(&self, at: usize) -> People {
         if self.devices[at].book.stand == Stand::Outside {
             return BTreeMap::new();
         }
         let roster = self.status(at).binding.roster.into_iter();
         roster
-            .map(|p| (p.account, (p.since, p.identity.map(|i| i.0.to_vec()))))
+            .map(|p| {
+                let identity = p.identity.map(|i| i.0.to_vec());
+                (p.account, (p.since, identity, p.role))
+            })
             .collect()
     }
+    /// Whether the person was out since: the same role under another number, or any after a `leave`.
+    fn was_out(&self, at: usize, before: &People) -> bool {
+        let own = id(self.devices[at].who);
+        let after = self.people_of(at);
+        let Some((old, new)) = before.get(&own).zip(after.get(&own)) else {
+            return true;
+        };
+        old.0 != new.0 && (old.2 == new.2 || self.devices[at].book.leaving.contains(&own))
+    }
+    fn says_yes(&mut self, at: usize) {
+        if self.devices[at].book.is_asked {
+            let now = self.now;
+            let device = &mut self.devices[at];
+            device.core.chat_accept(&CHAT.0, now).unwrap();
+            device.keep();
+            device.book.is_asked = false;
+            self.count("people who said yes");
+        }
+    }
     /// Who said that they leave does so in the next period too, but for somebody who came in anew.
-    fn still_leave(&mut self, at: usize, before: &BTreeMap<Uid, (u32, Option<Vec<u8>>)>) {
+    fn still_leave(&mut self, at: usize, before: &People) {
         let after = self.people_of(at);
         let leaving = &mut self.devices[at].book.leaving;
         leaving.retain(|of| after.get(of).is_some_and(|now| before.get(of) == Some(now)));
@@ -545,6 +574,16 @@ impl World {
                 device: one.device,
             })
             .collect();
+        let is_asked = self.devices[at].book.is_asked;
+        // A loss is told first, and takes nothing of the question away.
+        let is_lost = matches!(status.brief.state, ChatState::Broken | ChatState::Out);
+        if !is_lost && (status.brief.state == ChatState::Request) != is_asked {
+            self.explain(at);
+            self.fail(&format!(
+                "{at} is asked: {is_asked}, {:?}",
+                status.brief.state
+            ));
+        }
         let roster = format!("{:?}", status.binding.roster);
         let people: BTreeSet<Uid> = status.binding.roster.iter().map(|p| p.account).collect();
         if !devices.contains(&name) {
@@ -625,6 +664,7 @@ impl World {
                 .collect(),
             packages,
             previous_place: (period > 1).then_some(before.place),
+            is_accepted: false,
             now,
         };
         let device = &mut self.devices[at];
@@ -757,6 +797,7 @@ impl World {
             && !self.is_stopped(at)
             && device.outgoing.is_none()
             && device.book.pending.is_none()
+            && !device.book.is_asked
             && !device.book.leaving.contains(&id(device.who))
     }
     fn write(&mut self, at: usize, leaves: bool) {
@@ -1326,6 +1367,9 @@ impl World {
         let inviter = self.slots[slot].author;
         let place = self.devices[at].book.place + 1;
         let people_before = self.people_of(at);
+        let people = self.slots[slot].invitation.as_ref().unwrap();
+        let people = protected_core::binding::Roster::read(&people.roster.0).unwrap();
+        let people = people.people_hash(&Default::default()).unwrap().to_vec();
         for asked in 0..4 {
             let invitation = self.slots[slot].invitation.as_ref().unwrap();
             let input = join_input(invitation, name, place, CHAT, period, now);
@@ -1366,8 +1410,16 @@ impl World {
                         ..device.book.clone()
                     };
                     self.note(format!("  and {at} is in epoch {to}"));
+                    let is_new = people_before.is_empty();
+                    let has_said_so = self.devices[at].book.takes.take() == Some(people);
+                    let is_put_in = inviter.account != name.account
+                        && (is_new || self.was_out(at, &people_before) && !has_said_so);
+                    self.devices[at].book.is_asked |= is_put_in;
                     self.still_leave(at, &people_before);
                     self.sees(at);
+                    if self.random.is(70) {
+                        self.says_yes(at);
+                    }
                     return self.count("devices that came in");
                 }
                 // Its person is shown who is in it, and takes it or leaves it. What was shown is taken.
@@ -1389,6 +1441,7 @@ impl World {
                     let yes = device.core.chat_ask_again(&CHAT.0, Some(offered.hash), now);
                     yes.unwrap();
                     device.keep();
+                    device.book.takes = Some(offered.hash.0.to_vec());
                 }
                 // Somebody in it has had two other identities since, and this device knows the last alone.
                 Err(Error::ListOlder) if asked > 0 && self.names_somebody_gone(at, slot) => {
@@ -1508,6 +1561,7 @@ impl World {
             95 => self.write(at, true),
             96..=97 => self.ask_again(at),
             98 => {
+                self.says_yes(at);
                 if self.is_ready(at) || self.devices[at].book.stand == Stand::Broken {
                     self.begin_again(at);
                 }
@@ -1691,6 +1745,7 @@ impl World {
             self.now += 3_600;
             self.note(format!("round {round}"));
             for at in self.live() {
+                self.says_yes(at);
                 self.post(at);
             }
             for at in 0..self.devices.len() {
@@ -1720,6 +1775,7 @@ impl World {
                     return self.count("groups that nobody was left in");
                 };
                 self.period = self.devices[at].book.period;
+                self.says_yes(at);
                 self.begin_again(at);
                 continue;
             };

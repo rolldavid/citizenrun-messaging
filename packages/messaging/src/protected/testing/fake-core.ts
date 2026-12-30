@@ -222,6 +222,9 @@ export function heirIn(
 }
 const roleOf = (people: People, of: Uuid): Role | null =>
   people.find((person) => person.account === of)?.role ?? null;
+/** What a person is shown of a group and says yes to. */
+const shownOf = (people: People) =>
+  people.map(({ account, role, since }) => ({ account, role, since }));
 /** Who comes, goes or gets another role. */
 const changesOf = (before: People, after: People) => [
   ...after
@@ -276,7 +279,7 @@ type StoredChat = {
   sent: number;
   members: Member[];
   state: 'starting' | 'active' | 'broken' | 'out';
-  /** Somebody else began this chat of two. Only the person's yes ends it, no state and no period. */
+  /** Somebody else began this chat or put the person into it. Only the person's yes ends that. */
   waitsForYes: boolean;
   running: number;
   /** Own texts that were not read back yet, with their running numbers. */
@@ -1923,6 +1926,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             ) {
               return refuse('binding_mismatch');
             }
+          } else if (start.kind === 'group' && start.period > 1 && start.isAccepted !== true) {
+            return refuse('held');
           }
           const begun: StoredChat = {
             binding: {
@@ -1987,6 +1992,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               epoch: chat.epoch,
               place,
               invitation: invite(chat, added),
+              roster:
+                start.kind === 'group' && added.length === 0
+                  ? toBytes({ is: 'roster', people: plain(chat.binding.roster) as RosterMember[] })
+                  : null,
               unusable,
             },
             status: briefOf(start.chat, start.now),
@@ -2553,7 +2562,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     } else if (old !== undefined && !isLost(old)) {
       refuse('wrong_period');
     }
-    const isOfSomebodyNew = binding.kind === 'dm' && tree.by.account !== account;
+    const isByOthers = binding.kind !== 'own' && tree.by.account !== account;
+    const isPutIn = isByOthers && old !== undefined && wasOut(old, binding);
     const at = tree.members.findIndex(isMine);
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
     chats.set(binding.chat, {
@@ -2563,7 +2573,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       place: join.place,
       members: tree.members,
       state: 'active',
-      waitsForYes: old?.waitsForYes ?? isOfSomebodyNew,
+      waitsForYes: old === undefined ? isByOthers : old.waitsForYes || isPutIn,
       running: old?.running ?? 0,
       onTheirWay: [],
       void: old?.void ?? [],
@@ -2585,6 +2595,15 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     });
     offered.delete(binding.chat);
   }
+  /** Whether the person was out of a group since, and did not say yes to these very people. */
+  function wasOut(old: StoredChat, { kind, roster }: ChatBinding): boolean {
+    const own = (people: People) => people.find((person) => person.account === account);
+    const [before, now] = [own(old.binding.roster), own(roster)];
+    if (kind !== 'group' || old.takes === fakeHash(JSON.stringify(shownOf(roster)))) return false;
+    if (before === undefined || now === undefined) return true;
+    const isSame = before.role === now.role || old.leaving.includes(account);
+    return before.since !== now.since && isSame;
+  }
   /** A period gives nobody a role: its people follow from those known here, or the person says yes. */
   function mustFollowInPeople(old: StoredChat, next: ChatBinding, by: Uuid): void {
     if (next.kind === 'own') return;
@@ -2593,11 +2612,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       if (changes.length > 0) refuse('binding_mismatch');
       return;
     }
-    const roster = next.roster.map(({ account: of, role, since }) => ({
-      account: of,
-      role,
-      since,
-    }));
+    const roster = shownOf(next.roster);
     const hash = fakeHash(JSON.stringify(roster));
     if (old.takes === hash) return;
     const stopped = old.stopped.map((one) => one.account);

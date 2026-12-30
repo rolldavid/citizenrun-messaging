@@ -49,6 +49,7 @@ fn first(account: Uid) -> (Core, Vec<Raw>) {
         }],
         packages: Vec::new(),
         previous_place: None,
+        is_accepted: false,
         now: now(),
     })
     .unwrap();

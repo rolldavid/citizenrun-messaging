@@ -106,8 +106,8 @@ struct Meta {
     /// The people and roles that somebody was shown and takes, although they do not follow from the roster.
     #[serde(default)]
     takes: Option<Hex<48>>,
-    /// Somebody else began this chat of two, and the person has not said yes. Only their yes ends it: no
-    /// state of the chat and no period does.
+    /// Somebody else began this chat of two or put the person into this group, and the person has not said
+    /// yes. Only their yes ends it: no state of the chat and no period does.
     waits_for_yes: bool,
     renew_at: u64,
 }
@@ -207,6 +207,10 @@ pub struct StartInput {
     pub roster: Vec<RoleOf>,
     pub packages: Vec<DevicePackage>,
     pub previous_place: Option<u64>,
+    /// The person said yes to this group, as the client knows from its own notes and never from the server.
+    /// Asked for only when this device has no record of a group that goes on.
+    #[serde(default)]
+    pub is_accepted: bool,
     pub now: u64,
 }
 #[derive(Deserialize)]
@@ -298,6 +302,8 @@ pub struct PreparedStart {
     pub epoch: u64,
     pub place: u64,
     pub invitation: Option<Invitation>,
+    /// The roster of a group that nobody else is invited into: an invitation has its own.
+    pub roster: Option<Raw>,
     pub unusable: Vec<Unusable>,
 }
 #[derive(Serialize)]
@@ -1119,6 +1125,9 @@ impl Core {
             if input.kind != chat.binding.kind || !is_same {
                 return Err(Error::BindingMismatch);
             }
+        } else if input.kind == Kind::Group && input.period > 1 && !input.is_accepted {
+            // After a restore for example. That the person was in it is the server's word alone.
+            return Err(Error::Held);
         }
         // Who has led longest stays known through a new period.
         let before = self.chats.get(&id).map(|chat| &chat.roster);
@@ -1234,12 +1243,15 @@ impl Core {
             .unwrap_or_default();
         self.chat_mut(&id)?.meta.absent = missing;
         self.save_chat(&id)?;
+        let is_alone = input.kind == Kind::Group && invitation.is_none();
+        let roster = is_alone.then(|| self.chat(&id).map(|chat| Raw(chat.roster.bytes())));
         let prepared = PreparedStart {
             chat: input.chat,
             period: input.period,
             epoch,
             place,
             invitation,
+            roster: roster.transpose()?,
             unusable,
         };
         Ok((prepared, self.brief(&id, input.now)?))
@@ -1405,11 +1417,13 @@ impl Core {
         self.split_packages(&provider)?;
 
         let old = self.chats.get(&id).map(|chat| chat.meta.clone());
-        // Somebody new asks first. A chat that is known goes on as it was, and so do the own devices.
-        let waits_for_yes = old.as_ref().map_or(
-            binding.kind == Kind::Dm && by.name.account != own.account,
-            |old| old.waits_for_yes,
-        );
+        // Somebody new asks first. A chat that is known goes on as it was, and so do the own devices. Whoever
+        // was out of a group as a person is asked anew.
+        let is_by_others = binding.kind != Kind::Own && by.name.account != own.account;
+        let is_put_in = is_by_others && self.is_put_in_anew(&binding, &roster, &own.account)?;
+        let waits_for_yes = old
+            .as_ref()
+            .map_or(is_by_others, |old| old.waits_for_yes || is_put_in);
         let meta = Meta {
             state: ChatState::Active,
             waits_for_yes,
@@ -1434,6 +1448,25 @@ impl Core {
         self.save_packages()?;
         self.save_chat(&id)?;
         self.brief(&id, input.now)
+    }
+
+    /// Whether the person was out of this group since this device last knew it. Not when they were shown these
+    /// very people, themselves among them, and said yes.
+    fn is_put_in_anew(&self, binding: &Binding, roster: &Roster, own: &Id) -> Result<bool> {
+        let Some(chat) = self.chats.get(&binding.chat) else {
+            return Ok(false);
+        };
+        let has_said_so = chat.meta.takes == Some(Hex(roster.people_hash(&self.crypto)?));
+        if binding.kind != Kind::Group || has_said_so {
+            return Ok(false);
+        }
+        let Some((before, now)) = chat.roster.0.get(own).zip(roster.0.get(own)) else {
+            return Ok(true);
+        };
+        // Another number for the same role: gone and come. With another role it may have been given in the
+        // group, unless the person had said that they leave.
+        let had_left = chat.meta.leaving.contains(&Uid(*own));
+        Ok(before.since != now.since && (before.role == now.role || had_left))
     }
 
     /// After a join: the packages that are left stay with the device, the rest belongs to the chat.

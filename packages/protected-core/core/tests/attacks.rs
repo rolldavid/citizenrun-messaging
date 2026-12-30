@@ -44,6 +44,7 @@ fn begin_again(
         roster: vec![role(ANN), role(BEN)],
         packages: vec![other.package()],
         previous_place: Some(after),
+        is_accepted: false,
         now: now(),
     })?;
     by.core.chat_started(&CHAT.0, now())?;
@@ -347,6 +348,7 @@ fn a_new_period_changes_neither_the_kind_nor_the_people_of_a_chat_of_two() {
         roster,
         packages: vec![package],
         previous_place: Some(1),
+        is_accepted: false,
         now: now(),
     };
     let eves = Uid(eve.core.account());
@@ -839,8 +841,9 @@ fn a_former_identity_comes_back_as_a_change_and_with_all_that_was_known() {
         let mut ann = ann.again();
         for at in 0..turn {
             let false_one = Phone::new(BEN).entries[0].clone();
-            let seen = told(&mut ann, &[&false_one], now() + at).unwrap();
-            assert_eq!(seen.identity_changed_at, Some(now() + at));
+            let time = now() + at;
+            let seen = told(&mut ann, &[&false_one], time).unwrap();
+            assert_eq!(seen.identity_changed_at, Some(time));
         }
         let false_one = ann.core.contact(&BEN.0, now());
         // Two true lists of one identity: that one does not come back, and nothing else changes.
@@ -1271,6 +1274,7 @@ fn a_request_stays_one_when_the_device_was_taken_out_and_in_again() {
         place: 0,
         epoch: 0,
         invitation: change.invitation,
+        roster: None,
         unusable: vec![],
     };
     join_again(&mut ben, &prepared, 1, 2).unwrap();

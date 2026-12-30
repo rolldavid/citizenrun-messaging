@@ -518,6 +518,7 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
             package: Raw(package),
         }],
         previous_place: None,
+        is_accepted: false,
         now: now(),
     };
     let (prepared, _) = ann.core.chat_start(input).unwrap();
@@ -538,6 +539,7 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
         now: now(),
     };
     ben.core.chat_join(join).unwrap();
+    ben.core.chat_accept(&CHAT.0, now()).unwrap();
     (ann, ben)
 }
 fn seal(from: &mut Phone, place: u64) -> Raw {

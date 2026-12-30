@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type {
+  ChangeInput,
   DevicePackage,
   Envelope,
   Invitation,
@@ -281,6 +282,7 @@ async function three() {
       expected: { chat: group, kind: 'group', period: 1, people: null },
       now: NOW,
     });
+    one.keep((await one.core.chats.acceptRequest(group, NOW)).writes);
   }
   return { server, ann, ben, cat, group };
 }
@@ -794,6 +796,7 @@ describe('the core of tests', () => {
         roster: roles.map((role, at) => ({ account: accounts[at] ?? CAT, role, since: 1 })),
         packages: [{ ...ben.core.device, package: one?.package ?? new Uint8Array() }],
         previousPlace: period,
+        isAccepted: true,
         now: NOW,
       });
       const expected = { chat: group, kind: 'group', period, people: null } as const;
@@ -819,6 +822,91 @@ describe('the core of tests', () => {
     const { status } = await taken();
     expect(status.period).toBe(2);
     expect((await ben.core.chats.status(group, NOW)).offered).toBeNull();
+  });
+
+  it('nobody is in a group before their own yes, and no word of others is one', async () => {
+    const { ann, ben, cat, group, server } = await three();
+    ann.keep((await ann.core.chats.started(group, NOW)).writes);
+    await ann.learn(CAT);
+    await cat.learn(BEN);
+    const isAsked = async () => {
+      expect((await cat.core.chats.status(group, NOW)).state).toBe('request');
+      const change = { chat: group, add: [], remove: [], roster: [], now: NOW };
+      await expect(cat.core.chats.change(change)).rejects.toMatchObject({ code: 'held' });
+      await expect(cat.send(group, say('not yet'))).rejects.toMatchObject({ code: 'held' });
+    };
+    const start = (one: Device, period: number, isAccepted: boolean) =>
+      one.core.chats.start({
+        chat: group,
+        kind: 'group',
+        period,
+        roster: [{ account: one.core.device.account, role: 'owner' }],
+        packages: [],
+        previousPlace: 9,
+        isAccepted,
+        now: NOW,
+      });
+    let place = 1;
+    /** Ann takes the device of Cat out and in again. `role`: the person as well. */
+    const putIn = async (role: Role | null) => {
+      const { account, device: id } = cat.core.device;
+      const [one] = (await cat.core.packages.make(1, false, NOW)).packages;
+      const change = async (input: Partial<ChangeInput>) => {
+        const all = { chat: group, add: [], remove: [], roster: [], now: NOW, ...input };
+        const made = await ann.core.chats.change(all);
+        ann.keep(made.writes);
+        ({ place } = server.add(group, 'change', made.prepared.change));
+        await ann.read(group);
+        return made.prepared.invitation;
+      };
+      const add = [{ account, device: id, package: one?.package ?? new Uint8Array() }];
+      const remove = [{ account, device: id }];
+      if (role !== null) await change({ remove, roster: [{ account, role: null }] });
+      const invitation = await change(
+        role === null ? { add, remove } : { add, roster: [{ account, role }] },
+      );
+      const expected = { chat: group, kind: 'group', period: 1, people: null } as const;
+      return () => cat.core.chats.join({ ...cutFor(invitation, cat), place, expected, now: NOW });
+    };
+
+    // A no: the group is forgotten. Whoever puts her in again asks again, and a start is no way around.
+    cat.keep((await cat.core.chats.forget(group)).writes);
+    await expect(start(cat, 2, false)).rejects.toMatchObject({ code: 'held' });
+    const again = await putIn(null);
+    cat.keep((await again()).writes);
+    await isAsked();
+    await expect(start(cat, 2, true)).rejects.toMatchObject({ code: 'held' });
+    // Whoever begins alone gives the roster beside the start.
+    const alone = (await start(await first(server, newId()), 1, false)).prepared;
+    expect(readFake(alone.roster ?? new Uint8Array()).people).toMatchObject([{ since: 1 }]);
+    // A role from the owner is no yes, nor is a loss.
+    const roster = [{ account: CAT, role: 'admin' as const }];
+    const made = await ann.core.chats.change({
+      chat: group,
+      add: [],
+      remove: [],
+      roster,
+      now: NOW,
+    });
+    ann.keep(made.writes);
+    server.add(group, 'change', made.prepared.change);
+    await ann.read(group);
+    await cat.read(group);
+    await isAsked();
+    cat.keep((await cat.core.chats.skip(group, place + 2, true, NOW)).writes);
+    const back = await putIn(null);
+    cat.keep((await back()).writes);
+    await isAsked();
+    // Her yes lasts through a loss, and not through being out.
+    cat.keep((await cat.core.chats.acceptRequest(group, NOW)).writes);
+    cat.keep((await cat.core.chats.skip(group, place + 1, true, NOW)).writes);
+    cat.keep((await (await putIn(null))()).writes);
+    expect((await cat.core.chats.status(group, NOW)).state).toBe('active');
+    const anew = await putIn('member');
+    await cat.read(group);
+    cat.keep((await anew()).writes);
+    await isAsked();
+    expect((await ben.core.chats.status(group, NOW)).state).not.toBe('request');
   });
 
   it('leaves a package out that brings nobody in, and names it', async () => {

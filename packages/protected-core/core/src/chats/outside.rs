@@ -57,6 +57,7 @@ fn chat() -> (Core, Core, Core, PreparedStart) {
             package: Raw(package),
         }],
         previous_place: None,
+        is_accepted: false,
         now: now(),
     };
     let (prepared, _) = ann.chat_start(start).unwrap();

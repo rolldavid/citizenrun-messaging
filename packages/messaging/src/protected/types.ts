@@ -189,8 +189,9 @@ export type ChatState =
   | 'starting'
   | 'active'
   /**
-   * Other people's request: read, and nothing put into the queue before it is accepted. It stays one
-   * through a loss and through every new period of the other side, and this device begins none.
+   * Somebody else wrote first, or put this person into a group: read, and nothing put into the queue
+   * before `acceptRequest`. It stays one through a loss and through every new period of the others, and
+   * this device begins none.
    */
   | 'request'
   /** A change must go first: `neededChange` says which. */
@@ -550,6 +551,8 @@ export type PreparedStart = {
   /** The place it takes: one after `previousPlace`, or 1. */
   place: number;
   invitation: Invitation | null;
+  /** The roster of a group that nobody else is invited into. An invitation has its own. */
+  roster: Uint8Array | null;
   /** In a group alone. In a chat of two such a package refuses the start. */
   unusable: readonly UnusableDevice[];
 };
@@ -568,6 +571,11 @@ export type StartInput = {
   /** Listed devices that are missing here count as `absent`. */
   packages: readonly DevicePackage[];
   previousPlace: number | null;
+  /**
+   * The person said yes to this group: out of the client's own notes, and never out of an answer of the
+   * server. Without it a later period of a group this device has no record of (after a restore) is `held`.
+   */
+  isAccepted?: boolean;
   now: UnixSeconds;
 };
 
@@ -1106,8 +1114,9 @@ export interface ProtectedCore {
      */
     join(input: JoinInput): Promise<Joined>;
     /**
-     * After "Accept" in a request, in every state. From here on this device may put something into the
-     * queue. Said again, or of a chat that was begun here, it changes nothing.
+     * The person's own yes to a request or to being in a group, in every state. From here on this device
+     * may put something into the queue. Said again, or of a chat that was begun here, it changes nothing.
+     * Whoever was out of a group as a person and is put in again is asked anew.
      */
     acceptRequest(chat: Uuid, now: UnixSeconds): Promise<Joined>;
     /** Without anything to add or remove it renews the keys. */
