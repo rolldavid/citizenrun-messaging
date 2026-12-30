@@ -167,6 +167,7 @@ pub struct Core {
     pub(crate) writes: BTreeMap<String, Option<Vec<u8>>>,
     pub(crate) requests: crate::link::Requests,
     pub(crate) files: crate::files::Files,
+    pub(crate) recovery: Option<crate::recovery::RecoveryRecord>,
     fresh: bool,
 }
 
@@ -202,10 +203,13 @@ impl Core {
         let mut device: Option<DeviceRecord> = None;
         let mut contacts = HashMap::new();
         let mut packages_saved = Saved::default();
+        let mut recovery = None;
         for Record { key, value } in &records {
             let value = &value.0;
             if key == "device" {
                 device = Some(sealer.open_json(&crypto, key, value)?);
+            } else if key == "recovery" {
+                recovery = Some(sealer.open_json(&crypto, key, value)?);
             } else if key.starts_with("package/") {
                 packages_saved.read(&crypto, &sealer, key, value)?;
             } else if let Some(id) = key.strip_prefix("contact/") {
@@ -276,6 +280,7 @@ impl Core {
             writes: BTreeMap::new(),
             requests: Default::default(),
             files: Default::default(),
+            recovery,
             fresh,
         })
     }
@@ -603,8 +608,8 @@ impl Core {
             self.device.entries.clear();
             self.device.log_split = false;
             self.device.own_seen = None;
-            self.writes.insert("recovery".to_owned(), None);
         }
+        self.recovery_follow(claim.action);
         self.device.entries.push(Raw(entry.to_vec()));
         self.set_own(list);
         self.save_device()?;

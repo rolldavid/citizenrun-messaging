@@ -94,10 +94,46 @@ impl Crypto {
     /// Keys for one answer, out of fresh random bytes.
     pub fn new_hpke_keys(&self) -> Result<HpkeKeyPair> {
         let seed = Zeroizing::new(self.random::<48>()?);
+        self.hpke_keys(seed.as_slice())
+    }
+
+    /// `DeriveKeyPair` of RFC 9180, 7.1.3.
+    pub fn hpke_keys(&self, seed: &[u8]) -> Result<HpkeKeyPair> {
         let crypto = self.0.crypto();
         crypto
-            .derive_hpke_keypair(SUITE.hpke_config(), seed.as_slice())
+            .derive_hpke_keypair(SUITE.hpke_config(), seed)
             .map_err(|_| Error::Internal)
+    }
+
+    /// One call of HPKE in its base mode.
+    pub fn hpke_seal(&self, key: &[u8], label: &str, aad: &[u8], plain: &[u8]) -> Result<Sealed> {
+        let info = format!("{LABEL}{label}");
+        let crypto = self.0.crypto();
+        let sealed = crypto
+            .hpke_seal(SUITE.hpke_config(), key, info.as_bytes(), aad, plain)
+            .map_err(|_| Error::Internal)?;
+        Ok(Sealed {
+            kem: sealed.kem_output.as_slice().to_vec(),
+            sealed: sealed.ciphertext.as_slice().to_vec(),
+        })
+    }
+
+    pub fn hpke_open(
+        &self,
+        private: &[u8],
+        label: &str,
+        aad: &[u8],
+        sealed: &Sealed,
+    ) -> Option<Vec<u8>> {
+        let info = format!("{LABEL}{label}");
+        let sealed = HpkeCiphertext {
+            kem_output: sealed.kem.clone().into(),
+            ciphertext: sealed.sealed.clone().into(),
+        };
+        let crypto = self.0.crypto();
+        crypto
+            .hpke_open(SUITE.hpke_config(), &sealed, private, info.as_bytes(), aad)
+            .ok()
     }
 
     /// One call of HPKE in the mode with a pre-shared key: only the holder of `key` can open it, and

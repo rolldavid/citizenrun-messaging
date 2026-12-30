@@ -43,7 +43,10 @@ pub mod max {
     pub const LINK_ANSWER: usize = 4 * KB;
     pub const COMPARE_CODE: usize = 256;
     pub const LOG_PROOF: usize = 256 * KB;
-    pub const ARCHIVE_PIECE: usize = 1024 * KB;
+    pub const RECOVERY_KEY: usize = 8 * KB;
+    /// Plain lines of one piece of the archive, and the whole piece.
+    pub const ARCHIVE_LINES: usize = 1024 * KB;
+    pub const ARCHIVE_PIECE: usize = ARCHIVE_LINES + 16 * KB;
     pub const BODY: usize = 16 * KB;
 }
 

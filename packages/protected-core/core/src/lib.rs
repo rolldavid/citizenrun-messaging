@@ -20,6 +20,7 @@ pub mod log;
 pub mod names;
 pub mod numbers;
 pub mod proof;
+pub mod recovery;
 pub mod state;
 pub mod text;
 pub mod tree;

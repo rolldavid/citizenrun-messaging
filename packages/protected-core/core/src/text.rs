@@ -259,6 +259,7 @@ pub enum Meaning {
     Plain,
     Leave,
     Summary,
+    Archive,
     /// What a device may write before the others have told it everything.
     Newcomer,
 }
@@ -293,6 +294,7 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
         Content::OwnHistory { .. } if files != 1 => return Err(Error::Malformed),
         Content::Leave => Meaning::Leave,
         Content::OwnSummary { .. } => Meaning::Summary,
+        Content::OwnArchive { .. } => Meaning::Archive,
         Content::OwnPackages { count, .. } if *count != files => return Err(Error::Malformed),
         Content::OwnPackages { .. } | Content::OwnHistoryWanted { .. } => Meaning::Newcomer,
         Content::OwnDevice { name, .. } if name.chars().count() > DEVICE_NAME => {
