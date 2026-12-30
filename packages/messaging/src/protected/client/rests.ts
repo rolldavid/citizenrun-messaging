@@ -1,4 +1,5 @@
 import type { UnixSeconds, Uuid } from '../types.ts';
+import type { WaitReason } from './rows.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError, stopsAll } from './post.ts';
 
@@ -9,13 +10,18 @@ import { PostError, stopsAll } from './post.ts';
 export const pauseUntil = (at: UnixSeconds, now: UnixSeconds, longest: number): number =>
   at - now > longest ? 0 : Math.max(0, at - now);
 
-/** What fails of a chat: its row in the list, reading it, what it has to say, or a word about it. */
-export type Failing = 'row' | 'accepting' | 'reading' | 'writing' | 'report' | 'errand';
+/**
+ * What fails of a chat: its row in the list, reading it, what it has to say, or a word about it. With
+ * `waiting` nothing has failed: its texts wait for something, and it is looked at later and later.
+ */
+export type Failing = 'row' | 'accepting' | 'reading' | 'writing' | 'waiting' | 'report' | 'errand';
 
 /**
  * Chats on which the server fails, or about which it says what makes no sense. Each rests by itself, a
  * little longer each time, and the others go on.
  */
+const stepOf = (steps: readonly number[], tries: number): number =>
+  steps[Math.min(tries, steps.length - 1)] ?? 0;
 export type Rest = {
   chat: Uuid;
   what: Failing;
@@ -23,6 +29,18 @@ export type Rest = {
   until: UnixSeconds;
   /** How long it was to be when it began. A clock that jumps makes no rest longer. */
   pause: number;
+  /** Of a chat that waits. */
+  why?: Why;
+};
+/**
+ * What a chat waits for, and since when. `stood` is what this device knew of it when it was looked at:
+ * when that is another thing now, the pause is over.
+ */
+export type Why = {
+  reason: WaitReason;
+  account: Uuid | null;
+  since: UnixSeconds;
+  stood: string;
 };
 export class Rests {
   readonly #all = new Map<string, Rest>();
@@ -41,20 +59,57 @@ export class Rests {
       this.#all.set(`${one.what}/${one.chat}`, { ...one, until });
     }
   }
+  /** One that is tried in the middle of its rest, for the person wants it, makes the next one no longer. */
+  #triesOf(key: string): number {
+    const rest = this.#all.get(key);
+    if (rest === undefined) return 0;
+    return pauseUntil(rest.until, this.#now(), rest.pause) > 0 ? rest.tries - 1 : rest.tries;
+  }
   failed(what: Failing, chat: Uuid): Rest {
     const key = `${what}/${chat}`;
-    const { tries = 0 } = this.#all.get(key) ?? {};
+    const tries = this.#triesOf(key);
     const steps = this.#isStranger(chat)
       ? CLIENT_PACE.strangerRestSeconds
       : CLIENT_PACE.restSeconds;
-    const pause = steps[Math.min(tries, steps.length - 1)] ?? 0;
+    const pause = stepOf(steps, tries);
     return this.#rest({ chat, what, tries: tries + 1, until: this.#now() + pause, pause });
   }
-  /** The server has no time for it now. That is no fault: it is tried again when the server says. */
+  /**
+   * The server has no time for it now. That is no fault: it is tried again when the server says, and not
+   * every few seconds when it says so again and again.
+   */
   putOff(what: Failing, chat: Uuid, seconds: number | null): Rest {
-    const { tries = 0 } = this.#all.get(`${what}/${chat}`) ?? {};
-    const pause = seconds ?? CLIENT_PACE.retrySeconds[2];
-    return this.#rest({ chat, what, tries, until: this.#now() + pause, pause });
+    const tries = this.#triesOf(`${what}/${chat}`);
+    const pause = Math.max(seconds ?? 0, stepOf(CLIENT_PACE.retrySeconds, tries));
+    return this.#rest({ chat, what, tries: tries + 1, until: this.#now() + pause, pause });
+  }
+  /** The texts of a chat wait. `atLeast`: what is known of the time before which nothing changes. */
+  waits(chat: Uuid, why: Omit<Why, 'since'>, atLeast: number | null): Rest {
+    const tries = this.#triesOf(`waiting/${chat}`);
+    const before = this.whyOf(chat);
+    const { retrySeconds, restSeconds } = CLIENT_PACE;
+    const steps = why.reason === 'later' ? retrySeconds : restSeconds;
+    const pause = Math.max(atLeast ?? 0, stepOf(steps, tries));
+    const isSame = before?.reason === why.reason && before.account === why.account;
+    const since = isSame ? before.since : this.#now();
+    const until = this.#now() + pause;
+    const rest = { chat, tries: tries + 1, until, pause, why: { ...why, since } };
+    return this.#rest({ what: 'waiting', ...rest });
+  }
+  /** The person looks at the application: what waits is looked at now, but for what just was. */
+  look(): void {
+    const longest = Math.max(...CLIENT_PACE.retrySeconds);
+    for (const rest of this.#all.values()) {
+      const isNew = this.#now() - (rest.until - rest.pause) < longest;
+      if (rest.what === 'waiting' && !isNew) rest.until = Math.min(rest.until, this.#now());
+    }
+  }
+  /** False as well when something about the chat is another thing than when it was looked at. */
+  isWaiting(chat: Uuid, stands: string): boolean {
+    return this.isResting('waiting', chat) && this.whyOf(chat)?.stood === stands;
+  }
+  whyOf(chat: Uuid): Why | null {
+    return this.#all.get(`waiting/${chat}`)?.why ?? null;
   }
   #rest(rest: Rest): Rest {
     this.#all.set(`${rest.what}/${rest.chat}`, rest);

@@ -38,7 +38,11 @@ export function lyingServer(
 }
 
 /** A core that fails within when `breaks` says so, and answers nothing more after it. */
-function breakable(core: ProtectedCore, breaks: () => boolean): ProtectedCore {
+function breakable(
+  core: ProtectedCore,
+  breaks: () => boolean,
+  onCall: (name: string) => void,
+): ProtectedCore {
   const state = { isBroken: false };
   const guarded = (group: object): object =>
     new Proxy(group, {
@@ -47,6 +51,7 @@ function breakable(core: ProtectedCore, breaks: () => boolean): ProtectedCore {
         if (typeof part === 'object' && part !== null && name !== 'device') return guarded(part);
         if (typeof part !== 'function' || name === 'close') return part;
         return (...input: unknown[]): unknown => {
+          onCall(String(name));
           state.isBroken ||= breaks();
           if (state.isBroken) return Promise.reject(new ProtectedError('internal'));
           return Reflect.apply(part, group, input) as unknown;
@@ -162,6 +167,8 @@ export class Device {
   clockOff = 0;
   /** Asked before each call of the core: true breaks it. */
   coreBreaks = (): boolean => false;
+  /** How often each function of the core was called, by its last name. */
+  readonly calls = new Map<string, number>();
   /** How often a core was opened. */
   cores = 0;
   #life = { isOver: false };
@@ -268,7 +275,11 @@ export class Device {
       {
         openCore: async (input) => {
           this.cores += 1;
-          return breakable(await world.openCore(input), () => this.coreBreaks());
+          return breakable(
+            await world.openCore(input),
+            () => this.coreBreaks(),
+            (name) => this.calls.set(name, (this.calls.get(name) ?? 0) + 1),
+          );
         },
         store,
         openPost: (device) =>

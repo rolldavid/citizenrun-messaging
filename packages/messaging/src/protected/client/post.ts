@@ -149,7 +149,12 @@ export type OutgoingChange =
 export type OutgoingText = Pick<
   SealedText,
   'message' | 'period' | 'epoch' | 'envelope' | 'sendNumber' | 'removeHash'
-> & { lists: number; uploads: readonly Uuid[] };
+> & {
+  lists: number;
+  uploads: readonly Uuid[];
+  /** The server said no to it for now: it has nothing of it, and gets the same once more. */
+  isBack?: boolean;
+};
 
 export type PersonsLists = Omit<LearnInput, 'now'>;
 /** What this device has of somebody's list. */

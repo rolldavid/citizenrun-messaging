@@ -5,7 +5,7 @@ import type { Kept, Move } from './kept.ts';
 import { ServerFault } from './post.ts';
 import type { KnownList, PersonsLists, Post } from './post.ts';
 import { keyOfNote } from './rows.ts';
-import type { NoteRow } from './rows.ts';
+import type { NoteRow, WaitReason } from './rows.ts';
 import { inParts } from './rests.ts';
 
 /** What came of learning somebody's list. */
@@ -21,6 +21,8 @@ export class Lists {
   readonly #now: () => UnixSeconds;
   /** Another device of this person changed the own list. */
   readonly #ownMoved: () => Promise<void>;
+  /** Whose newest list this device could not take the last time it asked. */
+  readonly #refused = new Set<Uuid>();
   constructor(input: {
     core: ProtectedCore;
     kept: Kept;
@@ -33,6 +35,13 @@ export class Lists {
     this.#post = input.post;
     this.#now = input.now;
     this.#ownMoved = input.ownMoved;
+  }
+
+  /** The first of them whose list is waited for, and whether it is this device's clock that is wrong. */
+  waitedFor(people: readonly Uuid[]): { reason: WaitReason; account: Uuid | null } {
+    const account = people.find((one) => this.#refused.has(one)) ?? null;
+    const isAhead = account !== null && this.#kept.fromAhead.has(account);
+    return { reason: isAhead ? 'clock_wrong' : 'lists_missing', account };
   }
 
   async #known(account: Uuid): Promise<KnownList> {
@@ -118,7 +127,10 @@ export class Lists {
       if (first.length === 0 && part.length > 0) throw refusal ?? new ServerFault();
       // Whose list cannot be read is not written to for now. Nobody else has to wait for it.
       const broken = first.flatMap((answer) => answer.broken);
-      if (alone.length + left.length + broken.length > 0) worst = held(worst);
+      for (const account of [...[...alone, ...left].map((one) => one.account), ...broken]) {
+        this.#refused.add(account);
+        worst = held(worst);
+      }
       for (const person of first.flatMap(({ lists }) => lists)) {
         const learned = await this.#take(person);
         if (learned === 'stopped') worst = learned;
@@ -128,7 +140,10 @@ export class Lists {
       // An answer that does not fit is asked for once more, from the beginning.
       if (doubtful.length === 0) continue;
       const again = await this.#post.lists(doubtful);
-      if (again.broken.length > 0) worst = held(worst);
+      for (const account of again.broken) {
+        this.#refused.add(account);
+        worst = held(worst);
+      }
       for (const person of again.lists) {
         const learned = await this.#take(person);
         if (learned !== 'known' && worst !== 'stopped') worst = learned;
@@ -155,6 +170,7 @@ export class Lists {
         const before = await this.#core.lists.contact(person.account, now);
         const { contact } = move.took(await this.#core.lists.learn({ ...person, now }));
         this.#kept.fromAhead.delete(person.account);
+        this.#refused.delete(person.account);
         const { identityChangedAt } = contact;
         if (identityChangedAt !== null && contact.list?.identity !== before.list?.identity) {
           this.#noteNewKeys(move, person.account, now);
@@ -162,7 +178,9 @@ export class Lists {
         return contact.state === 'fraud' ? 'stopped' : 'known';
       } catch (error) {
         if (!(error instanceof ProtectedError)) throw error;
+        this.#refused.add(person.account);
         if (error.code === 'list_ahead') this.#kept.fromAhead.add(person.account);
+        else this.#kept.fromAhead.delete(person.account);
         const step = stepAfter(error.code);
         if (step === 'locked') throw error;
         return step === 'stop' ? 'stopped' : 'held';

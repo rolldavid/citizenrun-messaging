@@ -53,7 +53,7 @@ describe('a device whose clock is days behind', () => {
     expect(await deviceOf(ann)).toMatchObject({ isClockWrong: true });
     expect((await ann.engine.kept.outgoing(chat))[0]).toMatchObject({
       state: 'waiting',
-      waitsFor: { reason: 'lists_missing' },
+      waitsFor: { reason: 'clock_wrong' },
     });
     expect(ann.engine.state).toBe('ready');
     ann.clockOff = 0;

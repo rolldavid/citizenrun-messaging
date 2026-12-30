@@ -525,7 +525,19 @@ describe('a text that cannot go', () => {
       waitsFor: { reason: 'no_protected_device', account: person },
     });
     const ben = await world.device('ben');
-    await ann.engine.sync();
+    await world.pass(60);
+    await ben.engine.sync();
+    expect(await ben.reads(chat)).toEqual(['other: hello']);
+  });
+
+  it('is looked at again when somebody opens the application', async () => {
+    const ann = await world.device('ann');
+    const chat = await ann.engine.begin(world.account('ben'));
+    await ann.write(chat, 'hello');
+    await world.pass(3_600);
+    const ben = await world.device('ben');
+    await chatsOf(ann.engine).sync(null);
+    await world.settled();
     await ben.engine.sync();
     expect(await ben.reads(chat)).toEqual(['other: hello']);
   });

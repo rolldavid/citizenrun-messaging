@@ -218,7 +218,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
       return null;
     },
     async sync() {
-      await engine.sync();
+      await engine.look();
       return null;
     },
     heard({ chat, head }) {

@@ -211,6 +211,8 @@ export type WaitReason =
   | 'later'
   /** Protected chats are closed for now. Nothing goes another way meanwhile. */
   | 'paused'
+  /** Somebody's newest list is from days ahead: the clock of this device looks wrong. */
+  | 'clock_wrong'
   /** A person's device has handed in no keys to begin with. */
   | 'keys_missing'
   /** So many keys of a person's devices were asked for today that the server gives no more. */
