@@ -1,14 +1,16 @@
 import { sql } from 'drizzle-orm';
-import type { SQL } from 'drizzle-orm';
 import { LAST_PREVIEW_CODE_POINTS, PUSH_PREVIEW_CODE_POINTS } from '../../messages/constants.ts';
 import { previewText } from '../../messages/content.ts';
 import type { SharedType } from '../../schemas/messages.ts';
 import { MessageMediaJsonSchema } from '../message-copies.ts';
 import type { MessageMediaJson } from '../message-copies.ts';
 import type { Db, Tx } from './database.ts';
+import { idList, instantParam, toDate, toDateOrNull } from './params.ts';
+import type { PgInstant } from './params.ts';
 
-// The text of direct messages and the preview of the newest one: beside this file nothing reads or
-// writes them. Every statement is a parameterised template, and nothing here logs.
+// The text of direct messages and the preview of the newest one, for the two people. Beside this file
+// only copies.ts reads them, and direct-text-end.ts takes them away. Every statement is a parameterised
+// template, and nothing here logs.
 
 export type StoredMessageStatus = 'processing' | 'sent' | 'hidden' | 'blocked';
 
@@ -26,29 +28,6 @@ export type MessageRow = {
   deletedAt: Date | null;
   createdAt: Date;
 };
-
-// The driver hands timestamps back as Postgres text; that text goes back into SQL unchanged, so no
-// microsecond is lost, and becomes a Date only on the way out.
-type PgInstant = Date | string;
-
-function instantParam(value: PgInstant | null): SQL {
-  if (value === null) {
-    return sql`${null}::timestamptz`;
-  }
-  return sql`${typeof value === 'string' ? value : value.toISOString()}::timestamptz`;
-}
-
-function toDate(value: PgInstant): Date {
-  return value instanceof Date ? value : new Date(value);
-}
-
-function toDateOrNull(value: PgInstant | null): Date | null {
-  return value === null ? null : toDate(value);
-}
-
-function idArray(ids: readonly string[]): SQL {
-  return sql`${sql.param([...ids])}::uuid[]`;
-}
 
 /** The stored preview of a sent text message with no photo and no shared item; null otherwise. */
 function lastPreviewOf(message: {
@@ -310,7 +289,7 @@ export async function selectMessagesByIds(db: Db, ids: readonly string[]): Promi
   const rows = await db.execute<MaskedDbRow>(
     sql`select ${MASKED_COLUMNS}
         from messages m
-        where m.id = any(${idArray(ids)})
+        where m.id = any(${idList(ids)})
         order by m.id desc`,
     'objects',
   );
@@ -328,7 +307,7 @@ export async function selectLastPreviews(
   }
   // index: conversations_pkey
   const rows = await db.execute<{ id: string; last_preview: string | null }>(
-    sql`select id, last_preview from conversations where id = any(${idArray(conversationIds)})`,
+    sql`select id, last_preview from conversations where id = any(${idList(conversationIds)})`,
     'objects',
   );
   for (const row of rows) {

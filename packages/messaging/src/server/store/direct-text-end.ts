@@ -1,0 +1,190 @@
+import { sql } from 'drizzle-orm';
+import type { SQL } from 'drizzle-orm';
+import type { Db, Tx } from './database.ts';
+import type { Host } from './host.ts';
+import { idList, instantParam } from './params.ts';
+
+// How the text of direct messages ends: some days after it was removed, and with an account. Nothing
+// here reads a word. The objects of what a message carried go before the row that names them. What a
+// report or a court still needs, the application says.
+
+/** Every object of `messages m` with its attachment `a`, for whoever deletes them. */
+const OBJECT_KEYS = sql`array_remove(array[m.media_key, m.media->>'thumb_key', a.thumb_key, a.poster_key], null)`;
+
+async function countOf(db: Db | Tx, statement: SQL): Promise<number> {
+  const rows = await db.execute<{ n: number }>(
+    sql`with changed as (${statement}) select count(*)::int as n from changed`,
+    'objects',
+  );
+  return rows[0]?.n ?? 0;
+}
+
+/** After the objects of removed messages are deleted: their text goes, and what they carried. */
+export async function clearRemovedMessageContent(tx: Tx, ids: readonly string[]): Promise<number> {
+  if (ids.length === 0) {
+    return 0;
+  }
+  // index: chat_attachments_message_id_key, messages_pkey
+  await tx.execute<never>(
+    sql`delete from chat_attachments a using messages m
+        where a.message_id = any(${idList(ids)}) and m.id = a.message_id
+          and m.deleted_at is not null`,
+  );
+  return countOf(
+    tx,
+    sql`update messages set body = null, media_key = null, media = null
+        where id = any(${idList(ids)}) and deleted_at is not null
+        returning 1`,
+  );
+}
+
+/** After the objects of refused photos are deleted: nothing names them any more. */
+export async function clearBlockedMessageMedia(tx: Tx, ids: readonly string[]): Promise<number> {
+  if (ids.length === 0) {
+    return 0;
+  }
+  return countOf(
+    tx,
+    sql`update messages set media_key = null, media = null
+        where id = any(${idList(ids)}) and status = 'blocked'
+        returning 1`,
+  );
+}
+
+/**
+ * With an account that goes: the messages that share its card are removed and name it no more, and so
+ * does the preview of a conversation that ended with one.
+ */
+export async function clearSharedUserMessages(tx: Tx, userId: string): Promise<number> {
+  // index: messages_shared_user
+  const changed = await tx.execute<{ id: string; conversation_id: string }>(
+    sql`update messages
+        set shared_type = null, shared_id = null, deleted_at = coalesce(deleted_at, now())
+        where shared_type = 'user' and shared_id = ${userId}::uuid
+        returning id, conversation_id`,
+    'objects',
+  );
+  if (changed.length > 0) {
+    const conversationIds = changed.map((row) => row.conversation_id);
+    const messageIds = changed.map((row) => row.id);
+    await tx.execute(
+      sql`update conversations set last_preview = null
+          where (id, last_message_id) in (
+            select * from unnest(${idList(conversationIds)}, ${idList(messageIds)}))`,
+    );
+  }
+  return changed.length;
+}
+
+/**
+ * With an account that goes: of each conversation in which a report keeps something, every message but
+ * the kept ones is deleted, and what the conversation says of its newest one.
+ */
+export async function trimHeldConversations(
+  tx: Tx,
+  args: { conversationIds: readonly string[]; messageIds: readonly string[] },
+): Promise<void> {
+  if (args.conversationIds.length === 0) {
+    return;
+  }
+  // index: messages_thread
+  await tx.execute(
+    sql`delete from messages
+        where conversation_id = any(${idList(args.conversationIds)})
+          and id <> all(${idList(args.messageIds)})`,
+  );
+  // index: conversations_pkey
+  await tx.execute(
+    sql`update conversations
+        set last_message_at = null, last_message_id = null, last_sender_id = null,
+            last_preview = null
+        where id = any(${idList(args.conversationIds)})`,
+  );
+}
+
+/**
+ * Hands the conversations one person is in to another account, with the messages they sent. The read
+ * marker, the mute and the time at which they cleared it begin anew.
+ */
+export async function reassignConversations(
+  tx: Tx,
+  args: { conversationIds: readonly string[]; from: string; to: string },
+): Promise<void> {
+  if (args.conversationIds.length === 0) {
+    return;
+  }
+  const ids = idList(args.conversationIds);
+  const { from, to } = args;
+  // The pair is stored in uuid order, so both columns are written again.
+  // index: conversations_pkey
+  await tx.execute(
+    sql`update conversations c
+        set user_a = least(n.other, ${to}::uuid), user_b = greatest(n.other, ${to}::uuid),
+            requested_by = case when c.requested_by = ${from}::uuid then ${to}::uuid
+                                else c.requested_by end
+        from (select id, case when user_a = ${from}::uuid then user_b else user_a end as other
+              from conversations
+              where id = any(${ids}) and ${from}::uuid in (user_a, user_b)) n
+        where c.id = n.id`,
+  );
+  // index: conversation_members_pkey
+  await tx.execute(
+    sql`update conversation_members
+        set user_id = ${to}::uuid, last_read_id = null, muted = false, cleared_at = null
+        where conversation_id = any(${ids}) and user_id = ${from}::uuid`,
+  );
+  // index: messages_thread
+  await tx.execute(
+    sql`update messages set sender_id = ${to}::uuid
+        where conversation_id = any(${ids}) and sender_id = ${from}::uuid`,
+  );
+}
+
+export function directEndings({ keeps }: Pick<Host, 'keeps'>) {
+  /** Removed messages whose content may now be cleared, with their object keys. */
+  async function selectPurgeableRemovedMessages(
+    db: Db,
+    args: { removedBefore: Date; limit: number },
+  ): Promise<Array<{ id: string; objectKeys: string[] }>> {
+    // The predicate leaves out `media is not null`: it must imply the index predicate, and media is
+    // never set without media_key.
+    // index: messages_purge
+    const rows = await db.execute<{ id: string; keys: string[] }>(
+      sql`select m.id, ${OBJECT_KEYS} as keys
+          from messages m left join chat_attachments a on a.message_id = m.id
+          where m.deleted_at is not null
+            and m.deleted_at < ${instantParam(args.removedBefore)}
+            and (m.body is not null or m.media_key is not null)
+            and not ${keeps.reportOnDirect(sql`m`)}
+          order by m.deleted_at
+          limit ${args.limit}`,
+      'objects',
+    );
+    return rows.map((row) => ({ id: row.id, objectKeys: row.keys }));
+  }
+
+  /**
+   * Drops the rows, with the name of a file, of refused attachments whose message was removed before
+   * `removedBefore` and holds nothing any more, so that nothing else finds them.
+   */
+  async function clearRefusedAttachments(
+    tx: Tx,
+    args: { removedBefore: Date; held: readonly string[]; limit: number },
+  ): Promise<number> {
+    // Read once a night over what was refused. index: messages_pkey
+    return countOf(
+      tx,
+      sql`delete from chat_attachments where id in (
+            select a.id from chat_attachments a join messages m on m.id = a.message_id
+            where a.state = 'blocked' and a.object_deleted_at is not null
+              and m.deleted_at < ${instantParam(args.removedBefore)}
+              and m.body is null and m.media_key is null
+              and m.id <> all(${idList(args.held)})
+              and not ${keeps.holdOnDirect(sql`m`)}
+            limit ${args.limit})
+          returning 1`,
+    );
+  }
+
+  return { selectPurgeableRemovedMessages, clearRefusedAttachments };
+}

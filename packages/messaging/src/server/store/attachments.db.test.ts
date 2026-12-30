@@ -21,10 +21,11 @@ import {
   host,
   later,
   leave,
-  newId,
+  pairOf,
   say,
   sayWaiting,
   user,
+  writeDirect,
 } from './testing/world.ts';
 import { selectAttachments } from './text.ts';
 
@@ -57,26 +58,13 @@ async function sentFile(roomId: string, userId: string) {
   return { messageId, ...file };
 }
 
-/** An active conversation of two people with a file the first one sent. */
+/** A conversation of two people with a file the first one sent. */
 async function directFile(status: 'request' | 'active' | 'declined' = 'active') {
-  const [ann, ben] = [await user(db()), await user(db())];
-  const [id, messageId] = [newId(), newId()];
-  await db().execute(
-    sql`insert into conversations (id, user_a, user_b, status, requested_by)
-        values (${id}::uuid, least(${ann}::uuid, ${ben}::uuid), greatest(${ann}::uuid, ${ben}::uuid),
-                ${status}, ${ann}::uuid)`,
-  );
-  await db().execute(
-    sql`insert into conversation_members (conversation_id, user_id)
-        values (${id}::uuid, ${ann}::uuid), (${id}::uuid, ${ben}::uuid)`,
-  );
-  await db().execute(
-    sql`insert into messages (id, conversation_id, sender_id, body)
-        values (${messageId}::uuid, ${id}::uuid, ${ann}::uuid, 'With a file')`,
-  );
+  const { ann, ben, conversationId } = await pairOf(db(), status);
+  const messageId = await writeDirect(db(), conversationId, ann);
   const file = await attach(db(), ann, { messageId });
   await ready(file.id);
-  return { ann, ben, conversationId: id, messageId, ...file };
+  return { ann, ben, conversationId, messageId, ...file };
 }
 
 describe('the file of a message in a room', () => {

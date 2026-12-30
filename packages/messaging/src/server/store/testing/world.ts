@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
+import type { SQL } from 'drizzle-orm';
 import { expect } from 'vitest';
 import { refusalOf, slowModeEnd } from '../../standing.ts';
 import { uuidFloor } from '../../ids.ts';
@@ -78,6 +79,39 @@ const records: Host['records'] = {
     sql`(select coalesce(sp.leads_to, sp.id) from test_records sp where sp.id = ${id})`,
 };
 
+/** SQL: a report or a court needs one of these. */
+const kept = (what: 'report' | 'hold', targets: SQL, now?: Date): SQL =>
+  sql`exists (select 1 from test_keeps k
+              where k.what = ${what} and k.target_id in (${targets})
+                and (k.until is null or k.until > ${(now ?? NOW).toISOString()}::timestamptz))`;
+
+const keeps: Host['keeps'] = {
+  reportOnMessage: (m, now) => kept('report', sql`${m}.id`, now),
+  holdOnMessage: (m) => kept('hold', sql`${m}.id, ${m}.room_id`),
+  reportOnRoom: (r, now) => kept('report', sql`${r}.id`, now),
+  holdOnRoom: (r) => kept('hold', sql`${r}.id`),
+  reportOnDirect: (m) =>
+    kept('report', sql`select o.id from messages o where o.conversation_id = ${m}.conversation_id`),
+  holdOnDirect: (m) => kept('hold', sql`${m}.id`),
+};
+
+/** Lets a report or a court need a message or a room. */
+export async function keep(
+  db: Db | Tx,
+  what: 'report' | 'hold',
+  targetId: string,
+  until: Date | null = null,
+): Promise<void> {
+  await db.execute(
+    sql`insert into test_keeps (what, target_id, until)
+        values (${what}, ${targetId}::uuid, ${until?.toISOString() ?? null}::timestamptz)`,
+  );
+}
+
+export async function decide(db: Db, targetId: string): Promise<void> {
+  await db.execute(sql`delete from test_keeps where target_id = ${targetId}::uuid`);
+}
+
 async function tell(tx: Tx, note: object): Promise<void> {
   await tx.execute(sql`insert into test_told (note) values (${JSON.stringify(note)}::jsonb)`);
 }
@@ -93,6 +127,7 @@ export function newId(): string {
 
 export const host: Host = {
   records,
+  keeps,
   newId,
   visibleTo: (viewerId, authorId) =>
     viewerId === null
@@ -107,6 +142,7 @@ export const host: Host = {
   sendsOpen: sql`coalesce((select t.enabled from test_switches t where t.key = 'sends'), true)`,
   mayFillNow: (_tx, { userIds }) => Promise.resolve(userIds),
   emit: tell,
+  dropFlags: (tx, messageIds) => tell(tx, { flagsGoneOf: messageIds }),
   settleFlags: (tx, { messageId, adminId }) => tell(tx, { flagsOf: messageId, adminId }),
   notify: (notice, { tx, throttle }) =>
     tx === undefined ? Promise.resolve() : tell(tx, { notice, every: throttle?.seconds ?? null }),
@@ -270,7 +306,7 @@ export async function send(
     if (slowModeEnd(facts, now) !== null) {
       return { outcome: 'slow_mode' };
     }
-    const id = randomUUID();
+    const id = newId();
     await insertRoomMessage(tx, { ...content, id, epoch: facts.epoch, status: 'sent', now });
     await roomLive(host).emitRoomChange(tx, roomId);
     return { outcome: 'sent', id };
@@ -345,4 +381,54 @@ export async function sayWaiting(
     });
   });
   return { messageId, ...(await attach(db, userId, { roomMessageId: messageId })) };
+}
+
+export type Pair = { ann: string; ben: string; conversationId: string };
+
+/** Two people and their conversation, which the first one asked for. */
+export async function pairOf(
+  db: Db,
+  status: 'request' | 'active' | 'declined' = 'active',
+): Promise<Pair> {
+  const [ann, ben, id] = [await user(db), await user(db), newId()];
+  await db.execute(
+    sql`insert into conversations (id, user_a, user_b, status, requested_by)
+        values (${id}::uuid, least(${ann}::uuid, ${ben}::uuid), greatest(${ann}::uuid, ${ben}::uuid),
+                ${status}, ${ann}::uuid)`,
+  );
+  await db.execute(
+    sql`insert into conversation_members (conversation_id, user_id)
+        values (${id}::uuid, ${ann}::uuid), (${id}::uuid, ${ben}::uuid)`,
+  );
+  return { ann, ben, conversationId: id };
+}
+
+/** Stores a message between two people as it stands after a while, `at` a time and with any state. */
+export async function writeDirect(
+  db: Db,
+  conversationId: string,
+  senderId: string,
+  message: {
+    body?: string | null;
+    status?: 'processing' | 'sent' | 'hidden' | 'blocked';
+    mediaKey?: string | null;
+    uploadId?: string | null;
+    sharedUser?: string | null;
+    at?: Date;
+    removedAt?: Date | null;
+  } = {},
+): Promise<string> {
+  const { body = 'Words', status = 'sent', at = NOW } = message;
+  const sharedUser = message.sharedUser ?? null;
+  const id = newId();
+  await db.execute(
+    sql`insert into messages (id, conversation_id, sender_id, body, status, media_key, upload_id,
+                              shared_type, shared_id, created_at, deleted_at)
+        values (${id}::uuid, ${conversationId}::uuid, ${senderId}::uuid, ${body}::text, ${status},
+                ${message.mediaKey ?? null}::text, ${message.uploadId ?? null}::uuid,
+                ${sharedUser === null ? null : 'user'}::text, ${sharedUser}::uuid,
+                ${at.toISOString()}::timestamptz,
+                ${message.removedAt?.toISOString() ?? null}::timestamptz)`,
+  );
+  return id;
 }

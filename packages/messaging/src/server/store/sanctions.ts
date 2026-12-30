@@ -2,7 +2,8 @@ import { sql } from 'drizzle-orm';
 import type { Db, Tx } from './database.ts';
 import { groupRooms, lockGroup } from './groups.ts';
 import type { Host } from './host.ts';
-import { isoInstant, timestamptz as at } from './sql.ts';
+import { timestamptz as at } from './params.ts';
+import { isoInstant } from './sql.ts';
 
 // What the platform decides about one person in one room. A ban ends an active membership, frees its
 // seat and keeps the person out by every way in; read-only lets them read and not write, for a time or

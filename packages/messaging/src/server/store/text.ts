@@ -12,8 +12,9 @@ import { idArray, isoInstant } from './sql.ts';
 import { roomMessages, users } from './tables.ts';
 import { visibility } from './visible.ts';
 
-// The only code that reads or writes the text of rooms: room_messages.body, rooms.name,
-// room_invitations.group_name and chat_attachments.name. A removed or held message has no text for
+// The text of rooms, for those who may read it: room_messages.body, rooms.name,
+// room_invitations.group_name and chat_attachments.name. Beside this file only copies.ts reads them,
+// and text-end.ts takes them away. A removed or held message has no text for
 // anybody but its author. Every statement is a parameterised template; nothing here logs.
 
 const m = alias(roomMessages, 'm');
@@ -486,53 +487,6 @@ export async function readAttachmentNames(
     'objects',
   );
   return new Map(rows.map((row) => [row.id, row.name]));
-}
-
-/** What a held message carries, as stored: its objects, its original and the name of a file. */
-export async function readHeldAttachment(
-  tx: Tx,
-  of: { roomMessageId: string } | { messageId: string },
-): Promise<{ keys: string[]; uploadId: string | null; name: string | null } | null> {
-  const wanted =
-    'roomMessageId' in of
-      ? sql`room_message_id = ${of.roomMessageId}::uuid`
-      : sql`message_id = ${of.messageId}::uuid`;
-  // index: chat_attachments_room_message_id_key, chat_attachments_message_id_key
-  const [row] = await tx.execute<{ keys: string[]; uploadId: string | null; name: string | null }>(
-    sql`select array_remove(array[object_key, thumb_key, poster_key], null) as keys,
-               upload_id as "uploadId", name
-        from chat_attachments where ${wanted}`,
-    'objects',
-  );
-  return row ?? null;
-}
-
-/**
- * A message of a room for a legal hold: its stored text whatever became of it, before it is removed.
- * The account that wrote it is locked first and then the room, as when somebody writes or reports.
- */
-export async function readRoomMessageForLegalHold(
-  tx: Tx,
-  messageId: string,
-): Promise<{ roomId: string; senderId: string | null; body: string | null } | null> {
-  // index: room_messages_pkey, users_pkey
-  await tx.execute<never>(
-    sql`select 1 from users
-        where id = (select sender_id from room_messages where id = ${messageId}::uuid)
-        for no key update`,
-  );
-  // index: room_messages_pkey, rooms_pkey
-  await tx.execute<never>(
-    sql`select 1 from rooms
-        where id = (select room_id from room_messages where id = ${messageId}::uuid)
-        for no key update`,
-  );
-  const [row] = await tx.execute<{ roomId: string; senderId: string | null; body: string | null }>(
-    sql`select room_id as "roomId", sender_id as "senderId", body from room_messages
-        where id = ${messageId}::uuid for update`,
-    'objects',
-  );
-  return row ?? null;
 }
 
 /** The names of groups by room. A discussion has none and is left out. */

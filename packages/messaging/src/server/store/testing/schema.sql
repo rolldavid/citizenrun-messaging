@@ -32,6 +32,8 @@ create table test_records (
   leads_to uuid,
   standing text not null default 'current'
 );
+-- What a report ('report') or a court ('hold') needs, for good or until a time.
+create table test_keeps (what text not null, target_id uuid not null, until timestamptz);
 create table test_switches (key text primary key, enabled boolean not null);
 -- What the servers were told and what was settled: rows of the transaction that did it.
 create table test_told (place bigint generated always as identity primary key, note jsonb not null);

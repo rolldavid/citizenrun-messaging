@@ -21,13 +21,17 @@ export const SOURCES: readonly string[] = [
     'packages/shared/src/schemas',
     'attachments chats common discussions dm-policy groups messages messages.test realtime-rooms realtime-rooms.test room-messages rooms',
   ),
-  ...at('packages/db/src', 'message-body room-body'),
+  ...at(
+    'packages/db/src',
+    'message-body message-body.int.test room-body room-body-end room-body-review',
+  ),
   ...at(
     'packages/db/src/rooms',
-    'attachments enter events groups held inbox intents leave live readers review.int.test rooms.int.test sanctions send shown state subjects',
+    'attachment-end attachments enter events groups held inbox intents leave live readers review.int.test rooms.int.test sanctions send shown state subjects',
   ),
   ...at('packages/db/src/schema', 'messages rooms social'),
-  ...at('packages/db/src/sql', 'visibility'),
+  ...at('packages/db/src/sql', 'read-in-pages read-in-pages.int.test visibility'),
+  ...at('apps/worker/src/jobs/account', 'delete-rooms.int.test'),
   ...at('apps/api/src/services/limits', 'first-contacts'),
   ...at(
     'apps/api/src/services/messages',

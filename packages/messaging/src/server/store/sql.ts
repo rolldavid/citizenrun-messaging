@@ -15,8 +15,3 @@ export function microInstant(column: SQL): SQL {
 export function idArray(ids: readonly string[]): SQL {
   return sql`${sql.param([...new Set(ids)])}::uuid[]`;
 }
-
-/** A moment as a parameter, to the millisecond. */
-export function timestamptz(date: Date): SQL {
-  return sql`${date.toISOString()}::timestamptz`;
-}

@@ -38,6 +38,8 @@ Two rows of a room are held to the end of a transaction, always in this order:
 
 A change of a group and a sanction hold both (`lockGroup`). Whatever was read before a lock is read again under it. A conversation of two people has one row, held from the first look at it to the end. A server sets `lock_timeout` for each request and takes its turn with `./server/rules` first, so that a crowd at one room holds up no other.
 
-Only `text.ts` and `direct-text.ts` read or write what people wrote: the text of messages, previews, and the names of groups, invitations and files.
+Only `text.ts` and `direct-text.ts` read or write what people wrote: the text of messages, previews, and the names of groups, invitations and files. It leaves for anybody but its readers through `copies.ts` alone: for a report, for whoever looks at a message that is held, for a court, and for the file with a person's own data. `text-end.ts` and `direct-text-end.ts` take it away and cannot read it. `pnpm check:content` holds all of that.
+
+Reports and holds are the application's. It says in `Host.keeps`, as conditions of SQL, what they still need, and in a room each is asked again under the lock before anything goes. Between two people the functions that delete take ids: the application asks right before it calls them.
 
 Licensed under the Apache License 2.0.

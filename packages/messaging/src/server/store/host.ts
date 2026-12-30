@@ -56,6 +56,27 @@ export type Records = {
   standingPerson: (personId: SQL) => SQL;
 };
 
+/**
+ * What still needs a text that would be cleared: a report that is open or was decided a short while
+ * ago, or the order of a court. Each is a condition within the statement that clears, so that nothing
+ * can come between the look and the change: an `exists (…)`, or something in parentheses. The argument
+ * is the name of the row in that statement.
+ */
+export type Keeps = {
+  /** SQL: a report on a message of a room, or the copy another report made of it, needs the message. */
+  reportOnMessage: (message: SQL, now: Date) => SQL;
+  /** SQL: a message of a room, or the whole room it is in, is kept for a court. */
+  holdOnMessage: (message: SQL) => SQL;
+  /** SQL: a report on a room needs it. */
+  reportOnRoom: (room: SQL, now: Date) => SQL;
+  /** SQL: a room is kept for a court. */
+  holdOnRoom: (room: SQL) => SQL;
+  /** SQL: a report in the conversation of a message between two people needs the message. */
+  reportOnDirect: (message: SQL) => SQL;
+  /** SQL: a message between two people is kept for a court. */
+  holdOnDirect: (message: SQL) => SQL;
+};
+
 export type Host = {
   /** SQL: neither of the two has blocked the other; true when nobody is looking. */
   visibleTo: (viewerId: string | null, authorId: AnyColumn | SQL) => SQL;
@@ -99,6 +120,9 @@ export type Host = {
     tx: Tx,
     input: { messageId: string; adminId: string | null; now: Date },
   ) => Promise<void>;
+  /** Deletes what the checks said of messages that go for good. */
+  dropFlags: (tx: Tx, messageIds: readonly string[]) => Promise<void>;
+  keeps: Keeps;
   /** These people have read the room, each up to a place: the notices of answers to them are settled. */
   settleReplies: (
     db: Db,
