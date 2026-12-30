@@ -110,6 +110,10 @@ async function publicName(names: NameSecret, module: KeyLogModule): Promise<Buff
   return certain(await module.run(Buffer.concat([u8(4), names.bytes])));
 }
 
+/** The public key of the names, 32 bytes. An application carries it, and a witness is given it. */
+export const publicKeyOf = (names: NameSecret): Promise<Uint8Array> =>
+  publicName(names, new KeyLogModule());
+
 /** Makes the empty log. On a database that has one it does nothing but check the secret. */
 export async function beginLog(
   writer: Pick<LogWriter, 'pool' | 'names' | 'signer' | 'store' | 'now'>,

@@ -6,12 +6,11 @@ import pg from 'pg';
 import type { CheckKeys } from '../check.ts';
 import type { LogStore } from '../journal.ts';
 import { NameSecret, newSecrets, StateSigner } from '../keys.ts';
-import { KeyLogModule } from '../module.ts';
 import type { LogName, LogState, LogValue } from '../names.ts';
 import { KeyLog } from '../reader.ts';
 import { migrateLog } from '../schema.ts';
 import type { LogSource, LogWriter, Pending, Refusal } from '../writer.ts';
-import { beginLog } from '../writer.ts';
+import { beginLog, publicKeyOf } from '../writer.ts';
 
 // Databases of their own on the server named by MESSAGING_TEST_SERVER, dropped at the end.
 
@@ -193,10 +192,10 @@ export const readerOf = ({ pool, names }: World): KeyLog => new KeyLog({ pool, n
 
 /** What an app carries with it. */
 export async function keysOf(world: World, first?: LogState): Promise<CheckKeys> {
-  const vrf = await new KeyLogModule().run(Buffer.concat([Buffer.of(4), world.names.bytes]));
+  const vrf = await publicKeyOf(world.names);
   const zero = await readerOf(world).state(0);
-  if (vrf === null || zero === null) {
-    throw new Error('a log that was begun has a key and a state');
+  if (zero === null) {
+    throw new Error('a log that was begun has a state');
   }
   return { vrf, first: first ?? zero.state, signers: [world.signer.publicKey] };
 }

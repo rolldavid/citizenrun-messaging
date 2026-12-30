@@ -9,7 +9,14 @@ export type { SignedState, StateKey } from './keys.ts';
 export type { LogName, LogState, LogValue } from './names.ts';
 export { KeyLog, PROOF_LIMITS } from './reader.ts';
 export type { KeyLogOptions, Proof } from './reader.ts';
-export { acceptLostJournal, beginLog, changedSince, LOG_LIMITS, runLog } from './writer.ts';
+export {
+  acceptLostJournal,
+  beginLog,
+  changedSince,
+  LOG_LIMITS,
+  publicKeyOf,
+  runLog,
+} from './writer.ts';
 export type { LogRun, LogSource, LogWriter, Pending, Refusal } from './writer.ts';
 export { witness, WITNESS_LIMITS } from './witness.ts';
 export type {
