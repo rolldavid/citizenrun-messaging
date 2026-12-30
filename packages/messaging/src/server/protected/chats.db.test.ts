@@ -1073,14 +1073,14 @@ describe('a group', () => {
     expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
   });
 
-  it('says which device sent a change, and of a text nothing', async () => {
+  it('says which device sent a change or began the period, and of a text nothing', async () => {
     const [ann, ben, cat] = [await person(db()), await person(db()), await person(db())];
     const { chat } = await group(db(), [ann, ben, cat]);
     await change(db(), chat, ben);
     await say(db(), chat, ben);
     const { queues } = await readEnvelopes(db(), { ...at(cat), queues: [{ chat, after: 0 }] });
     expect(queues[0]?.envelopes.map(({ kind, sender }) => ({ kind, sender }))).toEqual([
-      { kind: 'start', sender: null },
+      { kind: 'start', sender: ref(ann) },
       { kind: 'change', sender: ref(ben) },
       { kind: 'text', sender: null },
     ]);

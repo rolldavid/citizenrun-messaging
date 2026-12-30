@@ -145,13 +145,13 @@ create table chat_envelopes (
   message_id uuid,
   remove_hash bytea,
   bytes bytea,
-  -- Of a change of a group alone: which device sent it.
+  -- Of a change or a start in a group alone: which device sent it.
   sender_id uuid,
   created_at timestamptz not null default now(),
   constraint chat_envelopes_pkey primary key (queue_id, place),
   constraint chat_envelopes_kind_check check (kind in ('text', 'change', 'start')),
   constraint chat_envelopes_text_check check ((kind = 'text') = (message_id is not null and remove_hash is not null)),
-  constraint chat_envelopes_sender_check check (sender_id is null or kind = 'change'),
+  constraint chat_envelopes_sender_check check (sender_id is null or kind <> 'text'),
   constraint chat_envelopes_bytes_check check (case kind
     when 'change' then bytes is not null when 'start' then bytes is null else true end)
 );
@@ -166,8 +166,11 @@ create table chat_cursors (
   device_id uuid not null,
   status text not null default 'active',
   fetched_place bigint not null default 0,
+  -- Where the device came in: nothing of before is given to it, neither the times nor who sent it.
+  came_place bigint not null default 0,
   send_number bigint not null default 0,
-  -- Where the chat stood when the account was suspended, and the places it was never given since.
+  -- Where the chat stood when the account was suspended or left the room, and the places it was never
+  -- given since.
   paused_place bigint,
   skipped int8multirange not null default '{}',
   rejoin_package bytea,

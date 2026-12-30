@@ -141,7 +141,8 @@ const PERIODS_AHEAD = 1_000;
 
 /**
  * What one person may do in a group, with all their devices, of what is counted for the whole group: so
- * nobody uses it up for the others. Renewals of a day, and other changes of an hour that move no device.
+ * nobody uses it up for the others. Renewals of a day; and of an hour other changes that move no device,
+ * those that take a device in again, and the periods somebody begins.
  */
 export const SHARE_OF_ONE = { renewals: 4, changes: 10 } as const;
 
@@ -470,7 +471,7 @@ export function protectedWrites(
       isStart: boolean;
       isGroup: boolean;
     },
-  ): Promise<'no' | 'moves' | 'moves_nobody'> {
+  ): Promise<'no' | 'moves' | 'takes_again' | 'moves_nobody'> {
     const { queueId, device, added, removed, isStart, isGroup } = input;
     const [comers, goers] = [added, removed].map(
       (refs) => new Set(refs.map((each) => each.device)),
@@ -508,7 +509,10 @@ export function protectedWrites(
     }
     const isInside = (id: string): boolean => places.get(id)?.isInside === true;
     const asks = (id: string): boolean => places.get(id)?.asksAgain === true;
-    return [...comers].some((id) => !isInside(id) || asks(id)) || [...goers].some(isInside)
+    if (!isStart && [...comers].some((id) => isInside(id) && asks(id))) {
+      return 'takes_again';
+    }
+    return [...comers].some((id) => !isInside(id)) || [...goers].some(isInside)
       ? 'moves'
       : 'moves_nobody';
   }
@@ -660,8 +664,8 @@ export function protectedWrites(
     // Who was there before may still fetch what came until now. Its numbers begin again with its keys.
     // index: chat_cursors_pkey
     await tx.execute<never>(
-      sql`insert into chat_cursors (queue_id, device_id, status, fetched_place)
-          select ${q}, id, 'active', ${place} from unnest(${idArray(comers)}) comer (id)
+      sql`insert into chat_cursors (queue_id, device_id, status, fetched_place, came_place)
+          select ${q}, id, 'active', ${place}, ${place} from unnest(${idArray(comers)}) comer (id)
           on conflict (queue_id, device_id) do update
             set status = 'active', send_number = 0, rejoin_package = null`,
     );
@@ -746,7 +750,12 @@ export function protectedWrites(
     if (lacking !== null) {
       return lacking;
     }
-    // What brings somebody in or takes somebody out is not counted.
+    // What brings somebody in or takes somebody out is not counted, for whoever is in or out by then is so
+    // once. A device that is taken in again can ask for it as often as it likes.
+    const again = { queueId, account: accountId, isRenewal: false, now };
+    if (isGroup && fits === 'takes_again' && !(await countForOne(tx, again))) {
+      return no('too_many_changes');
+    }
     if (fits === 'moves_nobody') {
       const isRepair = added.length > 0 || removed.length > 0;
       const isRenewal = change.isRenewal && !isRepair;
@@ -841,8 +850,9 @@ export function protectedWrites(
     const place = queue.head + 1;
     const q = sql`${queueId}::uuid`;
     await tx.execute<never>(
-      sql`insert into chat_envelopes (queue_id, place, period, epoch, kind, created_at)
-          values (${q}, ${place}, ${start.period}, ${start.epoch}, 'start', ${at(now)})`,
+      sql`insert into chat_envelopes (queue_id, place, period, epoch, kind, sender_id, created_at)
+          values (${q}, ${place}, ${start.period}, ${start.epoch}, 'start',
+                  ${isGroup ? device.id : null}::uuid, ${at(now)})`,
     );
     // The tree of a group is new with it, and changes are large until its first devices have renewed.
     // Only the owner begins one. A chat of two has a small tree and gets no new count, for either of
@@ -937,6 +947,11 @@ export function protectedWrites(
     }
     if (start.previousPlace !== queue.head || !hasFirstEpoch(start)) {
       return no('epoch_over');
+    }
+    // A period puts everybody out whom it does not bring in, so nobody begins one after the other.
+    const one = { queueId, account: accountId, isRenewal: false, now };
+    if (queue.kind === 'group' && !(await countForOne(tx, one))) {
+      return no('too_many_changes');
     }
     const person = queue.kind === 'dm' ? await otherIn(tx, queueId, accountId) : null;
     const begun = await writeStart(tx, { queue, device, role: may.role, start, person, now });

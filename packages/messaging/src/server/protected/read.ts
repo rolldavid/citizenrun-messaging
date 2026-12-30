@@ -206,7 +206,7 @@ export type StoredEnvelope = {
   message: Uuid | null;
   /** Null for a start, once its author took it away, and when it is not for this device. */
   bytes: Uint8Array | null;
-  /** Which device sent a change of a group. Null for all else, and when the account is gone. */
+  /** Which device sent a change of a group or began its period. Null for all else, and when the account is gone. */
   sender: DeviceRef | null;
   createdAt: Date;
 };
@@ -241,11 +241,14 @@ export async function readEnvelopes(
     endedChange: string;
     /** Texts from the time of a suspension. Their places are named, and nothing else of them. */
     skipped: string;
+    /** Where this device came in. What was before is not even named. */
+    came: string;
     /** The person deleted the chat up to here. Of texts before it, too, the places alone are named. */
     cleared: string;
   }>(
     sql`select q.id as chat, q.head_place as head, q.ended_place as ended,
                q.ended_change as "endedChange", k.skipped::text as skipped,
+               k.came_place as came,
                coalesce((select said.cleared_place from chat_people said
                          where said.queue_id = q.id and said.account_id = ${input.accountId}::uuid),
                         0) as cleared
@@ -280,7 +283,7 @@ export async function readEnvelopes(
             select place, sum(coalesce(octet_length(bytes), 0) + 64) over (order by place)
                             - (coalesce(octet_length(bytes), 0) + 64) as before
             from (select place, bytes from chat_envelopes
-                  where queue_id = ${chat}::uuid and place > ${after}
+                  where queue_id = ${chat}::uuid and place > ${after} and place >= ${state.came}
                   order by place limit ${ENVELOPES_PER_CHAT}) first)
           select e.place, e.period, e.epoch, e.kind,
                  case when kept.is_given then e.message_id end as message,

@@ -228,22 +228,33 @@ async function move(tx: Tx, which: SQL): Promise<string[]> {
 }
 
 /**
- * Notes for held groups where they stood when the account was suspended, and when that is over which
- * places its devices are never given. The changes among them they still get, to follow the keys.
+ * Notes for held groups where they stood when somebody was suspended or left the room, and when that is
+ * over which places their devices are never given. The changes among them they still get, to follow the
+ * keys. `accountId` null: of everybody with a device there.
  */
-async function settlePause(tx: Tx, accountId: string, queueIds: readonly string[]): Promise<void> {
-  // index: users_pkey, chat_devices_account_all, chat_cursors_pkey, chat_queues_pkey
+async function settlePause(
+  tx: Tx,
+  queueIds: readonly string[],
+  accountId: string | null,
+): Promise<void> {
+  // index: chat_cursors_pkey, chat_devices_pkey, users_pkey, room_members_pkey, chat_queues_pkey
   await tx.execute<never>(
     sql`update chat_cursors k
-        set paused_place = case when u.status = 'active' then null
-                                else coalesce(k.paused_place, q.head_place) end,
-            skipped = case when u.status = 'active'
-                           then k.skipped + int8multirange(int8range(k.paused_place, q.head_place, '(]'))
+        set paused_place = case when now.is_there then null
+                                else coalesce(k.paused_place, now.head_place) end,
+            skipped = case when now.is_there
+                           then k.skipped + int8multirange(int8range(k.paused_place, now.head_place, '(]'))
                            else k.skipped end
-        from chat_devices d, users u, chat_queues q
-        where d.account_id = ${accountId}::uuid and u.id = d.account_id and k.device_id = d.id
-          and q.id = k.queue_id and q.id = any(${idArray(queueIds)}) and q.kind = 'group'
-          and (u.status = 'active') = (k.paused_place is not null)`,
+        from (select o.queue_id, o.device_id, q.head_place,
+                     u.status = 'active' and m.user_id is not null as is_there
+              from chat_queues q join chat_cursors o on o.queue_id = q.id
+              join chat_devices d on d.id = o.device_id join users u on u.id = d.account_id
+              left join room_members m
+                on m.room_id = q.room_id and m.user_id = u.id and m.status = 'active'
+              where q.id = any(${idArray(queueIds)}) and q.kind = 'group'
+                and (${accountId}::uuid is null or u.id = ${accountId}::uuid)) now
+        where k.queue_id = now.queue_id and k.device_id = now.device_id
+          and now.is_there = (k.paused_place is not null)`,
   );
 }
 
@@ -253,13 +264,17 @@ async function settlePause(tx: Tx, accountId: string, queueIds: readonly string[
  * let back in, or closes the account; a change of the device list does it by itself.
  */
 export async function noteAccountMoved(tx: Tx, accountId: string): Promise<void> {
-  await settlePause(tx, accountId, await move(tx, queuesOf(accountId)));
+  await settlePause(tx, await move(tx, queuesOf(accountId)), accountId);
 }
 
 /** Somebody came into a group, left it or has another role. In the transaction that did it. */
 export async function noteRoomMoved(tx: Tx, roomId: string): Promise<void> {
   // index: chat_queues_room
-  await move(tx, sql`(select q.id from chat_queues q where q.room_id = ${roomId}::uuid)`);
+  const moved = await move(
+    tx,
+    sql`(select q.id from chat_queues q where q.room_id = ${roomId}::uuid)`,
+  );
+  await settlePause(tx, moved, null);
 }
 
 /** So many requests that wait for a person are named to them at a time. */

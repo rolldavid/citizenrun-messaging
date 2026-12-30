@@ -209,6 +209,8 @@ export const chatCursors = pgTable(
     deviceId: uuid('device_id').notNull(),
     status: text('status').notNull().default('active'),
     fetchedPlace: bigint('fetched_place', { mode: 'number' }).notNull().default(0),
+    /** Where the device came in. Nothing of before is given to it. */
+    camePlace: bigint('came_place', { mode: 'number' }).notNull().default(0),
     sendNumber: bigint('send_number', { mode: 'number' }).notNull().default(0),
     pausedPlace: bigint('paused_place', { mode: 'number' }),
     skipped: places('skipped').notNull().default('{}'),

@@ -8,7 +8,8 @@ import { DAY_MS, NOW, later, user, waiting } from '../store/testing/world.ts';
 import type { RosterPerson } from './host.ts';
 import { holdQueue, noteAccountMoved, noteRoomMoved, readPeople, readQueue } from './queues.ts';
 import { bookAfter, followerByKeys, keepRoster } from './rosters.ts';
-import { readEnvelopes } from './read.ts';
+import { endEnvelopes } from './ending.ts';
+import { noteFetched, readEnvelopes } from './read.ts';
 import {
   change,
   changeOf,
@@ -676,6 +677,132 @@ describe('what one person may do', () => {
     expect(await change(db(), chat, ben, { add: [cat] }, later(HOUR_MS))).toMatchObject(ok);
     expect(await change(db(), chat, ben, {}, later(HOUR_MS))).toEqual(no('later'));
     expect(await change(db(), chat, ben, {}, later(DAY_MS))).toMatchObject(ok);
+  });
+});
+
+describe('what one person may do of what moves devices', () => {
+  it('counts taking a device in again for whoever does it, and nobody newly brought in', async () => {
+    const [ann, ben, cat, dan] = (await people(4)) as [Phone, Phone, Phone, Phone];
+    const { room, chat } = await group(db(), [ann, ben, cat]);
+    const again = async (by: Phone, now = NOW) => {
+      await askAgain(chat, cat);
+      return change(db(), chat, by, { add: [cat], remove: [ref(cat)] }, now);
+    };
+    for (let n = 0; n < SHARE_OF_ONE.changes; n += 1) expect(await again(ben)).toMatchObject(ok);
+    expect(await again(ben)).toEqual(no('too_many_changes'));
+    // Without saying that it goes out first it is the same.
+    expect(await change(db(), chat, ben, { add: [cat] })).toEqual(no('too_many_changes'));
+    // The others are not kept from it, nor is he from what is due.
+    expect(await again(ann)).toMatchObject(ok);
+    await joinRoom(db(), room, dan.account, 'admin');
+    await setRole(room, ben, 'admin');
+    expect(await change(db(), chat, ben, { add: [dan] })).toMatchObject(ok);
+    await leave(room, dan);
+    expect(await change(db(), chat, ben, { remove: [ref(dan)] })).toMatchObject(ok);
+    expect(await again(ben, later(HOUR_MS))).toMatchObject(ok);
+  });
+
+  it('counts the periods somebody begins, and names who began them', async () => {
+    const [ann, ben, cat] = (await people(3)) as [Phone, Phone, Phone];
+    const { room, chat } = await group(db(), [ann, ben, cat]);
+    await setRole(room, ben, 'admin');
+    const roster = [as(ann, 'owner'), as(ben, 'member'), as(cat, 'member')];
+    for (let n = 0; n < SHARE_OF_ONE.changes; n += 1) {
+      expect(await begin(chat, ben, [ann, cat], roster)).toMatchObject(ok);
+    }
+    expect(await begin(chat, ben, [ann, cat], roster)).toEqual(no('too_many_changes'));
+    expect(await begin(chat, ann, [ben, cat], roster)).toMatchObject(ok);
+    const got = await readsFrom(chat, cat, 0);
+    expect(got.map(({ sender }) => sender)).toEqual([
+      ...[ann, ...Array.from({ length: SHARE_OF_ONE.changes }, () => ben), ann].map(ref),
+    ]);
+  });
+});
+
+const readsFrom = async (chat: string, one: Phone, after: number) => {
+  const { id: deviceId } = await deviceOf(db(), one);
+  const asked = { accountId: one.account, deviceId, queues: [{ chat, after }] };
+  return (await readEnvelopes(db(), asked)).queues[0]?.envelopes ?? [];
+};
+
+describe('what a device is given of the time it was not in the group', () => {
+  const comesBack = (room: string, one: Phone) =>
+    db().transaction(async (tx) => {
+      await tx.execute(
+        sql`update room_members set status = 'active', ended_at = null
+            where room_id = ${room}::uuid and user_id = ${one.account}::uuid`,
+      );
+      await noteRoomMoved(tx, room);
+    });
+  const text = async (chat: string, by: Phone) =>
+    expect(await say(db(), chat, by)).toMatchObject(ok);
+  const given = async (chat: string, one: Phone, after = 0) =>
+    (await readsFrom(chat, one, after)).map(
+      ({ place, kind, bytes }) => `${String(place)} ${kind}${bytes === null ? ' empty' : ''}`,
+    );
+
+  it('names nothing of before to a newcomer', async () => {
+    const [ann, ben, cat] = (await people(3)) as [Phone, Phone, Phone];
+    const { room, chat } = await group(db(), [ann, ben]);
+    await text(chat, ann);
+    await change(db(), chat, ben);
+    await joinRoom(db(), room, cat.account);
+    expect(await given(chat, cat)).toEqual([]);
+    expect(await change(db(), chat, ann, { add: [cat] })).toMatchObject(ok);
+    await text(chat, ben);
+    expect(await given(chat, cat)).toEqual(['4 change', '5 text']);
+    // Whoever is only taken in again still gets what came until then.
+    await askAgain(chat, ben);
+    await change(db(), chat, ann, { add: [ben], remove: [ref(ben)] });
+    expect((await given(chat, ben)).length).toBe(6);
+  });
+
+  it('gives nothing from between to somebody who left and came back', async () => {
+    const [ann, ben, cat] = (await people(3)) as [Phone, Phone, Phone];
+    const { room, chat } = await group(db(), [ann, ben, cat]);
+    await text(chat, ann);
+    await leave(room, cat);
+    // Her keys are in the group still, and the texts of the other members are sealed for them.
+    await text(chat, ben);
+    expect(await given(chat, cat)).toEqual([]);
+    // Back before a change took her out: she goes on, without the text from between.
+    await comesBack(room, cat);
+    await text(chat, ben);
+    expect(await given(chat, cat)).toEqual(['1 start empty', '2 text', '3 text empty', '4 text']);
+    // Out once more, and this time out of the keys as well.
+    await leave(room, cat);
+    expect(await change(db(), chat, ann, { remove: [ref(cat)] })).toMatchObject(ok);
+    await text(chat, ann);
+    await comesBack(room, cat);
+    expect(await given(chat, cat)).toEqual([]);
+    expect(await change(db(), chat, ann, { add: [cat] })).toMatchObject(ok);
+    await text(chat, ann);
+    expect(await given(chat, cat)).toEqual(['7 change', '8 text']);
+  });
+
+  it('keeps somebody out who is let back in by one of two, and waits for nobody who left', async () => {
+    const [ann, ben, cat] = (await people(3)) as [Phone, Phone, Phone];
+    const { room, chat } = await group(db(), [ann, ben, cat]);
+    await setStatus(ben, 'suspended');
+    await leave(room, ben);
+    await text(chat, cat);
+    await setStatus(ben, 'active');
+    await text(chat, cat);
+    expect(await given(chat, ben)).toEqual([]);
+    // The others have fetched it all. Ben, out of the room, does not keep it on the server.
+    for (const one of [ann, cat]) {
+      const { id: deviceId } = await deviceOf(db(), one);
+      const queues = [{ chat, place: 3 }];
+      await db().transaction((tx) => noteFetched(tx, { deviceId, queues }));
+    }
+    const swept = await db().transaction((tx) =>
+      endEnvelopes(tx, { now: NOW, after: null, chats: 1_000 }),
+    );
+    expect(swept.ended).toBeGreaterThan(0);
+    expect(await db().$count(sql`chat_envelopes where queue_id = ${chat}::uuid`)).toBe(0);
+    await comesBack(room, ben);
+    await text(chat, ann);
+    expect(await given(chat, ben)).toEqual(['4 text']);
   });
 });
 
