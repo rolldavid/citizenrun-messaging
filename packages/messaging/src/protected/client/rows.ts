@@ -192,6 +192,8 @@ export type NoteRow = { chat: Uuid; place: number; at: UnixSeconds } & (
   | { type: 'missing'; texts: number | null; since: UnixSeconds | null; message: Uuid | null }
   /** Somebody has another identity from here on. */
   | { type: 'new_keys'; by: Uuid }
+  /** The first text of somebody came from a device that was on their list no more. */
+  | { type: 'former_device'; by: Uuid }
 );
 export const keyOfMissing = (chat: Uuid, message: Uuid): string => `${chat}/missing/${message}`;
 export function keyOfNote(note: NoteRow): string {

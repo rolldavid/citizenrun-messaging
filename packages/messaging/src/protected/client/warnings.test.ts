@@ -411,3 +411,73 @@ describe('a clock that stood a year ahead', () => {
     expect(ben.account).toBe(fresh.account);
   });
 });
+
+describe('a first text from a device that is on no list any more', () => {
+  /** Ben writes to Ann from his laptop, and may take it off his list before she reads it. */
+  const writes = async (isFormer: boolean) => {
+    const ben = await world.device('ben', 'Phone');
+    const laptop = await world.device('ben', 'Laptop');
+    const { text } = await chatsOf(laptop.engine).showCode(null);
+    const { request } = await chatsOf(ben.engine).readCode({ text });
+    await chatsOf(ben.engine).connect({ request });
+    await world.pass(60);
+    const ann = await world.device('ann');
+    world.office.hasFrames = false;
+    const chat = await laptop.engine.begin(ann.account);
+    await laptop.write(chat, 'It is me, Ben');
+    await laptop.write(chat, 'on my laptop');
+    const { office } = world;
+    if (isFormer) {
+      await chatsOf(ben.engine).removeDevice({ device: laptop.id });
+      expect(office.devicesOf(ben.account)).toEqual([ben.id]);
+    }
+    await rounds(ann);
+    return { ann, ben, chat };
+  };
+  it('says so once, and the text can be read', async () => {
+    const { ann, ben, chat } = await writes(true);
+    const first = ['other: It is me, Ben', '(former_device)', 'other: on my laptop'];
+    expect(await ann.reads(chat)).toEqual(first);
+    expect((await thread(ann, chat))?.lines[1]).toMatchObject({
+      type: 'former_device',
+      by: ben.account,
+    });
+    // Once the present ones are in, the line stays at its place and nothing else is marked.
+    await ann.engine.accept(chat);
+    await ann.write(chat, 'hello');
+    await world.pass(60);
+    await rounds(ben);
+    await ben.write(chat, 'from my phone');
+    await rounds(ann);
+    expect(await ann.reads(chat)).toEqual([...first, 'me: hello', 'other: from my phone']);
+    await chatsOf(ann.engine).deleteChat({ chat });
+    expect(await ann.reads(chat)).toEqual([]);
+  });
+  it('says nothing of a device that is on the list', async () => {
+    const { ann, chat } = await writes(false);
+    expect(await ann.reads(chat)).toEqual(['other: It is me, Ben', 'other: on my laptop']);
+  });
+});
+
+describe('while protected chats are closed on the server', () => {
+  it.each([
+    [503, 'protected_paused'],
+    [409, 'chat_protected'],
+  ])('a text waits as "paused": %s %s', async (status, code) => {
+    const { ann, ben, chat } = await two();
+    world.office.fault = (route) =>
+      route.startsWith('POST') ? new ServerRefusal(status, code) : null;
+    world.office.asked();
+    await ann.write(chat, 'not another way');
+    await world.pass(3_600);
+    const lines = (await thread(ann, chat))?.lines ?? [];
+    expect(lines.at(-1)).toMatchObject({ state: 'waiting', waitsFor: 'paused', refusal: null });
+    expect(world.office.asked(ann.account).filter((route) => !route.includes('/chat-'))).toEqual(
+      [],
+    );
+    world.office.fault = () => null;
+    await world.pass(600);
+    await rounds(ben);
+    expect((await ben.reads(chat)).at(-1)).toBe('other: not another way');
+  });
+});

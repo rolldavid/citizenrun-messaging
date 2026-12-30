@@ -128,6 +128,11 @@ export type LineView = {
   | { type: 'restarted'; at: UnixSeconds }
   /** Somebody has another identity from here on. The place counts, not the time. */
   | { type: 'new_keys'; at: UnixSeconds; by: Uuid }
+  /**
+   * Stands under the first text of somebody this person had no chat with: the device it came from is not
+   * connected to their account any more. The text can be read all the same.
+   */
+  | { type: 'former_device'; at: UnixSeconds; by: Uuid }
   | { type: 'missing'; from: UnixSeconds; to: UnixSeconds }
   | { type: 'people'; at: UnixSeconds; by: Uuid; came: readonly Uuid[]; left: readonly Uuid[] }
   | { type: 'named'; at: UnixSeconds; by: Uuid; name: string }
@@ -315,6 +320,7 @@ function noteView(kept: Kept, order: number, note: Exclude<Line, TextRow>): Line
         name: kept.blocked.has(note.by) ? '' : note.name,
       };
     case 'new_keys':
+    case 'former_device':
     case 'left':
       return { ...base, type: note.type, at, by: note.by };
   }

@@ -341,9 +341,23 @@ export class Reader {
             contentHash,
             removeToken: null,
           };
+    const before = move.chat(chat);
     this.placed(move, row, place);
     const now = move.chat(chat);
     if (isOwn || now === null) return;
+    if (now.kind === 'dm' && before?.last === null && before.newestOther === null) {
+      // Later ones are held against the lists the chat goes by. For the first there is nothing before it.
+      const { list } = await this.#core.lists.contact(from.account, this.#now());
+      const isListed = list?.devices.some(({ device }) => device === from.device) !== false;
+      const note = {
+        type: 'former_device',
+        chat,
+        place: place + 0.2,
+        at,
+        by: from.account,
+      } as const;
+      if (!isListed) this.#note(move, note);
+    }
     // Another device of this person may have shown it already. Ids are in the order of their times.
     const isRead = now.kind === 'dm' && now.read !== null && message <= now.read;
     move.changeChat(chat, {
@@ -401,7 +415,9 @@ export class Reader {
     let unread = 0;
     for (const { key, order, line } of await move.lines(chat)) {
       const isText = line.type === 'text';
-      if (order <= place || (here && isText && line.place === null)) {
+      // A line that belongs to a text stands a little below it, and goes with it.
+      const stands = Math.floor(line.place ?? order);
+      if (stands <= place || (here && isText && line.place === null)) {
         move.put('texts', key, chat, order, null);
       } else if (isText && line.from.account !== this.#core.device.account) {
         unread += order > row.readPlace ? 1 : 0;
