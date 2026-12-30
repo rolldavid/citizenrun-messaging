@@ -1,5 +1,4 @@
 import { Buffer } from 'node:buffer';
-import { createHash } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import type { Hash } from '../../protected/types.ts';
@@ -18,11 +17,6 @@ export function bytesOfHex(hex: Hash): Uint8Array {
 
 export function hexOf(bytes: Uint8Array): Hash {
   return Buffer.from(bytes).toString('hex');
-}
-
-/** SHA-384 of a text in UTF-8. */
-export function hashOfText(body: string): Hash {
-  return createHash('sha384').update(body, 'utf8').digest('hex');
 }
 
 export const secondsOf = (now: Date): number => Math.floor(now.getTime() / 1000);

@@ -80,7 +80,8 @@ export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessi
 
   /**
    * The old device lets the new one in: the entry, the answer and whatever `alongside` stores count
-   * together or not at all. `alongside` throws to refuse.
+   * together or not at all. `alongside` brings the new device into the own group and gives the place of
+   * that change; it throws to refuse.
    */
   async function approvePairing(
     tx: Tx,
@@ -91,10 +92,12 @@ export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessi
       entry: Uint8Array;
       expected: number;
       answer: Uint8Array;
-      alongside: () => Promise<void>;
+      alongside: () => Promise<number>;
       now: Date;
     },
-  ): Promise<{ ok: true; number: number } | { ok: false; code: PairingRefusal | EntryRefusal }> {
+  ): Promise<
+    { ok: true; number: number; place: number } | { ok: false; code: PairingRefusal | EntryRefusal }
+  > {
     const { accountId, sessionId, request, entry, expected, answer, alongside, now } = input;
     // Before the pairing, as everything that changes a list.
     await holdIdentity(tx, accountId);
@@ -118,14 +121,14 @@ export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessi
       return added;
     }
     // The new device has as long again to fetch the answer.
+    const place = await alongside();
     await tx.execute<never>(
       sql`update chat_pairings
-          set answer = ${bytesParam(answer)}, used_at = ${at(now)},
+          set answer = ${bytesParam(answer)}, place = ${place}, used_at = ${at(now)},
               expires_at = ${at(after(now, PROTECTED_LIMITS.linkSeconds))}
           where id = ${request}::uuid`,
     );
-    await alongside();
-    return added;
+    return { ...added, place };
   }
 
   return { openPairing, approvePairing };
@@ -135,6 +138,8 @@ export type StoredPairing = {
   offer: Uint8Array;
   /** Set once the old device let the new one in. */
   answer: Uint8Array | null;
+  /** Where in the own group the invitation of the new device waits. */
+  place: number | null;
   /** The whole list, once the new device stands on it. */
   entries: Uint8Array[];
 };
@@ -146,8 +151,10 @@ export async function readPairing(
 ): Promise<StoredPairing | null> {
   const { accountId, sessionId, request, now } = input;
   // index: chat_pairings_pkey, chat_devices_session
-  const [row] = await db.execute<Omit<StoredPairing, 'entries'>>(
-    sql`select p.offer, p.answer
+  const [row] = await db.execute<
+    Pick<StoredPairing, 'offer' | 'answer'> & { place: string | null }
+  >(
+    sql`select p.offer, p.answer, p.place
         from chat_pairings p
         where p.id = ${request}::uuid and p.account_id = ${accountId}::uuid
           and p.expires_at > ${at(now)}
@@ -160,5 +167,6 @@ export async function readPairing(
     return null;
   }
   const list = row.answer !== null ? await readDeviceList(db, { accountId }) : null;
-  return { ...row, entries: list?.entries ?? [] };
+  const place = row.place === null ? null : Number(row.place);
+  return { ...row, place, entries: list?.entries ?? [] };
 }

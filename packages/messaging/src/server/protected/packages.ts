@@ -1,12 +1,13 @@
 import { sql } from 'drizzle-orm';
 import { PROTECTED_BYTES_MAX, PROTECTED_LIMITS } from '../../protected/types.ts';
-import type { DeviceRef, Uuid } from '../../protected/types.ts';
+import type { DeviceRef } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
 import { idArray } from '../store/sql.ts';
 import { timestamptz as at } from '../store/params.ts';
-import type { ActiveDevice } from './acts.ts';
+import type { ActiveDevice } from './sessions.ts';
 import { after, bytesParam } from './bytes.ts';
 import type { ProtectedHost } from './host.ts';
+import { noteAccountMoved } from './queues.ts';
 
 // The packages a device leaves here so that others can bring it into a chat while it is away. Each goes
 // out once; the last resort one goes out when no other is left, as often as it is asked for.
@@ -25,6 +26,16 @@ export async function countPackages(db: Db | Tx, deviceId: string, now: Date): P
     'objects',
   );
   return row?.n ?? 0;
+}
+
+async function hasPackage(tx: Tx, deviceId: string, now: Date): Promise<boolean> {
+  // index: chat_key_packages_next
+  const [row] = await tx.execute<{ one: number }>(
+    sql`select 1 as one from chat_key_packages
+        where device_id = ${deviceId}::uuid and expires_at > ${at(now)} limit 1`,
+    'objects',
+  );
+  return row !== undefined;
 }
 
 export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'newId'>) {
@@ -58,6 +69,7 @@ export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'newId'>) {
     } catch {
       return { ok: false, code: 'package_invalid' };
     }
+    const before = await hasPackage(tx, device.id, now);
     for (const { package: bytes, lastResort, expiresAt } of packages) {
       const again = lastResort
         ? sql`on conflict (device_id) where last_resort do update
@@ -79,6 +91,10 @@ export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'newId'>) {
             where device_id = ${device.id}::uuid and not last_resort
             order by expires_at desc, id offset ${PROTECTED_LIMITS.packagesPerDevice})`,
     );
+    if (!before && packages.length > 0) {
+      // Nobody could bring it into a chat until now.
+      await noteAccountMoved(tx, device.accountId);
+    }
     return { ok: true, left: await countPackages(tx, device.id, now) };
   }
 
@@ -86,31 +102,31 @@ export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'newId'>) {
 }
 
 /**
- * One package for each active device of an account, or of those among them that are named. A device
+ * One package for each of these devices, if it is active and of the account named with it. A device
  * without any is left out. Two who ask at once never get the same single one.
  */
 export async function claimPackages(
   tx: Tx,
   input: {
-    accountId: string;
-    devices: readonly Uuid[] | null;
-    /** The asking device, when it is one of the same account. */
-    except: Uuid | null;
+    devices: readonly DeviceRef[];
     now: Date;
   },
 ): Promise<(DeviceRef & { package: Uint8Array })[]> {
-  const { accountId, devices, except, now } = input;
-  // index: chat_devices_account
-  const wanted = await tx.execute<{ id: string }>(
-    sql`select id from chat_devices
-        where account_id = ${accountId}::uuid and status = 'active'
-          and id is distinct from ${except}::uuid
-          and (${devices === null}::boolean or id = any(${idArray(devices ?? [])}))
-        order by id for share`,
+  const { devices, now } = input;
+  // An account stands there once for each of its devices.
+  const pairs = (of: (ref: DeviceRef) => string) => sql`${sql.param(devices.map(of))}::uuid[]`;
+  // index: chat_devices_pkey
+  const wanted = await tx.execute<{ id: string; accountId: string }>(
+    sql`select d.id, d.account_id as "accountId" from chat_devices d
+        where d.status = 'active' and exists (
+          select 1 from unnest(${pairs(({ account }) => account)}, ${pairs(({ device }) => device)}) named (account, id)
+          where named.id = d.id and named.account = d.account_id)
+          and d.id = any(${idArray(devices.map(({ device }) => device))})
+        order by d.id for share`,
     'objects',
   );
-  const found = new Map<string, Uint8Array>();
-  for (const { id } of wanted) {
+  const found: (DeviceRef & { package: Uint8Array })[] = [];
+  for (const { id, accountId } of wanted) {
     // index: chat_key_packages_next
     const [single] = await tx.execute<{ package: Uint8Array }>(
       sql`delete from chat_key_packages where id = (
@@ -132,8 +148,8 @@ export async function claimPackages(
         : [];
     const taken = single ?? last;
     if (taken !== undefined) {
-      found.set(id, taken.package);
+      found.push({ account: accountId, device: id, package: taken.package });
     }
   }
-  return [...found].map(([device, bytes]) => ({ account: accountId, device, package: bytes }));
+  return found;
 }

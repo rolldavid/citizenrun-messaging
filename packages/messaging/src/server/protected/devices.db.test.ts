@@ -1,31 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import type { DeviceActName, SignedEntry } from '../../protected/types.ts';
+import type { SignedEntry } from '../../protected/types.ts';
 import { databaseProblems } from '../store/check.ts';
 import { DAY_MS, MINUTE_MS, NOW, later, toldOf, user, waiting } from '../store/testing/world.ts';
-import { noteDeviceSeen, signedActs } from './acts.ts';
+import { deviceSignIns, holdDeviceOfSession, issueProofValue, noteDeviceSeen } from './sessions.ts';
 import { DeviceIdTakenError, deviceLists, readDeviceList, readDevices } from './devices.ts';
 import { claimPackages, countPackages, keyPackages } from './packages.ts';
 import { pairings, readPairing } from './pairings.ts';
 import { PROTECTED_STORE_TABLES } from './tables.ts';
 import { makeFake, readFake } from './testing/fake-checks.ts';
-import {
-  SECONDS,
-  actOf,
-  firstPhone,
-  host,
-  phone,
-  protectedDatabase,
-  sign,
-} from './testing/world.ts';
+import { SECONDS, deviceOf, firstPhone, host, phone, protectedDatabase } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
 
 const db = protectedDatabase();
-const { addEntry, resetIdentity, confirmList } = deviceLists(host);
+const { addEntry, resetIdentity } = deviceLists(host);
 const { openPairing, approvePairing } = pairings(host);
 const { storePackages } = keyPackages(host);
-const { takeAct } = signedActs(host);
+const { signInDevice } = deviceSignIns(host);
+/** What the old device seals for the new one; nothing here can read it. */
+const SEALED = new Uint8Array([4, 2]);
 
 /** Hands in an entry as the device `one`; `accepted` when it was taken. */
 async function hand(one: Phone, signed: SignedEntry, expected: number, session = one.session) {
@@ -47,7 +41,7 @@ async function hand(one: Phone, signed: SignedEntry, expected: number, session =
 /** The own group, which the old device needs to let another one in. */
 async function withOwnGroup(one: Phone): Promise<void> {
   const chat = randomUUID();
-  const { prepared } = await one.core.chats.start({
+  await one.core.chats.start({
     chat,
     kind: 'own',
     period: 1,
@@ -56,10 +50,7 @@ async function withOwnGroup(one: Phone): Promise<void> {
     previousPlace: null,
     now: SECONDS,
   });
-  await one.core.chats.open(
-    { chat, period: 1, place: 1, kind: 'change', message: null, bytes: prepared.change },
-    SECONDS,
-  );
+  await one.core.chats.started(chat, SECONDS);
 }
 
 async function ask(two: Phone, now = NOW) {
@@ -77,7 +68,7 @@ async function ask(two: Phone, now = NOW) {
 }
 
 /** Lets `two` in with a code, as `one`. */
-async function link(one: Phone, two: Phone, alongside = async (): Promise<void> => {}) {
+async function link(one: Phone, two: Phone, alongside = () => Promise.resolve(7)) {
   const { code } = await ask(two);
   await one.core.link.read(code.text, code.offer, SECONDS);
   const approval = await one.core.link.approve(code.request, SECONDS);
@@ -106,9 +97,19 @@ async function pair(): Promise<{ one: Phone; two: Phone }> {
   await withOwnGroup(one);
   const two = await phone(one.account, 'web');
   const { approved } = await link(one, two);
-  expect(approved).toEqual({ ok: true, number: 2 });
+  expect(approved).toEqual({ ok: true, number: 2, place: 7 });
   return { one, two };
 }
+
+const sessionDevice = (one: Phone, sessionId = one.session) =>
+  db().transaction((tx) => holdDeviceOfSession(tx, { accountId: one.account, sessionId }));
+
+/** A value to sign, for a session of this account. */
+const challenge = async (one: Phone, sessionId = one.session, now = NOW): Promise<Uint8Array> => {
+  const input = { accountId: one.account, sessionId, now };
+  const given = await db().transaction((tx) => issueProofValue(tx, input));
+  return given.value;
+};
 
 async function devicesOf(one: Phone): Promise<string[]> {
   const devices = await readDevices(db(), { accountId: one.account, sessionId: one.session });
@@ -134,7 +135,7 @@ describe('the list of an account', () => {
   it('begins with the entry of its first device', async () => {
     const one = await firstPhone(db());
     const list = await readDeviceList(db(), { accountId: one.account });
-    expect(list).toMatchObject({ account: one.account, number: 1, confirmation: null });
+    expect(list).toMatchObject({ account: one.account, number: 1 });
     expect(list?.entries).toHaveLength(1);
     expect(await readDevices(db(), { accountId: one.account, sessionId: one.session })).toEqual([
       {
@@ -226,9 +227,10 @@ describe('the list of an account', () => {
 });
 
 describe('a device that goes', () => {
-  it('loses its session, its packages and its challenge in the same step', async () => {
+  it('loses its session, its packages and its value in the same step', async () => {
     const { one, two } = await pair();
-    const device = await actOf(db(), two);
+    const device = await deviceOf(db(), two);
+    await challenge(two);
     const made = await two.core.packages.make(3, true, SECONDS);
     await db().transaction((tx) =>
       storePackages(tx, {
@@ -244,19 +246,15 @@ describe('a device that goes', () => {
     expect(await hand(one, removal, 2)).toEqual({ ok: true, number: 3 });
     expect(await devicesOf(one)).toEqual([one.core.device.device]);
     expect(await toldOf(db(), two.session)).toEqual([{ ended: two.session }]);
-    const [left] = await db().execute<{ packages: number; challenges: number }>(
+    const [left] = await db().execute<{ packages: number; proofs: number }>(
       sql`select (select count(*)::int from chat_key_packages
                   where device_id = ${device.id}::uuid) as packages,
-                 (select count(*)::int from chat_challenges
-                  where session_id = ${two.session}::uuid) as challenges`,
+                 (select count(*)::int from chat_device_proofs
+                  where session_id = ${two.session}::uuid) as proofs`,
       'objects',
     );
-    expect(left).toEqual({ packages: 0, challenges: 0 });
-    const act = await sign(db(), two, { act: 'packages', body: '{}' });
-    const after = await db().transaction((tx) =>
-      takeAct(tx, { accountId: two.account, sessionId: two.session, ...act, now: NOW }),
-    );
-    expect(after).toEqual({ ok: false, code: 'device_not_active' });
+    expect(left).toEqual({ packages: 0, proofs: 0 });
+    expect(await sessionDevice(two)).toBeNull();
   });
 
   it('is only taken out by a session of the device that signed it', async () => {
@@ -273,14 +271,16 @@ describe('a device that goes', () => {
     expect(await devicesOf(one)).toHaveLength(2);
   });
 
-  it('waits for an act of the device that is under way', async () => {
+  it('waits for what the device is doing', async () => {
     const { one, two } = await pair();
-    const act = await sign(db(), two, { act: 'fetched', body: '{}' });
     const removal = await one.core.lists.remove(two.core.device.device, SECONDS);
     let removed: Promise<unknown> = Promise.resolve();
     await db().transaction(async (tx) => {
-      const input = { accountId: two.account, sessionId: two.session, ...act, now: NOW };
-      expect(await takeAct(tx, input)).toMatchObject({ ok: true });
+      const held = await holdDeviceOfSession(tx, {
+        accountId: two.account,
+        sessionId: two.session,
+      });
+      expect(held?.id).toBe(two.core.device.device);
       removed = hand(one, removal, 2);
       await waiting(db());
     });
@@ -296,6 +296,20 @@ describe('a device that goes', () => {
     expect(now?.device).not.toBe(before);
     expect(now?.isThis).toBe(true);
     expect(await toldOf(db(), one.session)).toEqual([]);
+  });
+
+  it('gives its place to new keys from a new session too, but not from one of another device', async () => {
+    const { one, two } = await pair();
+    const replaced = await one.core.lists.replace(SECONDS);
+    expect(await hand(one, replaced, 2, two.session)).toEqual({
+      ok: false,
+      code: 'device_not_active',
+    });
+    const session = randomUUID();
+    expect(await hand(one, replaced, 2, session)).toEqual({ ok: true, number: 3 });
+    expect((await sessionDevice(one, session))?.id).toBe(one.core.device.device);
+    expect(await toldOf(db(), one.session)).toEqual([{ ended: one.session }]);
+    expect(await sessionDevice(one)).toBeNull();
   });
 });
 
@@ -313,7 +327,7 @@ describe('the recovery key', () => {
     const lost = await phone(one.account, 'android');
     const back = await lost.core.recovery.restore(
       secret,
-      { head: setup.head, index: setup.index, entries: list?.entries ?? [] },
+      { entries: list?.entries ?? [], sealed: setup.sealed },
       SECONDS,
     );
     expect(await hand(lost, { ...back, view: undefined as never }, 2)).toEqual({
@@ -404,32 +418,6 @@ describe('a new identity', () => {
   });
 });
 
-describe('a confirmation', () => {
-  const confirm = (one: Phone, confirmation: Uint8Array) =>
-    db().transaction((tx) => confirmList(tx, { accountId: one.account, confirmation, now: NOW }));
-
-  it('is kept when it is of the list as it stands, and never replaces a later one', async () => {
-    const one = await firstPhone(db());
-    const old = await one.core.lists.confirm(SECONDS - 500);
-    const newest = await one.core.lists.confirm(SECONDS - 100);
-    expect(await confirm(one, newest.confirmation)).toEqual({ ok: true });
-    expect(await confirm(one, old.confirmation)).toEqual({ ok: true });
-    const list = await readDeviceList(db(), { accountId: one.account });
-    expect(list?.confirmedAt).toEqual(later(-100_000));
-  });
-
-  it('of an older list, or of somebody else, is refused', async () => {
-    const one = await firstPhone(db());
-    await withOwnGroup(one);
-    const old = await one.core.lists.confirm(SECONDS);
-    await link(one, await phone(one.account));
-    expect(await confirm(one, old.confirmation)).toEqual({ ok: false, code: 'list_changed' });
-    const other = await firstPhone(db());
-    const theirs = await other.core.lists.confirm(SECONDS);
-    expect(await confirm(one, theirs.confirmation)).toEqual({ ok: false, code: 'list_invalid' });
-  });
-});
-
 describe('a pairing', () => {
   it('lets the new device in, with its own session, and gives it the answer and the list', async () => {
     const one = await firstPhone(db());
@@ -449,6 +437,7 @@ describe('a pairing', () => {
     });
     expect(read?.entries).toHaveLength(2);
     expect([...(read?.answer ?? [])]).toEqual([...approval.answer]);
+    expect(read?.place).toBe(7);
   });
 
   it('stores nothing at all when what goes with it is refused', async () => {
@@ -474,8 +463,8 @@ describe('a pairing', () => {
           request: which,
           entry: approval.entry,
           expected: 2,
-          answer: approval.answer,
-          alongside: () => Promise.resolve(),
+          answer: SEALED,
+          alongside: () => Promise.resolve(7),
           now,
         }),
       );
@@ -503,15 +492,15 @@ describe('a pairing', () => {
           request,
           entry: approval.entry,
           expected: 1,
-          answer: approval.answer,
-          alongside: () => Promise.resolve(),
+          answer: SEALED,
+          alongside: () => Promise.resolve(7),
           now: NOW,
         }),
       );
     expect(await approve(other.request)).toEqual({ ok: false, code: 'list_invalid' });
     const direct = { ...approval, view: undefined as never };
     expect(await hand(one, direct, 1)).toEqual({ ok: false, code: 'list_invalid' });
-    expect(await approve(code.request)).toEqual({ ok: true, number: 2 });
+    expect(await approve(code.request)).toEqual({ ok: true, number: 2, place: 7 });
   });
 
   it('is seen by the two sides alone', async () => {
@@ -538,7 +527,7 @@ describe('a pairing', () => {
         accountId: two.account,
         sessionId: two.session,
         request: randomUUID(),
-        offer: new Uint8Array(32 * 1024 + 1),
+        offer: new Uint8Array(16 * 1024 + 1),
         now: NOW,
       }),
     );
@@ -569,64 +558,99 @@ describe('a pairing', () => {
   });
 });
 
-describe('a signed act', () => {
-  const take = async (
+describe('the device of a session', () => {
+  it('is nobody’s in a session that never proved one, and in one of another account', async () => {
+    const one = await firstPhone(db());
+    expect(await sessionDevice(one, randomUUID())).toBeNull();
+    const stranger = { ...one, account: await user(db()) };
+    expect(await sessionDevice(stranger)).toBeNull();
+  });
+
+  it('is its own, and not another one of the same account', async () => {
+    const { one, two } = await pair();
+    expect((await sessionDevice(one))?.id).toBe(one.core.device.device);
+    expect((await sessionDevice(two))?.id).toBe(two.core.device.device);
+  });
+});
+
+describe('a sign-in of a device', () => {
+  const proof = async (one: Phone, value: Uint8Array, session: string): Promise<Uint8Array> => {
+    const { signature } = await one.core.proveDevice({ value, account: one.account, session });
+    return signature;
+  };
+  const signIn = (
     one: Phone,
-    signed: Awaited<ReturnType<typeof sign>>,
-    change: { act?: DeviceActName; body?: string; chat?: string; count?: number; now?: Date } = {},
-    sessionId = one.session,
+    session: string,
+    signature: Uint8Array,
+    { device = one.core.device.device, account = one.account, now = NOW } = {},
   ) =>
     db().transaction((tx) =>
-      takeAct(tx, { accountId: one.account, sessionId, ...signed, now: NOW, ...change }),
+      signInDevice(tx, { accountId: account, sessionId: session, device, signature, now }),
     );
+  const no = { ok: false, code: 'proof_invalid' };
 
-  it('counts once, for the act, the body and the chat it was made for', async () => {
+  it('makes the new session its own, and the old one has no device any more', async () => {
     const one = await firstPhone(db());
-    const chat = randomUUID();
-    const signed = await sign(db(), one, { act: 'change', chat, body: '{"a":1}' });
-    const no = { ok: false, code: 'act_invalid' };
-    expect(await take(one, signed, { act: 'period' })).toEqual(no);
-    const next = await sign(db(), one, { act: 'change', chat, body: '{"a":1}' });
-    expect(await take(one, next, { body: '{"a":2}' })).toEqual(no);
-    const third = await sign(db(), one, { act: 'change', chat, body: '{"a":1}' });
-    expect(await take(one, third, { chat: randomUUID() })).toEqual(no);
-    const good = await sign(db(), one, { act: 'change', chat, body: '{"a":1}' });
-    expect(await take(one, good)).toMatchObject({ ok: true });
-    expect(await take(one, good)).toEqual(no);
+    const session = randomUUID();
+    const signed = await proof(one, await challenge(one, session), session);
+    expect(await signIn(one, session, signed)).toMatchObject({ ok: true });
+    expect((await sessionDevice(one, session))?.id).toBe(one.core.device.device);
+    expect(await sessionDevice(one)).toBeNull();
   });
 
-  it('is over with its challenge, after ten minutes or when a new one was given', async () => {
+  it('counts once, for ten minutes, and not after a newer value was given', async () => {
     const one = await firstPhone(db());
-    const old = await sign(db(), one, { act: 'fetched', body: '{}' });
-    expect(await take(one, old, { now: later(11 * MINUTE_MS) })).toEqual({
+    const session = randomUUID();
+    const first = await proof(one, await challenge(one, session), session);
+    expect(await signIn(one, session, first)).toMatchObject({ ok: true });
+    expect(await signIn(one, session, first)).toEqual(no);
+    const second = await proof(one, await challenge(one, session), session);
+    await challenge(one, session);
+    expect(await signIn(one, session, second)).toEqual(no);
+    const third = await proof(one, await challenge(one, session), session);
+    expect(await signIn(one, session, third, { now: later(10 * MINUTE_MS) })).toEqual(no);
+  });
+
+  it('is used up by a try that fails', async () => {
+    const one = await firstPhone(db());
+    const session = randomUUID();
+    const given = await challenge(one, session);
+    expect(await signIn(one, session, makeFake({ is: 'other' }))).toEqual(no);
+    expect(await signIn(one, session, await proof(one, given, session))).toEqual(no);
+  });
+
+  it('does not count for another session or another account', async () => {
+    const [one, other] = [await firstPhone(db()), await firstPhone(db())];
+    const [session, elsewhere] = [randomUUID(), randomUUID()];
+    const signed = await proof(one, await challenge(one, session), session);
+    await challenge(one, elsewhere);
+    expect(await signIn(one, elsewhere, signed)).toEqual(no);
+    await challenge(other, elsewhere);
+    expect(await signIn(other, elsewhere, signed)).toEqual(no);
+    expect(await signIn(one, elsewhere, signed, { account: other.account })).toEqual({
       ok: false,
-      code: 'act_invalid',
+      code: 'device_not_active',
     });
-    await sign(db(), one, { act: 'fetched', body: '{}' });
-    expect(await take(one, old)).toEqual({ ok: false, code: 'act_invalid' });
+    // The value was given to one account, and the session is said to be of the other.
+    const crossed = await proof(other, await challenge(one, elsewhere), elsewhere);
+    expect(await signIn(other, elsewhere, crossed)).toEqual(no);
+    expect(await sessionDevice(one, session)).toBeNull();
   });
 
-  it('of a device that signed in anew ties it to that session', async () => {
-    const one = await firstPhone(db());
-    const back = { ...one, session: randomUUID() };
-    await actOf(db(), back);
-    const [device] = await readDevices(db(), { accountId: one.account, sessionId: back.session });
-    expect(device?.isThis).toBe(true);
-  });
-
-  it('is nobody else’s: a session of the account without the keys gets nothing', async () => {
-    const one = await firstPhone(db());
-    const thief = await phone(one.account);
-    const signed = await sign(db(), thief, { act: 'packages', body: '{}' });
-    const asOwner = { ...signed, device: one.core.device.device };
-    expect(await take(thief, signed)).toEqual({ ok: false, code: 'device_not_active' });
-    expect(await take(thief, asOwner)).toEqual({ ok: false, code: 'act_invalid' });
+  it('is refused to a device that was taken off the list', async () => {
+    const { one, two } = await pair();
+    const session = randomUUID();
+    const signed = await proof(two, await challenge(two, session), session);
+    const removal = await one.core.lists.remove(two.core.device.device, SECONDS);
+    await hand(one, removal, 2);
+    expect(await signIn(two, session, signed)).toEqual({ ok: false, code: 'device_not_active' });
+    expect(await sessionDevice(two, session)).toBeNull();
   });
 });
 
 describe('packages', () => {
   const fill = async (one: Phone, count: number, last: boolean, now = NOW) => {
-    const device = await actOf(db(), one);
+    const device = await deviceOf(db(), one);
     const made = await one.core.packages.make(count, last, SECONDS);
     const packages = made.packages.map((each) => ({
       ...each,
@@ -634,15 +658,13 @@ describe('packages', () => {
     }));
     return db().transaction((tx) => storePackages(tx, { device, packages, now }));
   };
-  const claim = (one: Phone, input: { devices?: string[]; except?: string; now?: Date } = {}) =>
-    db().transaction((tx) =>
-      claimPackages(tx, {
-        accountId: one.account,
-        devices: input.devices ?? null,
-        except: input.except ?? null,
-        now: input.now ?? NOW,
-      }),
-    );
+  const claim = (one: Phone, input: { devices?: string[]; now?: Date } = {}) => {
+    const devices = (input.devices ?? [one.core.device.device]).map((device) => ({
+      account: one.account,
+      device,
+    }));
+    return db().transaction((tx) => claimPackages(tx, { devices, now: input.now ?? NOW }));
+  };
   const numbers = (claimed: { package: Uint8Array }[]) =>
     claimed.map(
       ({ package: bytes }) => readFake<{ is: 'package'; number: number }>(bytes, 'package').number,
@@ -663,15 +685,17 @@ describe('packages', () => {
     expect(taken.flatMap(numbers).sort()).toEqual([1, 2, 3, 4, 5]);
   });
 
-  it('are one for each device, for those named, and never for the device that asks', async () => {
+  it('are one for each device that is named, if it is that account’s', async () => {
     const { one, two } = await pair();
     await fill(one, 1, true);
     await fill(two, 1, true);
-    expect(await claim(one)).toHaveLength(2);
     const [mine, theirs] = [one.core.device.device, two.core.device.device];
-    expect((await claim(one, { except: mine })).map(({ device }) => device)).toEqual([theirs]);
-    expect((await claim(one, { devices: [mine] })).map(({ device }) => device)).toEqual([mine]);
+    expect((await claim(one, { devices: [mine, theirs] })).map(({ device }) => device)).toEqual(
+      [mine, theirs].sort(),
+    );
     expect(await claim(one, { devices: [randomUUID()] })).toEqual([]);
+    const other = await firstPhone(db());
+    expect(await claim(other, { devices: [mine] })).toEqual([]);
   });
 
   it('are not given out when they are over', async () => {
@@ -694,7 +718,7 @@ describe('packages', () => {
 
   it('of another device, too many or for too long are refused, and none of them stays', async () => {
     const [one, other] = [await firstPhone(db()), await firstPhone(db())];
-    const device = await actOf(db(), one);
+    const device = await deviceOf(db(), one);
     const own = await one.core.packages.make(11, false, SECONDS);
     const theirs = await other.core.packages.make(1, false, SECONDS);
     const at = (seconds: number) => new Date(seconds * 1000);

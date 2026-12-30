@@ -26,12 +26,9 @@ create table chat_identities (
   created_at timestamptz not null default now(),
   list_number integer not null,
   list_hash bytea not null,
-  confirmation bytea,
-  confirmed_at timestamptz,
   constraint chat_identities_pkey primary key (account_id, identity),
   constraint chat_identities_state_check check (state in ('current', 'replaced')),
-  constraint chat_identities_number_check check (list_number >= 1),
-  constraint chat_identities_confirmed_check check ((confirmation is null) = (confirmed_at is null))
+  constraint chat_identities_number_check check (list_number >= 1)
 );
 create unique index chat_identities_current on chat_identities (account_id) where state = 'current';
 
@@ -73,19 +70,152 @@ create table chat_pairings (
   session_id uuid not null,
   offer bytea not null,
   answer bytea,
+  -- Of the change in the own group that brings the new device in.
+  place bigint,
   expires_at timestamptz not null,
   used_at timestamptz,
-  constraint chat_pairings_used_check check ((answer is null) = (used_at is null))
+  constraint chat_pairings_used_check check (
+    (answer is null) = (used_at is null) and (place is null) = (used_at is null))
 );
 create index chat_pairings_account on chat_pairings (account_id);
 create unique index chat_pairings_session on chat_pairings (session_id);
 create index chat_pairings_expires on chat_pairings (expires_at);
 
-create table chat_challenges (
+create table chat_device_proofs (
   session_id uuid primary key,
-  challenge bytea not null,
-  count bigint not null default 0,
+  account_id uuid not null references users (id) on delete cascade,
+  value bytea not null,
   expires_at timestamptz not null,
-  constraint chat_challenges_size_check check (octet_length(challenge) = 32)
+  constraint chat_device_proofs_size_check check (octet_length(value) = 32)
 );
-create index chat_challenges_expires on chat_challenges (expires_at);
+create index chat_device_proofs_account on chat_device_proofs (account_id);
+create index chat_device_proofs_expires on chat_device_proofs (expires_at);
+
+create table chat_queues (
+  id uuid primary key,
+  kind text not null,
+  conversation_id uuid references conversations (id) on delete cascade,
+  room_id uuid references rooms (id) on delete cascade,
+  account_id uuid references users (id) on delete cascade,
+  period integer not null default 1,
+  epoch bigint not null default 0,
+  head_place bigint not null default 0,
+  ended_place bigint not null default 0,
+  -- The last change among the places that ended; 0 while there is none.
+  ended_change bigint not null default 0,
+  lists bigint not null default 1,
+  change_due boolean not null default true,
+  -- Changes that only renewed keys: the first ones of a period, then those of a day.
+  renewals_first integer not null default 0,
+  renewals_on date,
+  renewals integer not null default 0,
+  -- Others that bring nobody in and take nobody out, by the hour.
+  changes_hour timestamptz,
+  changes integer not null default 0,
+  created_at timestamptz not null default now(),
+  constraint chat_queues_kind_check check (kind in ('dm', 'group', 'own')),
+  constraint chat_queues_of_check check (case kind
+    when 'dm' then conversation_id is not null and room_id is null and account_id is null
+    when 'group' then conversation_id is null and room_id is not null and account_id is null
+    else conversation_id is null and room_id is null and account_id is not null end),
+  constraint chat_queues_places_check check (
+    period >= 1 and epoch >= 0 and ended_change between 0 and ended_place and ended_place <= head_place)
+);
+create unique index chat_queues_conversation on chat_queues (conversation_id) where conversation_id is not null;
+create unique index chat_queues_room on chat_queues (room_id) where room_id is not null;
+create unique index chat_queues_account on chat_queues (account_id) where account_id is not null;
+create index chat_queues_unswept on chat_queues (id) where ended_place < head_place;
+
+create table chat_envelopes (
+  queue_id uuid not null references chat_queues (id) on delete cascade,
+  place bigint not null,
+  period integer not null,
+  epoch bigint not null,
+  kind text not null,
+  message_id uuid,
+  remove_hash bytea,
+  bytes bytea,
+  created_at timestamptz not null default now(),
+  constraint chat_envelopes_pkey primary key (queue_id, place),
+  constraint chat_envelopes_kind_check check (kind in ('text', 'change', 'start')),
+  constraint chat_envelopes_text_check check ((kind = 'text') = (message_id is not null and remove_hash is not null)),
+  constraint chat_envelopes_bytes_check check (case kind
+    when 'change' then bytes is not null when 'start' then bytes is null else true end)
+);
+-- Ciphertext does not get smaller: compressing it is work for nothing.
+alter table chat_envelopes alter column bytes set storage external;
+create unique index chat_envelopes_message on chat_envelopes (message_id, queue_id) where message_id is not null;
+
+create table chat_cursors (
+  queue_id uuid not null references chat_queues (id) on delete cascade,
+  -- Without a reference: the place of a device in a group stays when its account is deleted, until a
+  -- change has taken its keys out.
+  device_id uuid not null,
+  status text not null default 'active',
+  fetched_place bigint not null default 0,
+  send_number bigint not null default 0,
+  -- Where the chat stood when the account was suspended, and the places it was never given since.
+  paused_place bigint,
+  skipped int8multirange not null default '{}',
+  rejoin_package bytea,
+  constraint chat_cursors_pkey primary key (queue_id, device_id),
+  constraint chat_cursors_status_check check (status in ('active', 'out'))
+) with (fillfactor = 80);
+create index chat_cursors_device on chat_cursors (device_id, queue_id);
+create index chat_cursors_rejoin on chat_cursors (queue_id) where rejoin_package is not null;
+
+create table chat_sealed_files (
+  id uuid primary key,
+  queue_id uuid references chat_queues (id) on delete set null,
+  message_id uuid,
+  account_id uuid references users (id) on delete set null,
+  object_key text not null unique,
+  sealed_bytes bigint not null,
+  state text not null default 'uploading',
+  created_at timestamptz not null default now(),
+  constraint chat_sealed_files_state_check check (state in ('uploading', 'ready', 'used', 'gone')),
+  -- Whoever uploaded a file is not known any more once a text or a change has taken it.
+  constraint chat_sealed_files_used_check check (state <> 'used' or account_id is null),
+  constraint chat_sealed_files_size_check check (sealed_bytes > 0)
+);
+create index chat_sealed_files_message on chat_sealed_files (message_id) where message_id is not null;
+create index chat_sealed_files_queue on chat_sealed_files (queue_id) where queue_id is not null;
+create index chat_sealed_files_account on chat_sealed_files (account_id) where account_id is not null;
+create index chat_sealed_files_age on chat_sealed_files (created_at) where state <> 'gone';
+create index chat_sealed_files_gone on chat_sealed_files (id) where state = 'gone';
+
+create table chat_tree_pieces (
+  hash bytea primary key,
+  -- A small piece stands here itself, a large one in the store of objects.
+  body bytea,
+  object_key text unique,
+  bytes integer not null,
+  created_at timestamptz not null default now(),
+  constraint chat_tree_pieces_where_check check ((body is null) <> (object_key is null))
+);
+alter table chat_tree_pieces alter column body set storage external;
+create index chat_tree_pieces_age on chat_tree_pieces (created_at);
+
+create table chat_invitations (
+  queue_id uuid not null references chat_queues (id) on delete cascade,
+  place bigint not null,
+  welcome bytea not null,
+  roster bytea not null,
+  tree bytea[] not null,
+  created_at timestamptz not null default now(),
+  constraint chat_invitations_pkey primary key (queue_id, place),
+  constraint chat_invitations_tree_check check (cardinality(tree) >= 1)
+);
+create index chat_invitations_tree on chat_invitations using gin (tree);
+create index chat_invitations_age on chat_invitations (created_at);
+
+create table chat_welcomes (
+  queue_id uuid not null,
+  place bigint not null,
+  device_id uuid not null references chat_devices (id) on delete cascade,
+  secrets bytea not null,
+  constraint chat_welcomes_pkey primary key (queue_id, place, device_id),
+  constraint chat_welcomes_invitation_fkey foreign key (queue_id, place)
+    references chat_invitations (queue_id, place) on delete cascade
+);
+create index chat_welcomes_device on chat_welcomes (device_id, queue_id);

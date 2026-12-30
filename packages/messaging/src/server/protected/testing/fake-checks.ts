@@ -1,5 +1,4 @@
 import { Buffer } from 'node:buffer';
-import { hashOfText as hashOf } from '../bytes.ts';
 import { FAKE_MARK, fakeHash } from '../../../protected/testing/fake-core.ts';
 import { ProtectedError } from '../../../protected/types.ts';
 import type { DeviceClass, Hash, ListAction, Uuid } from '../../../protected/types.ts';
@@ -21,6 +20,8 @@ type Entry = {
   time: number;
   request?: Uuid;
 };
+
+type FakeProof = { is: 'proof of device'; account: Uuid; session: Uuid; value: number[] };
 
 export function readFake<T extends { is: string }>(bytes: Uint8Array, is: T['is']): T {
   const text = Buffer.from(bytes).toString('utf8');
@@ -89,29 +90,14 @@ const checkList: SignatureChecks['checkList'] = (account, entries) => {
 
 export const fakeChecks: SignatureChecks = {
   checkList,
-  checkConfirmation: (account, entries, confirmation, now) => {
-    const given = readFake<{ is: 'confirmation'; account: Uuid; hash: Hash; time: number }>(
-      confirmation,
-      'confirmation',
-    );
-    if (given.account !== account) {
-      return refuse();
-    }
-    return given.hash === checkList(account, entries).hash ? Math.min(given.time, now) : null;
-  },
-  checkAct: (key, given, signature) => {
-    const { act, by } = readFake<{
-      is: 'act';
-      act: { act: string; chat: Uuid | null; challenge: string; count: number; body: string };
-      by: { device: Uuid };
-    }>(signature, 'act');
+  hashOf: (bytes) => fakeHash(bytes.join()),
+  // The core of tests does not say which device it is, for it has no keys.
+  checkProof: ({ account }, session, value, signature) => {
+    const given = readFake<FakeProof>(signature, 'proof of device');
     if (
-      Buffer.from(key).toString('hex') !== fakeKey(by.device) ||
-      act.act !== given.act ||
-      act.chat !== given.chat ||
-      act.challenge !== Buffer.from(given.challenge).toString('base64url') ||
-      act.count !== given.count ||
-      hashOf(act.body) !== given.bodyHash
+      given.account !== account ||
+      given.session !== session ||
+      given.value.join() !== Array.from(value).join()
     ) {
       refuse();
     }

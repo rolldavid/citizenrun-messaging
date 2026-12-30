@@ -1,19 +1,12 @@
-import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { fakeCores } from '../../../protected/testing/fake-core.ts';
-import type {
-  DeviceActName,
-  DeviceClass,
-  ProtectedCore,
-  UnixSeconds,
-  Uuid,
-} from '../../../protected/types.ts';
+import type { DeviceClass, ProtectedCore, UnixSeconds, Uuid } from '../../../protected/types.ts';
 import type { Db } from '../../store/database.ts';
 import { testDatabase } from '../../store/testing/database.ts';
-import { NOW, user } from '../../store/testing/world.ts';
-import { issueChallenge, signedActs } from '../acts.ts';
-import type { ActiveDevice } from '../acts.ts';
+import { NOW, host as storeHost, user } from '../../store/testing/world.ts';
+import { holdDeviceOfSession } from '../sessions.ts';
+import type { ActiveDevice } from '../sessions.ts';
 import { secondsOf } from '../bytes.ts';
 import { deviceLists } from '../devices.ts';
 import type { ProtectedHost } from '../host.ts';
@@ -36,6 +29,11 @@ export const host: ProtectedHost = {
   emit: async (tx, note) => {
     await tx.execute(sql`insert into test_told (note) values (${JSON.stringify(note)}::jsonb)`);
   },
+  wake: async (tx, { from, ...notice }) => {
+    const woken = JSON.stringify({ woken: notice, but: from });
+    await tx.execute(sql`insert into test_told (note) values (${woken}::jsonb)`);
+  },
+  store: storeHost,
   endSessions: async (tx, sessions) => {
     for (const session of sessions) {
       await tx.execute(
@@ -80,39 +78,13 @@ export async function firstPhone(db: Db): Promise<Phone> {
   return one;
 }
 
-/** What a device signs for a route, over a challenge of its session. */
-export async function sign(
-  db: Db,
-  { session, core }: Phone,
-  input: { act: DeviceActName; chat?: Uuid | null; body: string; count?: number; now?: Date },
-) {
-  const { act, chat = null, body, count = 1, now = NOW } = input;
-  const { challenge } = await db.transaction((tx) =>
-    issueChallenge(tx, { sessionId: session, now }),
+/** The device as the rules take it: that of the session. */
+export async function deviceOf(db: Db, one: Phone): Promise<ActiveDevice> {
+  const device = await db.transaction((tx) =>
+    holdDeviceOfSession(tx, { accountId: one.account, sessionId: one.session }),
   );
-  const { signature } = await core.signAct({
-    act,
-    chat,
-    challenge: Buffer.from(challenge).toString('base64url'),
-    count,
-    body,
-  });
-  return { act, chat, device: core.device.device, challenge, count, signature, body };
-}
-
-/** The device as the rules take it after a signed act. */
-export async function actOf(db: Db, one: Phone, now = NOW): Promise<ActiveDevice> {
-  const signed = await sign(db, one, { act: 'packages', body: '{}', now });
-  const taken = await db.transaction((tx) =>
-    signedActs(host).takeAct(tx, {
-      accountId: one.account,
-      sessionId: one.session,
-      ...signed,
-      now,
-    }),
-  );
-  if (!taken.ok) {
-    throw new Error(`The act was refused: ${taken.code}`);
+  if (device === null) {
+    throw new Error('This session is no device.');
   }
-  return taken.device;
+  return device;
 }

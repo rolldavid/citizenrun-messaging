@@ -3,10 +3,11 @@ import type { SQL } from 'drizzle-orm';
 import { PROTECTED_BYTES_MAX } from '../../protected/types.ts';
 import type { DeviceClass, Hash, Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
-import { timestamptz as at, toDate, toDateOrNull } from '../store/params.ts';
+import { timestamptz as at, toDate } from '../store/params.ts';
 import type { PgInstant } from '../store/params.ts';
-import { bytesOfHex, bytesParam, hexOf, secondsOf } from './bytes.ts';
+import { bytesOfHex, bytesParam, hexOf } from './bytes.ts';
 import type { CheckedList, ProtectedHost } from './host.ts';
+import { noteAccountMoved } from './queues.ts';
 
 // The devices of an account and its signed list. The server puts nobody on a list: it stores the next
 // entry when a device of the list, or the recovery key, signed it, and does what the entry says to the
@@ -118,13 +119,19 @@ export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSe
     );
     // index: chat_key_packages_next
     await tx.execute<never>(sql`delete from chat_key_packages where device_id = any(${ids})`);
+    // In a chat it stays until a change took its keys out; what it could still fetch goes now.
+    // index: chat_welcomes_device, chat_cursors_device
+    await tx.execute<never>(sql`delete from chat_welcomes where device_id = any(${ids})`);
+    await tx.execute<never>(
+      sql`delete from chat_cursors where device_id = any(${ids}) and status = 'out'`,
+    );
     const sessions = gone.flatMap(({ sessionId }) =>
       sessionId === null || sessionId === keep ? [] : [sessionId],
     );
     if (sessions.length > 0) {
-      // index: chat_challenges_pkey, chat_pairings_session
+      // index: chat_device_proofs_pkey, chat_pairings_session
       const ended = sql`${sql.param(sessions)}::uuid[]`;
-      await tx.execute<never>(sql`delete from chat_challenges where session_id = any(${ended})`);
+      await tx.execute<never>(sql`delete from chat_device_proofs where session_id = any(${ended})`);
       await tx.execute<never>(sql`delete from chat_pairings where session_id = any(${ended})`);
       await host.endSessions(tx, sessions);
     }
@@ -152,16 +159,23 @@ export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSe
     return made.rowCount === 1;
   }
 
-  /** Whether the signer of an entry is the device this session belongs to. */
+  /**
+   * Whether the signer of an entry is the device this session belongs to. New keys for a device may also
+   * come from a session that is no device yet: that is the same device after a new sign-in, and its old
+   * key has signed the entry.
+   */
   async function isSignedHere(
     tx: Tx,
-    input: { accountId: string; sessionId: string; by: string },
+    input: { accountId: string; sessionId: string; by: string; isReplaced: boolean },
   ): Promise<boolean> {
-    // index: chat_devices_pkey
+    // index: chat_devices_pkey, chat_devices_session
     const [row] = await tx.execute<{ one: number }>(
       sql`select 1 as one from chat_devices
           where id = ${input.by}::uuid and account_id = ${input.accountId}::uuid
-            and session_id = ${input.sessionId}::uuid and status = 'active'`,
+            and status = 'active'
+            and (session_id = ${input.sessionId}::uuid
+              or (${input.isReplaced}::boolean and not exists (
+                select 1 from chat_devices d where d.session_id = ${input.sessionId}::uuid)))`,
       'objects',
     );
     return row !== undefined;
@@ -209,7 +223,8 @@ export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSe
       return { ok: false, code: 'list_invalid' };
     }
     if (current !== null && !byRecovery) {
-      if (!(await isSignedHere(tx, { accountId, sessionId, by: newest.by }))) {
+      const isReplaced = newest.action === 'replace';
+      if (!(await isSignedHere(tx, { accountId, sessionId, by: newest.by, isReplaced }))) {
         return { ok: false, code: 'device_not_active' };
       }
     }
@@ -237,6 +252,7 @@ export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSe
         throw new DeviceIdTakenError();
       }
     }
+    await noteAccountMoved(tx, accountId);
     await host.emit(tx, { t: 'chat_devices', u: accountId });
     return { ok: true, number: list.number };
   }
@@ -292,46 +308,12 @@ export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSe
     if (!(await insertDevice(tx, { accountId, newest: list.newest, sessionId, now }))) {
       throw new DeviceIdTakenError();
     }
+    await noteAccountMoved(tx, accountId);
     await host.emit(tx, { t: 'chat_devices', u: accountId });
     return { ok: true };
   }
 
-  /** "This list, this date", signed by a device on it. An older one than the last is passed over. */
-  async function confirmList(
-    tx: Tx,
-    input: { accountId: string; confirmation: Uint8Array; now: Date },
-  ): Promise<{ ok: true } | { ok: false; code: 'list_changed' | 'list_invalid' }> {
-    const { accountId, confirmation, now } = input;
-    const current = await holdIdentity(tx, accountId);
-    if (current === null) {
-      return { ok: false, code: 'list_changed' };
-    }
-    if (confirmation.length > PROTECTED_BYTES_MAX.confirmation) {
-      return { ok: false, code: 'list_invalid' };
-    }
-    const entries = await readEntries(tx, accountId, current.identity);
-    let holdsFrom: number | null;
-    try {
-      const { checkConfirmation } = host.checks;
-      holdsFrom = checkConfirmation(accountId, entries, confirmation, secondsOf(now));
-    } catch {
-      return { ok: false, code: 'list_invalid' };
-    }
-    if (holdsFrom === null) {
-      return { ok: false, code: 'list_changed' };
-    }
-    const from = at(new Date(holdsFrom * 1000));
-    // index: chat_identities_pkey
-    await tx.execute<never>(
-      sql`update chat_identities
-          set confirmation = ${bytesParam(confirmation)}, confirmed_at = ${from}
-          where account_id = ${accountId}::uuid and identity = ${bytesParam(current.identity)}
-            and (confirmed_at is null or confirmed_at <= ${from})`,
-    );
-    return { ok: true };
-  }
-
-  return { addEntry, resetIdentity, confirmList };
+  return { addEntry, resetIdentity };
 }
 
 /** A device id that is taken: random ids never meet, so somebody chose it. */
@@ -354,8 +336,6 @@ export type StoredList = {
   number: number;
   /** Those above the number that was asked for, or all when it is of another identity. */
   entries: Uint8Array[];
-  confirmation: Uint8Array | null;
-  confirmedAt: Date | null;
 };
 
 /**
@@ -368,13 +348,8 @@ export async function readDeviceList(
 ): Promise<StoredList | null> {
   const { accountId, known } = input;
   // index: chat_identities_current
-  const [row] = await db.execute<{
-    identity: Uint8Array;
-    number: number;
-    confirmation: Uint8Array | null;
-    confirmedAt: PgInstant | null;
-  }>(
-    sql`select identity, list_number as number, confirmation, confirmed_at as "confirmedAt"
+  const [row] = await db.execute<{ identity: Uint8Array; number: number }>(
+    sql`select identity, list_number as number
         from chat_identities where account_id = ${accountId}::uuid and state = 'current'`,
     'objects',
   );
@@ -390,8 +365,6 @@ export async function readDeviceList(
     // Read after the row: an entry stored in between is in the list already.
     number: Math.max(row.number, above + entries.length),
     entries,
-    confirmation: row.confirmation,
-    confirmedAt: toDateOrNull(row.confirmedAt),
   };
 }
 
