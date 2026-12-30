@@ -241,7 +241,6 @@ Open, and only a real phone can show it:
 The core and the tests have the rules of section 4 for groups. These parts are missing, or do not hold for a large group:
 
 - **The client begins no groups.** It has no calls for roles, does not hand on who is stopped (`absent` with `stopped`), does not ask for the lists of `unchecked` people, and offers no `askAgain` with `asItIs`. It would give everybody the role of an owner, which the core refuses.
-- **More devices than fit** hold nobody up in the core (section 4). The server still asks for all of them (`members_changed`) and needs the same rule before a group may come near 3,000 listed devices.
 - **Checking everybody against the log.** One proof is 5.4 KB. For a thousand people that is 5.4 MB on each device each time, every three days: too much for a phone. It holds for a chat of two and a small group.
 - **Long lists are read from their first entry.** An entry is 4 to 6.5 KB, and there is no shorter beginning yet. Whoever changes devices often makes every new member of their groups load all of it.
 - **After `leave`** a device makes no further change in that group. The core does not refuse it one; the client has to keep to it.
@@ -270,7 +269,7 @@ The core throws `ProtectedError` with a code of `PROTECTED_ERRORS` and nothing e
 
 Tables: `ProtectedTables`. Routes: `ProtectedRoutes`. Frames: `ProtectedFrame`; they name a chat and a place and nothing else. Errors: `PROTECTED_SERVER_ERRORS`. Every part has a switch (`PROTECTED_SWITCHES`); `protected_paused` answers 503 and the texts wait. The switch `protected_only` makes the server refuse every readable private message.
 
-Who sends is known from the session while a text is taken. Afterwards it is kept nowhere: not in the envelope, not beside a file (`account_id` is cleared when a text names the file), not in a log. Of each device only its last send number stays, without a time.
+Who sends is known from the session while a text is taken. Afterwards it is kept nowhere: not in the envelope, not beside a file (`account_id` is cleared when a text names the file), not in a log. Of each device only its last send number stays, without a time. **A change of a group is the exception:** its envelope says which device sent it (`sender`), for as long as it is kept, because one change nobody can read stops everybody, and somebody has to be able to say whose it was. It is the server's word, and whoever leads the group sees the name before taking anybody out.
 
 **One order.** A text is taken only under the current epoch, while the chat's row is held, and gets the next place in the same transaction. So every device reads the texts and changes of a chat in one order, and none is taken under a key that is over. Places go on through a new period.
 
@@ -284,6 +283,11 @@ Order of the checks for a text, in that transaction: (1) message id known: the s
 - **What the state is trusted for:** for the server's own decision to store an entry, and for nothing else. No device gets it, and every device checks all entries itself, so a false state brings nobody into a chat. Whoever can write a false one can write the server's tables, and could put a device into `chat_devices` without it as well. The hash at its end finds damage, not an attack.
 - **Numbers from outside:** a period and an epoch end at 2,147,483,647, times and places at the largest whole number JavaScript counts exactly. The core refuses what is above as `malformed`, before it stores anything.
 - **`now`** is the server's own time in whole seconds, and `checkList`, `checkNext` and `checkPackage` need it: an entry from more than a day ahead is `list_ahead` (409), and a package whose time has not begun or is over is `clock_wrong` (409). Without a time they throw `malformed`.
+- **In a group a text waits only for a device that has to go** (`members_changed`), and for a person who has to go only when somebody who leads the group writes. A device that only has to come in holds up nobody: one member whose packages are of no use could make the whole group mute.
+- **A group has 3,000 devices at most by the server's book.** A change or a start that would make more is `too_large`, before anything of it is stored.
+- **The book of who is inside is what the senders of changes said,** for the server cannot read a change. In a group it can be put right: a change may bring in a device that belongs there and is inside by the book, and take out one that is not inside, when it does not belong there or comes in with the same change. Such a change moves nobody in the book and is counted like one of roles.
+- **Whoever leads a group may begin its next period,** its first one only the owner.
+- **The people of a group** are told apart: `isClosed` is over for good, `isSuspended` ends. Those who lead it also get the invited (`invited`), as long as the invitation looks open to them, so nobody learns from it who declined. An invitation does not raise `lists`.
 - **The roster beside an invitation** is readable, and `readRoster` of the server's module gives out who is in it and as what. The server can compare that with its own book when a new period begins. It finds a mistake and no lie: the hash that ties a roster to its group is encrypted, so only the devices can check that.
 - Pairings belong to the session of the new device, wait 10 minutes for the answer, keep it until 20 minutes after their opening, and are used once. A reset needs a sign-in of the last ten minutes.
 - One package for each device and chat, the last resort one when none is left. At most 20 changes an hour for each chat, and of those that only renew keys eight a day; the ninth is refused with `later`.

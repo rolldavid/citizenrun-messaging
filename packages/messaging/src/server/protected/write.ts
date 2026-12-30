@@ -444,6 +444,10 @@ export function protectedWrites(
    * Whether these devices are those that may come and go: in come devices that belong into the group,
    * out go those that do not. One that is inside and asks for it goes out and in with one change.
    * `isStart`: nobody is inside before.
+   *
+   * Who is inside is what the senders of changes said, and a change itself cannot be read here. So in a
+   * group a book that was told something wrong can be put right: in comes also one that is inside by the
+   * book, and out goes also one that is not, unless it belongs there and stays out.
    */
   async function isFitting(
     tx: Tx,
@@ -453,9 +457,10 @@ export function protectedWrites(
       added: readonly DeviceRef[];
       removed: readonly DeviceRef[];
       isStart: boolean;
+      isGroup: boolean;
     },
-  ): Promise<boolean> {
-    const { queueId, device, added, removed, isStart } = input;
+  ): Promise<'no' | 'moves' | 'moves_nobody'> {
+    const { queueId, device, added, removed, isStart, isGroup } = input;
     const [comers, goers] = [added, removed].map(
       (refs) => new Set(refs.map((each) => each.device)),
     ) as [Set<string>, Set<string>];
@@ -465,24 +470,76 @@ export function protectedWrites(
       comers.has(device.id) ||
       goers.has(device.id)
     ) {
-      return false;
+      return 'no';
     }
     const places = await readPlaces(tx, queueId, [...new Set([...comers, ...goers, device.id])]);
-    return (
+    const isGood =
       places.get(device.id)?.isWanted === true &&
       added.every(({ account, device: id }) => {
         const place = places.get(id);
         return (
           place?.isWanted === true &&
           place.accountId === account &&
-          (isStart || !place.isInside || (place.asksAgain && goers.has(id)))
+          (isStart ||
+            !place.isInside ||
+            (place.asksAgain && goers.has(id)) ||
+            (isGroup && !goers.has(id)))
         );
       }) &&
       removed.every(({ device: id }) => {
         const place = places.get(id);
-        return place?.isInside === true && (!place.isWanted || (place.asksAgain && comers.has(id)));
-      })
+        return place?.isInside === true
+          ? !place.isWanted || (place.asksAgain && comers.has(id))
+          : isGroup && (place?.isWanted !== true || comers.has(id));
+      });
+    if (!isGood) {
+      return 'no';
+    }
+    const isInside = (id: string): boolean => places.get(id)?.isInside === true;
+    const asks = (id: string): boolean => places.get(id)?.asksAgain === true;
+    return [...comers].some((id) => !isInside(id) || asks(id)) || [...goers].some(isInside)
+      ? 'moves'
+      : 'moves_nobody';
+  }
+
+  /** How many devices a held group has by the book. */
+  async function countInside(tx: Tx, queueId: string): Promise<number> {
+    // index: chat_cursors_pkey
+    const [row] = await tx.execute<{ n: number }>(
+      sql`select count(*)::int as n from chat_cursors
+          where queue_id = ${queueId}::uuid and status = 'active'`,
+      'objects',
     );
+    return row?.n ?? 0;
+  }
+
+  /** Whether a group would have more devices after this change than one may have. */
+  async function isOverfull(
+    tx: Tx,
+    {
+      queueId,
+      added,
+      removed,
+    }: { queueId: string } & Record<'added' | 'removed', readonly DeviceRef[]>,
+  ): Promise<boolean> {
+    const most = PROTECTED_LIMITS.groupDevices;
+    if (added.length === 0) {
+      return false;
+    }
+    const inside = await countInside(tx, queueId);
+    if (inside + added.length <= most) {
+      return false;
+    }
+    const places = await readPlaces(
+      tx,
+      queueId,
+      [...added, ...removed].map(({ device }) => device),
+    );
+    const isInside = ({ device }: DeviceRef): boolean => places.get(device)?.isInside === true;
+    const goers = new Set(removed.map(({ device }) => device));
+    const stays = inside - removed.filter(isInside).length;
+    const comers = added.filter((each) => goers.has(each.device) || !isInside(each)).length;
+    return stays + comers > most;
   }
 
   /**
@@ -623,28 +680,35 @@ export function protectedWrites(
       return late;
     }
     const added = invitation?.devices ?? [];
-    if (!(await isFitting(tx, { queueId, device, added, removed, isStart: false }))) {
+    const isGroup = queue.kind === 'group';
+    const given = { queueId, device, added, removed };
+    const fits = await isFitting(tx, { ...given, isStart: false, isGroup });
+    if (fits === 'no') {
       return no('members_changed');
+    }
+    if (isGroup && (await isOverfull(tx, given))) {
+      return no('too_large');
     }
     const lacking = await refusedTree(tx, queue, invitation, now);
     if (lacking !== null) {
       return lacking;
     }
     // What brings somebody in or takes somebody out is never counted.
-    if (added.length === 0 && removed.length === 0) {
-      if (change.isRenewal && !(await countRenewal(tx, queueId, now))) {
+    if (fits === 'moves_nobody') {
+      const isRenewal = change.isRenewal && added.length === 0 && removed.length === 0;
+      if (isRenewal && !(await countRenewal(tx, queueId, now))) {
         return no('later');
       }
-      if (!change.isRenewal && !(await countChange(tx, queueId, now))) {
+      if (!isRenewal && !(await countChange(tx, queueId, now))) {
         return no('too_many_changes');
       }
     }
     const place = queue.head + 1;
     const q = sql`${queueId}::uuid`;
     await tx.execute<never>(
-      sql`insert into chat_envelopes (queue_id, place, period, epoch, kind, bytes, created_at)
+      sql`insert into chat_envelopes (queue_id, place, period, epoch, kind, bytes, sender_id, created_at)
           values (${q}, ${place}, ${queue.period}, ${queue.epoch}, 'change',
-                  ${bytesParam(change.change)}, ${at(now)})`,
+                  ${bytesParam(change.change)}, ${isGroup ? device.id : null}::uuid, ${at(now)})`,
     );
     // index: chat_queues_pkey, chat_cursors_pkey, chat_welcomes_device
     await tx.execute<never>(
@@ -679,18 +743,24 @@ export function protectedWrites(
    */
   async function writeStart(
     tx: Tx,
-    input: { queue: Queue; device: ActiveDevice; start: StartIn; person: string | null; now: Date },
+    input: {
+      queue: Queue;
+      device: ActiveDevice;
+      role: May['role'];
+      start: StartIn;
+      person: string | null;
+      now: Date;
+    },
   ): Promise<{ ok: true; head: number } | WriteRefusal> {
-    const { queue, device, start, person, now } = input;
+    const { queue, device, role, start, person, now } = input;
     const { invitation, text } = start;
     const queueId = queue.id;
-    // Only its owner begins a group.
-    const role = queue.kind === 'group' ? 'owner' : null;
     const added = invitation?.devices ?? [];
+    const given = { queueId, device, added, removed: [] };
     // A chat with somebody who could not read it is none.
     if (
       (person !== null && !added.some(({ account }) => account === person)) ||
-      !(await isFitting(tx, { queueId, device, added, removed: [], isStart: true }))
+      (await isFitting(tx, { ...given, isStart: true, isGroup: queue.kind === 'group' })) === 'no'
     ) {
       return no('members_changed');
     }
@@ -743,11 +813,12 @@ export function protectedWrites(
     epoch === (invitation === null ? 0 : 1);
 
   const isStartTooLarge = ({ invitation, text }: StartIn): boolean =>
-    isInvitationTooLarge(invitation, PROTECTED_LIMITS.groupDevices) ||
+    // The device that begins it is one of them.
+    isInvitationTooLarge(invitation, PROTECTED_LIMITS.groupDevices - 1) ||
     (text !== null && isTextTooLarge(text));
 
   /**
-   * A new group for a chat whose old one nobody can follow any more; in a group its owner begins it.
+   * A new group for a chat whose old one nobody can follow any more; in a group somebody who leads it begins it.
    * The first of two for one period counts.
    */
   async function startPeriod(
@@ -779,7 +850,7 @@ export function protectedWrites(
     if (!may.ok) {
       return may;
     }
-    if (may.role !== null && may.role !== 'owner') {
+    if (may.role === 'member') {
       return no('members_changed');
     }
     const queue = await holdQueue(tx, queueId);
@@ -794,7 +865,7 @@ export function protectedWrites(
       return no('epoch_over');
     }
     const person = queue.kind === 'dm' ? await otherIn(tx, queueId, accountId) : null;
-    const begun = await writeStart(tx, { queue, device, start, person, now });
+    const begun = await writeStart(tx, { queue, device, role: may.role, start, person, now });
     if (!begun.ok) {
       throw new ChatRefusedError(begun);
     }
@@ -914,7 +985,9 @@ export function protectedWrites(
       );
     }
     const person = of.kind === 'dm' ? of.person : null;
-    const begun = await writeStart(tx, { queue, device, start, person, now });
+    // Only its owner begins a group.
+    const role = of.kind === 'group' ? 'owner' : null;
+    const begun = await writeStart(tx, { queue, device, role, start, person, now });
     if (!begun.ok) {
       throw new ChatRefusedError(begun);
     }

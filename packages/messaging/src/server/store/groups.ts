@@ -189,7 +189,7 @@ export type SentInvitationRow = {
 };
 
 /** SQL: an invitation that those who run the group see as open, whatever became of it. */
-function shownAsOpen(now: Date): SQL {
+export function shownAsOpen(now: Date): SQL {
   return sql`(i.status in ('pending', 'declined') and i.expires_at > ${at(now)})`;
 }
 

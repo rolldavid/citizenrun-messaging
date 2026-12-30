@@ -206,6 +206,8 @@ export type StoredEnvelope = {
   message: Uuid | null;
   /** Null for a start, once its author took it away, and when it is not for this device. */
   bytes: Uint8Array | null;
+  /** Which device sent a change of a group. Null for all else, and when the account is gone. */
+  sender: DeviceRef | null;
   createdAt: Date;
 };
 
@@ -263,9 +265,12 @@ export async function readEnvelopes(
       more = true;
       break;
     }
-    // The sizes first, so that no more is read than goes out. index: chat_envelopes_pkey
+    // The sizes first, so that no more is read than goes out.
+    // index: chat_envelopes_pkey, chat_devices_pkey
     const rows = await db.execute<
-      Omit<StoredEnvelope, 'place' | 'epoch' | 'createdAt'> & {
+      Omit<StoredEnvelope, 'place' | 'epoch' | 'sender' | 'createdAt'> & {
+        senderAccount: string | null;
+        senderDevice: string | null;
         place: string;
         epoch: string;
         createdAt: PgInstant;
@@ -279,8 +284,10 @@ export async function readEnvelopes(
                   order by place limit ${ENVELOPES_PER_CHAT}) first)
           select e.place, e.period, e.epoch, e.kind,
                  case when kept.is_given then e.message_id end as message,
-                 case when kept.is_given then e.bytes end as bytes, e.created_at as "createdAt"
+                 case when kept.is_given then e.bytes end as bytes, e.created_at as "createdAt",
+                 d.account_id as "senderAccount", d.id as "senderDevice"
           from chat_envelopes e
+          left join chat_devices d on d.id = e.sender_id
           cross join lateral (select e.kind <> 'text' or (e.place > ${state.cleared}
                                 and not e.place <@ ${state.skipped}::int8multirange)
                                 as is_given) kept
@@ -288,8 +295,9 @@ export async function readEnvelopes(
           where e.queue_id = ${chat}::uuid order by e.place`,
       'objects',
     );
-    const envelopes = rows.map((row) => ({
+    const envelopes = rows.map(({ senderAccount: account, senderDevice: device, ...row }) => ({
       ...row,
+      sender: account === null || device === null ? null : { account, device },
       place: Number(row.place),
       epoch: Number(row.epoch),
       createdAt: toDate(row.createdAt),

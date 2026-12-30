@@ -322,6 +322,7 @@ export const ProtectedPeopleSchema = named(
           devices: z.array(id),
           absent: z.array(id),
           isClosed: z.boolean(),
+          isSuspended: z.boolean().optional(),
         }),
       ),
     })
@@ -351,6 +352,7 @@ export const ProtectedEnvelopesSchema = named(
             kind: z.enum(['text', 'change', 'start']),
             message: id.nullable(),
             bytes: answered.nullable(),
+            sender: z.object({ account: id, device: id }).nullable().optional(),
             createdAt: InstantSchema,
           }),
         ),

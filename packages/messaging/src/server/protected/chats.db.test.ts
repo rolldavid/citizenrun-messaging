@@ -44,6 +44,7 @@ import { SECONDS, deviceOf, firstPhone, host, phone, protectedDatabase } from '.
 import type { Phone } from './testing/world.ts';
 import { dropPieces, storePieces, treePieces } from './trees.ts';
 import { ChatRaceError, ChatRefusedError } from './write.ts';
+import type { InvitationIn } from './write.ts';
 
 const db = protectedDatabase();
 const { addEntry } = deviceLists(host);
@@ -1004,7 +1005,8 @@ describe('a group', () => {
     const { chat } = await group(db(), [ann, ben, cat]);
     const tablet = await secondPhone(cat);
     await leavePackages(db(), tablet);
-    expect(await say(db(), chat, ben)).toEqual(no('members_changed'));
+    // One that only has to come in holds up nobody: its owner may have left packages no one can use.
+    expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
     expect(await change(db(), chat, ben, { add: [tablet] })).toMatchObject({ ok: true });
     expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
     await takeOff(cat, tablet, 2);
@@ -1019,7 +1021,7 @@ describe('a group', () => {
     const lists = (await readQueue(db(), chat))?.lists ?? 0;
     expect(await readPeople(db(), chat, lists)).toBeNull();
     await joinRoom(db(), room, cat.account);
-    expect(await say(db(), chat, ann)).toEqual(no('members_changed'));
+    expect(await say(db(), chat, ann)).toMatchObject({ ok: true });
     expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
     const news = await readPeople(db(), chat, lists);
     expect(news?.people.find(({ account }) => account === cat.account)).toEqual({
@@ -1030,29 +1032,171 @@ describe('a group', () => {
       devices: [],
       absent: [],
       isClosed: false,
+      isSuspended: false,
     });
     expect(await change(db(), chat, ben, { add: [cat] })).toMatchObject({ ok: true });
     expect(await say(db(), chat, cat)).toMatchObject({ ok: true });
   });
 
-  it('is begun by its owner alone, also a new period', async () => {
-    const [ann, ben] = [await person(db()), await person(db())];
+  it('is begun by its owner alone, and a new period also by an admin', async () => {
+    const [ann, ben, cat] = [await person(db()), await person(db()), await person(db())];
     const { room, chat } = await group(db(), [ann, ben]);
     expect(await start(db(), ben, { kind: 'group', room }, [ann])).toEqual(no('members_changed'));
-    const queue = await readQueue(db(), chat);
-    const invitation = (await changeOf(db(), chat, ben)).invitation;
-    const device = await deviceOf(db(), ben);
-    const next = {
-      period: 2,
-      epoch: 0,
-      previousPlace: queue?.head ?? 0,
-      invitation,
-      text: null,
+    await joinRoom(db(), room, cat.account, 'admin');
+    expect(await change(db(), chat, ann, { add: [cat] })).toMatchObject({ ok: true });
+    const again = async (one: Phone, others: readonly Phone[]) => {
+      const queue = await readQueue(db(), chat);
+      const device = await deviceOf(db(), one);
+      const next = {
+        ...{ period: (queue?.period ?? 0) + 1, epoch: 1, previousPlace: queue?.head ?? 0 },
+        ...{ invitation: await invitationFor(db(), others), text: null },
+      };
+      return db().transaction((tx) =>
+        writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
+      );
     };
-    const begun = await db().transaction((tx) =>
-      writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
+    expect(await again(ben, [ann, cat])).toEqual(no('members_changed'));
+    // Ann is away or suspended, and nobody can follow any more.
+    await setStatus(ann, 'suspended');
+    expect(await again(cat, [ben])).toMatchObject({ ok: true, queue: { period: 2 } });
+    expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
+  });
+
+  it('says which device sent a change, and of a text nothing', async () => {
+    const [ann, ben, cat] = [await person(db()), await person(db()), await person(db())];
+    const { chat } = await group(db(), [ann, ben, cat]);
+    await change(db(), chat, ben);
+    await say(db(), chat, ben);
+    const { queues } = await readEnvelopes(db(), { ...at(cat), queues: [{ chat, after: 0 }] });
+    expect(queues[0]?.envelopes.map(({ kind, sender }) => ({ kind, sender }))).toEqual([
+      { kind: 'start', sender: null },
+      { kind: 'change', sender: ref(ben) },
+      { kind: 'text', sender: null },
+    ]);
+    const pair = await two(db());
+    await change(db(), pair.chat, pair.ann);
+    const own = await readEnvelopes(db(), {
+      ...at(pair.ben),
+      queues: [{ chat: pair.chat, after: 0 }],
+    });
+    expect(own.queues[0]?.envelopes.map(({ sender }) => sender)).toEqual([null, null]);
+  });
+
+  it('puts a book right that says other devices are inside than are', async () => {
+    const [ann, ben, cat, dan] = [
+      await person(db()),
+      await person(db()),
+      await person(db()),
+      await person(db()),
+    ];
+    const { chat } = await group(db(), [ann, ben, cat]);
+    // Ben said that he brought the tablet in, and the change did not: it is brought in once more.
+    const tablet = await secondPhone(cat);
+    await leavePackages(db(), tablet);
+    expect(await change(db(), chat, ben, { add: [tablet] })).toMatchObject({ ok: true });
+    expect(await change(db(), chat, ann, { add: [tablet] })).toMatchObject({ ok: true });
+    // He took a phone in and did not say so: it goes out, though the book never had it.
+    expect(await change(db(), chat, ann, { remove: [ref(dan)] })).toMatchObject({ ok: true });
+    // Or it belongs into the group: then it goes out and in with one change.
+    const watch = await secondPhone(ben);
+    await leavePackages(db(), watch);
+    expect(await change(db(), chat, ann, { add: [watch], remove: [ref(watch)] })).toMatchObject({
+      ok: true,
+    });
+    expect(await say(db(), chat, watch)).toMatchObject({ ok: true });
+    // Nobody takes out a device that is inside and belongs there.
+    expect(await change(db(), chat, ben, { remove: [ref(tablet)] })).toEqual(no('members_changed'));
+    expect(await change(db(), chat, ben, { add: [tablet], remove: [ref(tablet)] })).toEqual(
+      no('members_changed'),
     );
-    expect(begun).toEqual(no('members_changed'));
+    // And such a change moves nobody in the book, so it is counted like one of roles.
+    const { changesPerHour } = PROTECTED_LIMITS;
+    const answers = [];
+    for (let n = 0; n <= changesPerHour; n += 1) {
+      answers.push(await change(db(), chat, ann, { remove: [ref(dan)] }));
+    }
+    expect(answers.at(-1)).toEqual(no('too_many_changes'));
+    const pair = await two(db());
+    expect(await change(db(), pair.chat, pair.ann, { remove: [ref(dan)] })).toEqual(
+      no('members_changed'),
+    );
+  });
+
+  it('holds so many devices and no more, and says so before anything is stored', async () => {
+    const [ann, ben, cat, dan] = [
+      await person(db()),
+      await person(db()),
+      await person(db()),
+      await person(db()),
+    ];
+    const { room, chat } = await group(db(), [ann, ben, cat]);
+    // Places of devices nobody has any more: three more fit in.
+    const { groupDevices } = PROTECTED_LIMITS;
+    await db().execute(
+      sql`insert into chat_cursors (queue_id, device_id)
+          select ${chat}::uuid, gen_random_uuid() from generate_series(1, ${groupDevices - 3})`,
+    );
+    await joinRoom(db(), room, dan.account);
+    const before = await readQueue(db(), chat);
+    expect(await change(db(), chat, ann, { add: [dan] })).toEqual(no('too_large'));
+    expect(await readQueue(db(), chat)).toEqual(before);
+    await setStatus(cat, 'suspended');
+    expect(await change(db(), chat, ann, { add: [dan], remove: [ref(cat)] })).toMatchObject({
+      ok: true,
+    });
+    const most = { ...(await invitationFor(db(), [ben])) } as InvitationIn;
+    const [one] = most.devices;
+    const tooMany = { ...most, devices: Array.from({ length: groupDevices }, () => one) };
+    const device = await deviceOf(db(), ann);
+    const queue = await readQueue(db(), chat);
+    const next = {
+      ...{ period: 2, epoch: 1, previousPlace: queue?.head ?? 0 },
+      ...{ invitation: tooMany as InvitationIn, text: null },
+    };
+    expect(
+      await db().transaction((tx) =>
+        writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
+      ),
+    ).toEqual(no('too_large'));
+  });
+
+  it('tells those who lead it who is suspended, who is gone for good, and who is invited', async () => {
+    const [ann, ben, cat, dan, eve] = [
+      await person(db()),
+      await person(db()),
+      await person(db()),
+      await person(db()),
+      await person(db()),
+    ];
+    const { room, chat } = await group(db(), [ann, ben, cat, dan]);
+    await setStatus(cat, 'suspended');
+    await setStatus(dan, 'closing');
+    const invite = async (to: Phone, by: Phone, status: string, days: number) =>
+      db().execute(
+        sql`insert into room_invitations (id, room_id, inviter_id, invitee_id, group_name, silent, status,
+                                          created_at, expires_at, decided_at)
+            values (gen_random_uuid(), ${room}::uuid, ${by.account}::uuid, ${to.account}::uuid, 'x', false,
+                    ${status}, ${NOW.toISOString()}::timestamptz,
+                    ${NOW.toISOString()}::timestamptz + make_interval(days => ${days}),
+                    case when ${status} <> 'pending' then ${NOW.toISOString()}::timestamptz end)`,
+      );
+    await invite(eve, ann, 'pending', 7);
+    const askedBy = async (viewer: Phone) =>
+      (await readPeople(db(), chat, null, { viewer: viewer.account, now: NOW }))?.people ?? [];
+    const seen = await askedBy(ann);
+    const find = (one: Phone) => seen.find(({ account }) => account === one.account);
+    expect(find(cat)).toMatchObject({ isClosed: false, isSuspended: true });
+    expect(find(dan)).toMatchObject({ isClosed: true, isSuspended: false });
+    expect(find(ben)).toMatchObject({ isClosed: false, isSuspended: false });
+    expect(find(eve)).toMatchObject({ role: 'invited', listNumber: 1, devices: [], absent: [] });
+    // An ordinary member sees who is in it, and nobody else.
+    expect((await askedBy(ben)).map(({ account }) => account)).not.toContain(eve.account);
+    expect((await readPeople(db(), chat, null))?.people).toHaveLength(4);
+    // One that was declined looks open for as long as it would be, so nobody learns of the no.
+    await db().execute(sql`update room_invitations set status = 'declined', decided_at = now()`);
+    expect((await askedBy(ann)).map(({ account }) => account)).toContain(eve.account);
+    await db().execute(sql`update room_invitations set status = 'revoked'`);
+    expect((await askedBy(ann)).map(({ account }) => account)).not.toContain(eve.account);
   });
 
   it('gets its first renewals again with a new period, whose tree is new', async () => {

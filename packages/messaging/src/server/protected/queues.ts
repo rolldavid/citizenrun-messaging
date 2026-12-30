@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import type { ChatKind, Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
+import { shownAsOpen } from '../store/groups.ts';
 import { idArray } from '../store/sql.ts';
 import type { ProtectedHost } from './host.ts';
 
@@ -106,10 +107,13 @@ function hasPackage(deviceId: SQL): SQL {
 }
 
 /**
- * SQL: compares the devices in the group of `q` with those that belong into it. Anybody can bring the
- * devices of a person in the group up to date, and take out those that came off a list. A person who
- * comes or goes, is suspended or has no account any more is for those who lead the group; nothing is
- * given to such a device meanwhile. One without a package holds nobody up, for nobody could bring it in.
+ * SQL: compares the devices in the group of `q` with those that belong into it. Anybody can take out the
+ * devices that came off the list of a person in the group. A person who goes, is suspended or has no
+ * account any more is for those who lead the group; nothing is given to such a device meanwhile.
+ *
+ * A device that only has to come in holds up a chat of two, unless nobody could bring it in. In a group it
+ * holds up nobody: one member whose packages are of no use could make the whole group mute, and a full one
+ * has no place for it.
  */
 function changeDueIn(q: SQL): SQL {
   // index: chat_cursors_pkey, chat_devices_pkey, chat_cursors_device
@@ -121,12 +125,9 @@ function changeDueIn(q: SQL): SQL {
       where k.queue_id = ${q}.id and k.status = 'active'
         and not exists (select 1 from ${wantedIn(q)} w where w.device_id = k.device_id)
       union all
-      select ${q}.kind <> 'group'
-             or exists (select 1 from chat_devices other
-                        join chat_cursors k on k.device_id = other.id and k.status = 'active'
-                        where other.account_id = w.account_id and k.queue_id = ${q}.id)
+      select true
       from ${wantedIn(q)} w
-      where ${hasPackage(sql`w.device_id`)}
+      where ${q}.kind <> 'group' and ${hasPackage(sql`w.device_id`)}
         and not exists (select 1 from chat_cursors k
                         where k.queue_id = ${q}.id and k.device_id = w.device_id
                           and k.status = 'active')) wrong)`;
@@ -334,7 +335,8 @@ export async function isNamed(
 
 export type PersonInChat = {
   account: Uuid;
-  role: 'owner' | 'admin' | 'member';
+  /** Of a group. `invited` is said to those alone who lead it. */
+  role: 'owner' | 'admin' | 'member' | 'invited';
   /** Whose list it is; null while there is none. */
   identity: string | null;
   /** The newest entry of this person's list; null while there is none. */
@@ -343,19 +345,40 @@ export type PersonInChat = {
   devices: Uuid[];
   /** On the list, and without a package, so that nobody can bring them in. */
   absent: Uuid[];
-  /** Suspended or closed: gives and gets nothing in a group, until an owner or admin takes it out. */
+  /** The account is being closed for good. It gives and gets nothing in a group, and is taken out of it. */
   isClosed: boolean;
+  /** The same until that is over. Whoever owns the group stays its owner. */
+  isSuspended: boolean;
 };
+
+/** SQL: whom a group has invited, for a viewer who leads it. */
+function invitedTo(queueId: string, asked: { viewer: string; now: Date } | null): SQL {
+  if (asked === null) {
+    return sql`select null::uuid, null::uuid, null::text, null::text where false`;
+  }
+  // index: chat_queues_pkey, room_members_pkey, room_invitations_room, users_pkey
+  return sql`select distinct q.id, u.id, 'invited', u.status
+    from chat_queues q
+    join room_members lead on lead.room_id = q.room_id and lead.user_id = ${asked.viewer}::uuid
+      and lead.status = 'active' and lead.role in ('owner', 'admin')
+    join room_invitations i on i.room_id = q.room_id and ${shownAsOpen(asked.now)}
+    join users u on u.id = i.invitee_id
+    where q.id = ${queueId}::uuid
+      and not exists (select 1 from room_members m
+                      where m.room_id = q.room_id and m.user_id = u.id and m.status = 'active')`;
+}
 
 /**
  * Who is in a chat and with which devices, as the server knows it; the lists themselves say what
  * counts. Null when nothing moved since `known`. Somebody in the group who is not named here has left,
- * or the account is no more.
+ * or the account is no more. To a `viewer` who leads a group it names the invited too, as long as they look
+ * open to those who lead it, also one who declined; an invitation does not raise `lists`.
  */
 export async function readPeople(
   db: Db | Tx,
   queueId: string,
   known: number | null,
+  asked: { viewer: string; now: Date } | null = null,
 ): Promise<{ lists: number; people: PersonInChat[] } | null> {
   const queue = await readQueue(db, queueId);
   if (queue === null || queue.lists === known) {
@@ -365,24 +388,27 @@ export async function readPeople(
   // chat_devices_account, chat_cursors_pkey, chat_key_packages_next
   const people = await db.execute<PersonInChat>(
     sql`select p.id as account, p.role, encode(i.identity, 'hex') as identity,
-               i.list_number as "listNumber", p.is_closed as "isClosed",
+               i.list_number as "listNumber", p.status not in ('active', 'suspended') as "isClosed",
+               p.status = 'suspended' as "isSuspended",
                array(select k.device_id::text from chat_devices d
                      join chat_cursors k on k.device_id = d.id and k.queue_id = p.queue_id
                      where d.account_id = p.id and k.status = 'active'
                      order by k.device_id) as devices,
                array(select d.id::text from chat_devices d
-                     where d.account_id = p.id and d.status = 'active'
+                     where d.account_id = p.id and d.status = 'active' and p.role <> 'invited'
                        and not ${hasPackage(sql`d.id`)}
                      order by d.id) as absent
         from (
-          select q.id as queue_id, m.user_id as id, m.role, u.status <> 'active' as is_closed
+          select q.id as queue_id, m.user_id as id, m.role, u.status
           from chat_queues q join room_members m on m.room_id = q.room_id and m.status = 'active'
           join users u on u.id = m.user_id
           where q.id = ${queueId}::uuid
           union all
-          select q.id, two.account_id, case q.kind when 'own' then 'owner' else 'member' end, false
+          select q.id, two.account_id, case q.kind when 'own' then 'owner' else 'member' end, 'active'
           from chat_queues q cross join lateral ${peopleOf(sql`q`)} two
-          where q.id = ${queueId}::uuid and q.kind <> 'group') p
+          where q.id = ${queueId}::uuid and q.kind <> 'group'
+          union all
+          ${invitedTo(queueId, asked)}) p
         left join chat_identities i on i.account_id = p.id and i.state = 'current'
         order by p.id`,
     'objects',

@@ -145,10 +145,13 @@ create table chat_envelopes (
   message_id uuid,
   remove_hash bytea,
   bytes bytea,
+  -- Of a change of a group alone: which device sent it.
+  sender_id uuid,
   created_at timestamptz not null default now(),
   constraint chat_envelopes_pkey primary key (queue_id, place),
   constraint chat_envelopes_kind_check check (kind in ('text', 'change', 'start')),
   constraint chat_envelopes_text_check check ((kind = 'text') = (message_id is not null and remove_hash is not null)),
+  constraint chat_envelopes_sender_check check (sender_id is null or kind = 'change'),
   constraint chat_envelopes_bytes_check check (case kind
     when 'change' then bytes is not null when 'start' then bytes is null else true end)
 );

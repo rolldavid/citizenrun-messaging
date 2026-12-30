@@ -1481,6 +1481,11 @@ export type EnvelopeAnswer = {
   message: Uuid | null;
   /** Null for a start and for a message that was removed. */
   bytes: Base64Url | null;
+  /**
+   * Which device sent a change of a group, by the word of the server: whoever cannot read the change can say
+   * whose it was. Missing or null for all else.
+   */
+  sender?: DeviceRef | null | undefined;
   createdAt: string;
 };
 export type QueueAnswer = {
@@ -1620,6 +1625,7 @@ export type ProtectedRoutes = {
       lists: number;
       people: readonly {
         account: Uuid;
+        /** `invited`: for those alone who lead the group. Such an invitation does not raise `lists`. */
         role: Role;
         /** Whose list it is: with another one it began anew. Null while there is none. */
         identity: Hash | null;
@@ -1629,10 +1635,12 @@ export type ProtectedRoutes = {
         /** On the list, and without a package. The first one it leaves raises `lists`. */
         absent: readonly Uuid[];
         /**
-         * The account is suspended or closed, and its devices get nothing more. The next device of an
-         * owner or admin takes the person out with an ordinary change; until then the others write on.
+         * The account is closed for good, and its devices get nothing more. The next device of an owner or
+         * admin takes the person out with an ordinary change; until then the others write on.
          */
         isClosed: boolean;
+        /** The same until the suspension is over. A suspended owner stays the owner. Missing: no. */
+        isSuspended?: boolean | undefined;
       }[];
     } | null;
   };

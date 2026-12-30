@@ -172,7 +172,10 @@ export const chatQueues = pgTable(
   ],
 );
 
-/** What waits to be fetched, once for all devices. Nothing says who sent it. */
+/**
+ * What waits to be fetched, once for all devices. Nothing says who sent it, but for a change of a group:
+ * a device that cannot read one has to be able to say whose it was.
+ */
 export const chatEnvelopes = pgTable(
   'chat_envelopes',
   {
@@ -184,6 +187,7 @@ export const chatEnvelopes = pgTable(
     messageId: uuid('message_id'),
     removeHash: bytea('remove_hash'),
     bytes: bytea('bytes'),
+    senderId: uuid('sender_id'),
     createdAt: time('created_at').notNull().defaultNow(),
   },
   (table) => [
