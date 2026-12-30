@@ -101,6 +101,14 @@ CREATE TRIGGER log_epochs_fixed BEFORE UPDATE ON log_epochs
   FOR EACH ROW EXECUTE FUNCTION log_epochs_fixed();
 `,
   },
+  {
+    name: '0002_stops_that_heal',
+    sql: `
+ALTER TABLE log_head DROP CONSTRAINT log_head_stopped_check;
+ALTER TABLE log_head ADD CONSTRAINT log_head_stopped_check
+  CHECK (stopped IN ('split', 'journal_gap', 'wrong_key', 'unproven'));
+`,
+  },
 ];
 
 const digest = (sql: string): string => createHash('sha256').update(sql).digest('hex');

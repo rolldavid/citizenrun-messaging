@@ -5,7 +5,7 @@ import { bytes, reading, whole, writing } from './database.ts';
 import { LogError } from './error.ts';
 import type { JournalPage, LogStore } from './journal.ts';
 import { epochOfKey, journalKey, openPage, sealPage } from './journal.ts';
-import { isSigned } from './keys.ts';
+import { isSigned, keyName } from './keys.ts';
 import type { NameSecret, SignedState, StateKey, StateSigner } from './keys.ts';
 import { certain, KeyLogModule } from './module.ts';
 import type { LogName, LogState, LogValue } from './names.ts';
@@ -63,7 +63,7 @@ export type LogWriter = {
   pool: LogPool;
   names: NameSecret;
   signer: StateSigner;
-  /** Public keys that signed before this one. A state or a page that no known key signed is a `split`. */
+  /** Public keys that signed before this one. What none of them signed is `wrong_key`. */
   olderSigners?: readonly StateKey[];
   store: LogStore;
   source: LogSource;
@@ -74,10 +74,9 @@ export type LogWriter = {
 export type LogRun = {
   /**
    * `quiet`: everything is in. `more`: there is more to do, call again. `busy`: another process is
-   * at it. `journal_gap`: the log stands still until the missing page is there again, or a person says
-   * that it is lost. `split`: it stands still for good.
+   * at it. The others are a `Stop`: the log stands still and gives out nothing.
    */
-  end: 'quiet' | 'more' | 'busy' | 'split' | 'journal_gap';
+  end: 'quiet' | 'more' | 'busy' | Stop;
   epochs: number;
   entries: number;
   /** Epochs a database that was set back made again out of the journal. */
@@ -85,7 +84,19 @@ export type LogRun = {
   refused: number;
 };
 
-type Stop = 'split' | 'journal_gap';
+/**
+ * Why a log stands still. Only a `split` is for good. All else is looked at again with every run, and the
+ * log goes on by itself when it holds: so a mistake of the host never ends it.
+ */
+export type Stop =
+  /** The same entries give another root than the one that was written down or shown. */
+  | 'split'
+  /** A page is missing, or a state that was shown. For a page a person can say that it is lost. */
+  | 'journal_gap'
+  /** Another key signed the newest state, or the next page: the writer was started with a wrong one. */
+  | 'wrong_key'
+  /** The signature on it does not hold, or the application says that another state was shown. */
+  | 'unproven';
 class Stopped extends Error {
   readonly why: Stop;
   constructor(why: Stop) {
@@ -249,17 +260,21 @@ async function publish(
   return { epoch, page };
 }
 
-/** Whether this log's own key, or one before it, signed this state. */
-function isOurs(
+/** Refuses what neither this log's own key signed nor one before it. */
+function mustBeOurs(
   { signer, olderSigners = [] }: LogWriter,
   { vrf }: Head,
   one: { epoch: number; root: string; time: number; signer: Buffer; signature: Uint8Array },
-): boolean {
+): void {
   const signed: SignedState = {
     state: { epoch: one.epoch, root: one.root },
     ...{ time: one.time, signer: one.signer.toString('hex'), signature: one.signature },
   };
-  return isSigned(signed, vrf, [signer.publicKey, ...olderSigners]);
+  const keys = [signer.publicKey, ...olderSigners];
+  if (!isSigned(signed, vrf, keys)) {
+    const isKnown = keys.some((key) => keyName(Buffer.from(key, 'base64')).equals(one.signer));
+    throw new Stopped(isKnown ? 'unproven' : 'wrong_key');
+  }
 }
 
 /**
@@ -280,9 +295,7 @@ async function newestState(
     ...{ time: whole(row, 'signed_at'), signer: bytes(row, 'signer') },
     signature: bytes(row, 'signature'),
   };
-  if (!isOurs(writer, head, one)) {
-    throw new Stopped('split');
-  }
+  mustBeOurs(writer, head, one);
   return { state: { epoch: one.epoch, root: one.root }, time: one.time };
 }
 
@@ -299,7 +312,7 @@ async function compareSeen(
   if (seen !== null) {
     const [row] = await query('SELECT root FROM log_epochs WHERE epoch = $1', [seen.epoch]);
     if (bytes(row, 'root').toString('hex') !== seen.root) {
-      throw new Stopped('split');
+      throw new Stopped('unproven');
     }
   }
   if (seen === null || seen.epoch < state.epoch) {
@@ -324,9 +337,7 @@ async function settle(query: Query, writer: LogWriter, head: Head): Promise<bool
       throw new Stopped('journal_gap');
     }
     const page = openPage(names, head.vrf, next, sealed);
-    if (!isOurs(writer, head, { ...page, root: page.root.toString('hex') })) {
-      throw new Stopped('split');
-    }
+    mustBeOurs(writer, head, { ...page, root: page.root.toString('hex') });
     if ((await publish(query, writer, head, page.entries, page)) === null) {
       throw new Stopped('split');
     }
@@ -461,16 +472,13 @@ async function step(writer: LogWriter, module: KeyLogModule): Promise<StepDone> 
       return { did: 'stopped', why: head.stopped };
     }
     const newest = await newestState(query, writer, head);
-    const isCaughtUp = !(await settle(query, writer, head));
-    if (isCaughtUp) {
-      await compareSeen(query, source, newest);
-    }
-    if (head.stopped !== null) {
-      // The page that was missing is there again.
-      await query('UPDATE log_head SET stopped = NULL, stopped_at = NULL');
-    }
-    if (!isCaughtUp) {
+    if (await settle(query, writer, head)) {
       return { did: 'caught_up' };
+    }
+    await compareSeen(query, source, newest);
+    if (head.stopped !== null) {
+      // What it stood still for holds again.
+      await query('UPDATE log_head SET stopped = NULL, stopped_at = NULL');
     }
     const pending = await source.pending(LOG_LIMITS.namesPerEpoch);
     if (pending.length > 0) {
@@ -518,8 +526,8 @@ export async function runLog(writer: LogWriter): Promise<LogRun> {
       const { why } = error;
       await writing(writer.pool, (query) =>
         query(
-          `UPDATE log_head SET stopped = $1, stopped_at = now()
-           WHERE stopped IS NULL OR (stopped = 'journal_gap' AND $1 = 'split')`,
+          `UPDATE log_head SET stopped = $1::text, stopped_at = now()
+           WHERE stopped IS NULL OR stopped NOT IN ('split', $1::text)`,
           [why],
         ),
       );
@@ -565,7 +573,7 @@ export type Standing = {
   epoch: number;
   /** The newest page outside, 0 when there is none. Above `epoch`: this database was set back. */
   journal: number;
-  stopped: 'split' | 'journal_gap' | null;
+  stopped: Stop | null;
 };
 
 /** Where a log stands, for a person who has to decide something. It changes nothing. */
