@@ -290,6 +290,7 @@ export const ProtectedQueuePageSchema = named(
   z.object({
     queues: z.array(ProtectedQueueSchema),
     nextCursor: z.string().nullable(),
+    /** Requests wait beside the twenty that are named. They follow when one of those is answered. */
     moreRequests: z.boolean().optional(),
   }),
 );

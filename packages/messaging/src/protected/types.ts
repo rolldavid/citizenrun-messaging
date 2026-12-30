@@ -1519,10 +1519,10 @@ export type ProtectedRoutes = {
   };
   'GET /chat-queues': {
     query: { cursor?: string };
+    /** `moreRequests`: others wait beside the twenty requests that are named. Missing: none. */
     answer: {
       queues: readonly QueueAnswer[];
       nextCursor: string | null;
-      /** More people ask than are named here. Then a request is not over because it is missing. */
       moreRequests?: boolean | undefined;
     };
   };

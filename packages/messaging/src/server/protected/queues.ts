@@ -255,31 +255,75 @@ export async function noteRoomMoved(tx: Tx, roomId: string): Promise<void> {
   await move(tx, sql`(select q.id from chat_queues q where q.room_id = ${roomId}::uuid)`);
 }
 
-/** Tells the servers that a chat has something new. Whoever declined it hears nothing of it any more. */
+/** So many requests that wait for a person are named to them at a time. */
+export const REQUESTS_NAMED = 20;
+
+/**
+ * The requests a person finds: those of the oldest accounts. The others wait, and move up when one is
+ * answered or ends. Nobody who asks is told, and `isMore` names no number.
+ */
+export async function namedRequests(
+  db: Db | Tx,
+  input: { accountId: string; sees: ProtectedHost['store']['visibleTo'] },
+): Promise<{ ids: Uuid[]; isMore: boolean }> {
+  const a = sql`${input.accountId}::uuid`;
+  // index: conversations_user_a, conversations_user_b, chat_queues_conversation, users_pkey
+  const rows = await db.execute<{ id: string }>(
+    sql`select q.id from conversations c
+        join chat_queues q on q.conversation_id = c.id
+        join users u on u.id = c.requested_by
+        where (c.user_a = ${a} or c.user_b = ${a}) and c.status = 'request'
+          and c.requested_by <> ${a} and ${input.sees(input.accountId, sql`c.requested_by`)}
+        order by u.created_at, u.id limit ${REQUESTS_NAMED + 1}`,
+    'objects',
+  );
+  const ids = rows.slice(0, REQUESTS_NAMED).map(({ id }) => id);
+  return { ids, isMore: rows.length > REQUESTS_NAMED };
+}
+
+/**
+ * Tells the servers that a chat has something new. Whoever declined it hears nothing of it any more. Who
+ * has not answered yet hears of a text alone, and only when the request is among those they find.
+ */
 export async function emitQueue(
   tx: Tx,
-  host: Pick<ProtectedHost, 'emit'>,
+  host: Pick<ProtectedHost, 'emit' | 'store'>,
   queue: Pick<Queue, 'id' | 'kind'>,
-  head: number,
+  news: { place: number; isText: boolean },
 ): Promise<void> {
-  const people =
-    queue.kind === 'group'
-      ? null
-      : await tx.execute<{ id: string }>(
-          sql`select p.account_id as id from chat_queues q cross join lateral ${peopleOf(sql`q`)} p
-              where q.id = ${queue.id}::uuid
-                and not exists (select 1 from conversations c
-                                where c.id = q.conversation_id and c.status = 'declined'
-                                  and c.requested_by <> p.account_id)
-              order by 1`,
-          'objects',
-        );
-  await host.emit(tx, {
-    t: 'chat_queue',
-    q: queue.id,
-    h: head,
-    u: people?.map(({ id }) => id) ?? null,
-  });
+  const { place: h, isText } = news;
+  if (queue.kind === 'group') {
+    await host.emit(tx, { t: 'chat_queue', q: queue.id, h, u: null });
+    return;
+  }
+  const people = await tx.execute<{ id: string; isAsked: boolean }>(
+    sql`select p.account_id as id,
+               coalesce(c.status = 'request' and c.requested_by <> p.account_id, false) as "isAsked"
+        from chat_queues q cross join lateral ${peopleOf(sql`q`)} p
+        left join conversations c on c.id = q.conversation_id
+        where q.id = ${queue.id}::uuid
+          and (c.status = 'declined' and c.requested_by <> p.account_id) is not true
+        order by 1`,
+    'objects',
+  );
+  const told: string[] = [];
+  for (const { id, isAsked } of people) {
+    if (!isAsked || (isText && (await isNamed(tx, host, queue.id, id)))) {
+      told.push(id);
+    }
+  }
+  await host.emit(tx, { t: 'chat_queue', q: queue.id, h, u: told });
+}
+
+/** Whether a request that waits for this person is among those they find. */
+export async function isNamed(
+  tx: Tx,
+  host: Pick<ProtectedHost, 'store'>,
+  queueId: string,
+  accountId: string,
+): Promise<boolean> {
+  const { visibleTo: sees } = host.store;
+  return (await namedRequests(tx, { accountId, sees })).ids.includes(queueId);
 }
 
 export type PersonInChat = {

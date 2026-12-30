@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { PROTECTED_BYTES_MAX } from '../../protected/types.ts';
-import type { Hash } from '../../protected/types.ts';
+import type { ChatKind, Hash } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
 import { timestamptz as at } from '../store/params.ts';
 import { after, bytesOfHex, bytesParam, hexOf } from './bytes.ts';
@@ -12,6 +12,14 @@ import type { ProtectedHost } from './host.ts';
 
 /** Pieces up to this stand in the table; larger ones go to the store of objects. */
 export const TREE_PIECE_INLINE_BYTES = 32 * 1024;
+/**
+ * The whole tree of a chat of two people, or of the own devices. It has ten devices at most, so a real
+ * one is far smaller.
+ */
+export const TREE_OF_FEW_BYTES = 512 * 1024;
+/** The most the tree of a chat may have. */
+export const treeBytesMax = (kind: ChatKind): number =>
+  kind === 'group' ? PROTECTED_BYTES_MAX.tree : TREE_OF_FEW_BYTES;
 /** So long a piece stays that no invitation names, for the change that is about to name it. */
 const KEPT_SECONDS = 24 * 3_600;
 
@@ -64,9 +72,13 @@ export async function storePieces(
   return { unused };
 }
 
+/** How large a tree of these pieces is: one that is named twice counts twice, as it goes out twice. */
+const sizeOf = (hashes: readonly Hash[], sizes: ReadonlyMap<Hash, number>): number =>
+  hashes.reduce((sum, hash) => sum + (sizes.get(hash) ?? 0), 0);
+
 /**
  * Holds the pieces a change names, so that none goes before the change is stored, and says which are
- * not there and how large the others are together.
+ * not there and how large the tree of the others is.
  */
 export async function holdPieces(
   tx: Tx,
@@ -84,20 +96,29 @@ export async function holdPieces(
     sql`update chat_tree_pieces set created_at = greatest(created_at, ${at(now)})
         where hash = any(${list(hashes)})`,
   );
-  const known = new Set(found.map(({ hash }) => hexOf(hash)));
-  return {
-    missing: hashes.filter((hash) => !known.has(hash)),
-    bytes: found.reduce((sum, piece) => sum + piece.bytes, 0),
-  };
+  const sizes = new Map(found.map(({ hash, bytes }) => [hexOf(hash), bytes]));
+  return { missing: hashes.filter((hash) => !sizes.has(hash)), bytes: sizeOf(hashes, sizes) };
 }
 
 export type StoredPiece = { hash: Hash; body: Uint8Array | null; objectKey: string | null };
 
-/** These pieces in this order. Null when one is gone. */
+/**
+ * These pieces in this order. Null when one is gone, or when they are more than `most` bytes together,
+ * which is known before the first of them is read.
+ */
 export async function readPieces(
   db: Db | Tx,
   hashes: readonly Hash[],
+  most: number,
 ): Promise<StoredPiece[] | null> {
+  // index: chat_tree_pieces_pkey
+  const known = await db.execute<{ hash: Uint8Array; bytes: number }>(
+    sql`select hash, bytes from chat_tree_pieces where hash = any(${list(hashes)})`,
+    'objects',
+  );
+  if (sizeOf(hashes, new Map(known.map(({ hash, bytes }) => [hexOf(hash), bytes]))) > most) {
+    return null;
+  }
   // index: chat_tree_pieces_pkey
   const rows = await db.execute<Omit<StoredPiece, 'hash'> & { hash: Uint8Array }>(
     sql`select hash, body, object_key as "objectKey" from chat_tree_pieces

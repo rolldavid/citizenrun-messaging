@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import { fakeHash } from '../../protected/testing/fake-core.ts';
@@ -23,6 +23,7 @@ import {
   changeOf,
   firstText,
   group,
+  invitationFor,
   joinRoom,
   leavePackages,
   messageId,
@@ -38,9 +39,9 @@ import {
   two,
   writes,
 } from './testing/chats.ts';
-import { SECONDS, deviceOf, host, phone, protectedDatabase } from './testing/world.ts';
+import { SECONDS, deviceOf, firstPhone, host, phone, protectedDatabase } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
-import { dropPieces } from './trees.ts';
+import { dropPieces, storePieces, treePieces } from './trees.ts';
 import { ChatRaceError, ChatRefusedError } from './write.ts';
 
 const db = protectedDatabase();
@@ -550,6 +551,92 @@ describe('a change', () => {
   });
 });
 
+describe('a request that waits', () => {
+  const answer = async (one: Phone, conversationId: string) =>
+    db().transaction((tx) => acceptConversation(tx, { viewerId: one.account, conversationId }));
+  const pageOf = async (one: Phone) =>
+    readQueues(db(), { ...at(one), after: null, sees: host.store.visibleTo });
+  /** Who was told of a chat since the first `after` notes, one note after the other. */
+  const toldSince = async (chat: string, after: number) =>
+    (await toldOf(db(), chat)).slice(after).map((note) => (note as { u?: string[] }).u ?? []);
+  const packageOf = async (one: Phone) =>
+    (await one.core.packages.make(1, false, SECONDS)).packages[0]?.package ?? new Uint8Array();
+  const askAgain = async (one: Phone, queueId: string) => {
+    const device = await deviceOf(db(), one);
+    const bytes = await packageOf(one);
+    return db().transaction((tx) =>
+      writes.askAgain(tx, { queueId, device, package: bytes, now: NOW }),
+    );
+  };
+
+  it('stirs the devices of who was asked with its texts and with nothing else', async () => {
+    const { ann, ben, chat, conversationId } = await two(db(), 'request');
+    const before = (await toldOf(db(), chat)).length;
+    for (let time = 0; time < 3; time += 1) {
+      expect(await askAgain(ann, chat)).toEqual(no('awaiting_reply'));
+      expect(await askAgain(ben, chat)).toEqual(no('request_not_accepted'));
+    }
+    expect(await toldSince(chat, before)).toEqual([]);
+    expect(await change(db(), chat, ann)).toMatchObject({ ok: true });
+    expect(await toldSince(chat, before)).toEqual([[ann.account]]);
+    expect(await say(db(), chat, ann)).toMatchObject({ ok: true });
+    const both = [ann.account, ben.account].sort();
+    expect(await toldSince(chat, before)).toEqual([[ann.account], both]);
+    await answer(ben, conversationId);
+    expect(await change(db(), chat, ann)).toMatchObject({ ok: true });
+    expect((await toldSince(chat, before)).at(-1)).toEqual(both);
+  });
+
+  it('is named with nineteen others, older accounts first, and the next moves up', async () => {
+    const ben = await person(db());
+    const friend = await person(db());
+    expect(await start(db(), friend, toPerson(ben), [ben])).toMatchObject({ ok: true });
+    const asked: { chat: string; conversationId: string; from: Phone }[] = [];
+    for (let days = 1; days <= 22; days += 1) {
+      const from = await firstPhone(db());
+      await db().execute(
+        sql`update users set created_at = ${later(-days * DAY_MS).toISOString()}::timestamptz
+            where id = ${from.account}::uuid`,
+      );
+      await leavePackages(db(), ben);
+      const begun = await start(db(), from, toPerson(ben, 'request'), [ben], { text: firstText() });
+      if (!begun.ok) {
+        throw new Error(begun.code);
+      }
+      asked.push({ from, chat: begun.queue.id, conversationId: begun.queue.conversationId ?? '' });
+    }
+    // From the oldest account to the youngest one.
+    asked.reverse();
+    const named = async () => {
+      const { queues, moreRequests } = await pageOf(ben);
+      const waiting = queues.flatMap(({ id, isRequest }) => (isRequest ? [id] : []));
+      return { waiting: waiting.sort(), others: queues.length - waiting.length, moreRequests };
+    };
+    const from = (first: number, to: number) =>
+      asked
+        .slice(first, to)
+        .map(({ chat }) => chat)
+        .sort();
+    expect(await named()).toEqual({ waiting: from(0, 20), others: 1, moreRequests: true });
+    // Who is not among them is told nothing, and stirs nobody.
+    const last = asked[21];
+    if (last === undefined) {
+      throw new Error('There are 22.');
+    }
+    const before = (await toldOf(db(), last.chat)).length;
+    expect(await say(db(), last.chat, last.from)).toMatchObject({ ok: true });
+    expect(await toldSince(last.chat, before)).toEqual([[last.from.account]]);
+    expect(await pageOf(last.from)).toMatchObject({
+      queues: [{ isRequest: false }],
+      moreRequests: false,
+    });
+    await answer(ben, asked[0]?.conversationId ?? '');
+    expect(await named()).toEqual({ waiting: from(1, 21), others: 2, moreRequests: true });
+    await answer(ben, asked[1]?.conversationId ?? '');
+    expect(await named()).toEqual({ waiting: from(2, 22), others: 3, moreRequests: false });
+  });
+});
+
 describe('an invitation', () => {
   const read = (one: Phone, queueId: string, place: number) =>
     readInvitation(db(), { ...at(one), queueId, place });
@@ -592,12 +679,90 @@ describe('an invitation', () => {
     expect(rows).toHaveLength(0);
   });
 
+  /** Pieces of a tree with this many bytes each, stored before. */
+  const pieces = async (count: number, bytes: number) => {
+    const named = treePieces(host).namePieces(
+      Array.from({ length: count }, () => randomBytes(bytes)),
+    );
+    const all = (named ?? []).map((piece) => ({ ...piece, objectKey: null }));
+    await db().transaction((tx) => storePieces(tx, { pieces: all, now: NOW }));
+    return all.map(({ hash }) => hash);
+  };
+
+  it('of two has a small tree, whatever was stored before, and names each piece once', async () => {
+    const [ann, ben, cat] = [await person(db()), await person(db()), await person(db())];
+    const begun = await start(db(), ann, toPerson(cat), [cat]);
+    if (!begun.ok) {
+      throw new Error(begun.code);
+    }
+    const { queue } = begun;
+    const device = await deviceOf(db(), ann);
+    await db().execute(
+      sql`update chat_cursors set rejoin_package = ''::bytea where queue_id = ${queue.id}::uuid
+            and device_id = ${cat.core.device.device}::uuid`,
+    );
+    const many = await pieces(17, 32 * 1024);
+    const [one = ''] = many;
+    const bringing = async (who: Phone, named: readonly string[]) => {
+      const invitation = await invitationFor(db(), [who]);
+      return invitation === null ? null : { ...invitation, tree: named };
+    };
+    const tooLarge = { refusal: no('too_large') };
+    for (const named of [Array.from({ length: 1_024 }, () => one), [one, one], many]) {
+      const invitation = await bringing(ben, named);
+      await expect(start(db(), ann, toPerson(ben), [ben], { invitation })).rejects.toMatchObject(
+        tooLarge,
+      );
+      const next = {
+        period: 2,
+        epoch: 1,
+        previousPlace: queue.head,
+        invitation: await bringing(cat, named),
+        text: null,
+      };
+      const period = db().transaction((tx) =>
+        writes.startPeriod(tx, { queueId: queue.id, device, start: next, now: NOW }),
+      );
+      await expect(period).rejects.toMatchObject(tooLarge);
+      const again = await changeOf(db(), queue.id, ann, { add: [cat], remove: [ref(cat)] });
+      const change = { ...again, invitation: await bringing(cat, named) };
+      expect(await put(db(), queue.id, ann, change)).toEqual(no('too_large'));
+    }
+    const invitation = await bringing(ben, many.slice(0, 16));
+    expect(await start(db(), ann, toPerson(ben), [ben], { invitation })).toMatchObject({
+      ok: true,
+    });
+  });
+
+  it('that grew too large is not read, and nothing of it is', async () => {
+    const { ben, chat } = await two(db());
+    const [one = ''] = await pieces(1, 32 * 1024);
+    await db().execute(
+      sql`update chat_invitations set tree = array_fill(decode(${one}, 'hex'), array[1024])
+          where queue_id = ${chat}::uuid`,
+    );
+    const got: unknown[] = [];
+    const watched = new Proxy(db(), {
+      get: (target, key) =>
+        key === 'execute'
+          ? async (...args: Parameters<typeof target.execute>) => {
+              const rows: unknown = await target.execute(...args);
+              got.push(rows);
+              return rows;
+            }
+          : (Reflect.get(target, key) as unknown),
+    });
+    expect(await readInvitation(watched, { ...at(ben), queueId: chat, place: 1 })).toBeNull();
+    expect(got).toHaveLength(2);
+    expect(JSON.stringify(got)).not.toContain('"body"');
+  });
+
   it('keeps its tree, and a tree that nobody names goes after a day', async () => {
     const { ben, chat } = await two(db());
     const sweep = (now: Date) => db().transaction((tx) => dropPieces(tx, { now, limit: 10_000 }));
-    const pieces = async () => (await read(ben, chat, 1))?.tree.length ?? null;
+    const left = async () => (await read(ben, chat, 1))?.tree.length ?? null;
     await sweep(later(2 * DAY_MS));
-    expect(await pieces()).toBe(2);
+    expect(await left()).toBe(2);
     const loose = await tree(db());
     const there = async () => {
       const [row] = await db().execute<{ n: number }>(
@@ -855,7 +1020,13 @@ describe('a device that cannot follow any more', () => {
       no('members_changed'),
     );
     const own = await packages(ben);
+    const told = async () => (await toldOf(db(), chat)).length;
+    const quiet = await told();
     expect(await askAgain(ben, own)).toEqual({ ok: true });
+    expect(await told()).toBe(quiet + 1);
+    // While it asks already, nobody is stirred again.
+    expect(await askAgain(ben, own)).toEqual({ ok: true });
+    expect(await told()).toBe(quiet + 1);
     const [seen] = await listOf(ann);
     expect(seen?.rejoins).toMatchObject([ref(ben)]);
     expect([...(seen?.rejoins[0]?.package ?? [])]).toEqual([...own]);
@@ -873,9 +1044,9 @@ describe('a device that cannot follow any more', () => {
     expect(await askAgain(cat, await packages(cat))).toEqual(no('not_found'));
     // Somebody blocked stirs nothing with it.
     await block(ann, ben);
-    const told = await toldOf(db(), chat);
+    const before = await told();
     expect(await askAgain(ben, await packages(ben))).toEqual(no('not_found'));
-    expect(await toldOf(db(), chat)).toEqual(told);
+    expect(await told()).toBe(before);
   });
 });
 
@@ -887,6 +1058,32 @@ describe('reading', () => {
     expect(await listOf(ben)).toEqual([]);
     await db().execute(sql`delete from blocks where blocker_id = ${ben.account}::uuid`);
     expect(await listOf(ann)).toMatchObject([{ id: chat }]);
+  });
+
+  it('names devices that ask to come in again up to a size, and one of each chat first', async () => {
+    const ann = await person(db());
+    const chats: string[] = [];
+    for (let count = 0; count < 4; count += 1) {
+      const other = await person(db());
+      const begun = await start(db(), ann, toPerson(other), [other]);
+      if (!begun.ok) {
+        throw new Error(begun.code);
+      }
+      chats.push(begun.queue.id);
+      await db().execute(
+        sql`update chat_cursors set rejoin_package = ${randomBytes(600 * 1024)}
+            where queue_id = ${begun.queue.id}::uuid
+              and device_id = ${other.core.device.device}::uuid`,
+      );
+    }
+    const { queues } = await readQueues(db(), {
+      ...at(ann),
+      after: null,
+      sees: host.store.visibleTo,
+    });
+    // Three are over the size, so the fourth waits until one of them has been let in.
+    const asking = queues.filter(({ rejoins }) => rejoins.length > 0).map(({ id }) => id);
+    expect(asking).toEqual([...chats].sort().slice(0, 3));
   });
 
   it('takes many chats at once and says when there is more', async () => {
