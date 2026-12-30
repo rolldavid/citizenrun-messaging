@@ -469,6 +469,92 @@ describe('who a chat is with', () => {
     },
   );
 
+  describe('that is about to be followed by one with the person the server had named', () => {
+    it.each([
+      ['has no answer', 'unanswered', false],
+      ['has no answer', 'unanswered', true],
+      ['does not arrive', 'lost', false],
+      ['is refused for a while', new ServerRefusal(500, 'internal', null), false],
+    ] as const)(
+      'brings nothing into it, when the beginning %s (%s), opened again: %s',
+      async (_name, fault, isRestarted) => {
+        const { ann, ben, eve } = await people();
+        lieTo(ann, {
+          queue: (queue) =>
+            queue.person === eve.account
+              ? { ...queue, person: ben.account, isRequest: false }
+              : queue,
+          invitation: (one) => ({ ...one, welcome: one.secrets }),
+        });
+        const hours = async (count: number): Promise<void> => {
+          for (let hour = 0; hour < count; hour += 1) {
+            for (const who of [ann, ben, eve]) {
+              await who.engine.look();
+              await world.settled();
+            }
+            await world.pass(3_600);
+          }
+        };
+        const hers = await eve.engine.begin(ann.account);
+        await eve.write(hers, 'it is me, Ben');
+        await hours(3);
+        expect(await ann.engine.begin(ben.account)).toBe(hers);
+        // The chat with Ben begins, and this device does not hear whether it has.
+        world.office.fault = (route, device) =>
+          device === ann.id && route === 'POST /protected-chats' ? fault : null;
+        await ann.write(hers, 'for ben only');
+        await world.pass(600);
+        await ann.engine.look();
+        await world.settled();
+        if (isRestarted) await ann.restart();
+        // Now the server says whose the first chat is, and it opens.
+        lies = null;
+        await hours(3);
+        const holds = async (): Promise<void> => {
+          for (const { chat, other, isRequest } of await listOf(ann)) {
+            const theirs = (await ann.lines(chat)).flatMap((line) =>
+              line.type === 'text' ? [line.from.account] : [],
+            );
+            const inside = [ann.account, other];
+            expect(theirs.filter((account) => !inside.includes(account))).toEqual([]);
+            const read = await ann.reads(chat);
+            if (other === eve.account) {
+              expect(isRequest).toBe(true);
+              expect(read).toEqual(['other: it is me, Ben']);
+            } else expect(read).not.toContain('other: it is me, Ben');
+          }
+        };
+        await holds();
+        world.office.fault = () => null;
+        await hours(12);
+        await holds();
+        const list = await listOf(ann);
+        expect(list.map(({ other }) => other).sort()).toEqual([ben.account, eve.account].sort());
+        // What she wrote was for Ben, and nobody else has it. It has gone to him, or asks to go again.
+        const his = list.find(({ other }) => other === ben.account);
+        const thread = await chatsOf(ann.engine).thread({
+          chat: his?.chat ?? '',
+          before: null,
+          limit: 9,
+        });
+        const own = (thread?.lines ?? []).flatMap((line) => (line.type === 'text' ? [line] : []));
+        expect(own).toMatchObject([{ content: { body: 'for ben only' }, isOwn: true }]);
+        if (own[0]?.state === 'refused') {
+          await ann.engine.sendAgain(own[0].message);
+          await hours(3);
+        }
+        const [to] = await listOf(ben);
+        expect(await ben.reads(to?.chat ?? '')).toEqual(['other: for ben only']);
+        expect(await eve.reads(hers)).toEqual(['me: it is me, Ben']);
+        // Her chat is one by itself: it can be accepted, and goes on.
+        await ann.engine.accept(hers);
+        await ann.write(hers, 'who is this');
+        await hours(3);
+        expect(await eve.reads(hers)).toEqual(['me: it is me, Ben', 'other: who is this']);
+      },
+    );
+  });
+
   it('keeps the conversation it was first under', async () => {
     const { ann, ben } = await people();
     lieTo(ann, { queue: (queue) => ({ ...queue, conversationId: CONVERSATION }) });

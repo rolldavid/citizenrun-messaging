@@ -1056,29 +1056,42 @@ export class Engine {
   }
   /**
    * The group is not one of the two people the server named. What this person has written there was for
-   * the one who was named: it stands in a chat of its own again, was not sent, and may be tried again.
+   * the one who was named, all of it. It goes to the chat with that one which was to follow this one. When
+   * there is none, it stands in a chat of its own again, was not sent, and may be tried again.
    */
   async #notTheirs(chat: Uuid): Promise<void> {
     this.setAside.set(chat, 'wrong_person');
     const fresh = this.#host.newId();
-    const hasTexts = await this.#kept.move(async (move) => {
+    const isFresh = await this.#kept.move(async (move) => {
       const row = move.chat(chat);
       if (row === null) return false;
       const { people } = row;
-      const texts = await this.#kept.outgoing(chat);
-      if (texts.length > 0) {
-        move.putChat({ ...begunHere(fresh), people });
-        await this.#putTogether(move, chat, fresh, WRONG_PERSON);
+      const next = [...this.#kept.chats.values()].find(({ previous }) => previous === chat);
+      const waiting = await move.waiting(chat);
+      const { account } = this.#core.device;
+      const own = (await move.lines(chat)).flatMap(({ order, line }) =>
+        line.type === 'text' && line.from.account === account ? [{ order, line }] : [],
+      );
+      const hasTexts = waiting.length + own.length > 0;
+      const to = next?.chat ?? fresh;
+      if (hasTexts) {
+        if (next === undefined) move.putChat({ ...begunHere(fresh), people });
+        // Also what waits there already, and what waits no more.
+        for (const { order, line } of own) move.putText({ ...line, chat: to }, order);
+        await this.#putTogether(move, chat, to, next === undefined ? WRONG_PERSON : null);
+      }
+      if (hasTexts || next !== undefined) {
         for (const [from, one] of this.#kept.moved) {
-          if (one.to === chat) move.lead(from, { ...one, to: fresh, up: 0 });
+          if (one.to === chat) move.lead(from, { ...one, to, up: 0 });
         }
       }
+      if (next !== undefined) move.changeChat(next.chat, { previous: null });
       // Who is in it is for the group to say, the next time it is tried. No sooner for another name.
       const { newestLists } = row;
       move.putChat({ ...newChat(chat, 'dm'), newestLists, trouble: 'not_in' });
-      return texts.length > 0;
+      return hasTexts && next === undefined;
     });
-    if (!hasTexts) return;
+    if (!isFresh) return;
     const route = 'GET /chat-queues/{id}/invitation';
     this.lastRefusal = { chat: fresh, route, reason: WRONG_PERSON };
   }
@@ -2991,6 +3004,10 @@ export class Engine {
   async #takeOver(move: Move, from: Uuid, to: Uuid): Promise<void> {
     const old = move.chat(from);
     if (old === null) return;
+    if (!hasSamePeople(move, from, to)) {
+      if (move.chat(to)?.previous === from) move.changeChat(to, { previous: null });
+      return;
+    }
     await unsureAfterEnd(move, from);
     await this.#goAgain(move, from);
     const lines = await move.lines(from);
@@ -3093,6 +3110,11 @@ export class Engine {
   /** The server did not take the chat that was to follow: its text stands in the old one, as before. */
   #giveBack(chat: Uuid, previous: Uuid): Promise<void> {
     return this.#kept.move(async (move) => {
+      if (!hasSamePeople(move, chat, previous)) {
+        // It stands by itself, with what was written for it.
+        move.changeChat(chat, { previous: null });
+        return;
+      }
       let isNoEnd = false;
       for (const row of await this.#kept.outgoing(chat)) {
         if (row.isDropped) {
@@ -3315,6 +3337,7 @@ export class Engine {
   }
   /** What waits in one chat waits in another, and nothing is left of the first. */
   async #moveTexts(move: Move, from: Uuid, to: Uuid, up = 0): Promise<void> {
+    if (!hasSamePeople(move, from, to)) return;
     await this.#putTogether(move, from, to, null);
     move.leaveFor(from, to, up);
   }
@@ -3801,3 +3824,13 @@ const mayGo = ({ isWanted, content }: OutgoingRow): boolean => isWanted || !isSh
 
 const isStuck = (state: OutgoingRow['state']): boolean =>
   state === 'ask_again' || state === 'refused';
+/**
+ * Whether what stands in one chat may go into another. Asked wherever anything does, within the move that
+ * does it: whose a chat was may have changed since it was chosen.
+ */
+function hasSamePeople(move: Move, from: Uuid, to: Uuid): boolean {
+  const one = move.chat(from);
+  const two = move.chat(to);
+  if (one === null || two === null || one.kind !== two.kind) return false;
+  return one.kind === 'dm' ? isPair(one.people, two.people) : one.kind === 'own';
+}
