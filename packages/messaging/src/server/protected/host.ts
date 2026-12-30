@@ -89,5 +89,16 @@ export type ProtectedHost = {
   /** Signs these sessions out. */
   endSessions: (tx: Tx, sessionIds: readonly string[]) => Promise<void>;
   /** What the store of conversations and groups asks: who sees whom, limits of a first contact. */
-  store: Host;
+  store: Pick<
+    Host,
+    | 'awaitsReply'
+    | 'emit'
+    | 'followsUser'
+    | 'newId'
+    | 'notify'
+    | 'sendsOpen'
+    | 'settleFlags'
+    | 'settleNewChat'
+    | 'visibleTo'
+  >;
 };
