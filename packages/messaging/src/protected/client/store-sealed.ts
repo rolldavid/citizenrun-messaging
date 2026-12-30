@@ -1,3 +1,4 @@
+import { ProtectedError } from '../types.ts';
 import type { ProtectedCore } from '../types.ts';
 import { StoreError } from './store.ts';
 import type { DeviceStore, StoreRow, Table } from './store.ts';
@@ -38,7 +39,9 @@ export function sealedStore(store: DeviceStore, sealer: Sealer, isCoreToo = fals
       bytes = await sealer.open(
         rows.map((row) => ({ name: nameOf(table, row), bytes: row.bytes })),
       );
-    } catch {
+    } catch (error) {
+      // A core that answers nothing more says nothing about the rows.
+      if (error instanceof ProtectedError && error.code === 'internal') throw error;
       throw new StoreError('damaged');
     }
     return rows.map((row, at) => ({ ...row, bytes: bytes[at] ?? new Uint8Array() }));

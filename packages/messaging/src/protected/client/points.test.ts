@@ -223,19 +223,6 @@ describe('"Delete conversation"', () => {
     expect(await listOf(ben)).toEqual([]);
   });
 
-  it('on another device of the same person takes away what is here up to that place', async () => {
-    const { ann, ben, chat } = await pair();
-    await ann.write(chat, 'second');
-    const place = ben.chat(chat).last?.place ?? 0;
-    await ann.write(chat, 'third');
-    await ben.engine.heardCleared(chat, place);
-    expect(await ben.reads(chat)).toEqual(['other: third']);
-    expect(ben.chat(chat).unread).toBe(1);
-    expect(await listOf(ben)).toHaveLength(1);
-    await ben.engine.heardCleared(chat, place + 1);
-    expect(await listOf(ben)).toEqual([]);
-  });
-
   it('is told later when there is no connection', async () => {
     const { ann, ben, chat } = await pair();
     world.office.fault = () => 'lost';

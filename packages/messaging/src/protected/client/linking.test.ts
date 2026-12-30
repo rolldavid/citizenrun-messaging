@@ -374,6 +374,62 @@ describe('several devices of one person', () => {
     expect(await chatsOf(web.engine).list(null)).toEqual([]);
   });
 
+  it('delete as far as the one that was asked had read, and keep what came after', async () => {
+    const { ann, ben, chat, web } = await linked();
+    world.office.hasFrames = false;
+    await ben.write(chat, 'two');
+    await ann.engine.sync();
+    await ben.write(chat, 'three');
+    // The browser has read further already when the word comes, and once it has not read so far.
+    await web.engine.sync();
+    await chatsOf(ann.engine).deleteChat({ chat });
+    await world.settled();
+    await web.engine.sync();
+    expect(await web.reads(chat)).toEqual(['other: three']);
+    expect(web.chat(chat).unread).toBe(1);
+    await ben.write(chat, 'four');
+    await ann.engine.sync();
+    await chatsOf(ann.engine).deleteChat({ chat });
+    await ben.write(chat, 'five');
+    await web.engine.sync();
+    expect(await web.reads(chat)).toEqual(['other: five']);
+  });
+
+  it('are looked for as soon as a text goes by a newer list than is known here', async () => {
+    const { ann, ben, chat, web } = await linked();
+    const pad = await world.device('ann', 'iPad');
+    world.office.hasFrames = false;
+    await link(web, pad);
+    await world.pass(60);
+    for (const who of [ann, web, pad]) await who.engine.sync();
+    const known = async () =>
+      (await ben.engine.core.lists.contact(ann.account, world.office.now)).list?.devices.length;
+    expect(await known()).toBeLessThan(3);
+    // The server says nothing of a new list, but the text does.
+    await ann.write(chat, 'three of us');
+    ben.engine.heard(chat, world.office.chats.get(chat)?.envelopes.at(-1)?.place ?? 0);
+    await world.pass(60);
+    expect(await known()).toBe(3);
+  });
+
+  it('delete nothing by the word of the server', async () => {
+    const { ann, ben, chat, web } = await linked();
+    await ben.write(chat, 'two');
+    await world.pass(30);
+    world.office.hasFrames = false;
+    const seen = await web.reads(chat);
+    // The server has it from the one device. What that one says to the other does not get there.
+    world.office.fault = (route) => (route.endsWith('/texts') ? 'lost' : null);
+    await chatsOf(ann.engine).deleteChat({ chat });
+    await world.settled();
+    await web.engine.sync();
+    expect(await web.reads(chat)).toEqual(seen);
+    world.office.fault = () => null;
+    await world.pass(600);
+    await web.engine.sync();
+    expect(await web.reads(chat)).toEqual([]);
+  });
+
   it('take one of them out, which reads and writes no more', async () => {
     const { ann, ben, chat, web } = await linked();
     await ben.write(chat, 'to both');

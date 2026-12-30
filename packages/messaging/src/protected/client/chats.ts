@@ -7,6 +7,8 @@ import type {
   Uuid,
 } from '../types.ts';
 import type { Engine } from './engine.ts';
+import { namesOf, noteNames } from './names.ts';
+import type { NamesView } from './names.ts';
 import { AskedError } from './one-of-many.ts';
 import type { Engine as AskedEngine, OneOfMany } from './one-of-many.ts';
 import { PostError } from './post.ts';
@@ -35,9 +37,14 @@ export interface ProtectedChats {
   /** The chat with somebody, a new one if there is none. The server hears of it with the first text. */
   chatWith: (ask: { person: Uuid }) => Promise<Uuid>;
 
-  /** Answered when it is on this device. The same id again changes nothing. */
+  /**
+   * Answered when it is on this device. The same id again changes nothing. `person`: the one whose name
+   * stands over the chat on the screen; null in a group. Fails with `wrong_person` when the chat is with
+   * somebody else.
+   */
   send: (ask: {
     chat: Uuid;
+    person: Uuid | null;
     message: Uuid;
     content: ProtectedContent;
     replyTo: Uuid | null;
@@ -63,9 +70,13 @@ export interface ProtectedChats {
   /** Everybody this person has blocked, whenever the application has read it. */
   setBlocked: (ask: { people: readonly Uuid[] }) => Promise<null>;
 
+  /** What the server calls somebody, whenever a screen shows it. `PersonView.named` tells of a change. */
+  sawNames: (ask: {
+    people: readonly { account: Uuid; handle: string; name: string }[];
+  }) => Promise<null>;
   numbers: (ask: { person: Uuid }) => Promise<NumbersView>;
-  /** "They match". */
-  match: (ask: { person: Uuid }) => Promise<PersonView>;
+  /** "They match", with the `code` of the digits that were shown. Fails with `numbers_changed`. */
+  match: (ask: { person: Uuid; code: string }) => Promise<PersonView>;
   scan: (ask: { person: Uuid; code: string }) => Promise<{ matches: boolean; person: PersonView }>;
 
   /**
@@ -96,12 +107,14 @@ export interface ProtectedChats {
   heardRead: (ask: { chat: Uuid; message: Uuid; isOwn: boolean }) => Promise<null>;
   /** The frame `chat_devices`. */
   heardDevices: (ask: null) => Promise<null>;
-  /** The frame `chat_cleared`. */
-  heardCleared: (ask: { chat: Uuid; place: number }) => Promise<null>;
 }
 type Question = keyof ProtectedChats;
 
-const personView = ({ account, identityChangedAt, compared }: ContactView): PersonView => ({
+const personView = (
+  { account, identityChangedAt, compared }: ContactView,
+  named: NamesView | null,
+): PersonView => ({
+  named,
   account,
   changedAt: identityChangedAt,
   compared: compared === null ? null : { at: compared.at, stillTrue: compared.stillTrue },
@@ -111,7 +124,7 @@ const personView = ({ account, identityChangedAt, compared }: ContactView): Pers
 export function chatsOf(engine: Engine): ProtectedChats {
   const { core, kept } = engine;
   const personOf = async (account: Uuid): Promise<PersonView> =>
-    personView(await core.lists.contact(account, engine.now()));
+    personView(await core.lists.contact(account, engine.now()), await namesOf(kept, account));
   return {
     device: () =>
       Promise.resolve({
@@ -163,10 +176,14 @@ export function chatsOf(engine: Engine): ProtectedChats {
       const { digits, code } = await core.numbers.make(person, engine.now());
       return { digits, code, person: await personOf(person) };
     },
-    match: async ({ person }) => personView((await engine.compare(person, null)).contact),
+    async match({ person, code }) {
+      const { matches } = await engine.compare(person, code);
+      if (!matches) throw new AskedError('numbers_changed');
+      return personOf(person);
+    },
     async scan({ person, code }) {
-      const { matches, contact } = await engine.compare(person, code);
-      return { matches, person: personView(contact) };
+      const { matches } = await engine.compare(person, code);
+      return { matches, person: await personOf(person) };
     },
     async startFresh() {
       await engine.startFresh();
@@ -210,8 +227,8 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.heardDevices();
       return null;
     },
-    async heardCleared({ chat, place }) {
-      await engine.heardCleared(chat, place);
+    async sawNames({ people }) {
+      await kept.move((move) => noteNames(move, people, engine.now()));
       return null;
     },
   };
@@ -235,6 +252,8 @@ export function askedEngine(engine: Engine): AskedEngine {
       try {
         return await question(input);
       } catch (error) {
+        const isBroken = error instanceof ProtectedError && error.code === 'internal';
+        if (isBroken) void engine.kept.mendIfBroken();
         throw askedError(error);
       }
     },
@@ -270,7 +289,7 @@ const QUESTIONS = {
   heard: true,
   heardRead: true,
   heardDevices: true,
-  heardCleared: true,
+  sawNames: true,
 } as const satisfies Record<Question, true>;
 
 /** The questions, asked of whichever page runs the engine. */

@@ -3,7 +3,7 @@ import type { DeviceState, LogProof, ProtectedCore, UnixSeconds, Uuid } from '..
 import type { Kept } from './kept.ts';
 import { PostError } from './post.ts';
 import type { Post } from './post.ts';
-import { newChat } from './reading.ts';
+import { newChat } from './rows.ts';
 
 const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
   one.length === two.length && one.every((byte, at) => byte === two[at]);

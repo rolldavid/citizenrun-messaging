@@ -43,12 +43,16 @@ export const isShown = ({ t }: ProtectedContent): boolean =>
   t === 'text' || t === 'shared' || t === 'help';
 
 /** What the devices of one person tell each other, as far as this application reads it. */
-export type OwnWord = Extract<ProtectedContent, { t: 'own_summary' | 'own_device' }>;
+export type OwnWord = Extract<
+  ProtectedContent,
+  { t: 'own_summary' | 'own_device' | 'own_cleared' }
+>;
 export function readOwnWord(value: unknown): OwnWord | null {
   if (!isFields(value)) return null;
-  const { t, contacts, chats, device, name } = value;
+  const { t, contacts, chats, device, name, chat, place } = value;
   if (t === 'own_summary')
     return isCount(contacts) && isCount(chats) ? { t, contacts, chats } : null;
+  if (t === 'own_cleared') return isId(chat) && isCount(place) ? { t, chat, place } : null;
   return t === 'own_device' && isId(device) && isText(name, DEVICE_NAME)
     ? { t, device, name }
     : null;

@@ -227,7 +227,7 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
           const at = secondsOf(one.createdAt);
           if (kind === 'start') return { type: 'start', place, at, period };
           return one.bytes === null
-            ? { type: 'gone', place, at }
+            ? { type: 'gone', place, at, kind, message }
             : { type: 'envelope', place, at, kind, period, message, bytes: bytesOf(one.bytes) };
         });
         if (ended > (from.get(chat) ?? ended)) {

@@ -57,8 +57,11 @@ export type Arrived = { place: number; at: UnixSeconds } & (
     }
   /** A new period begins. Whoever is in it has an invitation at this place. */
   | { type: 'start'; period: number }
-  /** A text that was taken away before this device fetched it. */
-  | { type: 'gone' }
+  /**
+   * There is something, and the server does not give it. It names a text that its author took away before
+   * this device fetched it, and nothing of one that it does not hand out to this device.
+   */
+  | { type: 'gone'; kind: 'text' | 'change'; message: Uuid | null }
   /** Every place up to this one has ended. */
   | { type: 'ended'; lostChange: boolean }
 );
@@ -178,8 +181,9 @@ export interface Post {
   /** This person has read a chat of two up to that text of the other one, who may see it. */
   read(chat: Uuid, message: Uuid): Promise<void>;
   /**
-   * This person has deleted a chat of two up to a place: the other devices do the same. A request that has
-   * no answer is declined by it, and the other one is not told.
+   * This person has deleted a chat of two up to a place: it leaves the lists of the server. The other
+   * devices are told in the own group. A request that has no answer is declined by it, and the other one
+   * is not told.
    */
   clear(chat: Uuid, place: number): Promise<void>;
   /** The application's own way to block somebody. */

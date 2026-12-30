@@ -1,8 +1,10 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type { ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
 import { stepAfter } from './errors.ts';
-import type { Kept } from './kept.ts';
+import type { Kept, Move } from './kept.ts';
 import type { KnownList, PersonsLists, Post } from './post.ts';
+import { keyOfNote } from './rows.ts';
+import type { NoteRow } from './rows.ts';
 
 /** What came of learning somebody's list. */
 export type Learned = 'known' | 'held' | 'stopped';
@@ -34,6 +36,17 @@ export class Lists {
     return { account, identity: list?.identity ?? null, number: list?.number ?? 0 };
   }
 
+  /** The server has nothing newer than this device: what somebody named may come later. */
+  #isNewest(chat: Uuid): Promise<void> {
+    return this.#kept.move((move) => {
+      const row = move.chat(chat);
+      if (row !== null && row.newestLists > row.lists) {
+        move.changeChat(chat, { newestLists: row.lists });
+      }
+      return Promise.resolve();
+    });
+  }
+
   /**
    * Reads what is new of a chat's people. Everything counts as new when `isAgain`. A list that cannot be
    * taken is asked for again the next time.
@@ -41,7 +54,10 @@ export class Lists {
   async read(chat: Uuid, isAgain = false): Promise<Learned> {
     const since = isAgain ? 0 : (this.#kept.chats.get(chat)?.lists ?? 0);
     const news = await this.#post.people(chat, since);
-    if (news === null) return 'known';
+    if (news === null) {
+      if (!isAgain) await this.#isNewest(chat);
+      return 'known';
+    }
     const wanted: KnownList[] = [];
     for (const { account, identity, number } of news.people) {
       if (number === null) continue;
@@ -109,11 +125,27 @@ export class Lists {
     return worst;
   }
 
+  /** Where it stands is where this device had read to, whatever time a text or the server says. */
+  #noteNewKeys(move: Move, by: Uuid, at: UnixSeconds): void {
+    for (const { chat, people, status } of this.#kept.chats.values()) {
+      if (status === null || !people.includes(by)) continue;
+      // No two lines have the same order, also when several people have new ones at once.
+      const place = status.place + 0.25 + people.indexOf(by) / 20_000;
+      const note: NoteRow = { type: 'new_keys', chat, place, at, by };
+      move.put('texts', keyOfNote(note), chat, note.place, note);
+    }
+  }
+
   #take(person: PersonsLists): Promise<Learned> {
     return this.#kept.move(async (move) => {
       try {
-        const input = { ...person, now: this.#now() };
-        const { contact } = move.took(await this.#core.lists.learn(input));
+        const now = this.#now();
+        const before = await this.#core.lists.contact(person.account, now);
+        const { contact } = move.took(await this.#core.lists.learn({ ...person, now }));
+        const { identityChangedAt } = contact;
+        if (identityChangedAt !== null && contact.list?.identity !== before.list?.identity) {
+          this.#noteNewKeys(move, person.account, now);
+        }
         return contact.state === 'fraud' ? 'stopped' : 'known';
       } catch (error) {
         if (!(error instanceof ProtectedError)) throw error;

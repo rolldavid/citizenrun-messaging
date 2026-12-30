@@ -12,6 +12,7 @@ import type {
 } from '../types.ts';
 import { isShown } from './content.ts';
 import type { Kept } from './kept.ts';
+import type { NamesView } from './names.ts';
 import type { ChatRow, Line, OutgoingRow, TextRow, WaitReason } from './rows.ts';
 
 // What a screen draws of the protected chats: plain data, times in seconds, no key and no handle of the
@@ -47,7 +48,11 @@ export type ChatView = {
   kind: Exclude<ChatKind, 'own'>;
   conversation: Uuid | null;
   room: Uuid | null;
-  /** The other one of two people. */
+  /**
+   * The other one of two people: as the encrypted group says it, and before this device is in the group
+   * the one the next text would be encrypted for. A screen shows this person's name, whatever the server
+   * says of `conversation`.
+   */
   other: Uuid | null;
   people: readonly Uuid[];
   state: ChatState;
@@ -106,6 +111,8 @@ export type LineView = {
   /** Stands in place of a message. */
   | { type: 'unreadable'; at: UnixSeconds }
   | { type: 'restarted'; at: UnixSeconds }
+  /** Somebody has another identity from here on. The place counts, not the time. */
+  | { type: 'new_keys'; at: UnixSeconds; by: Uuid }
   | { type: 'missing'; from: UnixSeconds; to: UnixSeconds }
   | { type: 'people'; at: UnixSeconds; by: Uuid; came: readonly Uuid[]; left: readonly Uuid[] }
   | { type: 'named'; at: UnixSeconds; by: Uuid; name: string }
@@ -118,6 +125,8 @@ export type PersonView = {
   /** Somebody has another identity since then: one quiet line. */
   changedAt: UnixSeconds | null;
   compared: { at: UnixSeconds; stillTrue: boolean } | null;
+  /** What `sawNames` was told. Null: nothing yet. */
+  named: NamesView | null;
 };
 
 export type ThreadView = {
@@ -172,6 +181,8 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
   if (kind === 'own') return null;
   const other = kind === 'dm' ? (people.find((one) => one !== account) ?? null) : null;
   if (other !== null && kept.blocked.has(other)) return null;
+  // Nobody has said yet who is in it.
+  if (kind === 'dm' && other === null && row.status === null) return null;
   const waiting = row.hasOutgoing ? (await kept.waiting(chat)).findLast(isBubble) : undefined;
   let last: ChatView['last'] = null;
   if (waiting !== undefined) {
@@ -281,8 +292,9 @@ function noteView(kept: Kept, order: number, note: Exclude<Line, TextRow>): Line
         by: note.by,
         name: kept.blocked.has(note.by) ? '' : note.name,
       };
+    case 'new_keys':
     case 'left':
-      return { ...base, type: 'left', at, by: note.by };
+      return { ...base, type: note.type, at, by: note.by };
   }
 }
 

@@ -13,12 +13,16 @@ export const CLIENT_PACE = {
   triesInARow: 6,
   /** Steps of one chat in a row, far more than a server takes in a minute. Then others have their turn. */
   stepsInARow: 500,
+  /** Cores that are opened anew without one move that went well between them. */
+  coresInARow: 3,
   /** Waits before the next round after no answer came; the last one is repeated. */
   retrySeconds: [2, 5, 15, 60, 300],
   /** A text older than this is not sent without a question to the server, and then to the person. */
   askAgainAfterSeconds: 24 * 3_600,
   /** The server takes no message id that is a day old. One older than this gets a new one. */
   newIdAfterSeconds: 20 * 3_600,
+  /** An id from further ahead was made by nobody. */
+  clocksDifferSeconds: 600,
   /** After the server put off new keys for a chat, it is asked again so much later. */
   renewalPutOffSeconds: 12 * 3_600,
   /** Chats that get new keys in one round without anybody writing. */

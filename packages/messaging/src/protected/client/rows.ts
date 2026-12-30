@@ -71,6 +71,8 @@ export type ChatRow = {
   otherRead: Uuid | null;
   /** Deleted up to that place: nothing from before it is kept or shown again. */
   cleared: number;
+  /** Deleted up to there on another device of this person. It is done once this one has read so far. */
+  clearTo: number | null;
   /** Nothing was written since: it is in no list. */
   isCleared: boolean;
   /** Declined here, or gone on the server: the next text of a chat of two begins another one. */
@@ -78,6 +80,50 @@ export type ChatRow = {
   /** The chat this one is to follow, as long as the server has not taken it. Nobody sees it before. */
   previous: Uuid | null;
 };
+export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
+  return {
+    chat,
+    kind,
+    conversation: null,
+    room: null,
+    people: [],
+    isRequest: false,
+    isNew: false,
+    status: null,
+    outside: null,
+    reported: 0,
+    takenAt: null,
+    pending: null,
+    trouble: null,
+    lists: 0,
+    newestLists: 0,
+    wantsRenewal: false,
+    wantsChange: false,
+    passed: 0,
+    heardSince: [],
+    name: null,
+    last: null,
+    hasOutgoing: false,
+    unread: 0,
+    readPlace: 0,
+    newestOther: null,
+    read: null,
+    otherRead: null,
+    cleared: 0,
+    clearTo: null,
+    isCleared: false,
+    isOver: false,
+    previous: null,
+  };
+}
+
+/** Somebody unknown asks here, and nobody has answered. */
+export const isAsked = ({ isRequest, status }: ChatRow): boolean =>
+  isRequest || status?.state === 'request';
+/** Two chats of the same two people. */
+export const isPair = (one: readonly Uuid[], two: readonly Uuid[]): boolean =>
+  one.length === 2 && two.length === 2 && one.every((each) => two.includes(each));
+
 export type LastLine = {
   message: Uuid;
   from: Uuid;
@@ -115,9 +161,21 @@ export type NoteRow = { chat: Uuid; place: number; at: UnixSeconds } & (
   | { type: 'restarted' }
   /** A text or a change that is there and says nothing to this device. */
   | { type: 'unreadable' }
-  /** `texts` of one sender, or every one between two times. */
-  | { type: 'missing'; texts: number | null; since: UnixSeconds | null }
+  /**
+   * `texts` of one sender, or every one between two times. `message`: the server says that this text was
+   * taken away, and its author has not said so yet.
+   */
+  | { type: 'missing'; texts: number | null; since: UnixSeconds | null; message: Uuid | null }
+  /** Somebody has another identity from here on. */
+  | { type: 'new_keys'; by: Uuid }
 );
+export const keyOfMissing = (chat: Uuid, message: Uuid): string => `${chat}/missing/${message}`;
+export function keyOfNote(note: NoteRow): string {
+  const { chat, place, type } = note;
+  if (type === 'missing' && note.message !== null) return keyOfMissing(chat, note.message);
+  const by = type === 'new_keys' ? `/${note.by}` : '';
+  return `${chat}/${String(place)}/${type}${by}`;
+}
 export type Line = TextRow | NoteRow;
 
 /** Why a text waits. */

@@ -1835,6 +1835,15 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (binding.contractVersion > PROTECTED_LIMITS.contractVersion) {
       refuse('too_new');
     }
+    // The real one checks every device against its person's list. In a group that may come later.
+    const isUnknown = roster.some((person) => {
+      if (person.account === account || person.identity === null || binding.kind === 'group') {
+        return false;
+      }
+      const list = listFor(person.account, join.now);
+      return list?.identity !== person.identity || list.number < (person.listNumber ?? 0);
+    });
+    if (isUnknown) refuse('list_older');
     // What this device sent and heard in the chat goes on, also when it is taken in again.
     const old = chats.get(binding.chat);
     const isRequest = old === undefined && binding.kind === 'dm' && tree.by.account !== account;

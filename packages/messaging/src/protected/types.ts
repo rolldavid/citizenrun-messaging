@@ -676,6 +676,11 @@ export type ProtectedContent =
   | { t: 'own_device'; device: Uuid; name: string }
   /** What this person has read, sent together after a pause. */
   | { t: 'own_read'; chats: readonly { chat: Uuid; place: number }[] }
+  /**
+   * "Delete conversation": up to the place this device had read itself. Another device does it once it has
+   * read that far, never before: the place is no reason to keep back what comes.
+   */
+  | { t: 'own_cleared'; chat: Uuid; place: number }
   | { t: 'own_draft'; chat: Uuid; body: string | null; time: UnixSeconds }
   /** History for a new device, the newest first: a file of `HistoryLine`s, one JSON object a line. */
   | { t: 'own_history'; request: Uuid; part: number; parts: number }

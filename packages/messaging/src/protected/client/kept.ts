@@ -1,7 +1,9 @@
 import { ProtectedError } from '../types.ts';
 import type { Moved, ProtectedCore, StateWrite, UnixSeconds, Uuid } from '../types.ts';
 import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from './bytes.ts';
+import { keyOfNote, newChat } from './rows.ts';
 import type { ChatRow, Line, OutgoingRow, TextRow } from './rows.ts';
+import { CLIENT_PACE } from './pace.ts';
 import type { DeviceStore, Part, StoreChange, Table } from './store.ts';
 
 // The core and the store move together. A move is one or more calls of the core and one transaction
@@ -37,7 +39,7 @@ export class Move {
   readonly writes = new Map<string, StateWrite>();
   readonly changes = new Map<string, Change>();
   readonly chats = new Map<Uuid, ChatRow | null>();
-  readonly moved = new Map<Uuid, Uuid>();
+  readonly moved = new Map<Uuid, Followed>();
   constructor(kept: Kept) {
     this.#kept = kept;
   }
@@ -74,11 +76,34 @@ export class Move {
     this.put('chats', chat, '', 0, null);
   }
 
-  /** Whoever still asks for the first chat gets the second. */
-  leaveFor(from: Uuid, to: Uuid): void {
+  /** Whoever still asks for the first chat gets the second. `up`: so far its lines were moved up there. */
+  leaveFor(from: Uuid, to: Uuid, up = 0): void {
     this.dropChat(from);
-    this.moved.set(from, to);
-    this.put('notes', `moved/${from}`, 'moved', 0, { from, to });
+    this.lead(from, to, up);
+  }
+  lead(from: Uuid, to: Uuid, up: number): void {
+    this.moved.set(from, { to, up });
+    this.put('notes', `moved/${from}`, 'moved', 0, { from, to, up });
+  }
+
+  /** The lines of a chat, with what this move has written there. */
+  async lines(
+    chat: Uuid,
+    part: { after?: number; before?: number } = {},
+  ): Promise<{ key: string; order: number; line: Line }[]> {
+    const { after = -Infinity, before = Infinity } = part;
+    const lines = new Map(
+      (await this.#kept.lines(chat, part)).map(({ order, line }) => {
+        const key = line.type === 'text' ? line.key : keyOfNote(line);
+        return [key, { key, order, line }];
+      }),
+    );
+    for (const { table, key, group, order, value } of this.changes.values()) {
+      if (table !== 'texts' || group !== chat) continue;
+      if (value === null) lines.delete(key);
+      else if (order > after && order < before) lines.set(key, { key, order, line: value as Line });
+    }
+    return [...lines.values()];
   }
 
   /** An own text: its id was made here. */
@@ -116,6 +141,8 @@ export class Move {
 }
 
 const BLOCKED = 'blocked';
+/** Another chat stands in its place, and what stood in it so far above. */
+export type Followed = { to: Uuid; up: number };
 
 export class Kept {
   readonly core: ProtectedCore;
@@ -125,12 +152,15 @@ export class Kept {
   /** People whose texts and chats this device does not show. */
   blocked: ReadonlySet<Uuid> = new Set();
   /** Chats that were begun here while there was one with the same person, and that one. */
-  readonly moved = new Map<Uuid, Uuid>();
+  readonly moved = new Map<Uuid, Followed>();
   readonly #open = new Set<Uuid>();
   /** Records of the device itself that a failed transaction left behind: they go with the next one. */
   readonly #owed = new Map<string, StateWrite>();
   #turn: Promise<unknown> = Promise.resolve();
   onStored: (chats: readonly Uuid[]) => void = () => undefined;
+  /** Opens another core, from what is stored. */
+  onBroken: () => Promise<void> = () => Promise.resolve();
+  #brokenInARow = 0;
 
   readonly #now: () => UnixSeconds;
   constructor(core: ProtectedCore, store: DeviceStore, now: () => UnixSeconds) {
@@ -142,12 +172,13 @@ export class Kept {
   async begin(): Promise<void> {
     for (const row of await this.list('chats', '')) {
       const chat = row.value as ChatRow;
-      this.chats.set(chat.chat, chat);
+      // One an earlier version of the application has stored may lack what is new.
+      this.chats.set(chat.chat, { ...newChat(chat.chat, chat.kind), ...chat });
     }
     this.blocked = new Set((await this.get('notes', BLOCKED)) as Uuid[] | null);
     for (const { value } of await this.list('notes', 'moved')) {
-      const { from, to } = value as { from: Uuid; to: Uuid };
-      this.moved.set(from, to);
+      const { from, to, up = 0 } = value as { from: Uuid; to: Uuid; up?: number };
+      this.moved.set(from, { to, up });
     }
   }
 
@@ -173,8 +204,15 @@ export class Kept {
 
   /** The chat behind an id that a screen still holds. */
   chatOf(chat: Uuid): Uuid {
-    let now = chat;
-    for (let to = this.moved.get(now); to !== undefined; to = this.moved.get(now)) now = to;
+    return this.placeOf(chat, 0).chat;
+  }
+  /** Where a place of a chat is to be found now. */
+  placeOf(of: Uuid, place: number): { chat: Uuid; place: number } {
+    let now = { chat: of, place };
+    for (let next = this.moved.get(of); next !== undefined; next = this.moved.get(next.to)) {
+      // Everything from before stands above the first place of the chat that followed.
+      now = { chat: next.to, place: next.up === 0 ? now.place : Math.min(now.place - next.up, -1) };
+    }
     return now;
   }
   /** What waits in a chat, the text included with which another one begins that is to follow it. */
@@ -233,14 +271,20 @@ export class Kept {
         const given = await work(move);
         await this.#store.write(this.#changesOf(move));
         this.#owed.clear();
+        // Only a move that took something from the core says that it works.
+        if (move.writes.size > 0) this.#brokenInARow = 0;
         for (const [chat, row] of move.chats) {
           if (row === null) this.chats.delete(chat);
           else this.chats.set(chat, row);
         }
-        for (const [from, to] of move.moved) this.moved.set(from, to);
+        for (const [from, followed] of move.moved) this.moved.set(from, followed);
         return { given, touched: this.#touchedBy(move) };
       } catch (error) {
         await this.#undo(move);
+        if (error instanceof ProtectedError && error.code === 'internal') {
+          // The first error is the one that is told.
+          await this.#mend().catch(() => undefined);
+        }
         throw error;
       }
     });
@@ -281,6 +325,35 @@ export class Kept {
         row: value === null ? null : { group, order, bytes: pack(value) },
       })),
     ];
+  }
+
+  /**
+   * After an error within the core nothing of it is trusted any more: another one goes on from what is
+   * stored, the records of the device itself first. A few times in a row and no more: an input that
+   * breaks each one is not helped by it.
+   */
+  async #mend(): Promise<void> {
+    if (this.#brokenInARow >= CLIENT_PACE.coresInARow) return;
+    this.#brokenInARow += 1;
+    if (this.#owed.size > 0) {
+      await this.#store.write(this.#changesOf(new Move(this)));
+      this.#owed.clear();
+    }
+    await this.onBroken();
+    this.#open.clear();
+  }
+
+  /** After an error of the core outside a move: whether it still answers, and another one if not. */
+  mendIfBroken(): Promise<void> {
+    const mended = this.#turn.then(async () => {
+      try {
+        await this.core.lists.own(this.#now());
+      } catch (error) {
+        if (error instanceof ProtectedError && error.code === 'internal') await this.#mend();
+      }
+    });
+    this.#turn = mended.catch(() => undefined);
+    return this.settled();
   }
 
   async #undo(move: Move): Promise<void> {

@@ -4,7 +4,8 @@ import { httpPost } from '../client/http-post.ts';
 import type { Line } from '../client/rows.ts';
 import { memoryStore } from '../client/store-memory.ts';
 import type { DeviceStore } from '../client/store.ts';
-import type { OpenCore, ProtectedContent, Uuid } from '../types.ts';
+import { ProtectedError } from '../types.ts';
+import type { OpenCore, ProtectedContent, ProtectedCore, Uuid } from '../types.ts';
 import { kit } from './kit.ts';
 import { Office, messageIdAt } from './office.ts';
 import type { OfficeOfTests } from './office.ts';
@@ -13,6 +14,47 @@ import type { OfficeOfTests } from './office.ts';
 // system ends an application, and opened again from what it had stored by then.
 
 export const say = (body: string): ProtectedContent => ({ t: 'text', body, files: [] });
+
+/**
+ * A server that lies: every answer goes through `change` before a device sees it. The answers are plain
+ * data of any route, so a test names the route it means.
+ */
+export function lyingServer(
+  world: World,
+  change: (account: Uuid, route: string, answer: never) => unknown,
+): void {
+  const { office } = world;
+  const host = office.host.bind(office);
+  office.host = (session) => {
+    const own = host(session);
+    return {
+      ...own,
+      request: async (request) => {
+        const answer = await own.request(request);
+        return change(session.account, `${request.method} ${request.path}`, answer as never);
+      },
+    };
+  };
+}
+
+/** A core that fails within when `breaks` says so, and answers nothing more after it. */
+function breakable(core: ProtectedCore, breaks: () => boolean): ProtectedCore {
+  const state = { isBroken: false };
+  const guarded = (group: object): object =>
+    new Proxy(group, {
+      get: (_group, name): unknown => {
+        const part: unknown = Reflect.get(group, name);
+        if (typeof part === 'object' && part !== null && name !== 'device') return guarded(part);
+        if (typeof part !== 'function' || name === 'close') return part;
+        return (...input: unknown[]): unknown => {
+          state.isBroken ||= breaks();
+          if (state.isBroken) return Promise.reject(new ProtectedError('internal'));
+          return Reflect.apply(part, group, input) as unknown;
+        };
+      },
+    });
+  return guarded(core) as ProtectedCore;
+}
 
 /** Everything that was begun has ended, but for timers. */
 export const settled = (): Promise<unknown> =>
@@ -115,6 +157,10 @@ export class Device {
   /** The moments at which an application can end: before and after every write and request. */
   moments = 0;
   diesAt = Infinity;
+  /** Asked before each call of the core: true breaks it. */
+  coreBreaks = (): boolean => false;
+  /** How often a core was opened. */
+  cores = 0;
   #life = { isOver: false };
   /** What was read and written since the system had its last turn. */
   #inARow = 0;
@@ -213,12 +259,14 @@ export class Device {
         if (frame.type === 'chat_read') {
           void engine.heardRead(frame.chat, frame.message, frame.isOwn);
         }
-        if (frame.type === 'chat_cleared') void engine.heardCleared(frame.chat, frame.place);
       },
     });
     const engine = await Engine.open(
       {
-        openCore: world.openCore,
+        openCore: async (input) => {
+          this.cores += 1;
+          return breakable(await world.openCore(input), () => this.coreBreaks());
+        },
         store,
         openPost: (device) =>
           httpPost(

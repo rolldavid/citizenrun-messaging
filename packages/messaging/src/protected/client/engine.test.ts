@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { toBase64Url } from './bytes.ts';
 import { chatsOf } from './chats.ts';
+import { CLIENT_PACE } from './pace.ts';
 import { ServerRefusal } from './http-post.ts';
 import { World, say, settled } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
@@ -815,4 +816,60 @@ describe('a chat after a declined request', () => {
       for (let at = 1; at <= count; at += 1) await run(at, what);
     }
   }, 60_000);
+});
+
+describe('a core that fails within', () => {
+  it('is replaced by another one, wherever it happens, and no text is lost or doubled', async () => {
+    const run = async (breaksAt: number): Promise<number> => {
+      world = new World();
+      const { ann, ben, chat } = await pair();
+      let calls = 0;
+      ann.coreBreaks = () => {
+        calls += 1;
+        return calls === breaksAt;
+      };
+      await ben.write(chat, 'from ben');
+      // A text that could not be stored is not taken: its field keeps it.
+      await ann.write(chat, 'from ann').catch(() => ann.write(chat, 'from ann'));
+      await world.pass(600);
+      const all = calls;
+      ann.coreBreaks = () => false;
+      await ann.write(chat, 'and on');
+      await world.pass(60);
+      expect(ann.engine.state).toBe('ready');
+      expect(ann.cores).toBe(breaksAt === Infinity ? 1 : 2);
+      expect(await ann.reads(chat)).toEqual([
+        'me: first',
+        'other: from ben',
+        'me: from ann',
+        'me: and on',
+      ]);
+      expect(await ben.reads(chat)).toEqual([
+        'other: first',
+        'me: from ben',
+        'other: from ann',
+        'other: and on',
+      ]);
+      expect(world.unforeseen).toEqual([]);
+      return all;
+    };
+    const calls = await run(Infinity);
+    expect(calls).toBeGreaterThan(5);
+    for (let at = 1; at <= calls; at += 1) await run(at);
+  });
+
+  it('is not opened for ever, and the state says that it does not go', async () => {
+    const { ann, chat } = await pair();
+    world.office.fault = () => 'lost';
+    await ann.write(chat, 'one');
+    ann.coreBreaks = () => true;
+    world.office.fault = () => null;
+    await world.pass(86_400);
+    expect(ann.cores).toBe(1 + CLIENT_PACE.coresInARow);
+    expect(ann.engine.state).toBe('failed');
+    ann.coreBreaks = () => false;
+    await ann.restart();
+    await world.pass(60);
+    expect(await ann.reads(chat)).toEqual(['me: first', 'me: one']);
+  });
 });

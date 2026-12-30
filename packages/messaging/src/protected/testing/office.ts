@@ -446,6 +446,19 @@ export class Office implements OfficeOfTests {
       this.#tell(me.account, { type: 'chat_devices' });
       return { number: entries.length };
     },
+    'POST /chat-devices/reset': (me, { body }) => {
+      const person = this.people.get(me.account) ?? refuse(404, 'not_found');
+      for (const device of this.devicesOf(me.account)) this.tied.delete(device);
+      this.#version += 1;
+      const entries = [...person.entries, body.entry];
+      this.people.set(me.account, { ...person, entries, version: this.#version });
+      for (const { people } of this.chats.values()) {
+        if (people.has(me.account)) people.set(me.account, this.#version);
+      }
+      this.tied.add(me.device());
+      this.#tell(me.account, { type: 'chat_devices' });
+      return null;
+    },
     'POST /chat-devices/pairings': (me, { body }) => {
       const expiresAt = this.now + PROTECTED_LIMITS.linkSeconds;
       const of = { account: me.account, device: me.device(), offer: body.offer };
