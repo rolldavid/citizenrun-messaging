@@ -1,15 +1,17 @@
 import { sql } from 'drizzle-orm';
+import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { DeviceRef, Role, Uuid } from '../../protected/types.ts';
 import type { Tx } from '../store/database.ts';
 import { shownAsOpen } from '../store/groups.ts';
+import { timestamptz as at } from '../store/params.ts';
 import { idArray } from '../store/sql.ts';
 import type { RosterPerson } from './host.ts';
 import type { Queue } from './queues.ts';
 
 // Who is in a group and as what, as the keys of its devices have it: the roster that came with the last
 // change of people or roles. The room says who belongs into the group; this says what the devices know of
-// it, and `since` who follows its last owner. A roster is what whoever sent it claims: here a mistake is
-// found, and a claim against the room is stopped. The rest only the devices can see.
+// it, and `since` who follows its last owner. A roster is what whoever sent it claims: a claim against the
+// room is stopped here. The rest only the devices can see.
 
 /** Somebody in the last roster, in the room, or named by a new roster. */
 type Known = {
@@ -23,8 +25,8 @@ type Known = {
   isActive: boolean;
   /** Nobody has this id any more. */
   isGone: boolean;
-  /** Others can name this person in a roster. */
-  hasDevice: boolean;
+  /** Others can bring this person in: there is a device, and a package of it. */
+  canCome: boolean;
 };
 
 async function readKnown(
@@ -35,7 +37,7 @@ async function readKnown(
 ): Promise<Map<Uuid, Known>> {
   const [q, room] = [sql`${id}::uuid`, sql`${roomId}::uuid`];
   // index: chat_people_pkey, room_members_room, room_members_pkey, room_invitations_room, users_pkey,
-  // chat_identities_current, chat_devices_account
+  // chat_identities_current, chat_devices_account, chat_key_packages_next
   const rows = await tx.execute<Known>(
     sql`select one.id as account, last.role, last.since::float8 as since,
                case when m.role is not null then m.role
@@ -45,7 +47,8 @@ async function readKnown(
                coalesce(u.status = 'active', false) as "isActive", u.id is null as "isGone",
                exists (select 1 from chat_identities i
                        join chat_devices d on d.account_id = i.account_id and d.status = 'active'
-                       where i.account_id = one.id and i.state = 'current') as "hasDevice"
+                       join chat_key_packages k on k.device_id = d.id and k.expires_at > ${at(now)}
+                       where i.account_id = one.id and i.state = 'current') as "canCome"
         from (select account_id as id from chat_people where queue_id = ${q} and role is not null
               union select user_id from room_members where room_id = ${room} and status = 'active'
               union select id from unnest(${idArray(named)}) given (id)) one
@@ -57,16 +60,6 @@ async function readKnown(
     'objects',
   );
   return new Map(rows.map((row) => [row.account, row]));
-}
-
-/** The highest number the last roster had; 0 while none is known. */
-async function readTop(tx: Tx, queueId: string): Promise<number> {
-  // index: chat_queues_pkey
-  const [row] = await tx.execute<{ top: number }>(
-    sql`select roster_top::float8 as top from chat_queues where id = ${queueId}::uuid`,
-    'objects',
-  );
-  return row?.top ?? 0;
 }
 
 /** The accounts with a device inside a held group once these have come and gone. */
@@ -87,42 +80,50 @@ async function insideAfter(
   return [...stay.map(({ id }) => id), ...added.map(({ account }) => account)];
 }
 
-/** The numbers of a new roster beside those of the last one, whose highest was `top`. */
-export function hasGoodNumbers(given: {
-  kept: readonly number[];
-  fresh: readonly number[];
-  top: number;
-}): boolean {
-  const { kept, fresh, top } = given;
-  const highest = Math.max(0, ...kept);
-  const [first, ...others] = new Set(fresh);
-  // The core gives the highest there was and one more. It is lower than that by the book when somebody
-  // said more of a change than it did; whoever has it is the last in line all the same.
-  return (
-    highest <= top &&
-    others.length === 0 &&
-    (first === undefined || (first >= highest && first <= top + 1))
-  );
+/**
+ * The book after a roster: since which change each person has their role. The server reads no number, not
+ * even the owner's. It counts by the steps of the core: whoever gets a role has the highest number there
+ * was and one more, all of one change the same, and keeps it while the role stays. `counts`: whether this
+ * roster gives the person a new role; if not, what the book has of them stays.
+ */
+function countRoles(
+  book: readonly RosterPerson[],
+  after: readonly { account: Uuid; role: Role; counts: boolean }[],
+): RosterPerson[] {
+  const known = new Map(book.map((person) => [person.account, person]));
+  const next = Math.max(0, ...book.map(({ since }) => since)) + 1;
+  return after.flatMap(({ account, role, counts }) => {
+    const before = known.get(account);
+    if (counts && before?.role !== role) {
+      return [{ account, role, since: next }];
+    }
+    return before === undefined ? [] : [before];
+  });
 }
 
+const isMember = (place: Role | null): boolean => place !== null && place !== 'invited';
+
 /**
- * Whether a roster follows from the last one and from the room. Holds nothing: the queue is held.
- * - Whoever it keeps as they were may stay. Somebody new, or in another role, has the role of the room, and
- *   only those who lead the group bring that. Any member may name the owner, when the room has another, and
- *   whoever gave the group away the role that is left to them.
- * - It leaves out nobody who belongs into the group, and nobody with a device that stays inside. Somebody
- *   suspended may be taken out, but for the owner.
- * - All that is new has one number, which is not below any that stays.
- * - A new period has the roles of the room, and everybody in it whom others can name or who was in the last
- *   roster, with a device or without.
+ * What the book has after a roster, or null when its people are not those of the room.
+ *
+ * Only people are compared. A new period names people of the room alone. Beside a change somebody else may
+ * stand as well who has a device inside or stood in the last roster, for a member's device may not take them
+ * out; that gives them nothing. Nobody is missing who is in the room and has a device inside, or in a new
+ * period who can be brought in, as far as one step goes. The invited are not compared. A role is no reason to refuse: only
+ * the owner can bring some of them into the keys, and the devices judge them.
+ *
+ * The book takes a role that the room has too, from whoever may give it by the rule of the devices: the
+ * owner gives all of them, an admin brings newcomers in as members, and anybody makes an invited person a
+ * member and names who follows an owner that left. Whoever leads may leave out somebody who has no device inside;
+ * the others only who left the room. Holds nothing: the queue is held.
  */
-export async function takesRoster(
+export async function bookAfter(
   tx: Tx,
   given: {
     queue: Pick<Queue, 'id' | 'roomId'>;
-    /** Who sends it. */
+    /** Who sends it, and as what the room has them. */
     account: Uuid;
-    isLed: boolean;
+    sender: Role | null;
     /** Of a period, before which nobody is inside. */
     isStart: boolean;
     /** Null: it could not be read. */
@@ -131,45 +132,56 @@ export async function takesRoster(
     removed: readonly DeviceRef[];
     now: Date;
   },
-): Promise<boolean> {
-  const { queue, account, isLed, isStart, people, added, removed, now } = given;
+): Promise<RosterPerson[] | null> {
+  const { queue, account, sender, isStart, people, added, removed, now } = given;
   const named = new Map((people ?? []).map((person) => [person.account, person]));
   if (people === null || named.size !== people.length || !named.has(account)) {
-    return false;
+    return null;
   }
   const known = await readKnown(tx, queue, [...named.keys()], now);
-  const [kept, fresh]: [number[], number[]] = [[], []];
-  for (const { account: id, role, since } of people) {
-    const before = known.get(id);
-    const isOfRoom = role === before?.place;
-    if (isStart && !isOfRoom) {
-      return false;
-    }
-    if (before?.isGone === true || (role === before?.role && since === before.since)) {
-      kept.push(since);
-    } else if (isOfRoom && role !== before.role && (isLed || role === 'owner' || id === account)) {
-      fresh.push(since);
-    } else {
-      return false;
+  const inside = new Set(
+    isStart ? added.map((one) => one.account) : await insideAfter(tx, queue.id, added, removed),
+  );
+  const isNamed = (id: Uuid): boolean => (named.get(id)?.role ?? 'invited') !== 'invited';
+  const isStep = isStart && added.length < PROTECTED_LIMITS.addPerChange;
+  for (const [id, { place, role, isActive, isGone, canCome }] of known) {
+    const mayStand = isMember(place) || (!isStart && (role !== null || isGone || inside.has(id)));
+    const isBrought = isStep && canCome && (isActive || place === 'owner');
+    if (isNamed(id) ? !mayStand : isMember(place) && (inside.has(id) || isBrought)) {
+      return null;
     }
   }
-  const top = await readTop(tx, queue.id);
-  if (top > 0 && !hasGoodNumbers({ kept, fresh, top })) {
-    return false;
-  }
-  for (const [id, { place, role, isActive, hasDevice }] of known) {
-    const belongs = place === 'owner' || (isActive && (place === 'admin' || place === 'member'));
-    if (belongs && !named.has(id) && (role !== null || (isStart && hasDevice))) {
-      return false;
+  // The devices go by the role in the keys, which somebody keeps until a change says that it is another.
+  const senders = [sender, known.get(account)?.role];
+  const isOwner = senders.includes('owner');
+  const isLed = isOwner || senders.includes('admin');
+  const isOwnerLeft = [...known.values()].some(
+    ({ role, place }) => role === 'owner' && isMember(place),
+  );
+  const mayGive = (gets: Role, { place, role }: Pick<Known, 'place' | 'role'>): boolean => {
+    const isNew = role === null || role === 'invited';
+    // An admin brings in as a member whom the room has made an admin meanwhile.
+    if (gets === 'member' && isNew && isMember(place)) return isLed || role === 'invited';
+    return (
+      gets === place &&
+      (isOwner || (gets === 'owner' && !isOwnerLeft) || (gets === 'invited' && isLed))
+    );
+  };
+  const book: RosterPerson[] = [];
+  const after: { account: Uuid; role: Role; counts: boolean }[] = [];
+  for (const [id, { place, role, since }] of known) {
+    if (role !== null && since !== null) book.push({ account: id, role, since });
+    const said = named.get(id);
+    if (said !== undefined) {
+      after.push({ account: id, role: said.role, counts: mayGive(said.role, { place, role }) });
+    } else if (role !== null && (isLed ? place === 'owner' : isMember(place))) {
+      after.push({ account: id, role, counts: false });
     }
   }
-  const inside = isStart
-    ? added.map((one) => one.account)
-    : await insideAfter(tx, queue.id, added, removed);
-  return inside.every((id) => (named.get(id)?.role ?? 'invited') !== 'invited');
+  return countRoles(book, after);
 }
 
-/** Keeps what a roster says of each person. An empty one: nothing is known of anybody. */
+/** Keeps who is in the last roster, as what and since when. */
 export async function keepRoster(
   tx: Tx,
   queueId: string,
@@ -195,9 +207,6 @@ export async function keepRoster(
           set role = excluded.role, since = excluded.since
           where (mine.role, mine.since) is distinct from (excluded.role, excluded.since)`,
   );
-  const top = Math.max(0, ...people.map(({ since }) => since));
-  // index: chat_queues_pkey
-  await tx.execute<never>(sql`update chat_queues set roster_top = ${top} where id = ${q}`);
 }
 
 /**

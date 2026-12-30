@@ -33,7 +33,7 @@ import { checkedPackage } from './packages.ts';
 import type { PackageRefusal } from './packages.ts';
 import { noteFetched } from './read.ts';
 import { MARK_HASH } from './restore.ts';
-import { keepRoster, takesRoster } from './rosters.ts';
+import { bookAfter, keepRoster } from './rosters.ts';
 import { holdPieces, treeBytesMax } from './trees.ts';
 
 // What a device puts into a chat: a text, a change of the group's keys, the start of a chat or period.
@@ -735,11 +735,11 @@ export function protectedWrites(
     if (isGroup && (await isOverfull(tx, given))) {
       return no('too_large');
     }
-    const isLed = may.role === 'owner' || may.role === 'admin';
     const roster = isGroup ? (invitation?.roster ?? change.roster) : null;
-    const people = roster === null ? null : readPeopleIn(roster);
-    const by = { queue, account: accountId, isLed, added, removed, now };
-    if (roster !== null && !(await takesRoster(tx, { ...by, isStart: false, people }))) {
+    const by = { queue, account: accountId, sender: may.role, added, removed, now };
+    const said = roster === null ? null : readPeopleIn(roster);
+    const people = await bookAfter(tx, { ...by, isStart: false, people: said });
+    if (roster !== null && people === null) {
       return no('members_changed');
     }
     const lacking = await refusedTree(tx, queue, invitation, now);
@@ -828,9 +828,10 @@ export function protectedWrites(
     }
     const isGroup = queue.kind === 'group';
     const roster = isGroup ? (invitation?.roster ?? start.roster) : null;
-    const people = roster === null ? null : readPeopleIn(roster);
-    const by = { queue, account: device.accountId, isLed: true, added, removed: [], now };
-    if (roster !== null && !(await takesRoster(tx, { ...by, isStart: true, people }))) {
+    const by = { queue, account: device.accountId, sender: role, added, removed: [], now };
+    const said = roster === null ? null : readPeopleIn(roster);
+    const people = await bookAfter(tx, { ...by, isStart: true, people: said });
+    if (roster !== null && people === null) {
       return no('members_changed');
     }
     const lacking = await refusedTree(tx, queue, invitation, now);
@@ -866,8 +867,8 @@ export function protectedWrites(
       sql`update chat_cursors set status = 'out', rejoin_package = null where queue_id = ${q}`,
     );
     await letIn(tx, { queueId, place, invitation, starter: device.id, now });
-    if (isGroup) {
-      await keepRoster(tx, queueId, people ?? []);
+    if (people !== null) {
+      await keepRoster(tx, queueId, people);
     }
     await settleChangeDue(tx, queueId);
     if (text === null) {

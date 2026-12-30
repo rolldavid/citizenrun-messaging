@@ -151,8 +151,6 @@ export const chatQueues = pgTable(
     endedPlace: bigint('ended_place', { mode: 'number' }).notNull().default(0),
     endedChange: bigint('ended_change', { mode: 'number' }).notNull().default(0),
     lists: bigint('lists', { mode: 'number' }).notNull().default(1),
-    /** The highest number in the last roster of a group; 0 while none is known. */
-    rosterTop: bigint('roster_top', { mode: 'number' }).notNull().default(0),
     changeDue: text('change_due').notNull().default('all'),
     renewalsFirst: integer('renewals_first').notNull().default(0),
     renewalsOn: date('renewals_on', { mode: 'string' }),

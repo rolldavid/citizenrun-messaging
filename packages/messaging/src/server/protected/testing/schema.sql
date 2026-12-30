@@ -112,8 +112,6 @@ create table chat_queues (
   -- The last change among the places that ended; 0 while there is none.
   ended_change bigint not null default 0,
   lists bigint not null default 1,
-  -- The highest number in the last roster of a group; 0 while none is known.
-  roster_top bigint not null default 0,
   change_due text not null default 'all',
   -- Changes that only renewed keys: the first ones, in a group those of its period, then those of a day.
   renewals_first integer not null default 0,
