@@ -447,7 +447,7 @@ export class Reader {
   hasRead(move: Move, chat: Uuid, message: Uuid): void {
     const row = move.chat(chat);
     if (row?.kind !== 'dm' || (row.read !== null && message <= row.read)) return;
-    if (row.isRequest || row.status?.state === 'request') return;
+    if (row.isRequest || row.waitsForYes) return;
     if (row.people.some((one) => this.#kept.blocked.has(one))) return;
     move.changeChat(chat, { read: message });
     putErrand(move, { do: 'read', chat, message });

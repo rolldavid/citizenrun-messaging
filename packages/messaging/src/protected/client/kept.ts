@@ -11,7 +11,7 @@ import type {
   StateRecord,
 } from '../types.ts';
 import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from './bytes.ts';
-import { keyOfNote, newChat } from './rows.ts';
+import { keyOfNote, newChat, waitedForYes } from './rows.ts';
 import type { ChatRow, Line, OutgoingRow, TextRow } from './rows.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Why } from './rests.ts';
@@ -84,7 +84,8 @@ export class Move {
     const row = this.chats.get(chat);
     return row === undefined ? (this.#kept.chats.get(chat) ?? null) : row;
   }
-  putChat(row: ChatRow): void {
+  putChat(given: ChatRow): void {
+    const row = given.isAccepted ? { ...given, waitsForYes: false } : given;
     this.chats.set(row.chat, row);
     this.put('chats', row.chat, '', 0, row);
   }
@@ -99,9 +100,9 @@ export class Move {
 
   /** Whoever still asks for the first chat gets the second. `up`: so far its lines were moved up there. */
   leaveFor(from: Uuid, to: Uuid, up = 0): void {
-    const { status = null } = this.chat(from) ?? {};
+    const { status = null, waitsForYes = true } = this.chat(from) ?? {};
     this.dropChat(from);
-    this.lead(from, { to, up, status });
+    this.lead(from, { to, up, status, waitsForYes });
   }
   lead(from: Uuid, followed: Followed): void {
     this.moved.set(from, followed);
@@ -111,15 +112,15 @@ export class Move {
    * The server goes on with a chat another one had followed. Its id is that of a chat again, and what led
    * to it leads to the other one. Gives where this device stood in it: the core has kept that.
    */
-  comesBack(chat: Uuid): ChatBrief | null {
+  comesBack(chat: Uuid): Pick<Followed, 'status' | 'waitsForYes'> {
     const followed = this.#kept.moved.get(chat);
-    if (followed === undefined) return null;
+    if (followed === undefined) return { status: null, waitsForYes: true };
     for (const [from, one] of this.#kept.moved) {
       if (one.to === chat) this.lead(from, { ...one, to: followed.to, up: one.up + followed.up });
     }
     this.moved.set(chat, null);
     this.put('notes', `moved/${chat}`, 'moved', 0, null);
-    return followed.status;
+    return followed;
   }
 
   /** The lines of a chat, with what this move has written there. */
@@ -183,6 +184,8 @@ export type Followed = {
   up: number;
   /** Where this device stood there, for the case that it comes back. Null: it was not in it. */
   status: ChatBrief | null;
+  /** Whether that chat still waited for this person's yes. */
+  waitsForYes: boolean;
 };
 
 export class Kept {
@@ -224,12 +227,19 @@ export class Kept {
     for (const row of await this.list('chats', '')) {
       const chat = row.value as ChatRow;
       // One an earlier version of the application has stored may lack what is new.
-      this.chats.set(chat.chat, { ...newChat(chat.chat, chat.kind), ...chat });
+      const before = { ...newChat(chat.chat, chat.kind), waitsForYes: waitedForYes(chat) };
+      this.chats.set(chat.chat, { ...before, ...chat });
     }
     this.blocked = new Set((await this.get('notes', BLOCKED)) as Uuid[] | null);
     for (const { value } of await this.list('notes', 'moved')) {
-      const { from, to, up, status } = value as Partial<Followed> & { from: Uuid; to: Uuid };
-      this.moved.set(from, { to, up: up ?? 0, status: status ?? null });
+      const {
+        from,
+        to,
+        up = 0,
+        status = null,
+        waitsForYes = waitedForYes({ status }),
+      } = value as Partial<Followed> & { from: Uuid; to: Uuid };
+      this.moved.set(from, { to, up, status, waitsForYes });
     }
   }
 

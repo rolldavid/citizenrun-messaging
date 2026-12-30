@@ -644,7 +644,7 @@ export class Engine {
             const row = move.chat(chat);
             if (row === null) return;
             if (next !== undefined) await this.#takeOver(move, chat, next.chat);
-            else if (isAsked(row) || row.clearTo !== null) {
+            else if (row.waitsForYes || row.clearTo !== null) {
               move.changeChat(chat, { isOver: true });
               await this.#reader.clearDue(move, chat);
             }
@@ -694,9 +694,9 @@ export class Engine {
   }
   /** This device goes on where it stood. Its numbers have to go on as well: others count them. */
   #cameBack(move: Move, chat: Uuid, people: readonly Uuid[]): void {
-    const status = move.comesBack(chat);
-    const isAccepted = status !== null && status.state !== 'request';
-    move.putChat({ ...newChat(chat, 'dm'), people, status, isAccepted });
+    const { status, waitsForYes } = move.comesBack(chat);
+    const isAccepted = status !== null && !waitsForYes;
+    move.putChat({ ...newChat(chat, 'dm'), people, status, isAccepted, waitsForYes });
   }
   /** An id that another chat has followed is never taken for a new one: a screen may still hold it. */
   #isHeard({ chat, person }: ChatNews): boolean {
@@ -1006,7 +1006,7 @@ export class Engine {
       const { people } = row;
       const texts = await this.#kept.outgoing(chat);
       if (texts.length > 0) {
-        move.putChat({ ...newChat(fresh, 'dm'), isNew: true, people });
+        move.putChat({ ...begunHere(fresh), people });
         await this.#putBehind(move, chat, fresh, WRONG_PERSON);
         for (const [from, one] of this.#kept.moved) {
           if (one.to === chat) move.lead(from, { ...one, to: fresh, up: 0 });
@@ -1116,12 +1116,13 @@ export class Engine {
           throw new ProtectedError('binding_mismatch');
         }
         if (this.#devices.isLinked && known.status === null) known = { ...known, outside: null };
-        // Whoever has written there, in a chat that was no request on the screen, has said yes as well.
-        const hasWritten = (await this.#kept.outgoing(chat)).some(({ content }) =>
-          isShown(content),
-        );
-        const isAccepted = known.isAccepted || (!known.isRequest && hasWritten);
-        if (status.state === 'request' && isAccepted) {
+        // An own device has brought this one in: the invitation is signed with its name. It does so only in
+        // a chat this person has begun or accepted. Any other chat waits for a yes, from the first moment on.
+        if (known.status === null && status.state !== 'request') {
+          known = { ...known, waitsForYes: false };
+        }
+        // From then on the core follows what is known here, and never the other way.
+        if (status.state === 'request' && !known.waitsForYes) {
           ({ status } = move.took(await this.#core.chats.acceptRequest(chat, now)));
         }
         await this.#reader.joined(move, known, status, inside, now);
@@ -1180,6 +1181,7 @@ export class Engine {
         if (other !== person) throw new AskedError(WRONG_PERSON);
       }
       const before = await this.#kept.outgoing(chat);
+      wroteFirst(move, chat);
       await this.#put(move, { ...input, chat }, (before.at(-1)?.number ?? 0) + 1);
       return chat;
     });
@@ -1252,8 +1254,7 @@ export class Engine {
     const chat = this.#host.newId();
     await this.#kept.move((move) => {
       move.putChat({
-        ...newChat(chat, 'dm'),
-        isNew: true,
+        ...begunHere(chat),
         people: [this.#core.device.account, person],
       });
       return Promise.resolve();
@@ -1654,7 +1655,7 @@ export class Engine {
     }
     if (row.trouble !== null) {
       if (next === undefined) return 'nothing_left';
-      throw new Waits(row.trouble);
+      throw new Waits(isAsked(row) ? 'request' : row.trouble);
     }
     if (row.pending !== null) {
       return row.pending.way === 'change'
@@ -1665,6 +1666,12 @@ export class Engine {
       await this.#letGo(next);
       return 'went';
     }
+    if (isAsked(row)) {
+      // Whatever has become of its group: before the person says yes nothing is sent or begun here.
+      if (next === undefined) return 'nothing_left';
+      if (await this.#isNotToday(next)) return 'went';
+      throw new Waits('request');
+    }
     if (row.status === null) {
       if (row.kind === 'own') {
         const isMine = row.isNew || (await this.#mayBeginAnew(row));
@@ -1672,13 +1679,8 @@ export class Engine {
       }
       if (next === undefined) return 'nothing_left';
       if (await this.#isNotToday(next)) return 'went';
-      if (isAsked(row)) throw new Waits('request');
       if (!row.isNew && !(await this.#mayBeginAnew(row))) throw new Waits('not_in');
       return this.#begin(row, next);
-    }
-    if (row.status.state === 'request') {
-      if (next === undefined) return 'nothing_left';
-      throw new Waits('request');
     }
     if (row.status.state === 'broken') {
       // In a group others are still in it: one of them takes this device in again.
@@ -1938,15 +1940,7 @@ export class Engine {
           // The other one was faster and asks now. Nobody has refused this text: the next round finds the
           // request, and it goes when the person accepts that.
           await this.#sentBack(sent);
-          // Unless this person has said yes already, and the server has not heard of it.
-          const row = this.#kept.chats.get(chat);
-          if (row?.isAccepted === true && row.status !== null) {
-            await this.#kept.move((move) => {
-              putErrand(move, { do: 'accept', chat });
-              return Promise.resolve();
-            });
-            this.#wantRound();
-          }
+          await this.#isNotAccepted(chat);
           throw new Waits('later');
         } else {
           this.#stands.delete(chat);
@@ -2261,7 +2255,7 @@ export class Engine {
       const chats = [...this.#kept.chats.values()].filter(({ kind }) => kind !== 'own').length;
       // Whom this person has accepted already does not ask on the new device.
       const open = [...this.#kept.chats.values()].filter(
-        (row) => row.kind === 'dm' && row.status !== null && !isAsked(row) && !row.isOver,
+        (row) => row.kind === 'dm' && row.status !== null && !row.waitsForYes && !row.isOver,
       );
       const words = [
         this.#nameWord(),
@@ -2436,6 +2430,30 @@ export class Engine {
       this.#noRenewalBefore.set(chat, this.#host.now() + renewalPutOffSeconds);
     }
     return 'read_first';
+  }
+
+  /**
+   * The server says that this person has not accepted who asks here. Either it has not heard of the yes, or
+   * there was none. Nobody says it for them: then the chat asks once more.
+   */
+  #isNotAccepted(chat: Uuid): Promise<void> {
+    return this.#kept.move(async (move) => {
+      const row = move.chat(chat);
+      if (row?.kind !== 'dm') return;
+      if (row.isAccepted) {
+        if (row.status === null) return;
+        putErrand(move, { do: 'accept', chat });
+        this.#wantRound();
+        return;
+      }
+      // Who has a text of theirs there has begun it, or has been let in. No word of a server undoes that.
+      const { account } = this.#core.device;
+      const hasWritten = (await move.lines(chat)).some(
+        ({ line }) =>
+          line.type === 'text' && line.from.account === account && line.state !== 'sending',
+      );
+      if (!hasWritten) move.changeChat(chat, { waitsForYes: true });
+    });
   }
 
   /**
@@ -2641,8 +2659,12 @@ export class Engine {
         if (next !== null && (await move.outgoing(next.message)) === null) return;
         if (row.previous !== null) move.putChat(row);
         const records = status === null ? null : await this.#kept.recordsOf(chat);
-        if (status !== null) await this.#kept.open(chat);
         const now = this.#host.now();
+        if (status !== null) await this.#kept.open(chat);
+        // Whoever begins a period there waits for no yes. The core is told before, in whatever state it is.
+        if (status !== null && kind === 'dm') {
+          move.took(await this.#core.chats.acceptRequest(chat, now));
+        }
         const roster = people.map((one) => ({
           account: one,
           role: kind === 'dm' ? ('member' as const) : ('owner' as const),
@@ -2684,9 +2706,18 @@ export class Engine {
       (one) => one.notJoined !== null && one.status === null && isPair(one.people, people),
     );
     if (aside?.isRequest === true) await this.#post.accept(aside.chat, aside.conversation);
-    const from = aside ?? { ...newChat(this.#host.newId(), 'dm'), isNew: true, people };
+    const from = aside ?? { ...begunHere(this.#host.newId()), people };
     const { chat } = from;
-    const row = { ...from, isRequest: false, isOver: false, previous, hasOutgoing: true };
+    // Whoever writes there without having been asked has said yes.
+    const isAccepted = from.isAccepted || aside !== undefined;
+    const row = {
+      ...from,
+      isAccepted,
+      isRequest: false,
+      isOver: false,
+      previous,
+      hasOutgoing: true,
+    };
     await this.#inTurn(chat, async () => {
       await this.#begin(row, next);
     });
@@ -2764,8 +2795,8 @@ export class Engine {
     // Whom this person has written with does not ask again because the server has ended their chat. With
     // other keys they do.
     const now = move.chat(to);
-    const isKnown = !isAsked(old) && (old.isAccepted || old.newestOther !== null) && hasSameKeys;
-    if (now !== null && isKnown && isAsked(now)) {
+    const isKnown = !old.waitsForYes && (old.isAccepted || old.newestOther !== null) && hasSameKeys;
+    if (now !== null && isKnown && now.waitsForYes) {
       if (now.status !== null) {
         await this.#kept.open(to);
         const { status } = move.took(await this.#core.chats.acceptRequest(to, at));
@@ -3011,6 +3042,7 @@ export class Engine {
       else if (isEmpty) move.putChat({ ...(there ?? newChat(news.chat, kind)), people });
       await this.#hear(move, news);
       await this.#moveTexts(move, chat, news.chat);
+      wroteFirst(move, news.chat);
       // The server goes on with a chat of before the one this was to follow. What stands in that one goes
       // along here and now: its lines are never out of sight.
       const isFollowing = previous !== null && previous !== news.chat && isBack;
@@ -3044,7 +3076,7 @@ export class Engine {
     const isAnswered = lines.some(
       ({ line }) => line.type === 'text' && line.from.account === other,
     );
-    const isKnown = old !== null && !isAsked(old) && (old.isAccepted || isAnswered);
+    const isKnown = old !== null && !old.waitsForYes && (old.isAccepted || isAnswered);
     if (other === undefined || !isKnown) return new Set();
     const { list } = await this.#core.lists.contact(other, now);
     const again: { order: number; line: TextRow; content: NonNullable<TextRow['content']> }[] = [];
@@ -3333,9 +3365,19 @@ type KeyRequests = { times: readonly UnixSeconds[]; wasEmpty: boolean };
 /** Whether a chat was begun by somebody this person has never accepted, as far as this device knows. */
 const isStranger = (row: ChatRow | undefined): boolean => {
   if (row === undefined) return true;
-  const { kind, isNew, isAccepted, status, hasOutgoing, previous } = row;
-  if (kind !== 'dm' || isNew || isAccepted || hasOutgoing || previous !== null) return false;
-  return status === null || status.state === 'request';
+  const { waitsForYes, hasOutgoing, previous } = row;
+  return waitsForYes && !hasOutgoing && previous === null;
+};
+/** A chat this device begins waits for nobody's yes here. */
+const begunHere = (chat: Uuid): ChatRow => ({
+  ...newChat(chat, 'dm'),
+  isNew: true,
+  waitsForYes: false,
+});
+/** Within a move. This person writes to somebody who has not asked on this screen: that is a yes. */
+const wroteFirst = (move: Move, chat: Uuid): void => {
+  const row = move.chat(chat);
+  if (row?.waitsForYes === true && !isAsked(row)) move.changeChat(chat, { isAccepted: true });
 };
 /** Thrown within a move, so that nothing of the chat is taken over. */
 class OlderLists extends Error {

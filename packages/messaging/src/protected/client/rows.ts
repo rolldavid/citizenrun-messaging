@@ -94,6 +94,12 @@ export type ChatRow = {
   /** The person has accepted whoever began it, here or on another own device. The server never says so. */
   isAccepted: boolean;
   /**
+   * This device did not begin the chat and knows of no yes of this person. A fact of its own, so from the
+   * first row on. Only the person ends it, by accepting or by writing first (`isAccepted`): no state of the
+   * group does, no new period, no restart and nothing the server says.
+   */
+  waitsForYes: boolean;
+  /**
    * A period this device stays out of: it went by older lists than the chat of the same two people before
    * it. A later one is looked at again. Nobody sees the chat meanwhile.
    */
@@ -138,6 +144,7 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
     isCleared: false,
     isOver: false,
     isAccepted: false,
+    waitsForYes: kind === 'dm',
     notJoined: null,
     previous: null,
   };
@@ -145,10 +152,24 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
 
 /** Nothing is left of a change once it is in the chat. */
 export const CHANGE_IS_IN = { pending: null, refusals: null, spare: null } as const;
-/** Somebody unknown asks here, and nobody has answered. */
-export const isAsked = ({ isRequest, isAccepted, status }: ChatRow): boolean =>
-  // Once this device is in the chat, the server is not asked any more what it is.
-  status === null ? isRequest && !isAccepted : status.state === 'request';
+/**
+ * Somebody unknown asks here, and nobody has answered. Before anything of theirs is here the server says
+ * whether there is a question. A chat it calls none stands empty and can be written to, which is a yes.
+ */
+export const isAsked = ({ isRequest, newestOther, status, waitsForYes }: ChatRow): boolean =>
+  waitsForYes && (isRequest || status !== null || newestOther !== null);
+/** Of a row or a note that was stored before the fact was. */
+export const waitedForYes = ({
+  kind = 'dm',
+  isAccepted = false,
+  isNew = false,
+  isRequest = false,
+  status = null,
+}: Partial<ChatRow>): boolean =>
+  kind === 'dm' &&
+  !isAccepted &&
+  !isNew &&
+  (status === null ? isRequest : status.state === 'request');
 /** It has ended, and nothing of it is left here: it was declined. The next text begins another one. */
 export const isDeclined = ({ isOver, cleared, newestOther }: ChatRow): boolean =>
   isOver && cleared > 0 && newestOther === null;

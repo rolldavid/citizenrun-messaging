@@ -232,7 +232,7 @@ function unconfirmedOf(why: Why | null): ChatView['unconfirmed'] {
 }
 /** What stands still for a reason of its own, in the words of the core. */
 function standingOf(
-  { status, trouble, isNew, outside, isRequest, isOver }: ChatRow,
+  { status, trouble, isNew, outside, isOver }: ChatRow,
   asks: boolean,
 ): Pick<ChatView, 'state' | 'waitsFor'> {
   // It can be written to: the next text begins another one.
@@ -245,8 +245,9 @@ function standingOf(
   if (status === null) {
     // Not in it yet, but it can be written to: the first text brings the keys.
     const isOpen = isNew || outside !== null;
-    return { state: isRequest ? 'request' : isOpen ? 'active' : 'starting', waitsFor: [] };
+    return { state: asks ? 'request' : isOpen ? 'active' : 'starting', waitsFor: [] };
   }
+  if (asks) return { state: 'request', waitsFor: [] };
   return { state: status.state, waitsFor: status.waitsFor };
 }
 
