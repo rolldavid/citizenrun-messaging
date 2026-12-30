@@ -25,6 +25,28 @@ log=$ANDROID_AVD_HOME/emulator.log
 echo no | "$tools/avdmanager" create avd --force --name check --package "$image"
 "$emulator" -list-avds
 
+# On a busy machine adb loses the emulator now and then. A start in which that happened does not count and
+# is made again. A call that has no end while the emulator still answers another one is no such case: the
+# application may be the cause, so that start counts.
+lost=$ANDROID_AVD_HOME/lost
+cat > "$ANDROID_AVD_HOME/adb" << EOF
+#!/bin/sh
+timeout "\${LIMIT:-60}" "$adb" "\$@" < /dev/null 2> "$lost.words"
+code=\$?
+cat "$lost.words" >&2
+if [ "\$code" -eq 124 ]; then
+  echo "no end of: \$*" >&2
+  if [ "\$(timeout 20 "$adb" shell echo here < /dev/null 2> /dev/null)" != here ]; then
+    echo "the emulator gave no answer at: \$*" >> "$lost"
+  fi
+elif grep -qE "^(adb|error): .*(offline|no devices|device .* not found|closed)" "$lost.words"; then
+  echo "adb has lost the emulator at: \$*" >> "$lost"
+fi
+exit "\$code"
+EOF
+chmod +x "$ANDROID_AVD_HOME/adb"
+adb=$ANDROID_AVD_HOME/adb
+
 "$emulator" -avd check -no-window -no-audio -no-boot-anim -no-snapshot \
   -gpu swiftshader_indirect > "$log" 2>&1 &
 running=$!
@@ -61,7 +83,7 @@ until [ "$("$adb" shell getprop sys.boot_completed 2> /dev/null || true)" = 1 ];
 done
 echo "the emulator started after about $waited seconds"
 
-"$adb" install android/app/build/outputs/apk/release/app-release.apk
+LIMIT=300 "$adb" install android/app/build/outputs/apk/release/app-release.apk
 app=org.example.protectedcorecheck
 silent=$PWD/silent
 mkdir -p "$silent"
@@ -126,6 +148,7 @@ tend() {
   case $top in
     *[Cc]redential*Activity)
       echo "round $1, a window waits: $top"
+      away=0
       sleep 2
       asked=$("$adb" logcat -d | grep -c 'protected-core-step: a passkey, asked' || true)
       case $(($1 % 4)) in
@@ -146,28 +169,31 @@ tend() {
       esac
       sleep 2
       ;;
-    $app/*) ;;
+    $app/*) away=0 ;;
     *)
-      echo "round $1, in front is ${top:-nothing}: back to the application"
-      "$adb" shell am start -W -n $app/.MainActivity > /dev/null
+      # Between two windows nothing is in front for a moment.
+      away=$((away + 1))
+      if [ "$away" -ge 5 ]; then
+        echo "round $1, in front is ${top:-nothing}: back to the application"
+        "$adb" shell am start -n $app/.MainActivity > /dev/null
+        away=0
+      fi
       ;;
   esac
 }
 
+boot() { "$adb" shell cat /proc/sys/kernel/random/boot_id; }
 as_root() {
   "$adb" root
   sleep 3
-  "$adb" wait-for-device
+  LIMIT=120 "$adb" wait-for-device
   booted=$(boot)
 }
-boot() { "$adb" shell cat /proc/sys/kernel/random/boot_id; }
-
-# On a busy machine adb loses the emulator now and then. Such a start does not count and is made again.
 reach() {
   [ "$("$adb" get-state 2> /dev/null || true)" != device ] || return 0
-  echo "round $1, adb has lost the emulator"
-  is_lost=yes
-  timeout 120 "$adb" wait-for-device || return 1
+  echo "round $1, the emulator is not there"
+  echo gone >> "$lost"
+  LIMIT=120 "$adb" wait-for-device || return 1
   if [ "$(boot)" = "$booted" ]; then
     echo "round $1, it is back, and Android ran on"
   else
@@ -183,22 +209,21 @@ again=0
 round=1
 while [ "$round" -le "${ROUNDS:-4}" ]; do
   reach "$round"
-  "$adb" shell am force-stop $app
-  "$adb" shell pm clear $app > /dev/null
-  "$adb" logcat -c
-  "$adb" shell am start -W -n $app/.MainActivity
+  rm -f "$lost"
+  away=0
+  # What does not arrive here is seen below: no result, and a start that does not count.
+  "$adb" shell am force-stop $app || true
+  "$adb" shell pm clear $app > /dev/null || true
+  "$adb" logcat -c || true
+  "$adb" shell am start -W -n $app/.MainActivity || true
   started=$(date +%s)
   result=
   looked=
-  is_lost=
   while [ -z "$result" ] && [ $(($(date +%s) - started)) -lt 200 ]; do
     sleep 1
     reach "$round" || break
     result=$("$adb" logcat -d | grep -o 'protected-core-check: .*' | head -1 || true)
-    if [ -z "$result" ] && ! tend "$round"; then
-      echo "round $round, a step did not reach the emulator"
-      is_lost=yes
-    fi
+    [ -n "$result" ] || tend "$round" || true
     if [ -z "$result" ] && [ -z "$looked" ] && [ $(($(date +%s) - started)) -ge 100 ]; then
       look "$round" 100
       looked=yes
@@ -210,9 +235,10 @@ while [ "$round" -le "${ROUNDS:-4}" ]; do
   case $result in
     'protected-core-check: failed'*) failed=1 ;;
     *)
-      if [ -n "$is_lost" ] && [ "$again" -lt 3 ]; then
+      if [ -s "$lost" ] && [ "$again" -lt 3 ]; then
         again=$((again + 1))
-        echo "round $round does not count and is made again"
+        echo "round $round does not count and is made again:"
+        cat "$lost"
         continue
       fi
       [ -n "$result" ] || failed=1
@@ -220,5 +246,5 @@ while [ "$round" -le "${ROUNDS:-4}" ]; do
   esac
   round=$((round + 1))
 done
-echo "$again starts did not count, because adb had lost the emulator"
+echo "$again starts did not count, because the emulator was out of reach"
 exit "$failed"
