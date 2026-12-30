@@ -113,7 +113,7 @@ create table chat_queues (
   ended_change bigint not null default 0,
   lists bigint not null default 1,
   change_due text not null default 'all',
-  -- Changes that only renewed keys: the first ones of a period, then those of a day.
+  -- Changes that only renewed keys: the first ones, in a group those of its period, then those of a day.
   renewals_first integer not null default 0,
   renewals_on date,
   renewals integer not null default 0,

@@ -702,10 +702,14 @@ export function protectedWrites(
       sql`insert into chat_envelopes (queue_id, place, period, epoch, kind, created_at)
           values (${q}, ${place}, ${start.period}, ${start.epoch}, 'start', ${at(now)})`,
     );
+    // The tree of a group is new with it, and changes are large until its first devices have renewed.
+    // Only the owner begins one. A chat of two has a small tree and gets no new count, for either of
+    // them could begin periods for the sake of it.
     // index: chat_queues_pkey, chat_cursors_pkey, chat_invitations_pkey
     await tx.execute<never>(
       sql`update chat_queues
-          set period = ${start.period}, next_period = null, epoch = ${start.epoch}, head_place = ${place}
+          set period = ${start.period}, next_period = null, epoch = ${start.epoch}, head_place = ${place},
+              renewals_first = case when kind = 'group' then 0 else renewals_first end
           where id = ${q}`,
     );
     // What waited for the old group is of no use. Who belongs into the chat may still fetch from it.

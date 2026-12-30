@@ -927,6 +927,35 @@ describe('a group', () => {
     );
     expect(begun).toEqual(no('members_changed'));
   });
+
+  it('gets its first renewals again with a new period, whose tree is new', async () => {
+    const [ann, ben] = [await person(db()), await person(db())];
+    const { chat } = await group(db(), [ann, ben]);
+    const renewUntilLater = async (): Promise<number> => {
+      for (let n = 0; ; n += 1) {
+        const answer = await change(db(), chat, ann);
+        if (!answer.ok) {
+          expect(answer).toEqual(no('later'));
+          return n;
+        }
+      }
+    };
+    const { renewOnEntering, renewalsPerDay } = PROTECTED_LIMITS;
+    expect(await renewUntilLater()).toBe(renewOnEntering + renewalsPerDay);
+    const queue = await readQueue(db(), chat);
+    const { invitation } = await changeOf(db(), chat, ann, { add: [ben] });
+    const device = await deviceOf(db(), ann);
+    const next = {
+      ...{ period: 2, epoch: 1, previousPlace: queue?.head ?? 0 },
+      ...{ invitation, text: null },
+    };
+    const begun = await db().transaction((tx) =>
+      writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
+    );
+    expect(begun).toMatchObject({ ok: true });
+    // Those of the day are used up, whatever the period.
+    expect(await renewUntilLater()).toBe(renewOnEntering);
+  });
 });
 
 describe('a new period', () => {
@@ -997,7 +1026,7 @@ describe('a new period', () => {
     expect(await begin(ben, ann, chat, undefined, 0)).toEqual(no('epoch_over'));
   });
 
-  it('gives no new count of renewals', async () => {
+  it('gives a chat of two no new count of renewals', async () => {
     const { ann, ben, chat } = await two(db());
     const most = PROTECTED_LIMITS.renewOnEntering + PROTECTED_LIMITS.renewalsPerDay;
     for (let n = 0; n < most; n += 1) {
