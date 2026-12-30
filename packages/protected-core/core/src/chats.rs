@@ -1,0 +1,1810 @@
+//! The chats of a device. Each is one MLS group with a store of its own, so that opening one says
+//! nothing about the others. What the library refuses, and what the rules of `binding` refuse, leaves
+//! the chat as it was stored last.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use openmls::prelude::tls_codec::{DeserializeBytes, Serialize as _};
+use openmls::prelude::*;
+use openmls::treesync::RatchetTree;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::binding::{
+    check_change, check_members, Binding, Change, Kind, Leaf, Lists, Person, Role, Roster,
+    EXTENSION, ROSTER_CHANGE,
+};
+use crate::core::{Core, Record};
+use crate::error::{Error, Result};
+use crate::json::{Hex, Raw, Uid};
+use crate::limits::*;
+use crate::lists::Class;
+use crate::names::{Name, SUITE};
+use crate::state::{DeviceState, Saved};
+use crate::text::{open_part, read_content, LogState, Meaning, Text};
+use crate::tree::{cut_tree, cut_welcome, whole_tree, whole_welcome};
+use crate::wire::{id_text, Id, Writer, SUITE_NUMBER};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatState {
+    Starting,
+    Request,
+    Active,
+    ChangeNeeded,
+    Held,
+    Broken,
+    Out,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DeviceRef {
+    pub account: Uid,
+    pub device: Uid,
+}
+impl From<Name> for DeviceRef {
+    fn from(name: Name) -> Self {
+        Self {
+            account: Uid(name.account),
+            device: Uid(name.device),
+        }
+    }
+}
+impl From<DeviceRef> for Name {
+    fn from(one: DeviceRef) -> Self {
+        Self {
+            account: one.account.0,
+            device: one.device.0,
+        }
+    }
+}
+
+/// What was heard of another device.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Heard {
+    from: DeviceRef,
+    running: u32,
+    /// Its texts up to there, by its own count.
+    total: u32,
+}
+
+/// An own text until its place is read: nobody can decrypt what they encrypted.
+#[derive(Clone, Serialize, Deserialize)]
+struct Sent {
+    message: Uid,
+    hash: Hex<48>,
+    text: Raw,
+    refused: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Pending {
+    hash: Hex<48>,
+    roster: Raw,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Meta {
+    state: ChatState,
+    binding: Raw,
+    roster: Raw,
+    place: u64,
+    sent: u32,
+    running: u32,
+    /// Own texts without the refused ones.
+    total: u32,
+    heard: Vec<Heard>,
+    outbox: Vec<Sent>,
+    pending: Option<Pending>,
+    leaving: Vec<Uid>,
+    absent: Vec<DeviceRef>,
+    renew_at: u64,
+}
+
+pub struct Chat {
+    provider: OpenMlsRustCrypto,
+    saved: Saved,
+    group: Option<MlsGroup>,
+    meta: Meta,
+    binding: Binding,
+    roster: Roster,
+}
+
+// ------------------------------------------------------------------------- shapes of the interface
+
+#[derive(Deserialize, Clone)]
+pub struct DevicePackage {
+    pub account: Uid,
+    pub device: Uid,
+    pub package: Raw,
+}
+#[derive(Deserialize, Clone, Copy)]
+pub struct RoleOf {
+    pub account: Uid,
+    pub role: Role,
+}
+#[derive(Deserialize, Clone, Copy)]
+pub struct RoleChange {
+    pub account: Uid,
+    pub role: Option<Role>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartInput {
+    pub chat: Uid,
+    pub kind: Kind,
+    pub period: u32,
+    pub roster: Vec<RoleOf>,
+    pub packages: Vec<DevicePackage>,
+    pub previous_place: Option<u64>,
+    pub now: u64,
+}
+#[derive(Deserialize)]
+pub struct Expected {
+    pub chat: Uid,
+    pub kind: Kind,
+    pub period: u32,
+    pub people: Option<Vec<Uid>>,
+}
+#[derive(Deserialize)]
+pub struct JoinInput {
+    pub welcome: Raw,
+    pub secrets: Raw,
+    pub tree: Vec<Raw>,
+    pub roster: Raw,
+    pub place: u64,
+    pub expected: Expected,
+    pub now: u64,
+}
+#[derive(Deserialize)]
+pub struct ChangeInput {
+    pub chat: Uid,
+    pub add: Vec<DevicePackage>,
+    pub remove: Vec<DeviceRef>,
+    pub roster: Vec<RoleChange>,
+    pub now: u64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealInput {
+    pub chat: Uid,
+    pub message: Uid,
+    pub time: u64,
+    pub reply_to: Option<Uid>,
+    pub content: Value,
+    pub files: Vec<Raw>,
+}
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvelopeKind {
+    Text,
+    Change,
+}
+#[derive(Deserialize)]
+pub struct Envelope {
+    pub chat: Uid,
+    pub period: u32,
+    pub place: u64,
+    pub kind: EnvelopeKind,
+    pub message: Option<Uid>,
+    pub bytes: Raw,
+}
+
+#[derive(Serialize)]
+pub struct Secrets {
+    pub account: Uid,
+    pub device: Uid,
+    pub secrets: Raw,
+}
+#[derive(Serialize)]
+pub struct Piece {
+    pub hash: Hex<48>,
+    pub bytes: Raw,
+}
+#[derive(Serialize)]
+pub struct Invitation {
+    pub welcome: Raw,
+    pub devices: Vec<Secrets>,
+    pub tree: Vec<Piece>,
+    pub roster: Raw,
+}
+#[derive(Serialize)]
+pub struct PreparedStart {
+    pub chat: Uid,
+    pub period: u32,
+    pub epoch: u64,
+    pub place: u64,
+    pub invitation: Option<Invitation>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedChange {
+    pub chat: Uid,
+    pub period: u32,
+    pub epoch: u64,
+    pub change: Raw,
+    pub invitation: Option<Invitation>,
+    pub removed: Vec<DeviceRef>,
+    pub send_number: u32,
+    pub is_renewal: bool,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedText {
+    pub message: Uid,
+    pub period: u32,
+    pub epoch: u64,
+    pub envelope: Raw,
+    pub send_number: u32,
+    pub remove_token: Raw,
+    pub remove_hash: Hex<48>,
+    pub status: ChatBrief,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldReason {
+    ListsMissing,
+    Fraud,
+    NoProtectedDevice,
+    DeviceWaiting,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Waits {
+    pub reason: HeldReason,
+    pub account: Option<Uid>,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBrief {
+    pub chat: Uid,
+    pub state: ChatState,
+    pub period: u32,
+    pub epoch: u64,
+    pub place: u64,
+    pub waits_for: Vec<Waits>,
+    pub is_change_needed: bool,
+    pub renew_at: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NeededChange {
+    pub add: Vec<DeviceRef>,
+    pub remove: Vec<DeviceRef>,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberView {
+    pub account: Uid,
+    pub device: Uid,
+    pub device_class: Option<Class>,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RosterView {
+    pub account: Uid,
+    pub role: Role,
+    pub identity: Option<Hex<48>>,
+    pub list_number: Option<u32>,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingView {
+    pub contract_version: u16,
+    pub kind: Kind,
+    pub chat: Uid,
+    pub period: u32,
+    pub suite: u16,
+    pub roster: Vec<RosterView>,
+    pub previous_place: Option<u64>,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStatus {
+    #[serde(flatten)]
+    pub brief: ChatBrief,
+    pub binding: BindingView,
+    pub devices: Vec<MemberView>,
+    pub needed: Option<NeededChange>,
+    pub absent: Vec<DeviceRef>,
+    pub unchecked: Vec<Uid>,
+    pub has_web_device: bool,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct RoleView {
+    pub account: Uid,
+    pub role: Option<Role>,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum Item {
+    Text {
+        place: u64,
+        message: Uid,
+        from: DeviceRef,
+        time: u64,
+        reply_to: Option<Uid>,
+        content: Value,
+        files: Vec<Raw>,
+        content_hash: Hex<48>,
+        missing_before: u32,
+        log_state: Option<LogState>,
+        newer_lists: bool,
+    },
+    Change {
+        place: u64,
+        by: DeviceRef,
+        added: Vec<DeviceRef>,
+        removed: Vec<DeviceRef>,
+        roster: Vec<RoleView>,
+        is_own: bool,
+    },
+    Out {
+        place: u64,
+        by: DeviceRef,
+    },
+    Unreadable {
+        place: u64,
+        kind: &'static str,
+        error: &'static str,
+    },
+}
+
+// ------------------------------------------------------------------------------------- the library
+
+fn failed<E>(_: E) -> Error {
+    Error::Internal
+}
+
+fn group_id(chat: &Id, period: u32) -> GroupId {
+    GroupId::from_slice(&Writer::default().raw(chat).u32(period).done())
+}
+
+/// What every device must understand, or it cannot come in: our extension and our proposal.
+fn required() -> Extension {
+    Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+        &[ExtensionType::Unknown(EXTENSION)],
+        &[ProposalType::Custom(ROSTER_CHANGE)],
+        &[CredentialType::Basic],
+    ))
+}
+
+fn extension(binding: &Binding) -> Result<Extensions<GroupContext>> {
+    let binding = Extension::Unknown(EXTENSION, UnknownExtension(binding.bytes()));
+    Extensions::from_vec(vec![required(), binding]).map_err(failed)
+}
+
+/// The binding of a group. It has these two extensions and no other.
+fn binding_of(extensions: &Extensions<GroupContext>) -> Result<Binding> {
+    let all: Vec<&Extension> = extensions.iter().collect();
+    match all.as_slice() {
+        [first, Extension::Unknown(EXTENSION, bytes)] if **first == required() => {
+            Binding::read(&bytes.0)
+        }
+        _ => Err(Error::BindingMismatch),
+    }
+}
+
+/// Texts of one epoch come in the order in which they were written, so no key of a skipped one is kept.
+fn ratchet() -> SenderRatchetConfiguration {
+    SenderRatchetConfiguration::new(0, 10_000)
+}
+
+fn join_config() -> MlsGroupJoinConfig {
+    MlsGroupJoinConfig::builder()
+        .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .padding_size(PADDING)
+        .max_past_epochs(0)
+        .number_of_resumption_psks(0)
+        .sender_ratchet_configuration(ratchet())
+        .use_ratchet_tree_extension(false)
+        .build()
+}
+
+fn leaf_of(credential: &Credential, key: &[u8]) -> Result<Leaf> {
+    Ok(Leaf {
+        name: Name::read(credential)?,
+        key: key.to_vec(),
+    })
+}
+
+fn leaves(members: impl Iterator<Item = Member>) -> Result<Vec<(LeafNodeIndex, Leaf)>> {
+    members
+        .map(|m| Ok((m.index, leaf_of(&m.credential, &m.signature_key)?)))
+        .collect()
+}
+
+fn kind_name(kind: EnvelopeKind) -> &'static str {
+    match kind {
+        EnvelopeKind::Text => "text",
+        EnvelopeKind::Change => "change",
+    }
+}
+
+fn roster_views(before: &Roster, after: &Roster) -> Vec<RoleView> {
+    let role = |roster: &Roster, account: &Id| roster.0.get(account).map(|p: &Person| p.role);
+    let all: BTreeSet<&Id> = before.0.keys().chain(after.0.keys()).collect();
+    all.into_iter()
+        .filter(|account| role(before, account) != role(after, account))
+        .map(|account| RoleView {
+            account: Uid(*account),
+            role: role(after, account),
+        })
+        .collect()
+}
+
+impl Chat {
+    fn group(&self) -> Result<&MlsGroup> {
+        self.group.as_ref().ok_or(Error::NotAMember)
+    }
+
+    fn members(&self) -> Result<Vec<(LeafNodeIndex, Leaf)>> {
+        match &self.group {
+            Some(group) => leaves(group.members()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Back to what was stored last.
+    fn reset(&mut self) -> Result<()> {
+        self.saved.restore(&self.provider)?;
+        if self.group.is_some() {
+            let id = group_id(&self.binding.chat, self.binding.period);
+            self.group = MlsGroup::load(self.provider.storage(), &id).map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    fn set(&mut self, binding: Binding, roster: Roster) {
+        self.meta.binding = Raw(binding.bytes());
+        self.meta.roster = Raw(roster.bytes());
+        self.binding = binding;
+        self.roster = roster;
+    }
+
+    /// An own text that the server refused no longer counts. True when there was one.
+    fn refuse(&mut self, message: Uid) -> bool {
+        let sent = self
+            .meta
+            .outbox
+            .iter_mut()
+            .filter(|s| s.message == message && !s.refused);
+        let refused = sent.map(|sent| sent.refused = true).count() as u32;
+        self.meta.total -= refused;
+        refused > 0
+    }
+}
+
+impl Core {
+    fn chat(&self, id: &Id) -> Result<&Chat> {
+        self.chats.get(id).ok_or(Error::ChatNotOpen)
+    }
+    fn chat_mut(&mut self, id: &Id) -> Result<&mut Chat> {
+        self.chats.get_mut(id).ok_or(Error::ChatNotOpen)
+    }
+
+    fn save_chat(&mut self, id: &Id) -> Result<()> {
+        let Self {
+            chats,
+            crypto,
+            sealer,
+            writes,
+            ..
+        } = self;
+        let chat = chats.get_mut(id).ok_or(Error::ChatNotOpen)?;
+        let prefix = format!("chat/{}/", id_text(id));
+        chat.saved.changes(
+            &chat.provider,
+            crypto,
+            sealer,
+            &format!("{prefix}m/"),
+            writes,
+        )?;
+        let name = format!("{prefix}meta");
+        let plain =
+            zeroize::Zeroizing::new(serde_json::to_vec(&chat.meta).map_err(|_| Error::Internal)?);
+        writes.insert(name.clone(), Some(sealer.seal(crypto, &name, &plain)?));
+        Ok(())
+    }
+
+    pub fn chat_load(&mut self, id: Id, records: Vec<Record>, now: u64) -> Result<ChatBrief> {
+        let prefix = format!("chat/{}/", id_text(&id));
+        let mut meta: Option<Meta> = None;
+        let mut saved = Saved::default();
+        for Record { key, value } in &records {
+            match key.strip_prefix(&prefix) {
+                Some("meta") => meta = Some(self.sealer.open_json(&self.crypto, key, &value.0)?),
+                Some(rest) if rest.starts_with("m/") => {
+                    saved.read(&self.crypto, &self.sealer, key, &value.0)?
+                }
+                _ => return Err(Error::StateDamaged),
+            }
+        }
+        let damaged = |_| Error::StateDamaged;
+        let meta = meta.ok_or(Error::StateDamaged)?;
+        let binding = Binding::read(&meta.binding.0).map_err(damaged)?;
+        let roster = Roster::read(&meta.roster.0).map_err(damaged)?;
+        let provider = OpenMlsRustCrypto::default();
+        saved.restore(&provider)?;
+        let group = match meta.state {
+            ChatState::Out => None,
+            _ => {
+                let group = MlsGroup::load(provider.storage(), &group_id(&id, binding.period));
+                Some(
+                    group
+                        .map_err(|_| Error::StateDamaged)?
+                        .ok_or(Error::StateDamaged)?,
+                )
+            }
+        };
+        self.chats.insert(
+            id,
+            Chat {
+                provider,
+                saved,
+                group,
+                meta,
+                binding,
+                roster,
+            },
+        );
+        self.brief(&id, now)
+    }
+
+    /// The memory is given back; the records stay as they are.
+    pub fn chat_unload(&mut self, id: &Id) {
+        self.chats.remove(id);
+    }
+
+    pub fn chat_forget(&mut self, id: &Id) -> Result<()> {
+        let Some(mut chat) = self.chats.remove(id) else {
+            return Err(Error::ChatNotOpen);
+        };
+        let prefix = format!("chat/{}/", id_text(id));
+        chat.provider = OpenMlsRustCrypto::default();
+        let Self {
+            crypto,
+            sealer,
+            writes,
+            ..
+        } = self;
+        chat.saved.changes(
+            &chat.provider,
+            crypto,
+            sealer,
+            &format!("{prefix}m/"),
+            writes,
+        )?;
+        writes.insert(format!("{prefix}meta"), None);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------------------- status
+
+    /// The person with the list known here. The invited have none.
+    fn person(&self, account: &Id, role: Role) -> Result<Person> {
+        if role == Role::Invited {
+            return Ok(Person { role, list: None });
+        }
+        let list = self.known.list(account).ok_or(Error::Held)?;
+        Ok(Person {
+            role,
+            list: Some((list.identity, list.number())),
+        })
+    }
+
+    fn unlisted(&self, chat: &Chat) -> Vec<Uid> {
+        let people = chat
+            .roster
+            .0
+            .iter()
+            .filter(|(_, person)| person.list.is_some());
+        people
+            .filter(|(a, _)| self.known.list(a).is_none())
+            .map(|(a, _)| Uid(*a))
+            .collect()
+    }
+
+    fn needed(&self, chat: &Chat) -> Result<Option<NeededChange>> {
+        let members: BTreeSet<Name> = chat.members()?.into_iter().map(|(_, l)| l.name).collect();
+        let mut wanted: BTreeSet<Name> = BTreeSet::new();
+        for (account, person) in &chat.roster.0 {
+            if person.role == Role::Invited {
+                continue;
+            }
+            match self.known.list(account) {
+                // Nothing is known of this person yet: nobody is taken out for that.
+                None => wanted.extend(members.iter().filter(|m| m.account == *account)),
+                Some(list) => wanted.extend(list.chatting().map(|d| Name {
+                    account: *account,
+                    device: d.device,
+                })),
+            }
+        }
+        let add: Vec<DeviceRef> = wanted
+            .difference(&members)
+            .map(|name| DeviceRef::from(*name))
+            .filter(|one| !chat.meta.absent.contains(one))
+            .collect();
+        let remove: Vec<DeviceRef> = members.difference(&wanted).map(|n| (*n).into()).collect();
+        Ok((add.len() + remove.len() > 0).then_some(NeededChange { add, remove }))
+    }
+
+    fn waits_for(&self, chat: &Chat, needed: Option<&NeededChange>) -> Result<Vec<Waits>> {
+        let mut out = Vec::new();
+        if self.state() != DeviceState::Active {
+            out.push(Waits {
+                reason: HeldReason::DeviceWaiting,
+                account: None,
+            });
+        }
+        let is_dm = chat.binding.kind == Kind::Dm;
+        let members = chat.members()?;
+        for (account, person) in &chat.roster.0 {
+            if *account == self.account() || person.role == Role::Invited {
+                continue;
+            }
+            let contact = self.known.contacts.get(account);
+            let reason = match contact {
+                Some(contact) if contact.record.fraud => HeldReason::Fraud,
+                None if is_dm => HeldReason::ListsMissing,
+                Some(contact) if contact.list.chatting().next().is_none() => {
+                    HeldReason::NoProtectedDevice
+                }
+                Some(_)
+                    if is_dm
+                        && !members
+                            .iter()
+                            .any(|(_, leaf)| leaf.name.account == *account)
+                        && !needed
+                            .is_some_and(|n| n.add.iter().any(|one| one.account.0 == *account)) =>
+                {
+                    HeldReason::NoProtectedDevice
+                }
+                _ => continue,
+            };
+            out.push(Waits {
+                reason,
+                account: Some(Uid(*account)),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn brief(&self, id: &Id, _now: u64) -> Result<ChatBrief> {
+        Ok(self.brief_and_needed(id)?.0)
+    }
+
+    fn brief_and_needed(&self, id: &Id) -> Result<(ChatBrief, Option<NeededChange>)> {
+        let chat = self.chat(id)?;
+        let needed = if chat.group.is_some() {
+            self.needed(chat)?
+        } else {
+            None
+        };
+        let waits_for = self.waits_for(chat, needed.as_ref())?;
+        let state = match chat.meta.state {
+            ChatState::Active if !waits_for.is_empty() => ChatState::Held,
+            ChatState::Active if needed.is_some() => ChatState::ChangeNeeded,
+            state => state,
+        };
+        let brief = ChatBrief {
+            chat: Uid(*id),
+            state,
+            period: chat.binding.period,
+            epoch: chat.group.as_ref().map_or(0, |g| g.epoch().as_u64()),
+            place: chat.meta.place,
+            waits_for,
+            is_change_needed: needed.is_some(),
+            renew_at: chat.meta.renew_at,
+        };
+        Ok((brief, needed))
+    }
+
+    pub fn chat_status(&self, id: &Id, _now: u64) -> Result<ChatStatus> {
+        let (brief, needed) = self.brief_and_needed(id)?;
+        let chat = self.chat(id)?;
+        let class = |name: &Name| Some(self.known.list(&name.account)?.device(&name.device)?.class);
+        let devices: Vec<MemberView> = chat
+            .members()?
+            .iter()
+            .map(|(_, leaf)| MemberView {
+                account: Uid(leaf.name.account),
+                device: Uid(leaf.name.device),
+                device_class: class(&leaf.name),
+            })
+            .collect();
+        let binding = &chat.binding;
+        Ok(ChatStatus {
+            brief,
+            binding: BindingView {
+                contract_version: binding.contract,
+                kind: binding.kind,
+                chat: Uid(binding.chat),
+                period: binding.period,
+                suite: binding.suite,
+                roster: chat
+                    .roster
+                    .0
+                    .iter()
+                    .map(|(account, person)| RosterView {
+                        account: Uid(*account),
+                        role: person.role,
+                        identity: person.list.map(|(identity, _)| Hex(identity)),
+                        list_number: person.list.map(|(_, number)| number),
+                    })
+                    .collect(),
+                previous_place: binding.previous_place,
+            },
+            has_web_device: devices.iter().any(|d| d.device_class == Some(Class::Web)),
+            devices,
+            needed,
+            absent: chat.meta.absent.clone(),
+            unchecked: self.unlisted(chat),
+        })
+    }
+
+    /// Whole days between two renewals of one device, so that all together keep to the limit.
+    fn renew_every(devices: usize) -> u64 {
+        (devices as u64 * DAY)
+            .div_ceil(RENEWALS_PER_DAY)
+            .max(RENEW_AFTER)
+    }
+
+    fn renew_on_entering(&self, own: LeafNodeIndex, devices: usize, now: u64) -> Result<u64> {
+        if (own.u32() as usize) < RENEW_ON_ENTERING {
+            return Ok(now);
+        }
+        let chance = u64::from_be_bytes(self.crypto.random()?);
+        Ok(now + chance % Self::renew_every(devices))
+    }
+
+    // ----------------------------------------------------------------------------- start and join
+
+    fn invitation(
+        &self,
+        welcome: &[u8],
+        tree: RatchetTree,
+        roster: &Roster,
+        added: &[(KeyPackage, Name)],
+    ) -> Result<Invitation> {
+        let cut = cut_welcome(welcome)?;
+        let mut each: BTreeMap<Vec<u8>, Vec<u8>> = cut.each.into_iter().collect();
+        let mut devices = Vec::with_capacity(added.len());
+        for (package, name) in added {
+            let of = package.hash_ref(self.crypto.0.crypto()).map_err(failed)?;
+            let secrets = each.remove(of.as_slice()).ok_or(Error::Internal)?;
+            devices.push(Secrets {
+                account: Uid(name.account),
+                device: Uid(name.device),
+                secrets: Raw(secrets),
+            });
+        }
+        let tree = tree.tls_serialize_detached().map_err(failed)?;
+        let piece = |bytes: Vec<u8>| {
+            Ok(Piece {
+                hash: Hex(self.crypto.hash(&bytes)?),
+                bytes: Raw(bytes),
+            })
+        };
+        Ok(Invitation {
+            welcome: Raw(cut.common),
+            devices,
+            tree: cut_tree(&tree)?
+                .into_iter()
+                .map(piece)
+                .collect::<Result<_>>()?,
+            roster: Raw(roster.bytes()),
+        })
+    }
+
+    /// Packages of devices that stand on their person's list, under the names they were asked for.
+    fn read_packages(&self, packages: &[DevicePackage]) -> Result<Vec<(KeyPackage, Name)>> {
+        packages
+            .iter()
+            .map(|one| {
+                let (package, name) = self.known_package(&one.package.0)?;
+                let is_asked = name.account == one.account.0 && name.device == one.device.0;
+                if is_asked {
+                    Ok((package, name))
+                } else {
+                    Err(Error::ChangeRefused)
+                }
+            })
+            .collect()
+    }
+
+    pub fn chat_start(&mut self, input: StartInput) -> Result<(PreparedStart, ChatBrief)> {
+        self.must_be_active()?;
+        let id = input.chat.0;
+        if self
+            .chats
+            .get(&id)
+            .is_some_and(|c| input.period <= c.binding.period)
+        {
+            return Err(Error::WrongPeriod);
+        }
+        let mut roster = Roster::default();
+        for RoleOf { account, role } in &input.roster {
+            if roster
+                .0
+                .insert(account.0, self.person(&account.0, *role)?)
+                .is_some()
+            {
+                return Err(Error::Malformed);
+            }
+        }
+        let own = self.name();
+        let unbound = Binding {
+            contract: CONTRACT_VERSION,
+            kind: input.kind,
+            chat: id,
+            period: input.period,
+            suite: SUITE_NUMBER,
+            people: 0,
+            roster: [0; 48],
+            previous_place: input.previous_place,
+        };
+        if input.period == 0 || !roster.0.get(&own.account).is_some_and(|p| p.list.is_some()) {
+            return Err(Error::BindingMismatch);
+        }
+        let binding = unbound.with(&self.crypto, &roster)?;
+        let added = self.read_packages(&input.packages)?;
+        let is_reached = added.iter().any(|(_, name)| name.account != own.account);
+        if input.kind == Kind::Dm && !is_reached {
+            return Err(Error::Held);
+        }
+        if added.len() >= GROUP_DEVICES {
+            return Err(Error::TooManyDevices);
+        }
+
+        let provider = OpenMlsRustCrypto::default();
+        let keys = self.device.keys.pair()?;
+        let signer = keys.signer(provider.crypto());
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(SUITE)
+            .capabilities(Self::capabilities())
+            .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(PADDING)
+            .max_past_epochs(0)
+            .number_of_resumption_psks(0)
+            .sender_ratchet_configuration(ratchet())
+            .use_ratchet_tree_extension(false)
+            .with_group_context_extensions(extension(&binding)?)
+            .build();
+        let mut group = MlsGroup::new_with_group_id(
+            &provider,
+            &signer,
+            &config,
+            group_id(&id, input.period),
+            self.credential(),
+        )
+        .map_err(failed)?;
+        let mut invitation = None;
+        if !added.is_empty() {
+            let bundle = group
+                .commit_builder()
+                .force_self_update(false)
+                .propose_adds(added.iter().map(|(package, _)| package.clone()))
+                .load_psks(provider.storage())
+                .map_err(failed)?
+                .build(provider.rand(), provider.crypto(), &signer, |_| true)
+                .map_err(|_| Error::ChangeRefused)?
+                .stage_commit(&provider)
+                .map_err(failed)?;
+            let welcome = bundle.into_welcome_msg().ok_or(Error::Internal)?;
+            let welcome = welcome.tls_serialize_detached().map_err(failed)?;
+            // Nobody else is in the group, so nobody has to agree.
+            group.merge_pending_commit(&provider).map_err(failed)?;
+            let tree = group.export_ratchet_tree();
+            invitation = Some(self.invitation(&welcome, tree, &roster, &added)?);
+        }
+        let members = leaves(group.members())?;
+        let after: Vec<Leaf> = members.iter().map(|(_, leaf)| leaf.clone()).collect();
+        if !check_members(&self.known, &roster, &after)?.is_empty() {
+            return Err(Error::Held);
+        }
+
+        let place = input.previous_place.unwrap_or(0) + 1;
+        let old = self.chats.get(&id).map(|chat| chat.meta.clone());
+        let meta = Meta {
+            state: ChatState::Starting,
+            place,
+            renew_at: input.now + Self::renew_every(members.len()),
+            ..Self::meta(old, &binding, &roster)
+        };
+        let saved = self.saved_of(&id);
+        let epoch = group.epoch().as_u64();
+        self.chats.insert(
+            id,
+            Chat {
+                provider,
+                saved,
+                group: Some(group),
+                meta,
+                binding,
+                roster,
+            },
+        );
+        // Whoever is on a list and was not given has no package.
+        let missing = self
+            .needed(self.chat(&id)?)?
+            .map(|n| n.add)
+            .unwrap_or_default();
+        self.chat_mut(&id)?.meta.absent = missing;
+        self.save_chat(&id)?;
+        let prepared = PreparedStart {
+            chat: input.chat,
+            period: input.period,
+            epoch,
+            place,
+            invitation,
+        };
+        Ok((prepared, self.brief(&id, input.now)?))
+    }
+
+    /// Numbers and what was seen go on through a new period.
+    fn meta(old: Option<Meta>, binding: &Binding, roster: &Roster) -> Meta {
+        let fresh = Meta {
+            state: ChatState::Starting,
+            binding: Raw(binding.bytes()),
+            roster: Raw(roster.bytes()),
+            place: 0,
+            sent: 0,
+            running: 0,
+            total: 0,
+            heard: Vec::new(),
+            outbox: Vec::new(),
+            pending: None,
+            leaving: Vec::new(),
+            absent: Vec::new(),
+            renew_at: 0,
+        };
+        match old {
+            None => fresh,
+            Some(old) => Meta {
+                sent: old.sent,
+                running: old.running,
+                total: old.total,
+                heard: old.heard,
+                outbox: old.outbox,
+                absent: old.absent,
+                ..fresh
+            },
+        }
+    }
+
+    /// What is stored of the period before, so that its records are taken away.
+    fn saved_of(&self, id: &Id) -> Saved {
+        self.chats
+            .get(id)
+            .map(|c| Saved(c.saved.0.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The server took the start.
+    pub fn chat_started(&mut self, id: &Id, now: u64) -> Result<ChatBrief> {
+        let chat = self.chat_mut(id)?;
+        if chat.meta.state == ChatState::Starting {
+            chat.meta.state = ChatState::Active;
+        }
+        self.save_chat(id)?;
+        self.brief(id, now)
+    }
+
+    pub fn chat_join(&mut self, input: JoinInput) -> Result<ChatBrief> {
+        if !matches!(self.state(), DeviceState::Active | DeviceState::Waiting) {
+            return Err(Error::DeviceNotActive);
+        }
+        let expected = &input.expected;
+        let id = expected.chat.0;
+        // The same period again only for a device that was lost in it.
+        let old = self.chats.get(&id);
+        if old.is_some_and(|c| {
+            let may = matches!(c.meta.state, ChatState::Broken | ChatState::Out);
+            expected.period < c.binding.period || (expected.period == c.binding.period && !may)
+        }) {
+            return Err(Error::WrongPeriod);
+        }
+        let roster = Roster::read(&input.roster.0)?;
+        let welcome = whole_welcome(&input.welcome.0, &input.secrets.0)?;
+        let message =
+            MlsMessageIn::tls_deserialize_exact_bytes(&welcome).map_err(|_| Error::Malformed)?;
+        let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
+            return Err(Error::Malformed);
+        };
+        let tree = whole_tree(&input.tree)?;
+        let tree =
+            RatchetTreeIn::tls_deserialize_exact_bytes(&tree).map_err(|_| Error::Malformed)?;
+
+        // On a copy of the packages: nothing is used up before all of it holds.
+        let provider = OpenMlsRustCrypto::default();
+        self.packages_saved.restore(&provider)?;
+        let refused = |_| Error::ChangeRefused;
+        let staged = StagedWelcome::build_from_welcome(&provider, &join_config(), welcome)
+            .map_err(refused)?
+            .with_ratchet_tree(tree)
+            // A package lives 84 days, a device in the group much longer.
+            .skip_lifetime_validation()
+            .build()
+            .map_err(|_| Error::ChangeRefused)?;
+        let context = staged.group_context();
+        if context.ciphersuite() != SUITE {
+            return Err(Error::WrongSuite);
+        }
+        let binding = binding_of(context.extensions())?;
+        binding.check(&self.crypto, &roster)?;
+        let people = expected
+            .people
+            .as_ref()
+            .map(|p| p.iter().map(|a| a.0).collect::<BTreeSet<_>>());
+        let is_expected = binding.chat == id
+            && binding.kind == expected.kind
+            && binding.period == expected.period
+            && *context.group_id() == group_id(&id, expected.period)
+            && people.is_none_or(|people| people.iter().eq(roster.0.keys()));
+        if !is_expected {
+            return Err(Error::BindingMismatch);
+        }
+        let sender = staged.welcome_sender().map_err(failed)?;
+        let by = leaf_of(sender.credential(), sender.signature_key().as_slice())?;
+        let members = leaves(staged.members())?;
+        let own = self.name();
+        let is_in = |leaf: &Leaf| leaf.name == own && leaf.key == self.device.keys.public();
+        if !members.iter().any(|(_, leaf)| is_in(leaf)) {
+            return Err(Error::NotAMember);
+        }
+        let all: Vec<Leaf> = members.iter().map(|(_, leaf)| leaf.clone()).collect();
+        let unchecked = check_members(&self.known, &roster, &all)?;
+        // In a group the lists of strangers may come later, but not that of whoever invites.
+        let mut may_wait = unchecked
+            .iter()
+            .filter(|a| binding.kind == Kind::Group && **a != by.name.account);
+        if may_wait.by_ref().count() != unchecked.len() {
+            return Err(Error::ListOlder);
+        }
+        let own_index = staged.own_leaf_index();
+        let renew_at = self.renew_on_entering(own_index, members.len(), input.now)?;
+        let group = staged.into_group(&provider).map_err(failed)?;
+        self.split_packages(&provider)?;
+
+        let old = self.chats.get(&id).map(|chat| chat.meta.clone());
+        // Somebody new asks first. A chat that stands goes on, and so do the own devices.
+        let was_open = old.as_ref().is_some_and(|m| m.state != ChatState::Request);
+        let is_request = binding.kind == Kind::Dm && by.name.account != own.account && !was_open;
+        let meta = Meta {
+            state: if is_request {
+                ChatState::Request
+            } else {
+                ChatState::Active
+            },
+            place: input.place,
+            renew_at,
+            ..Self::meta(old, &binding, &roster)
+        };
+        let saved = self.saved_of(&id);
+        self.chats.insert(
+            id,
+            Chat {
+                provider,
+                saved,
+                group: Some(group),
+                meta,
+                binding,
+                roster,
+            },
+        );
+        self.save_packages()?;
+        self.save_chat(&id)?;
+        self.brief(&id, input.now)
+    }
+
+    /// After a join: the packages that are left stay with the device, the rest belongs to the chat.
+    fn split_packages(&mut self, joined: &OpenMlsRustCrypto) -> Result<()> {
+        let mut values = joined.storage().values.write().map_err(failed)?;
+        let mut packages = self.packages.storage().values.write().map_err(failed)?;
+        packages.retain(|key, _| values.contains_key(key));
+        values.retain(|key, _| !packages.contains_key(key));
+        Ok(())
+    }
+
+    pub fn chat_accept(&mut self, id: &Id, now: u64) -> Result<ChatBrief> {
+        let chat = self.chat_mut(id)?;
+        if chat.meta.state == ChatState::Request {
+            chat.meta.state = ChatState::Active;
+        }
+        self.save_chat(id)?;
+        self.brief(id, now)
+    }
+
+    pub fn chat_absent(&mut self, id: &Id, devices: Vec<DeviceRef>, now: u64) -> Result<ChatBrief> {
+        self.chat_mut(id)?.meta.absent = devices;
+        self.save_chat(id)?;
+        self.brief(id, now)
+    }
+
+    // ------------------------------------------------------------------------------------ changes
+
+    pub fn chat_change(&mut self, input: ChangeInput) -> Result<PreparedChange> {
+        let id = input.chat.0;
+        self.must_be_active()?;
+        let result = self.prepare_change(&input);
+        if result.is_err() {
+            if let Some(chat) = self.chats.get_mut(&id) {
+                chat.reset()?;
+            }
+        }
+        let prepared = result?;
+        self.save_chat(&id)?;
+        Ok(prepared)
+    }
+
+    fn prepare_change(&mut self, input: &ChangeInput) -> Result<PreparedChange> {
+        let id = input.chat.0;
+        let chat = self.chat(&id)?;
+        if chat.meta.state != ChatState::Active {
+            return Err(Error::Held);
+        }
+        if chat.meta.pending.is_some() {
+            return Err(Error::ChangePending);
+        }
+        if input.add.len() > ADD_PER_CHANGE {
+            return Err(Error::TooManyDevices);
+        }
+        let added = self.read_packages(&input.add)?;
+        let members = chat.members()?;
+        let mut removed = Vec::new();
+        for one in &input.remove {
+            let found = members
+                .iter()
+                .find(|(_, leaf)| leaf.name == Name::from(*one));
+            removed.push(found.ok_or(Error::NotAMember)?.clone());
+        }
+        let mut after = chat.roster.clone();
+        for RoleChange { account, role } in &input.roster {
+            match role {
+                None => after.0.remove(&account.0),
+                Some(role) => after.0.insert(account.0, self.person(&account.0, *role)?),
+            };
+        }
+        // Everybody goes by the lists this device knows now.
+        for (account, person) in &mut after.0 {
+            if let (Some(_), Some(list)) = (person.list, self.known.list(account)) {
+                person.list = Some((list.identity, list.number()));
+            }
+        }
+        let binding = chat.binding.with(&self.crypto, &after)?;
+        let change = chat.roster.change_to(&after);
+        let has_roster = after != chat.roster;
+
+        let keys = self.device.keys.pair()?;
+        let own = self.name();
+        let chat = self.chats.get_mut(&id).ok_or(Error::ChatNotOpen)?;
+        let period = chat.binding.period;
+        let group = chat.group.as_mut().ok_or(Error::NotAMember)?;
+        let epoch = group.epoch().as_u64();
+        let signer = keys.signer(chat.provider.crypto());
+        group.set_aad(open_part(&id, period, None));
+        // Somebody who only comes in needs no new keys of the others; it keeps the change small.
+        let only_adds = !added.is_empty() && removed.is_empty();
+        let mut builder = group
+            .commit_builder()
+            .consume_proposal_store(false)
+            .force_self_update(!only_adds)
+            .propose_removals(removed.iter().map(|(index, _)| *index))
+            .propose_adds(added.iter().map(|(package, _)| package.clone()));
+        if has_roster {
+            builder = builder
+                .propose_group_context_extensions(extension(&binding)?)
+                .map_err(failed)?
+                .add_proposal(Proposal::Custom(Box::new(CustomProposal::new(
+                    ROSTER_CHANGE,
+                    change,
+                ))));
+        }
+        let bundle = builder
+            .load_psks(chat.provider.storage())
+            .map_err(failed)?
+            .build(
+                chat.provider.rand(),
+                chat.provider.crypto(),
+                &signer,
+                |_| true,
+            )
+            .map_err(|_| Error::ChangeRefused)?
+            .stage_commit(&chat.provider)
+            .map_err(failed)?;
+        let (commit, welcome, _) = bundle.into_messages();
+        let commit = commit.tls_serialize_detached().map_err(failed)?;
+        if commit.len() > max::CHANGE {
+            return Err(Error::ChangeRefused);
+        }
+        let staged = group.pending_commit().ok_or(Error::Internal)?;
+        let tree = staged
+            .export_ratchet_tree(chat.provider.crypto(), group.export_ratchet_tree())
+            .map_err(failed)?
+            .ok_or(Error::Internal)?;
+        let hash = self.crypto.hash(&commit)?;
+
+        // The same check everybody else will make, before anything goes out.
+        let gone: Vec<Leaf> = removed.iter().map(|(_, leaf)| leaf.clone()).collect();
+        let come = added
+            .iter()
+            .map(|(package, name)| Leaf {
+                name: *name,
+                key: package.leaf_node().signature_key().as_slice().to_vec(),
+            })
+            .collect::<Vec<_>>();
+        let left = members
+            .iter()
+            .map(|(_, leaf)| leaf)
+            .filter(|leaf| !gone.contains(leaf));
+        let now_in: Vec<Leaf> = left.cloned().chain(come.iter().cloned()).collect();
+        let leaving: Vec<Id> = chat.meta.leaving.iter().map(|a| a.0).collect();
+        check_change(
+            &self.known,
+            &Change {
+                kind: binding.kind,
+                before: &chat.roster,
+                after: &after,
+                by: own,
+                added: &come,
+                removed: &gone,
+                leaves: &now_in,
+                leaving: &leaving,
+            },
+        )?;
+        let send_number = chat.meta.sent + 1;
+        chat.meta.sent = send_number;
+        chat.meta.pending = Some(Pending {
+            hash: Hex(hash),
+            roster: Raw(after.bytes()),
+        });
+        let invitation = match welcome {
+            None => None,
+            Some(welcome) => {
+                let welcome = welcome.tls_serialize_detached().map_err(failed)?;
+                Some(self.invitation(&welcome, tree, &after, &added)?)
+            }
+        };
+        Ok(PreparedChange {
+            chat: input.chat,
+            period,
+            epoch,
+            change: Raw(commit),
+            is_renewal: invitation.is_none() && removed.is_empty() && !has_roster,
+            invitation,
+            removed: input.remove.clone(),
+            send_number,
+        })
+    }
+
+    /// The server took another change first, or refused this one.
+    pub fn chat_dropped(&mut self, id: &Id) -> Result<()> {
+        let chat = self.chat_mut(id)?;
+        if chat.meta.pending.take().is_some() {
+            let group = chat.group.as_mut().ok_or(Error::NotAMember)?;
+            group
+                .clear_pending_commit(chat.provider.storage())
+                .map_err(failed)?;
+        }
+        self.save_chat(id)
+    }
+
+    // -------------------------------------------------------------------------------------- texts
+
+    pub fn chat_seal(&mut self, input: SealInput) -> Result<SealedText> {
+        let id = input.chat.0;
+        let result = self.seal_text(&input);
+        if result.is_err() {
+            if let Some(chat) = self.chats.get_mut(&id) {
+                chat.reset()?;
+            }
+        }
+        let (epoch, envelope) = result?;
+        self.save_chat(&id)?;
+        let token = self.crypto.random::<32>()?;
+        let chat = self.chat(&id)?;
+        Ok(SealedText {
+            message: input.message,
+            period: chat.binding.period,
+            epoch,
+            envelope: Raw(envelope),
+            send_number: chat.meta.sent,
+            remove_hash: Hex(self.crypto.hash(&token)?),
+            remove_token: Raw(token.to_vec()),
+            status: self.brief(&id, input.time)?,
+        })
+    }
+
+    fn seal_text(&mut self, input: &SealInput) -> Result<(u64, Vec<u8>)> {
+        let id = input.chat.0;
+        let kind = self.chat(&id)?.binding.kind;
+        // Handles of files are opened here once files are there.
+        if !input.files.is_empty() {
+            return Err(Error::FileDamaged);
+        }
+        let body = serde_json::to_vec(&input.content).map_err(|_| Error::Malformed)?;
+        let (_, meaning) = read_content(
+            &body,
+            input.files.len(),
+            kind == Kind::Own,
+            kind == Kind::Group,
+        )?;
+        if !(self.state() == DeviceState::Waiting && meaning == Meaning::Newcomer) {
+            self.must_be_active()?;
+        }
+        let brief = self.brief(&id, input.time)?;
+        let own = self.own()?;
+        let own_list = (own.number(), own.hash());
+        let log = self.log_newest();
+        let keys = self.device.keys.pair()?;
+        let chat = self.chats.get_mut(&id).ok_or(Error::ChatNotOpen)?;
+        let can_send = matches!(chat.meta.state, ChatState::Active | ChatState::Starting);
+        let is_held = brief
+            .waits_for
+            .iter()
+            .any(|w| w.reason != HeldReason::DeviceWaiting);
+        if !can_send || is_held || brief.is_change_needed {
+            return Err(Error::Held);
+        }
+        if chat.meta.pending.is_some() {
+            return Err(Error::ChangePending);
+        }
+        // Sealed again under the same id: the server refused the one before.
+        chat.refuse(input.message);
+        chat.meta.running += 1;
+        chat.meta.sent += 1;
+        let text = Text {
+            time: input.time,
+            reply_to: input.reply_to.map(|r| r.0),
+            running: chat.meta.running,
+            before: chat.meta.total,
+            own_list,
+            place: chat.meta.place,
+            log,
+            files: Vec::new(),
+            body,
+        }
+        .bytes();
+        chat.meta.total += 1;
+        let period = chat.binding.period;
+        let group = chat.group.as_mut().ok_or(Error::NotAMember)?;
+        let epoch = group.epoch().as_u64();
+        group.set_aad(open_part(&id, period, Some(&input.message.0)));
+        let sealed = group
+            .create_message(&chat.provider, &keys.signer(chat.provider.crypto()), &text)
+            .map_err(failed)?
+            .tls_serialize_detached()
+            .map_err(failed)?;
+        if sealed.len() > max::TEXT {
+            return Err(Error::Malformed);
+        }
+        let hash = Hex(self.crypto.hash(&sealed)?);
+        chat.meta.outbox.push(Sent {
+            message: input.message,
+            hash,
+            text: Raw(text),
+            refused: false,
+        });
+        if chat.meta.outbox.len() > OUTBOX {
+            let at = chat.meta.outbox.iter().position(|s| s.refused).unwrap_or(0);
+            chat.meta.outbox.remove(at);
+        }
+        Ok((epoch, sealed))
+    }
+
+    /// The server said no to a text, and it is given up. Never after a lost answer. A text sealed again
+    /// under the same id needs no such call.
+    pub fn chat_unsent(&mut self, id: &Id, message: Uid) -> Result<()> {
+        self.chat_mut(id)?.refuse(message);
+        self.save_chat(id)
+    }
+
+    // ------------------------------------------------------------------------------------ reading
+
+    pub fn chat_open(&mut self, envelope: Envelope, now: u64) -> Result<(Item, ChatBrief)> {
+        let id = envelope.chat.0;
+        let place = envelope.place;
+        let known = self.chat(&id)?.meta.place;
+        if place != known + 1 {
+            return Err(if place <= known {
+                Error::Repeated
+            } else {
+                Error::TextMismatch
+            });
+        }
+        let before = self.chat(&id)?.meta.clone();
+        let opened = if self.chat(&id)?.group.is_none() {
+            Err(Error::NotAMember)
+        } else if envelope.period != self.chat(&id)?.binding.period {
+            Err(Error::WrongPeriod)
+        } else {
+            match envelope.kind {
+                EnvelopeKind::Text => self.open_text(&id, &envelope),
+                EnvelopeKind::Change => self.open_change(&id, &envelope, now),
+            }
+        };
+        let item = match opened {
+            Ok(item) => item,
+            Err(error) => {
+                let chat = self.chat_mut(&id)?;
+                chat.meta = before;
+                chat.reset()?;
+                // Nothing has moved: the caller learns the list and opens the same place again.
+                if matches!(error, Error::ListOlder | Error::LogSplit | Error::Internal) {
+                    return Err(error);
+                }
+                if envelope.kind == EnvelopeKind::Change && chat.group.is_some() {
+                    chat.meta.state = ChatState::Broken;
+                }
+                let (kind, error) = (kind_name(envelope.kind), error.code());
+                Item::Unreadable { place, kind, error }
+            }
+        };
+        self.chat_mut(&id)?.meta.place = place;
+        self.save_chat(&id)?;
+        self.save_device()?;
+        Ok((item, self.brief(&id, now)?))
+    }
+
+    fn message(&self, chat: &Chat, bytes: &[u8], kind: EnvelopeKind) -> Result<PrivateMessageIn> {
+        let most = if kind == EnvelopeKind::Text {
+            max::TEXT
+        } else {
+            max::CHANGE
+        };
+        if bytes.len() > most {
+            return Err(Error::Malformed);
+        }
+        let message =
+            MlsMessageIn::tls_deserialize_exact_bytes(bytes).map_err(|_| Error::Malformed)?;
+        let MlsMessageBodyIn::PrivateMessage(message) = message.extract() else {
+            return Err(Error::Malformed);
+        };
+        let content = match kind {
+            EnvelopeKind::Text => ContentType::Application,
+            EnvelopeKind::Change => ContentType::Commit,
+        };
+        let group = chat.group()?;
+        if message.group_id() != group.group_id() || message.content_type() != content {
+            return Err(Error::TextMismatch);
+        }
+        if message.epoch() != group.epoch() {
+            return Err(Error::WrongEpoch);
+        }
+        Ok(message)
+    }
+
+    fn open_text(&mut self, id: &Id, envelope: &Envelope) -> Result<Item> {
+        let message = envelope.message.ok_or(Error::Malformed)?;
+        let hash = Hex(self.crypto.hash(&envelope.bytes.0)?);
+        let own = DeviceRef::from(self.name());
+        let chat = self.chat_mut(id)?;
+        let sent = chat
+            .meta
+            .outbox
+            .iter()
+            .position(|s| s.message == message && s.hash == hash);
+        if let Some(at) = sent {
+            let sent = chat.meta.outbox.remove(at);
+            return self.item(
+                id,
+                envelope.place,
+                message,
+                own,
+                Text::read(&sent.text.0)?,
+                0,
+            );
+        }
+        let chat = self.chat(id)?;
+        let sealed = self.message(chat, &envelope.bytes.0, EnvelopeKind::Text)?;
+        let chat = self.chat_mut(id)?;
+        let period = chat.binding.period;
+        let group = chat.group.as_mut().ok_or(Error::NotAMember)?;
+        let done = group
+            .process_message(&chat.provider, sealed)
+            .map_err(|error| unread(&error))?;
+        if done.aad() != open_part(id, period, Some(&message.0)) {
+            return Err(Error::TextMismatch);
+        }
+        if !matches!(done.sender(), Sender::Member(_)) {
+            return Err(Error::NotAMember);
+        }
+        let from = Name::read(done.credential())?;
+        // An own text that is not kept here was read already, or given up.
+        if DeviceRef::from(from) == own {
+            return Err(Error::Repeated);
+        }
+        let ProcessedMessageContent::ApplicationMessage(text) = done.into_content() else {
+            return Err(Error::TextMismatch);
+        };
+        // Whose list is not here yet is not shown.
+        if self.known.list(&from.account).is_none() {
+            return Err(Error::ListOlder);
+        }
+        let text = Text::read(&zeroize::Zeroizing::new(text.into_bytes()))?;
+        let chat = self.chat_mut(id)?;
+        let from = DeviceRef::from(from);
+        let (running, total) = (text.running, text.before + 1);
+        let missing = match chat.meta.heard.iter_mut().find(|h| h.from == from) {
+            Some(heard) if running <= heard.running => return Err(Error::Repeated),
+            Some(heard) => {
+                let missing = text.before.saturating_sub(heard.total);
+                *heard = Heard {
+                    from,
+                    running,
+                    total,
+                };
+                missing
+            }
+            // Of somebody never heard before, nothing is known to be missing.
+            None => {
+                chat.meta.heard.push(Heard {
+                    from,
+                    running,
+                    total,
+                });
+                0
+            }
+        };
+        self.item(id, envelope.place, message, from, text, missing)
+    }
+
+    fn item(
+        &mut self,
+        id: &Id,
+        place: u64,
+        message: Uid,
+        from: DeviceRef,
+        text: Text,
+        missing_before: u32,
+    ) -> Result<Item> {
+        let kind = self.chat(id)?.binding.kind;
+        let (content, meaning) = read_content(
+            &text.body,
+            text.files.len(),
+            kind == Kind::Own,
+            kind == Kind::Group,
+        )?;
+        if let Some(state) = text.log {
+            self.hear_state(state)?;
+        }
+        match meaning {
+            Meaning::Leave => {
+                let leaving = &mut self.chat_mut(id)?.meta.leaving;
+                if !leaving.contains(&from.account) {
+                    leaving.push(from.account);
+                }
+            }
+            Meaning::Summary if self.state() == DeviceState::Waiting => {
+                self.device.state = DeviceState::Active;
+            }
+            _ => {}
+        }
+        let known = self
+            .known
+            .list(&from.account.0)
+            .map_or(0, |list| list.number());
+        Ok(Item::Text {
+            place,
+            message,
+            from,
+            time: text.time,
+            reply_to: text.reply_to.map(Uid),
+            content,
+            files: Vec::new(),
+            content_hash: Hex(self.crypto.hash(&text.content())?),
+            missing_before,
+            log_state: text.log,
+            newer_lists: text.own_list.0 > known,
+        })
+    }
+
+    fn open_change(&mut self, id: &Id, envelope: &Envelope, now: u64) -> Result<Item> {
+        let place = envelope.place;
+        let hash = Hex(self.crypto.hash(&envelope.bytes.0)?);
+        let own = self.name();
+        let chat = self.chat(id)?;
+        let sealed = self.message(chat, &envelope.bytes.0, EnvelopeKind::Change)?;
+        let chat = self.chats.get_mut(id).ok_or(Error::ChatNotOpen)?;
+        let before = chat.members()?;
+        let period = chat.binding.period;
+        let group = chat.group.as_mut().ok_or(Error::NotAMember)?;
+        // Nobody can decrypt what they encrypted. An own change is known by its bytes.
+        let pending = chat.meta.pending.as_ref().filter(|p| p.hash == hash);
+        let (index, roster, staged) = match pending {
+            Some(pending) => (
+                group.own_leaf_index(),
+                Roster::read(&pending.roster.0)?,
+                None,
+            ),
+            None => {
+                let done = group
+                    .process_message(&chat.provider, sealed)
+                    .map_err(|_| Error::ChangeRefused)?;
+                if done.aad() != open_part(id, period, None) {
+                    return Err(Error::TextMismatch);
+                }
+                let Sender::Member(index) = *done.sender() else {
+                    return Err(Error::ChangeRefused);
+                };
+                let ProcessedMessageContent::StagedCommitMessage(staged) = done.into_content()
+                else {
+                    return Err(Error::ChangeRefused);
+                };
+                (
+                    index,
+                    roster_after(&chat.roster, &chat.binding, &staged)?,
+                    Some(staged),
+                )
+            }
+        };
+        let author = before
+            .iter()
+            .find(|(at, _)| *at == index)
+            .ok_or(Error::NotAMember)?;
+        let by = author.1.clone();
+        let is_own = staged.is_none();
+        let commit = match &staged {
+            Some(staged) => &**staged,
+            None => group.pending_commit().ok_or(Error::ChangeRefused)?,
+        };
+        let binding = chat.binding.with(&self.crypto, &roster)?;
+        if binding_of(commit.group_context().extensions())? != binding {
+            return Err(Error::BindingMismatch);
+        }
+        if let Some(leaf) = commit.update_path_leaf_node() {
+            if leaf_of(leaf.credential(), leaf.signature_key().as_slice())? != by {
+                return Err(Error::ChangeRefused);
+            }
+        }
+        let mut removed = Vec::new();
+        for proposal in commit.remove_proposals() {
+            let at = proposal.remove_proposal().removed();
+            let found = before.iter().find(|(index, _)| *index == at);
+            removed.push(found.ok_or(Error::ChangeRefused)?.1.clone());
+        }
+        let added = commit
+            .add_proposals()
+            .map(|proposal| {
+                let leaf = proposal.add_proposal().key_package().leaf_node();
+                leaf_of(leaf.credential(), leaf.signature_key().as_slice())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if added.len() > ADD_PER_CHANGE {
+            return Err(Error::TooManyDevices);
+        }
+        let left = before
+            .iter()
+            .map(|(_, leaf)| leaf)
+            .filter(|leaf| !removed.contains(leaf));
+        let now_in: Vec<Leaf> = left.cloned().chain(added.iter().cloned()).collect();
+        let leaving: Vec<Id> = chat.meta.leaving.iter().map(|a| a.0).collect();
+        check_change(
+            &self.known,
+            &Change {
+                kind: binding.kind,
+                before: &chat.roster,
+                after: &roster,
+                by: by.name,
+                added: &added,
+                removed: &removed,
+                leaves: &now_in,
+                leaving: &leaving,
+            },
+        )?;
+
+        let is_out = commit.self_removed();
+        match staged {
+            Some(staged) => group
+                .merge_staged_commit(&chat.provider, *staged)
+                .map_err(failed)?,
+            None => group.merge_pending_commit(&chat.provider).map_err(failed)?,
+        }
+        chat.meta.pending = None;
+        if is_out {
+            // Its keys for the chat are gone; what was read stays with the client.
+            chat.provider = OpenMlsRustCrypto::default();
+            chat.group = None;
+            chat.meta.state = ChatState::Out;
+            chat.meta.outbox.clear();
+            return Ok(Item::Out {
+                place,
+                by: by.name.into(),
+            });
+        }
+        let names = |leaves: &[Leaf]| {
+            leaves
+                .iter()
+                .map(|l| l.name.into())
+                .collect::<Vec<DeviceRef>>()
+        };
+        let item = Item::Change {
+            place,
+            by: by.name.into(),
+            added: names(&added),
+            removed: names(&removed),
+            roster: roster_views(&chat.roster, &roster),
+            is_own,
+        };
+        let has_new_keys = is_own && (added.is_empty() || !removed.is_empty());
+        if has_new_keys && by.name == own {
+            chat.meta.renew_at = now + Self::renew_every(now_in.len());
+        }
+        chat.meta
+            .leaving
+            .retain(|account| roster.0.contains_key(&account.0));
+        let come: BTreeSet<DeviceRef> = names(&added).into_iter().collect();
+        chat.meta.absent.retain(|one| !come.contains(one));
+        chat.set(binding, roster);
+        Ok(item)
+    }
+
+    pub fn chat_skip(
+        &mut self,
+        id: &Id,
+        to: u64,
+        lost_change: bool,
+        now: u64,
+    ) -> Result<ChatBrief> {
+        let chat = self.chat_mut(id)?;
+        chat.meta.place = chat.meta.place.max(to);
+        if lost_change && chat.group.is_some() {
+            chat.meta.state = ChatState::Broken;
+        }
+        self.save_chat(id)?;
+        self.brief(id, now)
+    }
+
+    pub fn chat_ask_again(&mut self, id: &Id, now: u64) -> Result<Vec<u8>> {
+        self.must_be_active()?;
+        self.chat(id)?;
+        let package = self.package(false, now)?;
+        self.save_packages()?;
+        Ok(package)
+    }
+}
+
+/// The roster a change leads to, when the change holds nothing it may not hold.
+fn roster_after(before: &Roster, binding: &Binding, staged: &StagedCommit) -> Result<Roster> {
+    let mut changes = Vec::new();
+    let mut has_binding = false;
+    for queued in staged.queued_proposals() {
+        match queued.proposal() {
+            Proposal::Add(_) | Proposal::Remove(_) => {}
+            Proposal::GroupContextExtensions(_) if !has_binding => has_binding = true,
+            Proposal::Custom(custom) if custom.proposal_type() == ROSTER_CHANGE => {
+                changes.push(custom.payload().to_vec());
+            }
+            _ => return Err(Error::ChangeRefused),
+        }
+    }
+    match (changes.as_slice(), has_binding) {
+        ([], false) => Ok(before.clone()),
+        ([change], true) => {
+            let after = before.changed(change)?;
+            let named = binding_of(staged.group_context().extensions())?;
+            // A change that says nothing new is written only by somebody who tries something.
+            if after == *before || named.chat != binding.chat {
+                return Err(Error::ChangeRefused);
+            }
+            Ok(after)
+        }
+        _ => Err(Error::ChangeRefused),
+    }
+}
+
+/// Keys are used once. A text that comes again finds none, and neither does an own one that was given up.
+fn unread<E>(error: &ProcessMessageError<E>) -> Error {
+    use openmls::framing::errors::MessageDecryptionError::SecretTreeError;
+    match error {
+        ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+            SecretTreeError(_),
+        )) => Error::Repeated,
+        _ => Error::SignatureInvalid,
+    }
+}

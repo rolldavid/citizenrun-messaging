@@ -21,6 +21,7 @@ assert.deepEqual(
 );
 assert.equal(two.devices[0].signatureKey, v.phoneKey);
 assert.equal(two.hash, checks.entryHash(entries[1]));
+assert.equal(two.newest.request, v.request);
 const three = checks.checkList(v.account, entries);
 assert.equal(three.newest.action, 'remove');
 assert.equal(three.devices.length, 1);

@@ -35,9 +35,11 @@ fn main() {
         .sign(&c, &keys, None)
         .unwrap();
     let mut list = List::begin(&c, account, &first).unwrap();
-    let add = entry(Some(&list), Action::Add, tablet, Class::Web, &other)
-        .sign(&c, &keys, Some(&other))
-        .unwrap();
+    // The second device comes in by a code, so its entry names the request it answers.
+    let request = c.id().unwrap();
+    let mut add = entry(Some(&list), Action::Add, tablet, Class::Web, &other);
+    add.request = Some(request);
+    let add = add.sign(&c, &keys, Some(&other)).unwrap();
     list.next(&c, &add).unwrap();
     let remove = entry(Some(&list), Action::Remove, tablet, Class::Web, &other)
         .sign(&c, &keys, None)
@@ -78,7 +80,8 @@ fn main() {
             "phone": id_text(&phone),
             "tablet": id_text(&tablet),
             "phoneKey": hex(keys.public()),
-            "time": TIME,
+            "request": id_text(&request),
+        "time": TIME,
             "entries": [hex(&first), hex(&add), hex(&remove)],
             "proof": {
                 "value": hex(&proof.value),

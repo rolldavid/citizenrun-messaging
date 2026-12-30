@@ -168,6 +168,12 @@ impl<'a> Reader<'a> {
         }
         Ok(out)
     }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn rest(&self) -> &'a [u8] {
+        self.0
+    }
     pub fn end(self) -> Result<()> {
         if self.0.is_empty() {
             Ok(())
@@ -188,7 +194,7 @@ pub fn unhex<const N: usize>(text: &str) -> Result<[u8; N]> {
     }
     let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
     let mut out = [0; N];
-    for (at, pair) in bytes.chunks_exact(2).enumerate() {
+    for (at, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         out[at] = digit(pair[0]) << 4 | digit(pair[1]);
     }
     Ok(out)
