@@ -1,11 +1,15 @@
 package expo.modules.protectedcore
 
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import java.io.File
+import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import java.security.SecureRandom
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -20,30 +24,43 @@ internal class Keys(private val folder: File) {
 
   fun fresh(): ByteArray = ByteArray(32).also { SecureRandom().nextBytes(it) }
 
+  /** Says `state_damaged` only when the key is lost for good: any other failure may pass. */
   fun read(account: String): ByteArray {
     val file = fileOf(account)
     if (!file.exists()) throw CodeException("state_damaged")
-    val wrap = try {
-      store.getKey(aliasOf(account), null) as SecretKey?
-    } catch (_: GeneralSecurityException) {
-      throw CodeException("keys_unavailable")
-    } ?: throw CodeException("state_damaged")
-    val kept = file.readBytes()
-    if (kept.size != IV + 32 + TAG) throw CodeException("state_damaged")
-    return try {
-      val cipher = Cipher.getInstance(CIPHER)
-      cipher.init(Cipher.DECRYPT_MODE, wrap, GCMParameterSpec(TAG * 8, kept, 0, IV))
-      cipher.updateAAD(account.toByteArray())
-      cipher.doFinal(kept, IV, kept.size - IV)
-    } catch (_: GeneralSecurityException) {
-      throw CodeException("state_damaged")
+    return reached {
+      val wrap = store.getKey(aliasOf(account), null) as SecretKey?
+        ?: throw CodeException("state_damaged")
+      val kept = file.readBytes()
+      if (kept.size != IV + 32 + TAG) throw CodeException("state_damaged")
+      try {
+        val cipher = Cipher.getInstance(CIPHER)
+        cipher.init(Cipher.DECRYPT_MODE, wrap, GCMParameterSpec(TAG * 8, kept, 0, IV))
+        cipher.updateAAD(account.toByteArray())
+        cipher.doFinal(kept, IV, kept.size - IV)
+      } catch (_: AEADBadTagException) {
+        throw CodeException("state_damaged")
+      } catch (_: KeyPermanentlyInvalidatedException) {
+        throw CodeException("state_damaged")
+      }
     }
   }
+
+  private fun <T> reached(work: () -> T): T =
+    try {
+      work()
+    } catch (_: GeneralSecurityException) {
+      throw CodeException("keys_unavailable")
+    } catch (_: ProviderException) {
+      throw CodeException("keys_unavailable")
+    } catch (_: IOException) {
+      throw CodeException("keys_unavailable")
+    }
 
   fun create(account: String): ByteArray {
     delete(account)
     val key = fresh()
-    try {
+    reached {
       val spec = KeyGenParameterSpec.Builder(
         aliasOf(account),
         KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
@@ -61,25 +78,20 @@ internal class Keys(private val folder: File) {
       check(cipher.iv.size == IV)
       folder.mkdirs()
       // Whole or not at all.
-      val new = File(folder, "${account}.new")
+      val new = File(folder, "$account.new")
       new.outputStream().use {
         it.write(cipher.iv + sealed)
         it.fd.sync()
       }
       if (!new.renameTo(fileOf(account))) throw CodeException("keys_unavailable")
-    } catch (_: GeneralSecurityException) {
-      throw CodeException("keys_unavailable")
     }
     return key
   }
 
   fun delete(account: String) {
-    try {
-      store.deleteEntry(aliasOf(account))
-    } catch (_: GeneralSecurityException) {
-      throw CodeException("keys_unavailable")
-    }
-    fileOf(account).delete()
+    val file = fileOf(account)
+    reached { store.deleteEntry(aliasOf(account)) }
+    if (file.exists() && !file.delete()) throw CodeException("keys_unavailable")
   }
 
   private fun aliasOf(account: String) = "protected-core/$account"

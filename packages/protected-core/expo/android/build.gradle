@@ -6,7 +6,7 @@ plugins {
 group = 'expo.modules.protectedcore'
 version = '0.0.0'
 
-// The libraries in src/main/jniLibs are built by build-android.sh and never committed.
+// The libraries in src/main/jniLibs are built by phone/build-android.sh and never committed.
 android {
   namespace "expo.modules.protectedcore"
   defaultConfig {

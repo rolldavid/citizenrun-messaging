@@ -1,0 +1,66 @@
+import { describe, expect, it } from 'vitest';
+import { ProtectedError } from '../types.ts';
+import { phoneCore } from './in-native.ts';
+import type { NativeCore } from './in-native.ts';
+
+const ANN = '00000000-0000-4000-8000-000000000001';
+const record = { key: 'device', value: new Uint8Array([1, 2]) };
+
+function native(answers: Partial<NativeCore> = {}) {
+  const asked: unknown[][] = [];
+  const core: NativeCore = {
+    open(account, _input, isKept, hasRecords) {
+      asked.push(['open', account, isKept, hasRecords]);
+      return Promise.resolve({ handle: 7, answer: 'phone' });
+    },
+    call(handle, name) {
+      asked.push(['call', handle, name]);
+      return Promise.resolve({ error: 'chat_not_open' });
+    },
+    close(handle) {
+      asked.push(['close', handle]);
+      return Promise.resolve({ answer: '' });
+    },
+    erase(handle) {
+      asked.push(['erase', handle]);
+      return Promise.resolve({ answer: '' });
+    },
+    storeDirectory: () => Promise.resolve({ answer: '/files/protected' }),
+    ...answers,
+  };
+  return { core, asked };
+}
+
+describe('a core in the module of a phone', () => {
+  it('says whether a key has to be there, and calls the device it opened', async () => {
+    const { core, asked } = native();
+    const phone = phoneCore(core);
+    const input = { account: ANN, deviceClass: 'ios', log: null } as const;
+    const first = await phone.open({ ...input, keep: 'trusted', records: [record] });
+    expect(first.device).toEqual({ account: ANN, device: 'phone', deviceClass: 'ios' });
+    await expect(first.chats.status('chat', 1)).rejects.toEqual(
+      new ProtectedError('chat_not_open'),
+    );
+    await first.close();
+    await phone.open({ ...input, keep: 'session', records: [] });
+    expect(asked).toEqual([
+      ['open', ANN, true, true],
+      ['call', 7, 'chats.status'],
+      ['close', 7],
+      ['open', ANN, false, false],
+    ]);
+    expect(await phone.storeDirectory()).toBe('/files/protected');
+  });
+
+  it('gives the codes of the module on', async () => {
+    const { core } = native({ open: () => Promise.resolve({ error: 'keys_unavailable' }) });
+    const opened = phoneCore(core).open({
+      account: ANN,
+      deviceClass: 'ios',
+      keep: 'trusted',
+      records: [],
+      log: null,
+    });
+    await expect(opened).rejects.toEqual(new ProtectedError('keys_unavailable'));
+  });
+});

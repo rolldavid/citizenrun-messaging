@@ -11,7 +11,7 @@ Pod::Spec.new do |s|
   s.swift_version = '5.9'
   s.dependency 'ExpoModulesCore'
   s.source_files = '*.swift'
-  # Built by build-ios.sh, never committed.
+  # Built by phone/build-ios.sh, never committed.
   s.vendored_frameworks = 'ProtectedCoreRust.xcframework'
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES' }
 end
