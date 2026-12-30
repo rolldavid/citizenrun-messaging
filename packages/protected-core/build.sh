@@ -8,7 +8,7 @@ here=$workspace/$part
 target=${CARGO_TARGET_DIR:-$workspace/target}
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 # No path of the computer that builds it stands in the result.
-RUSTFLAGS="--remap-path-prefix=$workspace=/src --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust"
+RUSTFLAGS="--remap-path-prefix=$(dirname "$workspace")=/src --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust"
 export RUSTFLAGS
 bindgen=$(command -v "${WASM_BINDGEN:-wasm-bindgen}") || {
   echo 'wasm-bindgen is missing' >&2

@@ -135,7 +135,7 @@ jobs:
         run: |
           wanted=true
           if [ "$IS_MAIN_PUSH" = true ] && git cat-file -e "$BEFORE^{commit}" 2> /dev/null; then
-            git diff --quiet "$BEFORE" HEAD -- packages/protected-core .github/workflows/ci.yml && wanted=false
+            git diff --quiet "$BEFORE" HEAD -- packages/protected-core packages/key-log/rust/check .github/workflows/ci.yml && wanted=false
           fi
           echo "wanted=$wanted" >> "$GITHUB_OUTPUT"
 

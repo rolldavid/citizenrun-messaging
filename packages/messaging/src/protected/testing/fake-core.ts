@@ -20,10 +20,12 @@ import {
   type ListEntryView,
   type ListView,
   type ListedDevice,
+  type LogKeys,
   type LogName,
   type LogProof,
   type LogState,
   type LogValue,
+  type SignedLogState,
   type Moved,
   type NeededChange,
   type OpenCore,
@@ -184,7 +186,8 @@ type Proof = {
   is: 'proof';
   name: LogName;
   state: LogState;
-  values: { value: LogValue; epoch: number }[];
+  /** The oldest first. */
+  values: { value: LogValue | null; epoch: number }[];
 };
 
 type StoredChat = {
@@ -223,6 +226,8 @@ type StoredDevice = {
   packages: number;
   log: LogState[];
   unsettled: LogState[];
+  /** How many entries of a name were checked: of the account, and of one handle. */
+  checked: { account: number | null; handle: { handle: string; count: number } | null };
   link: { offer: Offer; secret: string } | null;
 };
 type StoredRecovery = {
@@ -326,15 +331,29 @@ function listOf(entries: readonly Entry[], now: number): ListView | null {
   };
 }
 
-/** A proof as a server of a test hands it out. */
+const SIGNER = fakeHash('the key of the log');
+/** What an app carries of a log of tests. */
+export const fakeLogKeys = (first: LogState): LogKeys => ({
+  vrf: new Uint8Array(32),
+  first,
+  signers: [toBytes({ is: 'signer', key: SIGNER })],
+});
+/** A state as a log of tests signs it. */
+export const fakeLogState = (state: LogState, time: UnixSeconds): SignedLogState => ({
+  state,
+  time,
+  signer: SIGNER,
+  signature: toBytes({ is: 'signed', state, time }),
+});
+/** A proof as a server of a test hands it out. `values` are all of a name, the oldest first. */
 export function fakeLogProof(
   name: LogName,
-  values: { value: LogValue; epoch: number }[],
+  values: { value: LogValue | null; epoch: number }[],
   state: LogState,
   time: UnixSeconds,
 ): LogProof {
   const proof: Proof = { is: 'proof', name, state, values };
-  return { type: 'history', state, time, bytes: toBytes(proof) };
+  return { type: 'history', ...fakeLogState(state, time), bytes: toBytes(proof) };
 }
 
 export type FakeOptions = {
@@ -364,6 +383,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     packages: 0,
     log: [],
     unsettled: [],
+    checked: { account: null, handle: null },
     link: null,
   };
   let isKnown = false;
@@ -789,26 +809,47 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     };
   };
 
-  const hear = (state: LogState): void => {
-    const known = own.log.find((one) => one.epoch === state.epoch);
-    if (known !== undefined && known.root !== state.root) {
-      refuse('log_split');
-    }
-    if (known === undefined && !own.unsettled.some((one) => one.epoch === state.epoch)) {
-      own.unsettled.push(state);
-    }
-  };
-  const learnState = (state: LogState): void => {
+  const notSplit = (state: LogState): void => {
     const known = [...own.log, ...own.unsettled].find((one) => one.epoch === state.epoch);
     if (known !== undefined && known.root !== state.root) {
       refuse('log_split');
     }
+  };
+  const hear = (state: LogState): void => {
+    notSplit(state);
+    if (![...own.log, ...own.unsettled].some((one) => one.epoch === state.epoch)) {
+      own.unsettled.push(state);
+    }
+  };
+  const learnState = (state: LogState): void => {
+    notSplit(state);
     own.unsettled = own.unsettled.filter((one) => one.epoch !== state.epoch);
     if (!own.log.some((one) => one.epoch === state.epoch)) {
       own.log = [...own.log, state].sort((one, two) => one.epoch - two.epoch);
     }
   };
-  const checkProof = (name: LogName, proof: LogProof): Proof => {
+  const isSigned = ({ state, time, signer, signature }: SignedLogState): boolean =>
+    signer === SIGNER &&
+    new TextDecoder().decode(signature) ===
+      new TextDecoder().decode(fakeLogState(state, time).signature);
+  const checkSigned = (given: SignedLogState): LogKeys => {
+    if (input.log === null || !isSigned(given)) {
+      return refuse('log_proof_invalid');
+    }
+    const { first } = input.log;
+    if (given.state.epoch === first.epoch && given.state.root !== first.root) {
+      return refuse('log_split');
+    }
+    return input.log;
+  };
+  /** The newest state is learned by whoever goes on to use what it proves. */
+  const checkProof = (name: LogName, proof: LogProof, now: number): Proof => {
+    const { first } = checkSigned(proof);
+    notSplit(proof.state);
+    const newest = Math.max(first.epoch, own.log.at(-1)?.epoch ?? 0);
+    if (proof.state.epoch < newest || now - proof.time > PROTECTED_LIMITS.logStateFreshSeconds) {
+      return refuse('list_older');
+    }
     const found = fromBytes<Proof>(proof.bytes, 'proof');
     if (
       JSON.stringify(found.name) !== JSON.stringify(name) ||
@@ -816,8 +857,78 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     ) {
       return refuse('log_proof_invalid');
     }
-    learnState(proof.state);
     return found;
+  };
+  const checkedOf = (name: LogName): number | null => {
+    if (name.type === 'account') {
+      return name.account === account ? own.checked.account : null;
+    }
+    const { handle } = own.checked;
+    return handle?.handle === name.handle.toLowerCase() ? handle.count : null;
+  };
+  /** Who made an entry of the own name. `false`: of this identity, and none of its devices did. */
+  const whoseOf = (
+    name: LogName,
+    value: LogValue | null,
+  ): 'own' | 'former' | 'false' | 'nobodys' => {
+    if (value === null) {
+      return name.type === 'handle' ? 'nobodys' : 'former';
+    }
+    if (value.type === 'handle') {
+      return value.account === account ? 'own' : 'former';
+    }
+    const last = own.entries.at(-1) ?? refuse('device_not_active');
+    if (value.identity !== last.identity) {
+      return 'former';
+    }
+    if (value.number > last.number) {
+      return refuse('list_older');
+    }
+    const entry = own.entries.find((one) => one.number === value.number);
+    return entry !== undefined && entryHash(entry) === value.listHash ? 'own' : 'false';
+  };
+  const checkOwn = (name: LogName, proof: LogProof, now: number) => {
+    if (proof.type !== 'history' || (name.type === 'account' && name.account !== account)) {
+      return refuse('log_proof_invalid');
+    }
+    const { values } = checkProof(name, proof, now);
+    const checked = checkedOf(name);
+    if (values.length < Math.max(checked ?? 0, 1)) {
+      return refuse('log_proof_invalid');
+    }
+    const since = values.slice(Math.min(checked ?? 0, values.length - 1));
+    const whose = since.map(({ value }) => whoseOf(name, value));
+    const from = checked === null ? whose.indexOf('own') : 0;
+    const newest = whose.at(-1);
+    const isForeign =
+      whose.includes('false') ||
+      (from >= 0 && whose.slice(from).includes('former')) ||
+      (name.type === 'handle' && newest === 'former');
+    const last = own.entries.at(-1);
+    const value = values.at(-1)?.value;
+    const isThere =
+      name.type === 'handle'
+        ? newest === 'own' || checked === null
+        : last === undefined ||
+          (value?.type === 'account' && value.listHash === entryHash(last)) ||
+          proof.time - last.time < PROTECTED_LIMITS.ownEntryInLogSeconds;
+    learnState(proof.state);
+    if (checked !== null || from >= 0) {
+      if (name.type === 'account') {
+        own.checked.account = values.length;
+      } else {
+        own.checked.handle = { handle: name.handle.toLowerCase(), count: values.length };
+      }
+    }
+    return {
+      writes: [ownRecord()],
+      result: isForeign
+        ? ('foreign_entry' as const)
+        : isThere
+          ? ('fine' as const)
+          : ('not_there_yet' as const),
+      values: values.toReversed(),
+    };
   };
 
   const openText = (
@@ -939,8 +1050,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     deviceClass: offer.deviceClass,
     expiresAt: offer.expiresAt,
   });
-  const lastOf = (proof: LogProof): LogValue | undefined =>
-    fromBytes<Proof>(proof.bytes, 'proof').values.at(-1)?.value;
   const secretOf = (secret: Parameters<ProtectedCore['recovery']['create']>[0]): string =>
     secret.type === 'prf' ? fakeHash(Array.from(secret.output).join()) : fakeHash(secret.options);
 
@@ -973,15 +1082,25 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       }
       const before = contacts.get(learnt.account);
       const first = entries[0];
-      if (before === undefined && (first === undefined || learnt.proof === null)) {
-        return refuse(first === undefined ? 'list_invalid' : 'log_proof_invalid');
-      }
+      const newestOf = (name: LogName, proof: LogProof) =>
+        checkProof(name, proof, learnt.now).values.at(-1)?.value;
       if (learnt.handle !== null) {
         const name: LogName = { type: 'handle', handle: learnt.handle.handle };
-        const value = checkProof(name, learnt.handle.proof).values.at(-1)?.value;
+        const value = newestOf(name, learnt.handle.proof);
         if (value?.type !== 'handle' || value.account !== learnt.account) {
           return refuse('log_proof_invalid');
         }
+      }
+      let named: Extract<LogValue, { type: 'account' }> | null = null;
+      if (learnt.proof !== null) {
+        const value = newestOf({ type: 'account', account: learnt.account }, learnt.proof);
+        named = value?.type === 'account' ? value : refuse('log_proof_invalid');
+      }
+      // Before there is a log, the word of the server has to do.
+      const isNamed = (identity: string): boolean =>
+        named === null ? input.log === null : named.identity === identity;
+      if (before === undefined && (first === undefined || !isNamed(first.identity))) {
+        return refuse(first === undefined ? 'list_invalid' : 'log_proof_invalid');
       }
       const contact: StoredContact = plain(
         before ?? {
@@ -996,8 +1115,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       const other = entries.find((entry) => entry.identity !== contact.identity);
       if (other !== undefined && other.action === 'first' && !contact.fraud) {
         // Another identity counts only when the log says so. It takes the place of the known one.
-        const named = learnt.proof === null ? undefined : lastOf(learnt.proof);
-        if (named?.type !== 'account' || named.identity !== other.identity) {
+        if (!isNamed(other.identity)) {
           return refuse('log_proof_invalid');
         }
         contact.identity = other.identity;
@@ -1022,17 +1140,22 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         devicesOf(contact.entries);
       }
       const newest = contact.entries.at(-1);
-      if (learnt.proof !== null) {
-        const name: LogName = { type: 'account', account: learnt.account };
-        const value = checkProof(name, learnt.proof).values.at(-1)?.value;
-        if (value?.type !== 'account' || newest === undefined) {
-          return refuse('log_proof_invalid');
+      if (named !== null && newest !== undefined && !contact.fraud) {
+        const { identity, number, listHash } = named;
+        if (identity !== newest.identity) {
+          return refuse('list_invalid');
         }
-        if (value.number > newest.number && value.identity === newest.identity) {
+        if (number > newest.number) {
           return refuse('list_older');
         }
-        if (value.number === newest.number && value.listHash !== entryHash(newest)) {
-          return refuse('log_proof_invalid');
+        const entry = contact.entries.find((one) => one.number === number);
+        if (entry === undefined || entryHash(entry) !== listHash) {
+          return refuse('list_fraud');
+        }
+      }
+      for (const proof of [learnt.handle?.proof, learnt.proof]) {
+        if (proof) {
+          learnState(proof.state);
         }
       }
       contacts.set(learnt.account, contact);
@@ -1140,6 +1263,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           own.entries = entries;
           if (entry.action === 'first') {
             own.state = 'active';
+            own.checked.account = null;
           }
           if (entry.action === 'replace' && entry.by === own.device) {
             own.device = entry.device;
@@ -1488,7 +1612,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
                 ? openText(envelope.chat, chat, envelope, now)
                 : openChange(envelope.chat, chat, envelope, now);
           } catch (error) {
-            if (!(error instanceof ProtectedError)) {
+            // Nothing has moved. In a group a state of another log is passed, and says why.
+            const isAgain = (code: ProtectedErrorCode): boolean =>
+              code === 'list_older' || (code === 'log_split' && chat.binding.kind !== 'group');
+            if (!(error instanceof ProtectedError) || isAgain(error.code)) {
               throw error;
             }
             item = {
@@ -1681,37 +1808,19 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     },
 
     log: {
-      lookup: (name, proof) =>
-        call(() => ({
-          value: checkProof(name, proof).values.at(-1)?.value ?? refuse('log_proof_invalid'),
-        })),
-      own: (name, proof, now) =>
+      lookup: (name, proof, now) =>
         call(() => {
-          const { values } = checkProof(name, proof);
-          const hashes = new Set(own.entries.map(entryHash));
-          const isForeign = values.some(({ value }) =>
-            value.type === 'account' ? !hashes.has(value.listHash) : value.account !== account,
-          );
-          const last = own.entries.at(-1);
-          const isThere =
-            name.type === 'handle' ||
-            now - (last?.time ?? now) < PROTECTED_LIMITS.ownEntryInLogSeconds ||
-            values.some(
-              ({ value }) =>
-                last !== undefined &&
-                value.type === 'account' &&
-                value.listHash === entryHash(last),
-            );
-          return {
-            writes: [ownRecord()],
-            result: isForeign ? 'foreign_entry' : isThere ? 'fine' : 'not_there_yet',
-            values,
-          };
+          const value = checkProof(name, proof, now).values.at(-1)?.value;
+          learnState(proof.state);
+          return { writes: [ownRecord()], value: value ?? null };
         }),
+      own: (name, proof, now) => call(() => checkOwn(name, proof, now)),
+      checked: (name) => call(() => checkedOf(name)),
       unsettled: () => call(() => plain(own.unsettled)),
-      settle: (state) =>
+      settle: (given) =>
         call(() => {
-          learnState(state);
+          checkSigned(given);
+          learnState(given.state);
           return { writes: [ownRecord()] };
         }),
       newest: () => call(() => own.log.at(-1) ?? null),

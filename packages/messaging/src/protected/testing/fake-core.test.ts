@@ -3,6 +3,8 @@ import type {
   DevicePackage,
   Envelope,
   Invitation,
+  LogName,
+  LogProof,
   LogState,
   OpenedText,
   ProtectedContent,
@@ -10,7 +12,14 @@ import type {
   StateWrite,
   Uuid,
 } from '../types.ts';
-import { FAKE_MARK, fakeCores, fakeHash, fakeLogProof } from './fake-core.ts';
+import {
+  FAKE_MARK,
+  fakeCores,
+  fakeHash,
+  fakeLogKeys,
+  fakeLogProof,
+  fakeLogState,
+} from './fake-core.ts';
 
 const ANN = '00000000-0000-4000-8000-00000000000a';
 const BEN = '00000000-0000-4000-8000-00000000000b';
@@ -28,6 +37,9 @@ const newId = (): Uuid => {
   count += 1;
   return `00000000-0000-4000-9000-${String(count).padStart(12, '0')}`;
 };
+
+/** What the app of these tests carries of the log. */
+const LOG = fakeLogKeys({ epoch: 0, root: fakeHash('root 0') });
 
 /** The server of these tests: lists, log and one queue for each chat. */
 class Server {
@@ -186,7 +198,7 @@ const bodies = (items: Awaited<ReturnType<Device['read']>>): (string | null)[] =
 
 async function device(server: Server, account: Uuid): Promise<Device> {
   const open = fakeCores();
-  const core = await open({ account, deviceClass: 'ios', keep: 'trusted', records: [], log: null });
+  const core = await open({ account, deviceClass: 'ios', keep: 'trusted', records: [], log: LOG });
   const made = new Device(core, server);
   made.keep((await core.begin(NOW)).writes);
   return made;
@@ -259,7 +271,7 @@ describe('the core of tests', () => {
       deviceClass: 'ios',
       keep: 'trusted',
       records: records.filter(({ key }) => !key.startsWith('chat/')),
-      log: null,
+      log: LOG,
     });
     expect((await core.begin(NOW)).state).toBe('active');
     expect(core.device.device).toBe(ben.core.device.device);
@@ -563,8 +575,63 @@ describe('the core of tests', () => {
     });
     expect(learned.contact.state).toBe('fraud');
     await expect(
-      ben.core.log.settle({ epoch: 1, root: fakeHash('another') }),
+      ben.core.log.settle(fakeLogState({ epoch: 1, root: fakeHash('another') }, NOW)),
     ).rejects.toMatchObject({ code: 'log_split' });
+  });
+
+  it('takes a state only when it is signed, new and lately made', async () => {
+    const { ann, server } = await pair();
+    const name: LogName = { type: 'account', account: ANN };
+    const old = ann.proof(ANN);
+    expect(await ann.core.log.checked(name)).toBeNull();
+    expect(await ann.core.log.own(name, old, NOW)).toMatchObject({ result: 'fine' });
+    expect(await ann.core.log.checked(name)).toBe(1);
+    const look = (proof: LogProof, now = NOW) => ann.core.log.lookup(name, proof, now);
+    await expect(look({ ...old, time: NOW + 1 })).rejects.toMatchObject({
+      code: 'log_proof_invalid',
+    });
+    await expect(look(old, NOW + 7 * 3_600)).rejects.toMatchObject({ code: 'list_older' });
+    server.epoch = 2;
+    await look(ann.proof(ANN));
+    await expect(look(old)).rejects.toMatchObject({ code: 'list_older' });
+  });
+
+  it('finds what somebody else wrote under the own name', async () => {
+    const { ann, server } = await pair();
+    const name: LogName = { type: 'account', account: ANN };
+    const values = (account: Uuid) =>
+      (server.entries.get(account) ?? []).map(entryOf).map(({ identity, number, hash }) => ({
+        value: { type: 'account' as const, identity, number, listHash: hash },
+        epoch: 1,
+      }));
+    const own = (of: Parameters<typeof fakeLogProof>[1]) =>
+      ann.core.log.own(name, fakeLogProof(name, of, server.state, NOW), NOW);
+    expect((await own([...values(BEN), ...values(ANN)])).result).toBe('fine');
+    const foreign = [...values(BEN), ...values(ANN), ...values(BEN)];
+    expect((await own(foreign)).result).toBe('foreign_entry');
+    expect((await own([...foreign, ...values(ANN)])).result).toBe('fine');
+  });
+
+  it('without a log it takes the word of the server and no proof', async () => {
+    const { ben } = await pair();
+    const open = fakeCores();
+    const core = await open({
+      account: ANN,
+      deviceClass: 'ios',
+      keep: 'trusted',
+      records: [],
+      log: null,
+    });
+    const input = {
+      account: BEN,
+      entries: ben.server.entries.get(BEN) ?? [],
+      handle: null,
+      now: NOW,
+    };
+    await expect(core.lists.learn({ ...input, proof: ben.proof(BEN) })).rejects.toMatchObject({
+      code: 'log_proof_invalid',
+    });
+    expect((await core.lists.learn({ ...input, proof: null })).contact.list?.number).toBe(1);
   });
 
   it('safety numbers are the same on both sides and outlast a new device', async () => {
