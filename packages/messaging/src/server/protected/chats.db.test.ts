@@ -928,12 +928,14 @@ describe('a group', () => {
     expect(await change(db(), chat, cat)).toMatchObject({ ok: false });
     const people = await readPeople(db(), chat, null);
     const { device } = cat.core.device;
-    const isClosed = people?.people.filter((one) => one.isClosed);
-    expect(isClosed).toMatchObject([{ account: cat.account, devices: [device] }]);
+    const stopped = people?.people.filter((one) => one.isClosed || one.isSuspended);
+    expect(stopped).toMatchObject([
+      { account: cat.account, devices: [device], isClosed: false, isSuspended: true },
+    ]);
     // Ann comes back and takes the device out.
     expect(await change(db(), chat, ann, { remove: [ref(cat)] })).toMatchObject({ ok: true });
     const after = (await readPeople(db(), chat, null))?.people ?? [];
-    expect(after.find((one) => one.isClosed)?.devices).toEqual([]);
+    expect(after.find((one) => one.isSuspended)?.devices).toEqual([]);
   });
 
   it('gives somebody back who was suspended all that comes after it, and never what came between', async () => {
@@ -977,7 +979,10 @@ describe('a group', () => {
     const people = (await readPeople(db(), chat, null))?.people ?? [];
     expect(people.map(({ account }) => account)).toEqual([ann.account, ben.account].sort());
     expect(await change(db(), chat, ben, { remove: [ref(cat)] })).toMatchObject({ ok: true });
-    expect(await change(db(), chat, ben, { remove: [ref(cat)] })).toEqual(no('members_changed'));
+    // Once more puts right a book that is right already: it moves nobody, and counts like a change of roles.
+    const { devices } = (await readPeople(db(), chat, null))?.people[0] ?? {};
+    expect(await change(db(), chat, ben, { remove: [ref(cat)] })).toMatchObject({ ok: true });
+    expect((await readPeople(db(), chat, null))?.people[0]?.devices).toEqual(devices);
   });
 
   it('goes on when somebody left and only ordinary members are there, until its owner is back', async () => {

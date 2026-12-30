@@ -85,13 +85,23 @@ async function link(
 ) {
   const { code } = await ask(two);
   await one.core.link.read(code.text, code.offer, SECONDS);
-  const approval = await one.core.link.approve(code.request, SECONDS);
+  return approve(one, code.request, alongside, lists);
+}
+
+/** Says yes to a code that was read; also once more, when the own group had moved. */
+async function approve(
+  one: Phone,
+  request: string,
+  alongside: Parameters<typeof approvePairing>[1]['alongside'],
+  lists: number,
+) {
+  const approval = await one.core.link.approve(request, SECONDS);
   const list = await readDeviceList(db(), { accountId: one.account });
   const approved = await db().transaction((tx) =>
     approvePairing(tx, {
       accountId: one.account,
       sessionId: one.session,
-      request: code.request,
+      request,
       entry: approval.entry,
       expected: list?.number ?? 0,
       answer: approval.answer,
@@ -103,7 +113,7 @@ async function link(
   if (approved.ok) {
     await one.core.lists.accepted(approval.entry);
   }
-  return { approved, request: code.request, approval };
+  return { approved, request, approval };
 }
 
 /** An account with two devices on its list. */
@@ -740,7 +750,8 @@ describe('a pairing', () => {
     expect(await devicesOf(one)).toEqual([one.core.device.device]);
     const seen: unknown[] = [];
     const place = (own: unknown) => Promise.resolve(seen.push(own));
-    const { approved } = await link(one, await phone(one.account), place, lists);
+    // The same code: the entry for it is signed, and no other may take its number.
+    const { approved } = await approve(one, late.request, place, lists);
     expect(approved).toMatchObject({ ok: true });
     expect(seen).toEqual([{ id, lists: lists + 1 }]);
   });
