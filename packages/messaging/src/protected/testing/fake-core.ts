@@ -173,6 +173,7 @@ type StoredChat = {
   binding: ChatBinding;
   epoch: number;
   place: number;
+  sent: number;
   members: Member[];
   state: 'starting' | 'active' | 'request' | 'broken' | 'out';
   running: number;
@@ -451,6 +452,16 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   const listFor = (of: Uuid, now: number): ListView | null =>
     of === account ? listOf(own.entries, own.confirmedAt, now) : viewContact(of, now).list;
 
+  const withList = (of: Uuid, role: RosterMember['role'], now: number): RosterMember => {
+    const list = role === 'invited' ? null : listFor(of, now);
+    return {
+      account: of,
+      role,
+      identity: list?.identity ?? null,
+      listNumber: list?.number ?? null,
+    };
+  };
+
   const marks = (chat: StoredChat, now: number): ListsMark => {
     const ownList = listOf(own.entries, own.confirmedAt, now) ?? refuse('device_not_active');
     const lists = chat.binding.roster
@@ -479,7 +490,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           ? 'lists_missing'
           : contact.state === 'fraud'
             ? 'fraud'
-            : contact.state === 'unconfirmed'
+            : contact.state === 'unconfirmed' && chat.binding.kind === 'dm'
               ? 'list_unconfirmed'
               : contact.list?.devices.length === 0
                 ? 'no_protected_device'
@@ -533,6 +544,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       devices: chat.members,
       waitsFor,
       needed: change,
+      unconfirmed:
+        chat.binding.kind === 'group'
+          ? chat.binding.roster
+              .map((person) => person.account)
+              .filter((of) => of !== account && viewContact(of, now).state === 'unconfirmed')
+          : [],
       renewAt: chat.renewAt,
       hasWebDevice: chat.members.some((member) => member.deviceClass === 'web'),
     });
@@ -600,7 +617,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       id: id(),
     };
     const after = applied(chat, change);
-    chats.set(chatId, { ...chat, pending: { change, id: change.id } });
+    const sent = chat.sent + 1;
+    chats.set(chatId, { ...chat, sent, pending: { change, id: change.id } });
     const tree = toBytes({
       is: 'tree',
       binding: after.binding,
@@ -615,6 +633,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         period: chat.binding.period,
         epoch: chat.epoch,
         change: toBytes(change),
+        sendNumber: sent,
         invitation:
           add.length === 0
             ? null
@@ -685,7 +704,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (chat.seen.includes(text.message)) {
       return refuse('repeated');
     }
-    const heard = chat.heard[keyOf(text.from)] ?? 0;
+    // Of somebody never heard before, nothing is known to be missing.
+    const heard = chat.heard[keyOf(text.from)] ?? text.running - 1;
     if (!isMine(text.from) && text.running <= heard) {
       return refuse('repeated');
     }
@@ -1195,10 +1215,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               chat: start.chat,
               period: start.period,
               suite: PROTECTED_LIMITS.suite,
-              roster: plain(start.roster),
+              roster: start.roster.map(({ account: of, role }) => withList(of, role, start.now)),
               previousPlace: start.previousPlace,
             },
             epoch: 0,
+            sent: 0,
             place: 0,
             members: [{ ...me(), deviceClass }],
             state: 'starting',
@@ -1243,8 +1264,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             const others: RosterMember[] = (roster ?? chat.binding.roster).filter(
               (person) => person.account !== of,
             );
-            const identity = listFor(of, change.now)?.identity ?? null;
-            roster = role === null ? others : [...others, { account: of, role, identity }];
+            roster = role === null ? others : [...others, withList(of, role, change.now)];
           }
           const added = readPackages(change.add, change.now);
           return prepare(
@@ -1273,6 +1293,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             return refuse('change_pending');
           }
           chat.running += 1;
+          chat.sent += 1;
+          const removeToken = Uint8Array.from({ length: 32 }, () => Math.floor(random() * 256));
           const lists = marks(chat, seal.time);
           const text: Text = {
             is: 'text',
@@ -1295,7 +1317,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             period: chat.binding.period,
             epoch: chat.epoch,
             envelope: toBytes(text),
-            sendNumber: chat.running,
+            sendNumber: chat.sent,
+            removeToken,
+            removeHash: fakeHash(removeToken.join()),
             lists,
           };
         }),
@@ -1520,8 +1544,29 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       newest: () => call(() => own.log.at(-1) ?? null),
     },
 
+    sealRecord: (records) =>
+      call(() =>
+        records.map(({ key, value }) => ({
+          key: appName(key),
+          value: toBytes({ is: 'app', key, bytes: Array.from(value) }),
+        })),
+      ),
+    openRecord: (records) =>
+      call(() =>
+        records.map(({ key, value }) => {
+          const kept = fromBytes<{ is: 'app'; key: string; bytes: number[] }>(value, 'app');
+          return kept.key === appName(key)
+            ? { key, value: Uint8Array.from(kept.bytes) }
+            : refuse('state_damaged');
+        }),
+      ),
+
     signAct: (act) => call(() => ({ signature: toBytes({ is: 'act', act, by: me() }) })),
   };
+
+  function appName(key: string): string {
+    return key.startsWith('app/') ? key : refuse('malformed');
+  }
 
   function joinChat(join: {
     welcome: Uint8Array;
@@ -1556,6 +1601,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     chats.set(binding.chat, {
       binding,
       epoch: tree.epoch,
+      sent: 0,
       place: join.place,
       members: tree.members,
       state: binding.kind === 'dm' && tree.by.account !== account ? 'request' : 'active',

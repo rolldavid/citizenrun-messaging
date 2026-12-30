@@ -16,8 +16,8 @@ const BEN = '00000000-0000-4000-8000-00000000000b';
 const CHAT = '00000000-0000-4000-8000-0000000000c1';
 const NOW = 1_800_000_000;
 const TWO = [
-  { account: ANN, role: 'member', identity: null },
-  { account: BEN, role: 'member', identity: null },
+  { account: ANN, role: 'member' },
+  { account: BEN, role: 'member' },
 ] as const;
 
 const say = (body: string): ProtectedContent => ({ t: 'text', body, files: [] });
@@ -129,10 +129,7 @@ class Device {
       chat,
       kind,
       period: 1,
-      roster:
-        kind === 'own'
-          ? [{ account: this.core.device.account, role: 'owner', identity: null }]
-          : TWO,
+      roster: kind === 'own' ? [{ account: this.core.device.account, role: 'owner' }] : TWO,
       packages,
       previousPlace: null,
       now: NOW,
@@ -448,6 +445,18 @@ describe('the core of tests', () => {
     const other = await ben.core.files.open(received ?? new Uint8Array());
     await other.piece(Uint8Array.from([9]));
     await expect(other.finish()).rejects.toMatchObject({ code: 'file_damaged' });
+  });
+
+  it("seals the client's own records, and opens none of the core's", async () => {
+    const { ann } = await pair();
+    const kept = await ann.core.sealRecord([{ key: 'app/text/1', value: Uint8Array.from([1, 2]) }]);
+    expect(await ann.core.openRecord(kept)).toEqual([
+      { key: 'app/text/1', value: Uint8Array.from([1, 2]) },
+    ]);
+    const moved = kept.map(({ value }) => ({ key: 'app/text/2', value }));
+    await expect(ann.core.openRecord(moved)).rejects.toMatchObject({ code: 'state_damaged' });
+    const own = [...ann.store].map(([key, value]) => ({ key, value }));
+    await expect(ann.core.openRecord(own)).rejects.toMatchObject({ code: 'malformed' });
   });
 
   it('an archive opens with its passkey alone and signs a new device in', async () => {
