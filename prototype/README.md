@@ -36,3 +36,13 @@ node web/run.mjs <folder of playwright-core> [program of Firefox] [program of We
 ## What it does not do
 
 It has no directory of keys. The core proves that the holder of a key signed; it does not prove whose key it is. The test `the_library_does_not_know_whose_key_it_is` shows a server reading along by handing out a key of its own. There is no recovery, no transfer of history, no protected storage, and the saved state holds private keys in the clear. It must not carry real conversations.
+
+The phones use the C interface in `native/include.h`:
+
+```sh
+cargo rustc --locked --release -p private-chat-native --target aarch64-apple-ios --crate-type staticlib
+cargo rustc --locked --release -p private-chat-native --target aarch64-linux-android --crate-type cdylib
+```
+
+Android needs `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` set to the `clang` of the NDK.
+`native/swift/main.swift` calls the interface from Swift. A caller for Kotlin is not written yet.
