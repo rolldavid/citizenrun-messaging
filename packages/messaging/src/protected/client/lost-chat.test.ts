@@ -251,6 +251,36 @@ describe('a conversation that was deleted', () => {
     expect(await read(ann, ben)).toEqual([]);
     expect(await read(ben, ann)).not.toContain('other: my secret plan');
   });
+  it('keeps the order when the chat is there again and a text has another day', async () => {
+    const { ann, ben, chat } = await pair();
+    const kept = world.office.chats.get(chat);
+    const sendAgain = async (body: string): Promise<void> => {
+      const asked = { chat: await chatWith(ann, ben), before: null, limit: 50 };
+      const lines = (await chatsOf(ann.engine).thread(asked))?.lines ?? [];
+      for (const line of lines) {
+        if (line.type !== 'text' || line.content?.t !== 'text') continue;
+        if (line.content.body !== body || line.state === 'sent') continue;
+        await chatsOf(ann.engine).sendAgain({ message: line.message });
+      }
+    };
+    // Ann has no network for a day. Then she sends the older one again, which gives it an id of that day.
+    world.office.fault = (_route, device) => (device === ann.id ? 'lost' : null);
+    await ann.write(chat, 'first');
+    await hours(25, ann);
+    await ann.write(chat, 'second');
+    await world.pass(60);
+    lose();
+    // By then the chat is lost, and no other one comes to be.
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'POST /protected-chats' ? 'lost' : null;
+    await sendAgain('first');
+    await world.pass(60);
+    if (kept !== undefined) world.office.chats.set(chat, kept);
+    world.office.fault = () => null;
+    await hours(3, ann, ben);
+    const [, got] = await bothRead(ann, ben);
+    expect(got).toEqual(['one', 'first', 'second']);
+  });
   it('is no request because of one answer of the server', async () => {
     const { ann, ben, chat } = await pair();
     await chatsOf(ann.engine).deleteChat({ chat });
