@@ -21,6 +21,10 @@ The first three load no other package. An entry never loads more than it says, s
 
 `zod` is a peer dependency, so that the package and the application share one copy: the names of the shapes live in zod's registry. `drizzle-orm` is one for `server/store` alone, in the exact version named in the manifest; nothing else loads it.
 
+## An app
+
+`client` holds rules and what follows a chat over time: the one room an app tells the server about (`createRoomWatch`), an attachment on its way up (`attachmentUploads`), a question that waits for its turn (`pressed`). None of it asks a server, reads a session or keeps anything on the device by itself. The application passes in its socket, its uploader, the mark of its session and what its errors say (`host.ts`), so no token enters the package. The words of a person and the names of files are never written to a log.
+
 ## The store
 
 The application makes the tables, in migrations of its own, and opens every connection and transaction. The store says what it relies on: a server calls `requireDatabase(db)` when it starts, and stops when a column, a default or a unique key is not there, before anybody sends a message. Two tables stay the application's own, `users` and `uploads`: the store reads a few of their columns and never writes them.

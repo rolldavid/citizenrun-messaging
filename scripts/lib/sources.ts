@@ -46,10 +46,12 @@ export const SOURCES: readonly string[] = [
     'apps/api/src/routes/rooms',
     'create-attachment-links.int.test groups.int.test messages.int.test',
   ),
-  ...at('apps/mobile/src/lib/realtime', 'frame'),
+  ...at('apps/mobile/src/lib', 'when-free'),
+  ...at('apps/mobile/src/lib/realtime', 'frame live-rooms'),
+  ...at('apps/mobile/src/platform/upload', 'types'),
   ...at(
     'apps/mobile/src/features/messages/data',
-    'chat-types chats-list chats-list.test room-frame room-frame.test room-store room-window room-window.test use-send-message',
+    'attachment-upload attachment-upload.test chat-types chats-list chats-list.test local-files pressed pressed.test room-frame room-frame.test room-store room-watch room-watch.test room-window room-window.test use-send-message',
   ),
   ...at(
     'apps/mobile/src/features/messages/view-models',
