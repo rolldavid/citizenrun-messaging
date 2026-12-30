@@ -47,6 +47,7 @@ import {
   type ProtectedErrorCode,
   type RosterMember,
   type SealInput,
+  type StartInput,
   type StateRecord,
   type StateWrite,
   type UnixSeconds,
@@ -1052,6 +1053,16 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     };
   };
 
+  /** Whoever is new in a group was named by the person of this device. */
+  const mustBeInvited = (
+    { kind, roster }: { kind: StartInput['kind']; roster: People },
+    after: People,
+    invites: readonly Uuid[],
+  ): void => {
+    const isKnown = ({ account: of }: { account: Uuid }): boolean =>
+      of === account || roleOf(roster, of) !== null || invites.includes(of);
+    if (kind === 'group' && !after.every(isKnown)) refuse('not_invited');
+  };
   const prepare = (
     chatId: Uuid,
     chat: StoredChat,
@@ -1059,6 +1070,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     remove: DeviceRef[],
     roster: RosterMember[] | null,
     unusable: UnusableDevice[] = [],
+    invites: readonly Uuid[] = [],
   ): Moved & { prepared: PreparedChange } => {
     if (add.length > PROTECTED_LIMITS.addPerChange) {
       return refuse('too_many_devices');
@@ -1075,6 +1087,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       id: id(),
     };
     const after = applied(chat, change);
+    mustBeInvited(chat.binding, after.binding.roster, invites);
     const sent = chat.sent + 1;
     chats.set(chatId, { ...chat, sent, pending: { change, id: change.id } });
     const people = after.binding.roster;
@@ -1974,6 +1987,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             before: old ?? null,
           };
           if (old !== undefined) mustFollowInPeople(old, begun.binding, account, true);
+          else {
+            const nobody = { kind: start.kind, roster: [] };
+            mustBeInvited(nobody, begun.binding.roster, start.invites ?? []);
+          }
           const { good: added, unusable } = readPackages(start.packages, start.now);
           const [bad] = start.kind === 'group' ? [] : unusable;
           if (bad !== undefined) return refuse(bad.error);
@@ -2065,7 +2082,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             return refuse(first.error);
           }
           const people = refreshed(chat, change.now, roster);
-          return prepare(change.chat, chat, added, remove, people, unusable);
+          const { invites = [] } = change;
+          return prepare(change.chat, chat, added, remove, people, unusable, invites);
         }),
       absent: (of, devices, now, stopped) =>
         call(() => {

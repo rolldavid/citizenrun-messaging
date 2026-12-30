@@ -215,6 +215,10 @@ impl Device {
         self.book.stand == Stand::In
     }
 }
+/// The people of these groups are all named by whoever acts.
+fn everybody() -> Vec<Uid> {
+    (0..PEOPLE).map(id).collect()
+}
 fn id(who: usize) -> Uid {
     Uid(id_of([who as u8 + 1; 16]))
 }
@@ -371,6 +375,7 @@ impl World {
             packages: Vec::new(),
             previous_place: None,
             is_accepted: false,
+            invites: Vec::new(),
             now,
         };
         device.core.chat_start(start).unwrap();
@@ -478,6 +483,7 @@ impl World {
             add: Vec::new(),
             remove: needed.remove,
             roster: needed.roster,
+            invites: Vec::new(),
             now,
         });
         let change = self.must("the own group without it", change).change;
@@ -646,6 +652,7 @@ impl World {
         let own = self.devices[at].name;
         let others: Vec<DeviceRef> = people
             .iter()
+            .filter(|(_, role)| *role != Role::Invited)
             .flat_map(|(who, _)| self.names_of(*who))
             .filter(|name| *name != own)
             .collect();
@@ -668,6 +675,7 @@ impl World {
             packages,
             previous_place: (period > 1).then_some(before.place),
             is_accepted: false,
+            invites: everybody(),
             now,
         };
         let device = &mut self.devices[at];
@@ -787,6 +795,7 @@ impl World {
                 add,
                 remove: needed.remove,
                 roster: needed.roster,
+                invites: Vec::new(),
                 now,
             },
         );
@@ -1620,12 +1629,29 @@ impl World {
             add: Vec::new(),
             remove: Vec::new(),
             roster: Vec::new(),
+            invites: everybody(),
             now: self.now,
         };
         match roles.get(&account) {
             None if mine != Role::Member && !self.stopped.contains_key(&who) => {
+                // Some are asked first, and have no device in the group until they have said yes.
+                let role = match self.random.is(40) {
+                    true => Role::Invited,
+                    false => Role::Member,
+                };
+                if role == Role::Member {
+                    let names = self.names_of(who);
+                    input.add = self.packages(&names);
+                }
+                input.roster.push(RoleChange {
+                    account,
+                    role: Some(role),
+                });
+            }
+            Some(Role::Invited) if self.random.is(60) => {
                 let names = self.names_of(who);
                 input.add = self.packages(&names);
+                input.invites = Vec::new();
                 input.roster.push(RoleChange {
                     account,
                     role: Some(Role::Member),
@@ -1720,6 +1746,7 @@ impl World {
                 }],
                 remove: vec![name],
                 roster: Vec::new(),
+                invites: Vec::new(),
                 now,
             },
         );

@@ -271,6 +271,7 @@ async function three() {
     ],
     packages,
     previousPlace: null,
+    invites: [BEN, CAT],
     now: NOW,
   });
   server.begin(group);
@@ -822,6 +823,7 @@ describe('the core of tests', () => {
         packages: [{ ...ben.core.device, package: one?.package ?? new Uint8Array() }],
         previousPlace: period,
         isAccepted: true,
+        invites: [BEN, CAT],
         now: NOW,
       });
       const expected = { chat: group, kind: 'group', period, people: null } as const;
@@ -959,7 +961,8 @@ describe('the core of tests', () => {
       const { account, device: id } = cat.core.device;
       const [one] = (await cat.core.packages.make(1, false, NOW)).packages;
       const change = async (input: Partial<ChangeInput>) => {
-        const all = { chat: group, add: [], remove: [], roster: [], now: NOW, ...input };
+        const none = { chat: group, add: [], remove: [], roster: [], now: NOW };
+        const all = { ...none, invites: [CAT], ...input };
         const made = await ann.core.chats.change(all);
         ann.keep(made.writes);
         ({ place } = server.add(group, 'change', made.prepared.change));
@@ -1014,6 +1017,53 @@ describe('the core of tests', () => {
     cat.keep((await anew()).writes);
     await isAsked();
     expect((await ben.core.chats.status(group, NOW)).state).not.toBe('request');
+  });
+
+  it('lets nobody new into a group whom its own person did not name', async () => {
+    const { ann, ben, group } = await three();
+    ann.keep((await ann.core.chats.started(group, NOW)).writes);
+    const dan = await first(ann.server, newId());
+    const { account } = dan.core.device;
+    await ann.learn(account);
+    await ben.learn(account);
+    const change = (role: Role, invites?: Uuid[]) => ({
+      chat: group,
+      add: [],
+      remove: [],
+      roster: [{ account, role }],
+      ...(invites === undefined ? {} : { invites }),
+      now: NOW,
+    });
+    for (const role of ['invited', 'member'] as const) {
+      for (const invites of [undefined, [CAT]]) {
+        const refused = ann.core.chats.change(change(role, invites));
+        await expect(refused).rejects.toMatchObject({ code: 'not_invited' });
+      }
+    }
+    const made = await ann.core.chats.change(change('invited', [account]));
+    ann.server.add(group, 'change', made.prepared.change);
+    await ben.read(group);
+    // Invited in the roster, they are no stranger: a plain member brings them in.
+    const known = (await ben.core.chats.status(group, NOW)).binding.roster;
+    expect(known.find((one) => one.account === account)?.role).toBe('invited');
+    await ben.core.chats.change(change('member'));
+
+    const start = (invites: Uuid[]) =>
+      dan.core.chats.start({
+        chat: newId(),
+        kind: 'group',
+        period: 1,
+        roster: [
+          { account, role: 'owner' },
+          { account: ANN, role: 'invited' },
+        ],
+        packages: [],
+        previousPlace: null,
+        invites,
+        now: NOW,
+      });
+    await expect(start([])).rejects.toMatchObject({ code: 'not_invited' });
+    await start([ANN]);
   });
 
   it('leaves a package out that brings nobody in, and names it', async () => {

@@ -45,6 +45,7 @@ fn begin_again(
         packages: vec![other.package()],
         previous_place: Some(after),
         is_accepted: false,
+        invites: Vec::new(),
         now: now(),
     })?;
     by.core.chat_started(&CHAT.0, now())?;
@@ -349,6 +350,7 @@ fn a_new_period_changes_neither_the_kind_nor_the_people_of_a_chat_of_two() {
         packages: vec![package],
         previous_place: Some(1),
         is_accepted: false,
+        invites: Vec::new(),
         now: now(),
     };
     let eves = Uid(eve.core.account());
@@ -1197,6 +1199,7 @@ fn a_change() -> ChangeInput {
         add: vec![],
         remove: vec![],
         roster: vec![],
+        invites: Vec::new(),
         now: now(),
     }
 }

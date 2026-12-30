@@ -258,6 +258,8 @@ export const PROTECTED_ERRORS = [
   'not_a_member',
   /** A change brings in or takes out somebody it must not. */
   'change_refused',
+  /** Somebody new stands in the roster of a group whom the person of this device did not name in `invites`. */
+  'not_invited',
   // A period of a group with people or roles that do not follow from those known here.
   'roster_differs',
   /** A text of somebody who had said before it that they want to leave the group. Nothing is shown for it. */
@@ -466,6 +468,10 @@ export type LinkApproval = Moved & {
 // ---------------------------------------------------------------------------------------------------
 // Chats
 
+/**
+ * `invited`: somebody a person of the group has asked in, who is not in it yet. Every device of the group knows
+ * them. An app shows them to those who lead the group and to nobody else.
+ */
 export type Role = 'owner' | 'admin' | 'member' | 'invited';
 /** Known to every device of the chat, whole after joining and then by what each change says. */
 export type RosterMember = {
@@ -578,6 +584,11 @@ export type StartInput = {
    * server. Without it a later period of a group this device has no record of (after a restore) is `held`.
    */
   isAccepted?: boolean;
+  /**
+   * As in `ChangeInput`: everybody but the own person. Read where this device has no roster of the group; of
+   * one it knows, whoever is new is asked about by `offered`.
+   */
+  invites?: readonly Uuid[];
   now: UnixSeconds;
 };
 
@@ -602,6 +613,13 @@ export type ChangeInput = {
   remove: readonly DeviceRef[];
   /** People who come, go or get another role, with this change. Only an owner or admin may. */
   roster: readonly { account: Uuid; role: Role | null }[];
+  /**
+   * Whom the person of this device invites or lets in, each shown by name and chosen by an own act, and never
+   * out of an answer of the server. Whoever comes into the roster and is not here makes the change
+   * `not_invited`, and nothing has moved. Whoever stands in the roster already, as `invited` too, is not asked
+   * about again.
+   */
+  invites?: readonly Uuid[];
   now: UnixSeconds;
 };
 

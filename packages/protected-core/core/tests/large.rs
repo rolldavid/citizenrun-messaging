@@ -145,6 +145,7 @@ fn person(who: usize) -> Person {
         packages: Vec::new(),
         previous_place: None,
         is_accepted: false,
+        invites: Vec::new(),
         now: now(),
     };
     first.chat_start(start).unwrap();
@@ -221,12 +222,16 @@ impl Reader {
         writes.iter().map(bytes).sum()
     }
 }
+fn everybody() -> Vec<Uid> {
+    (0..=GROUP_PEOPLE).map(id).collect()
+}
 fn nothing() -> ChangeInput {
     ChangeInput {
         chat: CHAT,
         add: vec![],
         remove: vec![],
         roster: vec![],
+        invites: everybody(),
         now: now(),
     }
 }
@@ -319,6 +324,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
             .collect(),
         previous_place: None,
         is_accepted: false,
+        invites: everybody(),
         now: now(),
     };
     // The own device is in already.

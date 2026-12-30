@@ -230,6 +230,9 @@ pub struct StartInput {
     /// Asked for only when this device has no record of a group that goes on.
     #[serde(default)]
     pub is_accepted: bool,
+    /// As in a change. Read where no roster of the group is known: whoever stands in that needs no invitation.
+    #[serde(default)]
+    pub invites: Vec<Uid>,
     pub now: u64,
 }
 #[derive(Deserialize)]
@@ -255,6 +258,10 @@ pub struct ChangeInput {
     pub add: Vec<DevicePackage>,
     pub remove: Vec<DeviceRef>,
     pub roster: Vec<RoleChange>,
+    /// Whom the person of this device invites or lets in, by an own act and never by the server's word.
+    /// Nobody else can come into a roster: `NotInvited`.
+    #[serde(default)]
+    pub invites: Vec<Uid>,
     pub now: u64,
 }
 #[derive(Deserialize)]
@@ -289,6 +296,17 @@ pub struct OpenedPage {
     pub items: Vec<Item>,
     pub stopped: Option<Error>,
     pub status: ChatBrief,
+}
+/// Whoever is new in a roster was named by the person of this device. `own` needs no word.
+fn is_invited(before: &Roster, after: &Roster, invites: &[Uid], own: &Id) -> Result<()> {
+    let is_known = |account: &Id| {
+        account == own || before.0.contains_key(account) || invites.contains(&Uid(*account))
+    };
+    if after.0.keys().all(is_known) {
+        Ok(())
+    } else {
+        Err(Error::NotInvited)
+    }
 }
 struct Point {
     meta: Meta,
@@ -1284,6 +1302,9 @@ impl Core {
         }
         let binding = unbound.with(&self.crypto, &roster)?;
         if input.kind == Kind::Group {
+            if before.is_none() {
+                is_invited(&Roster::default(), &roster, &input.invites, &own.account)?;
+            }
             // The people and roles of an own start are the server's word as well.
             self.check_new_period(&binding, &roster, &own.account, None)?;
         }
@@ -1822,6 +1843,9 @@ impl Core {
                 closed: &closed,
             },
         )?;
+        if binding.kind == Kind::Group {
+            is_invited(&chat.roster, &after, &input.invites, &own.account)?;
+        }
         let chat_roster = chat.roster.clone();
         let send_number = chat.meta.sent + 1;
         chat.meta.sent = send_number;
