@@ -293,6 +293,50 @@ fn a_device_the_inviter_was_deceived_about_is_never_shown() {
 }
 
 #[test]
+fn somebody_who_comes_later_reads_from_then_on_and_nothing_before() {
+    let mut world = World::new(4);
+    let invitation = world.start(&GROUP[..3]);
+    for who in [BEN, CAT] {
+        world.join(who, &invitation, 1).unwrap();
+    }
+    world.write(BEN, "only the three of us").unwrap();
+    for who in [ANN, BEN, CAT] {
+        world.read(who);
+    }
+    let (_, message, old) = world.queue[1].clone().unwrap();
+    let input = ChangeInput {
+        add: vec![world.package(DAN)],
+        roster: vec![RoleChange {
+            account: id(DAN),
+            role: Some(Role::Member),
+        }],
+        ..nothing()
+    };
+    let prepared = world.change(ANN, input).unwrap();
+    for who in [ANN, BEN, CAT] {
+        assert!(matches!(world.read(who), Item::Change { .. }));
+        assert_eq!(world.role(who, DAN), Some(Role::Member));
+    }
+    let place = world.queue.len() as u64;
+    world
+        .join(DAN, &prepared.invitation.unwrap(), place)
+        .unwrap();
+    // A server that gives the old text a new place gains nothing by it.
+    world.queue.push(Some((EnvelopeKind::Text, message, old)));
+    let item = world.next(DAN).unwrap();
+    assert!(matches!(item, Item::Unreadable { .. }), "{item:?}");
+    for who in [ANN, BEN, CAT] {
+        world.next(who).unwrap();
+    }
+    world.write(CAT, "welcome, Dan").unwrap();
+    world.write(DAN, "hello everybody").unwrap();
+    assert_eq!(body(&world.next(DAN).unwrap()), "welcome, Dan");
+    for who in [ANN, BEN] {
+        assert_eq!(body(&world.read(who)), "hello everybody");
+    }
+}
+
+#[test]
 fn somebody_who_leaves_is_taken_out_by_whoever_writes_next() {
     let mut world = World::group(&GROUP);
     world.say(CAT, json!({ "t": "leave" })).unwrap();

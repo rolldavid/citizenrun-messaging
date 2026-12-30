@@ -2029,6 +2029,7 @@ dependencies = [
  "key-log-check",
  "openmls",
  "openmls_basic_credential",
+ "openmls_libcrux_crypto",
  "openmls_rust_crypto",
  "openmls_traits",
  "serde",

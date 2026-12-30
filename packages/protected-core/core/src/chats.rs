@@ -2015,3 +2015,6 @@ fn unread<E>(error: &ProcessMessageError<E>) -> Error {
         _ => Error::SignatureInvalid,
     }
 }
+
+#[cfg(test)]
+mod outside;

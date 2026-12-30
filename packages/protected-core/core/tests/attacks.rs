@@ -5,10 +5,11 @@ mod pair;
 use pair::*;
 use protected_core::binding::{Kind, Role};
 use protected_core::chats::*;
-use protected_core::core::Core;
+use protected_core::core::{ContactState, Core};
 use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
 use protected_core::lists::Class;
+use protected_core::recovery::PasskeySecret;
 
 const DAY: u64 = 86_400;
 
@@ -374,4 +375,51 @@ fn a_device_opens_only_what_its_own_key_sealed() {
     assert!(Core::open(BEN.0, Class::Ios, other, records(&ben), None).is_err());
     assert!(Core::open(ANN.0, Class::Ios, key(), records(&ben), None).is_err());
     assert!(Core::open(BEN.0, Class::Ios, key(), records(&ben), None).is_ok());
+}
+
+/// Another second entry than the one Ann knows, truly signed with Ben's key: by a thief, or by a server
+/// with a copy of his phone.
+#[test]
+fn two_true_entries_under_one_number_end_the_trust_in_a_list() {
+    for was_compared in [false, true] {
+        let (mut ann, mut ben, _) = accepted();
+        let mut thief = ben.again();
+        if was_compared {
+            ben.learn(&ann);
+            let code = ben.core.number(&ANN.0, now()).unwrap().code;
+            let (matches, _) = ann.core.compare(&BEN.0, Some(&code), now()).unwrap();
+            assert!(matches);
+        }
+        for (phone, output) in [(&mut ben, 1), (&mut thief, 2)] {
+            let passkey = PasskeySecret::Prf {
+                credential: "Y3JlZGVudGlhbA".into(),
+                output: Raw(vec![output; 32]),
+            };
+            let made = phone.core.recovery_create(&passkey, now()).unwrap();
+            phone.core.list_accepted(&made.entry, now()).unwrap();
+            phone.entries.push(made.entry);
+        }
+        ann.learn(&ben);
+        let trusted = ann.core.contact(&BEN.0, now());
+        assert_eq!(trusted.state, ContactState::FirstSeen);
+        assert_eq!(
+            trusted.compared.map(|c| c.still_true),
+            was_compared.then_some(true)
+        );
+
+        ann.learn(&thief);
+        for phone in [&ann, &ann.again()] {
+            let seen = phone.core.contact(&BEN.0, now());
+            assert_eq!(seen.state, ContactState::Fraud);
+            assert_eq!(
+                seen.compared.map(|c| c.still_true),
+                was_compared.then_some(false)
+            );
+        }
+        // Neither list counts from now on, and the true one does not repair it.
+        assert!(ann.seal(50, "to whom?").is_err());
+        ann.learn(&ben);
+        assert_eq!(ann.core.contact(&BEN.0, now()).state, ContactState::Fraud);
+        assert!(ann.seal(51, "to whom?").is_err());
+    }
 }

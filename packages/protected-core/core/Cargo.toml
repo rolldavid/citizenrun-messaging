@@ -25,3 +25,6 @@ sha2 = { version = "=0.11.3", default-features = false }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 openmls = { workspace = true, features = ["js"] }
+
+[dev-dependencies]
+openmls_libcrux_crypto.workspace = true
