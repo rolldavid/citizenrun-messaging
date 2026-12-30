@@ -1,0 +1,87 @@
+// What a device keeps of its protected chats: the sealed records of the core, and beside them what was
+// read and written. All of it is in one place, because one transaction has to hold both: a key that has
+// moved on without its text loses the text, and a text that is sent while its key is not stored may be
+// sent twice with one key.
+//
+// The texts lie here as they are read. On a phone the application opens the database under the system's
+// file protection and keeps it out of every backup; in a browser that is used for one session alone,
+// nothing is written at all.
+
+export const TABLES = [
+  /** Records of the core, sealed by it. In the group `device`, or `chat/<chat>`. */
+  'core',
+  /** One for each chat. */
+  'chats',
+  /** What was read, and what was written here, by its chat. */
+  'texts',
+  /** What has to leave this device, in the order it was written. */
+  'outgoing',
+  /** Files on their way up or down. */
+  'files',
+  /** What the client itself remembers: dates, numbers and choices. */
+  'notes',
+] as const;
+export type Table = (typeof TABLES)[number];
+
+/** Whatever JSON can say. */
+export type Json =
+  null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
+
+export type StoreRow = {
+  /** Its name within the table. */
+  key: string;
+  /** Rows are listed by their group, and within it by their order. */
+  group: string;
+  order: number;
+  value: Json;
+  bytes: Uint8Array | null;
+};
+/** `null` takes the row away. */
+export type StoreChange = { table: Table; key: string; row: Omit<StoreRow, 'key'> | null };
+
+export type Part = {
+  /** Only rows whose order is above or below. */
+  after?: number;
+  before?: number;
+  limit?: number;
+  /** From the highest order down; else from the lowest up. */
+  isNewestFirst?: boolean;
+};
+
+export type StoreErrorCode =
+  /** The device has no room left. Nothing of the transaction is stored. */
+  | 'full'
+  /** Closed here, by the system or by another version of the application. */
+  | 'closed'
+  /** Made by a newer version of the application. */
+  | 'too_new'
+  /** Anything else. Nothing of the transaction is stored. */
+  | 'failed';
+
+/** The message names the code alone: a store's own words may hold what was to be stored. */
+export class StoreError extends Error {
+  override readonly name = 'StoreError';
+  readonly code: StoreErrorCode;
+  constructor(code: StoreErrorCode) {
+    super(code);
+    this.code = code;
+  }
+}
+
+export interface DeviceStore {
+  /** False where everything is gone with the session. */
+  readonly lasts: boolean;
+  get(table: Table, key: string): Promise<StoreRow | null>;
+  list(table: Table, group: string, part?: Part): Promise<StoreRow[]>;
+  /**
+   * All of it or nothing, in one transaction. Once it is answered it also outlives a loss of power, as
+   * far as the system keeps its word.
+   */
+  write(changes: readonly StoreChange[]): Promise<void>;
+  /** Takes everything away: the person has signed out. The store is closed after it. */
+  erase(): Promise<void>;
+  close(): Promise<void>;
+}
+
+/** The layout of the rows. A store with a higher number is left alone. */
+export const STORE_VERSION = 1;
