@@ -1494,6 +1494,11 @@ export type ProtectedRoutes = {
     body: {
       people: readonly { account: Uuid; known: number; identity: Hash | null }[];
       handles: boolean;
+      /**
+       * Asks for what the log of keys says of these people. Only a core with `LogKeys` can use it, and one
+       * without them refuses a list that has a proof beside it: whoever does not ask gets none.
+       */
+      proofs?: boolean | undefined;
     };
     answer: { lists: readonly DeviceListAnswer[] };
   };

@@ -219,6 +219,7 @@ export const ProtectedIdentitiesBodySchema = named(
       .min(1)
       .max(PROTECTED_LIMITS.peoplePerRequest),
     handles: z.boolean(),
+    proofs: z.boolean().optional(),
   }),
 );
 export const ProtectedIdentitiesSchema = named(
