@@ -260,6 +260,8 @@ export const PROTECTED_ERRORS = [
   'change_refused',
   // A period of a group with people or roles that do not follow from those known here.
   'roster_differs',
+  /** A text of somebody who had said before it that they leave the group. Nothing is shown in its place. */
+  'has_left',
   /** The binding does not fit the chat, its people or its lists. */
   'binding_mismatch',
   /** The header inside a text does not fit where it was found. */
@@ -631,7 +633,8 @@ export type ChatBrief = {
   waitsFor: readonly { reason: HeldReason; account: Uuid | null }[];
   /**
    * `status` says which. In a group it holds texts up, as `change_needed`, only when a device has to go:
-   * one that only has to come in reads from then on.
+   * one that only has to come in reads from then on, and somebody who said `leave` goes with the next
+   * change, whenever that is taken.
    */
   isChangeNeeded: boolean;
   renewAt: UnixSeconds;

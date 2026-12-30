@@ -467,18 +467,35 @@ fn somebody_who_leaves_is_taken_out_by_whoever_writes_next() {
     let mut world = World::group(&GROUP);
     world.say(CAT, json!({ "t": "leave" })).unwrap();
     world.read(BEN);
+    // It is due, and holds up no text: else a word that nobody carries out would silence the group.
     let status = world.status(BEN);
-    assert_eq!(status.brief.state, ChatState::ChangeNeeded);
-    assert!(world.write(BEN, "too early").is_err());
+    assert_eq!(status.brief.state, ChatState::Active);
+    assert!(status.brief.is_change_needed);
+    world.write(BEN, "Cat is going").unwrap();
     let prepared = world.needed(BEN).unwrap();
     assert_eq!(prepared.removed, vec![world.device(CAT)]);
+    assert!(matches!(world.next(BEN).unwrap(), Item::Text { .. }));
     assert!(matches!(world.read(BEN), Item::Change { is_own: true, .. }));
     world.write(BEN, "without Cat").unwrap();
     assert_eq!(body(&world.read(ANN)), "without Cat");
     assert_eq!(world.role(ANN, CAT), None);
     // Cat's device has no key left.
     assert!(!matches!(world.next(CAT).unwrap(), Item::Out { .. }));
+    assert_eq!(body(&world.next(CAT).unwrap()), "Cat is going");
     assert!(matches!(world.next(CAT).unwrap(), Item::Out { .. }));
+    // What a server still hands it after that is passed, and leaves it out: it is not lost.
+    let item = world.next(CAT).unwrap();
+    assert!(
+        matches!(
+            item,
+            Item::Unreadable {
+                error: "not_a_member",
+                ..
+            }
+        ),
+        "{item:?}"
+    );
+    assert_eq!(world.status(CAT).brief.state, ChatState::Out);
     assert_eq!(world.status(CAT).brief.state, ChatState::Out);
 }
 
@@ -1619,4 +1636,42 @@ fn no_word_of_others_is_a_persons_yes() {
     // Nobody is invited, so the server gets the roster beside the start.
     let roster = Roster::read(&prepared.roster.unwrap().0).unwrap();
     assert_eq!(roster.0[&id(BEN).0].since, 1);
+}
+
+/// With a changed program somebody says so and stays in the room, where the server refuses to take them out.
+#[test]
+fn somebody_who_says_they_leave_and_stays_silences_nobody() {
+    let mut world = World::group(&GROUP);
+    world.write(CAT, "before").unwrap();
+    world.say(CAT, json!({ "t": "leave" })).unwrap();
+    // What she still writes after that word is shown to nobody.
+    world.write(CAT, "I am still here").unwrap();
+    for who in [ANN, BEN, DAN] {
+        let item = world.read(who);
+        let Item::Unreadable { error, from, .. } = item else {
+            panic!("{item:?}");
+        };
+        assert_eq!((error, from), ("has_left", Some(world.device(CAT))));
+    }
+    // Nor does her own program write any more, once the word has come back.
+    world.read(CAT);
+    assert_eq!(world.write(CAT, "and here"), Err(Error::Held));
+    for (who, words) in [(DAN, "one"), (ANN, "two"), (DAN, "three")] {
+        world.write(who, words).unwrap();
+        for reader in [ANN, BEN, DAN] {
+            assert_eq!(body(&world.read(reader)), words);
+            let status = world.status(reader);
+            assert_eq!(status.brief.state, ChatState::Active);
+            assert_eq!(status.needed.unwrap().remove, [world.device(CAT)]);
+        }
+        world.read(CAT);
+    }
+    // A device of hers that goes off her list is another matter: a thief may hold it.
+    let lost = world.device(CAT);
+    let (_, entry) = phone(id(CAT));
+    learn_new(&mut world.phones[ANN], id(CAT), &entry);
+    let status = world.status(ANN);
+    assert_eq!(status.brief.state, ChatState::ChangeNeeded);
+    assert_eq!(status.needed.unwrap().remove, [lost]);
+    assert_eq!(world.write(ANN, "to whom?"), Err(Error::Held));
 }

@@ -944,7 +944,7 @@ impl Core {
         let waits_for = self.waits_for(chat, needed.as_ref())?;
         let state = match chat.meta.state() {
             ChatState::Active if !waits_for.is_empty() => ChatState::Held,
-            ChatState::Active if Self::goes_first(chat, needed.as_ref()) => ChatState::ChangeNeeded,
+            ChatState::Active if self.goes_first(chat, needed.as_ref()) => ChatState::ChangeNeeded,
             state => state,
         };
         let brief = ChatBrief {
@@ -961,9 +961,20 @@ impl Core {
     }
 
     /// Whether a change has to come before the next text. In a group a device that only has to come in
-    /// holds nothing up: a package that nobody can use would silence everybody.
-    fn goes_first(chat: &Chat, needed: Option<&NeededChange>) -> bool {
-        needed.is_some_and(|due| chat.binding.kind != Kind::Group || !due.remove.is_empty())
+    /// holds nothing up: a package that nobody can use would silence everybody. Nor does the word of
+    /// somebody that they leave: whoever says so and stays in the room could never be taken out. It holds
+    /// for their true devices alone, those on the list this device knows.
+    fn goes_first(&self, chat: &Chat, needed: Option<&NeededChange>) -> bool {
+        let only_leaves = |one: &DeviceRef| {
+            let is_stopped = chat.meta.stopped.iter().any(|s| s.account == one.account);
+            let list = self.known.list(&one.account.0);
+            let is_listed = list.is_some_and(|list| list.device(&one.device.0).is_some());
+            let is_true = is_listed && !self.is_fraud(&one.account.0);
+            is_true && !is_stopped && chat.meta.leaving.contains(&one.account)
+        };
+        needed.is_some_and(|due| {
+            chat.binding.kind != Kind::Group || !due.remove.iter().all(only_leaves)
+        })
     }
 
     pub fn chat_status(&self, id: &Id, now: u64) -> Result<ChatStatus> {
@@ -1747,14 +1758,18 @@ impl Core {
             self.must_be_active()?;
         }
         let (brief, needed) = self.brief_and_needed(&id, input.time)?;
-        let goes_first = Self::goes_first(self.chat(&id)?, needed.as_ref());
+        let goes_first = self.goes_first(self.chat(&id)?, needed.as_ref());
         let own = self.own()?;
         let own_list = (own.number(), own.hash());
+        let own_account = own.account;
         let log = self.log_newest();
         let keys = self.device.keys.pair()?;
         let chat = self.chats.get_mut(&id).ok_or(Error::ChatNotOpen)?;
         let is_there = matches!(chat.meta.state, ChatState::Active | ChatState::Starting);
-        let can_send = is_there && !chat.meta.waits_for_yes;
+        // After the own `leave` nobody would be shown it. The word itself may be said again.
+        let has_left = chat.meta.leaving.contains(&Uid(own_account));
+        let can_send =
+            is_there && !chat.meta.waits_for_yes && (!has_left || meaning == Meaning::Leave);
         let is_held = brief
             .waits_for
             .iter()
@@ -2102,6 +2117,10 @@ impl Core {
                 0
             }
         };
+        // It has arrived, and does not count. What they wrote before that word does.
+        if chat.meta.leaving.contains(&from.account) {
+            return Err(Error::HasLeft);
+        }
         if let Some(state) = text.log {
             self.hear_state(NamedState {
                 state,

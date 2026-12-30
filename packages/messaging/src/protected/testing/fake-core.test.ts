@@ -953,6 +953,38 @@ describe('the core of tests', () => {
     ]);
   });
 
+  it('somebody who says they leave and stays silences nobody, and is shown no more', async () => {
+    const { ann, ben, cat, group } = await three();
+    const phone = { account: CAT, device: cat.core.device.device };
+    ann.keep((await ann.core.chats.started(group, NOW)).writes);
+    await ann.learn(CAT);
+    await ben.learn(CAT);
+    await cat.learn(BEN);
+    await cat.send(group, { t: 'leave' });
+    await cat.send(group, say('I am still here'));
+    const items = await ann.read(group);
+    expect(bodies(items)).toEqual(['leave']);
+    expect(items.at(-1)).toMatchObject({
+      type: 'unreadable',
+      error: 'has_left',
+      from: phone,
+    });
+    await cat.read(group);
+    await expect(cat.send(group, say('and here'))).rejects.toMatchObject({ code: 'held' });
+    // It stays due for as long as nobody can carry it out, and texts go on.
+    await ben.read(group);
+    for (const words of ['one', 'two']) {
+      expect(await ann.core.chats.status(group, NOW)).toMatchObject({
+        state: 'active',
+        isChangeNeeded: true,
+        needed: { remove: [phone], roster: [{ account: CAT, role: null }] },
+      });
+      await ann.send(group, say(words));
+      expect(bodies(await ben.read(group))).toEqual([words]);
+      await ann.read(group);
+    }
+  });
+
   it('whoever follows an owner who leaves takes a stopped account out with the change after', async () => {
     const { ann, ben, group, server } = await three();
     await ben.learn(CAT);
