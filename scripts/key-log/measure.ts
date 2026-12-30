@@ -10,6 +10,8 @@ import {
   there,
   world,
 } from '../../packages/key-log/src/server/testing/world.ts';
+import type { Shelf } from '../../packages/key-log/src/server/testing/world.ts';
+import type { LogStore } from '../../packages/key-log/src/server/journal.ts';
 import { runLog } from '../../packages/key-log/src/server/writer.ts';
 
 // Times and sizes of a log with many names, against the server of MESSAGING_TEST_SERVER:
@@ -17,6 +19,21 @@ import { runLog } from '../../packages/key-log/src/server/writer.ts';
 
 const NAMES = Number(argv[2] ?? 10_000);
 const databases = new Databases();
+let journalBytes = 0;
+
+/** Keeps the newest page alone, as only that one is read again. */
+function newestOf(shelf: Shelf): LogStore {
+  return {
+    put: async (key, page) => {
+      journalBytes += page.length;
+      shelf.pages.clear();
+      return shelf.put(key, page);
+    },
+    get: (key) => shelf.get(key),
+    first: () => shelf.first(),
+    remove: (key) => shelf.remove(key),
+  };
+}
 
 type Measured = { middle: number; slowest: number };
 async function time(rounds: number, work: (round: number) => Promise<unknown>): Promise<Measured> {
@@ -41,21 +58,47 @@ try {
   const keys = await keysOf(at);
   const delay = monitorEventLoopDelay({ resolution: 1 });
 
-  for (let number = 1; number <= NAMES; number += 1) {
-    at.app.set(accountName(number), listOf(String(number), 1));
-  }
+  // The names come one after the other and are not held here, so that what is measured is the log.
+  let taken = 0;
+  const filling = {
+    ...at,
+    store: newestOf(at.shelf),
+    source: {
+      pending: (most: number) =>
+        Promise.resolve(
+          Array.from({ length: Math.min(most, NAMES - taken) }, (_, index) => {
+            const number = taken + index + 1;
+            const [name, value] = [accountName(number), listOf(String(number), 1)];
+            return { name, value, mark: String(number) };
+          }),
+        ),
+      done: (logged: readonly string[]) => {
+        taken += logged.length;
+        return Promise.resolve();
+      },
+    },
+  };
   delay.enable();
   let from = performance.now();
-  let epochs = 0;
+  let [epochs, most, told] = [0, 0, 0];
+  let since = from;
   for (let end = 'more'; end !== 'quiet';) {
-    const run = await runLog(at);
+    const run = await runLog(filling);
     epochs += run.epochs;
     ({ end } = run);
+    const held = memoryUsage().rss / 1e6;
+    most = Math.max(most, held);
+    if (taken - told >= NAMES / 10) {
+      const seconds = (performance.now() - since) / 1000;
+      const each = ((seconds * 1000 * 500) / (taken - told)).toFixed(0);
+      say(`  up to ${taken}`, `${each} ms for an epoch of 500, ${Math.round(held)} MB`);
+      [told, since] = [taken, performance.now()];
+    }
   }
   delay.disable();
   say(`${NAMES} names, ${epochs} epochs`, `${((performance.now() - from) / 1000).toFixed(1)} s`);
   say('longest hold of the process, ms', Number((delay.max / 1e6).toFixed(1)));
-  say('memory of the process, MB', Math.round(memoryUsage().rss / 1e6));
+  say('most memory of the process, MB', Math.round(most));
 
   const some = (round: number): ReturnType<typeof accountName> =>
     accountName(1 + ((round * 7919) % NAMES));
@@ -122,10 +165,7 @@ try {
     'tables, KB',
     Object.fromEntries(rows.map((row) => [row.table, Math.round(Number(row.bytes) / 1000)])),
   );
-  say(
-    'journal outside, KB',
-    Math.round([...at.shelf.pages.values()].reduce((sum, page) => sum + page.length, 0) / 1000),
-  );
+  say('journal outside of the names, KB', Math.round(journalBytes / 1000));
 } finally {
   await databases.end();
 }
