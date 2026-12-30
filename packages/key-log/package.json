@@ -1,0 +1,23 @@
+{
+  "name": "@citizenrun/key-log",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A log of keys that is the same for everybody, on Postgres, for a server written for Node",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/server/index.d.ts",
+      "default": "./dist/server/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "build:wasm": "node ../../scripts/key-log/build-wasm.ts"
+  },
+  "devDependencies": {
+    "@types/pg": "catalog:",
+    "pg": "catalog:"
+  }
+}
