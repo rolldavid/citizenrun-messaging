@@ -1166,33 +1166,24 @@ fn a_request_stays_one_when_the_device_was_taken_out_and_in_again() {
     is_asked(&mut ben);
 }
 
+/// The other devices of Ben would take a start of his own for his yes.
 #[test]
-fn a_request_stays_one_through_a_period_of_the_own_device() {
+fn a_chat_that_waits_for_a_yes_begins_nothing() {
     let (mut ann, mut ben, _) = pair();
-    loses_a_change(&mut ben, 2);
-    let role = |account| RoleOf {
-        account,
-        role: Role::Member,
-    };
-    let (prepared, _) = ben
-        .core
-        .chat_start(StartInput {
-            chat: CHAT,
-            kind: Kind::Dm,
-            period: 2,
-            roster: vec![role(ANN), role(BEN)],
-            packages: vec![ann.package()],
-            previous_place: Some(2),
-            now: now(),
-        })
-        .unwrap();
-    ben.keep();
-    // Not even with the start.
-    assert_eq!(ben.seal(90, "from nobody").err(), Some(Error::Held));
-    ben.core.chat_started(&CHAT.0, now()).unwrap();
-    ben.keep();
+    // Neither where it stands, nor after a loss, nor once the device is out.
+    let refused = begin_again(&mut ben, &mut ann, 2, 1);
+    assert_eq!(refused.err(), Some(Error::Held));
     is_asked(&mut ben);
-    // For Ann, who began it all, the chat goes on.
+    loses_a_change(&mut ben, 2);
+    let refused = begin_again(&mut ben, &mut ann, 2, 2);
+    assert_eq!(refused.err(), Some(Error::Held));
+    ben = ben.again();
+    assert_eq!(ben.state(), ChatState::Broken);
+    // With the yes it goes, and Ann, who began it all, goes on.
+    ben.core.chat_accept(&CHAT.0, now()).unwrap();
+    let prepared = begin_again(&mut ben, &mut ann, 2, 2).unwrap();
+    ben = ben.again();
+    ben.seal(1, "hello").unwrap();
     let brief = join_again(&mut ann, &prepared, 2, 3).unwrap();
     assert_eq!(brief.state, ChatState::Active);
 }

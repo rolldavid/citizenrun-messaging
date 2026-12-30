@@ -305,22 +305,19 @@ describe('the core of tests', () => {
     const third = await begin(ann, ben, 3);
     await started(ann);
     expect(await third()).toBe('request');
-    // The own device begins anew: not even a text with the start goes.
-    expect(await loses(3)).toBe('broken');
-    const fourth = await begin(ben, ann, 4);
-    await expect(ben.send(CHAT, say('from nobody'))).rejects.toMatchObject({ code: 'held' });
-    expect(await started(ben)).toBe('request');
-    expect(await fourth()).toBe('active');
+    // The own device begins nothing: its other devices would take that for a yes.
+    await expect(begin(ben, ann, 4)).rejects.toMatchObject({ code: 'held' });
     await isAsked();
+    expect(await loses(3)).toBe('broken');
+    await expect(begin(ben, ann, 4)).rejects.toMatchObject({ code: 'held' });
 
     // The yes counts while the chat has to begin anew, and harms nothing when it is said again.
-    expect(await loses(4)).toBe('broken');
     for (const one of [ben, ben, ann]) await one.core.chats.acceptRequest(CHAT, NOW);
     expect((await ben.core.chats.status(CHAT, NOW)).state).toBe('broken');
-    const fifth = await begin(ben, ann, 5);
+    const fourth = await begin(ben, ann, 4);
     await ben.send(CHAT, say('with the start'));
     expect(await started(ben)).toBe('active');
-    expect(await fifth()).toBe('active');
+    expect(await fourth()).toBe('active');
     await ben.send(CHAT, say('and after it'));
   });
 
