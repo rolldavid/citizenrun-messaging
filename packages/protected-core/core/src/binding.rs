@@ -152,6 +152,31 @@ impl Roster {
             .map(|(account, _)| *account)
     }
 
+    /// What a person is shown of a group and says yes to: who is in it, as what, and since which change.
+    pub fn people_hash(&self, crypto: &Crypto) -> Result<Hash> {
+        let mut shown = self.clone();
+        for person in shown.0.values_mut() {
+            person.list = None;
+        }
+        crypto.hash(&shown.bytes())
+    }
+
+    /// Whether everybody in `after` has the number that a change from here gives: whoever is new or has
+    /// another role the next one, and all others the one they had. It decides who follows an owner.
+    pub fn numbers_follow(&self, after: &Self) -> bool {
+        let next = self.next_since();
+        let all = &mut after.0.iter();
+        all.all(|(account, person)| person.since == self.since_or(next, account, person.role))
+    }
+    /// The number of somebody whom a change from here gives this role.
+    pub fn since_with(&self, account: &Id, role: Role) -> u32 {
+        self.since_or(self.next_since(), account, role)
+    }
+    fn since_or(&self, next: u32, account: &Id, role: Role) -> u32 {
+        let same = self.0.get(account).filter(|old| old.role == role);
+        same.map_or(next, |old| old.since)
+    }
+
     /// The number a change gives to everybody whose role it changes.
     pub fn next_since(&self) -> u32 {
         let last = self.0.values().map(|p| p.since).max();
@@ -276,8 +301,9 @@ pub fn is_listed(devices: &[crate::lists::Listed], leaf: &Leaf) -> bool {
         .any(|d| d.class != Class::Recovery && d.device == leaf.name.device && d.key == leaf.key)
 }
 
-/// Everybody in the group belongs there. Answers with the people whose list is not known here yet: of
-/// them nothing is shown before it is.
+/// Everybody in the group belongs there. Answers with the people of whom no list is known here yet: of
+/// them nothing is shown before it is. Of whom one is known, it has to be the list the roster names:
+/// `ListOlder` until it is learned, and for good when somebody has put another device under that name.
 pub fn check_members(lists: &impl Lists, roster: &Roster, leaves: &[Leaf]) -> Result<BTreeSet<Id>> {
     if leaves.len() > GROUP_DEVICES {
         return Err(Error::TooManyDevices);
@@ -293,7 +319,7 @@ pub fn check_members(lists: &impl Lists, roster: &Roster, leaves: &[Leaf]) -> Re
             Ok(devices) => {
                 known.insert(*account, devices);
             }
-            Err(Error::ListOlder) => {
+            Err(Error::ListOlder) if lists.list(account).is_none() => {
                 unchecked.insert(*account);
             }
             Err(other) => return Err(other),
@@ -414,21 +440,13 @@ pub fn check_change(lists: &impl Lists, change: &Change<'_>) -> Result<()> {
             stopped: &[],
         },
     )?;
+    if !before.numbers_follow(after) {
+        return refused;
+    }
     for (account, person) in &after.0 {
         let Some(old) = before.0.get(account) else {
-            if person.since != before.next_since() {
-                return refused;
-            }
             continue;
         };
-        let since = if old.role == person.role {
-            old.since
-        } else {
-            before.next_since()
-        };
-        if person.since != since {
-            return refused;
-        }
         match (old.list, person.list) {
             (Some((identity, number)), Some((now, next))) if identity == now => {
                 if next < number {

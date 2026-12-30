@@ -44,6 +44,7 @@ fn chat() -> (Core, Core, Core, PreparedStart) {
     let role = |account| RoleOf {
         account: Uid(id_of([account; 16])),
         role: Role::Member,
+        since: None,
     };
     let start = StartInput {
         chat: CHAT,
@@ -311,4 +312,40 @@ fn whoever_comes_in_without_being_asked_is_refused() {
         assert_eq!(chat.members().unwrap().len(), 2);
         assert_eq!(chat.group().unwrap().epoch().as_u64(), 1);
     }
+}
+
+/// A package that lacks what every one of our chats demands: whoever takes it into a change loses the whole
+/// change. The check of a server refuses it, which is the same function.
+#[test]
+fn a_package_that_could_bring_nobody_in_is_refused_at_once() {
+    let (cat, _) = device(3);
+    let keys = cat.device.keys.pair().unwrap();
+    let ours = [ExtensionType::Unknown(EXTENSION), ExtensionType::LastResort];
+    let proposals = [ProposalType::Custom(ROSTER_CHANGE)];
+    let basic = [CredentialType::Basic];
+    let read = |extensions: &[ExtensionType], proposals: &[ProposalType]| {
+        let able = Capabilities::new(
+            None,
+            Some(&[SUITE]),
+            Some(extensions),
+            Some(proposals),
+            Some(&basic),
+        );
+        let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(able)
+            .key_package_lifetime(Lifetime::init(now() - 60, now() + 80 * DAY))
+            .build(
+                SUITE,
+                &cat.packages,
+                &keys.signer(cat.packages.crypto()),
+                cat.credential(),
+            )
+            .unwrap();
+        let bytes = MlsMessageOut::from(bundle.key_package().clone());
+        let bytes = bytes.tls_serialize_detached().unwrap();
+        read_package(&cat.crypto, &bytes, now()).err()
+    };
+    assert_eq!(read(&ours, &proposals), None);
+    assert_eq!(read(&ours[1..], &proposals), Some(Error::Malformed));
+    assert_eq!(read(&ours, &[]), Some(Error::Malformed));
 }

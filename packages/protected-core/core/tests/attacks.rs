@@ -35,6 +35,7 @@ fn begin_again(
     let role = |account| RoleOf {
         account,
         role: Role::Member,
+        since: None,
     };
     let (prepared, _) = by.core.chat_start(StartInput {
         chat: CHAT,
@@ -334,7 +335,11 @@ fn a_new_period_changes_neither_the_kind_nor_the_people_of_a_chat_of_two() {
     let mut eve = Phone::new(Uid(id_of([0xee; 16])));
     let mut ann = ann.again();
     ann.learn(&eve);
-    let role = |account, role| RoleOf { account, role };
+    let role = |account, role| RoleOf {
+        account,
+        role,
+        since: None,
+    };
     let start = |kind, roster: Vec<RoleOf>, package| StartInput {
         chat: CHAT,
         kind,
@@ -1266,6 +1271,7 @@ fn a_request_stays_one_when_the_device_was_taken_out_and_in_again() {
         place: 0,
         epoch: 0,
         invitation: change.invitation,
+        unusable: vec![],
     };
     join_again(&mut ben, &prepared, 1, 2).unwrap();
     is_asked(&mut ben);

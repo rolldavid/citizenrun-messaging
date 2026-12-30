@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type {
   DevicePackage,
@@ -9,6 +10,7 @@ import type {
   OpenedText,
   ProtectedContent,
   ProtectedCore,
+  Role,
   StateWrite,
   Uuid,
 } from '../types.ts';
@@ -21,6 +23,8 @@ import {
   fakeLogProof,
   fakeLogState,
   fittingDevices,
+  heirIn,
+  nextSince,
   readFake,
 } from './fake-core.ts';
 
@@ -280,6 +284,33 @@ async function three() {
   }
   return { server, ann, ben, cat, group };
 }
+
+it('names the one who follows an owner as the core and the server do', () => {
+  type Placed = { account: Uuid; role: Role; since: number };
+  type Cases = {
+    numbers: {
+      title: string;
+      before: Placed[];
+      change: { account: Uuid; role: Role | null }[];
+      after: Placed[];
+    }[];
+    heirs: { title: string; roster: Placed[]; gone: Uuid[]; heir: Uuid | null }[];
+  };
+  const at = new URL('../../../../protected-core/check/heirs.json', import.meta.url);
+  const cases = JSON.parse(readFileSync(at, 'utf8')) as Cases;
+  for (const { title, roster, gone, heir } of cases.heirs) {
+    expect(heirIn(roster, gone), title).toBe(heir);
+  }
+  for (const { title, before, change, after } of cases.numbers) {
+    const next = nextSince(before);
+    for (const { account, role, since } of after) {
+      const same = before.find((person) => person.account === account && person.role === role);
+      expect(same?.since ?? next, title).toBe(since);
+      const isNamed = change.some((one) => one.account === account);
+      expect(same !== undefined || isNamed, title).toBe(true);
+    }
+  }
+});
 
 it('names of the missing devices those that fit, one of each person first', () => {
   const of = (account: Uuid, device: string) => ({
@@ -633,7 +664,9 @@ describe('the core of tests', () => {
     await ben.send(CHAT, say('before'));
     await ann.read(CHAT);
     // Only a device that cannot follow has something to take as it is.
-    await expect(ben.core.chats.askAgain(CHAT, NOW, true)).rejects.toMatchObject({ code: 'held' });
+    await expect(ben.core.chats.askAgain(CHAT, NOW, fakeHash('people'))).rejects.toMatchObject({
+      code: 'held',
+    });
     await ben.core.chats.skip(CHAT, 2, true, NOW);
     expect((await ben.core.chats.status(CHAT, NOW)).state).toBe('broken');
     const { package: again } = await ben.core.chats.askAgain(CHAT, NOW);
@@ -729,15 +762,107 @@ describe('the core of tests', () => {
 
   it('in a group a text of somebody whose list is not here yet waits for that list', async () => {
     const { ben, cat, group } = await three();
+    // And nothing goes out to somebody nobody here has heard of.
     expect(await ben.core.chats.status(group, NOW)).toMatchObject({
-      state: 'active',
+      state: 'held',
+      waitsFor: [{ reason: 'lists_missing', account: CAT }],
       unchecked: [CAT],
       needed: null,
     });
+    await expect(ben.send(group, say('who is that?'))).rejects.toMatchObject({ code: 'held' });
+    await cat.learn(BEN);
     await cat.send(group, say('hello all'));
     await expect(ben.read(group)).rejects.toMatchObject({ code: 'list_older' });
     await ben.learn(CAT);
-    expect(bodies(await ben.read(group))).toEqual(['hello all']);
+    const items = await ben.read(group);
+    expect(bodies(items)).toEqual(['hello all']);
+    expect(items).toMatchObject([{ isFormer: false }]);
+    expect((await ben.core.chats.status(group, NOW)).state).toBe('active');
+  });
+
+  it('takes no period of a group whose people do not follow, unless the person says yes to them', async () => {
+    const { ann, ben, group } = await three();
+    await ann.learn(CAT);
+    const begin = async (roles: readonly Role[], period: number) => {
+      const [one] = (await ben.core.packages.make(1, false, NOW)).packages;
+      const accounts = [ANN, BEN, CAT];
+      await ann.core.chats.forget(group);
+      const { prepared } = await ann.core.chats.start({
+        chat: group,
+        kind: 'group',
+        period,
+        roster: roles.map((role, at) => ({ account: accounts[at] ?? CAT, role, since: 1 })),
+        packages: [{ ...ben.core.device, package: one?.package ?? new Uint8Array() }],
+        previousPlace: period,
+        now: NOW,
+      });
+      const expected = { chat: group, kind: 'group', period, people: null } as const;
+      const cut = cutFor(prepared.invitation, ben);
+      return () => ben.core.chats.join({ ...cut, place: period + 1, expected, now: NOW });
+    };
+    const taken = await begin(['owner', 'admin', 'member'], 2);
+    await expect(taken()).rejects.toMatchObject({ code: 'roster_differs' });
+    const { offered } = await ben.core.chats.status(group, NOW);
+    expect(offered).toMatchObject({
+      period: 2,
+      by: ANN,
+      changes: [{ account: BEN, role: 'admin' }],
+      isBehind: false,
+    });
+    const hash = offered?.hash ?? '';
+    await expect(ben.core.chats.askAgain(group, NOW, hash)).rejects.toMatchObject({ code: 'held' });
+    ben.keep((await ben.core.chats.skip(group, 3, true, NOW)).writes);
+    ben.keep((await ben.core.chats.askAgain(group, NOW, hash)).writes);
+    // Another one comes instead: the yes was not for that.
+    const other = await begin(['member', 'owner', 'member'], 3);
+    await expect(other()).rejects.toMatchObject({ code: 'roster_differs' });
+    const { status } = await taken();
+    expect(status.period).toBe(2);
+    expect((await ben.core.chats.status(group, NOW)).offered).toBeNull();
+  });
+
+  it('leaves a package out that brings nobody in, and names it', async () => {
+    const { ann, ben, cat, group } = await three();
+    await ben.learn(CAT);
+    ann.keep((await ann.core.chats.started(group, NOW)).writes);
+    const packageOf = async (one: Device, now: number) => {
+      const made = await one.core.packages.make(1, false, now);
+      return { ...one.core.device, package: made.packages[0]?.package ?? new Uint8Array() };
+    };
+    const bad = await packageOf(cat, NOW - 100 * 86_400);
+    const again = [ben.core.device, cat.core.device].map(({ account, device: id }) => ({
+      account,
+      device: id,
+    }));
+    const change = { chat: group, roster: [], now: NOW };
+    await expect(
+      ann.core.chats.change({ ...change, add: [bad], remove: again.slice(1) }),
+    ).rejects.toMatchObject({ code: 'clock_wrong' });
+    const good = await packageOf(ben, NOW);
+    const { prepared } = await ann.core.chats.change({
+      ...change,
+      add: [bad, good],
+      remove: again,
+    });
+    expect(prepared.unusable).toEqual([{ ...again[1], error: 'clock_wrong' }]);
+    expect(prepared.removed).toEqual(again.slice(0, 1));
+    expect(prepared.invitation?.devices.map(({ account }) => account)).toEqual([BEN]);
+  });
+
+  it('gives the roster beside a change of roles, and only there', async () => {
+    const { ann, group } = await three();
+    ann.keep((await ann.core.chats.started(group, NOW)).writes);
+    const change = { chat: group, add: [], remove: [], now: NOW };
+    const renewal = await ann.core.chats.change({ ...change, roster: [] });
+    expect(renewal.prepared).toMatchObject({ roster: null, isRenewal: true });
+    ann.keep((await ann.core.chats.dropped(group)).writes);
+    const roles = [BEN, CAT].map((account) => ({ account, role: 'admin' as const }));
+    const { prepared } = await ann.core.chats.change({ ...change, roster: roles });
+    expect(readFake(prepared.roster ?? new Uint8Array()).people).toMatchObject([
+      { account: ANN, role: 'owner', since: 1 },
+      { account: BEN, role: 'admin', since: 2 },
+      { account: CAT, role: 'admin', since: 2 },
+    ]);
   });
 
   it('whoever follows an owner who leaves takes a stopped account out with the change after', async () => {

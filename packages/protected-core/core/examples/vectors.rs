@@ -4,6 +4,7 @@
 use openmls::prelude::tls_codec::Serialize;
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
+use protected_core::binding::{EXTENSION, ROSTER_CHANGE};
 use protected_core::crypto::Crypto;
 use protected_core::limits::{PACKAGE_BEGINS_BEFORE, PACKAGE_LASTS};
 use protected_core::lists::{Action, Class, Entry, List};
@@ -69,11 +70,27 @@ fn main() {
         session: c.id().unwrap(),
     };
     // Whoever reads them says what time it is, so they never run out. The second lasts a second too long, and
-    // the third begins an hour before its maker's clock, as the core once made them.
+    // the third begins an hour before its maker's clock, as the core once made them. The last does not say
+    // that it can do what our groups demand.
     let (begins, ends) = (TIME - PACKAGE_BEGINS_BEFORE, TIME + PACKAGE_LASTS);
-    let times = [(begins, ends), (begins, ends + 1), (TIME - 3_600, ends)];
-    let [package, long, earlier] = times.map(|(begins, ends)| {
+    let basic = [CredentialType::Basic];
+    let able = Capabilities::new(
+        None,
+        Some(&[SUITE]),
+        Some(&[ExtensionType::Unknown(EXTENSION), ExtensionType::LastResort]),
+        Some(&[ProposalType::Custom(ROSTER_CHANGE)]),
+        Some(&basic),
+    );
+    let bare = Capabilities::new(None, Some(&[SUITE]), None, None, Some(&basic));
+    let kinds = [
+        (begins, ends, able.clone()),
+        (begins, ends + 1, able.clone()),
+        (TIME - 3_600, ends, able),
+        (begins, ends, bare),
+    ];
+    let [package, long, earlier, bare] = kinds.map(|(begins, ends, able)| {
         let package = KeyPackage::builder()
+            .leaf_node_capabilities(able)
             .key_package_lifetime(Lifetime::init(begins, ends))
             .build(
                 SUITE,
@@ -113,6 +130,7 @@ fn main() {
             "package": hex(&package),
             "longPackage": hex(&long),
             "earlierPackage": hex(&earlier),
+            "barePackage": hex(&bare),
         }))
         .unwrap()
     );

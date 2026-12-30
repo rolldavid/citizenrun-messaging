@@ -140,6 +140,7 @@ fn person(who: usize) -> Person {
         roster: vec![RoleOf {
             account,
             role: Role::Owner,
+            since: None,
         }],
         packages: Vec::new(),
         previous_place: None,
@@ -303,6 +304,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
         } else {
             Role::Member
         },
+        since: None,
     };
     let mut start = StartInput {
         chat: CHAT,

@@ -42,7 +42,11 @@ fn first(account: Uid) -> (Core, Vec<Raw>) {
         chat: OWN,
         kind: Kind::Own,
         period: 1,
-        roster: vec![RoleOf { account, role }],
+        roster: vec![RoleOf {
+            account,
+            role,
+            since: None,
+        }],
         packages: Vec::new(),
         previous_place: None,
         now: now(),

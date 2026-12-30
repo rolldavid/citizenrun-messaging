@@ -71,6 +71,7 @@ fn main() {
     let role = |account| RoleOf {
         account,
         role: Role::Member,
+        since: None,
     };
     let start = StartInput {
         chat: CHAT,
