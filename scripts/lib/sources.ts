@@ -24,9 +24,9 @@ export const SOURCES: readonly string[] = [
   ...at('packages/db/src', 'message-body room-body'),
   ...at(
     'packages/db/src/rooms',
-    'enter events groups held inbox intents leave live readers rooms.int.test send shown state subjects',
+    'attachments enter events groups held inbox intents leave live readers review.int.test rooms.int.test sanctions send shown state subjects',
   ),
-  ...at('packages/db/src/schema', 'messages rooms'),
+  ...at('packages/db/src/schema', 'messages rooms social'),
   ...at('packages/db/src/sql', 'visibility'),
   ...at('apps/api/src/services/limits', 'first-contacts'),
   ...at(
@@ -38,5 +38,8 @@ export const SOURCES: readonly string[] = [
     'crowd.test gate gate.test member pace reads reads.int.test together together.test',
   ),
   ...at('apps/api/src/routes/messages', 'send-message.int.test start-conversation.int.test'),
-  ...at('apps/api/src/routes/rooms', 'groups.int.test messages.int.test'),
+  ...at(
+    'apps/api/src/routes/rooms',
+    'create-attachment-links.int.test groups.int.test messages.int.test',
+  ),
 ];

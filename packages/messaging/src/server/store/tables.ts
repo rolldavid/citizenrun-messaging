@@ -26,6 +26,22 @@ export const users = pgTable('users', {
   dmPolicy: text('dm_policy').notNull(),
 });
 
+/**
+ * Of the application's own table of uploads what the store reads: whose it is, what it was made for,
+ * and whether its object is still there. An upload that goes leaves the attachment without one.
+ */
+export const uploads = pgTable('uploads', {
+  id: uuid('id').primaryKey(),
+  userId: uuid('user_id').notNull(),
+  key: text('key').notNull(),
+  kind: text('kind').notNull(),
+  purpose: text('purpose').notNull(),
+  platform: text('platform').notNull(),
+  contentType: text('content_type').notNull(),
+  maxBytes: bigint('max_bytes', { mode: 'number' }).notNull(),
+  objectDeletedAt: timestamp('object_deleted_at', { withTimezone: true, mode: 'date' }),
+});
+
 export type UsersTable = typeof users | BuildAliasTable<typeof users, string>;
 
 /** A discussion or a group. `last_*` describe the newest message that is sent and not removed. */
@@ -284,9 +300,12 @@ export const chatAttachments = pgTable(
 
 export type RoomMessagesTable = typeof roomMessages | BuildAliasTable<typeof roomMessages, string>;
 
-/** Every table of the store. Of `users` it only reads. */
+/** The tables that are the application's own: the store only reads them. */
+export const READ_TABLES = [users, uploads] as const;
+
+/** Every table a statement of the store names. */
 export const STORE_TABLES = [
-  users,
+  ...READ_TABLES,
   rooms,
   roomSeats,
   roomMembers,

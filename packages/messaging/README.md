@@ -22,7 +22,7 @@ The first three load no other package. An entry never loads more than it says, s
 
 ## The store
 
-The application makes the tables, in migrations of its own, and opens every connection and transaction. The store says what it relies on: a server calls `requireDatabase(db)` when it starts, and stops when a column, a default or a unique key is not there, before anybody sends a message.
+The application makes the tables, in migrations of its own, and opens every connection and transaction. The store says what it relies on: a server calls `requireDatabase(db)` when it starts, and stops when a column, a default or a unique key is not there, before anybody sends a message. Two tables stay the application's own, `users` and `uploads`: the store reads a few of their columns and never writes them.
 
 What it needs of the application is passed in once, as a `Host`: who may see whom, whether sending is open, what is known about the public records, how other servers and the notifications are told. Every part of it works in the transaction it is given.
 
@@ -36,7 +36,7 @@ Two rows of a room are held to the end of a transaction, always in this order:
 1. the room (`lockRoom`), by every message, removal, sanction and closing;
 2. its seats, by everything that changes who is in it. Seats of several rooms are taken in the order of their ids.
 
-A change of a group holds both (`lockGroup`). Whatever was read before a lock is read again under it. A conversation of two people has one row, held from the first look at it to the end. A server sets `lock_timeout` for each request and takes its turn with `./server/rules` first, so that a crowd at one room holds up no other.
+A change of a group and a sanction hold both (`lockGroup`). Whatever was read before a lock is read again under it. A conversation of two people has one row, held from the first look at it to the end. A server sets `lock_timeout` for each request and takes its turn with `./server/rules` first, so that a crowd at one room holds up no other.
 
 Only `text.ts` and `direct-text.ts` read or write what people wrote: the text of messages, previews, and the names of groups, invitations and files.
 

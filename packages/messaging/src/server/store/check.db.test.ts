@@ -36,6 +36,7 @@ describe('a database', () => {
     expect(
       await after(`alter table rooms add column mood text, add column tone text not null default '';
                    alter table users add column handle text not null;
+                   alter table uploads add column bytes bigint not null;
                    create index on room_members (joined_at);
                    create table other (id int)`),
     ).toEqual([]);
@@ -45,7 +46,7 @@ describe('a database', () => {
     const refused = await requireDatabase(empty()).catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(DatabaseShapeError);
     const { problems, message } = refused as DatabaseShapeError;
-    expect(problems).toHaveLength(12);
+    expect(problems).toHaveLength(13);
     expect(problems).toContain('room_messages is not there');
     expect(message).toContain('room_seats is not there');
   });
@@ -69,6 +70,7 @@ describe('a database', () => {
       'alter table room_sanctions add column place text not null',
       ['room_sanctions.place must be given a value and is not known here'],
     ],
+    ['alter table uploads drop column platform', ['uploads.platform is not there']],
     ['alter table room_messages rename to room_words', ['room_messages is not there']],
   ])('%s', async (change, problems) => {
     expect(await after(change)).toEqual(problems);

@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm';
 import { getTableConfig } from 'drizzle-orm/pg-core';
 import type { PrimaryKey } from 'drizzle-orm/pg-core';
 import type { Db, Tx } from './database.ts';
-import { STORE_TABLES, users } from './tables.ts';
+import { READ_TABLES, STORE_TABLES } from './tables.ts';
 
 // Whether a database has what the statements of the store rely on. A server asks once, when it starts,
 // so that a column that is not there stops it then and not in the middle of a send. The unique keys
@@ -11,7 +11,7 @@ import { STORE_TABLES, users } from './tables.ts';
 
 type Column = { name: string; type: string; required: boolean; filled: boolean };
 type Key = { columns: string; partial: boolean };
-type Shape = { name: string; columns: Column[]; keys: Key[] };
+type Shape = { name: string; written: boolean; columns: Column[]; keys: Key[] };
 
 const nameOf = (column: unknown): string => (column as { name: string }).name;
 
@@ -26,6 +26,7 @@ function shapes(): Shape[] {
     const primary = config.columns.filter((column) => column.primary);
     return {
       name: config.name,
+      written: !READ_TABLES.some((read) => read === table),
       columns: config.columns.map((column) => ({
         name: column.name,
         type: column.getSQLType(),
@@ -69,7 +70,7 @@ function problemsOf(shape: Shape, found: Found | undefined): string[] {
       problems.push(`${name}.${column} has no default`);
     }
   }
-  if (name !== getTableConfig(users).name) {
+  if (shape.written) {
     const known = new Set(shape.columns.map((column) => column.name));
     for (const column of found.columns) {
       if (column.required && !column.filled && !known.has(column.name)) {

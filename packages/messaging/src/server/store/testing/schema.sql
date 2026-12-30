@@ -2,7 +2,17 @@
 -- rules and indexes, and small stand-ins for the tables that are the application's alone.
 
 create table users (id uuid primary key, status text not null default 'active', dm_policy text not null default 'everyone');
-create table uploads (id uuid primary key);
+create table uploads (
+  id uuid primary key,
+  user_id uuid not null references users (id) on delete cascade,
+  key text not null unique,
+  kind text not null,
+  purpose text not null default 'chat',
+  platform text not null default 'web',
+  content_type text not null,
+  max_bytes bigint not null default 100,
+  object_deleted_at timestamptz
+);
 create table blocks (
   blocker_id uuid not null references users (id) on delete cascade,
   blocked_id uuid not null references users (id) on delete cascade,

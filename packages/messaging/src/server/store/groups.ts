@@ -15,7 +15,7 @@ import type { Db, Tx } from './database.ts';
 import type { Host } from './host.ts';
 import { roomLive } from './live.ts';
 import { lockRoom } from './send.ts';
-import { isoInstant } from './sql.ts';
+import { isoInstant, timestamptz as at } from './sql.ts';
 import { users } from './tables.ts';
 import { insertGroupRoom, insertInvitation, renameGroupRoom } from './text.ts';
 import { visibility } from './visible.ts';
@@ -27,10 +27,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const u = alias(users, 'u');
 
 export type GroupRole = 'owner' | 'admin' | 'member';
-
-function at(date: Date): SQL {
-  return sql`${date.toISOString()}::timestamptz`;
-}
 
 /**
  * SQL: when a person declined, always after the invitation was made: one that never reached them is

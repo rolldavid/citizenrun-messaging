@@ -18,7 +18,12 @@ import { roomExit } from '../leave.ts';
 import type { LeaveOutcome } from '../leave.ts';
 import { roomLive } from '../live.ts';
 import { lockRoom, roomWrites } from '../send.ts';
-import { findSentRoomMessage, insertRoomMessage } from '../text.ts';
+import {
+  findSentRoomMessage,
+  insertAttachment,
+  insertRoomMessage,
+  insertWaitingRoomMessage,
+} from '../text.ts';
 
 // A small application around the store: people, blocks, records that lead to one another, a switch.
 
@@ -279,4 +284,65 @@ export async function say(db: Db, roomId: string, userId: string, body: string):
     throw new Error(`The message was not sent: ${sent.outcome}`);
   }
   return sent.id;
+}
+
+/** A file of a person that waits in the store, as a server notes it before it gives out a ticket. */
+export async function upload(db: Db, userId: string): Promise<{ id: string; key: string }> {
+  const file = { id: newId(), key: `incoming/${randomUUID()}` };
+  await db.execute(
+    sql`insert into uploads (id, user_id, key, kind, content_type)
+        values (${file.id}::uuid, ${userId}::uuid, ${file.key}, 'file', 'application/pdf')`,
+  );
+  return file;
+}
+
+export type Attached = { id: string; upload: { id: string; key: string }; keys: string[] };
+
+/** Gives a stored message a file that waits to be looked at. */
+export async function attach(
+  db: Db,
+  userId: string,
+  message: { roomMessageId: string } | { messageId: string },
+): Promise<Attached> {
+  const file = await upload(db, userId);
+  const id = newId();
+  const keys = { object: `chats/${randomUUID()}`, thumb: `chats/${randomUUID()}`, poster: null };
+  await db.transaction((tx) =>
+    insertAttachment(tx, {
+      id,
+      message,
+      uploadId: file.id,
+      kind: 'file',
+      keys,
+      name: 'Notes.pdf',
+      contentType: 'application/pdf',
+      sizeBytes: 40,
+      now: NOW,
+    }),
+  );
+  return { id, upload: file, keys: [keys.object, keys.thumb] };
+}
+
+/** A message that waits until its file has been looked at. */
+export async function sayWaiting(
+  db: Db,
+  input: { roomId: string; userId: string; now?: Date },
+): Promise<{ messageId: string } & Attached> {
+  const { roomId, userId, now = NOW } = input;
+  const messageId = newId();
+  await db.transaction(async (tx) => {
+    const facts = await roomWrites(host).readWriteFacts(tx, { roomId, userId, now });
+    await insertWaitingRoomMessage(tx, {
+      id: messageId,
+      roomId,
+      senderId: userId,
+      epoch: facts?.epoch ?? 0,
+      sendKey: randomUUID(),
+      body: null,
+      replyToId: null,
+      shared: null,
+      now,
+    });
+  });
+  return { messageId, ...(await attach(db, userId, { roomMessageId: messageId })) };
 }
