@@ -1,3 +1,4 @@
+import type { Role, StoppedAccount } from '../types.ts';
 import {
   PROTECTED_LIMITS,
   ProtectedError,
@@ -11,22 +12,22 @@ import {
   type DeviceState,
   type Envelope,
   type HeldReason,
+  type Invitation,
   type JoinInput,
   type LearnedList,
   type LinkRequestView,
   type ListAction,
   type ListEntryView,
-  type Invitation,
-  type ListedDevice,
   type ListView,
+  type ListedDevice,
   type LogName,
   type LogProof,
   type LogState,
   type LogValue,
   type Moved,
   type NeededChange,
-  type OpenInput,
   type OpenCore,
+  type OpenInput,
   type Opened,
   type OpenedChange,
   type OpenedText,
@@ -204,6 +205,7 @@ type StoredChat = {
   leaving: Uuid[];
   /** Listed devices without a package. */
   absent: string[];
+  stopped: StoppedAccount[];
   renewAt: number;
 };
 type StoredContact = {
@@ -519,10 +521,51 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       ({ device }) => !chat.absent.includes(keyOf({ account: of, device })),
     );
 
-  const needed = (chat: StoredChat, now: number): NeededChange | null => {
+  /** Who follows when no owner is left. The real core knows who has been in a role longest. */
+  const heirOf = (chat: StoredChat, gone: readonly Uuid[]): Uuid | null => {
+    const left = chat.binding.roster.filter((person) => !gone.includes(person.account));
+    if (chat.binding.kind !== 'group' || left.some(({ role }) => role === 'owner')) return null;
+    const first = (role: Role) => left.find((person) => person.role === role)?.account;
+    return first('admin') ?? first('member') ?? null;
+  };
+  const closedIn = (chat: StoredChat): Uuid[] =>
+    chat.stopped.filter((one) => one.isClosed).map((one) => one.account);
+
+  /** What this device changes before it writes, and who waits for an owner or admin. */
+  const due = (chat: StoredChat, now: number) => {
     const wanted = new Set<string>();
     const add: DeviceRef[] = [];
+    const roster: { account: Uuid; role: Role | null }[] = [];
+    const waitsForLead: Uuid[] = [];
+    const gone = [...chat.leaving, ...closedIn(chat)];
+    const ownRole = roleIn(chat, account);
+    const follows = heirOf(chat, gone) === account;
+    const heir = heirOf(chat, chat.leaving) ?? (follows ? account : null);
+    if (heir !== null) roster.push({ account: heir, role: 'owner' });
     for (const person of chat.binding.roster) {
+      const isLeaving = chat.leaving.includes(person.account);
+      const isStopped = chat.stopped.some((one) => one.account === person.account);
+      const isKept =
+        person.role === 'owner' &&
+        !gone.includes(person.account) &&
+        heirOf(chat, [...gone, person.account]) !== null;
+      if (
+        chat.binding.kind === 'group' &&
+        person.account !== account &&
+        (isLeaving || isStopped) &&
+        !isKept
+      ) {
+        const leads = person.role === 'owner' || person.role === 'admin';
+        if (isLeaving || follows || ownRole === 'owner' || (ownRole === 'admin' && !leads)) {
+          roster.push({ account: person.account, role: null });
+        } else {
+          waitsForLead.push(person.account);
+          for (const member of chat.members.filter((one) => one.account === person.account)) {
+            wanted.add(keyOf(member));
+          }
+        }
+        continue;
+      }
       const list = listFor(person.account, now);
       if (list === null) {
         // Nothing is known of this person yet: nobody is taken out for that.
@@ -545,8 +588,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const remove = chat.members
       .filter((member) => !wanted.has(keyOf(member)))
       .map((member) => ({ account: member.account, device: member.device }));
-    return add.length + remove.length === 0 ? null : { add, remove };
+    const isAny = add.length + remove.length + roster.length > 0;
+    return { needed: isAny ? { add, remove, roster } : null, waitsForLead };
   };
+  const needed = (chat: StoredChat, now: number): NeededChange | null => due(chat, now).needed;
 
   /** The people with the lists they have now. Null when nothing is new. */
   const refreshed = (
@@ -563,7 +608,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   const wholeOf = (chatId: Uuid, now: number): ChatStatus => {
     const chat = chatOf(chatId);
     const waitsFor = waits(chat, now);
-    const change = needed(chat, now);
+    const { needed: change, waitsForLead } = due(chat, now);
     const state: ChatStatus['state'] =
       chat.state !== 'active'
         ? chat.state
@@ -584,6 +629,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       devices: chat.members,
       needed: change,
       absent: chat.absent.map(refOf),
+      waitsForLead,
       renewAt: chat.renewAt,
       unchecked: chat.binding.kind === 'group' ? unlisted(chat, now) : [],
       hasWebDevice: chat.members.some((member) => member.deviceClass === 'web'),
@@ -616,11 +662,21 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const accounts = new Set(people.map((person) => person.account));
     const before = new Map(chat.binding.roster.map((person) => [person.account, person.role]));
     const role = before.get(change.by.account);
-    const isLed = role === 'owner' || role === 'admin';
+    const isLed =
+      role === 'owner' ||
+      role === 'admin' ||
+      heirOf(chat, [...chat.leaving, ...closedIn(chat)]) === change.by.account;
+    const heir = heirOf(chat, chat.leaving);
+    const isTaken = people.some(
+      (person) => person.account === change.by.account && person.role === 'owner',
+    );
+    // Whoever has not heard that the owner's account is closed asks the server first.
+    if (isTaken && !isLed && heir !== change.by.account) return refuse('list_older');
     const isNewPeople =
       people.some((person) => {
         const old = before.get(person.account);
-        return old !== person.role && !(old === 'invited' && person.role === 'member');
+        const follows = person.role === 'owner' && person.account === heir;
+        return old !== person.role && !follows && !(old === 'invited' && person.role === 'member');
       }) || [...before.keys()].some((of) => !accounts.has(of) && !chat.leaving.includes(of));
     if (
       change.added.some((member) => !accounts.has(member.account)) ||
@@ -1245,6 +1301,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             pending: null,
             leaving: [],
             absent: [],
+            stopped: [],
             renewAt: start.now + PROTECTED_LIMITS.renewAfterSeconds,
           };
           const added = readPackages(start.packages, start.now);
@@ -1330,9 +1387,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             refreshed(chat, change.now, roster),
           );
         }),
-      absent: (of, devices, now) =>
+      absent: (of, devices, now, stopped) =>
         call(() => {
           chatOf(of).absent = devices.map(keyOf);
+          if (stopped !== undefined) chatOf(of).stopped = [...stopped];
           return { writes: [chatRecord(of)], status: briefOf(of, now) };
         }),
       dropped: (chat) =>
@@ -1731,6 +1789,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       pending: null,
       leaving: [],
       absent: [],
+      stopped: [],
       renewAt: join.now + (isFirst ? 0 : Math.floor(random() * renewEvery(tree.members.length))),
     });
   }

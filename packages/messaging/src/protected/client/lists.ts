@@ -54,7 +54,13 @@ export class Lists {
           devices.map((device) => ({ account, device })),
         );
         await this.#kept.open(chat);
-        const { status } = move.took(await this.#core.chats.absent(chat, absent, this.#now()));
+        // The server does not say yet whether an account is closed for good, so none counts as closed.
+        const stopped = news.people
+          .filter((person) => person.isClosed)
+          .map(({ account }) => ({ account, isClosed: false }));
+        const { status } = move.took(
+          await this.#core.chats.absent(chat, absent, this.#now(), stopped),
+        );
         move.changeChat(chat, { status });
       });
     }

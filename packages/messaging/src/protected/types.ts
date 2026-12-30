@@ -500,10 +500,21 @@ export type ChangeInput = {
 };
 
 /**
- * What must change before this device may send: devices off a list, on a list, or people who left. A
- * listed device without a package on the server is not among them (`absent`).
+ * What this device has to change, and may, before it sends: devices off a list, on a list, people who
+ * said that they leave, and for an owner or admin those whose account is stopped. All three go into one
+ * `change`. A listed device without a package on the server is not among them (`absent`).
  */
-export type NeededChange = { add: readonly DeviceRef[]; remove: readonly DeviceRef[] };
+export type NeededChange = {
+  add: readonly DeviceRef[];
+  remove: readonly DeviceRef[];
+  /** People who go (`role` null), and the one who follows the last owner. */
+  roster: readonly { account: Uuid; role: Role | null }[];
+};
+/**
+ * An account the server has stopped, by its word. Suspended, the owner of a group stays its owner;
+ * closed for good, whoever has been an admin longest follows, else whoever has been a member longest.
+ */
+export type StoppedAccount = { account: Uuid; isClosed: boolean };
 
 /** What comes back with every call. */
 export type ChatBrief = {
@@ -525,6 +536,11 @@ export type ChatStatus = ChatBrief & {
   needed: NeededChange | null;
   /** Listed devices the server has no package of. Texts go on without them. */
   absent: readonly DeviceRef[];
+  /**
+   * People to be taken out by somebody else: this device is neither the owner nor an admin who may.
+   * Texts go on; until then the server alone keeps new ones from their devices.
+   */
+  waitsForLead: readonly Uuid[];
   /**
    * In a group: people whose list is not known here yet. The device that invited has checked them; a
    * text of theirs is opened once their list is here, and never shown before.
@@ -890,7 +906,13 @@ export interface ProtectedCore {
      * All listed devices of the people in this chat that have no package on the server, by its word. A
      * device that is no longer named is `needed` again.
      */
-    absent(chat: Uuid, devices: readonly DeviceRef[], now: UnixSeconds): Promise<Joined>;
+    absent(
+      chat: Uuid,
+      devices: readonly DeviceRef[],
+      now: UnixSeconds,
+      /** All stopped accounts among them. Without it they stay as they were. */
+      stopped?: readonly StoppedAccount[],
+    ): Promise<Joined>;
     /** The server took another change first, or refused this one. */
     dropped(chat: Uuid): Promise<Moved>;
     /**
