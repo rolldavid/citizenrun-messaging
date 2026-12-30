@@ -1,0 +1,60 @@
+use std::fmt;
+
+/// The codes of the interface. A code holds no content, and neither does anything printed of it.
+macro_rules! errors {
+    ($($name:ident = $code:literal,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Error { $($name,)* }
+        impl Error {
+            pub fn code(self) -> &'static str {
+                match self { $(Error::$name => $code,)* }
+            }
+        }
+    };
+}
+
+errors! {
+    Malformed = "malformed",
+    WrongSuite = "wrong_suite",
+    TooNew = "too_new",
+    UnknownChat = "unknown_chat",
+    ChatNotOpen = "chat_not_open",
+    ChangePending = "change_pending",
+    WrongEpoch = "wrong_epoch",
+    WrongPeriod = "wrong_period",
+    NotAMember = "not_a_member",
+    ChangeRefused = "change_refused",
+    BindingMismatch = "binding_mismatch",
+    TextMismatch = "text_mismatch",
+    Repeated = "repeated",
+    ListInvalid = "list_invalid",
+    ListOlder = "list_older",
+    ListFraud = "list_fraud",
+    SignatureInvalid = "signature_invalid",
+    TooManyDevices = "too_many_devices",
+    TooManyPeople = "too_many_people",
+    Held = "held",
+    DeviceNotActive = "device_not_active",
+    LinkExpired = "link_expired",
+    LinkMismatch = "link_mismatch",
+    LogProofInvalid = "log_proof_invalid",
+    LogSplit = "log_split",
+    FileDamaged = "file_damaged",
+    ArchiveDamaged = "archive_damaged",
+    PasskeyUnsupported = "passkey_unsupported",
+    PasskeyCancelled = "passkey_cancelled",
+    KeysUnavailable = "keys_unavailable",
+    StateOld = "state_old",
+    StateDamaged = "state_damaged",
+    Internal = "internal",
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
