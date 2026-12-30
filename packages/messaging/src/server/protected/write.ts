@@ -22,6 +22,7 @@ import type { ProtectedHost } from './host.ts';
 import {
   emitQueue,
   holdQueue,
+  isNamed,
   peopleOf,
   readPlaces,
   readQueue,
@@ -29,7 +30,7 @@ import {
 } from './queues.ts';
 import type { ChangeDue, Queue } from './queues.ts';
 import { noteFetched } from './read.ts';
-import { holdPieces } from './trees.ts';
+import { holdPieces, treeBytesMax } from './trees.ts';
 
 // What a device puts into a chat: a text, a change of the group's keys, the start of a chat or period.
 // Everything that may refuse it is looked at before the first thing is written, under the locks that
@@ -125,7 +126,7 @@ const no = (
 /** `role`: of somebody in a group. */
 type May = { ok: true; isRequest: boolean; role: 'owner' | 'admin' | 'member' | null };
 
-type Cursor = { status: 'active' | 'out'; sendNumber: number };
+type Cursor = { status: 'active' | 'out'; sendNumber: number; isAsking: boolean };
 
 export function protectedWrites(
   host: Pick<ProtectedHost, 'checks' | 'emit' | 'isOpen' | 'store' | 'wake'>,
@@ -243,8 +244,9 @@ export function protectedWrites(
 
   async function readCursor(tx: Tx, queueId: string, deviceId: string): Promise<Cursor | null> {
     // index: chat_cursors_pkey
-    const [row] = await tx.execute<{ status: Cursor['status']; sendNumber: string }>(
-      sql`select status, send_number as "sendNumber" from chat_cursors
+    const [row] = await tx.execute<Omit<Cursor, 'sendNumber'> & { sendNumber: string }>(
+      sql`select status, send_number as "sendNumber", rejoin_package is not null as "isAsking"
+          from chat_cursors
           where queue_id = ${queueId}::uuid and device_id = ${deviceId}::uuid`,
       'objects',
     );
@@ -396,7 +398,7 @@ export function protectedWrites(
     }
     const stored = await writeText(tx, { queue, device, role: may.role, text, now });
     if (stored.ok) {
-      await emitQueue(tx, host, queue, stored.place);
+      await emitQueue(tx, host, queue, { place: stored.place, isText: true });
       if (!may.isRequest) {
         const { id, kind } = queue;
         await host.wake(tx, { queueId: id, kind, place: stored.place, from: device.accountId });
@@ -473,20 +475,28 @@ export function protectedWrites(
     );
   }
 
-  /** Whether the pieces of a tree are here, and are not too much together. Holds them. */
+  /**
+   * Whether the pieces of a tree are here, and are not too much together. Holds them. In a chat of few
+   * no piece stands twice; the tree of a large group may have two parts that are the same.
+   */
   async function refusedTree(
     tx: Tx,
+    { kind }: Pick<Queue, 'kind'>,
     invitation: InvitationIn | null,
     now: Date,
   ): Promise<WriteRefusal | null> {
     if (invitation === null) {
       return null;
     }
-    const { missing, bytes } = await holdPieces(tx, invitation.tree, now);
+    const { tree } = invitation;
+    if (kind !== 'group' && new Set(tree).size !== tree.length) {
+      return no('too_large');
+    }
+    const { missing, bytes } = await holdPieces(tx, tree, now);
     if (missing.length > 0) {
       return { ok: false, code: 'tree_missing', missing };
     }
-    return bytes > PROTECTED_BYTES_MAX.tree ? no('too_large') : null;
+    return bytes > treeBytesMax(kind) ? no('too_large') : null;
   }
 
   /** Counts a change that only renews keys. False when there were enough. */
@@ -606,7 +616,7 @@ export function protectedWrites(
     if (!(await isFitting(tx, { queueId, device, added, removed, isStart: false }))) {
       return no('members_changed');
     }
-    const lacking = await refusedTree(tx, invitation, now);
+    const lacking = await refusedTree(tx, queue, invitation, now);
     if (lacking !== null) {
       return lacking;
     }
@@ -649,7 +659,7 @@ export function protectedWrites(
       await letIn(tx, { queueId, place, invitation, starter: null, now });
     }
     await settleChangeDue(tx, queueId);
-    await emitQueue(tx, host, queue, place);
+    await emitQueue(tx, host, queue, { place, isText: false });
     return { ok: true, place, createdAt: now };
   }
 
@@ -674,7 +684,7 @@ export function protectedWrites(
     ) {
       return no('members_changed');
     }
-    const lacking = await refusedTree(tx, invitation, now);
+    const lacking = await refusedTree(tx, queue, invitation, now);
     if (lacking !== null) {
       return lacking;
     }
@@ -778,7 +788,7 @@ export function protectedWrites(
       deviceId: device.id,
       queues: [{ chat: queueId, place: start.previousPlace }],
     });
-    await emitQueue(tx, host, queue, begun.head);
+    await emitQueue(tx, host, queue, { place: begun.head, isText: start.text !== null });
     if (start.text !== null && !may.isRequest) {
       const { id, kind } = queue;
       await host.wake(tx, { queueId: id, kind, place: begun.head, from: accountId });
@@ -893,10 +903,12 @@ export function protectedWrites(
     if (!begun.ok) {
       throw new ChatRefusedError(begun);
     }
-    await emitQueue(tx, host, queue, begun.head);
+    await emitQueue(tx, host, queue, { place: begun.head, isText: start.text !== null });
     if (of.kind === 'dm' && conversationId !== null) {
       if (plan?.resulting === 'request') {
-        await host.store.emit(tx, { t: 'request', u: of.person, c: conversationId });
+        if (await isNamed(tx, host, queue.id, of.person)) {
+          await host.store.emit(tx, { t: 'request', u: of.person, c: conversationId });
+        }
       } else {
         const notice = { event: 'chat_started', conversationId, userId: of.person } as const;
         await host.store.notify(notice, { tx });
@@ -1007,8 +1019,13 @@ export function protectedWrites(
       if (!may.ok) {
         return may;
       }
+      // Nobody can take a device in before the request is answered.
+      if (may.isRequest) {
+        return no('awaiting_reply');
+      }
     }
     const queue = await holdQueue(tx, queueId);
+    const isAsking = (await readCursor(tx, queueId, id))?.isAsking === true;
     // index: chat_cursors_pkey
     const asked = await tx.execute<never>(
       sql`update chat_cursors k set rejoin_package = ${bytesParam(bytes)}
@@ -1020,7 +1037,10 @@ export function protectedWrites(
     if (queue === null || asked.rowCount !== 1) {
       return { ok: false, code: 'device_not_active' };
     }
-    await emitQueue(tx, host, queue, queue.head);
+    // Told once: whoever asks again and again stirs nobody.
+    if (!isAsking) {
+      await emitQueue(tx, host, queue, { place: queue.head, isText: false });
+    }
     return { ok: true };
   }
 

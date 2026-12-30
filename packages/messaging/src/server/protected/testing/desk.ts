@@ -593,8 +593,8 @@ export class Desk implements OfficeOfTests {
       const at = await this.#at(me);
       const after = query['cursor'] ?? null;
       const { visibleTo: sees } = testHost.store;
-      const { queues, next } = await readQueues(this.db, { ...at, after, sees });
-      return { queues: queues.map((one) => this.#answer(one)), nextCursor: next };
+      const { queues, next, moreRequests } = await readQueues(this.db, { ...at, after, sees });
+      return { queues: queues.map((one) => this.#answer(one)), nextCursor: next, moreRequests };
     },
     'GET /chat-queues/{id}/people': async (me, { id, query }) => {
       const at = await this.#at(me);

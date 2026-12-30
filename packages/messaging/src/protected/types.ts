@@ -1503,7 +1503,12 @@ export type ProtectedRoutes = {
   };
   'GET /chat-queues': {
     query: { cursor?: string };
-    answer: { queues: readonly QueueAnswer[]; nextCursor: string | null };
+    /** `moreRequests`: others wait beside the twenty requests that are named. Missing: none. */
+    answer: {
+      queues: readonly QueueAnswer[];
+      nextCursor: string | null;
+      moreRequests?: boolean | undefined;
+    };
   };
   /** Null when `known` is still the number. */
   'GET /chat-queues/{id}/people': {
