@@ -772,6 +772,15 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       return { account: found.account, device: found.device, deviceClass: found.deviceClass };
     });
 
+  /** Whether the list a chat goes by for a person is one this device has not learned. */
+  const isUnlearned = ({ account: of, identity, listNumber }: RosterMember): boolean => {
+    if (identity === null) return false;
+    const book = of === account ? own : contacts.get(of);
+    const books = book === undefined ? [] : [...book.former, book];
+    const named = books.find((one) => identityOf(one) === identity);
+    return named === undefined || (named.entries.at(-1)?.number ?? 0) < (listNumber ?? 0);
+  };
+
   /** What a chat is after a change. Refuses what the real core refuses. */
   const applied = (chat: StoredChat, change: Change): StoredChat => {
     const people = change.roster ?? chat.binding.roster;
@@ -785,6 +794,16 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       if (identity !== null && old !== null && identity !== old && identity !== known) {
         return refuse('list_older');
       }
+    }
+    // Of those the change is about every list is known first.
+    const moving = [...change.added, ...change.removed].map((one) => one.account);
+    for (const person of people) {
+      const old = chat.binding.roster.find((one) => one.account === person.account);
+      const isMoved =
+        old?.identity !== person.identity ||
+        old.listNumber !== person.listNumber ||
+        moving.includes(person.account);
+      if (isMoved && isUnlearned(person)) return refuse('list_older');
     }
     const before = new Map(chat.binding.roster.map((person) => [person.account, person.role]));
     const role = before.get(change.by.account);
@@ -2246,16 +2265,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       refuse('too_new');
     }
     // The real one checks every device against its person's list. In a group that may come later.
-    const isUnknown = roster.some((person) => {
-      if (person.account === account || person.identity === null || binding.kind === 'group') {
-        return false;
-      }
-      const list = listFor(person.account, join.now);
-      // A start that was true when it was made is often read after its author's list has moved on.
-      const { former = [] } = contacts.get(person.account) ?? {};
-      if (list !== null && former.some((one) => identityOf(one) === person.identity)) return false;
-      return list?.identity !== person.identity || list.number < (person.listNumber ?? 0);
-    });
+    const isUnknown =
+      binding.kind !== 'group' &&
+      roster.some((person) => person.account !== account && isUnlearned(person));
     if (isUnknown) refuse('list_older');
     // What this device sent and heard in the chat goes on, also when it is taken in again.
     const old = chats.get(binding.chat);

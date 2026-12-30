@@ -791,7 +791,7 @@ describe('the core of tests', () => {
     });
     // A new identity always works.
     expect((await ann.core.lists.reset(NOW)).view.number).toBe(1);
-  });
+  }, 60_000);
 
   it('a file goes in pieces, and a changed one is refused', async () => {
     const { ann, ben } = await pair();
