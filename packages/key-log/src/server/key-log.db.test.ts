@@ -20,7 +20,14 @@ import {
 } from './testing/world.ts';
 import type { SignedState } from './keys.ts';
 import type { World } from './testing/world.ts';
-import { acceptLostJournal, beginLog, changedSince, LOG_LIMITS, runLog } from './writer.ts';
+import {
+  acceptLostJournal,
+  beginLog,
+  changedSince,
+  LOG_LIMITS,
+  runLog,
+  standing,
+} from './writer.ts';
 
 const databases = new Databases();
 afterAll(() => databases.end());
@@ -437,6 +444,12 @@ describe('a log that was set back', () => {
     expect(named).toEqual(expect.arrayContaining([ADA, BEN, handleName('ada')]));
     expect(await changedSince(back, at.clock.now + 1)).toEqual([]);
     expect(await changedSince(back, at.clock.now)).toEqual([BEN]);
+    // It looks as far as the journal goes, and says how far the database is behind it.
+    const still = await setBack();
+    expect(await standing(still.back)).toEqual({ epoch: 2, journal: 5, stopped: null });
+    expect(await standing(still.at)).toEqual({ epoch: 5, journal: 5, stopped: null });
+    expect(await changedSince(still.back, since)).toHaveLength(3);
+    expect(await standing(still.back)).toMatchObject({ epoch: 2 });
     // Without the pages nobody can say it.
     back.shelf.pages.clear();
     await expect(changedSince(back, since)).rejects.toEqual(fails('gap'));

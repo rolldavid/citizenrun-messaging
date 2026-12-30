@@ -16,8 +16,9 @@ export {
   LOG_LIMITS,
   publicKeyOf,
   runLog,
+  standing,
 } from './writer.ts';
-export type { LogRun, LogSource, LogWriter, Pending, Refusal } from './writer.ts';
+export type { LogRun, LogSource, LogWriter, Pending, Refusal, Standing } from './writer.ts';
 export { witness, WITNESS_LIMITS } from './witness.ts';
 export type {
   Evidence,

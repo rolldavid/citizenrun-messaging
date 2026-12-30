@@ -482,17 +482,45 @@ export async function acceptLostJournal(pool: LogPool): Promise<void> {
   });
 }
 
+export type Standing = {
+  /** The newest epoch of this database. */
+  epoch: number;
+  /** The newest page outside, 0 when there is none. Above `epoch`: this database was set back. */
+  journal: number;
+  stopped: 'split' | 'journal_gap' | null;
+};
+
+/** Where a log stands, for a person who has to decide something. It changes nothing. */
+export async function standing({
+  pool,
+  store,
+}: Pick<LogWriter, 'pool' | 'store'>): Promise<Standing> {
+  const newest = await store.first();
+  return reading(pool, async (query) => {
+    const [head] = await query('SELECT epoch, stopped FROM log_head');
+    if (head === undefined) {
+      throw new LogError('no_log');
+    }
+    return {
+      epoch: whole(head, 'epoch'),
+      journal: newest === null ? 0 : epochOfKey(newest),
+      stopped: head['stopped'] as Stop | null,
+    };
+  });
+}
+
 /**
- * The names that changed in the log since a time, each once. For an application whose own database was set
- * back: it wants every one of them again, with what is true there now. The time may reach back as far as
- * the journal is kept; `gap` when pages are missing.
+ * The names that changed in the log since a time, each once, as far as the journal goes. For an
+ * application whose own database was set back: it wants every one of them again, with what is true there
+ * now. The time may reach back as far as the journal is kept; `gap` when pages are missing.
  */
 export async function changedSince(
   { pool, names, store }: Pick<LogWriter, 'pool' | 'names' | 'store'>,
   since: number,
 ): Promise<LogName[]> {
-  const { vrf, epochs } = await reading(pool, async (query) => {
-    const [head] = await query('SELECT vrf FROM log_head');
+  const newest = await store.first();
+  const { vrf, epochs, last } = await reading(pool, async (query) => {
+    const [head] = await query('SELECT vrf, epoch FROM log_head');
     if (head === undefined) {
       throw new LogError('no_log');
     }
@@ -500,15 +528,24 @@ export async function changedSince(
       'SELECT epoch FROM log_epochs WHERE epoch > 0 AND made_at >= $1 ORDER BY epoch',
       [since],
     );
-    return { vrf: bytes(head, 'vrf'), epochs: rows.map((row) => whole(row, 'epoch')) };
+    return {
+      vrf: bytes(head, 'vrf'),
+      epochs: rows.map((row) => whole(row, 'epoch')),
+      last: whole(head, 'epoch'),
+    };
   });
+  // What this database does not have yet.
+  for (let epoch = last + 1; newest !== null && epoch <= epochOfKey(newest); epoch += 1) {
+    epochs.push(epoch);
+  }
   const changed = new Map<string, LogName>();
   for (const epoch of epochs) {
     const sealed = await store.get(journalKey(epoch));
     if (sealed === null) {
       throw new LogError('gap');
     }
-    for (const { name } of openPage(names, vrf, epoch, sealed).entries) {
+    const page = openPage(names, vrf, epoch, sealed);
+    for (const { name } of page.time < since ? [] : page.entries) {
       changed.set(name.toString('hex'), readName(name));
     }
   }
