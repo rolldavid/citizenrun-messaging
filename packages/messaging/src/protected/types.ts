@@ -997,6 +997,12 @@ export interface ProtectedCore {
     learn(input: LearnInput): Promise<LearnedList>;
     contact(account: Uuid, now: UnixSeconds): Promise<ContactView>;
     own(now: UnixSeconds): Promise<ListView | null>;
+    /**
+     * The signed entries of the own list after this number, the oldest first, to hand them back to a server
+     * that has lost them. Nothing is signed by it. Without an entry that was not `accepted` or was given up,
+     * and empty when two versions of the own list were seen.
+     */
+    ownFrom(after: number): Promise<Uint8Array[]>;
   };
 
   readonly link: {

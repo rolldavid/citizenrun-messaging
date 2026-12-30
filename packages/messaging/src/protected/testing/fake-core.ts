@@ -1606,6 +1606,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       learn,
       contact: (of, now) => call(() => plain(viewContact(of, now))),
       own: (now) => call(() => listOf(own.entries, now)),
+      ownFrom: (after) => call(() => (own.fraud ? [] : own.entries.slice(after).map(toBytes))),
     },
 
     link: {

@@ -297,6 +297,7 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
         phone.ask("lists.contact", json!({ "account": account, "now": now() }));
     }
     ann.ask("lists.own", time.clone());
+    ann.ask("lists.ownFrom", json!({ "after": 0 }));
     let number = ann.ask("numbers.make", json!({ "account": BEN, "now": now() }));
     let code = &number["value"]["code"];
     assert!(code.is_string());

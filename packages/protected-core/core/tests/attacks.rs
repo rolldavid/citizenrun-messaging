@@ -987,6 +987,10 @@ fn a_reset_on_a_false_list_ends_the_true_one_as_well() {
     assert_eq!(ben.core.state(), DeviceState::Active);
 }
 
+fn all_of(phone: &Phone) -> Vec<Raw> {
+    phone.entries.iter().cloned().map(Raw).collect()
+}
+
 /// The own list as well: the server gives a device the list of before, or two of them.
 #[test]
 fn a_device_does_not_forget_its_own_list_either() {
@@ -1005,6 +1009,7 @@ fn a_device_does_not_forget_its_own_list_either() {
     assert_eq!(ben.core.own_list(now()).unwrap(), own);
     assert!(ben.core.list_accepted(false_one, now()).is_err());
     assert_eq!(ben.core.own_list(now()).unwrap(), own);
+    assert_eq!(ben.core.list_own_from(0), all_of(&ben));
     // Somebody with its keys signs another entry: this is found and stays.
     let seen = told(&mut ben, &[&one, &thief.entries[1]], now()).unwrap();
     assert_eq!(seen.state, ContactState::Fraud);
@@ -1014,6 +1019,8 @@ fn a_device_does_not_forget_its_own_list_either() {
         assert_eq!(phone.core.contact(&BEN.0, now()).state, ContactState::Fraud);
         assert_eq!(phone.core.own_list(now()).unwrap(), own);
     }
+    // Nor is anything of it given back to a server that has lost entries.
+    assert!(ben.core.list_own_from(0).is_empty());
     // Nothing more is built on a list there are two of. Writing goes on.
     let passkey = PasskeySecret::Prf {
         credential: "Y3JlZGVudGlhbA".into(),
