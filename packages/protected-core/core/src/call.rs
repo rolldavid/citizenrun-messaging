@@ -9,6 +9,7 @@ use crate::chats::{ChangeInput, DeviceRef, Envelope, JoinInput, SealInput, Start
 use crate::core::{Core, LearnInput, Record};
 use crate::error::{Error, Result};
 use crate::json::{Raw, Uid};
+use crate::lists::claims;
 use crate::log::{LogName, LogProof};
 use crate::text::LogState;
 
@@ -41,7 +42,6 @@ struct OfDevice {
 #[derive(Deserialize)]
 struct OfEntry {
     entry: Raw,
-    now: u64,
 }
 #[derive(Deserialize)]
 struct Load {
@@ -112,6 +112,8 @@ impl Core {
         let writes = self.take_writes();
         if let Value::Object(object) = &mut value {
             object.insert("writes".to_owned(), answer(writes)?);
+            // It changes when the device takes new keys.
+            object.insert("self".to_owned(), answer(Uid(self.name().device))?);
         }
         Ok(value)
     }
@@ -140,7 +142,8 @@ impl Core {
             }
             "lists.accepted" => {
                 let of: OfEntry = read(input)?;
-                let list = self.list_accepted(&of.entry.0, of.now)?;
+                let time = claims(&of.entry.0)?.0.time;
+                let list = self.list_accepted(&of.entry.0, time)?;
                 Ok(json!({ "state": answer(self.state())?, "list": answer(list)? }))
             }
             "lists.learn" => {

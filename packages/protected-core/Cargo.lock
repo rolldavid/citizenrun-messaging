@@ -1736,6 +1736,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "protected-core-web"
+version = "0.0.0"
+dependencies = [
+ "openmls",
+ "protected-core",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "zeroize",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"

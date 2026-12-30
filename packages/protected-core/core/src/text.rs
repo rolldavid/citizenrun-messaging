@@ -263,7 +263,7 @@ pub enum Meaning {
 }
 
 /// The words, checked for their shape and for the kind of chat they stand in.
-pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result<(Value, Meaning)> {
+pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result<Meaning> {
     if body.len() > max::BODY {
         return Err(Error::Malformed);
     }
@@ -302,5 +302,5 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
         }
         _ => Meaning::Plain,
     };
-    Ok((value, meaning))
+    Ok(meaning)
 }

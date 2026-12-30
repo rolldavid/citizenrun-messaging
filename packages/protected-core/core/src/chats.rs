@@ -9,7 +9,6 @@ use openmls::prelude::*;
 use openmls::treesync::RatchetTree;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::binding::{
     check_change, check_members, Binding, Change, Kind, Leaf, Lists, Person, Role, Roster,
@@ -172,7 +171,8 @@ pub struct SealInput {
     pub message: Uid,
     pub time: u64,
     pub reply_to: Option<Uid>,
-    pub content: Value,
+    /// JSON, letter for letter what is encrypted.
+    pub content: String,
     pub files: Vec<Raw>,
 }
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -327,7 +327,8 @@ pub enum Item {
         from: DeviceRef,
         time: u64,
         reply_to: Option<Uid>,
-        content: Value,
+        /// JSON, letter for letter what was encrypted.
+        content: String,
         files: Vec<Raw>,
         content_hash: Hex<48>,
         missing_before: u32,
@@ -1327,8 +1328,8 @@ impl Core {
         if !input.files.is_empty() {
             return Err(Error::FileDamaged);
         }
-        let body = serde_json::to_vec(&input.content).map_err(|_| Error::Malformed)?;
-        let (_, meaning) = read_content(
+        let body = input.content.clone().into_bytes();
+        let meaning = read_content(
             &body,
             input.files.len(),
             kind == Kind::Own,
@@ -1564,7 +1565,7 @@ impl Core {
         missing_before: u32,
     ) -> Result<Item> {
         let kind = self.chat(id)?.binding.kind;
-        let (content, meaning) = read_content(
+        let meaning = read_content(
             &text.body,
             text.files.len(),
             kind == Kind::Own,
@@ -1585,6 +1586,8 @@ impl Core {
             }
             _ => {}
         }
+        let content_hash = Hex(self.crypto.hash(&text.content())?);
+        let content = String::from_utf8(text.body).map_err(|_| Error::Malformed)?;
         let known = self
             .known
             .list(&from.account.0)
@@ -1597,7 +1600,7 @@ impl Core {
             reply_to: text.reply_to.map(Uid),
             content,
             files: Vec::new(),
-            content_hash: Hex(self.crypto.hash(&text.content())?),
+            content_hash,
             missing_before,
             log_state: text.log,
             newer_lists: text.own_list.0 > known,

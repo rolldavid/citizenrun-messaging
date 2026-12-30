@@ -144,7 +144,7 @@ impl Phone {
             message: Uid([message; 16]),
             time: now(),
             reply_to: None,
-            content: json!({ "t": "text", "body": body, "files": [] }),
+            content: json!({ "t": "text", "body": body, "files": [] }).to_string(),
             files: Vec::new(),
         });
         self.keep();
@@ -250,7 +250,10 @@ fn accepted() -> (Phone, Phone, Queue) {
 }
 
 fn bodies(items: &[Item]) -> Vec<String> {
-    let body = |content: &Value| content["body"].as_str().unwrap().to_owned();
+    let body = |content: &String| {
+        let content: Value = serde_json::from_str(content).unwrap();
+        content["body"].as_str().unwrap().to_owned()
+    };
     items
         .iter()
         .map(|item| match item {

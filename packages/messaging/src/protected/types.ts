@@ -574,6 +574,11 @@ export type OpenedText = {
   content: ProtectedContent;
   /** Sealed for this device; `openFile` takes them. No key is in reach of the caller. */
   files: readonly Uint8Array[];
+  /**
+   * SHA-384 over the words, the reply and the files. The same text sealed again has the same one. It
+   * stays on the device and is never sent.
+   */
+  contentHash: Hash;
   /** Running numbers of this sender that never came. */
   missingBefore: number;
   /** The newest log state the sender has seen; compared already when this device knew that epoch. */
