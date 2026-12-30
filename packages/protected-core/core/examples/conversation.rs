@@ -84,6 +84,7 @@ fn main() {
             package: Raw(package.clone()),
         }],
         previous_place: None,
+        is_accepted: false,
         now: now(),
     };
     let (prepared, _) = ann.chat_start(start).unwrap();

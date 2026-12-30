@@ -144,6 +144,7 @@ fn person(who: usize) -> Person {
         }],
         packages: Vec::new(),
         previous_place: None,
+        is_accepted: false,
         now: now(),
     };
     first.chat_start(start).unwrap();
@@ -234,6 +235,7 @@ fn join(mut core: Core, invitation: &Invitation, place: u64) -> Reader {
     let ours = invitation.devices.iter().position(|d| d.device.0 == device);
     let input = join_input(invitation, ours.unwrap(), place, (CHAT, Kind::Group));
     core.chat_join(input).unwrap();
+    core.chat_accept(&CHAT.0, now()).unwrap();
     Reader { core, place }
 }
 fn weigh(invitation: &Invitation, pieces_before: Option<&Invitation>) {
@@ -316,6 +318,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
             .flat_map(std::mem::take)
             .collect(),
         previous_place: None,
+        is_accepted: false,
         now: now(),
     };
     // The own device is in already.

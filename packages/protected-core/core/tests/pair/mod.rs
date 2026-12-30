@@ -213,6 +213,7 @@ pub fn start(ann: &mut Phone, packages: Vec<DevicePackage>) -> Result<PreparedSt
         roster: vec![role(ANN), role(BEN)],
         packages,
         previous_place: None,
+        is_accepted: false,
         now: now(),
     });
     ann.keep();
