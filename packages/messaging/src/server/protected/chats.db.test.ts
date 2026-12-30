@@ -527,7 +527,8 @@ describe('an invitation', () => {
     };
     await sweep(later(DAY_MS / 2));
     expect(await there()).toBe(2);
-    await sweep(later(2 * DAY_MS));
+    const gone = await sweep(later(2 * DAY_MS));
+    expect(gone.dropped).toBeGreaterThanOrEqual(2);
     expect(await there()).toBe(0);
   });
 });
