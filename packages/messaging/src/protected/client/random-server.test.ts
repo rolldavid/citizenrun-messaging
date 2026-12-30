@@ -218,6 +218,38 @@ async function run(seed: number, story: string[]): Promise<void> {
       await Promise.resolve();
   };
 
+  const forgotten: Parameters<typeof office.chats.set>[] = [];
+  // Whom each of them has said yes to: by "Accept", or by a first text to somebody who does not ask on the
+  // screen. This run keeps it by itself, and holds the client to it.
+  const yes = new Set<string>();
+  const yesOf = (account: Uuid, person: Uuid): string => `${account} to ${person}`;
+  const unasked: string[] = [];
+  const host = office.host.bind(office);
+  office.host = (session) => {
+    const own = host(session);
+    const { account } = session;
+    const isTold = (what: string, chat: Uuid | undefined): void => {
+      const [, there] = [...office.chats, ...forgotten].find(([id]) => id === chat) ?? [];
+      const person = [...(there?.people.keys() ?? [])].find((one) => one !== account);
+      if (person !== undefined && there?.kind === 'dm' && !yes.has(yesOf(account, person))) {
+        unasked.push(`${what} for ${yesOf(account, person)}`);
+      }
+    };
+    return {
+      ...own,
+      request: (request) => {
+        const { method, path } = request;
+        const [, chat] = /^\/chat-queues\/([^/]+)\/read$/.exec(path) ?? [];
+        if (method === 'POST' && chat !== undefined) isTold('seen', chat);
+        return own.request(request);
+      },
+      accept: (conversation, chat) => {
+        isTold('accept', chat);
+        return own.accept(conversation, chat);
+      },
+    };
+  };
+
   const ann = await world.device('ann');
   const ben = await world.device('ben');
   const both = [ann, ben] as const;
@@ -230,8 +262,27 @@ async function run(seed: number, story: string[]): Promise<void> {
   const chatOf = (who: Device): Promise<Uuid> => who.engine.begin(other(who).account);
   const maybe = new Set<string>();
   let count = 0;
+  /** Nothing of somebody this person has not said yes to is on the screen but as a request. */
+  const holdsRequests = async (who: Device): Promise<void> => {
+    for (const { other: person, isRequest, last, chat } of await chatsOf(who.engine).list(null)) {
+      if (person === null || last === null || yes.has(yesOf(who.account, person))) continue;
+      expect([person, isRequest]).toEqual([person, true]);
+      // They look at it. That is told to nobody.
+      await who.engine.markRead(chat, 10_000);
+      await world.settled();
+    }
+    expect(unasked).toEqual([]);
+  };
+  /** Whoever writes to somebody who does not ask on the screen says yes. */
+  const writesTo = async (who: Device): Promise<void> => {
+    const { account } = other(who);
+    const list = who.isOver ? [] : await chatsOf(who.engine).list(null);
+    const isAsking = list.some((one) => one.other === account && one.isRequest);
+    if (!isAsking) yes.add(yesOf(who.account, account));
+  };
   const write = async (who: Device, word = 'text'): Promise<string> => {
     count += 1;
+    await writesTo(who);
     const body = `${word} ${String(count)} of ${who === ann ? 'Ann' : 'Ben'}`;
     if (!isTrue) {
       written.get(who)?.push(body);
@@ -255,6 +306,7 @@ async function run(seed: number, story: string[]): Promise<void> {
   const accept = async (who: Device): Promise<void> => {
     for (const { chat, other: person, isRequest } of await chatsOf(who.engine).list(null)) {
       if (isRequest && person === other(who).account) {
+        yes.add(yesOf(who.account, person));
         await who.engine.accept(chat).catch(() => undefined);
       }
     }
@@ -285,7 +337,6 @@ async function run(seed: number, story: string[]): Promise<void> {
       if (people.has(account)) people.set(account, version);
     }
   };
-  const forgotten: Parameters<typeof office.chats.set>[] = [];
   const honest = (): void => {
     // Two people have one chat, and the server cannot keep two: the later one stays.
     const shared = [...office.chats.values()]
@@ -452,6 +503,7 @@ async function run(seed: number, story: string[]): Promise<void> {
       const now = await warned(who);
       expect(now).toBeGreaterThanOrEqual(warnings.get(who) ?? 0);
       warnings.set(who, now);
+      await holdsRequests(who);
     }
   }
 
@@ -501,6 +553,7 @@ async function run(seed: number, story: string[]): Promise<void> {
     }
     await world.pass(3 * 3_600);
   }
+  for (const who of both) await holdsRequests(who);
   office.asked();
   await world.pass(DAY);
   const asked = office.asked(ann.account).length;
