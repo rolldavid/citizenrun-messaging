@@ -150,6 +150,8 @@ export class Engine {
   readonly rests: Rests;
   /** Chats the server did not know for one question, and named again when another one was to follow. */
   readonly #stands = new Set<Uuid>();
+  /** Chats of two the server did not name when it was asked last. */
+  #unnamed: ReadonlySet<Uuid> = new Set();
 
   static async open(
     host: EngineHost,
@@ -405,6 +407,7 @@ export class Engine {
         const isGone = (row: ChatRow): boolean =>
           isWhole && row.kind === 'dm' && !there.has(row.chat) && !isUnnamed(row);
         gone.push(...before.filter(isGone));
+        this.#unnamed = new Set(before.filter(isGone).map(({ chat }) => chat));
       } catch (error) {
         if (!(error instanceof ServerFault)) throw error;
         this.#isWell = false;
@@ -421,7 +424,7 @@ export class Engine {
     const invited = news.filter((one) => {
       const row = this.#kept.chats.get(one.chat);
       const isNews = one.invitedAt !== null && one.period > (row?.notJoined ?? -1);
-      return isNews && row?.isOver !== true && row?.status == null;
+      return isNews && row?.isOver !== true && !isInside(row, one.invitedAt ?? 0);
     });
     const unknown = invited.filter((one) => this.#isUnknown(one.chat));
     for (const one of invited) {
@@ -500,11 +503,11 @@ export class Engine {
     return this.#byItself('reading', chat, () =>
       this.#inTurn(chat, async () => {
         // It may have been done while this one waited for its turn.
-        if (this.#kept.chats.get(chat)?.status != null) return;
+        if (isInside(this.#kept.chats.get(chat), invitedAt ?? 0)) return;
         await this.#lists.read(chat);
         await this.#join(chat, invitedAt ?? 0, period);
         const { status = null, trouble = null } = this.#kept.chats.get(chat) ?? {};
-        if (status === null && trouble !== null) throw new ServerFault();
+        if (trouble === 'not_in' || (status === null && trouble !== null)) throw new ServerFault();
       }),
     );
   }
@@ -1456,6 +1459,14 @@ export class Engine {
       throw new Waits('later');
     } catch (error) {
       if (error instanceof Waits) {
+        // Nothing that is waited for can come in a chat the server does not have any more.
+        const row = this.#kept.chats.get(chat);
+        const isLost = this.#unnamed.has(chat) && this.#isGone(row) && row?.pending === null;
+        if (isLost && IN_THE_CHAT.includes(error.reason)) {
+          await this.#isOver(chat);
+          this.#wantRound();
+          return;
+        }
         await this.#letWait(chat, error);
         this.#lookLater(chat, error);
         return;
@@ -3056,6 +3067,11 @@ const asUnusable = (error: unknown): never => {
   if (!(error instanceof ProtectedError) || stepAfter(error.code) !== 'pass') throw error;
   throw new Unusable(error.code);
 };
+/** What only a chat that is there can bring. */
+const IN_THE_CHAT: readonly WaitReason[] = ['not_in', 'no_protected_device', 'lists_missing'];
+/** In its group, or was after the place of an invitation. Whoever was taken out can be brought in again. */
+const isInside = (row: ChatRow | undefined, invitedAt: number): boolean =>
+  row?.status != null && !(row.trouble === 'not_in' && invitedAt > row.status.place);
 /** The newest version of its people's lists this device has read or heard of. */
 const knownLists = ({ lists, newestLists }: ChatRow): number => Math.max(lists, newestLists);
 /** It was stopped for what a list says, and there is a newer one. */
