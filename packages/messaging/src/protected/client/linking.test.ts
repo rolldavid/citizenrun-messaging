@@ -31,6 +31,15 @@ async function link(old: Device, fresh: Device): Promise<void> {
   await chatsOf(old.engine).connect({ request });
   await world.pass(60);
 }
+/** One run for each request, or each moment, is long. A part takes every sixth of them. */
+const PARTS = [1, 2, 3, 4, 5, 6];
+const partsOf = <Of>(all: readonly Of[]): [Of, number][] =>
+  all.flatMap((of) => PARTS.map((part): [Of, number] => [of, part]));
+async function runPart(part: number, run: (at: number) => Promise<number>): Promise<void> {
+  const count = await run(Infinity);
+  expect(count).toBeGreaterThan(8);
+  for (let at = part; at <= count; at += PARTS.length) await run(at);
+}
 async function linked() {
   const all = await pair();
   const web = await world.device('ann', 'Browser');
@@ -168,8 +177,9 @@ describe('linking a second device', () => {
     expect([...other.engine.kept.chats.values()].some(({ status }) => status !== null)).toBe(false);
   });
 
-  it('is done once, whatever is lost on the way', async () => {
-    for (const fault of ['lost', 'unanswered'] as const) {
+  it.each(partsOf(['lost', 'unanswered'] as const))(
+    'is done once, whatever is %s on the way (part %i)',
+    async (fault, part) => {
       const run = async (failsAt: number): Promise<number> => {
         world = new World();
         const { ann, ben, chat } = await pair();
@@ -195,11 +205,10 @@ describe('linking a second device', () => {
         expect(world.unforeseen).toEqual([]);
         return count;
       };
-      const requests = await run(Infinity);
-      expect(requests).toBeGreaterThan(8);
-      for (let at = 1; at <= requests; at += 1) await run(at);
-    }
-  }, 60_000);
+      await runPart(part, run);
+    },
+    60_000,
+  );
 
   it('goes on after the first look at what it did was lost', async () => {
     const { ann, ben, chat } = await pair();
@@ -254,43 +263,45 @@ describe('linking a second device', () => {
     expect(await web.reads(chat)).toEqual(['other: one']);
   });
 
-  it('ends when nobody ever answers, whichever request it is', async () => {
-    const run = async (failsAt: number): Promise<number> => {
-      world = new World();
-      const { ann, ben, chat } = await pair();
-      const web = await world.device('ann', 'Browser');
-      let requests = 0;
-      world.office.fault = () => {
-        requests += 1;
-        return requests === failsAt ? 'silent' : null;
-      };
-      for (let tries = 0; tries < 3; tries += 1) {
-        let hasEnded = false;
-        const connect = async (): Promise<void> => {
-          const { text } = await chatsOf(web.engine).showCode(null);
-          const { request } = await chatsOf(ann.engine).readCode({ text });
-          await chatsOf(ann.engine).connect({ request });
+  it.each(PARTS)(
+    'ends when nobody ever answers, whichever request it is (part %i)',
+    async (part) => {
+      const run = async (failsAt: number): Promise<number> => {
+        world = new World();
+        const { ann, ben, chat } = await pair();
+        const web = await world.device('ann', 'Browser');
+        let requests = 0;
+        world.office.fault = () => {
+          requests += 1;
+          return requests === failsAt ? 'silent' : null;
         };
-        void connect()
-          .catch(() => undefined)
-          .finally(() => (hasEnded = true));
-        await world.pass(400);
-        expect(hasEnded).toBe(true);
-        if ((await stateOf(web)).state === 'active') break;
-      }
-      const count = requests;
-      await world.pass(600);
-      expect(await stateOf(web)).toMatchObject({ state: 'active' });
-      await ben.write(chat, 'to both');
-      await world.pass(60);
-      expect(await web.reads(chat)).toEqual(['other: to both']);
-      expect(world.unforeseen).toEqual([]);
-      return count;
-    };
-    const requests = await run(Infinity);
-    expect(requests).toBeGreaterThan(8);
-    for (let at = 1; at <= requests; at += 1) await run(at);
-  }, 60_000);
+        for (let tries = 0; tries < 3; tries += 1) {
+          let hasEnded = false;
+          const connect = async (): Promise<void> => {
+            const { text } = await chatsOf(web.engine).showCode(null);
+            const { request } = await chatsOf(ann.engine).readCode({ text });
+            await chatsOf(ann.engine).connect({ request });
+          };
+          void connect()
+            .catch(() => undefined)
+            .finally(() => (hasEnded = true));
+          await world.pass(400);
+          expect(hasEnded).toBe(true);
+          if ((await stateOf(web)).state === 'active') break;
+        }
+        const count = requests;
+        await world.pass(600);
+        expect(await stateOf(web)).toMatchObject({ state: 'active' });
+        await ben.write(chat, 'to both');
+        await world.pass(60);
+        expect(await web.reads(chat)).toEqual(['other: to both']);
+        expect(world.unforeseen).toEqual([]);
+        return count;
+      };
+      await runPart(part, run);
+    },
+    60_000,
+  );
 
   it('accepts the chat of one person, and no other one that has its id', async () => {
     for (const isRead of [true, false]) {
@@ -339,8 +350,9 @@ describe('linking a second device', () => {
     expect(await ann.reads(chat)).toEqual(['me: from the browser']);
   });
 
-  it('is done once, whenever either application ends', async () => {
-    for (const which of ['old', 'fresh'] as const) {
+  it.each(partsOf(['old', 'fresh'] as const))(
+    'is done once, whenever the application of the %s device ends (part %i)',
+    async (which, part) => {
       const run = async (diesAt: number): Promise<number> => {
         world = new World();
         const { ann, ben, chat } = await pair();
@@ -364,11 +376,10 @@ describe('linking a second device', () => {
         expect(world.unforeseen).toEqual([]);
         return moments;
       };
-      const moments = await run(Infinity);
-      expect(moments).toBeGreaterThan(8);
-      for (let at = 1; at <= moments; at += 1) await run(at);
-    }
-  }, 240_000);
+      await runPart(part, run);
+    },
+    60_000,
+  );
 });
 
 describe('several devices of one person', () => {
