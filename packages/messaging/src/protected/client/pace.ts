@@ -1,0 +1,24 @@
+// How often and how much at once. Nothing below is written into a rule: a change here is enough.
+
+export const CLIENT_PACE = {
+  /** After places were passed, so many devices are remembered that wrote since. */
+  sendersAfterGap: 50,
+  /** Envelopes opened in one transaction. */
+  openedAtOnce: 50,
+  /** After this many answers without an end the rest waits for the next round. */
+  answersPerRound: 40,
+  /** Chats that are written to at the same time. */
+  chatsAtOnce: 4,
+  /** Tries of one text or change in a row while others are faster. Then it waits its turn. */
+  triesInARow: 6,
+  /** Waits before the next round after no answer came; the last one is repeated. */
+  retrySeconds: [2, 5, 15, 60, 300],
+  /** A text older than this is not sent without a question to the server, and then to the person. */
+  askAgainAfterSeconds: 24 * 3_600,
+  /** After the server put off new keys for a chat, it is asked again so much later. */
+  renewalPutOffSeconds: 12 * 3_600,
+  /** Chats that get new keys in one round without anybody writing. */
+  renewalsPerRound: 3,
+  /** So long the server waits to hear what this device has. Several chats go together. */
+  reportAfterSeconds: 5,
+} as const;

@@ -1,0 +1,506 @@
+import { fromBase64Url, toBase64Url } from '../client/bytes.ts';
+import { ServerRefusal } from '../client/http-post.ts';
+import type { HttpPostHost, PostRequest } from '../client/http-post.ts';
+import type {
+  ChangeBody,
+  ChatKind,
+  DeviceListAnswer,
+  DeviceRef,
+  EnvelopeAnswer,
+  Hash,
+  InvitationBody,
+  LogProofAnswer,
+  ProtectedFrame,
+  ProtectedRoute,
+  ProtectedRoutes,
+  QueueAnswer,
+  StartBody,
+  TextBody,
+  UnixSeconds,
+  Uuid,
+} from '../types.ts';
+import { fakeHash, fakeLogProof, readFake } from './fake-core.ts';
+
+// The server of the client's tests, in memory, with the routes of `ProtectedRoutes`. It keeps the order
+// of a chat, refuses what the real one refuses, and loses any request or any answer a test wants lost.
+// It reads the lists and changes of the core of these tests, which protects nothing, and never a text.
+
+type Envelope = {
+  place: number;
+  period: number;
+  epoch: number;
+  kind: 'text' | 'change' | 'start';
+  message: Uuid | null;
+  bytes: string | null;
+  removeHash: Hash | null;
+  at: UnixSeconds;
+};
+type Waiting = {
+  place: number;
+  welcome: string;
+  secrets: string;
+  roster: string;
+  tree: readonly Hash[];
+};
+type Chat = {
+  chat: Uuid;
+  kind: ChatKind;
+  room: Uuid | null;
+  period: number;
+  epoch: number;
+  envelopes: Envelope[];
+  ended: number;
+  lostChanges: number[];
+  /** Since which version somebody is in it. */
+  people: Map<Uuid, number>;
+  /** The server's own book of the devices in the group. */
+  members: DeviceRef[];
+  sendNumbers: Map<Uuid, number>;
+  invitations: Map<Uuid, Waiting>;
+  fetched: Map<Uuid, number>;
+  /** Of a request: who has not accepted yet. */
+  asked: Uuid | null;
+};
+type Person = { entries: string[]; confirmation: string | null; version: number };
+type Session = { account: Uuid; device: () => Uuid; onFrame: (frame: ProtectedFrame) => void };
+
+/** What a test does to a request: it never arrives, its answer never does, or the server says no. */
+export type Fault = 'lost' | 'unanswered' | ServerRefusal | null;
+
+const refuse = (status: number, code: string): never => {
+  throw new ServerRefusal(status, code);
+};
+type EntryView = { identity: string; number: number; action: string; device: Uuid; by: Uuid };
+const read = (text: string): EntryView & { deviceClass: string } =>
+  readFake(fromBase64Url(text) ?? new Uint8Array()) as never;
+
+type Handlers = {
+  [R in ProtectedRoute]?: (
+    me: Session,
+    input: {
+      id: Uuid;
+      query: Readonly<Record<string, string>>;
+      body: ProtectedRoutes[R] extends { body: infer B } ? B : null;
+    },
+  ) => ProtectedRoutes[R] extends { answer: infer A } ? A : never;
+};
+
+export class Office {
+  now: UnixSeconds;
+  readonly people = new Map<Uuid, Person>();
+  readonly packages = new Map<Uuid, { package: string; lastResort: boolean }[]>();
+  readonly chats = new Map<Uuid, Chat>();
+  readonly pieces = new Map<Hash, string>();
+  readonly #asked: { account: Uuid; route: string }[] = [];
+  /** Envelopes in one answer. */
+  answerSize = 200;
+  fault: (route: string, device: Uuid) => Fault = () => null;
+  /** A server that says no to a text and does something with it all the same. */
+  onRefused: (text: TextBody) => void = () => undefined;
+  /** Whether frames reach anybody. They are hints and may all be lost. */
+  hasFrames = true;
+  readonly #sessions = new Set<Session>();
+  #version = 0;
+
+  constructor(now: UnixSeconds) {
+    this.now = now;
+  }
+
+  /** One device's session. */
+  host(
+    account: Uuid,
+    device: () => Uuid,
+    onFrame: (frame: ProtectedFrame) => void = () => undefined,
+  ): HttpPostHost {
+    const me: Session = { account, device, onFrame };
+    this.#sessions.add(me);
+    return {
+      now: () => this.now,
+      request: async (request) => {
+        // What travels is text, both ways.
+        const sent = JSON.parse(JSON.stringify(request)) as PostRequest;
+        const { route, id } = routeOf(sent);
+        this.#asked.push({ account, route });
+        const fault = this.fault(route, device());
+        await Promise.resolve();
+        if (fault === 'lost') throw new Error('no answer');
+        if (fault instanceof ServerRefusal) {
+          if (route.endsWith('/texts')) this.onRefused(sent.body as TextBody);
+          throw fault;
+        }
+        const handler = this.#handlers[route] as
+          ((me: Session, input: object) => unknown) | undefined;
+        if (handler === undefined) return refuse(404, 'no_route');
+        const answer: unknown = handler(me, { id, query: sent.query, body: sent.body });
+        if (fault === 'unanswered') throw new Error('no answer');
+        return JSON.parse(JSON.stringify(answer)) as unknown;
+      },
+      download: () => Promise.reject(new Error('no answer')),
+      accept: (_conversation, chat) => {
+        const found = this.#chat(chat);
+        if (found.asked === account) found.asked = null;
+        return Promise.resolve();
+      },
+    };
+  }
+
+  /** What was asked since the last time, of one account or of all. */
+  asked(of: Uuid | null = null): string[] {
+    const asked = this.#asked.splice(0);
+    return asked.filter(({ account }) => of === null || account === of).map(({ route }) => route);
+  }
+
+  devicesOf(account: Uuid): Uuid[] {
+    let devices: Uuid[] = [];
+    for (const entry of this.people.get(account)?.entries ?? []) {
+      const { action, device, by, deviceClass } = read(entry);
+      if (action === 'first') devices = [];
+      if (action === 'replace') devices = devices.filter((one) => one !== by);
+      if (action === 'remove') devices = devices.filter((one) => one !== device);
+      else if (deviceClass !== 'recovery') devices.push(device);
+    }
+    return devices;
+  }
+
+  /** Forgets everything up to a place, as after a long time. */
+  end(chat: Uuid, place: number): void {
+    const found = this.#chat(chat);
+    const gone = found.envelopes.filter((one) => one.place <= place);
+    found.lostChanges.push(...gone.filter(({ kind }) => kind !== 'text').map((one) => one.place));
+    found.envelopes = found.envelopes.filter((one) => one.place > place);
+    found.ended = place;
+  }
+
+  #chat(chat: Uuid): Chat {
+    return this.chats.get(chat) ?? refuse(404, 'not_found');
+  }
+  #mine(me: Session, id: Uuid): Chat {
+    const chat = this.#chat(id);
+    return chat.people.has(me.account) ? chat : refuse(404, 'not_found');
+  }
+  #versionOf(chat: Chat): number {
+    const versions = [...chat.people].map(([account, since]) =>
+      Math.max(since, this.people.get(account)?.version ?? 0),
+    );
+    return Math.max(...versions);
+  }
+  #headOf(chat: Chat): number {
+    return chat.envelopes.at(-1)?.place ?? chat.ended;
+  }
+  #viewsOf(account: Uuid) {
+    return (this.people.get(account)?.entries ?? []).map((entry) => ({ entry, view: read(entry) }));
+  }
+
+  #proof(account: Uuid): LogProofAnswer {
+    const values = this.#viewsOf(account).map(({ view }) => ({
+      value: {
+        type: 'account' as const,
+        identity: view.identity,
+        number: view.number,
+        listHash: fakeHash(JSON.stringify(view)),
+      },
+      epoch: 1,
+    }));
+    const state = { epoch: 1, root: fakeHash('root 1') };
+    const proof = fakeLogProof({ type: 'account', account }, values, state, this.now);
+    return { ...proof, bytes: toBase64Url(proof.bytes) };
+  }
+  #lists(account: Uuid, known: number, identity: Hash | null): DeviceListAnswer {
+    const views = this.#viewsOf(account);
+    const current = views.at(-1)?.view.identity ?? '';
+    return {
+      account,
+      identity: current,
+      entries: views
+        .filter(
+          ({ view }) => view.identity === current && (identity !== current || view.number > known),
+        )
+        .map(({ entry }) => entry),
+      confirmation: this.people.get(account)?.confirmation ?? null,
+      proof: views.length === 0 ? null : this.#proof(account),
+      handleProof: null,
+    };
+  }
+
+  #store(chat: Chat, one: Omit<Envelope, 'place' | 'at'>): number {
+    const place = this.#headOf(chat) + 1;
+    chat.envelopes.push({ ...one, place, at: this.now });
+    if (!this.hasFrames) return place;
+    for (const { device, onFrame } of this.#sessions) {
+      if (chat.members.some((member) => member.device === device())) {
+        onFrame({ type: 'chat_queue', chat: chat.chat, head: place });
+      }
+    }
+    return place;
+  }
+  #invite(chat: Chat, invitation: InvitationBody | null, place: number): void {
+    if (invitation === null) return;
+    const { welcome, roster, tree } = invitation;
+    for (const { device, secrets } of invitation.devices) {
+      chat.invitations.set(device, { place, welcome, roster, tree, secrets });
+    }
+  }
+  #keepPieces(pieces: readonly string[]): void {
+    for (const piece of pieces) {
+      this.pieces.set(fakeHash((fromBase64Url(piece) ?? new Uint8Array()).join()), piece);
+    }
+  }
+  #hasTree(invitation: InvitationBody | null): void {
+    this.#keepPieces(invitation?.pieces ?? []);
+    if (invitation?.tree.some((hash) => !this.pieces.has(hash))) refuse(409, 'tree_missing');
+  }
+  #begin(chat: Chat, me: Session, body: StartBody): void {
+    this.#hasTree(body.invitation);
+    chat.period = body.period;
+    chat.epoch = body.epoch;
+    chat.members = [
+      { account: me.account, device: me.device() },
+      ...(body.invitation?.devices ?? []).map(({ account, device }) => ({ account, device })),
+    ];
+    const { period, epoch } = body;
+    const place = this.#store(chat, {
+      kind: 'start',
+      period,
+      epoch,
+      message: null,
+      bytes: null,
+      removeHash: null,
+    });
+    this.#invite(chat, body.invitation, place);
+    if (body.text !== null) this.#text(chat, me, body.text);
+  }
+  #text(chat: Chat, me: Session, text: TextBody): number {
+    chat.sendNumbers.set(me.device(), text.sendNumber);
+    const { period, epoch, message, envelope: bytes, removeHash } = text;
+    return this.#store(chat, { kind: 'text', period, epoch, message, bytes, removeHash });
+  }
+  #check(chat: Chat, me: Session, body: TextBody | ChangeBody): void {
+    if (!this.devicesOf(me.account).includes(me.device())) refuse(403, 'device_not_active');
+    if (chat.asked === me.account) refuse(403, 'request_not_accepted');
+    if (!chat.members.some(({ device }) => device === me.device())) refuse(404, 'not_found');
+    if (body.period !== chat.period) refuse(409, 'period_over');
+    if (body.epoch !== chat.epoch) refuse(409, 'epoch_over');
+    if (body.sendNumber <= (chat.sendNumbers.get(me.device()) ?? 0)) refuse(409, 'state_old');
+    if (body.lists !== this.#versionOf(chat)) refuse(409, 'list_changed');
+  }
+  #queue(chat: Chat, me: Session): QueueAnswer {
+    return {
+      chat: chat.chat,
+      kind: chat.kind,
+      conversationId: null,
+      roomId: chat.room,
+      period: chat.period,
+      epoch: chat.epoch,
+      head: this.#headOf(chat),
+      ended: chat.ended,
+      fetched: chat.fetched.get(me.device()) ?? 0,
+      invitedAt: chat.invitations.get(me.device())?.place ?? null,
+      isRequest: chat.asked === me.account,
+      lists: this.#versionOf(chat),
+      rejoins: [],
+    };
+  }
+
+  readonly #handlers: Handlers = {
+    'GET /chat-devices': (me) => ({
+      ...this.#lists(me.account, 0, null),
+      devices: this.devicesOf(me.account).map((device) => ({
+        device,
+        deviceClass: 'ios',
+        lastSeenOn: null,
+        isThis: device === me.device(),
+      })),
+      packagesLeft: this.packages.get(me.device())?.length ?? 0,
+    }),
+    'POST /chat-devices/entries': (me, { body }) => {
+      const person = this.people.get(me.account) ?? { entries: [], confirmation: null, version: 0 };
+      if (person.entries.length !== body.expected) refuse(409, 'list_changed');
+      this.#version += 1;
+      const entries = [...person.entries, body.entry];
+      this.people.set(me.account, { ...person, entries, version: this.#version });
+      return { number: entries.length };
+    },
+    'POST /chat-devices/confirm': (me, { body }) => {
+      const person = this.people.get(me.account);
+      if (person === undefined) return refuse(404, 'not_found');
+      person.confirmation = body.confirmation;
+      return null;
+    },
+    'POST /chat-devices/packages': (me, { body }) => {
+      this.packages.set(me.device(), [
+        ...body.packages,
+        ...(this.packages.get(me.device()) ?? []).filter(({ lastResort }) => !lastResort),
+      ]);
+      return { left: body.packages.length };
+    },
+    'POST /chat-identities': (_me, { body }) => ({
+      lists: body.people
+        .filter(({ account }) => this.people.has(account))
+        .map(({ account, known, identity }) => this.#lists(account, known, identity)),
+    }),
+    'POST /chat-packages': (_me, { body }) => ({
+      packages: body.devices.flatMap(({ account, device }) => {
+        const left = this.packages.get(device) ?? [];
+        const taken = left.find(({ lastResort }) => !lastResort) ?? left[0];
+        if (taken === undefined) return [];
+        if (!taken.lastResort) left.splice(left.indexOf(taken), 1);
+        return [{ account, device, package: taken.package }];
+      }),
+    }),
+    'POST /chat-trees': (_me, { body }) => {
+      this.#keepPieces(body.pieces);
+      return null;
+    },
+    'POST /protected-chats': (me, { body }) => {
+      const { chat: id, kind, person, room, start } = body;
+      const known =
+        this.chats.get(id) ??
+        [...this.chats.values()].find(
+          ({ kind: one, people }) =>
+            one === 'dm' && kind === 'dm' && people.has(me.account) && people.has(person ?? ''),
+        );
+      if (known !== undefined) return this.#queue(known, me);
+      this.#version += 1;
+      const people = person === null ? [me.account] : [me.account, person];
+      const chat: Chat = {
+        chat: id,
+        kind,
+        room,
+        period: 0,
+        epoch: 0,
+        envelopes: [],
+        ended: 0,
+        lostChanges: [],
+        people: new Map(people.map((one) => [one, this.#version])),
+        members: [],
+        sendNumbers: new Map(),
+        invitations: new Map(),
+        fetched: new Map(),
+        asked: person,
+      };
+      this.#hasTree(start.invitation);
+      this.chats.set(id, chat);
+      this.#begin(chat, me, start);
+      return this.#queue(chat, me);
+    },
+    'GET /chat-queues': (me) => ({
+      queues: [...this.chats.values()]
+        .filter(({ people }) => people.has(me.account))
+        .map((chat) => this.#queue(chat, me)),
+      nextCursor: null,
+    }),
+    'GET /chat-queues/{id}/people': (me, { id, query }) => {
+      const chat = this.#mine(me, id);
+      const lists = this.#versionOf(chat);
+      if (Number(query['known'] ?? 0) === lists) return null;
+      return {
+        lists,
+        people: [...chat.people.keys()].map((account) => ({
+          account,
+          role: 'member',
+          listNumber: this.people.get(account)?.entries.length ?? null,
+          devices: chat.members.filter((one) => one.account === account).map((one) => one.device),
+        })),
+      };
+    },
+    'POST /chat-queues/envelopes': (me, { body }) => {
+      let left = this.answerSize;
+      let more = false;
+      const queues = body.queues.flatMap(({ chat: id, after }) => {
+        const chat = this.chats.get(id);
+        if (!chat?.people.has(me.account)) return [];
+        const envelopes: EnvelopeAnswer[] = [];
+        for (const one of chat.envelopes) {
+          if (one.place <= after) continue;
+          if (left === 0) {
+            more = true;
+            break;
+          }
+          left -= 1;
+          const { place, period, epoch, kind, message, bytes, at } = one;
+          const createdAt = new Date(at * 1_000).toISOString();
+          envelopes.push({ place, period, epoch, kind, message, bytes, createdAt });
+        }
+        const lostChange = chat.lostChanges.some((place) => place > after);
+        return [{ chat: id, envelopes, head: this.#headOf(chat), ended: chat.ended, lostChange }];
+      });
+      return { queues, more };
+    },
+    'POST /chat-queues/{id}/texts': (me, { id, body }) => {
+      const chat = this.#mine(me, id);
+      const known = chat.envelopes.find(({ message }) => message === body.message);
+      const createdAt = new Date(this.now * 1_000).toISOString();
+      if (known !== undefined) return { place: known.place, createdAt };
+      this.#check(chat, me, body);
+      return { place: this.#text(chat, me, body), createdAt };
+    },
+    'POST /chat-queues/{id}/changes': (me, { id, body }) => {
+      const chat = this.#mine(me, id);
+      this.#check(chat, me, body);
+      this.#hasTree(body.invitation);
+      const gone = new Set(body.removed.map(({ device }) => device));
+      chat.members = [
+        ...chat.members.filter(({ device }) => !gone.has(device)),
+        ...(body.invitation?.devices ?? []).map(({ account, device }) => ({ account, device })),
+      ];
+      chat.sendNumbers.set(me.device(), body.sendNumber);
+      chat.epoch = body.epoch + 1;
+      const { period, epoch, change: bytes } = body;
+      const envelope = { kind: 'change', period, epoch, message: null, bytes } as const;
+      const place = this.#store(chat, { ...envelope, removeHash: null });
+      this.#invite(chat, body.invitation, place);
+      return { place };
+    },
+    'POST /chat-queues/{id}/periods': (me, { id, body }) => {
+      const chat = this.#mine(me, id);
+      if (body.period !== chat.period + 1 || body.previousPlace !== this.#headOf(chat)) {
+        refuse(409, 'period_over');
+      }
+      this.#begin(chat, me, body);
+      return this.#queue(chat, me);
+    },
+    'GET /chat-queues/{id}/invitation': (me, { id, query }) => {
+      const found = this.#mine(me, id).invitations.get(me.device());
+      if (found?.place !== Number(query['place'])) return refuse(404, 'not_found');
+      const { place, welcome, secrets, roster, tree } = found;
+      return {
+        place,
+        welcome,
+        secrets,
+        roster,
+        tree: tree.map((hash) => ({ hash, bytes: this.pieces.get(hash) ?? null, url: null })),
+      };
+    },
+    'POST /chat-queues/{id}/invitation/taken': (me, { id, body }) => {
+      this.#mine(me, id).fetched.set(me.device(), body.place);
+      return null;
+    },
+    'POST /chat-queues/fetched': (me, { body }) => {
+      for (const { chat, place } of body.queues) {
+        this.#mine(me, chat).fetched.set(me.device(), place);
+      }
+      return null;
+    },
+    'POST /chat-queues/{id}/removals': (me, { id, body }) => {
+      const found = this.#mine(me, id).envelopes.find(({ message }) => message === body.message);
+      const hash = fakeHash((fromBase64Url(body.token) ?? new Uint8Array()).join());
+      if (found?.removeHash !== hash) return refuse(404, 'not_found');
+      found.bytes = null;
+      return null;
+    },
+    'GET /messages/{id}/state': (me, { id }) => {
+      for (const { people, envelopes } of this.chats.values()) {
+        const found = envelopes.find(({ message }) => message === id);
+        if (people.has(me.account) && found !== undefined)
+          return { stored: true, place: found.place };
+      }
+      return { stored: false, place: null };
+    },
+  };
+}
+
+function routeOf({ method, path }: PostRequest): { route: ProtectedRoute; id: Uuid } {
+  const id = /[0-9a-f]{8}-[0-9a-f-]{27}/.exec(path)?.[0] ?? '';
+  const route = `${method} ${id === '' ? path : path.replace(id, '{id}')}`;
+  return { route: route as ProtectedRoute, id };
+}

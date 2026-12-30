@@ -1,0 +1,168 @@
+import type {
+  ChatKind,
+  DevicePackage,
+  DeviceRef,
+  Hash,
+  JoinInput,
+  LearnInput,
+  PreparedChange,
+  PreparedStart,
+  SealedText,
+  UnixSeconds,
+  Uuid,
+} from '../types.ts';
+
+// Where envelopes come from and where they go. The engine knows of no route and no table: what the
+// server is told can become less without a change to it.
+//
+// The engine relies on one promise: a text is taken only under the current epoch of its chat, and
+// everything of one chat stands in one order, the same for every device.
+
+/** A chat as the server has it. */
+export type ChatNews = {
+  chat: Uuid;
+  kind: ChatKind;
+  conversation: Uuid | null;
+  room: Uuid | null;
+  period: number;
+  /** The place of the newest envelope. */
+  head: number;
+  /** A welcome waits for this device at that place. */
+  invitedAt: number | null;
+  /** Somebody unknown asks: nothing is put into the queue before the person accepts. */
+  isRequest: boolean;
+  /** The version of the chat's people and of their lists. */
+  lists: number;
+};
+
+export type Arrived = { place: number; at: UnixSeconds } & (
+  | {
+      type: 'envelope';
+      kind: 'text' | 'change';
+      period: number;
+      message: Uuid | null;
+      bytes: Uint8Array;
+    }
+  /** A new period begins. Whoever is in it has an invitation at this place. */
+  | { type: 'start'; period: number }
+  /** A text that was taken away before this device fetched it. */
+  | { type: 'gone' }
+  /** Every place up to this one has ended. */
+  | { type: 'ended'; lostChange: boolean }
+);
+
+export type PostErrorCode =
+  /** Whether it arrived is not known. Every other code says that nothing was stored. */
+  | 'no_answer'
+  /** What the envelope goes by is over: the queue is read first, then it is made anew. */
+  | 'read_first'
+  /** A limit, or a part that is closed for now. It goes by itself later. */
+  | 'later'
+  /** Never: blocked, declined, or not allowed. */
+  | 'refused'
+  /** This device sent more before than it remembers. */
+  | 'state_old'
+  /** This device is on no list any more. */
+  | 'device_gone';
+
+export class PostError extends Error {
+  override readonly name = 'PostError';
+  readonly code: PostErrorCode;
+  /** With `refused`, the server's own code for the screen; else null. */
+  readonly reason: string | null;
+  readonly afterSeconds: number | null;
+  constructor(
+    code: PostErrorCode,
+    reason: string | null = null,
+    afterSeconds: number | null = null,
+  ) {
+    super(code);
+    this.code = code;
+    this.reason = reason;
+    this.afterSeconds = afterSeconds;
+  }
+}
+
+/** A change or a start as it waits on this device and is posted, the same each time. */
+export type OutgoingChange =
+  | { way: 'change'; prepared: PreparedChange; lists: number }
+  | {
+      way: 'start' | 'period';
+      prepared: PreparedStart;
+      previousPlace: number | null;
+      kind: ChatKind;
+      person: Uuid | null;
+      room: Uuid | null;
+      /** The first text goes with it: both are stored, or nothing. */
+      text: OutgoingText | null;
+      /** It was posted, and no answer came. */
+      isUnanswered: boolean;
+    };
+/** A sealed text, posted the same each time. */
+export type OutgoingText = Pick<
+  SealedText,
+  'message' | 'period' | 'epoch' | 'envelope' | 'sendNumber' | 'removeHash'
+> & { lists: number; uploads: readonly Uuid[] };
+
+export type PersonsLists = Omit<LearnInput, 'now'>;
+/** What this device has of somebody's list. */
+export type KnownList = { account: Uuid; identity: Hash | null; number: number };
+export type OwnDevices = {
+  entries: readonly Uint8Array[];
+  packagesLeft: number;
+};
+
+export interface Post {
+  /** Every chat of this device. */
+  chats(): Promise<readonly ChatNews[]>;
+  /**
+   * What came after a place, of many chats at once and in its order. With `more` there is something
+   * left, and the engine asks again from where it is then.
+   */
+  arrived(wanted: readonly { chat: Uuid; after: number }[]): Promise<{
+    chats: readonly { chat: Uuid; head: number; arrived: readonly Arrived[] }[];
+    more: boolean;
+  }>;
+  /** The server may forget what stands up to these places. */
+  fetched(places: readonly { chat: Uuid; place: number }[]): Promise<void>;
+  invitation(
+    chat: Uuid,
+    place: number,
+  ): Promise<Pick<JoinInput, 'welcome' | 'secrets' | 'roster' | 'tree'>>;
+  invitationTaken(chat: Uuid, place: number): Promise<void>;
+  /** The person accepts a request: from now on the server takes texts of this side. */
+  accept(chat: Uuid, conversation: Uuid | null): Promise<void>;
+
+  /** The same text again gets the same answer. */
+  text(chat: Uuid, text: OutgoingText): Promise<{ place: number }>;
+  /** The same change again is answered with `read_first`: the queue says whether it is there. */
+  change(chat: Uuid, prepared: PreparedChange, lists: number): Promise<{ place: number }>;
+  /**
+   * A new chat, with the server's news of it. Another chat than the one asked for: these two people have
+   * one already.
+   */
+  start(chat: Uuid, start: Extract<OutgoingChange, { way: 'start' | 'period' }>): Promise<ChatNews>;
+  /** Whether the server has a text, however old. */
+  isStored(message: Uuid): Promise<boolean>;
+  /** Takes the bytes of an own text away from the server. */
+  remove(chat: Uuid, message: Uuid, token: Uint8Array): Promise<void>;
+
+  /** The people of a chat and the numbers of their lists, when they changed since a version. */
+  people(
+    chat: Uuid,
+    since: number,
+  ): Promise<{ lists: number; people: readonly { account: Uuid; number: number }[] } | null>;
+  /** What is new of the lists of these people. Who has no protected device is left out. */
+  lists(known: readonly KnownList[]): Promise<readonly PersonsLists[]>;
+  /** One package for each device. A device without any is left out. */
+  packages(chat: Uuid | null, devices: readonly DeviceRef[]): Promise<readonly DevicePackage[]>;
+
+  // This account's own devices
+  ownDevices(): Promise<OwnDevices>;
+  /** `expected` is the number of the entry before it. */
+  entry(entry: Uint8Array, expected: number): Promise<void>;
+  confirm(confirmation: Uint8Array): Promise<void>;
+  givePackages(
+    packages: readonly { package: Uint8Array; lastResort: boolean; expiresAt: UnixSeconds }[],
+  ): Promise<void>;
+}

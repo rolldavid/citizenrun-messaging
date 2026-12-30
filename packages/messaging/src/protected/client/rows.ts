@@ -1,0 +1,135 @@
+import type {
+  ChatBrief,
+  ChatKind,
+  DeviceRef,
+  HeldReason,
+  OutgoingState,
+  ProtectedContent,
+  UnixSeconds,
+  Uuid,
+} from '../types.ts';
+import type { OutgoingChange, OutgoingText } from './post.ts';
+
+// What this device keeps beside the records of the core. In a browser the names of the rows, the chat they
+// stand under and their order can be read by whoever has the files; the rest cannot.
+
+/** Why a chat stands still although nothing about its people is open. */
+export type ChatTrouble =
+  /** The application is too old for what came. */
+  | 'update'
+  /** Two contradicting answers about somebody's devices. */
+  | 'stopped'
+  /** This device is not in the chat. */
+  | 'not_in';
+
+export type ChatRow = {
+  chat: Uuid;
+  kind: ChatKind;
+  conversation: Uuid | null;
+  room: Uuid | null;
+  /** Everybody in it, this person included. */
+  people: readonly Uuid[];
+  /** The server says that somebody unknown asks here. */
+  isRequest: boolean;
+  /** Made here: the server does not know it yet. */
+  isNew: boolean;
+  /** Null before this device has the keys of the chat. */
+  status: ChatBrief | null;
+  /** The place up to which the server was told that this device has it. */
+  reported: number;
+  /** An invitation that was taken and not yet reported. */
+  takenAt: number | null;
+  /** A change on its way. The core holds one as well: both are stored together. */
+  pending: OutgoingChange | null;
+  trouble: ChatTrouble | null;
+  /** The version of its people's lists this device has read, and the newest it heard of. */
+  lists: number;
+  newestLists: number;
+  /** A text came since the keys of the chat were renewed. */
+  wantsRenewal: boolean;
+  /** Its devices are to be brought to the lists although nobody writes. */
+  wantsChange: boolean;
+  /** Places that were passed without a text, which a sender's next text will count as missing. */
+  passed: number;
+  /** Devices that wrote since then: what they left out has been said. */
+  heardSince: readonly Uuid[];
+  name: string | null;
+  /** The newest line that is shown in a list. */
+  last: LastLine | null;
+  unread: number;
+  readPlace: number;
+};
+export type LastLine = {
+  message: Uuid;
+  from: Uuid;
+  time: UnixSeconds;
+  place: number;
+  content: ProtectedContent | null;
+};
+
+export type TextRow = {
+  type: 'text';
+  chat: Uuid;
+  message: Uuid;
+  from: DeviceRef;
+  time: UnixSeconds;
+  /** Null until the server has it. */
+  place: number | null;
+  replyTo: Uuid | null;
+  /** Null when it was removed. */
+  content: ProtectedContent | null;
+  /** Handles of its files, sealed for this device. */
+  files: readonly Uint8Array[];
+  state: 'read' | 'blocked' | 'removed' | 'sending' | 'sent';
+  /** Of an own text: takes its bytes away from the server. */
+  removeToken: Uint8Array | null;
+};
+/** Lines between the texts. */
+export type NoteRow = { chat: Uuid; place: number; at: UnixSeconds } & (
+  | { type: 'people'; by: Uuid; came: readonly Uuid[]; left: readonly Uuid[] }
+  | { type: 'named'; by: Uuid; name: string }
+  | { type: 'left'; by: Uuid }
+  | { type: 'restarted' }
+  /** A text or a change that is there and says nothing to this device. */
+  | { type: 'unreadable' }
+  /** `texts` of one sender, or every one between two times. */
+  | { type: 'missing'; texts: number | null; since: UnixSeconds | null }
+);
+export type Line = TextRow | NoteRow;
+
+/** Why a text waits. */
+export type WaitReason =
+  | HeldReason
+  | 'offline'
+  | 'later'
+  /** A person's device has handed in no keys to begin with. */
+  | 'keys_missing'
+  | 'request'
+  | 'update'
+  | 'stopped'
+  | 'not_in';
+
+/** A text that has to leave, or a word to the other devices that no screen shows. */
+export type OutgoingRow = {
+  chat: Uuid;
+  message: Uuid;
+  /** Later ones of a chat never go before earlier ones. */
+  number: number;
+  time: UnixSeconds;
+  state: Extract<OutgoingState, 'not_sent' | 'sending' | 'waiting' | 'ask_again' | 'refused'>;
+  waitsFor: { reason: WaitReason; account: Uuid | null } | null;
+  /** The server's code for the screen. */
+  refusal: string | null;
+  /** The person pressed "Send now": its age is no question any more. */
+  isWanted: boolean;
+  replyTo: Uuid | null;
+  content: ProtectedContent;
+  files: readonly Uint8Array[];
+  /** Uploads that go with it. */
+  uploads: readonly Uuid[];
+  /** Posted the same until an answer came. */
+  sealed: OutgoingText | null;
+};
+
+/** Texts without a place stand after all others. */
+export const UNPLACED = 1e15;

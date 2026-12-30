@@ -70,6 +70,15 @@ function toBytes(value: unknown): Uint8Array {
   return Uint8Array.from(bytes);
 }
 
+/** What the server of a test may look at. The real one reads lists and never a text. */
+export function readFake(bytes: Uint8Array): Readonly<Record<string, unknown>> {
+  let text = '';
+  for (const byte of bytes) {
+    text += `%${byte.toString(16).padStart(2, '0')}`;
+  }
+  return JSON.parse(decodeURIComponent(text).slice(MARK.length)) as Record<string, unknown>;
+}
+
 /** Whatever is not an object of the kind asked for is refused, as the real core refuses it. */
 function fromBytes<T extends { is: string }>(bytes: Uint8Array, is: T['is']): T {
   let value: unknown;
@@ -161,6 +170,7 @@ type Text = {
   time: number;
   replyTo: Uuid | null;
   running: number;
+  void: number[];
   content: ProtectedContent;
   files: string[];
   ownList: number;
@@ -190,6 +200,10 @@ type StoredChat = {
   members: Member[];
   state: 'starting' | 'active' | 'request' | 'broken' | 'out';
   running: number;
+  /** Own texts that were not read back yet, with their running numbers. */
+  onTheirWay: { message: Uuid; running: number }[];
+  /** Numbers of texts the server said no to. Every text names them until one of those was read back. */
+  void: number[];
   heard: Record<string, number>;
   seen: string[];
   pending: { change: Change; id: Uuid } | null;
@@ -766,6 +780,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (text.logState !== null) {
       hear(text.logState);
     }
+    if (text.from.device === me().device) {
+      chat.onTheirWay = chat.onTheirWay.filter(({ message }) => message !== text.message);
+      chat.void = chat.void.filter((number) => number > text.running);
+    }
+    const isVoid = (number: number): boolean => number > heard && number < text.running;
     chat.seen.push(text.message);
     chat.heard[keyOf(text.from)] = Math.max(heard, text.running);
     if (text.content.t === 'leave') {
@@ -780,7 +799,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       replyTo: text.replyTo,
       content: text.content,
       files: text.files.map((handle) => toBytes(JSON.parse(handle))),
-      missingBefore: isMine(text.from) ? 0 : text.running - heard - 1,
+      missingBefore: isMine(text.from)
+        ? 0
+        : text.running - heard - 1 - text.void.filter(isVoid).length,
       logState: text.logState,
       newerLists: text.ownList > (listFor(text.from.account, now)?.number ?? 0),
     };
@@ -1234,6 +1255,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             members: [{ ...me(), deviceClass }],
             state: 'starting',
             running: old?.running ?? 0,
+            onTheirWay: [],
+            void: old?.void ?? [],
             heard: old?.heard ?? {},
             seen: [],
             pending: null,
@@ -1323,6 +1346,15 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           chatOf(chat).pending = null;
           return { writes: [chatRecord(chat)] };
         }),
+      unsent: (id, message) =>
+        call(() => {
+          const chat = chatOf(id);
+          for (const sealed of chat.onTheirWay) {
+            if (sealed.message === message) chat.void.push(sealed.running);
+          }
+          chat.onTheirWay = chat.onTheirWay.filter((sealed) => sealed.message !== message);
+          return { writes: [chatRecord(id)] };
+        }),
       seal: (seal: SealInput) =>
         call(() => {
           mustBeActive();
@@ -1336,6 +1368,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             return refuse('change_pending');
           }
           chat.running += 1;
+          chat.onTheirWay.push({ message: seal.message, running: chat.running });
           chat.sent += 1;
           const removeToken = Uint8Array.from({ length: 32 }, () => Math.floor(random() * 256));
           const text: Text = {
@@ -1348,6 +1381,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             time: seal.time,
             replyTo: seal.replyTo,
             running: chat.running,
+            void: chat.void,
             content: plain(seal.content),
             files: seal.files.map((handle) => JSON.stringify(fromBytes<Handle>(handle, 'handle'))),
             ownList: own.entries.length,
@@ -1657,6 +1691,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       members: tree.members,
       state: isRequest || old?.state === 'request' ? 'request' : 'active',
       running: old?.running ?? 0,
+      onTheirWay: [],
+      void: old?.void ?? [],
       heard: old?.heard ?? {},
       seen: [],
       pending: null,
