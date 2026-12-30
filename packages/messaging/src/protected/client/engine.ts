@@ -918,6 +918,12 @@ export class Engine {
     const [wait] = status.waitsFor;
     if (wait !== undefined) throw new Waits(wait.reason, wait.account);
     if (status.needed !== null || isRenewal) return this.#change(status);
+    if (next !== undefined && !row.wantsChange) {
+      // It could not be sealed, and nothing is asked for: a change of this very device stands in the queue,
+      // and the answer that would have told of it was lost.
+      await this.#readFirst(chat);
+      return 'read_first';
+    }
     await this.#kept.move((move) => {
       move.changeChat(chat, { wantsChange: false });
       return Promise.resolve();
@@ -1229,6 +1235,8 @@ export class Engine {
         await this.#settleStep(own);
         // Keys of the own group that are on their way go first.
         await this.#work(own, false);
+        const { lists = 0, newestLists = 0 } = this.#kept.chats.get(own) ?? {};
+        if (newestLists > lists) await this.#lists.read(own);
         const step = await this.#kept.move(async (move): Promise<OwnStep> => {
           await this.#kept.open(own);
           const list = await this.#core.lists.own(this.now());
@@ -1304,7 +1312,14 @@ export class Engine {
       await this.#tellOwn(move, own, this.#nameWord(), number + 1);
       await this.#tellOwn(move, own, { t: 'own_summary', contacts: 0, chats }, number + 2);
     });
-    if (step.do === 'let_in') await this.#readFirst(own);
+    if (step.do !== 'let_in') return;
+    try {
+      await this.#readFirst(own);
+    } catch (error) {
+      // The device is in. What it needs is told with the next round.
+      if (!(error instanceof PostError)) throw error;
+      this.#retryLater(error.afterSeconds);
+    }
   }
   #nameWord(): ProtectedContent {
     const { device } = this.#core.device;

@@ -200,6 +200,36 @@ describe('linking a second device', () => {
     }
   }, 60_000);
 
+  it('goes on after the first look at what it did was lost', async () => {
+    const { ann, ben, chat } = await pair();
+    const web = await world.device('ann', 'Browser');
+    // Nothing tells the first device that its own change stands in the queue.
+    world.office.hasFrames = false;
+    let state: 'before' | 'let in' | 'lost' = 'before';
+    world.office.fault = (route) => {
+      if (route === 'POST /chat-devices/pairings/{id}') state = 'let in';
+      if (state !== 'let in' || route !== 'POST /chat-queues/envelopes') return null;
+      state = 'lost';
+      return 'lost';
+    };
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ann.engine).readCode({ text });
+    await chatsOf(ann.engine).connect({ request });
+    // Somebody presses twice.
+    await expect(chatsOf(ann.engine).connect({ request })).rejects.toBeInstanceOf(Error);
+    await world.pass(120);
+    expect(state).toBe('lost');
+    world.office.hasFrames = true;
+    for (const who of [web, ann, web, ann]) {
+      await who.engine.sync();
+      await world.pass(60);
+    }
+    expect(await stateOf(web)).toMatchObject({ state: 'active' });
+    await ben.write(chat, 'to both');
+    await world.pass(60);
+    expect(await web.reads(chat)).toEqual(['other: to both']);
+  });
+
   it('is done once, whenever either application ends', async () => {
     for (const which of ['old', 'fresh'] as const) {
       const run = async (diesAt: number): Promise<number> => {
