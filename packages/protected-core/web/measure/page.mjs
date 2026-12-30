@@ -19,7 +19,9 @@ const PER_CHANGE = 100;
 const now = () => Math.floor(Date.now() / 1_000);
 const toText = (value) =>
   JSON.stringify(value, (_, one) =>
-    one instanceof Uint8Array ? { $b: one.toBase64({ alphabet: 'base64url', omitPadding: true }) } : one,
+    one instanceof Uint8Array
+      ? { $b: one.toBase64({ alphabet: 'base64url', omitPadding: true }) }
+      : one,
   );
 const fromText = (text) =>
   JSON.parse(text, (_, one) =>
@@ -61,14 +63,16 @@ async function measured(name, work) {
   return answer;
 }
 
-const timed = (door) => async (...input) => {
-  const from = performance.now();
-  try {
-    return await door(...input);
-  } finally {
-    if (step !== null) step.core += performance.now() - from;
-  }
-};
+const timed =
+  (door) =>
+  async (...input) => {
+    const from = performance.now();
+    try {
+      return await door(...input);
+    } finally {
+      if (step !== null) step.core += performance.now() - from;
+    }
+  };
 
 let inPage = null;
 /** The door to a core in this page. What it computes stops the page, as the slowing down is to show. */
@@ -131,7 +135,11 @@ class Phone {
     await this.store.write(
       [...writes].map(([key, value]) => {
         const group = key.startsWith('chat/') ? `chat/${key.split('/')[1]}` : '';
-        return { table: 'core', key, row: value === null ? null : { group, order: 0, bytes: value } };
+        return {
+          table: 'core',
+          key,
+          row: value === null ? null : { group, order: 0, bytes: value },
+        };
       }),
     );
     if (step !== null) {
@@ -166,7 +174,9 @@ class Phone {
   }
   async size() {
     const all = [await this.kept(''), await this.kept(`chat/${CHAT}`)];
-    return all.map((records) => records.reduce((sum, { key, value }) => sum + key.length + value.length, 0));
+    return all.map((records) =>
+      records.reduce((sum, { key, value }) => sum + key.length + value.length, 0),
+    );
   }
 }
 
@@ -179,7 +189,12 @@ const known = new Set();
 function sizeOfInvitation({ welcome, devices, tree, roster }) {
   const fresh = tree.filter(({ hash }) => !known.has(hash));
   for (const { hash } of tree) known.add(hash);
-  return welcome.length + roster.length + bytes(devices.map((one) => one.secrets)) + bytes(fresh.map((one) => one.bytes));
+  return (
+    welcome.length +
+    roster.length +
+    bytes(devices.map((one) => one.secrets)) +
+    bytes(fresh.map((one) => one.bytes))
+  );
 }
 const refs = ({ account, packages }) => packages.map(({ device }) => ({ account, device }));
 
@@ -200,7 +215,15 @@ async function story() {
       { account: ann.account, role: 'owner' },
       ...present.map(({ account }) => ({ account, role: 'member' })),
     ];
-    const input = { chat: CHAT, kind: 'group', period: 1, roster, packages, previousPlace: null, now: now() };
+    const input = {
+      chat: CHAT,
+      kind: 'group',
+      period: 1,
+      roster,
+      packages,
+      previousPlace: null,
+      now: now(),
+    };
     const { prepared, ...moved } = await ann.core.chats.start(input);
     await ann.keep(moved);
     cost.sent += sizeOfInvitation(prepared.invitation);
@@ -213,7 +236,11 @@ async function story() {
     measured(name, async (cost) => {
       await ann.learn(lists);
       cost.fetched += bytes(input.add.map((one) => one.package));
-      const { prepared, ...moved } = await ann.core.chats.change({ chat: CHAT, ...input, now: now() });
+      const { prepared, ...moved } = await ann.core.chats.change({
+        chat: CHAT,
+        ...input,
+        now: now(),
+      });
       await ann.keep(moved);
       cost.sent += prepared.change.length;
       if (prepared.invitation !== null) cost.sent += sizeOfInvitation(prepared.invitation);
@@ -252,8 +279,8 @@ async function story() {
     remove: [],
     roster: some.map(({ account }) => ({ account, role: 'member' })),
   });
-  // A full group first loses as many as are to come.
-  if (SIZE + 51 > AT_MOST) await change('remove fifty', goes(free.splice(-50)));
+  // A full group first loses as many as are to come: the new device and then the fifty.
+  if (SIZE + 51 > AT_MOST) await change('remove 51', goes(free.splice(-51)));
 
   const made = await zoe.core.packages.make(1, false, now());
   await zoe.keep(made);
@@ -265,10 +292,17 @@ async function story() {
     // Of whoever let this device in, the list is needed at once; those of all others may come later.
     await zoe.learn([{ account: ann.account, entries: ann.entries }]);
     const { welcome, roster, tree, devices } = added.invitation;
-    const input = { welcome, secrets: devices[0].secrets, tree: tree.map((one) => one.bytes), roster };
+    const input = {
+      welcome,
+      secrets: devices[0].secrets,
+      tree: tree.map((one) => one.bytes),
+      roster,
+    };
     cost.fetched += welcome.length + input.secrets.length + roster.length + bytes(input.tree);
     const expected = { chat: CHAT, kind: 'group', period: 1, people: null };
-    await zoe.keep(await zoe.core.chats.join({ ...input, place: added.place, expected, now: now() }));
+    await zoe.keep(
+      await zoe.core.chats.join({ ...input, place: added.place, expected, now: now() }),
+    );
   });
   const authors = present.filter(({ account }) => writers.includes(account));
   await measured('and learn the lists of eight', () => zoe.learn(authors));
@@ -314,7 +348,10 @@ async function story() {
     return { message, bytes: envelope };
   });
   const { read, bodies } = await others('take', text);
-  check('the others read it', bodies.length > 0 && bodies.every((body) => body === 'And one of mine'));
+  check(
+    'the others read it',
+    bodies.length > 0 && bodies.every((body) => body === 'And one of mine'),
+  );
   await ann.read(read);
   const status = await measured('ask who is in it', () => ann.core.chats.status(CHAT, now()));
   const { usage } = await navigator.storage.estimate();

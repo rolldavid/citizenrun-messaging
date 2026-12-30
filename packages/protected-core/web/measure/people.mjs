@@ -173,7 +173,9 @@ export async function groupOf(size, devices, { renewing, writing, spare }) {
     /** So many texts, the authors in turn. */
     write({ count }) {
       return Array.from({ length: count }, (_, i) => {
-        const { message, bytes } = active[i % active.length].say(`This is text ${i} of those that wait.`);
+        const { message, bytes } = active[i % active.length].say(
+          `This is text ${i} of those that wait.`,
+        );
         return envelope('text', message, bytes);
       });
     },

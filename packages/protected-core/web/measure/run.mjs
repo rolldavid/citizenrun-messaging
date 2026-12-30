@@ -16,10 +16,12 @@ import { groupOf } from './people.mjs';
 
 const [size, devices = 1, rate = 1, texts = 200] = process.argv.slice(2).map(Number);
 const program = process.env.BROWSER;
-if (!program || !size) throw new Error('BROWSER names the program of a browser, and people are needed');
+if (!program || !size)
+  throw new Error('BROWSER names the program of a browser, and people are needed');
 const packages = fileURLToPath(new URL('../../../', import.meta.url));
 const TYPES = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.ts': 'text/javascript' };
-const RULES = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'";
+const RULES =
+  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'";
 const PAGE =
   '<!doctype html><script type="module" src="/protected-core/web/measure/page.mjs"></script>';
 const MB = 1024 * 1024;
