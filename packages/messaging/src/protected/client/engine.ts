@@ -129,6 +129,8 @@ export class Engine {
   readonly setAside = new Map<Uuid, SetAside>();
   /** Chats whose change or new period was refused, and was made once more since. */
   readonly #refusedOnce = new Set<Uuid>();
+  /** Chats the server did not know for one question, and named again when another one was to follow. */
+  readonly #stands = new Set<Uuid>();
 
   static async open(
     host: EngineHost,
@@ -261,9 +263,12 @@ export class Engine {
         for (const one of chats) await this.#turns.get(one);
         if (chats.some((one) => this.#kept.chats.get(one)?.status == null)) void this.sync();
         await this.#fetch(chats);
-        const hasNewer = ({ lists, newestLists }: ChatRow): boolean => newestLists > lists;
+        const { account } = this.#core.device;
         const rows = chats.flatMap((one) => this.#kept.chats.get(one) ?? []);
-        if (rows.some(hasNewer)) this.#wantRound();
+        // A newer list is to be read, or another device of this person has accepted a request.
+        const isWanting = (row: ChatRow): boolean =>
+          row.newestLists > row.lists || (isAsked(row) && row.last?.from === account);
+        if (rows.some(isWanting)) this.#wantRound();
       }
       this.#reportLater();
     }).finally(() => {
@@ -328,6 +333,7 @@ export class Engine {
       for (const one of news) await this.#hear(move, one);
     });
     for (const { chat, head } of news) this.#knowHead(chat, head);
+    for (const { chat, isRequest } of news) if (!isRequest) await this.#acceptedElsewhere(chat);
     for (const one of news) {
       const status = this.#kept.chats.get(one.chat)?.status;
       const isInvited =
@@ -358,6 +364,23 @@ export class Engine {
     this.#reportLater();
     const [refusal] = refusals;
     if (refusal !== undefined) throw refusal;
+  }
+
+  /** A request this device has is none any more: the person has accepted it on another one. */
+  async #acceptedElsewhere(chat: Uuid): Promise<void> {
+    const isAsking = (): boolean => {
+      const row = this.#kept.chats.get(chat);
+      return row?.status?.state === 'request' && !row.isOver;
+    };
+    if (!isAsking()) return;
+    await this.#inTurn(chat, () =>
+      this.#kept.move(async (move) => {
+        if (!isAsking()) return;
+        await this.#kept.open(chat);
+        const { status } = move.took(await this.#core.chats.acceptRequest(chat, this.now()));
+        move.changeChat(chat, { status });
+      }),
+    );
   }
 
   /** One that is to follow another takes over what stands there: both keep still for it. */
@@ -1061,6 +1084,11 @@ export class Engine {
       return 'read_first';
     }
     const next = (await this.#kept.outgoing(chat)).find(({ state }) => !isStuck(state));
+    if (next !== undefined && reason === NOT_ACCEPTED) throw new Waits('later');
+    if (next !== undefined && reason === 'not_found' && this.#isGone(row)) {
+      await this.#isOver(chat);
+      return 'went';
+    }
     if (row.isOver && !isAsked(row)) {
       // It was no end after all: somebody is blocked. The next text asks once more.
       await this.#kept.move((move) => {
@@ -1286,13 +1314,15 @@ export class Engine {
           // Its time ran out on the way. With an id of today it is another try.
           const state = mayGo(next) ? 'sending' : 'ask_again';
           await this.#notStored(sent, { state, refusal: null });
-        } else if (reason === 'not_found' && this.#kept.chats.get(chat)?.kind === 'dm') {
+        } else if (reason === 'not_found' && this.#isGone(this.#kept.chats.get(chat))) {
           // A request that is over, or somebody is blocked. A new chat tells, and the text goes with it.
           await this.#notStored(sent, { state: 'sending', refusal: null });
-          await this.#kept.move((move) => {
-            move.changeChat(chat, { isOver: true });
-            return Promise.resolve();
-          });
+          await this.#isOver(chat);
+        } else if (reason === NOT_ACCEPTED) {
+          // The other one was faster and asks now. Nobody has refused this text: the next round finds the
+          // request, and it goes when the person accepts that.
+          await this.#notStored(sent, { state: 'sending', refusal: null });
+          throw new Waits('later');
         } else await this.#notStored(sent, { state: 'refused', refusal: reason });
         return 'went';
       }
@@ -1781,6 +1811,17 @@ export class Engine {
     if (isStill && waits) throw new Waits('later');
     return 'went';
   }
+  /** The server knows no such chat of two any more: the next text begins another one. */
+  #isGone(row: ChatRow | undefined): boolean {
+    if (row?.kind !== 'dm' || row.isNew || row.isOver) return false;
+    return !this.#stands.delete(row.chat);
+  }
+  #isOver(chat: Uuid): Promise<void> {
+    return this.#kept.move((move) => {
+      move.changeChat(chat, { isOver: true });
+      return Promise.resolve();
+    });
+  }
   #isFollowed(chat: Uuid): boolean {
     return [...this.#kept.chats.values()].some(({ previous }) => previous === chat);
   }
@@ -1841,7 +1882,7 @@ export class Engine {
       if (error.code !== 'read_first' && error.code !== 'refused') throw error;
       if (row.status === null) {
         // The other one asked first, or was faster: the next round finds the chat, and an invitation.
-        if (error.code === 'read_first' || error.reason === 'request_not_accepted') {
+        if (error.code === 'read_first' || error.reason === NOT_ACCEPTED) {
           await this.#forget(chat, null, null);
           if (row.previous !== null) await this.#giveBack(chat, row.previous);
           throw new Waits('later');
@@ -1935,7 +1976,8 @@ export class Engine {
    * chat this device is in has to be with the same person; into another one it goes with the people of
    * the own row, and the core refuses a group of others. False: it is no chat of theirs.
    */
-  async #moveTo({ chat, kind, people }: ChatRow, news: ChatNews): Promise<boolean> {
+  async #moveTo({ chat, kind, people, previous }: ChatRow, news: ChatNews): Promise<boolean> {
+    if (news.chat === previous) this.#stands.add(previous);
     const isSaid = news.person === null || people.includes(news.person);
     const isFree = this.#kept.chats.has(news.chat) || !this.#kept.moved.has(news.chat);
     if (kind === 'group' || news.kind !== kind || !isSaid || !isFree) return false;
@@ -2171,6 +2213,8 @@ const MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9
 
 /** A text is for the person it was written to, and for nobody else the server may name. */
 const WRONG_PERSON = 'wrong_person';
+/** What the server says when the other one of two people asks, and this one has not accepted. */
+const NOT_ACCEPTED = 'request_not_accepted';
 const placeOf = ({ status, outside }: ChatRow): number => status?.place ?? outside?.place ?? 0;
 
 /** Needs no question, however old it is: the person has answered it, or it is no text. */

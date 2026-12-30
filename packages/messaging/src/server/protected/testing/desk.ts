@@ -6,7 +6,12 @@ import type { HttpPostHost, PostRequest } from '../../../protected/client/http-p
 import { Gate } from '../../../protected/testing/gate.ts';
 import { kit } from '../../../protected/testing/kit.ts';
 import { routeOf } from '../../../protected/testing/office.ts';
-import type { Fault, OfficeOfTests, SessionOfTests } from '../../../protected/testing/office.ts';
+import type {
+  Fault,
+  OfficeOfTests,
+  OnItsWay,
+  SessionOfTests,
+} from '../../../protected/testing/office.ts';
 import type {
   ChangeBody,
   DeviceListAnswer,
@@ -127,6 +132,7 @@ export class Desk implements OfficeOfTests {
   readonly db: Db;
   now: UnixSeconds;
   fault: (route: string, device: Uuid) => Fault = () => null;
+  onItsWay: OnItsWay = () => Promise.resolve();
   hasFrames = true;
   /** When these people signed in last; null: just now. */
   signedInAt: UnixSeconds | null = null;
@@ -183,6 +189,7 @@ export class Desk implements OfficeOfTests {
           if (fault === 'silent') return SILENCE;
           if (fault === 'lost') throw new Error('no answer');
           if (fault instanceof ServerRefusal) throw fault;
+          await this.onItsWay(route, me.device(), false);
           const handler = this.#handlers[route] as
             ((me: SessionOfTests, input: object) => Promise<unknown>) | undefined;
           await this.#addPerson(me.account);
@@ -207,7 +214,9 @@ export class Desk implements OfficeOfTests {
           }
           await this.#sendFrames();
           if (fault === 'unanswered') throw new Error('no answer');
-          return this.#gate.say(route, answer);
+          const said = this.#gate.say(route, answer);
+          await this.onItsWay(route, me.device(), true);
+          return said;
         });
         return answer === SILENCE ? new Promise<never>(() => undefined) : answer;
       },

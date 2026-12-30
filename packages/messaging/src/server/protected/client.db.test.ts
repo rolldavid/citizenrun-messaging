@@ -342,7 +342,12 @@ describe('"Start fresh", after every device of somebody is lost', () => {
     await world.pass(60);
     await again.write(chat, 'I am');
     await world.pass(60);
-    expect(await ann.reads(chat)).toEqual(['me: first', 'me: are you back', 'other: I am']);
+    expect(await ann.reads(chat)).toEqual([
+      'me: first',
+      '(new_keys)',
+      'me: are you back',
+      'other: I am',
+    ]);
     expect((await again.reads(chat)).slice(-2)).toEqual(['other: are you back', 'me: I am']);
     const thread = await chatsOf(ann.engine).thread({ chat, before: null, limit: 50 });
     expect(thread?.people[0]?.changedAt).not.toBeNull();
@@ -365,6 +370,7 @@ describe('"Start fresh", after every device of somebody is lost', () => {
     expect(await ann.reads(chat)).toEqual([
       'me: first',
       'me: did you get this',
+      '(new_keys)',
       '(restarted)',
       'other: new phone',
       'me: good',

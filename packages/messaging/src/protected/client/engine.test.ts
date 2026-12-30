@@ -548,8 +548,9 @@ describe('reading', () => {
   it('hears of a text that comes while the answer to a question is on its way', async () => {
     const { ann, ben, chat } = await pair();
     let isFirst = true;
-    world.office.onItsWay = async (route, device) => {
-      if (route !== 'POST /chat-queues/envelopes' || device !== ben.id || !isFirst) return;
+    world.office.onItsWay = async (route, device, isAnswer) => {
+      if (!isAnswer || route !== 'POST /chat-queues/envelopes') return;
+      if (device !== ben.id || !isFirst) return;
       isFirst = false;
       await ann.write(chat, 'two');
     };

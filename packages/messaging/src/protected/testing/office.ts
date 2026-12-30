@@ -97,9 +97,12 @@ type Session = SessionOfTests;
 export type Fault = 'lost' | 'unanswered' | 'silent' | ServerRefusal | null;
 
 /** A server the client's tests run against: the one below in memory, or the real rules on a database. */
+/** So long a request travels, and after it the answer that is ready. */
+export type OnItsWay = (route: string, device: Uuid, isAnswer: boolean) => Promise<void>;
 export interface OfficeOfTests {
   now: UnixSeconds;
   fault: (route: string, device: Uuid) => Fault;
+  onItsWay: OnItsWay;
   /** Whether frames reach anybody. They are hints and may all be lost. */
   hasFrames: boolean;
   /** False while it works on a request. */
@@ -144,8 +147,7 @@ export class Office implements OfficeOfTests {
   fault: (route: string, device: Uuid) => Fault = () => null;
   /** A server that says no to a text and does something with it all the same. */
   onRefused: (text: TextBody) => void = () => undefined;
-  /** An answer that is ready travels as long as this takes. */
-  onItsWay: (route: string, device: Uuid) => Promise<void> = () => Promise.resolve();
+  onItsWay: OnItsWay = () => Promise.resolve();
   /** Whether frames reach anybody. They are hints and may all be lost. */
   hasFrames = true;
   readonly #gate = new Gate();
@@ -167,7 +169,7 @@ export class Office implements OfficeOfTests {
         const { route, id } = routeOf(sent);
         this.#asked.push({ account, route });
         const fault = this.fault(route, device());
-        await Promise.resolve();
+        await this.onItsWay(route, device(), false);
         if (fault === 'lost') throw new Error('no answer');
         if (fault === 'silent') return new Promise<never>(() => undefined);
         if (fault instanceof ServerRefusal) {
@@ -181,7 +183,7 @@ export class Office implements OfficeOfTests {
         const answer: unknown = handler(me, { id, query: sent.query, body: sent.body });
         if (fault === 'unanswered') throw new Error('no answer');
         const said = this.#gate.say(route, answer);
-        await this.onItsWay(route, device());
+        await this.onItsWay(route, device(), true);
         return said;
       },
       block: (person, isBlocked) => {
