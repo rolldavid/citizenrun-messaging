@@ -30,7 +30,7 @@ async function ownGroup(tx: Tx, accountId: string): Promise<{ id: Uuid; lists: n
   return own === undefined ? null : { id: own.id, lists: Number(own.lists) };
 }
 
-export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessions'>) {
+export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessions' | 'isOpen'>) {
   const { addEntry } = deviceLists(host);
 
   /** The new device asks. One session has one pairing: a new one takes the place of the last. */

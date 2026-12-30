@@ -26,7 +26,14 @@ import type {
 } from '../../../protected/types.ts';
 import type { Db, Tx } from '../../store/database.ts';
 import { directWrites } from '../../store/direct-writes.ts';
-import { DeviceIdTakenError, deviceLists, readDeviceList, readDevices } from '../devices.ts';
+import {
+  DeviceIdTakenError,
+  deviceLists,
+  hasRecoveryKey,
+  readDeviceList,
+  readDevices,
+} from '../devices.ts';
+import { dropExpired } from '../ending.ts';
 import type { ProtectedHost, ProtectedNote, SignatureChecks } from '../host.ts';
 import { claimPackages, countPackages, keyPackages } from '../packages.ts';
 import { pairings, readPairing } from '../pairings.ts';
@@ -163,6 +170,7 @@ export class Desk implements OfficeOfTests {
     };
     this.#rules = rulesOf({ ...testHost, checks, emit });
     this.now = now;
+    this.#swept = now;
   }
 
   get isAtRest(): boolean {
@@ -174,6 +182,13 @@ export class Desk implements OfficeOfTests {
   }
   #date(): Date {
     return new Date(this.now * 1_000);
+  }
+  #swept: UnixSeconds;
+  /** What the application's daily work takes away: old requests, proofs, codes and packages. */
+  async #dayIsOver(): Promise<void> {
+    if (this.now - this.#swept < 86_400) return;
+    this.#swept = this.now;
+    await this.db.transaction((tx) => dropExpired(tx, { now: this.#date(), limit: 1_000 }));
   }
 
   host(me: SessionOfTests): Omit<HttpPostHost, 'later'> {
@@ -198,6 +213,7 @@ export class Desk implements OfficeOfTests {
             this.#gate.take(me.account, route, sent, this.now);
             if (handler === undefined) return refuse(404, 'not_found');
             await this.#mustBeOpen();
+            await this.#dayIsOver();
             answer = await handler(me, { id, query: sent.query, body: sent.body });
           } catch (error) {
             // Before somebody's first device there is no list, and that is no fault.
@@ -415,6 +431,10 @@ export class Desk implements OfficeOfTests {
     };
   }
 
+  #shared(accountId: Uuid, people: readonly Uuid[]): Promise<Set<string>> {
+    return peopleShared(this.db, { accountId, people, sees: testHost.store.visibleTo });
+  }
+
   readonly #handlers: Handlers = {
     'GET /chat-devices': async (me) => {
       const list = (await this.#list(me.account, null)) ?? no('not_found');
@@ -424,6 +444,7 @@ export class Desk implements OfficeOfTests {
       return {
         ...list,
         devices,
+        hasRecoveryKey: await hasRecoveryKey(this.db, me.account),
         packagesLeft:
           own === undefined ? 0 : await countPackages(this.db, own.device, this.#date()),
       };
@@ -534,7 +555,7 @@ export class Desk implements OfficeOfTests {
       const allowed = new Set([
         me.account,
         ...(await this.#visibleAmong(this.db, me.account, people)),
-        ...(await peopleShared(this.db, { accountId: me.account, people })),
+        ...(await this.#shared(me.account, people)),
       ]);
       const lists: DeviceListAnswer[] = [];
       for (const { account, known, identity } of body.people) {
@@ -678,7 +699,7 @@ export class Desk implements OfficeOfTests {
     },
     'POST /protected-reports': async (me, { body: { id, person } }) => {
       if (person === me.account) refuse(422, 'cannot_report_self');
-      const shared = await peopleShared(this.db, { accountId: me.account, people: [person] });
+      const shared = await this.#shared(me.account, [person]);
       if (!shared.has(person)) no('not_found');
       this.reports.set(id, person);
       return { received: true };

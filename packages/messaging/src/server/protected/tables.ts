@@ -53,6 +53,10 @@ export const chatIdentities = pgTable(
     createdAt: time('created_at').notNull().defaultNow(),
     listNumber: integer('list_number').notNull(),
     listHash: bytea('list_hash').notNull(),
+    /** What the next entry is checked against. It goes to nobody. */
+    listState: bytea('list_state'),
+    /** For the account alone. */
+    hasRecoveryKey: boolean('has_recovery_key').notNull().default(false),
   },
   (table) => [
     primaryKey({ name: 'chat_identities_pkey', columns: [table.accountId, table.identity] }),

@@ -59,15 +59,15 @@ export function chatPoints(host: Pick<ProtectedHost, 'emit' | 'store'>) {
    */
   async function clearChat(
     tx: Tx,
-    input: { queueId: string; accountId: string; place: number },
+    input: { queueId: string; accountId: string; place: number; now?: Date },
   ): Promise<{ ok: true } | { ok: false; code: 'not_found' }> {
-    const { queueId, accountId, place } = input;
+    const { queueId, accountId, place, now } = input;
     const conversationId = (await readQueue(tx, queueId))?.conversationId ?? null;
     if (conversationId === null || !(await isInChat(tx, queueId, accountId))) {
       return { ok: false, code: 'not_found' };
     }
     // What the two may have written before in the open goes with it. Of somebody blocked it is gone.
-    await clearConversation(tx, { viewerId: accountId, conversationId });
+    await clearConversation(tx, { viewerId: accountId, conversationId, ...(now && { now }) });
     // index: chat_people_pkey, chat_queues_pkey
     const [moved] = await tx.execute<{ place: string }>(
       sql`insert into chat_people as mine (queue_id, account_id, cleared_place)

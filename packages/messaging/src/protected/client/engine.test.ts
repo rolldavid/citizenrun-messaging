@@ -735,14 +735,14 @@ describe('a chat after a declined request', () => {
 
   it('begins for the one who asked once the wait is over, and tells nothing before', async () => {
     const { ann, ben, chat } = await declined();
-    const message = await ann.write(chat, 'are you there');
-    expect(await ann.engine.kept.outgoing(chat)).toMatchObject([
-      { message, state: 'refused', refusal: 'awaiting_reply' },
-    ]);
-    expect(await ann.engine.discard(message)).toBe(true);
+    await ann.write(chat, 'are you there');
+    // As with a request that has no answer yet: it goes, and the one who declined hears nothing.
+    expect(await ann.engine.kept.outgoing(chat)).toEqual([]);
+    await ben.engine.sync();
+    expect(await listOf(ben)).toEqual([]);
     await world.pass(31 * DAY);
     const news = await ann.write(chat, 'once more');
-    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: once more']);
+    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: are you there', 'me: once more']);
     expect(await listOf(ann)).toHaveLength(1);
     await ben.engine.sync();
     const [one] = await chatsOf(ben.engine).list(null);
@@ -751,9 +751,9 @@ describe('a chat after a declined request', () => {
     await ben.engine.accept(one?.chat ?? '');
     await ben.write(one?.chat ?? '', 'yes');
     await world.pass(60);
-    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: once more', 'other: yes']);
+    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: are you there', 'me: once more', 'other: yes']);
     await ann.restart();
-    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: once more', 'other: yes']);
+    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: are you there', 'me: once more', 'other: yes']);
   });
 
   it('is one when both begin at the same moment', async () => {

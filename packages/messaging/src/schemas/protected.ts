@@ -26,11 +26,10 @@ const hash = z
   .length(HASH_HEX);
 const count = z.number().int().min(0);
 const place = z.number().int().min(1);
-const period = z
-  .number()
-  .int()
-  .min(1)
-  .max(2 ** 31 - 1);
+const MOST = PROTECTED_LIMITS.turnMax;
+const period = z.number().int().min(1).max(MOST);
+/** Of a group, as a request names it: it goes up by one, so that a table and an answer can hold the next. */
+const epoch = count.max(MOST);
 const seconds = z.number().int().min(0).max(8_640_000_000_000);
 
 const deviceRef = { account: id, device: id };
@@ -60,7 +59,7 @@ export const ProtectedChangeBodySchema = named(
   'ProtectedChangeBody',
   z.strictObject({
     period,
-    epoch: count,
+    epoch,
     change: some(PROTECTED_BYTES_MAX.change),
     invitation: InvitationBodySchema.nullable(),
     removed: z.array(DeviceRefSchema).max(PROTECTED_LIMITS.groupDevices),
@@ -75,12 +74,13 @@ export const ProtectedTextBodySchema = named(
   z.strictObject({
     message: id,
     period,
-    epoch: count,
+    epoch,
     envelope: some(PROTECTED_BYTES_MAX.text),
     sendNumber: count,
     lists: count,
     removeHash: hash,
-    files: z.array(id).max(10),
+    // Each file may have a small picture of its own.
+    files: z.array(id).max(2 * PROTECTED_LIMITS.filesPerText),
   }),
 );
 
@@ -88,7 +88,7 @@ export const ProtectedStartBodySchema = named(
   'ProtectedStartBody',
   z.strictObject({
     period,
-    epoch: count,
+    epoch,
     previousPlace: count.nullable(),
     invitation: InvitationBodySchema.nullable(),
     text: ProtectedTextBodySchema.nullable(),

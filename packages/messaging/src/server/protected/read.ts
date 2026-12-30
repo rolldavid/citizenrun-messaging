@@ -56,7 +56,8 @@ type Sees = ProtectedHost['store']['visibleTo'];
 
 /**
  * The chats of an account as one of its devices finds them, by id. A request that this person declined
- * is not among them, and who sent it is told nothing.
+ * is not among them, and who sent it is told nothing. Nor is one with somebody blocked, for either of
+ * the two, until the block is over.
  */
 export async function readQueues(
   db: Db | Tx,
@@ -112,16 +113,17 @@ async function readSome(
                          from conversations c where c.id = q.conversation_id), false) as "isRequest",
                other.id as person, said.read_message as read, coalesce(said.cleared_place, 0) as cleared,
                coalesce(said.cleared_place, 0) > 0 and q.last_text <= said.cleared_place as "isCleared",
-               case when other.is_seen then theirs.read_message end as "otherRead"
+               case when other.is_active then theirs.read_message end as "otherRead"
         from mine join chat_queues q on q.id = mine.id
         left join chat_cursors k on k.queue_id = q.id and k.device_id = ${d}
         left join lateral (
-          select two.id, two.status = 'active' and ${input.sees(input.accountId, sql`two.id`)} as is_seen
+          select two.id, two.status = 'active' as is_active,
+                 ${input.sees(input.accountId, sql`two.id`)} as is_open
           from (select case when c.user_a = ${a} then c.user_b else c.user_a end as id, c.status
                 from conversations c where c.id = q.conversation_id) two) other on true
         left join chat_people said on said.queue_id = q.id and said.account_id = ${a}
         left join chat_people theirs on theirs.queue_id = q.id and theirs.account_id = other.id
-        where ${which}
+        where (${which}) and other.is_open is distinct from false
         order by q.id limit ${QUEUES_PAGE + 1}`,
     'objects',
   );

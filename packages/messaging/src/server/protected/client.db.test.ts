@@ -581,17 +581,17 @@ describe('how far somebody has read, and "Delete conversation"', () => {
 
   it('tells the one who asked nothing, and lets them ask again after the wait', async () => {
     const { world, ann, ben, chat } = await declined();
-    const message = await ann.write(chat, 'are you there');
-    expect(await ann.engine.kept.outgoing(chat)).toMatchObject([
-      { message, state: 'refused', refusal: 'awaiting_reply' },
-    ]);
+    await ann.write(chat, 'are you there');
+    // As with a request that has no answer yet: it goes, and the one who declined hears nothing.
+    expect(await ann.engine.kept.outgoing(chat)).toEqual([]);
+    await ben.engine.sync();
+    expect(await listOf(ben)).toEqual([]);
     const [before] = await listOf(ann);
     expect(before).toMatchObject({ chat, state: 'active' });
-    expect(await ann.engine.discard(message)).toBe(true);
     await world.pass(31 * 86_400);
     await ann.write(chat, 'once more');
     await world.pass(60);
-    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: once more']);
+    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: are you there', 'me: once more']);
     expect(await listOf(ann)).toHaveLength(1);
     const [asked] = await listOf(ben);
     expect(asked).toMatchObject({ isRequest: true });
@@ -599,7 +599,12 @@ describe('how far somebody has read, and "Delete conversation"', () => {
     await ben.engine.accept(asked?.chat ?? '');
     await ben.write(asked?.chat ?? '', 'yes');
     await world.pass(60);
-    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: once more', 'other: yes']);
+    expect(await ann.reads(chat)).toEqual([
+      'me: hello',
+      'me: are you there',
+      'me: once more',
+      'other: yes',
+    ]);
   });
 
   it('is one chat when both begin another at the same moment', async () => {

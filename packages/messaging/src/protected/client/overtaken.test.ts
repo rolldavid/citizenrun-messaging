@@ -95,7 +95,13 @@ async function declined() {
   await ben.engine.sync();
   await ben.engine.deleteChat(chat);
   await world.pass(31 * DAY);
-  return { ann, ben, chatOf: () => Promise.resolve(chat) };
+  // A device that came after the old chat had ended knows nothing of it: there a screen begins with the
+  // person.
+  const chatOf = (who: Device): Promise<Uuid> =>
+    (who.engine.kept.chats.get(chat)?.people.length ?? 0) > 0
+      ? Promise.resolve(chat)
+      : who.engine.begin(who.account === ben.account ? ann.account : ben.account);
+  return { ann, ben, chatOf };
 }
 
 describe('a text whose chat was overtaken', () => {

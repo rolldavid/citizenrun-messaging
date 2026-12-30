@@ -1,5 +1,4 @@
 import {
-  DECLINE_WAIT_HOURS,
   MESSAGE_ID_MAX_AGE_HOURS,
   MESSAGE_ID_MAX_FUTURE_MINUTES,
 } from '../../messages/constants.ts';
@@ -66,6 +65,7 @@ type Chat = {
   sendNumbers: Map<Uuid, number>;
   invitations: Map<Uuid, Waiting>;
   fetched: Map<Uuid, number>;
+  since: UnixSeconds;
   /** Of a request: who has not accepted yet, and when that person declined. */
   asked: Uuid | null;
   declinedAt: UnixSeconds | null;
@@ -180,6 +180,7 @@ export class Office implements OfficeOfTests {
         const handler = this.#handlers[route] as
           ((me: Session, input: object) => unknown) | undefined;
         this.#gate.take(account, route, sent, this.now);
+        this.#endRequests();
         if (handler === undefined) return refuse(404, 'not_found');
         const answer: unknown = handler(me, { id, query: sent.query, body: sent.body });
         if (fault === 'unanswered') throw new Error('no answer');
@@ -290,7 +291,8 @@ export class Office implements OfficeOfTests {
     const place = this.#headOf(chat) + 1;
     chat.envelopes.push({ ...one, place, at: this.now });
     if (!this.hasFrames) return place;
-    for (const { device, onFrame } of this.#sessions) {
+    for (const { account, device, onFrame } of this.#sessions) {
+      if (this.#hasDeclined(chat, account)) continue;
       if (chat.members.some((member) => member.device === device())) {
         onFrame({ type: 'chat_queue', chat: chat.chat, head: place });
       }
@@ -364,9 +366,16 @@ export class Office implements OfficeOfTests {
     const isActive = this.devicesOf(me.account).includes(me.device()) && this.tied.has(me.device());
     if (!isActive) refuse(403, 'device_not_active');
   }
-  /** Whoever was declined may ask again after this time. */
-  #hasWaited({ declinedAt }: Chat): boolean {
-    return declinedAt !== null && this.now - declinedAt >= DECLINE_WAIT_HOURS * 3_600;
+  /** Whoever declined a request hears nothing of it any more. */
+  #hasDeclined({ asked, declinedAt }: Pick<Chat, 'asked' | 'declinedAt'>, who: Uuid): boolean {
+    return declinedAt !== null && asked === who;
+  }
+  /** A request without a yes ends, whether it was declined or not. Then its author may ask again. */
+  #endRequests(): void {
+    for (const { chat, kind, asked, since } of [...this.chats.values()]) {
+      const isOld = this.now - since > PROTECTED_LIMITS.requestLastsSeconds;
+      if (kind === 'dm' && asked !== null && isOld) this.chats.delete(chat);
+    }
   }
   #isInOneChat(one: Uuid, two: Uuid): boolean {
     return [...this.chats.values()].some(({ people }) => people.has(one) && people.has(two));
@@ -378,10 +387,8 @@ export class Office implements OfficeOfTests {
   }
   #check(chat: Chat, me: Session, body: TextBody | ChangeBody): void {
     this.#mustBeActive(me);
-    if (chat.declinedAt !== null) {
-      if (chat.asked === me.account || this.#hasWaited(chat)) refuse(404, 'not_found');
-      refuse(422, 'awaiting_reply');
-    }
+    // Whoever asked is answered as before: nothing tells them that it was declined.
+    if (chat.declinedAt !== null && chat.asked === me.account) refuse(404, 'not_found');
     if (chat.kind === 'dm') {
       const [other] = [...chat.people.keys()].filter((one) => one !== me.account);
       if (other !== undefined && this.#isBlocked(other, me.account)) refuse(404, 'not_found');
@@ -558,8 +565,7 @@ export class Office implements OfficeOfTests {
           ({ kind: one, people }) =>
             one === 'dm' && kind === 'dm' && people.has(me.account) && people.has(person ?? ''),
         );
-      if (known?.declinedAt != null && known.chat !== id) {
-        if (known.asked !== me.account && !this.#hasWaited(known)) refuse(422, 'awaiting_reply');
+      if (known?.declinedAt != null && known.chat !== id && known.asked === me.account) {
         this.chats.delete(known.chat);
       } else if (known !== undefined) {
         if (known.chat !== id && known.asked === me.account) refuse(409, 'request_not_accepted');
@@ -582,6 +588,7 @@ export class Office implements OfficeOfTests {
         sendNumbers: new Map(),
         invitations: new Map(),
         fetched: new Map(),
+        since: this.now,
         asked: person,
         declinedAt: null,
         read: new Map(),
@@ -596,7 +603,10 @@ export class Office implements OfficeOfTests {
       queues: [...this.chats.values()]
         .filter(
           ({ people, asked, declinedAt }) =>
-            people.has(me.account) && (declinedAt === null || asked !== me.account),
+            people.has(me.account) &&
+            !this.#hasDeclined({ asked, declinedAt }, me.account) &&
+            // A chat with somebody blocked is hidden from both, and comes back afterwards.
+            ![...people.keys()].some((one) => this.#isBlocked(one, me.account)),
         )
         .map((chat) => this.#queue(chat, me)),
       nextCursor: null,
@@ -623,7 +633,7 @@ export class Office implements OfficeOfTests {
       let more = false;
       const queues = body.queues.flatMap(({ chat: id, after }) => {
         const chat = this.chats.get(id);
-        if (!chat?.people.has(me.account)) return [];
+        if (!chat?.people.has(me.account) || this.#hasDeclined(chat, me.account)) return [];
         const envelopes: EnvelopeAnswer[] = [];
         for (const one of chat.envelopes) {
           if (one.place <= after) continue;
