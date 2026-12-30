@@ -12,6 +12,7 @@ Messages are not end-to-end encrypted.
 | `@citizenrun/messaging/schemas`           | what a client sends, and the states, counts and frames it is told                         |
 | `@citizenrun/messaging/schemas/dm-policy` | who may write to a person, apart from the rest                                            |
 | `@citizenrun/messaging/client`            | what an app shows of its chats: the part of a room it holds, the list, what is on its way |
+| `@citizenrun/messaging/client/react`      | the same as hooks; needs `react` and `@tanstack/react-query`                              |
 | `@citizenrun/messaging/server`            | what only a server needs                                                                  |
 | `@citizenrun/messaging/server/rules`      | what a server decides out of facts it has read, and turns at its database                 |
 | `@citizenrun/messaging/server/ids`        | ids of rooms; needs Node                                                                  |
@@ -19,11 +20,18 @@ Messages are not end-to-end encrypted.
 
 The first three load no other package. An entry never loads more than it says, so that a page without a chat stays small.
 
-`zod` is a peer dependency, so that the package and the application share one copy: the names of the shapes live in zod's registry. `drizzle-orm` is one for `server/store` alone, in the exact version named in the manifest; nothing else loads it.
+`zod` is a peer dependency, so that the package and the application share one copy: the names of the shapes live in zod's registry. `drizzle-orm` is one for `server/store` alone, in the exact version named in the manifest; nothing else loads it. `react` and `@tanstack/react-query` are peers of `client/react` alone.
 
 ## An app
 
 `client` holds rules and what follows a chat over time: the one room an app tells the server about (`createRoomWatch`), an attachment on its way up (`attachmentUploads`), a question that waits for its turn (`pressed`). None of it asks a server, reads a session or keeps anything on the device by itself. The application passes in its socket, its uploader, the mark of its session and what its errors say (`host.ts`), so no token enters the package. The words of a person and the names of files are never written to a log.
+
+`client/react` keeps what was read of the chats and says when it is read again. An application makes it once:
+
+- `createChats(host)` gives the lists and their counts, an open room (read on in both directions, what changes in it, how far it was read), what is on its way into a room, and what was typed and not sent.
+- `createDirectSends(host)` gives what is on its way between two people.
+
+`host.requests` and `host.direct` answer the questions, and nothing here knows where an answer comes from: a server that was asked, or something on the device that keeps the chats itself. A message counts as stored when that answer has come. Reading a conversation of two people, and every word a person sees, is the application's.
 
 ## The store
 

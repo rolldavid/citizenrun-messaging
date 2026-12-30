@@ -10,6 +10,10 @@
       "types": "./dist/client/index.d.ts",
       "default": "./dist/client/index.js"
     },
+    "./client/react": {
+      "types": "./dist/client/react/index.d.ts",
+      "default": "./dist/client/react/index.js"
+    },
     "./constants": {
       "types": "./dist/messages/constants.d.ts",
       "default": "./dist/messages/constants.js"
@@ -48,18 +52,34 @@
     }
   },
   "peerDependencies": {
+    "@tanstack/react-query": "^5.107.1",
     "drizzle-orm": "1.0.0-rc.5",
+    "react": "^19.3.0",
     "zod": "^4.6.7"
   },
   "peerDependenciesMeta": {
+    "@tanstack/react-query": {
+      "optional": true
+    },
     "drizzle-orm": {
+      "optional": true
+    },
+    "react": {
       "optional": true
     }
   },
   "devDependencies": {
+    "@tanstack/react-query": "catalog:",
+    "@testing-library/dom": "catalog:",
+    "@testing-library/react": "catalog:",
     "@types/pg": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
     "drizzle-orm": "catalog:",
+    "jsdom": "catalog:",
     "pg": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:",
     "zod": "catalog:"
   }
 }

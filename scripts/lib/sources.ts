@@ -47,12 +47,17 @@ export const SOURCES: readonly string[] = [
     'create-attachment-links.int.test groups.int.test messages.int.test',
   ),
   ...at('apps/mobile/src/lib', 'when-free'),
-  ...at('apps/mobile/src/lib/realtime', 'frame live-rooms'),
+  ...at('apps/mobile/src/lib/realtime', 'chats-reads frame live-rooms'),
   ...at('apps/mobile/src/platform/upload', 'types'),
   ...at(
     'apps/mobile/src/features/messages/data',
-    'attachment-upload attachment-upload.test chat-types chats-list chats-list.test local-files pressed pressed.test room-frame room-frame.test room-store room-watch room-watch.test room-window room-window.test use-send-message',
+    'attachment-upload attachment-upload.test chat-types chats-list chats-list.test count-read local-files pressed pressed.test room-frame room-frame.test room-live room-requests room-store room-watch room-watch.test room-window room-window.test use-chats use-draft use-room use-room-read use-room-sends use-send-message use-start-conversation',
   ),
+  ...['chats-count', 'use-chats', 'use-send-message', 'use-start-conversation'].map(
+    (name) => `apps/mobile/src/features/messages/data/${name}.test.tsx`,
+  ),
+  'apps/mobile/src/features/messages/data/__fixtures__/room-server.ts',
+  'apps/mobile/src/features/messages/view-models/use-room-view-model.test.tsx',
   ...at(
     'apps/mobile/src/features/messages/view-models',
     'group.build group.build.test group.types inbox.build new-chat.build new-chat.build.test room.build room.types thread.build thread.build.test thread.types',
