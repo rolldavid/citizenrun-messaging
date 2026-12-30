@@ -2308,8 +2308,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (isUnknown) refuse('list_older');
     // What this device sent and heard in the chat goes on, also when it is taken in again.
     const old = chats.get(binding.chat);
+    if (old !== undefined && roster.some((person) => goesBack(old, person))) {
+      refuse('change_refused');
+    }
     if (old !== undefined && expected.period !== old.binding.period) {
-      if (roster.some((person) => goesBack(old, person))) refuse('change_refused');
       mustFollow(old, expected.period);
     } else if (old !== undefined && !isLost(old)) {
       refuse('wrong_period');
