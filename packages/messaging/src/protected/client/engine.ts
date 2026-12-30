@@ -430,6 +430,12 @@ export class Engine {
         refusals.push(error);
       }
     });
+    for (const one of news) {
+      if (!this.#isRenamed(one)) continue;
+      await this.#inTurn(one.chat, async () => {
+        if (this.#isRenamed(one)) await this.#notTheirs(one.chat);
+      });
+    }
     await this.#kept.move(async (move) => {
       for (const one of news) {
         await this.#hear(move, one);
@@ -742,6 +748,16 @@ export class Engine {
     return null;
   }
 
+  /**
+   * Of a chat that never opened here only the server has said whose it is. When it names somebody else now,
+   * one of the two was not true. Nothing that was said or tried under the name of before counts any more.
+   */
+  #isRenamed({ chat, person }: ChatNews): boolean {
+    const row = this.#kept.chats.get(chat);
+    if (row?.kind !== 'dm' || person === null || row.people.length === 0) return false;
+    const isUnproven = row.status === null && !row.isNew && row.pending === null;
+    return isUnproven && row.previous === null && !row.people.includes(person);
+  }
   async #hear(move: Move, news: ChatNews): Promise<void> {
     const { account } = this.#core.device;
     const known = move.chat(news.chat) ?? newChat(news.chat, news.kind);
@@ -1041,8 +1057,9 @@ export class Engine {
           if (one.to === chat) move.lead(from, { ...one, to: fresh, up: 0 });
         }
       }
-      // Who is in it is for the group to say, the next time it is tried.
-      move.putChat({ ...newChat(chat, 'dm'), trouble: 'not_in' });
+      // Who is in it is for the group to say, the next time it is tried. No sooner for another name.
+      const { newestLists } = row;
+      move.putChat({ ...newChat(chat, 'dm'), newestLists, trouble: 'not_in' });
       return texts.length > 0;
     });
     if (!hasTexts) return;

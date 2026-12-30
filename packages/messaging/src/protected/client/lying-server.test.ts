@@ -14,12 +14,14 @@ type Queue = Queues['queues'][number];
 type Envelopes = ProtectedRoutes['POST /chat-queues/envelopes']['answer'];
 type Envelope = Envelopes['queues'][number]['envelopes'][number];
 type Packages = ProtectedRoutes['POST /chat-packages']['answer'];
+type Invitation = ProtectedRoutes['GET /chat-queues/{id}/invitation']['answer'];
 type Lies = {
   /** What the device of one person hears of its chats, one by one. Null leaves a chat out. */
   queue?: (queue: Queue) => Queue | null;
   /** The answer to a new chat. */
   start?: (queue: Queue) => Queue;
   packages?: (answer: Packages) => Packages;
+  invitation?: (answer: Invitation) => Invitation;
   /** Null leaves a place out. */
   envelope?: (envelope: Envelope) => Envelope | null;
 };
@@ -30,7 +32,8 @@ const begin = (): World => {
   const made = new World();
   lyingServer(made, (account, route, answer) => {
     if (lies === null || lies.to !== account) return answer;
-    const { queue, start, envelope, packages } = lies.tells;
+    const { queue, start, envelope, packages, invitation } = lies.tells;
+    if (route.endsWith('/invitation') && invitation !== undefined) return invitation(answer);
     if (route === 'POST /chat-packages' && packages !== undefined) return packages(answer);
     if (route === 'GET /chat-queues' && queue !== undefined) {
       const { queues, nextCursor } = answer as Queues;
@@ -299,39 +302,81 @@ describe('who a chat is with', () => {
     expect([...ann.engine.setAside]).toEqual([[hers, 'conversation_taken']]);
   });
 
-  it('is not settled by an "Accept" under a name that only the server gave', async () => {
+  it.each([
+    ['no invitation', false],
+    ['no invitation', true],
+    ['one that opens nothing', false],
+    ['one that opens nothing', true],
+  ])(
+    'is not settled by an "Accept" under a name that only the server gave, with %s, known: %s',
+    async (given, isKnown) => {
+      const { ann, ben, eve } = await people();
+      // Whether the two whose names it mixes write to each other already.
+      if (isKnown) await pair(ann, ben);
+      // The server says that it is Ben who asks, and keeps back what would show that it is not.
+      lieTo(ann, {
+        queue: (queue) =>
+          queue.person === eve.account ? { ...queue, person: ben.account } : queue,
+        invitation: (one) => ({ ...one, welcome: one.secrets }),
+      });
+      world.office.fault = (route, device) =>
+        given === 'no invitation' && device === ann.id && route.endsWith('/invitation')
+          ? new ServerRefusal(404, 'not_found', null)
+          : null;
+      const hers = await eve.engine.begin(ann.account);
+      await eve.write(hers, 'let me in');
+      await ann.engine.sync();
+      expect(ann.engine.kept.chats.get(hers)?.people).toContain(ben.account);
+      await ann.engine.accept(hers);
+      await world.settled();
+      const hours = async (count: number): Promise<void> => {
+        for (let hour = 0; hour < count; hour += 1) {
+          await ann.engine.look();
+          await world.pass(3_600);
+        }
+      };
+      // Long enough for this device to give the invitation up.
+      await hours(6);
+      world.office.fault = () => null;
+      lies = null;
+      world.office.asked();
+      await hours(24);
+      // The group says who it is, and that person nobody has said yes to.
+      const there = (await listOf(ann)).filter(({ other }) => other === eve.account);
+      expect(there).toMatchObject([{ chat: hers, isRequest: true }]);
+      expect(await ann.reads(hers)).toContain('other: let me in');
+      await ann.engine.markRead(hers, 10_000);
+      await world.pass(60);
+      expect(world.office.asked(ann.account).filter((route) => route.endsWith('/read'))).toEqual(
+        [],
+      );
+      const row = { isAccepted: false, waitsForYes: true };
+      expect(ann.engine.kept.chats.get(hers)).toMatchObject(row);
+    },
+  );
+
+  it('may change with every answer, and nobody is asked more often for it', async () => {
     const { ann, ben, eve } = await people();
-    // The server says that it is Ben who asks, and keeps back what would show that it is not.
-    lieTo(ann, { queue: (queue) => ({ ...queue, person: ben.account }) });
-    world.office.fault = (route, device) =>
-      device === ann.id && route.endsWith('/invitation')
-        ? new ServerRefusal(404, 'not_found', null)
-        : null;
+    const names = [ben.account, eve.account];
+    lieTo(ann, {
+      queue: (queue) => {
+        names.reverse();
+        return { ...queue, person: names[0] ?? null };
+      },
+      invitation: (one) => ({ ...one, welcome: one.secrets }),
+    });
     const hers = await eve.engine.begin(ann.account);
     await eve.write(hers, 'let me in');
     await ann.engine.sync();
-    expect(await listOf(ann)).toMatchObject([{ chat: hers, other: ben.account, isRequest: true }]);
-    await ann.engine.accept(hers);
-    await world.settled();
-    const seen: string[] = [];
-    lyingServer(world, (_account, route, answer) => {
-      if (route.endsWith('/read')) seen.push(route);
-      return answer;
-    });
-    world.office.fault = () => null;
-    lies = null;
-    for (let round = 0; round < 3; round += 1) {
-      await world.pass(1_800);
-      await ann.engine.look();
-      await world.settled();
+    world.office.asked();
+    for (let minute = 0; minute < 24 * 60; minute += 1) {
+      await ann.engine.sync();
+      await world.pass(60);
     }
-    // The group says who it is, and that person nobody has said yes to.
-    expect(await ann.reads(hers)).toContain('other: let me in');
-    expect(await listOf(ann)).toMatchObject([{ chat: hers, other: eve.account, isRequest: true }]);
-    await ann.engine.markRead(hers, 10_000);
-    await world.pass(60);
-    expect(seen).toEqual([]);
-    expect(ann.engine.kept.chats.get(hers)).toMatchObject({ isAccepted: false, waitsForYes: true });
+    const invitations = world.office.asked(ann.account).filter((route) => {
+      return route.endsWith('/invitation');
+    });
+    expect(invitations.length).toBeLessThan(30);
   });
 
   it('keeps the conversation it was first under', async () => {
