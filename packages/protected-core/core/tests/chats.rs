@@ -452,6 +452,41 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
     assert_eq!(bodies(&ben.read(&queue))[1], "out");
 }
 
+/// The new phone has left no package yet, so the lost one goes alone. Neither that change nor one that
+/// brings nothing but new keys is held up by the list that has moved.
+#[test]
+fn a_lost_phone_goes_from_a_chat_of_two_before_the_new_one_can_come() {
+    let (mut ann, ben, mut queue) = accepted();
+    let again = Phone::new(BEN);
+    ann.learn(&again);
+    let new = again.core.name().into();
+    ann.core
+        .chat_absent(&CHAT.0, vec![new], None, now())
+        .unwrap();
+    ann.keep();
+    let change = ann.renew();
+    queue.change(&change);
+    ann.read(&queue);
+    let needed = ann.core.chat_status(&CHAT.0, now()).unwrap().needed;
+    let needed = needed.unwrap();
+    assert_eq!(needed.remove[0].device.0, ben.core.name().device);
+    assert!(needed.add.is_empty() && needed.roster.is_empty());
+    let change = ann.core.chat_change(ChangeInput {
+        chat: CHAT,
+        add: vec![],
+        remove: needed.remove,
+        roster: vec![],
+        now: now(),
+    });
+    let change = change.unwrap();
+    ann.keep();
+    queue.change(&change);
+    ann.read(&queue);
+    let status = ann.core.chat_status(&CHAT.0, now()).unwrap();
+    assert!(status.needed.is_none());
+    assert_eq!(status.binding.roster.len(), 2);
+}
+
 #[test]
 fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
     let (mut ann, mut ben, mut queue) = accepted();
