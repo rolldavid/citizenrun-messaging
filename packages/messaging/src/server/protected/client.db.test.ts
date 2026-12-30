@@ -22,7 +22,10 @@ function newWorld(): WorldAt<Desk> {
   return world;
 }
 afterEach(() => {
-  for (const world of open.splice(0)) expect(world.unforeseen).toEqual([]);
+  for (const world of open.splice(0)) {
+    expect(world.unforeseen).toEqual([]);
+    expect(world.office.broken).toEqual([]);
+  }
 });
 
 async function two(world = newWorld()) {
@@ -573,8 +576,25 @@ describe('a second device of the same person', () => {
     const { world, ann, ben, chat, web } = await linked();
     const pad = await world.device('ann', 'iPad');
     await scan(web, pad);
-    // Three devices write to one group at once: a name may come with a later try.
-    await world.pass(600);
+    // Three devices write to one group at once. A try is lost only when another one's word was taken, and
+    // of those there are six at most. Nobody waits longer than a first pause.
+    const started = world.office.now;
+    const names = async (): Promise<string[]> =>
+      Promise.all(
+        [ann, web, pad].map(async ({ engine }) =>
+          (await chatsOf(engine).devices(null)).map(({ name }) => name).join(),
+        ),
+      );
+    const isDone = async () => (await names()).every((all) => all === 'iPhone,Browser,iPad');
+    while (!(await isDone()) && world.office.now < started + 600) await world.pass(5);
+    const tries = [ann, web, pad].map((one) => ({
+      name: one.name,
+      refused: (world.office.refusedOf.get(one.id) ?? []).filter(({ at }) => at >= started),
+    }));
+    const report = JSON.stringify({ seconds: world.office.now - started, tries }, null, 1);
+    expect(world.office.now - started, report).toBeLessThanOrEqual(30);
+    for (const { refused } of tries) expect(refused.length, report).toBeLessThanOrEqual(6);
+    await world.pass(120);
     for (const who of [ann, web, pad]) {
       const devices = await chatsOf(who.engine).devices(null);
       expect(devices.map(({ name }) => name)).toEqual(['iPhone', 'Browser', 'iPad']);

@@ -254,6 +254,44 @@ describe('linking a second device', () => {
     expect(await web.reads(chat)).toEqual(['other: one']);
   });
 
+  it('ends when nobody ever answers, whichever request it is', async () => {
+    const run = async (failsAt: number): Promise<number> => {
+      world = new World();
+      const { ann, ben, chat } = await pair();
+      const web = await world.device('ann', 'Browser');
+      let requests = 0;
+      world.office.fault = () => {
+        requests += 1;
+        return requests === failsAt ? 'silent' : null;
+      };
+      for (let tries = 0; tries < 3; tries += 1) {
+        let hasEnded = false;
+        const connect = async (): Promise<void> => {
+          const { text } = await chatsOf(web.engine).showCode(null);
+          const { request } = await chatsOf(ann.engine).readCode({ text });
+          await chatsOf(ann.engine).connect({ request });
+        };
+        void connect()
+          .catch(() => undefined)
+          .finally(() => (hasEnded = true));
+        await world.pass(400);
+        expect(hasEnded).toBe(true);
+        if ((await stateOf(web)).state === 'active') break;
+      }
+      const count = requests;
+      await world.pass(600);
+      expect(await stateOf(web)).toMatchObject({ state: 'active' });
+      await ben.write(chat, 'to both');
+      await world.pass(60);
+      expect(await web.reads(chat)).toEqual(['other: to both']);
+      expect(world.unforeseen).toEqual([]);
+      return count;
+    };
+    const requests = await run(Infinity);
+    expect(requests).toBeGreaterThan(8);
+    for (let at = 1; at <= requests; at += 1) await run(at);
+  }, 60_000);
+
   it('is done once, whenever either application ends', async () => {
     for (const which of ['old', 'fresh'] as const) {
       const run = async (diesAt: number): Promise<number> => {

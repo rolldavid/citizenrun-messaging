@@ -99,6 +99,9 @@ export class World extends WorldAt<Office> {
   }
 }
 
+/** Far more than any round of these tests takes. */
+const IN_A_ROW_MAX = 50_000;
+
 export class Device {
   readonly world: WorldAt<OfficeOfTests>;
   /** Of the sign-in. Another one after the person has signed in again. */
@@ -113,6 +116,8 @@ export class Device {
   moments = 0;
   diesAt = Infinity;
   #life = { isOver: false };
+  /** What was read and written since the system had its last turn. */
+  #inARow = 0;
   #engine: Engine | null = null;
 
   constructor(world: WorldAt<OfficeOfTests>, account: Uuid, name = 'iPhone') {
@@ -131,6 +136,22 @@ export class Device {
   }
   get isOver(): boolean {
     return this.#life.isOver;
+  }
+
+  /**
+   * A device that goes on and on without waiting for anything would hold up the whole run, and no limit of
+   * time could end it. It is ended here, and the test it happens in fails by its name.
+   */
+  #turn(): void {
+    if (this.#inARow === 0) {
+      setTimeout(() => {
+        this.#inARow = 0;
+      }, 0);
+    }
+    this.#inARow += 1;
+    if (this.#inARow < IN_A_ROW_MAX || this.isOver) return;
+    this.world.unforeseen.push(new Error('This device goes in circles.'));
+    this.kill();
   }
 
   /** The system ends the application: nothing that is under way comes back to it. */
@@ -158,11 +179,21 @@ export class Device {
       return moment() ? never() : answer;
     };
     const { world, account, disk } = this;
+    const later = (seconds: number, work: () => void): (() => void) =>
+      world.later(seconds, () => {
+        if (!life.isOver) work();
+      });
     const store: DeviceStore = {
       lasts: true,
       isSealed: false,
-      get: (table, key) => (life.isOver ? never() : disk.get(table, key)),
-      list: (table, group, part) => (life.isOver ? never() : disk.list(table, group, part)),
+      get: (table, key) => {
+        this.#turn();
+        return life.isOver ? never() : disk.get(table, key);
+      },
+      list: (table, group, part) => {
+        this.#turn();
+        return life.isOver ? never() : disk.list(table, group, part);
+      },
       write: (changes) => mortal(() => disk.write(changes)),
       erase: async () => {
         await disk.erase();
@@ -191,14 +222,11 @@ export class Device {
         store,
         openPost: (device) =>
           httpPost(
-            { ...office, request: (request) => mortal(() => office.request(request)) },
+            { ...office, later, request: (request) => mortal(() => office.request(request)) },
             device,
           ),
         now: () => world.office.now,
-        later: (seconds, work) =>
-          world.later(seconds, () => {
-            if (!life.isOver) work();
-          }),
+        later,
         newId: () => world.newId(),
         newMessageId: () => world.newMessage(),
         onUnforeseen: (error) => world.unforeseen.push(error),

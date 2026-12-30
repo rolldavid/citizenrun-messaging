@@ -11,6 +11,8 @@ export const CLIENT_PACE = {
   chatsAtOnce: 4,
   /** Tries of one text or change in a row while others are faster. Then it waits its turn. */
   triesInARow: 6,
+  /** Steps of one chat in a row, far more than a server takes in a minute. Then others have their turn. */
+  stepsInARow: 500,
   /** Waits before the next round after no answer came; the last one is repeated. */
   retrySeconds: [2, 5, 15, 60, 300],
   /** A text older than this is not sent without a question to the server, and then to the person. */
@@ -21,6 +23,10 @@ export const CLIENT_PACE = {
   renewalPutOffSeconds: 12 * 3_600,
   /** Chats that get new keys in one round without anybody writing. */
   renewalsPerRound: 3,
+  /** A request without an answer after this counts as lost. What the server did with it is asked then. */
+  answerWithinSeconds: 30,
+  /** The same for a part of a large group, which may weigh much. */
+  downloadWithinSeconds: 180,
   /** While a code is shown, the server is asked again so often whether it was answered. */
   linkAskSeconds: 5,
   /** So long the server waits to hear what this device has. Several chats go together. */

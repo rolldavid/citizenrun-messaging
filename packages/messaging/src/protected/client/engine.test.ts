@@ -543,6 +543,20 @@ describe('reading', () => {
     expect(ben.chat(chat).unread).toBe(131);
   });
 
+  it('hears of a text that comes while the answer to a question is on its way', async () => {
+    const { ann, ben, chat } = await pair();
+    let isFirst = true;
+    world.office.onItsWay = async (route, device) => {
+      if (route !== 'POST /chat-queues/envelopes' || device !== ben.id || !isFirst) return;
+      isFirst = false;
+      await ann.write(chat, 'two');
+    };
+    await ann.write(chat, 'one');
+    await settled();
+    expect(isFirst).toBe(false);
+    expect(await ben.reads(chat)).toEqual(['other: first', 'other: one', 'other: two']);
+  });
+
   it('passes what has ended, and says what is missing there', async () => {
     const { ann, ben, chat } = await pair();
     ben.kill();

@@ -106,6 +106,7 @@ export class Engine {
   #isRoundWanted = false;
   #failures = 0;
   #cancelRetry: (() => void) | null = null;
+  #retryAt: UnixSeconds = 0;
   #cancelReport: (() => void) | null = null;
   #cancelAsk: (() => void) | null = null;
   #isClosed = false;
@@ -223,9 +224,13 @@ export class Engine {
   /** The server says that a chat has something new. It is only a hint: what counts is what is read. */
   heard(chat: Uuid, head: number): void {
     if ((this.#kept.chats.get(chat)?.status?.place ?? -1) >= head) return;
-    this.#heads.set(chat, Math.max(head, this.#heads.get(chat) ?? 0));
+    this.#knowHead(chat, head);
     this.#heardOf.add(chat);
     this.#listen();
+  }
+  /** An answer may be older than a frame that came while it was on its way. */
+  #knowHead(chat: Uuid, head: number): void {
+    this.#heads.set(chat, Math.max(head, this.#heads.get(chat) ?? 0));
   }
   #listen(): void {
     if (this.#isListening || this.#isClosed) return;
@@ -267,7 +272,7 @@ export class Engine {
   }
   #wantRound(): void {
     if (this.#round !== null) this.#isRoundWanted = true;
-    else this.#retryLater(null);
+    else this.#roundIn(CLIENT_PACE.retrySeconds[0]);
   }
   #wantsRound(): boolean {
     return this.#isRoundWanted && !this.#isClosed;
@@ -296,7 +301,7 @@ export class Engine {
     await this.#kept.move(async (move) => {
       for (const one of news) await this.#hear(move, one);
     });
-    for (const { chat, head } of news) this.#heads.set(chat, head);
+    for (const { chat, head } of news) this.#knowHead(chat, head);
     for (const one of news) {
       const status = this.#kept.chats.get(one.chat)?.status;
       const isInvited =
@@ -432,7 +437,7 @@ export class Engine {
       const answered = new Set(given.chats.map(({ chat }) => chat));
       for (const { chat } of part) if (!given.more && !answered.has(chat)) still.add(chat);
       await this.#each(given.chats, async ({ chat, head, arrived }) => {
-        this.#heads.set(chat, head);
+        this.#knowHead(chat, head);
         const before = this.#kept.chats.get(chat)?.status?.place;
         await this.#inTurn(chat, () => this.#read(chat, arrived));
         const hasMoved = this.#kept.chats.get(chat)?.status?.place !== before;
@@ -861,8 +866,10 @@ export class Engine {
       }
     };
     try {
-      for (let tries = 0; tries < CLIENT_PACE.triesInARow;) {
+      let steps = 0;
+      for (let tries = 0; tries < CLIENT_PACE.triesInARow && steps < CLIENT_PACE.stepsInARow;) {
         const done = await step();
+        steps += 1;
         if (done === 'nothing_left') return;
         // Others were faster, and what this device goes by is over.
         if (done === 'read_first') tries += 1;
@@ -1737,7 +1744,7 @@ export class Engine {
       const { chats } = await this.#post.arrived([{ chat, after }]);
       const [given] = chats;
       if (given === undefined) return;
-      this.#heads.set(chat, given.head);
+      this.#knowHead(chat, given.head);
       await this.#read(chat, given.arrived);
       const place = this.#kept.chats.get(chat)?.status?.place ?? 0;
       if (place >= given.head || place === after) break;
@@ -1849,11 +1856,18 @@ export class Engine {
     this.#onNews({ type: 'state', state });
   }
   #retryLater(afterSeconds: number | null): void {
-    if (this.#cancelRetry !== null || this.#isClosed) return;
     const { retrySeconds } = CLIENT_PACE;
     const pause = retrySeconds[Math.min(this.#failures, retrySeconds.length - 1)] ?? 0;
     this.#failures += 1;
-    this.#cancelRetry = this.#host.later(Math.max(pause, afterSeconds ?? 0), () => {
+    this.#roundIn(Math.max(pause, afterSeconds ?? 0));
+  }
+  /** The earliest one asked for counts: a long pause of before holds up nothing that can go now. */
+  #roundIn(seconds: number): void {
+    const at = this.#host.now() + seconds;
+    if (this.#isClosed || (this.#cancelRetry !== null && this.#retryAt <= at)) return;
+    this.#cancelRetry?.();
+    this.#retryAt = at;
+    this.#cancelRetry = this.#host.later(seconds, () => {
       this.#cancelRetry = null;
       void this.sync();
     });

@@ -16,6 +16,7 @@ import type {
   Uuid,
 } from '../types.ts';
 import { fromBase64Url, toBase64Url } from './bytes.ts';
+import { CLIENT_PACE } from './pace.ts';
 import { PostError } from './post.ts';
 import type { Arrived, ChatNews, OutgoingText, Post, PostErrorCode } from './post.ts';
 
@@ -50,6 +51,8 @@ export type HttpPostHost = {
   /** The application's own way to block somebody, and to take it back. */
   block: (person: Uuid, isBlocked: boolean) => Promise<void>;
   now: () => UnixSeconds;
+  /** The same as the engine's. A request that is never answered ends with it. */
+  later: (seconds: number, work: () => void) => () => void;
 };
 
 type Answer<R extends ProtectedRoute> = ProtectedRoutes[R] extends { answer: infer A } ? A : never;
@@ -120,7 +123,22 @@ const textOf = (text: OutgoingText): TextBody => ({
 });
 
 /** The way over the routes of `ProtectedRoutes`. */
-export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post {
+export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post {
+  const within = <T>(seconds: number, work: Promise<T>): Promise<T> =>
+    new Promise((resolve, reject) => {
+      const cancel = given.later(seconds, () => {
+        reject(new PostError('no_answer'));
+      });
+      work.then(resolve, reject).finally(cancel);
+    });
+  const { answerWithinSeconds, downloadWithinSeconds } = CLIENT_PACE;
+  const host: Omit<HttpPostHost, 'later'> = {
+    now: given.now,
+    request: (request) => within(answerWithinSeconds, given.request(request)),
+    download: (url) => within(downloadWithinSeconds, given.download(url)),
+    accept: (conversation, chat) => within(answerWithinSeconds, given.accept(conversation, chat)),
+    block: (person, isBlocked) => within(answerWithinSeconds, given.block(person, isBlocked)),
+  };
   const send = async <R extends ProtectedRoute>(
     route: R,
     input: {

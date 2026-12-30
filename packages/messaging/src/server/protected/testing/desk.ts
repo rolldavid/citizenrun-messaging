@@ -61,6 +61,7 @@ const rulesOf = (host: ProtectedHost) => ({
   writes: protectedWrites(host),
 });
 
+const SILENCE = Symbol('silence');
 const refuse = (status: number, code: string): never => {
   throw new ServerRefusal(status, code);
 };
@@ -134,6 +135,10 @@ export class Desk implements OfficeOfTests {
   readonly reports = new Map<Uuid, Uuid>();
   /** What the rules answered with a no, in the order of the answers. */
   readonly refused: string[] = [];
+  /** The same for each device, by the time of the answer. */
+  readonly refusedOf = new Map<Uuid, { at: UnixSeconds; what: string }[]>();
+  /** What failed without a no of the rules. A device takes it for no answer; nothing here may do that. */
+  readonly broken: string[] = [];
   readonly #gate = new Gate();
   readonly #sessions = new Map<Uuid, SessionOfTests>();
   readonly #asked: { account: Uuid; route: string }[] = [];
@@ -165,16 +170,17 @@ export class Desk implements OfficeOfTests {
     return new Date(this.now * 1_000);
   }
 
-  host(me: SessionOfTests): HttpPostHost {
+  host(me: SessionOfTests): Omit<HttpPostHost, 'later'> {
     this.#sessions.set(me.session, me);
     return {
       now: () => this.now,
-      request: (request) =>
-        this.#during(async () => {
+      request: async (request) => {
+        const answer = await this.#during(async () => {
           const sent = JSON.parse(JSON.stringify(request)) as PostRequest;
           const { route, id } = routeOf(sent);
           this.#asked.push({ account: me.account, route });
           const fault = this.fault(route, me.device());
+          if (fault === 'silent') return SILENCE;
           if (fault === 'lost') throw new Error('no answer');
           if (fault instanceof ServerRefusal) throw fault;
           const handler = this.#handlers[route] as
@@ -189,14 +195,22 @@ export class Desk implements OfficeOfTests {
           } catch (error) {
             // Before somebody's first device there is no list, and that is no fault.
             if (error instanceof ServerRefusal && route !== 'GET /chat-devices') {
-              this.refused.push(`${route} ${error.code}`);
+              const what = `${route} ${error.code}`;
+              this.refused.push(what);
+              const before = this.refusedOf.get(me.device()) ?? [];
+              this.refusedOf.set(me.device(), [...before, { at: this.now, what }]);
+            }
+            if (!(error instanceof ServerRefusal)) {
+              this.broken.push(`${route} ${String(error)} ${String((error as Error).cause)}`);
             }
             throw error;
           }
           await this.#sendFrames();
           if (fault === 'unanswered') throw new Error('no answer');
           return this.#gate.say(route, answer);
-        }),
+        });
+        return answer === SILENCE ? new Promise<never>(() => undefined) : answer;
+      },
       download: () => Promise.reject(new Error('no answer')),
       accept: (conversation) =>
         this.#during(async () => {

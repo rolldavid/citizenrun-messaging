@@ -88,8 +88,11 @@ export type SessionOfTests = {
 };
 type Session = SessionOfTests;
 
-/** What a test does to a request: it never arrives, its answer never does, or the server says no. */
-export type Fault = 'lost' | 'unanswered' | ServerRefusal | null;
+/**
+ * What a test does to a request: it never arrives, its answer never does, nobody ever says anything, or
+ * the server says no.
+ */
+export type Fault = 'lost' | 'unanswered' | 'silent' | ServerRefusal | null;
 
 /** A server the client's tests run against: the one below in memory, or the real rules on a database. */
 export interface OfficeOfTests {
@@ -99,7 +102,7 @@ export interface OfficeOfTests {
   hasFrames: boolean;
   /** False while it works on a request. */
   readonly isAtRest: boolean;
-  host: (me: SessionOfTests) => HttpPostHost;
+  host: (me: SessionOfTests) => Omit<HttpPostHost, 'later'>;
   /** What was asked since the last time, of one account or of all. */
   asked: (of?: Uuid | null) => string[];
 }
@@ -139,6 +142,8 @@ export class Office implements OfficeOfTests {
   fault: (route: string, device: Uuid) => Fault = () => null;
   /** A server that says no to a text and does something with it all the same. */
   onRefused: (text: TextBody) => void = () => undefined;
+  /** An answer that is ready travels as long as this takes. */
+  onItsWay: (route: string, device: Uuid) => Promise<void> = () => Promise.resolve();
   /** Whether frames reach anybody. They are hints and may all be lost. */
   hasFrames = true;
   readonly #gate = new Gate();
@@ -149,7 +154,7 @@ export class Office implements OfficeOfTests {
     this.now = now;
   }
 
-  host(me: SessionOfTests): HttpPostHost {
+  host(me: SessionOfTests): Omit<HttpPostHost, 'later'> {
     const { account, device } = me;
     this.#sessions.add(me);
     return {
@@ -162,6 +167,7 @@ export class Office implements OfficeOfTests {
         const fault = this.fault(route, device());
         await Promise.resolve();
         if (fault === 'lost') throw new Error('no answer');
+        if (fault === 'silent') return new Promise<never>(() => undefined);
         if (fault instanceof ServerRefusal) {
           if (route.endsWith('/texts')) this.onRefused(sent.body as TextBody);
           throw fault;
@@ -172,7 +178,9 @@ export class Office implements OfficeOfTests {
         if (handler === undefined) return refuse(404, 'not_found');
         const answer: unknown = handler(me, { id, query: sent.query, body: sent.body });
         if (fault === 'unanswered') throw new Error('no answer');
-        return this.#gate.say(route, answer);
+        const said = this.#gate.say(route, answer);
+        await this.onItsWay(route, device());
+        return said;
       },
       block: (person, isBlocked) => {
         if (isBlocked) this.blocks.add(`${account} ${person}`);
