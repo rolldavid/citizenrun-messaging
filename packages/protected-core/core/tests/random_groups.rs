@@ -20,6 +20,9 @@ use protected_core::wire::id_of;
 use serde_json::json;
 use zeroize::Zeroizing;
 
+#[path = "pair/page.rs"]
+mod page;
+
 const CHAT: Uid = Uid(id_of([0xc3; 16]));
 const PEOPLE: usize = 7;
 const AT_FIRST: usize = 4;
@@ -881,12 +884,55 @@ impl World {
             self.give(at);
         }
     }
+    /// Reads what lies ahead as one page, on a copy, and holds it against the same one by one. A server
+    /// that lies spoils some of it, leaves places out and gives others twice.
+    fn try_page(&mut self, at: usize) {
+        if self.devices[at].book.stand == Stand::Outside {
+            return;
+        }
+        let ahead: Vec<usize> = self.devices[at].book.queue.iter().copied().collect();
+        let texts_and_changes = ahead
+            .into_iter()
+            .take_while(|slot| !matches!(self.slots[*slot].what, What::Start));
+        let ahead: Vec<usize> = texts_and_changes.take(8).collect();
+        let mut page = Vec::new();
+        for slot in ahead {
+            let lies = [Lie::Altered, Lie::OtherMessage, Lie::OtherPeriod];
+            let is_spoiled = self.is_false && self.random.is(12);
+            let lie = if is_spoiled {
+                self.random.one(&lies).unwrap()
+            } else {
+                Lie::None
+            };
+            let mut envelope = self.envelope(at, slot, lie);
+            envelope.place += page.len() as u64;
+            if self.is_false && self.random.is(2) {
+                envelope.place = envelope.place + 1 - 2 * self.random.below(2) as u64;
+            }
+            page.push(envelope);
+        }
+        if page.is_empty() {
+            return;
+        }
+        let device = &self.devices[at];
+        let (who, now) = (id(device.who), self.now);
+        let open = |records: &page::Records| Device::open(who, records, now);
+        let read = page::reads_like_singles(&open, &device.records, &page, now);
+        let read = read.unwrap_or_else(|why| self.fail(&format!("{at}: {why}")));
+        self.count("pages read as one and one by one");
+        if read < page.len() {
+            self.count("pages that stopped");
+        }
+    }
     fn give(&mut self, at: usize) {
         if self.devices[at]
             .outgoing
             .is_some_and(|slot| matches!(self.slots[slot].what, What::Start))
         {
             return;
+        }
+        if self.devices[at].book.queue.len() > 1 && self.random.is(12) {
+            self.try_page(at);
         }
         if self.is_false && !self.slots.is_empty() {
             match self.random.below(100) {

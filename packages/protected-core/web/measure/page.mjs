@@ -172,6 +172,19 @@ class Phone {
     if (step !== null) step.fetched += envelope.bytes.length;
     return (await this.keep(await this.core.chats.open(envelope, now()))).item;
   }
+  /** The first page is small, so that something stands there early. */
+  async readPages(envelopes) {
+    const items = [];
+    for (let from = 0; from < envelopes.length;) {
+      const page = envelopes.slice(from, from + (from === 0 ? 30 : 100));
+      if (step !== null) step.fetched += bytes(page.map((one) => one.bytes));
+      const read = await this.keep(await this.core.chats.openPage(page, now()));
+      check('a page is read to its end', read.stopped === null);
+      items.push(...read.items);
+      from += page.length;
+    }
+    return items;
+  }
   async size() {
     const all = [await this.kept(''), await this.kept(`chat/${CHAT}`)];
     return all.map((records) =>
@@ -266,7 +279,11 @@ async function story() {
     await measured(`read the first renewals (${early.length})`, async (cost) => {
       cost.first = early[0].bytes.length;
       cost.last = early.at(-1).bytes.length;
-      for (const envelope of early) await ann.read(envelope);
+      const read = await ann.readPages(early);
+      check(
+        'the renewals are read',
+        read.every(({ type }) => type === 'change'),
+      );
     });
   }
   await change('renew');
@@ -337,8 +354,7 @@ async function story() {
   });
   const after = await ann.door.memory();
   await measured(`read ${TEXTS} texts`, async () => {
-    for (const envelope of queue) {
-      const { type, content } = await ann.read(envelope);
+    for (const { type, content } of await ann.readPages(queue)) {
       check('a text is read', type === 'text' && content.body.startsWith('This is text'));
     }
   });
