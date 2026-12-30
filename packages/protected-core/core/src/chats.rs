@@ -2103,16 +2103,14 @@ impl Core {
         Ok(item)
     }
 
-    /// Whoever knows the roster of the period before holds the new one against it: a new period gives
+    /// Asked at every join of a chat that is known here, also when a lost device comes into the same period
+    /// again. Whoever knows the roster of the period before holds the new one against it: a new period gives
     /// nobody a role, but for the changes that are due. The server's word is not enough for that.
     fn check_new_period(&mut self, new: &Binding, roster: &Roster, by: &Id, at: u64) -> Result<()> {
         let Some(chat) = self.chats.get_mut(&new.chat) else {
             return Ok(());
         };
         let meta = &chat.meta;
-        if new.period <= chat.binding.period {
-            return Ok(());
-        }
         // The lists a chat goes by never go back. Not measured by the newest list there is: a start that
         // was true when it was made is often read after its author's list has moved on.
         let goes_back = roster.0.iter().any(|(account, person)| {
