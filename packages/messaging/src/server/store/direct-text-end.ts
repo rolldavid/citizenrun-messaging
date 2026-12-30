@@ -19,25 +19,6 @@ async function countOf(db: Db | Tx, statement: SQL): Promise<number> {
   return rows[0]?.n ?? 0;
 }
 
-/** After the objects of removed messages are deleted: their text goes, and what they carried. */
-export async function clearRemovedMessageContent(tx: Tx, ids: readonly string[]): Promise<number> {
-  if (ids.length === 0) {
-    return 0;
-  }
-  // index: chat_attachments_message_id_key, messages_pkey
-  await tx.execute<never>(
-    sql`delete from chat_attachments a using messages m
-        where a.message_id = any(${idList(ids)}) and m.id = a.message_id
-          and m.deleted_at is not null`,
-  );
-  return countOf(
-    tx,
-    sql`update messages set body = null, media_key = null, media = null
-        where id = any(${idList(ids)}) and deleted_at is not null
-        returning 1`,
-  );
-}
-
 /** After the objects of refused photos are deleted: nothing names them any more. */
 export async function clearBlockedMessageMedia(tx: Tx, ids: readonly string[]): Promise<number> {
   if (ids.length === 0) {
@@ -141,6 +122,12 @@ export async function reassignConversations(
 }
 
 export function directEndings({ keeps }: Pick<Host, 'keeps'>) {
+  /**
+   * SQL: message `m` is removed and no report in its conversation needs it. Asked under the row of the
+   * conversation, which a report holds from its copy on.
+   */
+  const purgeable = sql`m.deleted_at is not null and not ${keeps.reportOnDirect(sql`m`)}`;
+
   /** Removed messages whose content may now be cleared, with their object keys. */
   async function selectPurgeableRemovedMessages(
     db: Db,
@@ -161,6 +148,45 @@ export function directEndings({ keeps }: Pick<Host, 'keeps'>) {
       'objects',
     );
     return rows.map((row) => ({ id: row.id, objectKeys: row.keys }));
+  }
+
+  /** Of these messages those whose content may still go, asked right before their objects do. */
+  async function selectStillPurgeableRemoved(db: Db, ids: readonly string[]): Promise<Set<string>> {
+    // index: messages_pkey
+    const rows = await db.execute<{ id: string }>(
+      sql`select m.id from messages m where m.id = any(${idList(ids)}) and ${purgeable}`,
+      'objects',
+    );
+    return new Set(rows.map(({ id }) => id));
+  }
+
+  /**
+   * After the objects of removed messages are deleted: their text goes, and what they carried, but of
+   * one that a report has come to keep since they were read. Returns how many were cleared.
+   */
+  async function clearRemovedMessageContent(tx: Tx, ids: readonly string[]): Promise<number> {
+    if (ids.length === 0) {
+      return 0;
+    }
+    // A report makes its copy under the same locks. index: messages_pkey, conversations_pkey
+    await tx.execute<never>(
+      sql`select 1 from conversations
+          where id in (select conversation_id from messages where id = any(${idList(ids)}))
+          order by id for no key update`,
+    );
+    // index: messages_pkey
+    const cleared = await tx.execute<{ id: string }>(
+      sql`update messages m set body = null, media_key = null, media = null
+          where m.id = any(${idList(ids)}) and ${purgeable}
+          returning m.id`,
+      'objects',
+    );
+    // index: chat_attachments_message_id_key
+    await tx.execute<never>(
+      sql`delete from chat_attachments
+          where message_id = any(${idList(cleared.map(({ id }) => id))})`,
+    );
+    return cleared.length;
   }
 
   /**
@@ -186,5 +212,10 @@ export function directEndings({ keeps }: Pick<Host, 'keeps'>) {
     );
   }
 
-  return { selectPurgeableRemovedMessages, clearRefusedAttachments };
+  return {
+    selectPurgeableRemovedMessages,
+    selectStillPurgeableRemoved,
+    clearRemovedMessageContent,
+    clearRefusedAttachments,
+  };
 }

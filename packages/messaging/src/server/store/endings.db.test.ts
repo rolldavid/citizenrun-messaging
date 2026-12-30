@@ -11,10 +11,10 @@ import {
   sumAttachmentBytes,
 } from './attachment-end.ts';
 import { markAttachmentBlocked, markAttachmentReady } from './attachments.ts';
+import { copyConversationForReport } from './copies.ts';
 import type { Tx } from './database.ts';
 import {
   clearBlockedMessageMedia,
-  clearRemovedMessageContent,
   clearSharedUserMessages,
   directEndings,
   reassignConversations,
@@ -504,8 +504,8 @@ describe('a message between two people that was removed', () => {
     await keep(db(), 'report', standing);
     expect(await found()).toEqual([]);
     await decide(db(), standing);
-    expect(await inTx((tx) => clearRemovedMessageContent(tx, [old, standing]))).toBe(1);
-    expect(await inTx((tx) => clearRemovedMessageContent(tx, []))).toBe(0);
+    expect(await inTx((tx) => direct.clearRemovedMessageContent(tx, [old, standing]))).toBe(1);
+    expect(await inTx((tx) => direct.clearRemovedMessageContent(tx, []))).toBe(0);
     expect(await directOf(conversationId)).toMatchObject([
       { id: old, body: null, media: null },
       { id: recent, body: 'Words' },
@@ -514,6 +514,70 @@ describe('a message between two people that was removed', () => {
     const keys = [...file.keys, ...other.keys];
     expect(await selectOrphanedChatKeys(db(), keys)).toEqual(file.keys);
     expect(await found()).toEqual([]);
+  });
+
+  async function removed() {
+    const { ann, ben, conversationId } = await pairOf(db());
+    const id = await writeDirect(db(), conversationId, ann, {
+      body: 'Removed',
+      mediaKey: 'messages/c.jpg',
+      removedAt: daysAgo(15),
+    });
+    const { keys } = await attach(db(), ann, { messageId: id });
+    const anchor = await writeDirect(db(), conversationId, ann);
+    const clear = () => inTx((tx) => direct.clearRemovedMessageContent(tx, [id]));
+    const report = (tx: Tx) =>
+      copyConversationForReport(tx, {
+        reporterId: ben,
+        conversationId,
+        anchorMessageId: anchor,
+        kind: 'message',
+      });
+    const stays = async (): Promise<void> => {
+      const [message] = await directOf(conversationId);
+      expect(message).toMatchObject({ id, body: 'Removed', media: 'messages/c.jpg' });
+      expect(await selectOrphanedChatKeys(db(), keys)).toEqual([]);
+    };
+    return { id, anchor, clear, report, stays };
+  }
+
+  it('stays when a report comes after it was selected', async () => {
+    const { id, anchor, clear, stays } = await removed();
+    const still = async () => [...(await direct.selectStillPurgeableRemoved(db(), [id, anchor]))];
+    expect(await still()).toEqual([id]);
+    await keep(db(), 'report', anchor);
+    expect(await still()).toEqual([]);
+    expect(await clear()).toBe(0);
+    await stays();
+    await decide(db(), anchor);
+    expect(await still()).toEqual([id]);
+    expect(await clear()).toBe(1);
+  });
+
+  it('stays when a report is being stored while it is cleared', async () => {
+    const { anchor, clear, report, stays } = await removed();
+    let cleared: Promise<number> | undefined;
+    await inTx(async (tx) => {
+      // As the application does: the report first, then its copy, and nobody sees either yet.
+      await keep(tx, 'report', anchor);
+      const copy = await report(tx);
+      expect(copy.messages[0]?.body).toBe('Removed');
+      cleared = clear();
+      await waiting(db());
+    });
+    expect(await cleared).toBe(0);
+    await stays();
+  });
+
+  it('is gone from the copy of a report that comes while it goes', async () => {
+    const { id, report } = await removed();
+    let copy: ReturnType<typeof report> | undefined;
+    await inTx(async (tx) => {
+      expect(await direct.clearRemovedMessageContent(tx, [id])).toBe(1);
+      copy = inTx(report);
+      await waiting(db());
+    });
+    expect((await copy)?.messages[0]).toMatchObject({ id, body: null, media_key: null });
   });
 
   it('gives up the name of a refused file that nothing else finds', async () => {

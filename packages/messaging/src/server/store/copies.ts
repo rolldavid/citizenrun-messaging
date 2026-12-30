@@ -274,6 +274,8 @@ type ContextDbRow = {
 /**
  * The copy for a report on a message between two people, or on their conversation. The anchor must be a
  * sent or hidden message from after the reporter cleared the chat; otherwise it throws.
+ * It holds the row of the conversation, and the caller stores the copy in this transaction, so that
+ * whoever clears a text meanwhile waits and then finds the report.
  */
 export async function copyConversationForReport(
   tx: Tx,
@@ -284,6 +286,10 @@ export async function copyConversationForReport(
     kind: 'message' | 'conversation';
   },
 ): Promise<ReportContext> {
+  // Until the report is stored nothing it needs is cleared. index: conversations_pkey
+  await tx.execute<never>(
+    sql`select 1 from conversations where id = ${args.conversationId}::uuid for no key update`,
+  );
   const members = await tx.execute<{ cleared_at: PgInstant | null }>(
     sql`select cleared_at from conversation_members
         where conversation_id = ${args.conversationId}::uuid and user_id = ${args.reporterId}::uuid`,

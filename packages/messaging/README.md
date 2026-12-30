@@ -40,6 +40,6 @@ A change of a group and a sanction hold both (`lockGroup`). Whatever was read be
 
 Only `text.ts` and `direct-text.ts` read or write what people wrote: the text of messages, previews, and the names of groups, invitations and files. It leaves for anybody but its readers through `copies.ts` alone: for a report, for whoever looks at a message that is held, for a court, and for the file with a person's own data. `text-end.ts` and `direct-text-end.ts` take it away and cannot read it. `pnpm check:content` holds all of that.
 
-Reports and holds are the application's. It says in `Host.keeps`, as conditions of SQL, what they still need, and in a room each is asked again under the lock before anything goes. Between two people the functions that delete take ids: the application asks right before it calls them.
+Reports and holds are the application's. It says in `Host.keeps`, as conditions of SQL, what they still need. Before a removed text is cleared that is asked again under the row of its room or conversation, which the copy for a report holds too: the application stores a report and its copy in one transaction.
 
 Licensed under the Apache License 2.0.
