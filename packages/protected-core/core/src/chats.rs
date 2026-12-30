@@ -890,8 +890,10 @@ impl Core {
             .max(RENEW_AFTER)
     }
 
+    /// Those who renew at once stand evenly in the tree. Beside each other they would fill one branch, and
+    /// every later change would still be as long as there are devices in all the others.
     fn renew_on_entering(&self, own: LeafNodeIndex, devices: usize, now: u64) -> Result<u64> {
-        if (own.u32() as usize) < RENEW_ON_ENTERING {
+        if (own.u32() as usize).is_multiple_of(devices.div_ceil(RENEW_ON_ENTERING)) {
             return Ok(now);
         }
         let chance = u64::from_be_bytes(self.crypto.random()?);

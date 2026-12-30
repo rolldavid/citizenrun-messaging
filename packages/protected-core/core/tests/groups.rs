@@ -703,3 +703,48 @@ fn a_person_takes_a_group_as_it_is_and_no_device_does_it_alone() {
     let more = world.begin(BEN, &owners, 5, 6);
     assert!(world.join_period(CAT, &more, 7, 5).is_err());
 }
+
+/// A change is large while whole branches of the tree have no keys. Those who renew at once have to stand
+/// in all of them: 32 beside each other fill one branch, and every change after them stays as it was.
+#[test]
+fn those_who_renew_on_entering_make_the_changes_after_them_small() {
+    const PEOPLE: usize = 72;
+    let mut roles = vec![Role::Member; PEOPLE];
+    roles[ANN] = Role::Owner;
+    let mut world = World {
+        phones: Vec::new(),
+        entries: Vec::new(),
+        queue: Vec::new(),
+    };
+    for who in 0..PEOPLE {
+        let (phone, entry) = phone(id(who));
+        world.phones.push(phone);
+        world.entries.push(entry);
+    }
+    for who in 1..PEOPLE {
+        let entry = world.entries[who].clone();
+        learn_new(&mut world.phones[ANN], id(who), &entry);
+        let entry = world.entries[ANN].clone();
+        learn_new(&mut world.phones[who], id(ANN), &entry);
+    }
+    let invitation = world.start(&roles);
+    let mut soon = Vec::new();
+    for who in 1..PEOPLE {
+        world.join(who, &invitation, 1).unwrap();
+        if world.status(who).brief.renew_at <= now() {
+            soon.push(who);
+        }
+    }
+    assert!((20..=32).contains(&soon.len()), "{} renew", soon.len());
+    let mut first = 0;
+    for (at, who) in soon.iter().enumerate() {
+        let change = world.change(*who, nothing()).unwrap().change;
+        first = first.max(change.0.len());
+        // Whoever has renewed is not needed any more.
+        for reader in soon[at..].iter().chain([&ANN]) {
+            world.read(*reader);
+        }
+    }
+    let after = world.change(ANN, nothing()).unwrap().change.0.len();
+    assert!(after * 3 < first, "{after} bytes after {first}");
+}
