@@ -213,6 +213,59 @@ describe('keys under a name that is not theirs', () => {
   });
 });
 
+describe('keys that come twice', () => {
+  /** A chat that stands, or none. */
+  it.each([false, true])('are used once, in a chat that stands: %s', async (stands) => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = stands ? await pair(ann, ben) : await ann.engine.begin(ben.account);
+    if (stands) {
+      // His next device, which hers takes in with her next text.
+      const web = await world.device('ben', 'Laptop');
+      const { text } = await chatsOf(web.engine).showCode(null);
+      const { request } = await chatsOf(ben.engine).readCode({ text });
+      await chatsOf(ben.engine).connect({ request });
+      await world.pass(60);
+    }
+    lieTo(ann, { packages: ({ packages }) => ({ packages: [...packages, ...packages] }) });
+    await ann.write(chat, 'one');
+    await world.pass(3_600);
+    await ann.engine.look();
+    await world.pass(60);
+    await ben.engine.sync();
+    expect(await ben.reads(chat)).toContain('other: one');
+    expect(ann.cores).toBe(1);
+  });
+});
+
+describe('keys at which the core fails within', () => {
+  it('are not tried a second time: others are asked for', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    let hasFailed = false;
+    const before = ann.calls.get('start');
+    ann.coreBreaks = () => {
+      if (hasFailed || ann.calls.get('start') === before) return false;
+      hasFailed = true;
+      return true;
+    };
+    const given: number[] = [];
+    lieTo(ann, {
+      packages: (answer) => {
+        given.push(answer.packages.length);
+        return answer;
+      },
+    });
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one').catch(() => undefined);
+    await world.pass(3_600);
+    await ann.engine.look();
+    await world.pass(60);
+    await ben.engine.sync();
+    expect(hasFailed).toBe(true);
+    expect(given).toEqual([1, 1]);
+    expect(await ben.reads(chat)).toEqual(['other: one']);
+  });
+});
+
 describe('who a chat is with', () => {
   it('is what the group says, whatever conversation the server puts it under', async () => {
     const { ann, ben, eve } = await people();

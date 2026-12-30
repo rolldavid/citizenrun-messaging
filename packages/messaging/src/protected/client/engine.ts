@@ -2573,7 +2573,13 @@ export class Engine {
       });
     await note(() => true);
     try {
-      const packages = await this.#post.packages(chat, devices);
+      const given = await this.#post.packages(chat, devices);
+      // One for each device that was asked for. The core can use no device twice.
+      const packages = devices.flatMap(
+        (one) =>
+          given.find(({ account: of, device }) => of === one.account && device === one.device) ??
+          [],
+      );
       const isEmpty = (person: Uuid): boolean => !packages.some((one) => one.account === person);
       if (people.some(isEmpty)) await note((person) => !isEmpty(person));
       return packages;
@@ -2604,11 +2610,14 @@ export class Engine {
   }
   /** The core could not use what it was given. The next try asks for other packages. */
   async #unlessUnusable(chat: Uuid, error: unknown): Promise<void> {
-    if (!(error instanceof Unusable)) throw error;
+    const hasBroken = error instanceof ProtectedError && error.code === 'internal';
+    if (!(error instanceof Unusable) && !hasBroken) throw error;
+    // Kept ones at which the core fails within would stop this chat for good.
     await this.#kept.move((move) => {
-      move.changeChat(chat, { spare: null });
+      if (move.chat(chat) !== null) move.changeChat(chat, { spare: null });
       return Promise.resolve();
     });
+    if (!(error instanceof Unusable)) throw error;
     const { reason } = error;
     await this.#cameToNothing(chat, new PostError('refused', reason, null, 'POST /chat-packages'));
   }
