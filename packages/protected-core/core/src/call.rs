@@ -128,11 +128,27 @@ struct Records {
     records: Vec<Record>,
 }
 
+/// The largest whole number JavaScript counts exactly. None of ours comes near it, so that no sum of a
+/// time or a place can run over.
+const NUMBER_MAX: u64 = (1 << 53) - 1;
+fn has_sane_numbers(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number.as_u64().is_some_and(|n| n <= NUMBER_MAX),
+        Value::Array(all) => all.iter().all(has_sane_numbers),
+        Value::Object(all) => all.values().all(has_sane_numbers),
+        _ => true,
+    }
+}
+
 impl Core {
     /// Calls one of them. Of a refused call nothing is stored. An answer that is an object carries what
     /// has to be stored as `writes`.
     pub fn call(&mut self, name: &str, input: Value) -> Result<Value> {
-        let result = self.dispatch(name, input);
+        let result = if has_sane_numbers(&input) {
+            self.dispatch(name, input)
+        } else {
+            Err(Error::Malformed)
+        };
         if result.is_err() {
             self.drop_writes();
         }

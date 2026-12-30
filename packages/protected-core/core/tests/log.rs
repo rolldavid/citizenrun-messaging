@@ -743,6 +743,54 @@ fn a_proof_of_the_real_log_is_read_with_its_signature() {
 }
 
 #[test]
+fn a_proof_with_a_changed_byte_or_of_noise_proves_nothing() {
+    let v = Vectors::read();
+    let (mut core, time) = (v.open(), v.time());
+    let ada = account(Uid(core.account()));
+    let good = v.proof(ProofType::Lookup, "lookup3").bytes.0;
+    let history = v.proof(ProofType::History, "history3").bytes.0;
+    let crypto = Crypto::default();
+    // What comes out, or nothing. A changed byte the library never reads makes no difference.
+    let mut proves = |kind: ProofType, bytes: Vec<u8>| {
+        let mut proof = v.proof(kind, "lookup3");
+        proof.bytes = Raw(bytes);
+        let found = match kind {
+            ProofType::Lookup => core
+                .log_lookup(&ada, &proof, time)
+                .map(|v| format!("{v:?}")),
+            ProofType::History => core.log_own(&ada, &proof, time).map(|v| format!("{v:?}")),
+        };
+        found
+            .map_err(|error| assert_eq!(error, Error::LogProofInvalid))
+            .ok()
+    };
+    for (kind, bytes) in [(ProofType::Lookup, &good), (ProofType::History, &history)] {
+        let honest = proves(kind, bytes.clone());
+        assert!(honest.is_some());
+        for len in (0..bytes.len()).step_by(41) {
+            assert_eq!(proves(kind, bytes[..len].to_vec()), None, "{len} bytes");
+        }
+        let mut same = 0;
+        for at in (0..bytes.len()).step_by(7) {
+            let mut bad = bytes.clone();
+            bad[at] ^= 1 << (at % 8);
+            let found = proves(kind, bad);
+            assert!(found.is_none() || found == honest, "byte {at}");
+            same += u32::from(found.is_some());
+        }
+        println!("{same} changed bytes of {} are never read", bytes.len());
+        for len in 0..500_usize {
+            let noise: Vec<u8> = (0..len.div_ceil(32))
+                .flat_map(|_| crypto.random::<32>().unwrap())
+                .collect();
+            assert_eq!(proves(kind, noise), None);
+        }
+        // Larger than any proof may be: refused before it is read.
+        assert_eq!(proves(kind, vec![0; 300 * 1024]), None);
+    }
+}
+
+#[test]
 fn keys_that_are_none_open_no_core() {
     let v = Vectors::read();
     let keys = |vrf: usize, signers: usize| LogKeys {
