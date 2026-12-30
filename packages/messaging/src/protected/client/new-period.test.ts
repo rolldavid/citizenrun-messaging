@@ -222,4 +222,69 @@ describe('a period both begin', () => {
     expect(ann.chat(chat)).toMatchObject({ pending: null, trouble: null });
     await bothWrite({ ann, ben, chat });
   });
+
+  it('is found out when it was somebody else who began it, and gives nobody a text until then', async () => {
+    const { ann, ben, chat } = await lost();
+    const [id, { account }] = [ann.id, ben];
+    let [isLost, isLying] = [true, true];
+    // Ben hears of nothing but the period: neither of Ann's invitation nor that there is one.
+    lyingServer(world, (who, route, answer: { queues?: object[] }) =>
+      isLying && who === account && route === 'GET /chat-queues'
+        ? { ...answer, queues: answer.queues?.map((one) => ({ ...one, invitedAt: null })) }
+        : answer,
+    );
+    world.office.fault = (route, device) => {
+      if (device === id) return null;
+      if (isLost && route.endsWith('/periods')) return 'lost';
+      return isLying && route === 'GET /chat-queues/{id}/invitation'
+        ? new ServerRefusal(404, 'not_found')
+        : null;
+    };
+    const together = async (hours: number): Promise<void> => {
+      for (let hour = 0; hour < hours; hour += 1) {
+        for (const who of [ann, ben]) await who.engine.look();
+        await world.pass(3_600);
+      }
+    };
+    await ben.restart();
+    expect(ben.chat(chat).pending).toMatchObject({ way: 'period', isUnanswered: true });
+    await ann.engine.kept.move(async (move) => {
+      await ann.engine.kept.open(chat);
+      const { place = 0 } = ann.chat(chat).status ?? {};
+      const { status } = move.took(
+        await ann.engine.core.chats.skip(chat, place, true, world.office.now),
+      );
+      move.changeChat(chat, { status });
+    });
+    await ann.engine.sync();
+    expect(ann.chat(chat).status).toMatchObject({ state: 'active', period: 2 });
+    isLost = false;
+    await world.pass(3_600);
+    await ben.write(chat, 'from ben');
+    await ann.write(chat, 'from ann');
+    await together(3);
+    // Each has keys of its own. Nobody reads the other one, and a line says so to both.
+    for (const who of [ann, ben]) {
+      const read = await who.reads(chat);
+      expect(read.filter((line) => /^other: from/.test(line))).toEqual([]);
+      expect(read.filter((line) => line === '(unreadable)').length).toBeGreaterThan(0);
+    }
+
+    isLying = false;
+    await together(3);
+    await ben.write(chat, 'ben again');
+    await ann.write(chat, 'ann again');
+    await together(2);
+    expect(await ann.reads(chat)).toContain('other: ben again');
+    expect(await ben.reads(chat)).toContain('other: ann again');
+    // What was written in between had no reader, and its author sees that.
+    const thread = await chatsOf(ben.engine).thread({ chat, before: null, limit: 100 });
+    const lines = thread?.lines ?? [];
+    expect(
+      lines.find(
+        (line) =>
+          line.type === 'text' && line.content?.t === 'text' && line.content.body === 'from ben',
+      ),
+    ).toMatchObject({ state: 'sent', mayBeUnread: true });
+  });
 });

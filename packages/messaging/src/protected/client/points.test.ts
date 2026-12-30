@@ -77,14 +77,21 @@ describe('how far the other one has read', () => {
 
   it('is told of a request after it was accepted, and not before', async () => {
     const { ann, ben, chat } = await asked();
+    const unread = async () => (await listOf(ben)).map((one) => one.unread);
+    expect(await unread()).toEqual([1]);
     world.office.asked();
     await readAll(ben, chat);
+    // Here it is read, also after the application was closed. The other one hears nothing of it.
+    expect(await unread()).toEqual([0]);
+    await ben.restart();
+    expect(await unread()).toEqual([0]);
     await world.pass(600);
     expect(world.office.asked(ben.account)).not.toContain(readRoute);
     expect(await readOf(ann, chat)).toEqual(['first']);
     await ben.engine.accept(chat);
     await world.pass(60);
     expect(await readOf(ann, chat)).toEqual(['first read']);
+    expect(world.office.asked(ben.account).filter((route) => route === readRoute)).toHaveLength(1);
   });
 
   it('is not told to somebody who is blocked', async () => {

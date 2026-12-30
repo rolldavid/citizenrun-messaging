@@ -24,6 +24,9 @@ import { unsureAfterEnd } from './unsure.ts';
 // missing there.
 
 const keyOfDropped = (message: Uuid): string => `dropped/${message}`;
+/** A text this person has deleted with its chat. Its author's device may send it once more. */
+const DELETED = 'deleted';
+const keyOfDeleted = (account: Uuid, message: Uuid): string => `deleted/${account}/${message}`;
 
 /** Why reading stands still before a place. */
 export type Halt =
@@ -367,6 +370,11 @@ export class Reader {
       this.forgetDropped(move, message);
       return;
     }
+    if (known === null) {
+      // The same one, and no other text under its id.
+      const deleted = await move.get('notes', keyOfDeleted(from.account, message));
+      if (deleted === contentHash) return;
+    }
     const row: TextRow =
       known !== null
         ? { ...known, contentHash }
@@ -458,6 +466,13 @@ export class Reader {
   async clear(move: Move, chat: Uuid, place: number, here: boolean): Promise<void> {
     const row = move.chat(chat);
     if (row === null) return;
+    const now = this.#now();
+    const { deletedKnownSeconds } = CLIENT_PACE;
+    for (const old of await this.#kept.list('notes', DELETED, {
+      before: now - deletedKnownSeconds,
+    })) {
+      move.put('notes', old.key, DELETED, old.order, null);
+    }
     let unread = 0;
     for (const { key, order, line } of await move.lines(chat)) {
       const isText = line.type === 'text';
@@ -465,6 +480,10 @@ export class Reader {
       const stands = Math.floor(line.place ?? order);
       if (stands <= place || (here && isText && line.place === null)) {
         move.put('texts', key, chat, order, null);
+        if (isText && line.contentHash !== null) {
+          const name = keyOfDeleted(line.from.account, line.message);
+          move.put('notes', name, DELETED, line.time, line.contentHash);
+        }
       } else if (isText && line.from.account !== this.#core.device.account) {
         unread += order > row.readPlace ? 1 : 0;
       }
@@ -571,6 +590,7 @@ export class Reader {
       outside: null,
       notJoined: null,
       takenAt: status.place,
+      begunAt: null,
       trouble: null,
       ...CHANGE_IS_IN,
       wantsRenewal: true,

@@ -180,6 +180,69 @@ describe('a text that goes once more by itself', () => {
     }
   });
 
+  it('is there once when the first one is read after the second', async () => {
+    const all = await pair();
+    const { ann, ben, chat } = all;
+    ben.kill();
+    await ann.write(chat, 'three');
+    const comesBack = await lose(chat);
+    await ben.open();
+    await ann.write(chat, 'on');
+    await hours(3, ann, ben);
+    expect(await times(ben, chat, 'other: three')).toBe(1);
+    // Now the server has the one again that Ben has never read.
+    comesBack();
+    await hours(3, ben, ann);
+    await ben.write(chat, 'an answer');
+    await hours(3, ann, ben);
+    expect(await times(ben, chat, 'other: three')).toBe(1);
+    expect(await times(ben, chat, 'other: on')).toBe(1);
+    expect(await times(ann, chat, 'other: an answer')).toBe(1);
+  });
+
+  it('is there once on each device of the reader, whichever of them had it', async () => {
+    const { ann, ben, chat } = await pair();
+    const web = await world.device('ben', 'Browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ben.engine).readCode({ text });
+    await chatsOf(ben.engine).connect({ request });
+    await world.pass(60);
+    web.kill();
+    await ann.write(chat, 'three');
+    await ben.engine.sync();
+    expect(await times(ben, chat, 'other: three')).toBe(1);
+    await lose(chat);
+    await web.open();
+    await ann.write(chat, 'on');
+    await hours(4, ann, ben, web);
+    for (const who of [ben, web]) {
+      expect(await times(who, chat, 'other: three')).toBe(1);
+      expect(await times(who, chat, 'other: on')).toBe(1);
+    }
+  });
+
+  it('does not come back to somebody who has deleted it, on any device', async () => {
+    const { ann, ben, chat } = await pair();
+    const web = await world.device('ben', 'Browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ben.engine).readCode({ text });
+    await chatsOf(ben.engine).connect({ request });
+    await world.pass(60);
+    await ann.write(chat, 'three');
+    await hours(1, ben, web);
+    expect(await times(web, chat, 'other: three')).toBe(1);
+    await chatsOf(ben.engine).deleteChat({ chat });
+    await hours(1, ben, web);
+    for (const who of [ben, web]) expect(await who.reads(chat)).toEqual([]);
+    await lose(chat);
+    await ann.write(chat, 'on');
+    await hours(4, ann, ben, web);
+    for (const who of [ben, web]) {
+      expect(await times(who, chat, 'other: three')).toBe(0);
+      expect(await times(who, chat, 'other: on')).toBe(1);
+    }
+  });
+
   it('does not go with another id when its day is over, and says that it may not have been read', async () => {
     const { ann, ben, chat } = await unanswered();
     // The chat that follows is begun, and no text comes through after it.

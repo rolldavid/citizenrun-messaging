@@ -416,7 +416,10 @@ export class Engine {
       }
     });
     await this.#kept.move(async (move) => {
-      for (const one of news) await this.#hear(move, one);
+      for (const one of news) {
+        await this.#hear(move, one);
+        await this.#isForeign(move, one);
+      }
     });
     for (const { chat, head } of news) this.#knowHead(chat, head);
     for (const { chat, isAccepted } of [...this.#kept.chats.values()]) {
@@ -766,6 +769,19 @@ export class Engine {
     // Whether anything stands there can only be told by the server while this device has nothing of it.
     if (outside !== null && row.last === null) move.changeChat(news.chat, { isCleared });
     if (read !== null) await this.#hasReadElsewhere(move, news.chat, read);
+  }
+  /**
+   * Nobody is invited to a period of its own. When the server names an invitation where this device began
+   * one, somebody else had begun it, and the server had said another thing before: the two have other keys
+   * and read nothing of each other. The next period ends that.
+   */
+  async #isForeign(move: Move, { chat, invitedAt }: ChatNews): Promise<void> {
+    const row = move.chat(chat);
+    if (row?.status?.state !== 'active' || row.begunAt == null || row.begunAt !== invitedAt) return;
+    await this.#kept.open(chat);
+    const { place } = row.status;
+    const broken = move.took(await this.#core.chats.skip(chat, place, true, this.#host.now()));
+    move.changeChat(chat, { status: broken.status, begunAt: null });
   }
   #isFromNow(message: Uuid): boolean {
     const madeAt = parseInt(message.slice(0, 13).replace('-', ''), 16) / 1_000;
@@ -2879,6 +2895,7 @@ export class Engine {
       move.changeChat(chat, {
         periods: way === 'start' ? null : { count, notBefore: this.#host.now() + wait },
         takenAt: null,
+        begunAt: prepared.place,
         wantsRenewal: false,
         newestLists: Math.max(row.newestLists, newestLists ?? 0),
       });

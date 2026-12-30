@@ -150,6 +150,7 @@ type Member = DeviceRef & { deviceClass: DeviceClass };
 type Change = {
   is: 'change';
   chat: Uuid;
+  keys: string;
   period: number;
   epoch: number;
   by: DeviceRef;
@@ -161,6 +162,7 @@ type Change = {
 type Tree = {
   is: 'tree';
   binding: Omit<ChatBinding, 'roster'>;
+  keys: string;
   epoch: number;
   members: Member[];
   by: DeviceRef;
@@ -171,6 +173,7 @@ type Secrets = { is: 'secrets'; welcome: string; device: Uuid };
 type Text = {
   is: 'text';
   chat: Uuid;
+  keys: string;
   period: number;
   epoch: number;
   from: DeviceRef;
@@ -206,6 +209,8 @@ type Proof = {
 
 type StoredChat = {
   binding: ChatBinding;
+  /** Another one for each period that was begun: of one number there may be two, by two devices. */
+  keys: string;
   epoch: number;
   place: number;
   sent: number;
@@ -818,8 +823,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       return null;
     }
     const { roster: people, ...binding } = after.binding;
-    const { epoch, members } = after;
-    const tree = toBytes({ is: 'tree', binding, epoch, members, by: me() } satisfies Tree);
+    const { epoch, keys, members } = after;
+    const tree = toBytes({ is: 'tree', binding, keys, epoch, members, by: me() } satisfies Tree);
     const roster = toBytes({
       is: 'roster',
       people: plain(people) as RosterMember[],
@@ -862,6 +867,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const change: Change = {
       is: 'change',
       chat: chatId,
+      keys: chat.keys,
       period: chat.binding.period,
       epoch: chat.epoch,
       by: me(),
@@ -1029,6 +1035,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (text.epoch !== chat.epoch) {
       return refuse('wrong_epoch');
     }
+    if (text.keys !== chat.keys) {
+      return refuse('signature_invalid');
+    }
     if (text.chat !== chatId || text.message !== envelope.message) {
       return refuse('text_mismatch');
     }
@@ -1086,6 +1095,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     }
     if (change.epoch !== chat.epoch) {
       return refuse('wrong_epoch');
+    }
+    if (change.keys !== chat.keys) {
+      return refuse('signature_invalid');
     }
     if (!chat.members.some((member) => keyOf(member) === keyOf(change.by))) {
       return refuse('not_a_member');
@@ -1695,6 +1707,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               roster: start.roster.map(({ account: of, role }) => withList(of, role, start.now)),
               previousPlace: start.previousPlace,
             },
+            keys: fakeHash(
+              `${own.device}/${start.chat}/${String(start.period)}/${String(start.now)}`,
+            ),
             epoch: 0,
             sent: old?.sent ?? 0,
             place,
@@ -1722,6 +1737,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               : applied(begun, {
                   is: 'change',
                   chat: start.chat,
+                  keys: begun.keys,
                   period: start.period,
                   epoch: 0,
                   by: me(),
@@ -1839,6 +1855,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const text: Text = {
             is: 'text',
             chat: seal.chat,
+            keys: chat.keys,
             period: chat.binding.period,
             epoch: chat.epoch,
             from: me(),
@@ -2240,6 +2257,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
     chats.set(binding.chat, {
       binding,
+      keys: tree.keys,
       epoch: tree.epoch,
       sent: old?.sent ?? 0,
       place: join.place,

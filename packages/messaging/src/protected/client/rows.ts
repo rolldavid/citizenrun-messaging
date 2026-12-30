@@ -43,6 +43,8 @@ export type ChatRow = {
   reported: number;
   /** An invitation that was taken and not yet reported. */
   takenAt: number | null;
+  /** Where the period begins that this device has begun itself. */
+  begunAt?: number | null;
   /** A change on its way. The core holds one as well: both are stored together. */
   pending: OutgoingChange | null;
   /** Changes and beginnings in a row that came to nothing, and when the next one may be tried. */
