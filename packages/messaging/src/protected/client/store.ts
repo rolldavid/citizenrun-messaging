@@ -3,12 +3,12 @@
 // moved on without its text loses the text, and a text that is sent while its key is not stored may be
 // sent twice with one key.
 //
-// The texts lie here as they are read. On a phone the application opens the database under the system's
-// file protection and keeps it out of every backup; in a browser that is used for one session alone,
-// nothing is written at all.
+// No text lies open on a disk. Each row is sealed: on a phone by the core, whose key is in the system's
+// store of keys; in a browser by the browser itself, under a key that cannot be taken out. In a browser
+// that is used for one session alone, nothing is written at all.
 
 export const TABLES = [
-  /** Records of the core, sealed by it. In the group `device`, or `chat/<chat>`. */
+  /** Records of the core, sealed by it. Those of a chat stand in the group `chat/<chat>`. */
   'core',
   /** One for each chat. */
   'chats',
@@ -23,18 +23,13 @@ export const TABLES = [
 ] as const;
 export type Table = (typeof TABLES)[number];
 
-/** Whatever JSON can say. */
-export type Json =
-  null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
-
 export type StoreRow = {
   /** Its name within the table. */
   key: string;
   /** Rows are listed by their group, and within it by their order. */
   group: string;
   order: number;
-  value: Json;
-  bytes: Uint8Array | null;
+  bytes: Uint8Array;
 };
 /** `null` takes the row away. */
 export type StoreChange = { table: Table; key: string; row: Omit<StoreRow, 'key'> | null };
@@ -55,6 +50,8 @@ export type StoreErrorCode =
   | 'closed'
   /** Made by a newer version of the application. */
   | 'too_new'
+  /** A row was changed from outside, or its key is gone. */
+  | 'damaged'
   /** Anything else. Nothing of the transaction is stored. */
   | 'failed';
 
@@ -71,6 +68,8 @@ export class StoreError extends Error {
 export interface DeviceStore {
   /** False where everything is gone with the session. */
   readonly lasts: boolean;
+  /** False where rows would lie open on a disk: then `sealedStore` goes around it. */
+  readonly isSealed: boolean;
   get(table: Table, key: string): Promise<StoreRow | null>;
   list(table: Table, group: string, part?: Part): Promise<StoreRow[]>;
   /**

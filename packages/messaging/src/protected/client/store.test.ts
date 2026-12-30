@@ -4,13 +4,17 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as fakeIndexedDb from 'fake-indexeddb';
 import { afterEach, describe, expect, it } from 'vitest';
+import { fakeCores } from '../testing/fake-core.ts';
+import { fromUtf8, toUtf8 } from './bytes.ts';
 import { indexedDbStore } from './store-indexed-db.ts';
-import type { IdbHost } from './store-indexed-db.ts';
+import type { IdbDatabase, IdbHost } from './store-indexed-db.ts';
 import { memoryStore } from './store-memory.ts';
+import { coreSealer, sealedStore } from './store-sealed.ts';
+import type { Sealer } from './store-sealed.ts';
 import { sqliteStore } from './store-sqlite.ts';
 import type { SqliteConnection } from './store-sqlite.ts';
 import { StoreError } from './store.ts';
-import type { DeviceStore, StoreChange } from './store.ts';
+import type { DeviceStore, StoreChange, StoreRow } from './store.ts';
 
 const bytes = (...values: number[]): Uint8Array => Uint8Array.from(values);
 const put = (
@@ -18,13 +22,13 @@ const put = (
   key: string,
   group: string,
   order: number,
-  more: { value?: StoreRowValue; bytes?: Uint8Array | null } = {},
+  held: Uint8Array | string = '',
 ): StoreChange => ({
   table,
   key,
-  row: { group, order, value: more.value ?? null, bytes: more.bytes ?? null },
+  row: { group, order, bytes: typeof held === 'string' ? toUtf8(held) : held },
 });
-type StoreRowValue = NonNullable<StoreChange['row']>['value'];
+const textOf = (row: StoreRow | null): string | null => (row === null ? null : fromUtf8(row.bytes));
 const keysOf = async (rows: ReturnType<DeviceStore['list']>): Promise<string[]> =>
   (await rows).map(({ key }) => key);
 
@@ -76,10 +80,21 @@ const { IDBFactory, IDBKeyRange } = fakeIndexedDb as unknown as {
   IDBFactory: new () => IdbHost['factory'];
   IDBKeyRange: IdbHost['range'];
 };
-const browser = (): IdbHost => ({ factory: new IDBFactory(), range: IDBKeyRange });
+const browser = (): IdbHost => ({
+  factory: new IDBFactory(),
+  range: IDBKeyRange,
+  crypto,
+});
+
+const core = () =>
+  fakeCores()({ account: 'ann', deviceClass: 'ios', keep: 'trusted', records: [], log: null });
 
 /** Each way of keeping it, and how it is opened again. */
 const KINDS: Record<string, () => () => Promise<DeviceStore>> = {
+  'in SQLite, sealed by the core': () => {
+    const { connect } = sqliteFile();
+    return async () => sealedStore(await sqliteStore(connect()), coreSealer(await core()));
+  },
   'in memory': () => () => Promise.resolve(memoryStore()),
   'in SQLite': () => {
     const { connect } = sqliteFile();
@@ -95,17 +110,14 @@ for (const [kind, make] of Object.entries(KINDS)) {
   describe(`a store ${kind}`, () => {
     it('gives back what it was given, and nothing that was changed outside', async () => {
       const store = await make()();
-      const value = { body: 'words', files: [1, null], deep: { is: true } };
       const held = bytes(1, 2, 255);
-      await store.write([put('core', 'chat/1/group', 'chat/1', 0, { value, bytes: held })]);
+      await store.write([put('core', 'chat/1/group', 'chat/1', 0, held)]);
       held[0] = 9;
-      value.deep.is = false;
       const row = await store.get('core', 'chat/1/group');
       expect(row).toEqual({
         key: 'chat/1/group',
         group: 'chat/1',
         order: 0,
-        value: { body: 'words', files: [1, null], deep: { is: true } },
         bytes: bytes(1, 2, 255),
       });
       // Each table has names of its own.
@@ -140,30 +152,27 @@ for (const [kind, make] of Object.entries(KINDS)) {
       const store = await make()();
       await store.write([put('texts', 'a', 'x', 1), put('texts', 'b', 'x', 2)]);
       await store.write([
-        put('texts', 'a', 'y', 3, { bytes: bytes(7) }),
+        put('texts', 'a', 'y', 3, bytes(7)),
         { table: 'texts', key: 'b', row: null },
         { table: 'texts', key: 'never there', row: null },
       ]);
       expect(await keysOf(store.list('texts', 'x'))).toEqual([]);
       expect(await store.list('texts', 'y')).toEqual([
-        { key: 'a', group: 'y', order: 3, value: null, bytes: bytes(7) },
+        { key: 'a', group: 'y', order: 3, bytes: bytes(7) },
       ]);
     });
 
     it('stores all of a transaction or nothing', async () => {
       const store = await make()();
-      await store.write([put('texts', 'a', 'x', 1, { value: 'before' })]);
-      const wrong = (() => undefined) as unknown as StoreRowValue;
-      const circle: Record<string, unknown> = {};
-      circle['self'] = circle;
+      await store.write([put('texts', 'a', 'x', 1, 'before')]);
       const change = store.write([
-        put('texts', 'a', 'x', 1, { value: 'after' }),
-        put('core', 'device', 'device', 0),
-        // Neither JSON nor a browser can keep both.
-        put('texts', 'b', 'x', 2, { value: { wrong, circle } as unknown as StoreRowValue }),
+        put('texts', 'a', 'x', 1, 'after'),
+        put('core', 'device', '', 0),
+        // Bytes that cannot be kept.
+        put('core', 'recovery', '', 2, (() => undefined) as unknown as Uint8Array),
       ]);
       await expect(change).rejects.toThrow();
-      expect((await store.get('texts', 'a'))?.value).toBe('before');
+      expect(textOf(await store.get('texts', 'a'))).toBe('before');
       expect(await store.get('core', 'device')).toBeNull();
       await store.write([put('texts', 'c', 'x', 3)]);
       expect(await keysOf(store.list('texts', 'x'))).toEqual(['a', 'c']);
@@ -186,6 +195,33 @@ for (const [kind, make] of Object.entries(KINDS)) {
 }
 
 describe('SQLite', () => {
+  it('holds no text that was not sealed, and names of rows alone', async () => {
+    const { connect } = sqliteFile();
+    const asked: string[] = [];
+    const sealer: Sealer = {
+      seal: (rows) => {
+        asked.push(rows.map(({ name }) => name).join(' '));
+        return Promise.resolve(rows.map(({ bytes: open }) => open.map((byte) => byte ^ 85)));
+      },
+      open: (rows) => Promise.resolve(rows.map(({ bytes: open }) => open.map((byte) => byte ^ 85))),
+    };
+    const raw = await sqliteStore(connect());
+    expect(raw.isSealed).toBe(false);
+    const store = sealedStore(raw, sealer);
+    await store.write([
+      put('texts', 'a', 'x', 1, 'a secret'),
+      put('core', 'device', '', 0, 'sealed before'),
+      { table: 'texts', key: 'b', row: null },
+      put('notes', 'c', '', 0, 'another'),
+    ]);
+    // One call for all of them. The core's own record is not sealed a second time.
+    expect(asked).toEqual(['["texts","a","x",1] ["notes","c","",0]']);
+    expect(textOf(await raw.get('texts', 'a'))).not.toContain('secret');
+    expect(textOf(await raw.get('core', 'device'))).toBe('sealed before');
+    expect(textOf(await store.get('texts', 'a'))).toBe('a secret');
+    expect(textOf(await store.get('notes', 'c'))).toBe('another');
+  });
+
   it('has every write on the disk, and what is deleted overwritten', async () => {
     const { connect } = sqliteFile();
     const connection = connect();
@@ -202,15 +238,15 @@ describe('SQLite', () => {
   it('says that the disk is full, in no other words', async () => {
     const { connect, control } = sqliteFile();
     const store = await sqliteStore(connect());
-    await store.write([put('texts', 'a', 'x', 1, { value: 'before' })]);
+    await store.write([put('texts', 'a', 'x', 1, 'before')]);
     control.failsAt = /^commit/;
-    const change = put('texts', 'a', 'x', 1, { value: 'a secret' });
+    const change = put('texts', 'a', 'x', 1, 'a secret');
     await expect(store.write([change])).rejects.toEqual(new StoreError('full'));
     control.message = 'near "a secret": syntax error';
     const failure = await store.write([change]).catch((error: unknown) => error);
     expect(String(failure)).toBe('StoreError: failed');
     control.failsAt = null;
-    expect((await store.get('texts', 'a'))?.value).toBe('before');
+    expect(textOf(await store.get('texts', 'a'))).toBe('before');
   });
 
   it('answers a read after the write before it, and never in the middle of one', async () => {
@@ -238,6 +274,64 @@ describe('SQLite', () => {
 });
 
 describe('IndexedDB', () => {
+  /** What lies in the browser, for whoever reads its files. */
+  const raw = async (host: IdbHost, table: string, change?: (row: never) => unknown) => {
+    const database = await new Promise<IdbDatabase>((resolve) => {
+      const request = host.factory.open('chats', 1);
+      request.onsuccess = () => {
+        resolve(request.result);
+      };
+    });
+    const store = database.transaction([table], 'readwrite').objectStore(table);
+    const name = table === 'keys' ? 'rows' : 'a';
+    return new Promise<unknown>((resolve) => {
+      const request = store.get(name);
+      request.onsuccess = () => {
+        if (change !== undefined) store.put(change(request.result as never));
+        database.close();
+        resolve(request.result);
+      };
+    });
+  };
+
+  it('keeps nothing readable, under a key that cannot be taken out', async () => {
+    const host = browser();
+    const store = await indexedDbStore(host, 'chats');
+    const rows = async () => (await raw(host, 'texts')) as { bytes: Uint8Array };
+    await store.write([put('texts', 'a', 'x', 1, 'a secret')]);
+    const first = await rows();
+    expect(Object.keys(first).sort()).toEqual(['bytes', 'group', 'key', 'order']);
+    expect(Buffer.from(first.bytes).includes('secret')).toBe(false);
+    // The same words again: another random value, and other bytes.
+    await store.write([put('texts', 'a', 'x', 1, 'a secret')]);
+    const second = await rows();
+    expect(Buffer.from(second.bytes.slice(0, 12)).equals(first.bytes.slice(0, 12))).toBe(false);
+    expect(Buffer.from(second.bytes.slice(12)).equals(first.bytes.slice(12))).toBe(false);
+    const { held } = (await raw(host, 'keys')) as { held: CryptoKey };
+    expect(held.extractable).toBe(false);
+    await expect(crypto.subtle.exportKey('raw', held)).rejects.toThrow();
+  });
+
+  it('notices a row that was changed, moved or renamed from outside', async () => {
+    const host = browser();
+    const store = await indexedDbStore(host, 'chats');
+    const changes: ((row: { bytes: Uint8Array; order: number }) => unknown)[] = [
+      (row) => ({ ...row, order: 2 }),
+      (row) => ({ ...row, group: 'y' }),
+      (row) => {
+        const bytes = row.bytes.slice();
+        bytes[20] = (bytes[20] ?? 0) ^ 1;
+        return { ...row, bytes };
+      },
+    ];
+    for (const change of changes) {
+      await store.write([put('texts', 'a', 'x', 1, 'words')]);
+      expect(textOf(await store.get('texts', 'a'))).toBe('words');
+      await raw(host, 'texts', change);
+      await expect(store.get('texts', 'a')).rejects.toEqual(new StoreError('damaged'));
+    }
+  });
+
   it('asks the browser to have a write on the disk before it answers', async () => {
     const host = browser();
     const asked: unknown[] = [];
@@ -256,6 +350,7 @@ describe('IndexedDB', () => {
       return request;
     };
     const store = await indexedDbStore(host, 'chats');
+    asked.length = 0;
     await store.write([put('texts', 'a', 'x', 1)]);
     await store.get('texts', 'a');
     expect(asked).toEqual([

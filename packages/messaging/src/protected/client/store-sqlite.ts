@@ -1,5 +1,5 @@
 import { STORE_VERSION, StoreError } from './store.ts';
-import type { DeviceStore, Json, StoreRow } from './store.ts';
+import type { DeviceStore, StoreRow } from './store.ts';
 
 /**
  * One connection of the application's SQLite library, used by nobody else. The file belongs under the
@@ -24,7 +24,7 @@ const SETTINGS = `
 const LAYOUT = `
   create table if not exists rows (
     kind text not null, key text not null, part text not null, place real not null,
-    value text not null, bytes blob,
+    bytes blob not null,
     primary key (kind, key)
   ) without rowid;
   create index if not exists rows_by_place on rows (kind, part, place, key);
@@ -72,6 +72,7 @@ export async function sqliteStore(connection: SqliteConnection): Promise<DeviceS
 
   return {
     lasts: true,
+    isSealed: false,
     get: (table, key) =>
       inTurn(async () => {
         const [row] = await connection.all('select * from rows where kind = ? and key = ?', [
@@ -108,10 +109,10 @@ export async function sqliteStore(connection: SqliteConnection): Promise<DeviceS
               continue;
             }
             await connection.run(
-              `insert into rows (kind, key, part, place, value, bytes) values (?, ?, ?, ?, ?, ?)
+              `insert into rows (kind, key, part, place, bytes) values (?, ?, ?, ?, ?)
                on conflict (kind, key) do update set part = excluded.part, place = excluded.place,
-                 value = excluded.value, bytes = excluded.bytes`,
-              [table, key, row.group, row.order, JSON.stringify(row.value), row.bytes],
+                 bytes = excluded.bytes`,
+              [table, key, row.group, row.order, row.bytes],
             );
           }
         }),
@@ -135,12 +136,12 @@ export async function sqliteStore(connection: SqliteConnection): Promise<DeviceS
 
 function rowOf(row: Record<string, unknown>): StoreRow {
   const { bytes } = row;
+  if (!(bytes instanceof Uint8Array)) throw new StoreError('damaged');
   return {
     key: String(row['key']),
     group: String(row['part']),
     order: Number(row['place']),
-    value: JSON.parse(String(row['value'])) as Json,
-    bytes: bytes instanceof Uint8Array ? bytes : null,
+    bytes,
   };
 }
 

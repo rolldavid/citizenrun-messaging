@@ -1,5 +1,5 @@
 import { StoreError } from './store.ts';
-import type { DeviceStore, Json, StoreRow, Table } from './store.ts';
+import type { DeviceStore, StoreRow, Table } from './store.ts';
 
 /**
  * Nothing reaches a disk. For a browser that is used for one session: when the page is closed or loaded
@@ -14,16 +14,17 @@ export function memoryStore(): DeviceStore {
       resolve(work());
     });
   // Nobody outside holds what is kept here.
-  const copy = ({ key, group, order, value, bytes }: StoreRow): StoreRow => ({
+  const copy = ({ key, group, order, bytes }: StoreRow): StoreRow => ({
     key,
     group,
     order,
-    value: JSON.parse(JSON.stringify(value)) as Json,
-    bytes: bytes === null ? null : bytes.slice(),
+    bytes: bytes.slice(),
   });
 
   return {
     lasts: false,
+    // Nothing of it reaches a disk.
+    isSealed: true,
     get: (table, key) =>
       answer(() => {
         const row = rows.get(`${table}/${key}`);

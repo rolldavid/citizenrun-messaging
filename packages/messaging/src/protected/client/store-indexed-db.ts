@@ -1,5 +1,8 @@
 import { STORE_VERSION, StoreError, TABLES } from './store.ts';
 import type { DeviceStore, StoreErrorCode, StoreRow } from './store.ts';
+import { sealedStore } from './store-sealed.ts';
+import { makeWebKey, webSealer } from './web-sealer.ts';
+import type { WebCrypto, WebKey } from './web-sealer.ts';
 
 // The part of a browser's IndexedDB that is used here. A browser's own `indexedDB` and `IDBKeyRange`
 // fit; naming them this way asks nobody who reads these types for those of a browser.
@@ -50,9 +53,13 @@ export interface IdbHost {
   };
   /** `IDBKeyRange`. */
   range: { bound(low: unknown, high: unknown, lowOpen: boolean, highOpen: boolean): unknown };
+  /** The browser's own `crypto`. */
+  crypto: WebCrypto;
 }
 
 const BY_PLACE = 'by_place';
+const KEYS = 'keys';
+const THE_KEY = 'rows';
 
 function codeOf(error: { readonly name: string } | null): StoreErrorCode {
   switch (error?.name ?? '') {
@@ -79,11 +86,15 @@ function settled<T>(request: IdbRequest<T>): Promise<T> {
 }
 
 function rowOf(value: unknown): StoreRow {
-  const { key, group, order, value: held, bytes } = value as StoreRow;
-  return { key, group, order, value: held, bytes };
+  const { key, group, order, bytes } = value as StoreRow;
+  return { key, group, order, bytes };
 }
 
-/** For a browser the person trusts. `name` holds the account, so that two of them never meet. */
+/**
+ * For a browser the person trusts. `name` holds the account, so that two of them never meet. The key of
+ * the rows is made here, stays in the browser and cannot be read by any script, though a script of this
+ * very site can use it.
+ */
 export async function indexedDbStore(host: IdbHost, name: string): Promise<DeviceStore> {
   const opening = host.factory.open(name, STORE_VERSION);
   opening.onupgradeneeded = () => {
@@ -92,6 +103,7 @@ export async function indexedDbStore(host: IdbHost, name: string): Promise<Devic
         .createObjectStore(table, { keyPath: 'key' })
         .createIndex(BY_PLACE, ['group', 'order', 'key']);
     }
+    opening.result.createObjectStore(KEYS, { keyPath: 'key' });
   };
   const database = await settled(opening);
   let isClosed = false;
@@ -116,17 +128,26 @@ export async function indexedDbStore(host: IdbHost, name: string): Promise<Devic
     }
   };
 
-  return {
+  const keyOf = async (): Promise<WebKey> => {
+    const found = await settled(transaction([KEYS], 'readonly').objectStore(KEYS).get(THE_KEY));
+    if (found !== undefined) return (found as { held: WebKey }).held;
+    const held = await makeWebKey(host.crypto);
+    await settled(transaction([KEYS], 'readwrite').objectStore(KEYS).put({ key: THE_KEY, held }));
+    return held;
+  };
+
+  const rows: DeviceStore = {
     lasts: true,
+    isSealed: false,
     async get(table, key) {
       const found = await settled(transaction([table], 'readonly').objectStore(table).get(key));
       return found === undefined ? null : rowOf(found);
     },
     async list(table, group, { after, before, limit = Infinity, isNewestFirst = false } = {}) {
-      const rows: StoreRow[] = [];
+      const found: StoreRow[] = [];
       // A browser refuses a range without room.
       if (limit <= 0 || (after !== undefined && before !== undefined && after >= before)) {
-        return rows;
+        return [];
       }
       // An array stands above every number and every text in the order of keys.
       const low = after === undefined ? [group] : [group, after, []];
@@ -136,17 +157,18 @@ export async function indexedDbStore(host: IdbHost, name: string): Promise<Devic
         .objectStore(table)
         .index(BY_PLACE)
         .openCursor(range, isNewestFirst ? 'prev' : 'next');
-      return new Promise((resolve, reject) => {
+      await new Promise<void>((resolve, reject) => {
         request.onsuccess = () => {
           const cursor = request.result;
-          if (cursor !== null) rows.push(rowOf(cursor.value));
-          if (cursor === null || rows.length >= limit) resolve(rows);
+          if (cursor !== null) found.push(rowOf(cursor.value));
+          if (cursor === null || found.length >= limit) resolve();
           else cursor.continue();
         };
         request.onerror = () => {
           reject(new StoreError(codeOf(request.error)));
         };
       });
+      return found;
     },
     async write(changes) {
       if (changes.length === 0) return;
@@ -181,4 +203,5 @@ export async function indexedDbStore(host: IdbHost, name: string): Promise<Devic
       return Promise.resolve();
     },
   };
+  return sealedStore(rows, webSealer(host.crypto, await keyOf()));
 }
