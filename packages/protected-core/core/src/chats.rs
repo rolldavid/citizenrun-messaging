@@ -11,14 +11,14 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use serde::{Deserialize, Serialize};
 
 use crate::binding::{
-    check_change, check_members, Binding, Change, Kind, Leaf, Lists, Person, Role, Roster,
-    EXTENSION, ROSTER_CHANGE,
+    check_change, check_members, devices, is_listed, Binding, Change, Kind, Leaf, Lists, Person,
+    Role, Roster, EXTENSION, ROSTER_CHANGE,
 };
 use crate::core::{Core, Record};
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
 use crate::limits::*;
-use crate::lists::Class;
+use crate::lists::{Class, List};
 use crate::names::{Name, SUITE};
 use crate::state::{DeviceState, Saved};
 use crate::text::{open_part, read_content, LogState, Meaning, Text};
@@ -98,7 +98,16 @@ struct Meta {
     pending: Option<Pending>,
     leaving: Vec<Uid>,
     absent: Vec<DeviceRef>,
+    stopped: Vec<Stopped>,
     renew_at: u64,
+}
+
+impl Meta {
+    /// Accounts that are closed for good.
+    fn closed(&self) -> Vec<Id> {
+        let closed = self.stopped.iter().filter(|one| one.is_closed);
+        closed.map(|one| one.account.0).collect()
+    }
 }
 
 pub struct Chat {
@@ -123,7 +132,21 @@ pub struct RoleOf {
     pub account: Uid,
     pub role: Role,
 }
-#[derive(Deserialize, Clone, Copy)]
+/// Somebody whose account the server has stopped: suspended, or closed for good.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Stopped {
+    pub account: Uid,
+    pub is_closed: bool,
+}
+#[derive(Default)]
+struct Due {
+    add: Vec<DeviceRef>,
+    remove: Vec<DeviceRef>,
+    roster: Vec<RoleChange>,
+    waits_for_lead: Vec<Uid>,
+}
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct RoleChange {
     pub account: Uid,
     pub role: Option<Role>,
@@ -270,6 +293,7 @@ pub struct ChatBrief {
 pub struct NeededChange {
     pub add: Vec<DeviceRef>,
     pub remove: Vec<DeviceRef>,
+    pub roster: Vec<RoleChange>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -306,6 +330,7 @@ pub struct ChatStatus {
     pub devices: Vec<MemberView>,
     pub needed: Option<NeededChange>,
     pub absent: Vec<DeviceRef>,
+    pub waits_for_lead: Vec<Uid>,
     pub unchecked: Vec<Uid>,
     pub has_web_device: bool,
 }
@@ -586,52 +611,133 @@ impl Core {
     // ------------------------------------------------------------------------------------- status
 
     /// The person with the list known here. The invited have none.
-    fn person(&self, account: &Id, role: Role) -> Result<Person> {
+    /// Somebody in a new roster. `before` is the one it follows, if any.
+    fn person(&self, before: Option<&Roster>, account: &Id, role: Role) -> Result<Person> {
+        let old = before.and_then(|roster| roster.0.get(account));
+        let since = match old.filter(|person| person.role == role) {
+            Some(same) => same.since,
+            None => before.map_or(1, Roster::next_since),
+        };
         if role == Role::Invited {
-            return Ok(Person { role, list: None });
+            return Ok(Person {
+                role,
+                since,
+                list: None,
+            });
         }
         let list = self.known.list(account).ok_or(Error::Held)?;
         Ok(Person {
             role,
+            since,
             list: Some((list.identity, list.number())),
         })
     }
 
+    /// The list of somebody in the chat, if this device knows it at the number the group goes by.
+    fn list_in(&self, account: &Id, person: &Person) -> Option<&List> {
+        devices(&self.known, account, person).ok()?;
+        self.known.list(account)
+    }
+
     fn unlisted(&self, chat: &Chat) -> Vec<Uid> {
-        let people = chat
-            .roster
-            .0
-            .iter()
-            .filter(|(_, person)| person.list.is_some());
+        let people = chat.roster.0.iter();
         people
-            .filter(|(a, _)| self.known.list(a).is_none())
+            .filter(|(a, person)| person.list.is_some() && self.list_in(a, person).is_none())
             .map(|(a, _)| Uid(*a))
             .collect()
     }
 
     fn needed(&self, chat: &Chat) -> Result<Option<NeededChange>> {
-        let members: BTreeSet<Name> = chat.members()?.into_iter().map(|(_, l)| l.name).collect();
+        let due = self.due(chat)?;
+        let is_any = due.add.len() + due.remove.len() + due.roster.len() > 0;
+        Ok(is_any.then_some(NeededChange {
+            add: due.add,
+            remove: due.remove,
+            roster: due.roster,
+        }))
+    }
+
+    /// What has to change. A device does what it may do itself before it writes; the rest waits for an
+    /// owner or admin, and texts go on.
+    fn due(&self, chat: &Chat) -> Result<Due> {
+        let members: Vec<Leaf> = chat.members()?.into_iter().map(|(_, l)| l).collect();
+        let own = self.known.account;
+        let left: BTreeSet<Id> = chat.meta.leaving.iter().map(|a| a.0).collect();
+        let gone: BTreeSet<Id> = left.iter().copied().chain(chat.meta.closed()).collect();
+        let roster = &chat.roster;
+        let mut due = Due::default();
+
+        // Who follows the last owner: named by anybody when all of them left, else by themselves.
+        let named = roster.heir(&left);
+        let follows = roster.heir(&gone) == Some(own);
+        let is_led = roster.0.get(&own).map(|p| p.role);
+        if chat.binding.kind == Kind::Group {
+            let heir = named.or(follows.then_some(own));
+            due.roster.extend(heir.map(|account| RoleChange {
+                account: Uid(account),
+                role: Some(Role::Owner),
+            }));
+        }
+        let may_remove = |person: &Person| {
+            follows
+                || is_led == Some(Role::Owner)
+                || (is_led == Some(Role::Admin) && !person.role.leads())
+        };
+
         let mut wanted: BTreeSet<Name> = BTreeSet::new();
-        for (account, person) in &chat.roster.0 {
+        let mut stays: BTreeSet<Name> = BTreeSet::new();
+        for (account, person) in &roster.0 {
+            let theirs = || members.iter().filter(|leaf| leaf.name.account == *account);
+            let stopped = chat.meta.stopped.iter().find(|s| s.account.0 == *account);
+            let is_gone = *account != own
+                && chat.binding.kind == Kind::Group
+                && (left.contains(account) || stopped.is_some());
+            // The one owner of a group keeps it while the account is only suspended.
+            let keeps = person.role == Role::Owner
+                && !gone.contains(account)
+                && !roster.0.iter().any(|(other, p)| {
+                    p.role == Role::Owner && other != account && !gone.contains(other)
+                });
+            if is_gone && !keeps {
+                if left.contains(account) || may_remove(person) {
+                    due.roster.push(RoleChange {
+                        account: Uid(*account),
+                        role: None,
+                    });
+                } else {
+                    due.waits_for_lead.push(Uid(*account));
+                    stays.extend(theirs().map(|leaf| leaf.name));
+                }
+                continue;
+            }
             if person.role == Role::Invited {
                 continue;
             }
-            match self.known.list(account) {
+            match self.list_in(account, person) {
                 // Nothing is known of this person yet: nobody is taken out for that.
-                None => wanted.extend(members.iter().filter(|m| m.account == *account)),
-                Some(list) => wanted.extend(list.chatting().map(|d| Name {
-                    account: *account,
-                    device: d.device,
-                })),
+                None => stays.extend(theirs().map(|leaf| leaf.name)),
+                Some(list) => {
+                    wanted.extend(list.chatting().map(|d| Name {
+                        account: *account,
+                        device: d.device,
+                    }));
+                    // The name alone is not enough: the key has to be the one on the list.
+                    let listed = theirs().filter(|leaf| is_listed(&list.devices, leaf));
+                    stays.extend(listed.map(|leaf| leaf.name));
+                }
             }
         }
-        let add: Vec<DeviceRef> = wanted
-            .difference(&members)
+        due.add = wanted
+            .difference(&stays)
             .map(|name| DeviceRef::from(*name))
             .filter(|one| !chat.meta.absent.contains(one))
             .collect();
-        let remove: Vec<DeviceRef> = members.difference(&wanted).map(|n| (*n).into()).collect();
-        Ok((add.len() + remove.len() > 0).then_some(NeededChange { add, remove }))
+        due.remove = members
+            .iter()
+            .filter(|leaf| !stays.contains(&leaf.name))
+            .map(|leaf| leaf.name.into())
+            .collect();
+        Ok(due)
     }
 
     fn waits_for(&self, chat: &Chat, needed: Option<&NeededChange>) -> Result<Vec<Waits>> {
@@ -744,6 +850,7 @@ impl Core {
             devices,
             needed,
             absent: chat.meta.absent.clone(),
+            waits_for_lead: self.due(chat)?.waits_for_lead,
             unchecked: self.unlisted(chat),
         })
     }
@@ -828,11 +935,13 @@ impl Core {
         {
             return Err(Error::WrongPeriod);
         }
+        // Who has led longest stays known through a new period.
+        let before = self.chats.get(&id).map(|chat| &chat.roster);
         let mut roster = Roster::default();
         for RoleOf { account, role } in &input.roster {
             if roster
                 .0
-                .insert(account.0, self.person(&account.0, *role)?)
+                .insert(account.0, self.person(before, &account.0, *role)?)
                 .is_some()
             {
                 return Err(Error::Malformed);
@@ -962,6 +1071,7 @@ impl Core {
             pending: None,
             leaving: Vec::new(),
             absent: Vec::new(),
+            stopped: Vec::new(),
             renew_at: 0,
         };
         match old {
@@ -973,6 +1083,7 @@ impl Core {
                 heard: old.heard,
                 outbox: old.outbox,
                 absent: old.absent,
+                stopped: old.stopped,
                 ..fresh
             },
         }
@@ -1121,8 +1232,20 @@ impl Core {
         self.brief(id, now)
     }
 
-    pub fn chat_absent(&mut self, id: &Id, devices: Vec<DeviceRef>, now: u64) -> Result<ChatBrief> {
-        self.chat_mut(id)?.meta.absent = devices;
+    /// What only the server knows: who has no package there, and whose account is stopped. Without
+    /// `stopped` the latter stays as it was.
+    pub fn chat_absent(
+        &mut self,
+        id: &Id,
+        devices: Vec<DeviceRef>,
+        stopped: Option<Vec<Stopped>>,
+        now: u64,
+    ) -> Result<ChatBrief> {
+        let meta = &mut self.chat_mut(id)?.meta;
+        meta.absent = devices;
+        if let Some(stopped) = stopped {
+            meta.stopped = stopped;
+        }
         self.save_chat(id)?;
         self.brief(id, now)
     }
@@ -1168,7 +1291,10 @@ impl Core {
         for RoleChange { account, role } in &input.roster {
             match role {
                 None => after.0.remove(&account.0),
-                Some(role) => after.0.insert(account.0, self.person(&account.0, *role)?),
+                Some(role) => {
+                    let person = self.person(Some(&chat.roster), &account.0, *role)?;
+                    after.0.insert(account.0, person)
+                }
             };
         }
         // Everybody goes by the lists this device knows now.
@@ -1245,6 +1371,7 @@ impl Core {
             .filter(|leaf| !gone.contains(leaf));
         let now_in: Vec<Leaf> = left.cloned().chain(come.iter().cloned()).collect();
         let leaving: Vec<Id> = chat.meta.leaving.iter().map(|a| a.0).collect();
+        let closed = chat.meta.closed();
         check_change(
             &self.known,
             &Change {
@@ -1256,6 +1383,7 @@ impl Core {
                 removed: &gone,
                 leaves: &now_in,
                 leaving: &leaving,
+                closed: &closed,
             },
         )?;
         let send_number = chat.meta.sent + 1;
@@ -1523,9 +1651,15 @@ impl Core {
         let ProcessedMessageContent::ApplicationMessage(text) = done.into_content() else {
             return Err(Error::TextMismatch);
         };
-        // Whose list is not here yet is not shown.
-        if self.known.list(&from.account).is_none() {
-            return Err(Error::ListOlder);
+        // The device has to be on its person's list with this very key. Whose list is not here yet is not
+        // shown.
+        let chat = self.chat(id)?;
+        let members = chat.members()?;
+        let leaf = members.iter().find(|(_, leaf)| leaf.name == from);
+        let (_, leaf) = leaf.ok_or(Error::NotAMember)?;
+        let person = chat.roster.0.get(&from.account).ok_or(Error::NotAMember)?;
+        if !is_listed(&devices(&self.known, &from.account, person)?, leaf) {
+            return Err(Error::NotAMember);
         }
         let text = Text::read(&zeroize::Zeroizing::new(text.into_bytes()))?;
         let chat = self.chat_mut(id)?;
@@ -1687,6 +1821,7 @@ impl Core {
             .filter(|leaf| !removed.contains(leaf));
         let now_in: Vec<Leaf> = left.cloned().chain(added.iter().cloned()).collect();
         let leaving: Vec<Id> = chat.meta.leaving.iter().map(|a| a.0).collect();
+        let closed = chat.meta.closed();
         check_change(
             &self.known,
             &Change {
@@ -1698,6 +1833,7 @@ impl Core {
                 removed: &removed,
                 leaves: &now_in,
                 leaving: &leaving,
+                closed: &closed,
             },
         )?;
 
@@ -1738,9 +1874,9 @@ impl Core {
         if has_new_keys && by.name == own {
             chat.meta.renew_at = now + Self::renew_every(now_in.len());
         }
-        chat.meta
-            .leaving
-            .retain(|account| roster.0.contains_key(&account.0));
+        let stays = |account: &Uid| roster.0.contains_key(&account.0);
+        chat.meta.leaving.retain(&stays);
+        chat.meta.stopped.retain(|one| stays(&one.account));
         let come: BTreeSet<DeviceRef> = names(&added).into_iter().collect();
         chat.meta.absent.retain(|one| !come.contains(one));
         chat.set(binding, roster);

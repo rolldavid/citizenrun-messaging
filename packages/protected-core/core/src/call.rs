@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::chats::{ChangeInput, DeviceRef, Envelope, JoinInput, SealInput, StartInput};
+use crate::chats::{ChangeInput, DeviceRef, Envelope, JoinInput, SealInput, StartInput, Stopped};
 use crate::core::{Core, LearnInput, Record};
 use crate::error::{Error, Result};
 use crate::json::{Raw, Uid};
@@ -76,6 +76,7 @@ struct Load {
 struct Absent {
     chat: Uid,
     devices: Vec<DeviceRef>,
+    stopped: Option<Vec<Stopped>>,
     now: u64,
 }
 #[derive(Deserialize)]
@@ -248,7 +249,7 @@ impl Core {
             }
             "chats.absent" => {
                 let of: Absent = read(input)?;
-                moved(self.chat_absent(&of.chat.0, of.devices, of.now)?)
+                moved(self.chat_absent(&of.chat.0, of.devices, of.stopped, of.now)?)
             }
             "chats.dropped" => {
                 self.chat_dropped(&read::<ChatOnly>(input)?.chat.0)?;
