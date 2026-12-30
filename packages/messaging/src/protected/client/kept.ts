@@ -37,6 +37,7 @@ export class Move {
   readonly writes = new Map<string, StateWrite>();
   readonly changes = new Map<string, Change>();
   readonly chats = new Map<Uuid, ChatRow | null>();
+  readonly moved = new Map<Uuid, Uuid>();
   constructor(kept: Kept) {
     this.#kept = kept;
   }
@@ -71,6 +72,13 @@ export class Move {
   dropChat(chat: Uuid): void {
     this.chats.set(chat, null);
     this.put('chats', chat, '', 0, null);
+  }
+
+  /** Whoever still asks for the first chat gets the second. */
+  leaveFor(from: Uuid, to: Uuid): void {
+    this.dropChat(from);
+    this.moved.set(from, to);
+    this.put('notes', `moved/${from}`, 'moved', 0, { from, to });
   }
 
   /** An own text: its id was made here. */
@@ -116,6 +124,8 @@ export class Kept {
   readonly chats = new Map<Uuid, ChatRow>();
   /** People whose texts and chats this device does not show. */
   blocked: ReadonlySet<Uuid> = new Set();
+  /** Chats that were begun here while there was one with the same person, and that one. */
+  readonly moved = new Map<Uuid, Uuid>();
   readonly #open = new Set<Uuid>();
   /** Records of the device itself that a failed transaction left behind: they go with the next one. */
   readonly #owed = new Map<string, StateWrite>();
@@ -135,6 +145,10 @@ export class Kept {
       this.chats.set(chat.chat, chat);
     }
     this.blocked = new Set((await this.get('notes', BLOCKED)) as Uuid[] | null);
+    for (const { value } of await this.list('notes', 'moved')) {
+      const { from, to } = value as { from: Uuid; to: Uuid };
+      this.moved.set(from, to);
+    }
   }
 
   async list(
@@ -155,6 +169,11 @@ export class Kept {
   }
   async outgoing(chat: Uuid): Promise<OutgoingRow[]> {
     return (await this.list('outgoing', chat)).map(({ value }) => value as OutgoingRow);
+  }
+
+  /** The chat behind an id that a screen still holds. */
+  chatOf(chat: Uuid): Uuid {
+    return this.moved.get(chat) ?? chat;
   }
 
   /** Loads a chat into the core if it is not there. Only within a move. */
@@ -210,6 +229,7 @@ export class Kept {
           if (row === null) this.chats.delete(chat);
           else this.chats.set(chat, row);
         }
+        for (const [from, to] of move.moved) this.moved.set(from, to);
         return { given, touched: this.#touchedBy(move) };
       } catch (error) {
         await this.#undo(move);

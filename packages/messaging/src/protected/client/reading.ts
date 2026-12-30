@@ -33,6 +33,7 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
     isRequest: false,
     isNew: false,
     status: null,
+    outside: null,
     reported: 0,
     takenAt: null,
     pending: null,
@@ -356,12 +357,13 @@ export class Reader {
     people: readonly Uuid[],
     at: UnixSeconds,
   ): void {
-    const isRestart = row.status !== null;
+    const isRestart = row.status !== null || row.outside !== null;
     move.putChat({
       ...row,
       status,
       people,
       isNew: false,
+      outside: null,
       takenAt: status.place,
       trouble: null,
       pending: null,

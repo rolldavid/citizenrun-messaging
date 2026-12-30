@@ -60,7 +60,10 @@ const CODES: Readonly<Record<string, PostErrorCode>> = {
   list_changed: 'read_first',
   state_old: 'state_old',
   device_not_active: 'device_gone',
-  proof_invalid: 'device_gone',
+  // The value it signed ran out, or was another one's. The next try gets a new one.
+  proof_invalid: 'later',
+  // The person signs in once more, and asks for it again.
+  sign_in_again: 'refused',
   protected_paused: 'later',
   too_many_changes: 'later',
 };
@@ -275,8 +278,9 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
       const query: Record<string, number> = since === 0 ? {} : { known: since };
       const answer = await send('GET /chat-queues/{id}/people', { id: chat, query });
       if (answer === null) return null;
-      const people = answer.people.flatMap(({ account, role, listNumber, absent, isClosed }) =>
-        role === 'invited' ? [] : [{ account, number: listNumber, absent, isClosed }],
+      const people = answer.people.flatMap(
+        ({ account, role, listNumber, devices, absent, isClosed }) =>
+          role === 'invited' ? [] : [{ account, number: listNumber, devices, absent, isClosed }],
       );
       return { lists: answer.lists, people };
     },
@@ -316,6 +320,9 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
     async entry(entry, expected) {
       const body = { entry: toBase64Url(entry), expected, device: null };
       await send('POST /chat-devices/entries', { body });
+    },
+    async reset(entry) {
+      await send('POST /chat-devices/reset', { body: { entry: toBase64Url(entry) } });
     },
     async tie(prove) {
       const { value, session } = await send('POST /chat-devices/proofs', { body: null });

@@ -18,6 +18,7 @@ import type { Step } from './errors.ts';
 import { Kept } from './kept.ts';
 import type { Move } from './kept.ts';
 import { Lists } from './lists.ts';
+import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError } from './post.ts';
 import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './post.ts';
@@ -38,6 +39,8 @@ export type EngineHost = {
   /** Calls once after so many seconds; the answer takes it back. */
   later: (seconds: number, work: () => void) => () => void;
   newId: () => Uuid;
+  /** The id of a message that is made now: a version 7 one. The server takes no other. */
+  newMessageId: () => Uuid;
   /** An error nobody has thought of. Its words may hold what a person wrote: they go into no log. */
   onUnforeseen: (error: unknown) => void;
 };
@@ -162,15 +165,30 @@ export class Engine {
     return this.#state;
   }
 
+  /** "Start fresh". What the other devices had stays theirs; chats go on with the next text of either. */
+  async startFresh(): Promise<void> {
+    await this.#devices.startFresh();
+    await this.sync();
+  }
+
+  /** Signing out: nothing of the chats stays on this device. The engine is closed after it. */
+  async erase(): Promise<void> {
+    await this.#rest();
+    await this.#core.erase();
+    await this.#host.store.erase();
+  }
   async close(): Promise<void> {
+    await this.#rest();
+    await this.#core.close();
+    await this.#host.store.close();
+  }
+  async #rest(): Promise<void> {
     this.#isClosed = true;
     this.#cancelRetry?.();
     this.#cancelReport?.();
     await this.#round;
     await Promise.all(this.#turns.values());
     await this.#kept.settled();
-    await this.#core.close();
-    await this.#host.store.close();
   }
 
   // Rounds with the server
@@ -243,6 +261,8 @@ export class Engine {
         });
       }
     }
+    await this.#meetPeople();
+    await this.#gather();
     await this.#fetch(news.map(({ chat }) => chat));
     let renewals = 0;
     const work = [...this.#kept.chats.values()].map((row) => {
@@ -257,9 +277,46 @@ export class Engine {
     this.#reportLater();
   }
 
+  /** Who is in the chats of two that this device is not in: asked once, for the list and for "Write". */
+  #meetPeople(): Promise<void> {
+    const unknown = [...this.#kept.chats.values()].filter(
+      ({ kind, outside, people }) => kind === 'dm' && outside !== null && people.length === 0,
+    );
+    return this.#each(unknown, async ({ chat }) => {
+      const news = await this.#post.people(chat, 0);
+      if (news === null) return;
+      await this.#kept.move((move) => {
+        move.changeChat(chat, { people: news.people.map(({ account }) => account) });
+        return Promise.resolve();
+      });
+    });
+  }
+  /** A chat was begun here with somebody who has begun one as well: what was written goes there. */
+  async #gather(): Promise<void> {
+    for (const { chat, people, pending } of [...this.#kept.chats.values()].filter(
+      ({ kind, isNew }) => kind === 'dm' && isNew,
+    )) {
+      const there = [...this.#kept.chats.values()].find(
+        (one) =>
+          one.kind === 'dm' && !one.isNew && people.every((each) => one.people.includes(each)),
+      );
+      if (there === undefined || pending !== null) continue;
+      await this.#inTurn(chat, async () => {
+        if (this.#kept.chats.get(chat)?.pending !== null) return;
+        await this.#kept.move((move) => this.#moveTexts(move, chat, there.chat));
+      });
+    }
+  }
+
   #hear(move: Move, news: ChatNews): void {
     const row = move.chat(news.chat) ?? newChat(news.chat, news.kind);
+    const outside =
+      row.status === null && !row.isNew && news.invitedAt === null
+        ? { period: news.period, place: news.head }
+        : null;
     if (
+      row.outside?.period === outside?.period &&
+      row.outside?.place === outside?.place &&
       row.newestLists === news.lists &&
       row.conversation === news.conversation &&
       row.room === news.room &&
@@ -273,6 +330,7 @@ export class Engine {
       conversation,
       room,
       isRequest,
+      outside,
       newestLists: Math.max(row.newestLists, news.lists),
     });
   }
@@ -470,11 +528,15 @@ export class Engine {
     files?: readonly Uint8Array[];
     uploads?: readonly Uuid[];
   }): Promise<void> {
-    const { chat, message, content, replyTo = null, files = [], uploads = [] } = input;
-    if (!this.#kept.chats.has(chat)) throw new ProtectedError('unknown_chat');
+    const { message, content, replyTo = null, files = [], uploads = [] } = input;
+    if (!MESSAGE_ID.test(message)) throw new AskedError('message_id_invalid');
     const time = this.#host.now();
-    await this.#kept.move(async (move) => {
-      if ((await move.outgoing(message)) !== null || (await move.ownText(message)) !== null) return;
+    const chat = await this.#kept.move(async (move) => {
+      const chat = this.#kept.chatOf(input.chat);
+      if (!this.#kept.chats.has(chat)) throw new ProtectedError('unknown_chat');
+      if ((await move.outgoing(message)) !== null || (await move.ownText(message)) !== null) {
+        return chat;
+      }
       const before = await this.#kept.outgoing(chat);
       const number = (before.at(-1)?.number ?? 0) + 1;
       move.putOutgoing({
@@ -493,7 +555,7 @@ export class Engine {
         sealed: null,
       });
       move.changeChat(chat, { hasOutgoing: true });
-      if (!isShown(content)) return;
+      if (!isShown(content)) return chat;
       const from = { account: this.#core.device.account, device: this.#core.device.device };
       move.putText(
         {
@@ -512,6 +574,7 @@ export class Engine {
         },
         UNPLACED + number,
       );
+      return chat;
     });
     void this.#guarded(() => this.#inTurn(chat, () => this.#work(chat, false)));
   }
@@ -558,11 +621,17 @@ export class Engine {
   }
 
   /** "Accept" under a request. From here on this device writes to the chat. */
-  async accept(chat: Uuid): Promise<void> {
+  async accept(of: Uuid): Promise<void> {
+    const chat = this.#kept.chatOf(of);
     const row = this.#kept.chats.get(chat);
     if (row === undefined) return;
     if (row.isRequest) await this.#post.accept(chat, row.conversation);
     await this.#kept.move(async (move) => {
+      if (move.chat(chat)?.status == null) {
+        // Its keys come with the next text of either side.
+        move.changeChat(chat, { isRequest: false });
+        return;
+      }
       await this.#kept.open(chat);
       const { status } = move.took(await this.#core.chats.acceptRequest(chat, this.#host.now()));
       move.changeChat(chat, { status, isRequest: false });
@@ -571,7 +640,8 @@ export class Engine {
   }
 
   /** Takes an own text away, here and on every device, once the server has the word of it. */
-  async remove(chat: Uuid, message: Uuid): Promise<void> {
+  async remove(from: Uuid, message: Uuid): Promise<void> {
+    const chat = this.#kept.chatOf(from);
     const isKnown = await this.#kept.move(async (move) => {
       const text = await move.ownText(message);
       if (text?.chat !== chat || text.place === null || text.content === null) return false;
@@ -584,7 +654,8 @@ export class Engine {
       return true;
     });
     if (!isKnown) return;
-    await this.send({ chat, message: this.#host.newId(), content: { t: 'remove', message } });
+    const id = this.#host.newMessageId();
+    await this.send({ chat, message: id, content: { t: 'remove', message } });
   }
 
   /** Hides somebody's texts, and the chat with them, on this device at once. The server is told after it. */
@@ -625,7 +696,8 @@ export class Engine {
   }
 
   /** The person has seen the chat up to a place. */
-  async markRead(chat: Uuid, place: number): Promise<void> {
+  async markRead(of: Uuid, place: number): Promise<void> {
+    const chat = this.#kept.chatOf(of);
     const row = this.#kept.chats.get(chat);
     if (row === undefined || place <= row.readPlace) return;
     await this.#kept.move(async (move) => {
@@ -689,9 +761,14 @@ export class Engine {
         : this.#postStart(row, row.pending);
     }
     if (row.status === null) {
-      if (row.kind === 'own' && row.isNew) return this.#begin(row, null);
+      if (row.kind === 'own') {
+        const isMine = row.isNew || (await this.#mayBeginAnew(row));
+        return isMine ? this.#begin(row, null) : 'nothing_left';
+      }
       if (next === undefined) return 'nothing_left';
-      if (!row.isNew) throw new Waits('not_in');
+      if (await this.#isNotToday(next)) return 'went';
+      if (row.isRequest) throw new Waits('request');
+      if (!row.isNew && !(await this.#mayBeginAnew(row))) throw new Waits('not_in');
       return this.#begin(row, next);
     }
     if (row.status.state === 'request') {
@@ -703,7 +780,7 @@ export class Engine {
       if (row.kind === 'group') throw new Waits('not_in');
       return this.#begin(row, null);
     }
-    if (next !== undefined && (await this.#isTooOld(next))) return 'went';
+    if (next !== undefined && (await this.#isNotToday(next))) return 'went';
     const isRenewal = mayRenew && this.#isRenewalDue(row);
     if (next === undefined && !isRenewal && !row.wantsChange) return 'nothing_left';
     if (row.newestLists > row.lists) {
@@ -730,6 +807,21 @@ export class Engine {
     return 'went';
   }
 
+  /**
+   * Whether this device begins a new period of a chat it is not in, after a fresh start. While another own
+   * device is in it, that one brings this one in.
+   */
+  async #mayBeginAnew({ chat, kind, outside }: ChatRow): Promise<boolean> {
+    if (outside === null || kind === 'group') return false;
+    const news = await this.#post.people(chat, 0);
+    const { account, device } = this.#core.device;
+    const inside = news?.people.find((one) => one.account === account)?.devices ?? [];
+    const own = await this.#core.lists.own(this.#host.now());
+    return !(own?.devices ?? []).some(
+      (one) => one.device !== device && inside.includes(one.device),
+    );
+  }
+
   #isRenewalDue({ chat, status, wantsRenewal, trouble, pending }: ChatRow): boolean {
     return (
       wantsRenewal &&
@@ -740,12 +832,20 @@ export class Engine {
     );
   }
 
-  /** A text of another day is not sent without a question. True when it was dealt with. */
-  async #isTooOld(row: OutgoingRow): Promise<boolean> {
+  /**
+   * A text of another day is not sent without a question. What goes all the same gets an id of today, for
+   * the server takes no old one. True when something was done about it.
+   */
+  async #isNotToday(row: OutgoingRow): Promise<boolean> {
     const age = this.#host.now() - row.time;
-    if (row.isWanted || !isShown(row.content) || age <= CLIENT_PACE.askAgainAfterSeconds)
-      return false;
-    if (!(await this.#post.isStored(row.message))) {
+    const { askAgainAfterSeconds, newIdAfterSeconds } = CLIENT_PACE;
+    if (mayGo(row)) {
+      if (row.sealed !== null || age <= newIdAfterSeconds) return false;
+      await this.#renew(row);
+      return true;
+    }
+    if (age <= askAgainAfterSeconds) return false;
+    if (row.sealed === null || !(await this.#post.isStored(row.message))) {
       await this.#notStored(row, { state: 'ask_again', refusal: null });
       return true;
     }
@@ -756,6 +856,29 @@ export class Engine {
       if (text !== null) move.putText({ ...text, state: 'sent' }, UNPLACED + row.number);
     });
     return true;
+  }
+  /** The same words as a text of now. Only while nothing of it has left this device. */
+  #renew(row: OutgoingRow): Promise<void> {
+    return this.#kept.move(async (move) => {
+      const { chat, message: old, number } = row;
+      const time = this.#host.now();
+      const message = this.#host.newMessageId();
+      const text = await move.ownText(old);
+      move.dropOutgoing(old);
+      move.putOutgoing({ ...row, message, time, isWanted: false });
+      if (text !== null) {
+        move.put('texts', old, chat, 0, null);
+        move.putText({ ...text, key: message, message, time }, UNPLACED + number);
+      }
+      for (const later of await this.#kept.outgoing(chat)) {
+        if (later.replyTo !== old || later.sealed !== null) continue;
+        move.putOutgoing({ ...later, replyTo: message });
+        const answer = await move.ownText(later.message);
+        if (answer !== null) {
+          move.putText({ ...answer, replyTo: message }, UNPLACED + later.number);
+        }
+      }
+    });
   }
 
   /** `not_now`: the chat asks for something else first. */
@@ -774,18 +897,25 @@ export class Engine {
         return this.#keepSealed(move, next, move.took(text), lists);
       }));
     if (sealed === null) return 'not_now';
+    const sent = { ...next, sealed };
     let place: number;
     try {
       ({ place } = await this.#post.text(chat, sealed));
     } catch (error) {
       if (!(error instanceof PostError)) throw error;
       if (error.code === 'read_first') {
-        await this.#notStored(next, { state: 'sending', refusal: null });
+        await this.#notStored(sent, { state: 'sending', refusal: null });
         await this.#readFirst(chat);
         return 'read_first';
       }
       if (error.code === 'refused') {
-        await this.#notStored(next, { state: 'refused', refusal: error.reason });
+        const { reason } = error;
+        const age = this.#host.now() - next.time;
+        if (reason === 'id_out_of_window' && age > CLIENT_PACE.newIdAfterSeconds) {
+          // Its time ran out on the way. With an id of today it is another try.
+          const state = mayGo(next) ? 'sending' : 'ask_again';
+          await this.#notStored(sent, { state, refusal: null });
+        } else await this.#notStored(sent, { state: 'refused', refusal: reason });
         return 'went';
       }
       throw error;
@@ -842,8 +972,10 @@ export class Engine {
     outcome: { state: 'sending' | 'refused' | 'ask_again'; refusal: string | null },
   ): Promise<void> {
     return this.#kept.move(async (move) => {
-      await this.#kept.open(row.chat);
-      move.took(await this.#core.chats.unsent(row.chat, row.message));
+      if (row.sealed !== null) {
+        await this.#kept.open(row.chat);
+        move.took(await this.#core.chats.unsent(row.chat, row.message));
+      }
       move.putOutgoing({ ...row, ...outcome, waitsFor: null, sealed: null });
     });
   }
@@ -938,8 +1070,11 @@ export class Engine {
 
   /** A new chat with its first text, or a new period of one that cannot be read any more. */
   async #begin(row: ChatRow, next: OutgoingRow | null): Promise<'went'> {
-    const { chat, kind, people, status, room } = row;
+    const { chat, kind, status, room } = row;
     const { account } = this.#core.device;
+    const people = kind === 'own' ? [account] : row.people;
+    /** The period that is over; null for a chat nobody has begun. */
+    const before = status ?? row.outside;
     const person = kind === 'dm' ? (people.find((one) => one !== account) ?? null) : null;
     if (person !== null) {
       const learned = await this.#lists.meet(person);
@@ -952,7 +1087,7 @@ export class Engine {
     if (person !== null && !packages.some((one) => one.account === person)) {
       throw new Waits('keys_missing', person);
     }
-    const previousPlace = status?.place ?? null;
+    const previousPlace = before?.place ?? null;
     await this.#kept.move(async (move) => {
       if (status !== null) await this.#kept.open(chat);
       const now = this.#host.now();
@@ -960,7 +1095,7 @@ export class Engine {
         account: one,
         role: kind === 'dm' ? ('member' as const) : ('owner' as const),
       }));
-      const period = (status?.period ?? 0) + 1;
+      const period = (before?.period ?? 0) + 1;
       const input = { chat, kind, period, roster, packages, previousPlace, now };
       const started = move.took(await this.#core.chats.start(input));
       this.#kept.isOpen(chat, true);
@@ -972,7 +1107,7 @@ export class Engine {
           : await this.#keepSealed(move, next, move.took(await this.#seal(next)), 0);
       move.changeChat(chat, {
         pending: {
-          way: status === null ? 'start' : 'period',
+          way: before === null ? 'start' : 'period',
           prepared: started.prepared,
           previousPlace,
           kind,
@@ -1004,10 +1139,14 @@ export class Engine {
         });
       }
       if (error.code !== 'read_first' && error.code !== 'refused') throw error;
-      if (pending.way === 'start') {
-        const refused = error.code === 'refused' ? (pending.text?.message ?? null) : null;
-        await this.#forget(chat, refused, error.reason);
-        return error.code === 'refused' ? 'went' : 'read_first';
+      if (row.status === null) {
+        // The other one asked first, or was faster: the next round finds the chat, and an invitation.
+        if (error.code === 'read_first' || error.reason === 'request_not_accepted') {
+          await this.#forget(chat, null, null);
+          throw new Waits('later');
+        }
+        await this.#forget(chat, pending.text?.message ?? null, error.reason);
+        return 'went';
       }
       return this.#lostStart(row, pending);
     }
@@ -1086,14 +1225,21 @@ export class Engine {
       move.took(await this.#core.chats.forget(chat));
       this.#kept.isOpen(chat, false);
       this.#hear(move, news);
-      for (const row of await this.#kept.outgoing(chat)) {
-        move.putOutgoing({ ...row, chat: news.chat, sealed: null, waitsFor: null });
-        const text = await move.ownText(row.message);
-        if (text !== null) move.putText({ ...text, chat: news.chat }, UNPLACED + row.number);
-      }
-      move.dropChat(chat);
+      await this.#moveTexts(move, chat, news.chat);
       this.#wantRound();
     });
+  }
+  /** Puts what waits in one chat behind what waits in another, and leaves nothing of the first. */
+  async #moveTexts(move: Move, from: Uuid, to: Uuid): Promise<void> {
+    let number = (await this.#kept.outgoing(to)).at(-1)?.number ?? 0;
+    for (const row of await this.#kept.outgoing(from)) {
+      number += 1;
+      move.putOutgoing({ ...row, chat: to, number, sealed: null, waitsFor: null });
+      move.changeChat(to, { hasOutgoing: true });
+      const text = await move.ownText(row.message);
+      if (text !== null) move.putText({ ...text, chat: to }, UNPLACED + number);
+    }
+    move.leaveFor(from, to);
   }
 
   /** A chat that was never taken: its keys go, its texts wait or are refused. */
@@ -1240,9 +1386,15 @@ export class Engine {
   }
 }
 
+/** A version 7 uuid, as the server reads it. */
+const MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
 /** What stands in a chat as a bubble. The rest does something, and is not shown on its way. */
 const isShown = ({ t }: ProtectedContent): boolean =>
   t === 'text' || t === 'shared' || t === 'help';
+
+/** Needs no question, however old it is: the person has answered it, or it is no text. */
+const mayGo = ({ isWanted, content }: OutgoingRow): boolean => isWanted || !isShown(content);
 
 const isStuck = (state: OutgoingRow['state']): boolean =>
   state === 'ask_again' || state === 'refused';

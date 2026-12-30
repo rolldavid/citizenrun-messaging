@@ -37,7 +37,11 @@ export class Lists {
     for (const { account, number } of news.people) {
       if (number === null || account === this.#core.device.account) continue;
       const known = await this.#known(account);
-      if (known.identity === null || known.number !== number || isAgain) wanted.push(known);
+      // A new identity counts from 1 again, so its number may be the one that is known.
+      const isPair = this.#kept.chats.get(chat)?.kind === 'dm';
+      if (isPair || known.identity === null || known.number !== number || isAgain) {
+        wanted.push(known);
+      }
     }
     const learned = await this.learn(wanted);
     if (learned === 'known') {

@@ -1,3 +1,7 @@
+import {
+  MESSAGE_ID_MAX_AGE_HOURS,
+  MESSAGE_ID_MAX_FUTURE_MINUTES,
+} from '../../messages/constants.ts';
 import { fromBase64Url, toBase64Url } from '../client/bytes.ts';
 import { ServerRefusal } from '../client/http-post.ts';
 import type { HttpPostHost, PostRequest } from '../client/http-post.ts';
@@ -62,10 +66,30 @@ type Chat = {
   asked: Uuid | null;
 };
 type Person = { entries: string[]; version: number };
-type Session = { account: Uuid; device: () => Uuid; onFrame: (frame: ProtectedFrame) => void };
+/** One device's way to a server, as the server sees it. */
+export type SessionOfTests = {
+  account: Uuid;
+  session: Uuid;
+  device: () => Uuid;
+  onFrame: (frame: ProtectedFrame) => void;
+};
+type Session = SessionOfTests;
 
 /** What a test does to a request: it never arrives, its answer never does, or the server says no. */
 export type Fault = 'lost' | 'unanswered' | ServerRefusal | null;
+
+/** A server the client's tests run against: the one below in memory, or the real rules on a database. */
+export interface OfficeOfTests {
+  now: UnixSeconds;
+  fault: (route: string, device: Uuid) => Fault;
+  /** Whether frames reach anybody. They are hints and may all be lost. */
+  hasFrames: boolean;
+  /** False while it works on a request. */
+  readonly isAtRest: boolean;
+  host: (me: SessionOfTests) => HttpPostHost;
+  /** What was asked since the last time, of one account or of all. */
+  asked: (of?: Uuid | null) => string[];
+}
 
 const refuse = (status: number, code: string): never => {
   throw new ServerRefusal(status, code);
@@ -85,7 +109,8 @@ type Handlers = {
   ) => ProtectedRoutes[R] extends { answer: infer A } ? A : never;
 };
 
-export class Office {
+export class Office implements OfficeOfTests {
+  readonly isAtRest = true;
   now: UnixSeconds;
   readonly people = new Map<Uuid, Person>();
   readonly packages = new Map<Uuid, { package: string; lastResort: boolean }[]>();
@@ -111,13 +136,8 @@ export class Office {
     this.now = now;
   }
 
-  /** One device's session. */
-  host(
-    account: Uuid,
-    device: () => Uuid,
-    onFrame: (frame: ProtectedFrame) => void = () => undefined,
-  ): HttpPostHost {
-    const me: Session = { account, device, onFrame };
+  host(me: SessionOfTests): HttpPostHost {
+    const { account, device } = me;
     this.#sessions.add(me);
     return {
       now: () => this.now,
@@ -293,6 +313,14 @@ export class Office {
     if (body.sendNumber <= (chat.sendNumbers.get(me.device()) ?? 0)) refuse(409, 'state_old');
     if (body.lists !== this.#versionOf(chat)) refuse(409, 'list_changed');
   }
+  /** An id is made at the time it is sent, so that one is never taken twice. */
+  #checkId(message: Uuid): void {
+    const [, high, low] = /^(\w{8})-(\w{4})-7/.exec(message) ?? refuse(400, 'validation_failed');
+    const age = this.now - parseInt(`${high ?? ''}${low ?? ''}`, 16) / 1_000;
+    if (age > MESSAGE_ID_MAX_AGE_HOURS * 3_600 || age < -MESSAGE_ID_MAX_FUTURE_MINUTES * 60) {
+      refuse(409, 'id_out_of_window');
+    }
+  }
   #queue(chat: Chat, me: Session): QueueAnswer {
     return {
       chat: chat.chat,
@@ -336,7 +364,7 @@ export class Office {
       return { value, session: me.account, expiresAt: new Date(this.now * 1_000).toISOString() };
     },
     'POST /chat-devices/proofs/answer': (me, { body }) => {
-      if (!this.devicesOf(me.account).includes(body.device)) refuse(403, 'proof_invalid');
+      if (!this.devicesOf(me.account).includes(body.device)) refuse(403, 'device_not_active');
       this.tied.add(body.device);
       return null;
     },
@@ -374,6 +402,7 @@ export class Office {
             one === 'dm' && kind === 'dm' && people.has(me.account) && people.has(person ?? ''),
         );
       if (known !== undefined) return this.#queue(known, me);
+      if (start.text !== null) this.#checkId(start.text.message);
       this.#version += 1;
       const people = person === null ? [me.account] : [me.account, person];
       const chat: Chat = {
@@ -447,6 +476,7 @@ export class Office {
       const known = chat.envelopes.find(({ message }) => message === body.message);
       const createdAt = new Date(this.now * 1_000).toISOString();
       if (known !== undefined) return { place: known.place, createdAt };
+      this.#checkId(body.message);
       this.#check(chat, me, body);
       return { place: this.#text(chat, me, body), createdAt };
     },
@@ -519,8 +549,19 @@ export class Office {
   };
 }
 
-function routeOf({ method, path }: PostRequest): { route: ProtectedRoute; id: Uuid } {
+export function routeOf({ method, path }: PostRequest): { route: ProtectedRoute; id: Uuid } {
   const id = /[0-9a-f]{8}-[0-9a-f-]{27}/.exec(path)?.[0] ?? '';
   const route = `${method} ${id === '' ? path : path.replace(id, '{id}')}`;
   return { route: route as ProtectedRoute, id };
+}
+
+/**
+ * The id of a message made at that moment, out of a random id: a version 7 one. A server takes none
+ * whose time is far from its own, so that an id it has forgotten is never used a second time.
+ */
+export function messageIdAt(now: number, random: string): string {
+  const time = Math.floor(now * 1_000)
+    .toString(16)
+    .padStart(12, '0');
+  return `${time.slice(0, 8)}-${time.slice(8)}-7${random.slice(15)}`;
 }
