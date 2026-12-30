@@ -211,6 +211,7 @@ export class Engine {
     this.#devices = new DeviceSetup({ core, kept, post, now, newId: host.newId });
     this.rests = new Rests(now, (chat) => isStranger(kept.chats.get(chat)));
     kept.isNotOpened = (chat) => this.rests.isSaid(chat);
+    kept.whyOf = (chat) => this.rests.whyOf(chat);
     this.#errands = new Errands(kept, post, this.rests);
     kept.onStored = (chats) => {
       onNews({ type: 'chats', chats });
@@ -1462,12 +1463,16 @@ export class Engine {
       this.#waitsNoMore(chat);
       return;
     }
+    const before = this.rests.whyOf(chat);
     const why = { reason, account, stood: this.#standsOf(chat) };
     this.#noteRest('waiting', chat, this.rests.waits(chat, why, afterSeconds));
+    if (this.rests.whyOf(chat)?.since !== before?.since) this.#kept.onStored([chat]);
     this.#roundIn(this.rests.nextAfter(this.#host.now()) ?? 0);
   }
   #waitsNoMore(chat: Uuid): void {
-    if (this.rests.went('waiting', chat)) this.#noteRest('waiting', chat, null);
+    if (!this.rests.went('waiting', chat)) return;
+    this.#noteRest('waiting', chat, null);
+    this.#kept.onStored([chat]);
   }
   /** What the next step of a chat goes by. */
   #standsOf(chat: Uuid): string {

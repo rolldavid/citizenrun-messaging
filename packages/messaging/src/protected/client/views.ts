@@ -14,6 +14,7 @@ import { isShown } from './content.ts';
 import type { Kept } from './kept.ts';
 import type { NamesView } from './names.ts';
 import type { ChatRow, Line, OutgoingRow, TextRow, WaitReason } from './rows.ts';
+import type { Why } from './rests.ts';
 import { isAsked, isDeclined } from './rows.ts';
 
 // What a screen draws of the protected chats: plain data, times in seconds, no key and no handle of the
@@ -92,6 +93,17 @@ export type ChatView = {
    * now", and "Delete" is not the advice.
    */
   isNotOpened: boolean;
+  /**
+   * Texts wait because the list of somebody's devices cannot be confirmed: it went back, or could not be
+   * had. `clock_wrong`: this device's own clock looks wrong, and setting it right ends it. They go by
+   * themselves once it is. When it stays for an hour with a connection, asking that person in person is
+   * the advice. Null: nothing of that kind.
+   */
+  unconfirmed: {
+    reason: 'lists_missing' | 'clock_wrong';
+    account: Uuid | null;
+    since: UnixSeconds;
+  } | null;
   waitsFor: readonly { reason: HeldReason; account: Uuid | null }[];
   /** This application cannot read what others send there. */
   isTooOld: boolean;
@@ -207,6 +219,11 @@ export type NumbersView = {
   person: PersonView;
 };
 
+function unconfirmedOf(why: Why | null): ChatView['unconfirmed'] {
+  if (why === null) return null;
+  const { reason, account, since } = why;
+  return reason === 'lists_missing' || reason === 'clock_wrong' ? { reason, account, since } : null;
+}
 /** What stands still for a reason of its own, in the words of the core. */
 function standingOf(
   { status, trouble, isNew, outside, isRequest, isOver }: ChatRow,
@@ -273,6 +290,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     people,
     ...standingOf(row, asks),
     isNotOpened: !row.isOver && row.trouble === null && kept.isNotOpened(chat),
+    unconfirmed: waiting === undefined ? null : unconfirmedOf(kept.whyOf(chat)),
     isTooOld: row.trouble === 'update',
     isRequest: asks,
     hasEnded: asks && row.isOver,

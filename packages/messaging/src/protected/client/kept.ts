@@ -4,6 +4,7 @@ import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from './bytes.ts';
 import { keyOfNote, newChat } from './rows.ts';
 import type { ChatRow, Line, OutgoingRow, TextRow } from './rows.ts';
 import { CLIENT_PACE } from './pace.ts';
+import type { Why } from './rests.ts';
 import type { DeviceStore, Part, StoreChange, Table } from './store.ts';
 
 // The core and the store move together. A move is one or more calls of the core and one transaction
@@ -160,6 +161,8 @@ export class Kept {
   onStored: (chats: readonly Uuid[]) => void = () => undefined;
   /** The server fails on this chat again and again, or what it says of it makes no sense. */
   isNotOpened: (chat: Uuid) => boolean = () => false;
+  /** What the texts of a chat wait for, and since when. Set by the engine. */
+  whyOf: (chat: Uuid) => Why | null = () => null;
   /** Whose lists hold an entry from days ahead, by this clock or by the server's. Their clock may be right. */
   readonly fromAhead = new Set<Uuid>();
   /** The own list says so, or those of two people at once. For a single one nobody sets a clock. */

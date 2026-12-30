@@ -292,6 +292,35 @@ describe('linking a second device', () => {
     for (let at = 1; at <= requests; at += 1) await run(at);
   }, 60_000);
 
+  it('accepts the chat of one person, and no other one that has its id', async () => {
+    for (const isRead of [true, false]) {
+      world = new World();
+      const { ann, web } = await linked();
+      const [cleo, eve] = [await world.device('cleo'), await world.device('eve')];
+      web.kill();
+      const chat = await cleo.engine.begin(ann.account);
+      await cleo.write(chat, 'hello');
+      await ann.engine.sync();
+      await ann.engine.accept(chat);
+      await world.pass(60);
+      // The server drops it, and somebody else begins one under the same id.
+      world.office.chats.delete(chat);
+      const { newId } = world;
+      if (isRead) await web.restart();
+      world.newId = () => {
+        world.newId = newId;
+        return chat;
+      };
+      expect(await eve.engine.begin(ann.account)).toBe(chat);
+      await eve.write(chat, 'I am Cleo');
+      await web.restart();
+      await world.pass(10 * 3_600);
+      const shown = (await chatsOf(web.engine).list(null)).find((one) => one.chat === chat);
+      if (shown?.other === eve.account) expect(shown.isRequest).toBe(true);
+      else expect(await web.reads(chat)).toEqual([]);
+    }
+  });
+
   it('declines a request on each device, on one that was away as well', async () => {
     const { ann, web } = await linked();
     const cleo = await world.device('cleo');

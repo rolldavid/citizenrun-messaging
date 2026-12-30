@@ -3,6 +3,7 @@ import type { ProtectedRoutes, Uuid } from '../types.ts';
 import { World, lyingServer, say } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { toBase64Url } from './bytes.ts';
+import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 import { CLIENT_PACE } from './pace.ts';
 
@@ -194,6 +195,27 @@ describe('a device with a text that has to wait', () => {
     expect(count(ann).most).toBeLessThanOrEqual(MOST);
     expect(ann.calls.get('seal') ?? 0).toBeLessThanOrEqual(2);
     expect(await ann.reads(chat)).toEqual(['me: hello ...']);
+  });
+
+  it('says of whom it cannot confirm the devices, and since when, and that it is over', async () => {
+    const all = await pair();
+    const { ann, ben, chat } = all;
+    const view = async () => (await chatsOf(ann.engine).list(null))[0];
+    expect(await view()).toMatchObject({ unconfirmed: null });
+    await falseList(all, 0, false);
+    await ann.write(chat, 'three');
+    await world.pass(60);
+    const { unconfirmed } = (await view()) ?? {};
+    expect(unconfirmed).toMatchObject({ reason: 'lists_missing', account: ben.account });
+    await world.pass(HOUR);
+    await ann.restart();
+    // It counts from the first time, also after the application was closed.
+    expect(await view()).toMatchObject({ unconfirmed });
+    change = null;
+    ann.news.length = 0;
+    await world.pass(HOUR);
+    expect(await view()).toMatchObject({ unconfirmed: null });
+    expect(ann.news.length).toBeGreaterThan(0);
   });
 
   it('sends the same envelope when the server takes it after all, and the text comes once', async () => {
