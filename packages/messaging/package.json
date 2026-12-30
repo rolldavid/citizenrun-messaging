@@ -1,6 +1,6 @@
 {
   "name": "@citizenrun/messaging",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Rules and shapes of direct messages, private groups and moderated discussions",
   "license": "Apache-2.0",
   "type": "module",
@@ -29,6 +29,14 @@
     "./server": {
       "types": "./dist/server/index.d.ts",
       "default": "./dist/server/index.js"
+    },
+    "./server/ids": {
+      "types": "./dist/server/ids.d.ts",
+      "default": "./dist/server/ids.js"
+    },
+    "./server/rules": {
+      "types": "./dist/server/rules.d.ts",
+      "default": "./dist/server/rules.js"
     }
   },
   "peerDependencies": {

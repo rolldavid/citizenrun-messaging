@@ -36,4 +36,19 @@ Everywhere, comments that pointed to documents outside of this repository were r
 | `server/message-copies.ts`, with its test | `messages/stored.ts`        | comments, imports                                                            |
 | `server/room-copies.ts`                   | `rooms/stored.ts`           | imports                                                                      |
 
+The rules of a server come from commit `f40760144303397f9fdcf78c44dcfaff3ce11160`. What reads or writes a database, answers a request or loads a public record stayed in the application. Their results were compared with those of the originals. Paths in the middle are those of the application.
+
+| File here                           | Taken from                                                                                           | Changed                                                         |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `server/gate.ts`, with its test     | `apps/api/src/services/rooms/gate.ts`                                                                | without the gate kept for each database                         |
+| `server/together.ts`, with its test | `apps/api/src/services/rooms/together.ts`                                                            | nothing                                                         |
+| `server/crowd.test.ts`              | `apps/api/src/services/rooms/crowd.test.ts`                                                          | holds its own random numbers                                    |
+| `server/pace.ts`                    | `apps/api/src/services/rooms/pace.ts`                                                                | a pace is made and passed on, not kept for each database        |
+| `server/shown.ts`                   | `packages/db/src/rooms/shown.ts`                                                                     | imports                                                         |
+| `server/room-message.ts`            | `packages/db/src/room-body.ts`                                                                       | the types of a message alone                                    |
+| `server/subject.ts`                 | `packages/db/src/rooms/subjects.ts`                                                                  | the key and the types alone                                     |
+| `server/standing.ts`                | `apps/api/src/services/rooms/{member,reads}.ts`, `packages/db/src/rooms/state.ts`                    | the decisions alone, on facts that are passed in                |
+| `server/direct.ts`, with its test   | `apps/api/src/services/messages/{send,queries}.ts`, `apps/api/src/services/limits/first-contacts.ts` | the decisions alone; a refused id is an answer and not an error |
+| `server/ids.ts`                     | `packages/shared/src/rooms/ids.ts`                                                                   | made with Node instead of a library; the ids are the same       |
+
 Everything else in this repository was written here.

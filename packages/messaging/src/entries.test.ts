@@ -4,7 +4,9 @@ import { describe, expect, it } from 'vitest';
 import * as messages from './messages/index.ts';
 import * as rooms from './rooms/index.ts';
 import * as schemas from './schemas/index.ts';
+import * as ids from './server/ids.ts';
 import * as server from './server/index.ts';
+import * as rules from './server/rules.ts';
 
 /** The files an entry loads when it runs. A type costs nothing. */
 function loaded(file: string, seen = new Set<string>()): Set<string> {
@@ -39,8 +41,16 @@ describe('the entries', () => {
     expect([...loaded('./schemas/dm-policy.ts')]).toEqual(['./schemas/dm-policy.ts', 'zod']);
   });
 
+  it('the rules of a server load no library, and only the ids need Node', () => {
+    const packages = (file: string) => [...loaded(file)].filter((name) => !name.startsWith('.'));
+    expect(packages('./server/rules.ts')).toEqual([]);
+    expect(packages('./server/ids.ts')).toEqual(['node:crypto']);
+  });
+
   it('no name means two things', () => {
-    const names = [messages, rooms, schemas, server].flatMap((entry) => Object.keys(entry));
+    const names = [messages, rooms, schemas, server, rules, ids].flatMap((entry) =>
+      Object.keys(entry),
+    );
     expect(names.filter((name, at) => names.indexOf(name) !== at)).toEqual([]);
   });
 

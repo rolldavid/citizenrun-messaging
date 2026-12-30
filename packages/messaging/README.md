@@ -12,6 +12,8 @@ Messages are not end-to-end encrypted.
 | `@citizenrun/messaging/schemas`           | what a client sends, and the states, counts and frames it is told              |
 | `@citizenrun/messaging/schemas/dm-policy` | who may write to a person, apart from the rest                                 |
 | `@citizenrun/messaging/server`            | what only a server needs                                                       |
+| `@citizenrun/messaging/server/rules`      | what a server decides out of facts it has read, and turns at its database      |
+| `@citizenrun/messaging/server/ids`        | ids of rooms; the one entry that needs Node                                    |
 
 The first three load no other package. An entry never loads more than it says, so that a page without a chat stays small.
 

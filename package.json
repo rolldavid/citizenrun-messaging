@@ -11,7 +11,7 @@
   "scripts": {
     "format": "prettier --write .",
     "lint": "prettier --check . && eslint . --max-warnings 0",
-    "typecheck": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p packages/messaging/tsconfig.portable.json",
     "test": "vitest run",
     "check:licenses": "node scripts/check-licenses.ts",
     "check:content": "node scripts/check-content.ts",
