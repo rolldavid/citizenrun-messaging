@@ -930,7 +930,8 @@ describe('a group', () => {
 });
 
 describe('a new period', () => {
-  const begin = async (
+  /** Makes a new period out of what the server says now. What it gives back sends it. */
+  const prepare = async (
     one: Phone,
     other: Phone,
     chat: string,
@@ -948,10 +949,12 @@ describe('a new period', () => {
       invitation,
       text: firstText({ period: (queue?.period ?? 0) + by, sendNumber: 8 }),
     };
-    return db().transaction((tx) =>
-      writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
-    );
+    return () =>
+      db().transaction((tx) =>
+        writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
+      );
   };
+  const begin = async (...input: Parameters<typeof prepare>) => (await prepare(...input))();
 
   it('goes on with the places, and what was sent before can still be fetched', async () => {
     const { ann, ben, chat } = await two(db());
@@ -1006,7 +1009,9 @@ describe('a new period', () => {
 
   it('is begun once when both do it at the same moment', async () => {
     const { ann, ben, chat } = await two(db());
-    const answers = await Promise.all([begin(ann, ben, chat), begin(ben, ann, chat)]);
+    // Both saw the same state. Otherwise a slow one would only begin the period after.
+    const [anns, bens] = [await prepare(ann, ben, chat), await prepare(ben, ann, chat)];
+    const answers = await Promise.all([anns(), bens()]);
     expect(answers.map((answer) => (answer.ok ? 'ok' : answer.code)).sort()).toEqual([
       'ok',
       'period_over',
