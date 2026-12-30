@@ -141,6 +141,26 @@ Every call that returns `writes` is followed by **one transaction** that stores 
 - **Size:** 1.9 MB, 0.7 MB on the way with gzip.
 - When the worker cannot be loaded or ends by itself, every call fails with `internal`: open again.
 
+### On a phone: asking for the passkey
+
+**Not built yet.** Until it is, `create`, `check` and `restore` with `ask` fail on a phone. The module will ask the system by itself. `options` is the request of WebAuthn as JSON (`challenge`, `rpId`, `allowCredentials`, `userVerification`) without `extensions`: the module puts the fixed input in, takes the 32 bytes that come out straight to the core, and gives no part of the system's answer to JavaScript.
+
+|                       | iOS                                                                                                                                                                                                                | Android                                                                                                                                                           |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Call                  | `ASAuthorizationPlatformPublicKeyCredentialProvider(relyingPartyIdentifier:)`, `createCredentialAssertionRequest(challenge:)`, its `prf` set to `.inputValues(.saltInput1(…))`, run by `ASAuthorizationController` | `CredentialManager.getCredential` of `androidx.credentials` with a `GetPublicKeyCredentialOption(requestJson)` that has `extensions.prf.eval.first` in base64url  |
+| Answer                | `ASAuthorizationPlatformPublicKeyCredentialAssertion.prf?.first`, a `SymmetricKey`                                                                                                                                 | `clientExtensionResults.prf.results.first` in `authenticationResponseJson`, a text that cannot be wiped from memory                                               |
+| Lowest version        | iOS 18.0, as Apple's SDK marks these types. Passkeys alone need 15.0                                                                                                                                               | Passkeys need Android 9. **No lowest version for `prf` is known to us**: it depends on the application that keeps the passkeys, so the module finds out by asking |
+| The application needs | the entitlement for associated domains with `webcredentials:` and the domain's file                                                                                                                                | the domain's `assetlinks.json` with the application's certificate                                                                                                 |
+
+No answer to `prf`, or a system that is too old, is `passkey_unsupported`; closing the system's window is `passkey_cancelled`. In both cases nothing has changed.
+
+Open, and only a real phone can show it:
+
+- whether one passkey gives the same 32 bytes in a browser, on iOS and on Android. If it does not, an archive opens only where it was made;
+- which applications that keep passkeys on Android answer to `prf`;
+- whether a passkey that was made without asking for `prf` can do it later. Where it cannot, a new passkey is needed;
+- before it is built: which further package Android 13 and older need, and its licence.
+
 ## 6. States and errors
 
 | State of          | Values                                                                                           |

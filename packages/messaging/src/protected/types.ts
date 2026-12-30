@@ -760,7 +760,8 @@ export interface FileOpener {
 
 /**
  * Where the secret of a passkey comes from. On the web a page asks for it and hands it over; on a phone
- * the module asks by itself, so that no secret passes through JavaScript.
+ * the module asks by itself, so that no secret passes through JavaScript. `options` is the request of
+ * WebAuthn as JSON without `extensions`: the module adds the salt.
  */
 export type PasskeySecret =
   { type: 'prf'; credential: Base64Url; output: Uint8Array } | { type: 'ask'; options: string };
