@@ -3,6 +3,7 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ['v*']
     paths-ignore: ['prototype/**']
   workflow_dispatch:
 
@@ -115,7 +116,32 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The two jobs for phones take long: on main they run when the core or this file changed, and always
+  # for a version and by hand.
+  phones:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      wanted: ${{ steps.look.outputs.wanted }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: look
+        env:
+          BEFORE: ${{ github.event.before }}
+          IS_MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          wanted=true
+          if [ "$IS_MAIN_PUSH" = true ] && git cat-file -e "$BEFORE^{commit}" 2> /dev/null; then
+            git diff --quiet "$BEFORE" HEAD -- packages/protected-core .github/workflows/ci.yml && wanted=false
+          fi
+          echo "wanted=$wanted" >> "$GITHUB_OUTPUT"
+
   ios:
+    needs: phones
+    if: needs.phones.outputs.wanted == 'true'
     runs-on: macos-26
     timeout-minutes: 60
     defaults:
@@ -153,6 +179,8 @@ jobs:
         run: sh expo/check/run-ios.sh
 
   android:
+    needs: phones
+    if: needs.phones.outputs.wanted == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
