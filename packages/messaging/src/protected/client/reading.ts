@@ -522,7 +522,8 @@ export class Reader {
       }
     }
     if (here) {
-      for (const waiting of await this.#kept.outgoing(chat)) {
+      // The text with which another chat is about to begin is one of this chat as well.
+      for (const waiting of await this.#kept.waiting(chat)) {
         // A text that was taken back before is still taken back for everybody.
         if (!isShown(waiting.content)) continue;
         if (waiting.sealed === null) move.dropOutgoing(waiting.message);

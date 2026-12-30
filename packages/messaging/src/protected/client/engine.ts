@@ -2979,7 +2979,11 @@ export class Engine {
     return this.#kept.move(async (move) => {
       let isNoEnd = false;
       for (const row of await this.#kept.outgoing(chat)) {
-        if (row.isDropped) continue;
+        if (row.isDropped) {
+          move.dropOutgoing(row.message);
+          this.#reader.forgetDropped(move, row.message);
+          continue;
+        }
         const text = await move.ownText(row.message);
         if (text !== null) move.putText({ ...text, chat: previous }, UNPLACED + row.number);
         move.putOutgoing({ ...row, chat: previous });

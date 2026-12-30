@@ -261,6 +261,8 @@ async function run(seed: number, story: string[]): Promise<void> {
   ]);
   const chatOf = (who: Device): Promise<Uuid> => who.engine.begin(other(who).account);
   const maybe = new Set<string>();
+  const idsOf = new Map<string, Uuid[]>();
+  const warnings = new Map(both.map((who) => [who, 0]));
   let count = 0;
   /** Nothing of somebody this person has not said yes to is on the screen but as a request. */
   const holdsRequests = async (who: Device): Promise<void> => {
@@ -286,7 +288,7 @@ async function run(seed: number, story: string[]): Promise<void> {
     const body = `${word} ${String(count)} of ${who === ann ? 'Ann' : 'Ben'}`;
     if (!isTrue) {
       written.get(who)?.push(body);
-      await who.write(await chatOf(who), body);
+      idsOf.set(body, [await who.write(await chatOf(who), body)]);
       return body;
     }
     // Without an answer the field keeps the words, and nobody knows yet whether the text was taken.
@@ -295,6 +297,7 @@ async function run(seed: number, story: string[]): Promise<void> {
     void (async () => {
       const chat = await engine.begin(other(who).account);
       const message = world.newMessage();
+      idsOf.set(body, [message]);
       await engine.send({ chat, message, content: { t: 'text', body, files: [] } });
       written.get(who)?.push(body);
       maybe.delete(body);
@@ -320,6 +323,111 @@ async function run(seed: number, story: string[]): Promise<void> {
       count += (await who.lines(chat)).filter(({ type }) => WARNS.includes(type)).length;
     }
     return count;
+  };
+
+  // What people take back, send again, delete and discard, and what must hold of it on every step.
+  type Shown = { body: string; message: Uuid; isOwn: boolean; state: string; mayBeUnread: boolean };
+  const shown = async (
+    who: Device,
+    of?: Uuid,
+  ): Promise<{ texts: Shown[]; orderDiffers: boolean }> => {
+    const asked = { chat: of ?? (await chatOf(who)), before: null, limit: 500 };
+    const thread = await chatsOf(who.engine).thread(asked);
+    const texts = (thread?.lines ?? []).flatMap((line) => {
+      if (line.type !== 'text') return [];
+      const { message, isOwn, state, mayBeUnread, content } = line;
+      const body = content?.t === 'text' ? (content.body ?? '') : '';
+      return [{ body, message, isOwn, state, mayBeUnread }];
+    });
+    return { texts, orderDiffers: thread?.chat.orderDiffers === true };
+  };
+  /** Taken back by its author: under each of its ids. */
+  const takenBack = new Set<string>();
+  /** The word of it has arrived there: the text is never on that screen again. */
+  const heardOf = new Map(both.map((who) => [who, new Set<string>()]));
+  /** Sent once more by the person, so it may stand there twice, and lower down. */
+  const again = new Set<string>();
+  /** Not on the other one's screen for a reason: discarded, or deleted there with the conversation. */
+  const excused = new Map(both.map((who) => [who, new Set<string>()]));
+  const deleted = new Map(both.map((who) => [who, new Set<string>()]));
+  const some = async (who: Device, which: (one: Shown) => boolean): Promise<Shown | null> => {
+    if (who.isOver) return null;
+    const all = (await shown(who)).texts.filter((one) => one.body !== '' && which(one));
+    return all.length === 0 ? null : random.of(all);
+  };
+  const DEEDS: Record<string, (who: Device) => Promise<void>> = {
+    'takes a text back': async (who) => {
+      const one = await some(who, ({ isOwn, state }) => isOwn && state === 'sent');
+      if (one === null) return;
+      // Without an answer nobody knows yet whether it was taken.
+      await who.engine.remove(await chatOf(who), one.message);
+      takenBack.add(one.body);
+    },
+    'sends a text again': async (who) => {
+      const isWaiting = ['ask_again', 'refused'];
+      const one = await some(
+        who,
+        ({ isOwn, state, mayBeUnread }) => isOwn && (mayBeUnread || isWaiting.includes(state)),
+      );
+      if (one === null || takenBack.has(one.body)) return;
+      again.add(one.body);
+      await who.engine.sendAgain(one.message);
+    },
+    'discards a text': async (who) => {
+      const isWaiting = ['ask_again', 'refused', 'waiting', 'not_sent', 'sending'];
+      const one = await some(who, ({ isOwn, state }) => isOwn && isWaiting.includes(state));
+      if (one === null || !(await who.engine.discard(one.message))) return;
+      written.set(
+        who,
+        (written.get(who) ?? []).filter((body) => body !== one.body),
+      );
+      maybe.add(one.body);
+    },
+    'deletes the conversation': async (who) => {
+      const person = other(who);
+      const list = who.isOver ? [] : await chatsOf(who.engine).list(null);
+      const theirs = list.filter((one) => one.other === person.account);
+      // Never a request: to delete one is to decline it, and what follows goes by other rules.
+      const [there] = theirs;
+      if (there === undefined || theirs.some(({ isRequest }) => isRequest)) return;
+      const before = await shown(who, there.chat);
+      // What the other one wrote so far may be deleted with it, and what was not sent yet goes as well.
+      for (const body of bodiesOf(person)) excused.get(who)?.add(body);
+      for (const body of bodiesOf(who)) excused.get(person)?.add(body);
+      written.set(who, []);
+      for (const body of bodiesOf(who)) maybe.add(body);
+      await who.engine.deleteChat(there.chat);
+      for (const { body } of before.texts) if (body !== '') deleted.get(who)?.add(body);
+      warnings.set(who, 0);
+    },
+  };
+  /** Every text this one has written so far. */
+  const bodiesOf = (who: Device): string[] => {
+    const name = who === ann ? 'Ann' : 'Ben';
+    const words = ['text', 'last'];
+    return Array.from({ length: count }, (_, at) => String(at + 1)).flatMap((number) =>
+      words.map((word) => `${word} ${number} of ${name}`),
+    );
+  };
+  const holdsWords = async (who: Device): Promise<void> => {
+    const { texts, orderDiffers } = await shown(who);
+    const heard = heardOf.get(who);
+    const theirs = texts.filter(({ isOwn }) => !isOwn);
+    expect(theirs.filter(({ body }) => heard?.has(body)).map(({ body }) => body)).toEqual([]);
+    const gone = theirs.filter(({ state }) => state === 'removed').map(({ message }) => message);
+    for (const body of takenBack) {
+      const isTheirs = body.endsWith(who === ann ? 'Ben' : 'Ann');
+      const ids = idsOf.get(body) ?? [];
+      if (isTheirs && !again.has(body) && ids.some((id) => gone.includes(id))) heard?.add(body);
+    }
+    const back = texts.filter(({ body }) => deleted.get(who)?.has(body) && !again.has(body));
+    expect(back.map(({ body }) => body)).toEqual([]);
+    // In the order they were written in, or a sign says that they may not be.
+    const numbers = theirs.flatMap(({ body }) =>
+      body === '' || again.has(body) ? [] : [Number(/ (\d+) of /.exec(body)?.[1])],
+    );
+    const inOrder = [...numbers].sort((one, two) => one - two);
+    if (!orderDiffers) expect(numbers).toEqual(inOrder);
   };
 
   // The lists that are true, and one that is not for each of them.
@@ -482,7 +590,6 @@ async function run(seed: number, story: string[]): Promise<void> {
     await write(ben);
     await world.pass(MINUTE);
   }
-  const warnings = new Map(both.map((who) => [who, 0]));
   const steps = 6 + random(12);
   for (let step = 0; step < steps; step += 1) {
     const lie = random(2) === 0 ? random.of(Object.keys(isTrue ? BAD : LIES)) : null;
@@ -500,6 +607,16 @@ async function run(seed: number, story: string[]): Promise<void> {
       void done.catch(() => undefined);
       await world.settled();
     } else await done;
+    if (random(3) === 0) {
+      const what = random.of(Object.keys(DEEDS));
+      const who = random.of(both);
+      story.push(`   ${who === ann ? 'Ann' : 'Ben'} ${what}`);
+      const deedDone = DEEDS[what]?.(who) ?? Promise.resolve();
+      if (isTrue) {
+        void deedDone.catch(() => undefined);
+        await world.settled();
+      } else await deedDone;
+    }
     // A text of yesterday goes only when its author says so: in a run without a lie none gets that old.
     await world.pass(random.of([1, 5, MINUTE, 600, 3_600, isTrue ? 10 : DAY]));
     for (const who of both) {
@@ -512,6 +629,7 @@ async function run(seed: number, story: string[]): Promise<void> {
       expect(now).toBeGreaterThanOrEqual(warnings.get(who) ?? 0);
       warnings.set(who, now);
       await holdsRequests(who);
+      await holdsWords(who);
     }
   }
 
@@ -549,6 +667,7 @@ async function run(seed: number, story: string[]): Promise<void> {
     for (const line of thread?.lines ?? []) {
       const body = line.type === 'text' && line.content?.t === 'text' ? line.content.body : null;
       if (line.type !== 'text' || !line.mayBeUnread || !last.includes(body ?? '')) continue;
+      again.add(body ?? '');
       await chatsOf(who.engine).sendAgain({ message: line.message });
       hasPressed = true;
     }
@@ -561,7 +680,10 @@ async function run(seed: number, story: string[]): Promise<void> {
     }
     await world.pass(3 * 3_600);
   }
-  for (const who of both) await holdsRequests(who);
+  for (const who of both) {
+    await holdsRequests(who);
+    await holdsWords(who);
+  }
   office.asked();
   await world.pass(DAY);
   const asked = office.asked(ann.account).length;
@@ -584,12 +706,18 @@ async function run(seed: number, story: string[]): Promise<void> {
     // Both write to each other again.
     expect(theirs).toContain(last[from === ann ? 0 : 1]);
     // Nothing twice, and nothing under a false name.
-    expect(new Set(theirs).size).toBe(theirs.length);
+    const once = theirs.filter((body) => !again.has(body));
+    expect(new Set(once).size).toBe(once.length);
     const known = (body: string): boolean =>
       written.get(from)?.includes(body) === true || maybe.has(body);
     expect(theirs.filter((body) => !known(body))).toEqual([]);
     if (isTrue) {
-      expect((written.get(from) ?? []).filter((body) => !theirs.includes(body))).toEqual([]);
+      const isDue = (body: string): boolean =>
+        !takenBack.has(body) && excused.get(who)?.has(body) !== true;
+      expect(
+        (written.get(from) ?? []).filter((body) => isDue(body) && !theirs.includes(body)),
+      ).toEqual([]);
+      expect(theirs.filter((body) => takenBack.has(body))).toEqual([]);
     }
     // "Sent" says that the other one can open it. Else a line of theirs, or the text itself, says so.
     const thread = await chatsOf(from.engine).thread({
@@ -604,7 +732,7 @@ async function run(seed: number, story: string[]): Promise<void> {
     );
     const said = sent.map(({ body }) => body);
     const silent = said.filter((body, at) => {
-      if (theirs.includes(body)) return false;
+      if (theirs.includes(body) || excused.get(who)?.has(body) === true) return false;
       // Where the text itself stands, or between the same neighbours: one that went again has others.
       const place = sent[at]?.place;
       if (lines.some((line) => WARNS.includes(line.type) && line.place === place)) return false;

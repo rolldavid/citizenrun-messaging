@@ -235,6 +235,22 @@ describe('a conversation that was deleted', () => {
     await hours(2, ann, ben);
     expect(await read(ann, ben)).not.toContain('me: my secret plan');
   });
+  it('takes the text along with which another chat was to begin', async () => {
+    const { ann, ben, chat } = await pair();
+    const kept = world.office.chats.get(chat);
+    lose();
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'POST /protected-chats' ? 'unanswered' : null;
+    await ann.write(chat, 'my secret plan');
+    await chatsOf(ann.engine).deleteChat({ chat });
+    await world.settled();
+    lose();
+    if (kept !== undefined) world.office.chats.set(chat, kept);
+    world.office.fault = () => null;
+    await hours(3, ann, ben);
+    expect(await read(ann, ben)).toEqual([]);
+    expect(await read(ben, ann)).not.toContain('other: my secret plan');
+  });
   it('is no request because of one answer of the server', async () => {
     const { ann, ben, chat } = await pair();
     await chatsOf(ann.engine).deleteChat({ chat });
