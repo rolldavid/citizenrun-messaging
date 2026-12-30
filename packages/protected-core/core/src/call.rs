@@ -35,6 +35,29 @@ struct OfAccount {
     now: u64,
 }
 #[derive(Deserialize)]
+struct Scan {
+    account: Uid,
+    code: String,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct ReadCode {
+    text: String,
+    offer: Raw,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct Approve {
+    request: Uid,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct Finish {
+    entries: Vec<Raw>,
+    answer: Raw,
+    join: JoinInput,
+}
+#[derive(Deserialize)]
 struct OfDevice {
     device: Uid,
     now: u64,
@@ -155,6 +178,28 @@ impl Core {
                 let of: OfAccount = read(input)?;
                 Ok(json!({ "value": answer(self.contact(&of.account.0, of.now))? }))
             }
+            "link.show" => answer(self.link_show(read::<Now>(input)?.now)?),
+            "link.read" => {
+                let code: ReadCode = read(input)?;
+                Ok(
+                    json!({ "value": answer(self.link_read(&code.text, &code.offer.0, code.now)?)? }),
+                )
+            }
+            "link.approve" => {
+                let approve: Approve = read(input)?;
+                let approval = self.link_approve(&approve.request.0, approve.now)?;
+                Ok(json!({
+                    "entry": answer(Raw(approval.entry.entry))?,
+                    "answer": answer(Raw(approval.answer))?,
+                    "ownChange": answer(approval.own_change)?,
+                }))
+            }
+            "link.finish" => {
+                let finish: Finish = read(input)?;
+                let (list, own) =
+                    self.link_finish(&finish.entries, &finish.answer.0, finish.join)?;
+                Ok(json!({ "list": answer(list)?, "own": answer(own)? }))
+            }
             "packages.make" => {
                 let make: Make = read(input)?;
                 let made = self.packages(make.count, make.with_last_resort, make.now)?;
@@ -237,6 +282,18 @@ impl Core {
                 self.chat_forget(&read::<ChatOnly>(input)?.chat.0)?;
                 Ok(Value::Object(Map::new()))
             }
+            "numbers.make" => {
+                let of: OfAccount = read(input)?;
+                Ok(json!({ "value": answer(self.number(&of.account.0, of.now)?)? }))
+            }
+            "numbers.scan" => {
+                let scan: Scan = read(input)?;
+                compared(self.compare(&scan.account.0, Some(&scan.code), scan.now)?)
+            }
+            "numbers.confirm" => {
+                let of: OfAccount = read(input)?;
+                compared(self.compare(&of.account.0, None, of.now)?)
+            }
             "log.lookup" => {
                 let of: OfLog = read(input)?;
                 Ok(json!({ "value": answer(self.log_lookup(&of.name, &of.proof)?)? }))
@@ -271,6 +328,9 @@ impl Core {
 
 fn signed_entry(signed: crate::core::SignedEntry) -> Result<Value> {
     Ok(json!({ "entry": answer(Raw(signed.entry))?, "view": answer(signed.view)? }))
+}
+fn compared((matches, contact): (bool, crate::core::ContactView)) -> Result<Value> {
+    Ok(json!({ "matches": matches, "contact": answer(contact)? }))
 }
 fn moved(status: crate::chats::ChatBrief) -> Result<Value> {
     Ok(json!({ "status": answer(status)? }))

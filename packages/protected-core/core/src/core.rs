@@ -158,6 +158,7 @@ pub struct Core {
     pub(crate) packages_saved: Saved,
     pub(crate) log: Option<Box<dyn KeyLog>>,
     pub(crate) writes: BTreeMap<String, Option<Vec<u8>>>,
+    pub(crate) requests: crate::link::Requests,
     fresh: bool,
 }
 
@@ -228,6 +229,7 @@ impl Core {
                 handle_seen: None,
                 learned_at: None,
                 log_split: false,
+                link: None,
             },
         };
         let own = if device.entries.is_empty() {
@@ -252,6 +254,7 @@ impl Core {
             packages_saved,
             log,
             writes: BTreeMap::new(),
+            requests: Default::default(),
             fresh,
         })
     }
@@ -301,6 +304,11 @@ impl Core {
         let sealed = self.sealer.seal(&self.crypto, "device", &plain)?;
         self.writes.insert("device".to_owned(), Some(sealed));
         Ok(())
+    }
+    pub(crate) fn remember_compared(&mut self, account: &Id, compared: Compared) -> Result<()> {
+        let contact = self.known.contacts.get_mut(account);
+        contact.ok_or(Error::UnknownChat)?.record.compared = Some(compared);
+        self.save_contact(account)
     }
     fn save_contact(&mut self, account: &Id) -> Result<()> {
         let Some(contact) = self.known.contacts.get(account) else {
@@ -405,7 +413,13 @@ impl Core {
             first_seen: Some(record.first_seen),
             compared: record.compared.map(|c| ComparedView {
                 at: c.at,
-                still_true: !record.fraud && c.identity.0 == contact.list.identity,
+                still_true: !record.fraud
+                    && c.identity.0 == contact.list.identity
+                    && self
+                        .known
+                        .own
+                        .as_ref()
+                        .is_some_and(|l| l.identity == c.own.0),
             }),
         }
     }

@@ -105,3 +105,12 @@ jobs:
           MESSAGING_TEST_SERVER: postgresql://postgres@localhost:5432/postgres
       - name: Write from one browser worker to another
         run: BROWSER="$(command -v google-chrome)" node web/test/run.mjs
+      # Both built modules, so that nobody has to build them to try them.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: protected-core-${{ github.sha }}
+          path: |
+            packages/protected-core/web/dist
+            packages/protected-core/check/dist
+          if-no-files-found: error
+          retention-days: 14

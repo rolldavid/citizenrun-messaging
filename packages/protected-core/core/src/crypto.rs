@@ -5,7 +5,7 @@ use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::signatures::Signer;
-use openmls_traits::types::{AeadType, HashType};
+use openmls_traits::types::{AeadType, HashType, HpkeCiphertext, HpkeKeyPair};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
@@ -16,6 +16,12 @@ const AEAD: AeadType = AeadType::Aes256Gcm;
 const LABEL: &str = "ProtectedChat v1 ";
 
 pub type Key = Zeroizing<[u8; 32]>;
+
+/// What HPKE gives: the output of its key agreement and the sealed bytes.
+pub struct Sealed {
+    pub kem: Vec<u8>,
+    pub sealed: Vec<u8>,
+}
 
 #[derive(Default)]
 pub struct Crypto(pub OpenMlsRustCrypto);
@@ -40,6 +46,11 @@ impl Crypto {
             .hash(HashType::Sha2_384, bytes)
             .map_err(|_| Error::Internal)?;
         hash.try_into().map_err(|_| Error::Internal)
+    }
+
+    pub fn hash_512(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let hash = self.0.crypto().hash(HashType::Sha2_512, bytes);
+        hash.map_err(|_| Error::Internal)
     }
 
     /// HKDF of RFC 5869 with SHA-384.
@@ -78,6 +89,73 @@ impl Crypto {
             .crypto()
             .aead_decrypt(AEAD, key.as_slice(), sealed, nonce, aad);
         plain.ok().map(Zeroizing::new)
+    }
+
+    /// Keys for one answer, out of fresh random bytes.
+    pub fn new_hpke_keys(&self) -> Result<HpkeKeyPair> {
+        let seed = Zeroizing::new(self.random::<48>()?);
+        let crypto = self.0.crypto();
+        crypto
+            .derive_hpke_keypair(SUITE.hpke_config(), seed.as_slice())
+            .map_err(|_| Error::Internal)
+    }
+
+    /// One call of HPKE in the mode with a pre-shared key: only the holder of `key` can open it, and
+    /// only somebody who knows `secret` can have made it.
+    pub fn hpke_seal_psk(
+        &self,
+        key: &[u8],
+        label: &str,
+        aad: &[u8],
+        plain: &[u8],
+        secret: &Key,
+        secret_id: &[u8],
+    ) -> Result<Sealed> {
+        let info = format!("{LABEL}{label}");
+        let crypto = self.0.crypto();
+        let sealed = crypto
+            .hpke_seal_psk(
+                SUITE.hpke_config(),
+                key,
+                info.as_bytes(),
+                aad,
+                plain,
+                secret.as_slice(),
+                secret_id,
+            )
+            .map_err(|_| Error::Internal)?;
+        Ok(Sealed {
+            kem: sealed.kem_output.as_slice().to_vec(),
+            sealed: sealed.ciphertext.as_slice().to_vec(),
+        })
+    }
+
+    pub fn hpke_open_psk(
+        &self,
+        private: &[u8],
+        label: &str,
+        aad: &[u8],
+        sealed: &Sealed,
+        secret: &Key,
+        secret_id: &[u8],
+    ) -> Option<Vec<u8>> {
+        let info = format!("{LABEL}{label}");
+        let sealed = HpkeCiphertext {
+            kem_output: sealed.kem.clone().into(),
+            ciphertext: sealed.sealed.clone().into(),
+        };
+        let crypto = self.0.crypto();
+        crypto
+            .hpke_open_psk(
+                SUITE.hpke_config(),
+                &sealed,
+                private,
+                info.as_bytes(),
+                aad,
+                secret.as_slice(),
+                secret_id,
+            )
+            .ok()
     }
 
     pub fn new_keys(&self) -> Result<SignatureKeyPair> {

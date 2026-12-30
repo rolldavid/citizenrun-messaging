@@ -63,6 +63,8 @@ pub struct DeviceRecord {
     pub keys: Keys,
     /// Fresh keys for `replace`, or of a new identity, until the server has taken the entry.
     pub next: Option<(Uid, Keys)>,
+    /// The code this device shows while it waits to be taken in.
+    pub link: Option<crate::link::Shown>,
     pub entries: Vec<Raw>,
     pub states: Vec<LogState>,
     pub unsettled: Vec<LogState>,
@@ -86,6 +88,8 @@ pub struct ContactRecord {
 pub struct Compared {
     pub at: u64,
     pub identity: Hex<48>,
+    /// The number is made of both identities: a new one of this account ends it as well.
+    pub own: Hex<48>,
 }
 
 /// Seals the records of one device. Without the key they are waste.
