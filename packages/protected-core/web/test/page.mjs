@@ -195,6 +195,38 @@ async function story() {
     (await codeOf(() => openFile(ben.core, arrived.files[0], pieces))) === 'file_damaged',
   );
 
+  // Every device of Ann's is lost but for what her passkey opens.
+  const secret = {
+    type: 'prf',
+    credential: 'YQ',
+    output: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const setup = await timed('recovery', () => ann.keep(ann.core.recovery.create(secret, now)));
+  await ann.keep(ann.core.lists.accepted(setup.entry));
+  const { opens } = await ann.keep(ann.core.recovery.check(secret, setup.sealed));
+  check('the passkey opens the recovery key', opens);
+  check('recovery is ready', (await ann.core.recovery.state(now)) === 'ready');
+  const lines = [{ a: 'text', line: { body: 'Grüße 🌍', odd: { $b: 'AA' } } }];
+  const piece = await ann.keep(ann.core.recovery.add(lines, 1, now));
+  const restoredPhone = new Phone();
+  restoredPhone.account = ann.account;
+  await restoredPhone.open();
+  await restoredPhone.keep(restoredPhone.core.begin(now));
+  const given = { entries: [ann.entry, setup.entry], sealed: setup.sealed };
+  await timed('restore', () =>
+    restoredPhone.keep(restoredPhone.core.recovery.restore(secret, given, now)),
+  );
+  const { lines: restored } = await restoredPhone.keep(
+    restoredPhone.core.recovery.read(piece.bytes),
+  );
+  check(
+    'the archive comes back as it was written',
+    JSON.stringify(restored) === JSON.stringify(lines),
+  );
+  await restoredPhone.keep(restoredPhone.core.recovery.done());
+  check('the new device is active', (await restoredPhone.core.begin(now)).state === 'active');
+  await restoredPhone.core.close();
+
   const altered = { ...(await ann.write('altered')) };
   altered.envelope = altered.envelope.with(-1, altered.envelope.at(-1) ^ 1);
   check('an altered envelope is not read', (await ben.read(altered, 6)).type === 'unreadable');

@@ -122,6 +122,8 @@ fn a_new_device_comes_back_and_reads_every_piece() {
         again
     );
     assert!(entry == again);
+    new.list_accepted(&again, NOW).unwrap();
+    assert_eq!(new.state(), DeviceState::Waiting);
     // The old device, if there is one after all, sees the new one on the list.
     ann.list_accepted(&again, NOW).unwrap();
 

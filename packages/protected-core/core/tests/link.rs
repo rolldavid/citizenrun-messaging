@@ -7,9 +7,10 @@ use protected_core::binding::{Kind, Role};
 use protected_core::chats::*;
 use protected_core::core::{Core, Record};
 use protected_core::error::Error;
-use protected_core::json::{Raw, Uid};
+use protected_core::json::{base64, Raw, Uid};
 use protected_core::link::{LinkApproval, LinkCode};
 use protected_core::lists::Class;
+use protected_core::recovery::{PasskeySecret, RecoveryState};
 use protected_core::state::DeviceState;
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -141,6 +142,7 @@ fn a_device_comes_in_by_its_code_and_reads_the_own_group() {
     let (item, _) = new.chat_open(text, now()).unwrap();
     assert!(matches!(item, Item::Text { .. }), "{item:?}");
     assert_eq!(new.state(), DeviceState::Active);
+    both_write_to_the_archive(&mut old, &mut new);
     // A code is used once.
     assert_eq!(
         new.link_finish(&entries, &approval.answer, join_of(&approval))
@@ -148,6 +150,32 @@ fn a_device_comes_in_by_its_code_and_reads_the_own_group() {
         Error::LinkMismatch
     );
     assert!(old.link_approve(&code.request.0, now()).is_err());
+}
+
+/// One device sets the recovery up and tells the other what the archive is written to.
+fn both_write_to_the_archive(old: &mut Core, new: &mut Core) {
+    let secret = PasskeySecret::Prf {
+        credential: "YQ".into(),
+        output: Raw(vec![3; 32]),
+    };
+    let setup = old.recovery_create(&secret, now()).unwrap();
+    old.list_accepted(&setup.entry, now()).unwrap();
+    assert!(old.recovery_check(&secret, &setup.sealed).unwrap());
+    new.list_accepted(&setup.entry, now()).unwrap();
+    let state = |core: &Core| core.recovery_state(now()).unwrap();
+    assert_eq!(state(new), RecoveryState::UnavailableHere);
+    let said = json!({
+        "t": "own_archive", "key": base64(&setup.key), "credential": setup.credential,
+    });
+    let sealed = seal(old, 3, said).unwrap();
+    let text = envelope(4, EnvelopeKind::Text, Some(sealed.message), sealed.envelope);
+    new.chat_open(text, now()).unwrap();
+    assert_eq!(
+        (state(old), state(new)),
+        (RecoveryState::Ready, RecoveryState::Ready)
+    );
+    old.recovery_add("[]", 1, now()).unwrap();
+    new.recovery_add("[]", 2, now()).unwrap();
 }
 
 #[test]

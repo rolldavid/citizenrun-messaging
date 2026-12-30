@@ -1,6 +1,7 @@
 import { fromBase64Url, toBase64Url } from '../client/bytes.ts';
 import { PROTECTED_ERRORS, ProtectedError } from '../types.ts';
 import type {
+  ArchiveLine,
   Envelope,
   Moved,
   OpenCore,
@@ -71,7 +72,6 @@ export function openBy(connect: () => CoreDoor): OpenCore {
     };
     const value = async <T>(name: string, input: object = {}): Promise<T> =>
       (await ask<{ value: T }>(name, input)).value;
-    const notYet = <T>(): Promise<T> => Promise.reject(new ProtectedError('internal'));
 
     const piecesOf = (stream: number) => ({
       piece: (piece: Uint8Array) => value<Uint8Array>('files.piece', { stream, piece }),
@@ -161,14 +161,21 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         },
       },
       recovery: {
-        state: notYet,
-        create: notYet,
-        check: notYet,
-        add: notYet,
-        restore: notYet,
-        read: notYet,
-        done: notYet,
-        remove: notYet,
+        state: (now) => value('recovery.state', { now }),
+        create: (secret, now) => ask('recovery.create', { secret, now }),
+        check: (secret, sealed) => ask('recovery.check', { secret, sealed }),
+        // As one text each way, so that nothing in the lines is read as a form of ours.
+        add: (lines, number, now) =>
+          ask('recovery.add', { lines: JSON.stringify(lines), number, now }),
+        restore: (secret, given, now) => ask('recovery.restore', { secret, ...given, now }),
+        async read(bytes) {
+          const { lines, ...moved } = await ask<Moved & { lines: string }>('recovery.read', {
+            bytes,
+          });
+          return { ...moved, lines: JSON.parse(lines) as ArchiveLine[] };
+        },
+        done: () => ask('recovery.done'),
+        remove: (now) => ask('recovery.remove', { now }),
       },
       log: {
         lookup: (name, proof) => ask('log.lookup', { name, proof }),

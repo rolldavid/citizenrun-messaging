@@ -574,6 +574,10 @@ impl Core {
     }
 
     pub fn list_accepted(&mut self, entry: &[u8], now: u64) -> Result<ListView> {
+        // Said twice, as after an answer that was lost.
+        if self.device.next.is_none() && self.device.entries.last().is_some_and(|e| e.0 == entry) {
+            return self.own_list(now).ok_or(Error::Internal);
+        }
         let (claim, first) = lists::claims(entry)?;
         let list = if first {
             List::begin(&self.crypto, self.known.account, entry)?
