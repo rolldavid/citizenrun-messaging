@@ -2052,6 +2052,7 @@ dependencies = [
 name = "protected-core-phone"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "jni",
  "protected-core",
  "serde",
