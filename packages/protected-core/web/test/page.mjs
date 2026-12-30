@@ -63,16 +63,33 @@ class Phone {
     const input = { account, entries: [entry], proof: null, handle: null, now };
     return this.keep(this.core.lists.learn(input));
   }
-  write(body) {
+  write(body, notes = [], files = []) {
     const message = crypto.randomUUID();
-    const content = { t: 'text', body, files: [] };
-    const input = { chat: CHAT, message, time: now, replyTo: null, content, files: [] };
+    const content = { t: 'text', body, files: notes };
+    const input = { chat: CHAT, message, time: now, replyTo: null, content, files };
     return this.keep(this.core.chats.seal(input));
   }
   async read({ message, period, envelope }, place) {
     const one = { chat: CHAT, period, place, kind: 'text', message, bytes: envelope };
     return (await this.keep(this.core.chats.open(one, now))).item;
   }
+}
+
+const PIECE = 65_536;
+async function sealFile(core, plain) {
+  const sealer = await core.files.seal(plain.length);
+  const pieces = [];
+  for (let at = 0; at < plain.length; at += PIECE) {
+    pieces.push(await sealer.piece(plain.slice(at, at + PIECE)));
+  }
+  return { pieces, ...(await sealer.finish()) };
+}
+async function openFile(core, handle, pieces) {
+  const opener = await core.files.open(handle);
+  const plain = new Uint8Array(opener.plainBytes);
+  for (const [i, piece] of pieces.entries()) plain.set(await opener.piece(piece), i * PIECE);
+  await opener.finish();
+  return plain;
 }
 
 async function story() {
@@ -153,9 +170,34 @@ async function story() {
   const scanned = await ben.keep(ben.core.numbers.scan(ann.account, anns.code, now));
   check('a scanned code matches', scanned.matches && scanned.contact.compared.stillTrue);
 
+  const plain = new Uint8Array(4 * 1024 * 1024).map((_, i) => i % 251);
+  const { pieces, handle } = await timed('seal a file of 4 MB', () => sealFile(ann.core, plain));
+  const note = {
+    kind: 'file',
+    file: 0,
+    thumb: null,
+    name: 'a list.txt',
+    contentType: 'text/plain',
+  };
+  const size = { bytes: plain.length, width: null, height: null, durationMs: null };
+  const withFile = await ann.write(null, [{ ...note, ...size }], [handle]);
+  const arrived = await ben.read(withFile, 5);
+  const back = await timed('open a file of 4 MB', () =>
+    openFile(ben.core, arrived.files[0], pieces),
+  );
+  check(
+    'a file comes back whole',
+    plain.length === back.length && plain.every((b, i) => b === back[i]),
+  );
+  pieces[1] = pieces[1].with(0, pieces[1][0] ^ 1);
+  check(
+    'an altered file is not opened',
+    (await codeOf(() => openFile(ben.core, arrived.files[0], pieces))) === 'file_damaged',
+  );
+
   const altered = { ...(await ann.write('altered')) };
   altered.envelope = altered.envelope.with(-1, altered.envelope.at(-1) ^ 1);
-  check('an altered envelope is not read', (await ben.read(altered, 5)).type === 'unreadable');
+  check('an altered envelope is not read', (await ben.read(altered, 6)).type === 'unreadable');
 
   check('the key in the browser is not given out', await isWrapped(ben.account));
   await ben.core.erase();

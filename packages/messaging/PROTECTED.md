@@ -2,7 +2,7 @@
 
 Private messages and groups that only the devices of the people in them can read. This page is the interface between four parts: the **core** (all cryptography), the **client** (order, sending, storage), the **server** and the **screens**. The exact shapes are in [`src/protected/types.ts`](src/protected/types.ts); where the two differ, the types count and this page has a mistake.
 
-The interface stands. The core behind it is being built. **Two people can write to each other with it today.** A second device comes in by its code. Groups are in it and tested with four people, not with many. Files, the archive and the log are missing, and calls for them fail. Nothing here has been examined by anybody outside, and no screen may say so.
+The interface stands. The core behind it is being built. **Two people can write to each other with it today.** A second device comes in by its code. Groups are in it and tested with four people, not with many. Files are in it. Recovery with a passkey and the log are missing, and calls for them fail. Nothing here has been examined by anybody outside, and no screen may say so.
 
 Contents: 1 What it does and does not · 2 Building blocks · 3 Byte formats · 4 Rules of the core · 5 Order of calls · 6 States and errors · 7 Server · 8 Sizes · 9 The core of tests · 10 Every cryptographic step
 
