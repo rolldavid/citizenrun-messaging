@@ -204,7 +204,7 @@ export class Device {
         onUnforeseen: (error) => world.unforeseen.push(error),
         deviceName: this.name,
       },
-      { account, deviceClass: 'ios', keep: 'trusted', onNews: (news) => this.news.push(news) },
+      { account, deviceClass: 'ios', onNews: (news) => this.news.push(news) },
     );
     this.#engine = engine;
     return engine;

@@ -74,7 +74,7 @@ function codeOf(error: { readonly name: string } | null): StoreErrorCode {
   }
 }
 
-function settled<T>(request: IdbRequest<T>): Promise<T> {
+export function settled<T>(request: IdbRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => {
       resolve(request.result);
@@ -96,6 +96,15 @@ function rowOf(value: unknown): StoreRow {
  * very site can use it.
  */
 export async function indexedDbStore(host: IdbHost, name: string): Promise<DeviceStore> {
+  const { rows, keyOf } = await openRows(host, name);
+  return sealedStore(rows, webSealer(host.crypto, await keyOf()));
+}
+
+/** The rows as they lie there, and the key that was made beside them. */
+export async function openRows(
+  host: IdbHost,
+  name: string,
+): Promise<{ rows: DeviceStore; keyOf: () => Promise<WebKey> }> {
   const opening = host.factory.open(name, STORE_VERSION);
   opening.onupgradeneeded = () => {
     for (const table of TABLES) {
@@ -203,5 +212,5 @@ export async function indexedDbStore(host: IdbHost, name: string): Promise<Devic
       return Promise.resolve();
     },
   };
-  return sealedStore(rows, webSealer(host.crypto, await keyOf()));
+  return { rows, keyOf };
 }

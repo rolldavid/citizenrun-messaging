@@ -10,8 +10,8 @@
 export interface Locks {
   request(
     name: string,
-    options: { signal: AbortSignal },
-    held: () => Promise<void>,
+    options: { signal: AbortSignal } | { ifAvailable: true },
+    held: (lock: unknown) => Promise<void>,
   ): Promise<unknown>;
 }
 /** Fits a browser's `BroadcastChannel`: what is posted reaches every other page, and not this one. */
@@ -57,8 +57,10 @@ type Message =
   | { is: 'answer'; id: string; answer: unknown }
   | { is: 'failure'; id: string; code: string; detail: unknown }
   | { is: 'news'; news: unknown }
-  /** A page runs the engine from now on: whatever is unanswered is asked again. */
-  | { is: 'here' }
+  /** A new page, which wants what all of them share. */
+  | { is: 'hello' }
+  /** A page runs the engine: whatever is unanswered is asked again. */
+  | { is: 'here'; shared: unknown }
   /** The engine could not be opened. */
   | { is: 'not_here'; code: string };
 
@@ -76,8 +78,10 @@ export function oneOfMany(input: {
   /** Called in the page that holds the lock, once; `tell` reaches every page, this one too. */
   open: (tell: (news: unknown) => void) => Promise<Engine>;
   onNews: (news: unknown) => void;
+  /** What every page has to have, so that any of them can run the engine after the one that does. */
+  shared?: { give: () => unknown; take: (given: unknown) => void };
 }): OneOfMany {
-  const { host, name, open, onNews } = input;
+  const { host, name, open, onNews, shared } = input;
   const channel = host.openChannel?.(name) ?? null;
   const unanswered = new Map<string, Asked>();
   // Questions of other pages that are being answered: one that is asked again is not begun again.
@@ -89,6 +93,9 @@ export function oneOfMany(input: {
 
   const post = (message: Message): void => {
     if (!isClosed) channel?.postMessage(message);
+  };
+  const sayHere = (): void => {
+    post({ is: 'here', shared: shared?.give() ?? null });
   };
   const failureOf = (error: unknown): { code: string; detail: unknown } =>
     // The words of anything unforeseen stay here: they may hold what was asked.
@@ -159,7 +166,11 @@ export function oneOfMany(input: {
       case 'news':
         onNews(message.news);
         return;
+      case 'hello':
+        if (engine !== null) sayHere();
+        return;
       case 'here':
+        shared?.take(message.shared);
         for (const [id, asked] of unanswered) {
           post({ is: 'ask', id, name: asked.name, input: asked.input });
         }
@@ -172,6 +183,7 @@ export function oneOfMany(input: {
     channel.onmessage = ({ data }: { data: Message }) => {
       onMessage(data);
     };
+    if (shared !== undefined) post({ is: 'hello' });
   }
 
   const tell = (news: unknown): void => {
@@ -201,7 +213,7 @@ export function oneOfMany(input: {
     }
     engine = opened;
     for (const id of [...unanswered.keys()]) answerHere(id, opened);
-    post({ is: 'here' });
+    sayHere();
     await released;
     engine = null;
     await opened.close();
@@ -242,9 +254,11 @@ export function oneOfMany(input: {
 export function processLocks(): Locks {
   const last = new Map<string, Promise<void>>();
   return {
-    async request(name, { signal }, held) {
+    async request(name, options, held) {
+      const isOver = (): boolean => 'signal' in options && options.signal.aborted;
+      if ('ifAvailable' in options && last.has(name)) return held(null);
       const before = last.get(name) ?? Promise.resolve();
-      const mine = before.then(() => (signal.aborted ? undefined : held()));
+      const mine = before.then(() => (isOver() ? undefined : held({ name })));
       const ended = mine.catch(() => undefined);
       last.set(name, ended);
       await mine;

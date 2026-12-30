@@ -140,6 +140,12 @@ Every call that returns `writes` is followed by **one transaction** that stores 
 - **Policy:** the page needs `worker-src 'self'` and nothing for WebAssembly. The four files are served with a policy of their own, which counts for the worker: `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'`. Types: `text/javascript` and `application/wasm`.
 - **Size:** 1.9 MB, 0.7 MB on the way with gzip.
 - When the worker cannot be loaded or ends by itself, every call fails with `internal`: open again.
+- **A browser the person trusts:** `indexedDbStore(host, name)` with the account in the name.
+- **"Only for now":** `const session = tabSession(host)`; `session.open()` gives the store, and `shared: session` goes to `oneOfMany`. Everything lies in the browser's database and is sealed, the core's records once more, under a random key that stands in the `sessionStorage` of the tab alone. A reload goes on with it. Several tabs work through the first one and hold the key with it, so the session ends when the last of them is closed; the device stays on the person's list until it is removed there. What is left can be opened by nobody and is deleted when private chats are opened the next time, or by `removeEndedSession(host, pages)`, which an application calls at its start.
+  - The names of the rows left behind can be read until then: ids, places and times.
+  - A browser that restores its tabs, after a crash or because the person set it so, restores the session with them.
+  - A script of the same site can read this key; in a trusted browser it could only use it.
+  - Whoever begins a session ends the one another account has left. Where a tab may keep nothing, all is in memory, and a reload ends it (`store.lasts` is false).
 
 ## 6. States and errors
 

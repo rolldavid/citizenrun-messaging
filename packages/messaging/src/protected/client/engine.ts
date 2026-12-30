@@ -112,7 +112,6 @@ export class Engine {
     input: {
       account: Uuid;
       deviceClass: 'ios' | 'android' | 'web';
-      keep: 'trusted' | 'session';
       onNews: (news: EngineNews) => void;
     },
   ): Promise<Engine> {
@@ -120,7 +119,8 @@ export class Engine {
     const core = await host.openCore({
       account: input.account,
       deviceClass: input.deviceClass,
-      keep: input.keep,
+      // Records nobody will read again need no key that is kept.
+      keep: host.store.lasts ? 'trusted' : 'session',
       records: records.map(({ key, bytes }) => ({ key, value: bytes })),
       log: null,
     });

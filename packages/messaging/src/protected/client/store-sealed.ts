@@ -26,11 +26,13 @@ const nameOf = (table: Table, { key, group, order }: Omit<StoreRow, 'bytes'>): s
 
 /**
  * A store whose rows cannot be read where they lie. Their names, groups and orders can: ids, places and
- * times, and nothing of a text. The core's own records pass as they are, for the core has sealed them.
+ * times, and nothing of a text. The core's own records pass as they are, for the core has sealed them;
+ * where its key outlives the rows, `isCoreToo` seals them once more.
  */
-export function sealedStore(store: DeviceStore, sealer: Sealer): DeviceStore {
+export function sealedStore(store: DeviceStore, sealer: Sealer, isCoreToo = false): DeviceStore {
+  const passes = (table: Table): boolean => table === 'core' && !isCoreToo;
   const opened = async (table: Table, rows: readonly StoreRow[]): Promise<StoreRow[]> => {
-    if (table === 'core' || rows.length === 0) return [...rows];
+    if (passes(table) || rows.length === 0) return [...rows];
     let bytes: readonly Uint8Array[];
     try {
       bytes = await sealer.open(
@@ -51,7 +53,7 @@ export function sealedStore(store: DeviceStore, sealer: Sealer): DeviceStore {
     list: async (table, group, part) => opened(table, await store.list(table, group, part)),
     async write(changes) {
       const open = changes.flatMap(({ table, key, row }) =>
-        row === null || table === 'core'
+        row === null || passes(table)
           ? []
           : [{ name: nameOf(table, { key, ...row }), bytes: row.bytes }],
       );
@@ -59,7 +61,7 @@ export function sealedStore(store: DeviceStore, sealer: Sealer): DeviceStore {
       let at = 0;
       await store.write(
         changes.map((change) => {
-          if (change.row === null || change.table === 'core') return change;
+          if (change.row === null || passes(change.table)) return change;
           const bytes = sealed[at++];
           if (bytes === undefined) throw new StoreError('failed');
           return { ...change, row: { ...change.row, bytes } };
