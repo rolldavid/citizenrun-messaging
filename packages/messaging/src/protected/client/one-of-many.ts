@@ -1,0 +1,254 @@
+// One core for an account and a device, however many pages are open. Two cores that both go on from the
+// same stored keys use a key twice. So one page holds the lock and runs the engine, and the others ask
+// it over a channel between the pages. When that page goes, the next one takes the lock, opens the
+// engine from the store, and is asked what is still unanswered.
+//
+// A question may therefore be asked twice. Everything that can be asked for has to stand that: what is
+// sent carries an id made by the one who asks.
+
+/** Fits a browser's `navigator.locks`. */
+export interface Locks {
+  request(
+    name: string,
+    options: { signal: AbortSignal },
+    held: () => Promise<void>,
+  ): Promise<unknown>;
+}
+/** Fits a browser's `BroadcastChannel`: what is posted reaches every other page, and not this one. */
+export interface Channel {
+  postMessage(message: unknown): void;
+  onmessage: unknown;
+  close(): void;
+}
+export type PagesHost = {
+  locks: Locks;
+  /** `null` where there is only one page, as on a phone. */
+  openChannel: ((name: string) => Channel) | null;
+  newId: () => string;
+};
+
+/** What the one that runs answers to the rest. Both ways carry plain data only. */
+export interface Engine {
+  answer(name: string, input: unknown): Promise<unknown>;
+  close(): Promise<void>;
+}
+export interface OneOfMany {
+  /** Asks the engine, here or in another page. */
+  ask(name: string, input: unknown): Promise<unknown>;
+  /** Whether the engine runs here. */
+  isHolder(): boolean;
+  close(): Promise<void>;
+}
+
+/** What an engine throws on purpose: its code and what belongs to it cross over to the page that asked. */
+export class AskedError extends Error {
+  override readonly name = 'AskedError';
+  readonly code: string;
+  readonly detail: unknown;
+  constructor(code: string, detail: unknown = null) {
+    super(code);
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+type Message =
+  | { is: 'ask'; id: string; name: string; input: unknown }
+  | { is: 'answer'; id: string; answer: unknown }
+  | { is: 'failure'; id: string; code: string; detail: unknown }
+  | { is: 'news'; news: unknown }
+  /** A page runs the engine from now on: whatever is unanswered is asked again. */
+  | { is: 'here' }
+  /** The engine could not be opened. */
+  | { is: 'not_here'; code: string };
+
+type Asked = {
+  name: string;
+  input: unknown;
+  resolve: (answer: unknown) => void;
+  reject: (error: AskedError) => void;
+};
+
+export function oneOfMany(input: {
+  host: PagesHost;
+  /** Holds the account and the device. */
+  name: string;
+  /** Called in the page that holds the lock, once; `tell` reaches every page, this one too. */
+  open: (tell: (news: unknown) => void) => Promise<Engine>;
+  onNews: (news: unknown) => void;
+}): OneOfMany {
+  const { host, name, open, onNews } = input;
+  const channel = host.openChannel?.(name) ?? null;
+  const unanswered = new Map<string, Asked>();
+  // Questions of other pages that are being answered: one that is asked again is not begun again.
+  const underway = new Set<string>();
+  const ending = new AbortController();
+  let engine: Engine | null = null;
+  let release: (() => void) | null = null;
+  let isClosed = false;
+
+  const post = (message: Message): void => {
+    if (!isClosed) channel?.postMessage(message);
+  };
+  const failureOf = (error: unknown): { code: string; detail: unknown } =>
+    // The words of anything unforeseen stay here: they may hold what was asked.
+    error instanceof AskedError
+      ? { code: error.code, detail: error.detail }
+      : { code: 'failed', detail: null };
+  const settle = (id: string, how: (asked: Asked) => void): void => {
+    const asked = unanswered.get(id);
+    if (asked === undefined) return;
+    unanswered.delete(id);
+    how(asked);
+  };
+  const answerHere = (id: string, running: Engine): void => {
+    const asked = unanswered.get(id);
+    if (asked === undefined) return;
+    running.answer(asked.name, asked.input).then(
+      (answer) => {
+        settle(id, ({ resolve }) => {
+          resolve(answer);
+        });
+      },
+      (error: unknown) => {
+        settle(id, ({ reject }) => {
+          const { code, detail } = failureOf(error);
+          reject(new AskedError(code, detail));
+        });
+      },
+    );
+  };
+  const refuseAll = (code: string): void => {
+    for (const id of [...unanswered.keys()]) {
+      settle(id, ({ reject }) => {
+        reject(new AskedError(code));
+      });
+    }
+  };
+
+  const onMessage = (message: Message): void => {
+    if (isClosed) return;
+    switch (message.is) {
+      case 'ask': {
+        const { id } = message;
+        if (engine === null || underway.has(id)) return;
+        underway.add(id);
+        engine
+          .answer(message.name, message.input)
+          .then(
+            (answer) => {
+              post({ is: 'answer', id, answer });
+            },
+            (error: unknown) => {
+              post({ is: 'failure', id, ...failureOf(error) });
+            },
+          )
+          .finally(() => underway.delete(id));
+        return;
+      }
+      case 'answer':
+        settle(message.id, ({ resolve }) => {
+          resolve(message.answer);
+        });
+        return;
+      case 'failure':
+        settle(message.id, ({ reject }) => {
+          reject(new AskedError(message.code, message.detail));
+        });
+        return;
+      case 'news':
+        onNews(message.news);
+        return;
+      case 'here':
+        for (const [id, asked] of unanswered) {
+          post({ is: 'ask', id, name: asked.name, input: asked.input });
+        }
+        return;
+      case 'not_here':
+        refuseAll(message.code);
+    }
+  };
+  if (channel !== null) {
+    channel.onmessage = ({ data }: { data: Message }) => {
+      onMessage(data);
+    };
+  }
+
+  const tell = (news: unknown): void => {
+    if (isClosed) return;
+    post({ is: 'news', news });
+    onNews(news);
+  };
+  const hold = async (): Promise<void> => {
+    if (isClosed) return;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let opened: Engine;
+    try {
+      opened = await open(tell);
+    } catch (error) {
+      // The lock is given on: another page may do better, as with a newer version of the application.
+      const { code } = failureOf(error);
+      post({ is: 'not_here', code });
+      refuseAll(code);
+      return;
+    }
+    // Closed while it was opening: it goes before the lock does.
+    if (ending.signal.aborted) {
+      await opened.close();
+      return;
+    }
+    engine = opened;
+    for (const id of [...unanswered.keys()]) answerHere(id, opened);
+    post({ is: 'here' });
+    await released;
+    engine = null;
+    await opened.close();
+  };
+  const held = host.locks.request(name, { signal: ending.signal }, hold).then(
+    () => undefined,
+    () => undefined,
+  );
+
+  return {
+    isHolder: () => engine !== null,
+    ask: (question, about) =>
+      new Promise((resolve, reject) => {
+        if (isClosed || ending.signal.aborted) {
+          reject(new AskedError('closed'));
+          return;
+        }
+        const id = host.newId();
+        unanswered.set(id, { name: question, input: about, resolve, reject });
+        if (engine !== null) answerHere(id, engine);
+        else post({ is: 'ask', id, name: question, input: about });
+      }),
+    async close() {
+      if (!ending.signal.aborted) {
+        ending.abort();
+        refuseAll('closed');
+        release?.();
+      }
+      await held;
+      if (isClosed) return;
+      isClosed = true;
+      channel?.close();
+    },
+  };
+}
+
+/** Locks within one process, for where the system has none: a second engine waits for the first to end. */
+export function processLocks(): Locks {
+  const last = new Map<string, Promise<void>>();
+  return {
+    async request(name, { signal }, held) {
+      const before = last.get(name) ?? Promise.resolve();
+      const mine = before.then(() => (signal.aborted ? undefined : held()));
+      const ended = mine.catch(() => undefined);
+      last.set(name, ended);
+      await mine;
+      if (last.get(name) === ended) last.delete(name);
+    },
+  };
+}

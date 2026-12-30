@@ -1,0 +1,73 @@
+import { PROTECTED_LIMITS } from '../types.ts';
+import type { ProtectedContent, ProtectedFile, Uuid } from '../types.ts';
+
+// What another device wrote is signed by it, and may still be anything: the application of the sender may
+// be another one. Only what is known is taken over, and nothing beside it.
+
+type Fields = Readonly<Record<string, unknown>>;
+const isFields = (value: unknown): value is Fields =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const isCount = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const isText = (value: unknown, most: number): value is string =>
+  typeof value === 'string' && value.length <= most;
+const isId = (value: unknown): value is Uuid =>
+  typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+
+const BODY = PROTECTED_LIMITS.textCharacters;
+const NAME = 255;
+
+function fileOf(value: unknown, handles: number): ProtectedFile | null {
+  if (!isFields(value)) return null;
+  const { kind, file, thumb, name, contentType, bytes, width, height, durationMs } = value;
+  const isPlace = (place: unknown): place is number => isCount(place) && place < handles;
+  if (
+    (kind !== 'photo' && kind !== 'video' && kind !== 'file') ||
+    !isPlace(file) ||
+    !(thumb === null || isPlace(thumb)) ||
+    !(name === null || isText(name, NAME)) ||
+    !isText(contentType, NAME) ||
+    !isCount(bytes) ||
+    !(width === null || isCount(width)) ||
+    !(height === null || isCount(height)) ||
+    !(durationMs === null || isCount(durationMs))
+  ) {
+    return null;
+  }
+  return { kind, file, thumb, name, contentType, bytes, width, height, durationMs };
+}
+
+/** What people write to each other. `null` when it is something else, or not whole. */
+export function readContent(value: unknown, handles: number): ProtectedContent | null {
+  if (!isFields(value)) return null;
+  const { t, body } = value;
+  switch (t) {
+    case 'text': {
+      const { files } = value;
+      if (!(body === null || isText(body, BODY)) || !Array.isArray(files)) return null;
+      const read = files.map((file) => fileOf(file, handles));
+      const known = read.filter((file) => file !== null);
+      if (known.length !== read.length || known.length > PROTECTED_LIMITS.filesPerText) return null;
+      return body === null && known.length === 0 ? null : { t, body, files: known };
+    }
+    case 'shared': {
+      const { kind, id } = value;
+      if (!(body === null || isText(body, BODY)) || !isId(id)) return null;
+      return kind === 'office' || kind === 'person' ? { t, body, kind, id } : null;
+    }
+    case 'help':
+      return isText(body, BODY) ? { t, body } : null;
+    case 'remove': {
+      const { message } = value;
+      return isId(message) ? { t, message } : null;
+    }
+    case 'group_name': {
+      const { name } = value;
+      return isText(name, NAME) && name.trim() !== '' ? { t, name } : null;
+    }
+    case 'leave':
+      return { t };
+    default:
+      return null;
+  }
+}

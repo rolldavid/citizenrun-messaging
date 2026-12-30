@@ -73,7 +73,10 @@ export type Keeps = {
   holdOnRoom: (room: SQL) => SQL;
   /** SQL: a report in the conversation of a message between two people needs the message. */
   reportOnDirect: (message: SQL) => SQL;
-  /** SQL: a message between two people is kept for a court. */
+  /**
+   * SQL: a message between two people is kept for a court, from the time that is asked for: also while
+   * no copy is made yet. Who asks for it holds the row of the conversation first.
+   */
   holdOnDirect: (message: SQL) => SQL;
 };
 

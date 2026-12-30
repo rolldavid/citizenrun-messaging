@@ -1,4 +1,5 @@
 import type { ConversationState, StartMode } from '../schemas/messages.ts';
+import type { Refusal } from './host.ts';
 import { GROUP_NAME_MAX } from '../rooms/limits.ts';
 
 // The rules of a new chat: whom one can choose, where a choice leads, and the name of a group.
@@ -100,11 +101,10 @@ export function nameErrorOf(raw: string): GroupNameError | null {
   return Array.from(name).length > GROUP_NAME_MAX ? 'too_long' : null;
 }
 
-/** An answer that refuses a request: its code, and what was wrong with each field. */
-export type Refusal = { code: string; fields: Readonly<Record<string, string | undefined>> };
+type Refused = Pick<Refusal, 'code' | 'fields'>;
 
 /** What the server had against the name; null where it was something else. */
-export function refusedName(refusal: Refusal | null): GroupNameError | null {
+export function refusedName(refusal: Refused | null): GroupNameError | null {
   const code = refusal?.fields['name'];
   if (code === undefined || code === 'required' || code === 'too_long') return code ?? null;
   // A link is the one thing a name may not hold that has no code of its own.
@@ -112,7 +112,7 @@ export function refusedName(refusal: Refusal | null): GroupNameError | null {
 }
 
 /** The people an invitation may not reach. The server names them by their place in the request. */
-export function refusedPeople(refusal: Refusal | null, inviteeIds: readonly string[]): string[] {
+export function refusedPeople(refusal: Refused | null, inviteeIds: readonly string[]): string[] {
   if (refusal?.code !== 'invite_not_allowed') return [];
   return Object.keys(refusal.fields).flatMap((field) => {
     const id = inviteeIds[Number(/^inviteeIds\.(\d+)$/.exec(field)?.[1])];

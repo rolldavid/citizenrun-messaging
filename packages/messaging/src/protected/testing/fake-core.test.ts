@@ -372,6 +372,32 @@ describe('the core of tests', () => {
     expect((await ann.core.chats.started(chat, NOW)).status.state).toBe('active');
   });
 
+  it('names the numbers of refused texts, and counts only what is really missing', async () => {
+    const { ann, ben, server } = await pair();
+    const seal = (message: Uuid) =>
+      ann.core.chats.seal({
+        chat: CHAT,
+        message,
+        time: NOW,
+        replyTo: null,
+        content: say(message),
+        files: [],
+      });
+    const ids = [1, 2, 3, 4].map((at) => `00000000-0000-4000-8000-0000000001${String(at)}0`);
+    const [first = '', refused = '', lost = '', last = ''] = ids;
+    server.add(CHAT, 'text', (await seal(first)).envelope, first);
+    await seal(refused);
+    await ann.core.chats.unsent(CHAT, refused);
+    await ann.core.chats.unsent(CHAT, refused);
+    const again = await seal(refused);
+    server.add(CHAT, 'text', again.envelope, refused);
+    expect(await ben.read(CHAT)).toMatchObject([{ missingBefore: 0 }, { missingBefore: 0 }]);
+    // An answer that was lost is not a no.
+    await seal(lost);
+    server.add(CHAT, 'text', (await seal(last)).envelope, last);
+    expect(await ben.read(CHAT)).toMatchObject([{ missingBefore: 1 }]);
+  });
+
   it('a device that lost a change is taken in again and goes on counting', async () => {
     const { ann, ben, server } = await pair();
     await ben.core.chats.acceptRequest(CHAT, NOW);

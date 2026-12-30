@@ -2,7 +2,9 @@ import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { describe, expect, it } from 'vitest';
 import * as client from './client/index.ts';
+import * as hooks from './client/react/index.ts';
 import * as messages from './messages/index.ts';
+import * as protectedClient from './protected/client/index.ts';
 import * as protectedChats from './protected/index.ts';
 import * as rooms from './rooms/index.ts';
 import * as schemas from './schemas/index.ts';
@@ -46,6 +48,24 @@ describe('the entries', () => {
     expect(files.filter((name) => /^\.\/(schemas|server)\//.test(name))).toEqual([]);
   });
 
+  it('only the hooks load the libraries of an app, and nothing of a server', () => {
+    const libraries = ['@tanstack/react-query', 'react'];
+    const files = [...loaded('./client/react/index.ts')];
+    expect(files.filter((name) => !name.startsWith('.')).sort()).toEqual(libraries);
+    expect(files.filter((name) => /^\.\/(schemas|server)\//.test(name))).toEqual([]);
+    const { exports } = JSON.parse(
+      readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ) as { exports: Record<string, { default: string }> };
+    const others = Object.entries(exports).filter(([entry]) => entry !== './client/react');
+    expect(others.length).toBeGreaterThan(9);
+    for (const [entry, { default: file }] of others) {
+      const source = file.replace(/^\.\/dist\//, './').replace(/\.js$/, '.ts');
+      for (const library of libraries) {
+        expect(loaded(source), `${entry} loads ${library}`).not.toContain(library);
+      }
+    }
+  });
+
   it('the shape an account answer holds loads nothing else of messaging', () => {
     expect([...loaded('./schemas/dm-policy.ts')]).toEqual(['./schemas/dm-policy.ts', 'zod']);
   });
@@ -82,18 +102,27 @@ describe('the entries', () => {
     }
   });
 
+  it('the engine of protected chats loads no library and nothing of a server', () => {
+    const files = [...loaded('./protected/client/index.ts')];
+    expect(files).toContain('./protected/client/engine.ts');
+    expect(files.filter((name) => !name.startsWith('./protected/'))).toEqual([]);
+  });
+
   it('no name means two things', () => {
-    const names = [
+    const all = [
       client,
+      hooks,
       messages,
       protectedChats,
+      protectedClient,
       rooms,
       schemas,
       server,
       rules,
       ids,
       store,
-    ].flatMap((entry) => Object.keys(entry));
+    ];
+    const names = all.flatMap((entry) => Object.keys(entry));
     expect(names.filter((name, at) => names.indexOf(name) !== at)).toEqual([]);
   });
 

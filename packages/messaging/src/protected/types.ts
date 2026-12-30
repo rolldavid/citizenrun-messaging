@@ -885,6 +885,12 @@ export interface ProtectedCore {
     absent(chat: Uuid, devices: readonly DeviceRef[], now: UnixSeconds): Promise<Joined>;
     /** The server took another change first, or refused this one. */
     dropped(chat: Uuid): Promise<Moved>;
+    /**
+     * The server said no to this text. Its running number is void: it is never used again, and the next
+     * text names it inside its encryption, so that nobody is told of a missing one. Only after a definite
+     * no, never after a lost answer.
+     */
+    unsent(chat: Uuid, message: Uuid): Promise<Moved>;
     seal(input: SealInput): Promise<SealedText>;
     /** In the order of the places, without a gap but for those the server says have ended. */
     open(envelope: Envelope, now: UnixSeconds): Promise<Opened>;

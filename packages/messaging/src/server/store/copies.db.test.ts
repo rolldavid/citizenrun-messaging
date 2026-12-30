@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import { markAttachmentReady } from './attachments.ts';
 import {
+  ReportTargetGoneError,
   copyConversationForReport,
   copyRoomForReport,
   readHeldAttachment,
@@ -242,12 +243,12 @@ describe('the copy of a conversation for a report', () => {
       reported_message_id: photo,
     });
     for (const id of [old, waits, randomUUID()]) {
-      await expect(copy(of, id)).rejects.toThrow('not eligible');
+      await expect(copy(of, id)).rejects.toThrow(ReportTargetGoneError);
     }
     // The other one has cleared nothing.
     expect((await copy({ conversationId, reporterId: ben }, old)).messages[0]?.id).toBe(old);
     const stranger = { conversationId, reporterId: await user(db()) };
-    await expect(copy(stranger, photo)).rejects.toThrow('not a member');
+    await expect(copy(stranger, photo)).rejects.toThrow(ReportTargetGoneError);
   });
 });
 

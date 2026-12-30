@@ -2,7 +2,7 @@
 // their tests. As long as the application has them too, a change there belongs here as well.
 
 /** Up to this commit of the application every change to them has been taken over or needs nothing here. */
-export const COMPARED = '0b9ab84088de9184c053757ff004c27fe38d72c7';
+export const COMPARED = '8fb12062030960dfa78d453dbe385cefe814888f';
 
 const at = (folder: string, names: string): string[] =>
   names.split(' ').map((name) => `${folder}/${name}.ts`);
@@ -46,11 +46,18 @@ export const SOURCES: readonly string[] = [
     'apps/api/src/routes/rooms',
     'create-attachment-links.int.test groups.int.test messages.int.test',
   ),
-  ...at('apps/mobile/src/lib/realtime', 'frame'),
+  ...at('apps/mobile/src/lib', 'when-free'),
+  ...at('apps/mobile/src/lib/realtime', 'chats-reads frame live-rooms'),
+  ...at('apps/mobile/src/platform/upload', 'types'),
   ...at(
     'apps/mobile/src/features/messages/data',
-    'chat-types chats-list chats-list.test room-frame room-frame.test room-store room-window room-window.test use-send-message',
+    'attachment-upload attachment-upload.test chat-types chats-list chats-list.test count-read local-files pressed pressed.test room-frame room-frame.test room-live room-requests room-store room-watch room-watch.test room-window room-window.test use-chats use-draft use-room use-room-read use-room-sends use-send-message use-start-conversation',
   ),
+  ...['chats-count', 'use-chats', 'use-send-message', 'use-start-conversation'].map(
+    (name) => `apps/mobile/src/features/messages/data/${name}.test.tsx`,
+  ),
+  'apps/mobile/src/features/messages/data/__fixtures__/room-server.ts',
+  'apps/mobile/src/features/messages/view-models/use-room-view-model.test.tsx',
   ...at(
     'apps/mobile/src/features/messages/view-models',
     'group.build group.build.test group.types inbox.build new-chat.build new-chat.build.test room.build room.types thread.build thread.build.test thread.types',

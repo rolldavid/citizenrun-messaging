@@ -1,0 +1,215 @@
+import { Engine } from '../client/engine.ts';
+import type { EngineNews } from '../client/engine.ts';
+import { httpPost } from '../client/http-post.ts';
+import type { Line } from '../client/rows.ts';
+import { memoryStore } from '../client/store-memory.ts';
+import type { DeviceStore } from '../client/store.ts';
+import type { OpenCore, ProtectedContent, Uuid } from '../types.ts';
+import { fakeCores } from './fake-core.ts';
+import { Office } from './office.ts';
+
+// Devices, their clock and their server, all in memory. A device can be taken away at any moment, as a
+// system ends an application, and opened again from what it had stored by then.
+
+const START = 1_800_000_000;
+export const say = (body: string): ProtectedContent => ({ t: 'text', body, files: [] });
+
+/** Everything that was begun has ended, but for timers. */
+export const settled = (): Promise<unknown> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+
+export class World {
+  readonly office = new Office(START);
+  readonly openCore: OpenCore;
+  readonly devices: Device[] = [];
+  /** Errors nobody has thought of. A test that ends with one has failed. */
+  readonly unforeseen: unknown[] = [];
+  #timers: { at: number; work: () => void }[] = [];
+  #ids = 0;
+  #seed = 7;
+
+  constructor() {
+    this.openCore = fakeCores({
+      random: () => {
+        this.#seed = (this.#seed * 48_271) % 2_147_483_647;
+        return this.#seed / 2_147_483_647;
+      },
+    });
+  }
+
+  newId(): Uuid {
+    this.#ids += 1;
+    return `00000000-0000-4000-9000-${String(this.#ids).padStart(12, '0')}`;
+  }
+  account(name: string): Uuid {
+    return `00000000-0000-4000-8000-${name
+      .split('')
+      .map((sign) => sign.charCodeAt(0).toString(16))
+      .join('')
+      .padStart(12, '0')
+      .slice(0, 12)}`;
+  }
+
+  later(seconds: number, work: () => void): () => void {
+    const timer = { at: this.office.now + seconds, work };
+    this.#timers.push(timer);
+    return () => {
+      this.#timers = this.#timers.filter((one) => one !== timer);
+    };
+  }
+  /** Time goes by, and what waited for it is done. */
+  async pass(seconds: number): Promise<void> {
+    const end = this.office.now + seconds;
+    for (;;) {
+      await settled();
+      const [next] = this.#timers.filter(({ at }) => at <= end).sort((a, b) => a.at - b.at);
+      if (next === undefined) break;
+      this.#timers = this.#timers.filter((one) => one !== next);
+      this.office.now = Math.max(this.office.now, next.at);
+      next.work();
+    }
+    this.office.now = end;
+    await settled();
+  }
+
+  /** A device that is open and has done its first round. */
+  async device(name: string): Promise<Device> {
+    const device = new Device(this, this.account(name));
+    this.devices.push(device);
+    await device.open();
+    await device.engine.sync();
+    await settled();
+    return device;
+  }
+}
+
+export class Device {
+  readonly world: World;
+  readonly account: Uuid;
+  /** What is on the disk. */
+  readonly disk: DeviceStore = memoryStore();
+  readonly news: EngineNews[] = [];
+  /** The moments at which an application can end: before and after every write and request. */
+  moments = 0;
+  diesAt = Infinity;
+  #life = { isOver: false };
+  #engine: Engine | null = null;
+
+  constructor(world: World, account: Uuid) {
+    this.world = world;
+    this.account = account;
+  }
+
+  get engine(): Engine {
+    if (this.#engine === null) throw new Error('This device is not open.');
+    return this.#engine;
+  }
+  get id(): Uuid {
+    return this.engine.core.device.device;
+  }
+  get isOver(): boolean {
+    return this.#life.isOver;
+  }
+
+  /** The system ends the application: nothing that is under way comes back to it. */
+  kill(): void {
+    this.#life.isOver = true;
+    this.#engine = null;
+  }
+
+  async open(): Promise<Engine> {
+    const life = { isOver: false };
+    this.#life = life;
+    this.moments = 0;
+    const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
+    const moment = (): boolean => {
+      this.moments += 1;
+      if (this.moments === this.diesAt) {
+        this.diesAt = Infinity;
+        this.kill();
+      }
+      return life.isOver;
+    };
+    const mortal = async <T>(work: () => Promise<T>): Promise<T> => {
+      if (life.isOver || moment()) return never();
+      const answer = await work();
+      return moment() ? never() : answer;
+    };
+    const { world, account, disk } = this;
+    const store: DeviceStore = {
+      lasts: true,
+      isSealed: false,
+      get: (table, key) => (life.isOver ? never() : disk.get(table, key)),
+      list: (table, group, part) => (life.isOver ? never() : disk.list(table, group, part)),
+      write: (changes) => mortal(() => disk.write(changes)),
+      erase: () => disk.erase(),
+      close: () => Promise.resolve(),
+    };
+    const office = world.office.host(
+      account,
+      () => this.#engine?.core.device.device ?? '',
+      (frame) => {
+        if (!life.isOver && frame.type === 'chat_queue') {
+          this.#engine?.heard(frame.chat, frame.head);
+        }
+      },
+    );
+    const engine = await Engine.open(
+      {
+        openCore: world.openCore,
+        store,
+        openPost: (device) =>
+          httpPost(
+            { ...office, request: (request) => mortal(() => office.request(request)) },
+            device,
+          ),
+        now: () => world.office.now,
+        later: (seconds, work) =>
+          world.later(seconds, () => {
+            if (!life.isOver) work();
+          }),
+        newId: () => world.newId(),
+        onUnforeseen: (error) => world.unforeseen.push(error),
+      },
+      { account, deviceClass: 'ios', keep: 'trusted', onNews: (news) => this.news.push(news) },
+    );
+    this.#engine = engine;
+    return engine;
+  }
+
+  /** Ended and opened again, with a first round. */
+  async restart(): Promise<void> {
+    this.kill();
+    await this.open();
+    await this.engine.sync();
+    await settled();
+  }
+
+  async lines(chat: Uuid): Promise<Line[]> {
+    return (await this.engine.kept.lines(chat)).map(({ line }) => line);
+  }
+  /** What a person reads: the words, by whom they are, and what the lines between them say. */
+  async reads(chat: Uuid): Promise<string[]> {
+    return (await this.lines(chat)).map((line) => {
+      if (line.type !== 'text') return `(${line.type})`;
+      const who = line.from.account === this.account ? 'me' : 'other';
+      const words =
+        line.content === null ? '(removed)' : 'body' in line.content ? line.content.body : '';
+      return `${who}: ${words ?? ''}${line.state === 'sending' ? ' ...' : ''}`;
+    });
+  }
+  /** Writes a text, and gives its id. */
+  async write(chat: Uuid, body: string): Promise<Uuid> {
+    const message = this.world.newId();
+    await this.engine.send({ chat, message, content: say(body) });
+    await settled();
+    return message;
+  }
+  chat(chat: Uuid) {
+    const row = this.engine.kept.chats.get(chat);
+    if (row === undefined) throw new Error('This device does not know the chat.');
+    return row;
+  }
+}
