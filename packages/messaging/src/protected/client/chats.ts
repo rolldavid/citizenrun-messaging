@@ -80,7 +80,8 @@ export interface ProtectedChats {
   scan: (ask: { person: Uuid; code: string }) => Promise<{ matches: boolean; person: PersonView }>;
 
   /**
-   * "Start fresh", when `device` says that this one is new and there are others. The server wants a sign-in
+   * "Start fresh", when `device` says that this one is new and there are others, or that the list of the
+   * devices is forged. Every other device is disconnected by it; this one keeps what it has read. The server wants a sign-in
    * of the last minutes, and refuses with `recent_sign_in_required` otherwise.
    */
   startFresh: (ask: null) => Promise<null>;

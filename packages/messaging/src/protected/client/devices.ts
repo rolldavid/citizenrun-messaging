@@ -1,9 +1,10 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type { DeviceState, LogProof, ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
-import type { Kept } from './kept.ts';
+import type { Kept, Move } from './kept.ts';
 import { PostError } from './post.ts';
 import type { Post } from './post.ts';
 import { newChat } from './rows.ts';
+import type { ChatRow } from './rows.ts';
 
 const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
   one.length === two.length && one.every((byte, at) => byte === two[at]);
@@ -11,6 +12,37 @@ const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
 const isFromAhead = (error: unknown): boolean =>
   (error instanceof ProtectedError && error.code === 'list_ahead') ||
   (error instanceof PostError && error.reason === 'list_ahead');
+
+/** What this person has read and written stays. The next text of either side brings new keys. */
+async function outOf(kept: Kept, move: Move, row: ChatRow): Promise<void> {
+  const { chat, kind, status, outside } = row;
+  kept.isOpen(chat, false);
+  const waiting = await kept.outgoing(chat);
+  if (kind === 'own') {
+    for (const { message } of waiting) move.dropOutgoing(message);
+    move.dropChat(chat);
+    return;
+  }
+  const before = status === null ? outside : { period: status.period, place: status.place };
+  move.putChat({
+    ...row,
+    status: null,
+    outside: before,
+    lists: 0,
+    takenAt: null,
+    pending: null,
+    refusals: null,
+    spare: null,
+    trouble: null,
+    wantsRenewal: false,
+    wantsChange: false,
+  });
+  for (const text of waiting) {
+    // One nobody knows of may have arrived.
+    const isOpen = text.sealed !== null && text.sealed.isBack !== true;
+    move.putOutgoing({ ...text, sealed: null, state: isOpen ? 'ask_again' : text.state });
+  }
+}
 
 const OUT: readonly DeviceState[] = ['removed', 'replaced', 'state_old'];
 
@@ -36,6 +68,8 @@ export class DeviceSetup {
   codeUntil: UnixSeconds | null = null;
   /** The answer to the last code did not fit it: nothing was connected. */
   hasCodeFailed = false;
+  /** The core has seen two versions of the own list, both signed. It keeps that until a fresh start. */
+  isListForged = false;
   /** A list says something of days ahead: the clock of this device may be wrong. */
   get isClockWrong(): boolean {
     return this.#kept.fromAhead.size > 0;
@@ -76,13 +110,17 @@ export class DeviceSetup {
       move.took(await this.#core.begin(this.#now())),
     );
     this.state = begun.state;
+    await this.#lookForForgery();
     const said = await this.#post.ownDevices();
     const { entries, proof, packagesLeft, isTied, lastSeen } = said;
     this.hasReader = said.hasReader;
     this.hasPasskey = said.hasPasskey;
     this.entries = entries;
     this.lastSeen = lastSeen;
-    const isFresh = (await this.#kept.get('notes', 'fresh')) !== null;
+    const fresh = (await this.#kept.get('notes', 'fresh')) as Uint8Array | null;
+    const isFresh = fresh !== null;
+    // It was in use when it began anew, and the answer was lost.
+    const hasBegunAnew = isFresh && entries[0] !== undefined && isSame(entries[0], fresh);
     if (begun.state === 'linking' && !isFresh) {
       this.hasOthers = entries.length > 0;
       const isLate = (await this.#kept.get('notes', 'late')) !== null;
@@ -91,7 +129,7 @@ export class DeviceSetup {
         return false;
       }
       this.state = 'waiting';
-    } else if (begun.state === 'new' || begun.state === 'linking') {
+    } else if (begun.state === 'new' || begun.state === 'linking' || hasBegunAnew) {
       const isFirst = await this.#first(entries);
       this.hasOthers = !isFirst;
       if (!isFirst) return false;
@@ -116,6 +154,12 @@ export class DeviceSetup {
     if (packagesLeft < PROTECTED_LIMITS.packagesPerDevice / 2) await this.#givePackages();
     this.#isReady = true;
     return true;
+  }
+
+  async #lookForForgery(): Promise<void> {
+    const { account } = this.#core.device;
+    const { state } = await this.#core.lists.contact(account, this.#now());
+    this.isListForged = state === 'fraud';
   }
 
   /** Notes whether an entry counts as one from days ahead. */
@@ -156,6 +200,7 @@ export class DeviceSetup {
         move.took(await this.#core.lists.learn(input));
       }),
     );
+    await this.#lookForForgery();
     const own = await this.#core.lists.own(this.#now());
     if (own?.identity !== before?.identity) this.state = 'replaced';
     else if (own?.devices.some(({ device }) => device === self) !== true) this.state = 'removed';
@@ -245,13 +290,14 @@ export class DeviceSetup {
 
   /**
    * "Start fresh": a new identity for an account whose devices are all lost, with this one as its first.
+   * One that is in use begins anew when its list exists in two versions, and keeps what it has read.
    * The entry is stored before it leaves, so that one whose answer was lost is known again.
    */
   async startFresh(): Promise<void> {
     // The keys of a device that was taken off cannot come back: they are erased first.
     if (OUT.includes(this.state)) throw new ProtectedError('device_not_active');
-    if (await this.ready()) return;
-    if (this.state !== 'new' && this.state !== 'linking') {
+    if ((await this.ready()) && !this.isListForged) return;
+    if (!this.isListForged && this.state !== 'new' && this.state !== 'linking') {
       throw new ProtectedError('device_not_active');
     }
     for (const isLast of [false, true]) {
@@ -274,6 +320,7 @@ export class DeviceSetup {
         });
       }
     }
+    this.#isReady = false;
     await this.ready();
   }
 
@@ -309,12 +356,15 @@ export class DeviceSetup {
     await this.#kept.move(async (move) => {
       move.took(await this.#core.lists.accepted(accepted));
       const { account } = this.#core.device;
+      // Under new keys a device that was in use is in none of its chats any more.
+      for (const row of this.#kept.chats.values()) await outOf(this.#kept, move, row);
       move.putChat({ ...newChat(this.#newId(), 'own'), isNew: true, people: [account] });
       move.put('notes', 'entry', '', 0, null);
       move.put('notes', 'fresh', '', 0, null);
       move.put('notes', 'code', '', 0, null);
     });
     this.codeUntil = null;
+    this.isListForged = false;
     return true;
   }
 

@@ -241,6 +241,8 @@ type StoredDevice = {
   entries: Entry[];
   fraud: boolean;
   former: Book[];
+  /** What this one is called once its fresh start is accepted. */
+  next: Uuid | null;
   packages: number;
   log: LogState[];
   unsettled: NamedLogState[];
@@ -404,6 +406,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     state: 'new',
     entries: [],
     fraud: false,
+    next: null,
     former: [],
     packages: 0,
     log: [],
@@ -1369,7 +1372,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           }
           return signed(sign('first', own.device, deviceClass, now));
         }),
-      reset: (now) => call(() => signed(sign('first', own.device, deviceClass, now))),
+      reset: (now) =>
+        call(() => {
+          // Whoever was in use begins under other keys, and so as another device.
+          own.next = own.state === 'new' || own.state === 'linking' ? null : id();
+          return signed(sign('first', own.next ?? own.device, deviceClass, now));
+        }),
       remove: (device, now) =>
         call(() => {
           mustBeActive();
@@ -1401,14 +1409,20 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           });
           // It stood on the list already.
           if (own.entries.some((one) => entryHash(one) === entryHash(entry))) return answer([]);
-          if (isFirst && entry.device !== own.device) return refuse('list_invalid');
+          const isNext = isFirst && entry.device === own.next;
+          if (isFirst && !isNext && entry.device !== own.device) return refuse('list_invalid');
           const next = isFirst ? [entry] : [...own.entries, entry];
           devicesOf(next);
           const former = [...own.former];
           if (isFirst && own.entries.length > 0) {
             former.push({ entries: own.entries, fraud: own.fraud });
           }
+          if (isNext) {
+            own.device = entry.device;
+            chats.clear();
+          }
           if (isFirst) {
+            own.next = null;
             own.state = 'active';
             own.checked.account = null;
             own.link = null;

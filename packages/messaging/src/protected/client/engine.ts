@@ -135,6 +135,7 @@ export class Engine {
   #cancelAsk: (() => void) | null = null;
   #isClosed = false;
   #state: EngineState = 'ready';
+  #told = 'false/false';
   /** For tests and for whoever looks for a fault. No screen shows it: a text has its own word. */
   lastRefusal: Refusal | null = null;
   /** For tests and for whoever looks for a fault, as well. */
@@ -226,10 +227,12 @@ export class Engine {
     | 'hasCodeFailed'
     | 'listEntries'
     | 'isClockWrong'
+    | 'isListForged'
   > {
     const { state, hasOthers, hasReader, hasPasskey, hasCodeFailed } = this.#devices;
-    const { listEntries, isClockWrong } = this.#devices;
-    return { state, hasOthers, hasReader, hasPasskey, hasCodeFailed, listEntries, isClockWrong };
+    const { listEntries, isClockWrong, isListForged } = this.#devices;
+    const link = { state, hasOthers, hasReader, hasPasskey, hasCodeFailed };
+    return { ...link, listEntries, isClockWrong, isListForged };
   }
   now(): UnixSeconds {
     return this.#host.now();
@@ -240,8 +243,23 @@ export class Engine {
 
   /** "Start fresh". What the other devices had stays theirs; chats go on with the next text of either. */
   async startFresh(): Promise<void> {
+    if (this.#devices.isListForged) await this.#settleBeforeNewKeys();
     await this.#devices.startFresh();
     await this.sync();
+  }
+
+  /** What is there is read, and of every text that has left it is known whether it arrived. */
+  async #settleBeforeNewKeys(): Promise<void> {
+    await this.sync();
+    for (const chat of [...this.#kept.chats.keys()]) {
+      await this.#inTurn(chat, async () => {
+        for (const row of await this.#kept.outgoing(chat)) {
+          if (row.sealed === null) continue;
+          if (await this.#post.isStored(row.message)) await this.#hasArrived(row);
+          else await this.#notStored(row, { state: 'sending', refusal: null });
+        }
+      });
+    }
   }
 
   /** Signing out: nothing of the chats stays on this device. The engine is closed after it. */
@@ -1323,7 +1341,8 @@ export class Engine {
   #lookLater(chat: Uuid, { reason, account, afterSeconds }: Waits): void {
     // Nobody has to be asked whether these are over.
     const isHere = ['request', 'device_waiting', 'update'].includes(reason);
-    if (isHere || this.#kept.chats.get(chat)?.trouble != null) {
+    const row = this.#kept.chats.get(chat);
+    if (isHere || (row != null && row.trouble !== null && !hasNewLists(row))) {
       this.#waitsNoMore(chat);
       return;
     }
@@ -1410,6 +1429,15 @@ export class Engine {
       if (next === undefined || this.#isFollowed(chat)) return 'nothing_left';
       if (await this.#isNotToday(next)) return 'went';
       return this.#beginAnew(row, next);
+    }
+    if (hasNewLists(row)) {
+      // A person whose list was forged may have begun anew since.
+      const learned = await this.#lists.read(chat);
+      if (learned === 'held') throw this.#withoutList(row.people);
+      if (learned === 'stopped') throw new Waits('stopped');
+      await this.#stopFor(chat, null);
+      await this.#readFirst(chat);
+      return 'went';
     }
     if (row.trouble !== null) {
       if (next === undefined) return 'nothing_left';
@@ -1542,13 +1570,16 @@ export class Engine {
       await this.#notStored(row, { state: 'ask_again', refusal: null });
       return true;
     }
-    await this.#kept.move(async (move) => {
-      // It stands in the queue, where this device reads its place.
-      move.dropOutgoing(row.message);
-      const text = await move.ownText(row.message);
-      if (text !== null) move.putText({ ...text, state: 'sent' }, UNPLACED + row.number);
-    });
+    await this.#hasArrived(row);
     return true;
+  }
+  #hasArrived({ message, number }: OutgoingRow): Promise<void> {
+    return this.#kept.move(async (move) => {
+      // It stands in the queue, where this device reads its place.
+      move.dropOutgoing(message);
+      const text = await move.ownText(message);
+      if (text !== null) move.putText({ ...text, state: 'sent' }, UNPLACED + number);
+    });
   }
   /** A text of a deleted chat that may have arrived. If it has not, its number is free, and nobody misses it. */
   async #letGo(row: OutgoingRow): Promise<void> {
@@ -1767,7 +1798,7 @@ export class Engine {
 
   /** What the camera read. Shown to the person before anything is done. */
   async readCode(text: string): Promise<LinkRequestView> {
-    await this.#mustBeActive();
+    await this.#mayAddDevice();
     const request = requestOf(text);
     if (request === null) throw new ProtectedError('malformed');
     const found = await this.#post.pairing(request);
@@ -1776,7 +1807,7 @@ export class Engine {
   }
   /** "Connect", after the person has unlocked this device. */
   async connect(request: Uuid): Promise<void> {
-    await this.#mustBeActive();
+    await this.#mayAddDevice();
     await this.#ownStep(async (move, own) => {
       const { entry, answer, ownChange } = move.took(
         await this.#core.link.approve(request, this.now()),
@@ -1797,6 +1828,11 @@ export class Engine {
     if (!(await this.#devices.ready()) || this.#devices.state !== 'active') {
       throw new ProtectedError('device_not_active');
     }
+  }
+  /** Nothing is added to a list of which there are two versions. */
+  async #mayAddDevice(): Promise<void> {
+    await this.#mustBeActive();
+    if (this.#devices.isListForged) throw new ProtectedError('list_fraud');
   }
 
   /** What this person's devices are, and when each was there. The latter only with a connection. */
@@ -2734,8 +2770,12 @@ export class Engine {
     }
   }
   #setState(state: EngineState): void {
-    if (state === this.#state) return;
+    // What this device is told of itself is news as well.
+    const { isClockWrong, isListForged } = this.#devices;
+    const told = `${String(isClockWrong)}/${String(isListForged)}`;
+    if (state === this.#state && told === this.#told) return;
     this.#state = state;
+    this.#told = told;
     this.#onNews({ type: 'state', state });
   }
   #retryLater(afterSeconds: number | null): void {
@@ -2833,6 +2873,9 @@ const asUnusable = (error: unknown): never => {
 };
 /** The newest version of its people's lists this device has read or heard of. */
 const knownLists = ({ lists, newestLists }: ChatRow): number => Math.max(lists, newestLists);
+/** It was stopped for what a list says, and there is a newer one. */
+const hasNewLists = ({ trouble, lists, newestLists }: ChatRow): boolean =>
+  trouble === 'stopped' && newestLists > lists;
 const placeOf = ({ status, outside }: ChatRow): number => status?.place ?? outside?.place ?? 0;
 
 /** Needs no question, however old it is: the person has answered it, or it is no text. */

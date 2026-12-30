@@ -38,6 +38,13 @@ export type ThisDevice = {
    * this device may be wrong." It accuses nobody, and what waits for it goes on once the time is right.
    */
   isClockWrong: boolean;
+  /**
+   * The list of this account's devices exists in two versions, both signed by a device of it. Whoever has
+   * seen both writes to this person no more. It proves two histories and no thief, so it accuses nobody.
+   * Reading and writing go on; no device is connected and no recovery is set up. `startFresh` ends it, on
+   * this device as well: every other one is disconnected, and people see that the devices have changed.
+   */
+  isListForged: boolean;
   /** Somebody answered the code of this device, and it did not fit: nothing was connected. */
   hasCodeFailed: boolean;
   /** How the last round with the server ended. */
