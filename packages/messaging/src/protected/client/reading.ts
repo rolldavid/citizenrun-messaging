@@ -15,7 +15,14 @@ import { putErrand } from './errands.ts';
 import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
-import { CHANGE_IS_IN, TAKEN_BACK, isAsked, keyOfMissing, keyOfNote } from './rows.ts';
+import {
+  CHANGE_IS_IN,
+  TAKEN_BACK,
+  isAsked,
+  keyOfMissing,
+  keyOfNote,
+  writtenForIn,
+} from './rows.ts';
 import type { ChatRow, Line, NoteRow, TextRow } from './rows.ts';
 import { unsureAfterEnd } from './unsure.ts';
 
@@ -399,6 +406,7 @@ export class Reader {
       const deleted = await move.get('notes', keyOfDeleted(from.account, message));
       if (deleted === contentHash || deleted === TAKEN_BACK) return;
     }
+    const there = move.chat(chat);
     const row: TextRow =
       known !== null
         ? { ...known, contentHash }
@@ -417,6 +425,7 @@ export class Reader {
             state: isOwn ? 'sent' : 'read',
             contentHash,
             removeToken: null,
+            writtenFor: isOwn && there !== null ? writtenForIn(there, self.account) : null,
             ...(isOwn ? { sealedFor: await move.otherIn(chat, this.#now()) } : {}),
           };
     const before = move.chat(chat);

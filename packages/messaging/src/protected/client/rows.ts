@@ -210,6 +210,46 @@ export type LastLine = {
   content: ProtectedContent | null;
 };
 
+/**
+ * A chat as a screen knows it: its id, and whose name stands over it. An id may lead to another chat by
+ * the time something is said about it. What a person says is for the one whose name they saw. `person` is
+ * null when nobody was named there.
+ */
+export type ChatOnScreen =
+  | { readonly kind: 'dm'; readonly chat: Uuid; readonly person: Uuid | null }
+  | { readonly kind: 'group'; readonly chat: Uuid };
+/**
+ * Where a line stands. The number counts in that chat alone, and another chat may take its place at any
+ * time: so it is never told without the chat it was counted in.
+ */
+export type LineStand = { readonly chat: Uuid; readonly order: number };
+export const onScreen = (
+  { kind, chat, people }: Pick<ChatRow, 'kind' | 'chat' | 'people'>,
+  self: Uuid,
+): ChatOnScreen =>
+  kind === 'dm'
+    ? { kind, chat, person: people.find((one) => one !== self) ?? null }
+    : { kind: 'group', chat };
+
+/**
+ * Whom something was written for. It is said once, when it is written, and goes with it wherever it goes:
+ * into another chat, into another try, and through every start of the application.
+ */
+export type WrittenFor =
+  | { readonly kind: 'dm'; readonly person: Uuid }
+  | { readonly kind: 'own' }
+  | { readonly kind: 'group'; readonly chat: Uuid };
+/** In a chat as it stands. Null: nobody knows yet who is in it. */
+export const writtenForIn = (
+  { kind, chat, people }: Pick<ChatRow, 'kind' | 'chat' | 'people'>,
+  self: Uuid,
+): WrittenFor | null => {
+  if (kind === 'own') return { kind };
+  if (kind === 'group') return { kind, chat };
+  const person = people.find((one) => one !== self);
+  return person === undefined ? null : { kind, person };
+};
+
 export type TextRow = {
   type: 'text';
   /** The message id; where another person used that one first, with the chat and the sender before it. */
@@ -230,6 +270,8 @@ export type TextRow = {
   contentHash: Hash | null;
   /** Of an own text: takes its bytes away from the server. */
   removeToken: Uint8Array | null;
+  /** Of an own text; null in one of somebody else. */
+  writtenFor: WrittenFor | null;
   /** Of an own text to one person: the identity whose devices can open it. */
   sealedFor?: Hash | null;
   /** The chats this device has read it in before it went again. */
@@ -305,6 +347,8 @@ export type WaitReason =
 export type OutgoingRow = {
   chat: Uuid;
   message: Uuid;
+  /** Nothing is encrypted for a group with anybody else in it. */
+  writtenFor: WrittenFor;
   /** Later ones of a chat never go before earlier ones. */
   number: number;
   time: UnixSeconds;

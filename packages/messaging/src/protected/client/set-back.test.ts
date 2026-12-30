@@ -245,7 +245,7 @@ describe('a text that goes once more by itself', () => {
     await ann.write(chat, 'three');
     await hours(1, ben, web);
     expect(await times(web, chat, 'other: three')).toBe(1);
-    await chatsOf(ben.engine).deleteChat({ chat });
+    await chatsOf(ben.engine).deleteChat({ chat: ben.shown(chat) });
     await hours(1, ben, web);
     for (const who of [ben, web]) expect(await who.reads(chat)).toEqual([]);
     await lose(chat);
@@ -277,7 +277,11 @@ describe('a text that goes once more by itself', () => {
     await hours(4, ann, ben);
     expect(await times(ben, chat, 'other: three')).toBe(1);
     expect(await times(ben, chat, 'other: four')).toBe(1);
-    const thread = await chatsOf(ann.engine).thread({ chat, before: null, limit: 100 });
+    const thread = await chatsOf(ann.engine).thread({
+      chat: ann.shown(chat),
+      before: null,
+      limit: 100,
+    });
     const four = (thread?.lines ?? []).filter(
       (line) => line.type === 'text' && line.content?.t === 'text' && line.content.body === 'four',
     );

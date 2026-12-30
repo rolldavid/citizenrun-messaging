@@ -6,6 +6,7 @@ import { askedEngine, chatsOf, chatsThrough } from './chats.ts';
 import type { ProtectedChats } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 import { AskedError } from './one-of-many.ts';
+import type { ChatOnScreen, LineStand } from './rows.ts';
 import type { LineView } from './views.ts';
 
 let world = new World();
@@ -33,30 +34,32 @@ const words = (lines: readonly LineView[]): string[] =>
 async function pair() {
   const [ann, ben] = [await world.device('ann'), await world.device('ben')];
   const [anns, bens] = [from(ann), from(ben)];
-  const chat = await anns.chatWith({ person: ben.account });
+  const shown = await anns.chatWith({ person: ben.account });
+  const { chat } = shown;
+  const asked = { ...shown, person: ann.account };
   await anns.send({
-    chat,
-    person: world.account('ben'),
+    chat: shown,
     message: world.newMessage(),
     content: say('hello'),
     replyTo: null,
   });
   await settled();
   await bens.sync(null);
-  return { ann, ben, anns, bens, chat };
+  return { ann, ben, anns, bens, chat, shown, asked };
 }
 async function friends() {
   const all = await pair();
-  await all.bens.accept({ chat: all.chat });
+  await all.bens.accept({ chat: all.asked });
   await world.pass(30);
   return all;
 }
 
 describe('what a screen draws', () => {
   it('a request, and the same chat after it was accepted', async () => {
-    const { ann, anns, bens, chat } = await pair();
-    const [asked] = await bens.list(null);
-    expect(asked).toMatchObject({
+    const { ann, anns, bens, chat, asked } = await pair();
+    const [request] = await bens.list(null);
+    expect(request).toMatchObject({
+      onScreen: asked,
       chat,
       kind: 'dm',
       other: ann.account,
@@ -65,7 +68,7 @@ describe('what a screen draws', () => {
       unread: 1,
       last: { from: ann.account, isOwn: false, state: null, content: { body: 'hello' } },
     });
-    await bens.accept({ chat });
+    await bens.accept({ chat: asked });
     expect((await bens.list(null))[0]).toMatchObject({ state: 'active', isRequest: false });
     expect(await anns.list(null)).toMatchObject([{ state: 'active', last: { state: 'sent' } }]);
     expect(await anns.device(null)).toMatchObject({ state: 'active', round: 'ready' });
@@ -75,31 +78,32 @@ describe('what a screen draws', () => {
     const ann = await world.device('ann');
     const chats = from(ann);
     const person = world.account('ben');
-    const chat = await chats.chatWith({ person });
+    const shown = await chats.chatWith({ person });
     expect(await chats.list(null)).toEqual([]);
-    expect(await chats.thread({ chat, ...page })).toMatchObject({ lines: [], hasBefore: false });
+    expect(await chats.thread({ chat: shown, ...page })).toMatchObject({
+      lines: [],
+      hasBefore: false,
+    });
     await chats.send({
-      chat,
-      person,
+      chat: shown,
       message: world.newMessage(),
       content: say('hi'),
       replyTo: null,
     });
     await settled();
     expect(await chats.list(null)).toMatchObject([{ other: person, last: { state: 'waiting' } }]);
-    const thread = await chats.thread({ chat, ...page });
+    const thread = await chats.thread({ chat: shown, ...page });
     expect(thread?.lines).toMatchObject([{ state: 'waiting', waitsFor: 'no_protected_device' }]);
   });
 
   it('"Waiting to send", "Not sent" with the reason, and both ways out of it', async () => {
-    const { anns, bens, chat } = await friends();
+    const { anns, bens, shown, asked } = await friends();
     const [waits, refused, thrown] = [world.newMessage(), world.newMessage(), world.newMessage()];
     const lines = async (chats: ProtectedChats) =>
-      (await chats.thread({ chat, ...page }))?.lines ?? [];
+      (await chats.thread({ chat: chats === anns ? shown : asked, ...page }))?.lines ?? [];
     world.office.fault = () => 'lost';
     await anns.send({
-      chat,
-      person: world.account('ben'),
+      chat: shown,
       message: waits,
       content: say('later'),
       replyTo: null,
@@ -115,15 +119,13 @@ describe('what a screen draws', () => {
     world.office.fault = (route) =>
       route.endsWith('/texts') ? new ServerRefusal(403, 'not_allowed') : null;
     await anns.send({
-      chat,
-      person: world.account('ben'),
+      chat: shown,
       message: refused,
       content: say('no'),
       replyTo: null,
     });
     await anns.send({
-      chat,
-      person: world.account('ben'),
+      chat: shown,
       message: thrown,
       content: say('gone'),
       replyTo: null,
@@ -142,15 +144,15 @@ describe('what a screen draws', () => {
   });
 
   it('pages of a long chat, each line once', async () => {
-    const { ann, anns, chat } = await friends();
+    const { ann, anns, chat, shown } = await friends();
     for (let at = 0; at < 12; at += 1) await ann.write(chat, String(at));
     const seen: string[] = [];
-    let before: number | null = null;
+    let before: LineStand | null = null;
     for (;;) {
-      const thread = await anns.thread({ chat, before, limit: 5 });
+      const thread = await anns.thread({ chat: shown, before, limit: 5 });
       seen.unshift(...words(thread?.lines ?? []));
       if (thread?.hasBefore !== true) break;
-      before = thread.lines[0]?.order ?? null;
+      before = thread.lines[0]?.stands ?? null;
     }
     expect(seen).toEqual([
       'me: hello sent',
@@ -159,7 +161,7 @@ describe('what a screen draws', () => {
   });
 
   it('what is missing stands above the text that tells of it', async () => {
-    const { ann, ben, chat } = await friends();
+    const { ann, ben, chat, asked } = await friends();
     ben.kill();
     for (const word of ['one', 'two']) await ann.write(chat, word);
     const queue = world.office.chats.get(chat);
@@ -167,7 +169,7 @@ describe('what a screen draws', () => {
     const start = world.office.now;
     world.office.now += 3 * 86_400;
     await ben.restart();
-    const thread = await from(ben).thread({ chat, ...page });
+    const thread = await from(ben).thread({ chat: asked, ...page });
     expect(words(thread?.lines ?? [])).toEqual([
       'other: hello read',
       '(missing)',
@@ -180,38 +182,36 @@ describe('what a screen draws', () => {
   });
 
   it('an answer shows what it answers, until that is taken away', async () => {
-    const { anns, bens, chat } = await friends();
+    const { anns, bens, chat, shown, asked } = await friends();
     const [question, answer] = [world.newMessage(), world.newMessage()];
     await anns.send({
-      chat,
-      person: world.account('ben'),
+      chat: shown,
       message: question,
       content: say('when?'),
       replyTo: null,
     });
     await world.pass(10);
     await bens.send({
-      chat,
-      person: world.account('ann'),
+      chat: asked,
       message: answer,
       content: say('at five'),
       replyTo: question,
     });
     await world.pass(10);
-    const last = async () => (await bens.thread({ chat, ...page }))?.lines.at(-1);
+    const last = async () => (await bens.thread({ chat: asked, ...page }))?.lines.at(-1);
     expect(await last()).toMatchObject({
       replyTo: { message: question, content: { body: 'when?' } },
     });
 
     // Until the server has the word of it, the text stands there and says that it is going.
     world.office.fault = () => 'lost';
-    await anns.remove({ chat, message: question });
+    await anns.remove({ chat: shown, message: question });
     await settled();
-    const asked = (await anns.thread({ chat, ...page }))?.lines[1];
-    expect(asked).toMatchObject({ state: 'sent', removal: 'waiting' });
+    const taken = (await anns.thread({ chat: shown, ...page }))?.lines[1];
+    expect(taken).toMatchObject({ state: 'sent', removal: 'waiting' });
     world.office.fault = () => null;
     await world.pass(600);
-    expect((await anns.thread({ chat, ...page }))?.lines[1]).toMatchObject({
+    expect((await anns.thread({ chat: shown, ...page }))?.lines[1]).toMatchObject({
       state: 'removed',
       content: null,
       removal: null,
@@ -223,18 +223,21 @@ describe('what a screen draws', () => {
   });
 
   it('what is unread goes down as far as somebody has read', async () => {
-    const { ann, ben, bens, chat } = await friends();
+    const { ann, ben, bens, chat, asked } = await friends();
     for (const word of ['one', 'two', 'three']) await ann.write(chat, word);
     await world.pass(10);
-    const thread = await bens.thread({ chat, ...page });
+    const thread = await bens.thread({ chat: asked, ...page });
     expect(thread?.chat.unread).toBe(4);
     const second = thread?.lines[1];
     if (second?.type !== 'text') throw new Error('no such line');
-    await bens.markRead({ chat, place: second.place ?? 0 });
+    await bens.markRead({ chat: asked, upTo: second.stands });
     expect(ben.chat(chat).unread).toBe(2);
-    await bens.markRead({ chat, place: 1 });
+    await bens.markRead({ chat: asked, upTo: { chat, order: 1 } });
     expect(ben.chat(chat).unread).toBe(2);
-    await bens.markRead({ chat, place: ben.chat(chat).last?.place ?? 0 });
+    await bens.markRead({
+      chat: asked,
+      upTo: { chat, order: ben.chat(chat).last?.place ?? 0 },
+    });
     expect((await bens.list(null))[0]?.unread).toBe(0);
   });
 
@@ -266,11 +269,11 @@ describe('what a screen draws', () => {
 
 describe('Block and Report', () => {
   it('hides the chat at once, and brings it back', async () => {
-    const { ann, ben, bens, chat } = await friends();
+    const { ann, ben, bens, asked } = await friends();
     world.office.fault = () => 'lost';
     await bens.block({ person: ann.account, isBlocked: true });
     expect(await bens.list(null)).toEqual([]);
-    expect(await bens.thread({ chat, ...page })).toBeNull();
+    expect(await bens.thread({ chat: asked, ...page })).toBeNull();
     world.office.fault = () => null;
     await world.pass(600);
     expect([...world.office.blocks]).toEqual([`${ben.account} ${ann.account}`]);
@@ -335,7 +338,7 @@ describe('Block and Report', () => {
 
 describe('Compare', () => {
   it('both people see the same numbers, and "They match" is remembered', async () => {
-    const { ann, ben, anns, bens, chat } = await friends();
+    const { ann, ben, anns, bens, shown } = await friends();
     const [one, two] = [
       await anns.numbers({ person: ben.account }),
       await bens.numbers({ person: ann.account }),
@@ -346,7 +349,7 @@ describe('Compare', () => {
     expect(await anns.match({ person: ben.account, code: one.code })).toMatchObject({
       compared: { at, stillTrue: true },
     });
-    const thread = await anns.thread({ chat, ...page });
+    const thread = await anns.thread({ chat: shown, ...page });
     expect(thread?.people).toMatchObject([{ account: ben.account, compared: { stillTrue: true } }]);
     expect((await bens.scan({ person: ann.account, code: one.code })).matches).toBe(true);
     expect((await bens.scan({ person: ann.account, code: 'something else' })).matches).toBe(false);
@@ -357,32 +360,52 @@ describe('Compare', () => {
 
 describe('a question that fails', () => {
   it('sends nothing to anybody but the person whose name stands over the chat', async () => {
-    const { ann, anns, bens, chat } = await friends();
-    const text = { chat, message: world.newMessage(), content: say('hello'), replyTo: null };
-    for (const person of [world.account('eve'), ann.account, null]) {
-      await expect(anns.send({ ...text, person })).rejects.toEqual(new AskedError('wrong_person'));
+    const { ann, anns, bens, chat, shown, asked } = await friends();
+    const text = { message: world.newMessage(), content: say('hello'), replyTo: null };
+    const message = (await anns.thread({ chat: shown, ...page }))?.lines[0];
+    const others: ChatOnScreen[] = [
+      ...[world.account('eve'), ann.account, null].map((person) => ({ ...shown, person }) as const),
+      { kind: 'group', chat },
+    ];
+    for (const other of others) {
+      const said = {
+        send: () => anns.send({ chat: other, ...text }),
+        thread: () => anns.thread({ chat: other, ...page }),
+        accept: () => anns.accept({ chat: other }),
+        deleteChat: () => anns.deleteChat({ chat: other }),
+        markRead: () => anns.markRead({ chat: other, upTo: { chat, order: 1 } }),
+        remove: () =>
+          anns.remove({
+            chat: other,
+            message: message?.type === 'text' ? message.message : expect.fail(),
+          }),
+      };
+      for (const say of Object.values(said)) {
+        await expect(say()).rejects.toEqual(new AskedError('wrong_person'));
+      }
     }
     await world.pass(60);
-    expect((await bens.thread({ chat, ...page }))?.lines).toHaveLength(1);
+    expect((await bens.thread({ chat: asked, ...page }))?.lines).toHaveLength(1);
   });
 
   it('takes no text whose id was not made for it', async () => {
-    const { anns, chat } = await friends();
-    const text = { chat, person: world.account('ben'), content: say('hello'), replyTo: null };
+    const { anns, shown } = await friends();
+    const text = { chat: shown, content: say('hello'), replyTo: null };
     await expect(anns.send({ ...text, message: world.newId() })).rejects.toEqual(
       new AskedError('message_id_invalid'),
     );
-    expect(await anns.thread({ chat, ...page })).toMatchObject({ lines: [{ type: 'text' }] });
+    expect(await anns.thread({ chat: shown, ...page })).toMatchObject({
+      lines: [{ type: 'text' }],
+    });
   });
 
   it('says so with a code and none of the words', async () => {
-    const { anns, bens, chat } = await pair();
+    const { anns, bens, chat, shown } = await pair();
     world.office.fault = () => 'lost';
     const unknown = world.newMessage();
     await expect(
       anns.send({
-        chat: unknown,
-        person: null,
+        chat: { ...shown, chat: unknown },
         message: unknown,
         content: say('a secret'),
         replyTo: null,

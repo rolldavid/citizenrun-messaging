@@ -50,7 +50,8 @@ describe('a pause of a chat with a text that waits', () => {
   it.each([
     [
       'opens the chat',
-      ({ ann, chat }) => chatsOf(ann.engine).thread({ chat, before: null, limit: 20 }),
+      ({ ann, chat }) =>
+        chatsOf(ann.engine).thread({ chat: ann.shown(chat), before: null, limit: 20 }),
     ],
     ['comes back to the application', ({ ann }) => chatsOf(ann.engine).sync(null)],
     ['writes there', ({ ann, chat }) => ann.write(chat, 'four')],
@@ -85,7 +86,7 @@ describe('a pause of a chat with a text that waits', () => {
     texts(ann);
     for (let second = 0; second < 180; second += 1) {
       if (second % 5 === 0) await ben.write(chat, 'again');
-      await chatsOf(ann.engine).thread({ chat, before: null, limit: 20 });
+      await chatsOf(ann.engine).thread({ chat: ann.shown(chat), before: null, limit: 20 });
       await chatsOf(ann.engine).sync(null);
       await world.pass(1);
     }

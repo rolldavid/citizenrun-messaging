@@ -28,16 +28,19 @@ async function pair() {
 const listOf = (who: Device) => chatsOf(who.engine).list(null);
 /** Own texts, each with whether the other one has read it. */
 async function readOf(who: Device, chat: Uuid): Promise<string[]> {
-  const thread = await chatsOf(who.engine).thread({ chat, before: null, limit: 50 });
-  const upTo = thread?.chat.otherReadPlace ?? 0;
+  const thread = await chatsOf(who.engine).thread({
+    chat: who.shown(chat),
+    before: null,
+    limit: 50,
+  });
   return (thread?.lines ?? []).flatMap((line) =>
     line.type === 'text' && line.isOwn && line.content?.t === 'text'
-      ? [`${line.content.body ?? ''}${(line.place ?? Infinity) <= upTo ? ' read' : ''}`]
+      ? [`${line.content.body ?? ''}${line.isSeen ? ' read' : ''}`]
       : [],
   );
 }
 async function readAll(who: Device, chat: Uuid): Promise<void> {
-  await who.engine.markRead(chat, who.chat(chat).last?.place ?? 0);
+  await who.engine.markRead(chat, { chat: chat, order: who.chat(chat).last?.place ?? 0 });
   await world.settled();
 }
 const readRoute = 'POST /chat-queues/{id}/read';
@@ -62,7 +65,7 @@ describe('how far the other one has read', () => {
     await ann.write(chat, 'second');
     const place = ben.chat(chat).last?.place ?? 0;
     await ann.write(chat, 'third');
-    await ben.engine.markRead(chat, place);
+    await ben.engine.markRead(chat, { chat: chat, order: place });
     await world.settled();
     expect(await readOf(ann, chat)).toEqual(['first read', 'second read', 'third']);
     expect(ben.chat(chat).unread).toBe(1);

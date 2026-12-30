@@ -188,7 +188,11 @@ describe('a server that was set back', () => {
       expect(read.filter((line) => !line.startsWith('('))).toEqual(order);
       expect(read).toContain('(restarted)');
       expect(read).not.toContain('(missing)');
-      const thread = await chatsOf(who.engine).thread({ chat, before: null, limit: 100 });
+      const thread = await chatsOf(who.engine).thread({
+        chat: who.shown(chat),
+        before: null,
+        limit: 100,
+      });
       const doubts = (thread?.lines ?? []).filter(
         (line) => line.type === 'text' && line.isOwn && line.mayBeUnread,
       );
@@ -278,7 +282,11 @@ describe('a period both begin', () => {
     expect(await ann.reads(chat)).toContain('other: ben again');
     expect(await ben.reads(chat)).toContain('other: ann again');
     // What was written in between had no reader, and its author sees that.
-    const thread = await chatsOf(ben.engine).thread({ chat, before: null, limit: 100 });
+    const thread = await chatsOf(ben.engine).thread({
+      chat: ben.shown(chat),
+      before: null,
+      limit: 100,
+    });
     const lines = thread?.lines ?? [];
     expect(
       lines.find(

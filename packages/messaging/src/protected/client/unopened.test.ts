@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ProtectedRoutes, Uuid } from '../types.ts';
+import { ACCEPT } from '../testing/office.ts';
 import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
@@ -131,7 +132,8 @@ describe('a chat whose invitation never opens', () => {
       const list = await chatsOf(ben.engine).list(null);
       const [asks] = list.filter(({ isRequest }) => isRequest);
       // The server hears the yes, and nothing after it before the chat is lost.
-      world.office.fault = (_route, device) => (device === ben.id ? 'lost' : null);
+      world.office.fault = (route, device) =>
+        device === ben.id && route !== ACCEPT ? 'lost' : null;
       if (asks !== undefined) await ben.engine.accept(asks.chat);
       await world.settled();
       for (const [id, { kind }] of [...world.office.chats]) {

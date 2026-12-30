@@ -4,7 +4,13 @@ import type { Kept, Move } from './kept.ts';
 import { PostError, stopsAll } from './post.ts';
 import type { Post } from './post.ts';
 import type { Rests } from './rests.ts';
+import { isPair } from './rows.ts';
 
+/**
+ * `people`: who was in the chat of two when this was said. Said of somebody else it is not told any more.
+ * Null in a chat of another kind.
+ */
+type About = { chat: Uuid; people: readonly Uuid[] | null };
 /** What the server still has to be told beside texts and changes. It is stored, and tried again quietly. */
 export type Errand =
   /** The bytes of an own text that was taken away. */
@@ -12,11 +18,15 @@ export type Errand =
   | { do: 'report'; id: Uuid; person: Uuid }
   | { do: 'block'; person: Uuid; isBlocked: boolean }
   /** This person has read up to that text of the other one. */
-  | { do: 'read'; chat: Uuid; message: Uuid }
+  | ({ do: 'read'; message: Uuid } & About)
   /** This person has deleted the chat up to that place. */
-  | { do: 'cleared'; chat: Uuid; place: number }
+  | ({ do: 'cleared'; place: number } & About)
   /** This person has accepted the other one before, and the server asks once more. */
-  | { do: 'accept'; chat: Uuid; conversation?: Uuid | null };
+  | ({ do: 'accept'; conversation?: Uuid | null } & About);
+
+type Without<E, K extends PropertyKey> = E extends unknown ? Omit<E, K> : never;
+/** As it is made: who is in the chat is looked up here, and by nobody else. */
+type NewErrand = Without<Errand, 'people'>;
 
 const GROUP = 'errands';
 const keyOf = (errand: Errand): string => {
@@ -35,7 +45,13 @@ const keyOf = (errand: Errand): string => {
       return `${errand.do}/${errand.chat}`;
   }
 };
-export function putErrand(move: Move, errand: Errand): void {
+export function putErrand(move: Move, made: NewErrand): void {
+  let errand: Errand;
+  if ('person' in made || made.do === 'clear') errand = made;
+  else {
+    const row = move.chat(made.chat);
+    errand = { ...made, people: row?.kind === 'dm' ? row.people : null };
+  }
   move.put('notes', keyOf(errand), GROUP, 0, errand);
 }
 
@@ -60,7 +76,7 @@ export class Errands {
       // Until the server has named the conversation of a chat there is nobody to say yes to.
       if (errand.do === 'accept' && this.#conversationOf(errand) === null) continue;
       try {
-        await this.#do(errand);
+        if (this.#isOfTheSame(errand)) await this.#do(errand);
         this.#rests.went('errand', about);
       } catch (error) {
         if (!(error instanceof PostError)) throw error;
@@ -89,6 +105,13 @@ export class Errands {
   async blocks(): Promise<Extract<Errand, { do: 'block' }>[]> {
     const all = (await this.#kept.list('notes', GROUP)).map(({ value }) => value as Errand);
     return all.filter((errand) => errand.do === 'block');
+  }
+
+  /** Whether the chat is still one with whom this was said of. */
+  #isOfTheSame(errand: Errand): boolean {
+    if (!('people' in errand) || errand.people === null) return true;
+    const now = this.#kept.chats.get(this.#kept.chatOf(errand.chat));
+    return now !== undefined && isPair(now.people, errand.people);
   }
 
   /** As it is known now. When the yes was noted the server may not have named it yet, or another one. */

@@ -13,7 +13,8 @@ import { AskedError } from './one-of-many.ts';
 import type { Engine as AskedEngine, OneOfMany } from './one-of-many.ts';
 import { PostError } from './post.ts';
 import { StoreError } from './store.ts';
-import { listView, threadView } from './views.ts';
+import type { ChatOnScreen, LineStand } from './rows.ts';
+import { listView, peopleOf, threadView } from './views.ts';
 import type {
   ChatView,
   DeviceView,
@@ -32,19 +33,23 @@ export interface ProtectedChats {
   device: (ask: null) => Promise<ThisDevice>;
   /** Without chats of blocked people, newest first. */
   list: (ask: null) => Promise<ChatView[]>;
-  /** The newest page, or the one before a line. Null: this device has no such chat to show. */
-  thread: (ask: { chat: Uuid; before: number | null; limit: number }) => Promise<ThreadView | null>;
-  /** The chat with somebody, a new one if there is none. The server hears of it with the first text. */
-  chatWith: (ask: { person: Uuid }) => Promise<Uuid>;
+  // Whatever is said about a chat names it as the screen did (`ChatView.onScreen`). When the id leads to a
+  // chat with somebody else by then, each of these fails with `wrong_person`: nothing was done, and no
+  // line of it is given. The screen reads the list again.
 
-  /**
-   * Answered when it is on this device. The same id again changes nothing. `person`: the one whose name
-   * stands over the chat on the screen; null in a group. Fails with `wrong_person` when the chat is with
-   * somebody else.
-   */
+  /** The newest page, or the one before a line. Null: this device has no such chat to show. */
+  thread: (ask: {
+    chat: ChatOnScreen;
+    /** `stands` of the first line there is. */
+    before: LineStand | null;
+    limit: number;
+  }) => Promise<ThreadView | null>;
+  /** The chat with somebody, a new one if there is none. The server hears of it with the first text. */
+  chatWith: (ask: { person: Uuid }) => Promise<ChatOnScreen>;
+
+  /** Answered when it is on this device. The same id again changes nothing. */
   send: (ask: {
-    chat: Uuid;
-    person: Uuid | null;
+    chat: ChatOnScreen;
     message: Uuid;
     content: ProtectedContent;
     replyTo: Uuid | null;
@@ -53,17 +58,18 @@ export interface ProtectedChats {
   sendAgain: (ask: { message: Uuid }) => Promise<null>;
   /** "Discard". False: it may have been sent, and stays. */
   discard: (ask: { message: Uuid }) => Promise<boolean>;
-  remove: (ask: { chat: Uuid; message: Uuid }) => Promise<null>;
+  remove: (ask: { chat: ChatOnScreen; message: Uuid }) => Promise<null>;
   /** Seen up to a line. In a chat of two the other one learns of it, but not while it is a request. */
-  markRead: (ask: { chat: Uuid; place: number }) => Promise<null>;
+  markRead: (ask: { chat: ChatOnScreen; upTo: LineStand }) => Promise<null>;
   /**
    * "Delete conversation", of a chat of two: its texts and what was not sent yet go from every device of
    * this person. The other one keeps theirs and is not told. A new text brings the chat back, alone. A
    * request is declined by it.
    */
-  deleteChat: (ask: { chat: Uuid }) => Promise<null>;
+  deleteChat: (ask: { chat: ChatOnScreen }) => Promise<null>;
 
-  accept: (ask: { chat: Uuid }) => Promise<null>;
+  /** Who is in the chat is looked at again once the server has answered: nobody else is accepted. */
+  accept: (ask: { chat: ChatOnScreen }) => Promise<null>;
   block: (ask: { person: Uuid; isBlocked: boolean }) => Promise<null>;
   /** Blocks as well. The id is made by the application: the same report twice is one. */
   report: (ask: { id: Uuid; person: Uuid }) => Promise<null>;
@@ -143,12 +149,18 @@ export function chatsOf(engine: Engine): ProtectedChats {
         ...engine.device,
         round: engine.state,
       }),
-    list: () => listView(kept),
-    thread: (ask) => {
-      if (ask.before === null) engine.opened(ask.chat);
-      return threadView(kept, { ...ask, chat: kept.chatOf(ask.chat) }, personOf);
+    list: () => kept.look(() => listView(kept)),
+    async thread({ chat, before, limit }) {
+      if (before === null) engine.opened(engine.shownAs(chat));
+      const view = await kept.look(() =>
+        threadView(kept, { chat: engine.shownAs(chat), before, limit }),
+      );
+      if (view === null) return null;
+      return { ...view, people: await Promise.all(peopleOf(view).map(personOf)) };
     },
-    chatWith: ({ person }) => engine.begin(person),
+    async chatWith({ person }) {
+      return { kind: 'dm', chat: await engine.begin(person), person };
+    },
     async send(ask) {
       await engine.send(ask);
       return null;
@@ -162,8 +174,8 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.remove(chat, message);
       return null;
     },
-    async markRead({ chat, place }) {
-      await engine.markRead(chat, place);
+    async markRead({ chat, upTo }) {
+      await engine.markRead(chat, upTo);
       return null;
     },
     async deleteChat({ chat }) {

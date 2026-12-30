@@ -8,7 +8,7 @@ export { AnswerTooLarge, ServerRefusal, httpPost } from './http-post.ts';
 export type { HttpPostHost, PostRequest } from './http-post.ts';
 export { AskedError, oneOfMany, processLocks } from './one-of-many.ts';
 export type { Channel, Engine as AskedEngine, Locks, OneOfMany, PagesHost } from './one-of-many.ts';
-export type { WaitReason } from './rows.ts';
+export type { ChatOnScreen, LineStand, WaitReason } from './rows.ts';
 export { StoreError } from './store.ts';
 export type { DeviceStore, StoreErrorCode } from './store.ts';
 export { indexedDbStore } from './store-indexed-db.ts';

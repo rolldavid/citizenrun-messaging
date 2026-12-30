@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ProtectedRoutes, Uuid } from '../types.ts';
+import { ACCEPT } from '../testing/office.ts';
 import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { fromBase64Url } from './bytes.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
+import type { Move } from './kept.ts';
+import { UNPLACED } from './rows.ts';
 
 // What a server can do that says something untrue. It may keep a text back or be of no use: no text goes
 // to another person by its word, nothing that was read goes away, and nothing is missing without a line.
@@ -18,6 +21,8 @@ type Invitation = ProtectedRoutes['GET /chat-queues/{id}/invitation']['answer'];
 type Lies = {
   /** What the device of one person hears of its chats, one by one. Null leaves a chat out. */
   queue?: (queue: Queue) => Queue | null;
+  /** "You have one already": what it says of that one instead of beginning another. */
+  known?: () => Queue | null;
   /** The answer to a new chat. */
   start?: (queue: Queue) => Queue;
   packages?: (answer: Packages) => Packages;
@@ -50,6 +55,21 @@ const begin = (): World => {
     }
     return answer;
   });
+  const { office } = made;
+  const host = office.host.bind(office);
+  office.host = (session) => {
+    const own = host(session);
+    return {
+      ...own,
+      request: (request) => {
+        const isAsked = request.method === 'POST' && request.path === '/protected-chats';
+        const known = isAsked && lies?.to === session.account ? lies.tells.known?.() : null;
+        return known === null || known === undefined
+          ? own.request(request)
+          : Promise.resolve(known);
+      },
+    };
+  };
   return made;
 };
 world = begin();
@@ -98,7 +118,11 @@ describe('a first text', () => {
     expect(await ann.reads(hers)).toEqual(['other: first']);
     expect(ben.engine.kept.chats.size).toBe(1);
     // It says so under the text, and the person may try again.
-    const thread = await chatsOf(ann.engine).thread({ chat, before: null, limit: 9 });
+    const thread = await chatsOf(ann.engine).thread({
+      chat: ann.shown(chat),
+      before: null,
+      limit: 9,
+    });
     expect(thread?.chat.other).toBe(ben.account);
     expect(thread?.lines).toMatchObject([{ message, state: 'refused', refusal: 'wrong_person' }]);
     expect(ann.engine.lastRefusal).toEqual({
@@ -141,7 +165,11 @@ describe('a first text', () => {
         await eve.engine.sync();
       }
       expect(await eve.reads(hers)).toEqual(['me: hi']);
-      const thread = await chatsOf(ann.engine).thread({ chat, before: null, limit: 9 });
+      const thread = await chatsOf(ann.engine).thread({
+        chat: ann.shown(chat),
+        before: null,
+        limit: 9,
+      });
       expect(thread?.chat.other).toBe(ben.account);
       expect(thread?.lines).toMatchObject([{ message, state: 'refused', refusal: 'wrong_person' }]);
       lies = null;
@@ -345,7 +373,7 @@ describe('who a chat is with', () => {
       const there = (await listOf(ann)).filter(({ other }) => other === eve.account);
       expect(there).toMatchObject([{ chat: hers, isRequest: true }]);
       expect(await ann.reads(hers)).toContain('other: let me in');
-      await ann.engine.markRead(hers, 10_000);
+      await ann.engine.markRead(hers, { chat: hers, order: 10_000 });
       await world.pass(60);
       expect(world.office.asked(ann.account).filter((route) => route.endsWith('/read'))).toEqual(
         [],
@@ -455,8 +483,7 @@ describe('who a chat is with', () => {
       const late = { t: 'text', body: 'for ben as well', files: [] } as const;
       await expect(
         chatsOf(ann.engine).send({
-          chat: held,
-          person: ben.account,
+          chat: { kind: 'dm', chat: held, person: ben.account },
           message: world.newMessage(),
           content: late,
           replyTo: null,
@@ -533,7 +560,7 @@ describe('who a chat is with', () => {
         // What she wrote was for Ben, and nobody else has it. It has gone to him, or asks to go again.
         const his = list.find(({ other }) => other === ben.account);
         const thread = await chatsOf(ann.engine).thread({
-          chat: his?.chat ?? '',
+          chat: ann.shown(his?.chat ?? ''),
           before: null,
           limit: 9,
         });
@@ -554,6 +581,202 @@ describe('who a chat is with', () => {
       },
     );
   });
+
+  it.each([false, true])(
+    'gets no yes that was said under another name while the server took its time, known: %s',
+    async (isKnown) => {
+      const { ann, ben, eve } = await people();
+      if (isKnown) await pair(ann, ben);
+      lieTo(ann, {
+        queue: (queue) =>
+          queue.person === eve.account ? { ...queue, person: ben.account } : queue,
+        invitation: (one) => ({ ...one, welcome: one.secrets }),
+      });
+      const hers = await eve.engine.begin(ann.account);
+      await eve.write(hers, 'let me in');
+      await ann.engine.sync();
+      let answers = (): void => undefined;
+      const answer = new Promise<void>((done) => (answers = done));
+      world.office.onItsWay = (route, _device, isAnswer) =>
+        route === ACCEPT && isAnswer ? answer : Promise.resolve();
+      const drawn = ann.shown(hers);
+      expect(drawn).toEqual({ kind: 'dm', chat: hers, person: ben.account });
+      const yes = chatsOf(ann.engine).accept({ chat: drawn });
+      await world.settled();
+      // Before the answer is there the server says whose the chat is.
+      lies = null;
+      await ann.engine.look();
+      await world.settled();
+      answers();
+      await expect(yes).rejects.toMatchObject({ code: 'wrong_person' });
+      await world.settled();
+      for (let hour = 0; hour < 6; hour += 1) {
+        await ann.engine.look();
+        await world.pass(3_600);
+      }
+      const row = { isAccepted: false, waitsForYes: true };
+      expect(ann.engine.kept.chats.get(hers)).toMatchObject(row);
+      const there = (await listOf(ann)).filter(({ other }) => other === eve.account);
+      expect(there).toMatchObject([{ chat: hers, isRequest: true }]);
+      // Pressed under a name that is not the one of the chat any more, it is none either.
+      await expect(chatsOf(ann.engine).accept({ chat: drawn })).rejects.toMatchObject({
+        code: 'wrong_person',
+      });
+      expect(ann.engine.kept.chats.get(hers)).toMatchObject(row);
+      // Nor is it declined by a "no" to somebody else.
+      await expect(chatsOf(ann.engine).deleteChat({ chat: drawn })).rejects.toMatchObject({
+        code: 'wrong_person',
+      });
+      expect(await ann.reads(hers)).toEqual(['other: let me in']);
+      await chatsOf(ann.engine).accept({ chat: ann.shown(hers) });
+      await world.settled();
+      expect(ann.engine.kept.chats.get(hers)).toMatchObject({ isAccepted: true });
+    },
+  );
+
+  it.each([true, false])(
+    'puts no lines under another name by the id of a chat that led to it, the text discarded: %s',
+    async (isDiscarded) => {
+      const { ann, ben, eve } = await people();
+      let known: Queue | null = null;
+      lieTo(ann, {
+        queue: (queue) => {
+          if (queue.person !== eve.account) return queue;
+          known = { ...queue, person: ben.account, isRequest: false };
+          return known;
+        },
+        known: () => known,
+        invitation: (one) => ({ ...one, welcome: one.secrets }),
+      });
+      const his = await ann.engine.begin(ben.account);
+      const drawn = ann.shown(his);
+      const hers = await eve.engine.begin(ann.account);
+      await eve.write(hers, 'from eve');
+      await ann.engine.sync();
+      const text = await ann.write(his, 'for ben only');
+      const hours = async (count: number): Promise<void> => {
+        for (let hour = 0; hour < count; hour += 1) {
+          for (const who of [ann, ben, eve]) {
+            await who.engine.look();
+            await world.settled();
+          }
+          await world.pass(3_600);
+        }
+      };
+      await hours(2);
+      expect(ann.engine.kept.chatOf(his)).toBe(hers);
+      if (isDiscarded) await ann.engine.discard(text);
+      lies = null;
+      await hours(6);
+      // The screen for Ben still has the id of before. It shows a chat with him, and none of her words.
+      const thread = await chatsOf(ann.engine).thread({ chat: drawn, before: null, limit: 9 });
+      expect(thread?.chat.other).toBe(ben.account);
+      expect(JSON.stringify(thread)).not.toContain('from eve');
+      await ann.write(his, 'here I am');
+      // Asking for his keys was in vain so often that the server gives them on the next day only.
+      await hours(30);
+      const [to] = await listOf(ben);
+      expect(await ben.reads(to?.chat ?? '')).toContain('other: here I am');
+      expect(await eve.reads(hers)).toEqual(['me: from eve']);
+      expect((await listOf(ann)).find(({ chat }) => chat === hers)).toMatchObject({
+        other: eve.account,
+        isRequest: true,
+      });
+    },
+  );
+
+  it('is still asked by the one whose chat was to take a text for somebody else', async () => {
+    const { ann, ben, eve } = await people();
+    const his = await pair(ann, ben);
+    lieTo(ann, {
+      queue: (queue) => (queue.person === eve.account ? { ...queue, person: ben.account } : queue),
+      invitation: (one) => ({ ...one, welcome: one.secrets }),
+    });
+    const hers = await eve.engine.begin(ann.account);
+    await eve.write(hers, 'let me in');
+    world.office.chats.delete(his);
+    for (let hour = 0; hour < 3; hour += 1) {
+      await ann.engine.look();
+      await world.pass(3_600);
+    }
+    // The text for Ben is to begin in the chat he seems to have asked in. The yes for it takes its time.
+    let answers = (): void => undefined;
+    const answer = new Promise<void>((done) => (answers = done));
+    let isAsked = false;
+    world.office.onItsWay = (route, _device, isAnswer) => {
+      if (route !== ACCEPT || !isAnswer) return Promise.resolve();
+      isAsked = true;
+      return answer;
+    };
+    await ann.write(his, 'for ben only');
+    await world.settled();
+    expect(isAsked).toBe(true);
+    lies = null;
+    for (let at = 0; at < 4; at += 1) {
+      void ann.engine.look();
+      await world.settled();
+      await world.pass(5);
+    }
+    expect(ann.engine.kept.chats.get(hers)?.people).toContain(eve.account);
+    answers();
+    await world.settled();
+    for (let hour = 0; hour < 30; hour += 1) {
+      for (const who of [ann, ben, eve]) await who.engine.look();
+      await world.pass(3_600);
+    }
+    const list = await listOf(ann);
+    expect(list.find(({ other }) => other === eve.account)).toMatchObject({
+      isRequest: true,
+      hasEnded: false,
+      last: { content: { body: 'let me in' } },
+    });
+    const read = await Promise.all((await listOf(ben)).map(({ chat }) => ben.reads(chat)));
+    expect(read.flat()).toContain('other: for ben only');
+    expect(await eve.reads(hers)).toEqual(['me: let me in']);
+  });
+
+  it.each([false, true])(
+    'declines nobody by a "no" to somebody else that reaches the server late, opened again: %s',
+    async (isRestarted) => {
+      const { ann, ben, eve } = await people();
+      lieTo(ann, {
+        queue: (queue) =>
+          queue.person === eve.account ? { ...queue, person: ben.account } : queue,
+        invitation: (one) => ({ ...one, welcome: one.secrets }),
+      });
+      const hers = await eve.engine.begin(ann.account);
+      await eve.write(hers, 'let me in');
+      await ann.engine.sync();
+      const drawn = ann.shown(hers);
+      expect(drawn).toEqual({ kind: 'dm', chat: hers, person: ben.account });
+      world.office.fault = (route, device) =>
+        device === ann.id && route.endsWith('/cleared') ? 'lost' : null;
+      await chatsOf(ann.engine).deleteChat({ chat: drawn });
+      await world.settled();
+      if (isRestarted) await ann.restart();
+      lies = null;
+      const hours = async (count: number): Promise<void> => {
+        for (let hour = 0; hour < count; hour += 1) {
+          await ann.engine.look();
+          await world.pass(3_600);
+        }
+      };
+      await hours(3);
+      world.office.fault = () => null;
+      world.office.asked();
+      // The pause after so many tries in vain is one of hours.
+      await hours(48);
+      expect(world.office.asked(ann.account).filter((one) => one.endsWith('/cleared'))).toEqual([]);
+      expect(await listOf(ann)).toMatchObject([
+        { chat: hers, other: eve.account, isRequest: true },
+      ]);
+      await chatsOf(ann.engine).accept({ chat: ann.shown(hers) });
+      await ann.write(hers, 'hello');
+      await world.pass(60);
+      await eve.engine.sync();
+      expect(await eve.reads(hers)).toEqual(['me: let me in', 'other: hello']);
+    },
+  );
 
   it('keeps the conversation it was first under', async () => {
     const { ann, ben } = await people();
@@ -588,7 +811,7 @@ describe('who a chat is with', () => {
     const chat = await pair(ann, ben);
     const chats = () => chatsOf(ann.engine);
     const personOf = async () =>
-      (await chats().thread({ chat, before: null, limit: 9 }))?.people.find(
+      (await chats().thread({ chat: ann.shown(chat), before: null, limit: 9 }))?.people.find(
         ({ account }) => account === ben.account,
       );
     expect((await personOf())?.named).toBeNull();
@@ -745,9 +968,191 @@ describe('comparing', () => {
     expect(now.digits).not.toEqual(shown.digits);
     expect((await match(now.code)).compared).toMatchObject({ stillTrue: true });
     // The line of the new keys stands above what came with them, by its place.
-    const thread = await chats.thread({ chat, before: null, limit: 9 });
+    const thread = await chats.thread({ chat: ann.shown(chat), before: null, limit: 9 });
     const types = thread?.lines.map((line) => line.type) ?? [];
     expect(types.indexOf('new_keys')).toBeGreaterThan(0);
     expect(types.indexOf('new_keys')).toBeLessThan(types.lastIndexOf('text'));
+  });
+});
+
+// What stands between a text and the wrong person whatever went wrong before it. These go around all of
+// it and put the wrong thing at the door itself.
+describe('at the door', () => {
+  const two = async () => {
+    const all = await people();
+    const [his, hers] = [await pair(all.ann, all.ben), await pair(all.eve, all.ann)];
+    await all.ann.engine.accept(hers);
+    await world.pass(60);
+    return { ...all, his, hers };
+  };
+  const forBen = (ben: Device) => ({ kind: 'dm', person: ben.account }) as const;
+
+  it.each([
+    ['a chat that is known', false],
+    ['a chat that begins', true],
+  ])('no text is encrypted for anybody it was not written for, in %s', async (_name, isNew) => {
+    const { ann, ben, eve, ...chats } = await two();
+    const dora = await world.device('dora');
+    const other = isNew ? dora : eve;
+    const wrong = isNew ? await ann.engine.begin(dora.account) : chats.hers;
+    const before = isNew ? [] : await eve.reads(chats.hers);
+    world.office.fault = (_route, device) => (device === ann.id ? 'lost' : null);
+    const message = await ann.write(chats.his, 'for ben only');
+    await ann.engine.kept.move(async (move) => {
+      const waiting = (await move.outgoing(message)) ?? expect.fail();
+      const line = (await move.ownText(message)) ?? expect.fail();
+      expect(waiting).toMatchObject({ sealed: null, writtenFor: forBen(ben) });
+      expect(line.writtenFor).toEqual(forBen(ben));
+      move.putOutgoing({ ...waiting, chat: wrong });
+      move.put('texts', message, wrong, UNPLACED + waiting.number, { ...line, chat: wrong });
+      move.changeChat(wrong, { hasOutgoing: true });
+    });
+    world.office.fault = () => null;
+    const hours = async (count: number): Promise<void> => {
+      for (let hour = 0; hour < count; hour += 1) {
+        for (const who of [ann, ben, other]) await who.engine.look();
+        await world.pass(3_600);
+      }
+    };
+    const isHeld = async (): Promise<void> => {
+      const asked = { chat: ann.shown(wrong), before: null, limit: 9 };
+      const thread = await chatsOf(ann.engine).thread(asked);
+      expect(thread?.lines.at(-1)).toMatchObject({
+        message,
+        content: { body: 'for ben only' },
+        state: 'refused',
+        refusal: 'wrong_person',
+      });
+      for (const { chat } of await listOf(other)) {
+        expect(await other.reads(chat)).not.toContain('other: for ben only');
+      }
+    };
+    await hours(6);
+    await isHeld();
+    await ann.restart();
+    // "Send again" is no way around it, and what was written is still there.
+    await ann.engine.sendAgain(message);
+    await hours(6);
+    await isHeld();
+    if (!isNew) expect(await eve.reads(chats.hers)).toEqual(before);
+    // It holds up nothing else.
+    await ann.write(wrong, 'for you');
+    await hours(3);
+    const [to] = (await listOf(other)).filter(({ other: by }) => by === ann.account);
+    expect(await other.reads(to?.chat ?? '')).toContain('other: for you');
+  });
+
+  it('an id is a chat or leads to one, and never both', async () => {
+    const { ann, ben, eve, his, hers } = await two();
+    const { kept } = ann.engine;
+    const led = world.newId();
+    const lead = { up: 0, status: null, waitsForYes: true, isUnproven: true };
+    await kept.move((move) => {
+      move.lead(led, { ...lead, to: his });
+      return Promise.resolve();
+    });
+    const row = ann.chat(hers);
+    const wrong: ((move: Move) => void)[] = [
+      (move) => {
+        move.putChat({ ...row, chat: led });
+      },
+      (move) => {
+        move.lead(hers, { ...lead, to: his });
+      },
+      (move) => {
+        move.dropChat(his);
+        move.lead(his, { ...lead, to: led });
+      },
+    ];
+    for (const step of wrong) {
+      const tried = kept.move((move) => {
+        step(move);
+        return Promise.resolve();
+      });
+      await expect(tried).rejects.toThrow('This id');
+    }
+    const holds = (): void => {
+      const { chats } = ann.engine.kept;
+      expect(chats.has(led)).toBe(false);
+      expect(chats.get(hers)?.people).toContain(eve.account);
+      expect(ann.engine.kept.chatOf(led)).toBe(his);
+      expect(chats.get(his)?.people).toContain(ben.account);
+    };
+    holds();
+    await ann.restart();
+    holds();
+  });
+
+  it.each([false, true])(
+    'one bad id among the chats sets that one aside, and the others go on, opened again: %s',
+    async (isRestarted) => {
+      const { ann, ben, eve, his, hers } = await two();
+      const dora = await world.device('dora');
+      const doras = await pair(dora, ann);
+      await ann.engine.accept(doras);
+      // An id that leads to the chat with Ben. The server names it in every list as one with somebody else.
+      const led = world.newId();
+      const lead = { up: 0, status: null, waitsForYes: true, isUnproven: false };
+      await ann.engine.kept.move((move) => {
+        move.lead(led, { ...lead, to: his });
+        return Promise.resolve();
+      });
+      lieTo(ann, { queue: (queue) => (queue.chat === hers ? { ...queue, chat: led } : queue) });
+      if (isRestarted) await ann.restart();
+      for (let round = 0; round < 6; round += 1) {
+        const [from, to] = [`from ${String(round)}`, `to ${String(round)}`];
+        for (const [who, chat] of [
+          [ben, his],
+          [dora, doras],
+        ] as const) {
+          await who.write(chat, from);
+          await ann.engine.look();
+          await world.settled();
+          expect(await ann.reads(chat)).toContain(`other: ${from}`);
+          await ann.write(chat, to);
+          await who.engine.look();
+          await world.settled();
+          expect(await who.reads(chat)).toContain(`other: ${to}`);
+        }
+        expect(ann.engine.setAside.get(led)).toBe('id_used_before');
+        await world.pass(3_600);
+      }
+      // Named by its own id again it goes on as well.
+      lies = null;
+      await eve.write(hers, 'still here');
+      await ann.engine.look();
+      await world.settled();
+      expect(await ann.reads(hers)).toContain('other: still here');
+      expect(await ann.reads(his)).not.toContain('other: still here');
+    },
+  );
+
+  it('no line comes into a chat its author is not in, nor an own one written for somebody else', async () => {
+    const { ann, ben, his, hers } = await two();
+    const mine = await ann.write(his, 'for ben only');
+    const { kept } = ann.engine;
+    const theirs = (await ann.lines(hers)).find((line) => line.type === 'text');
+    if (theirs?.type !== 'text') throw new Error('She has written one.');
+    const [first, second] = [await ann.reads(his), await ann.reads(hers)];
+    const isMismatch = { code: 'binding_mismatch' };
+    await expect(
+      kept.move((move) => {
+        move.changeChat(his, { unread: 7 });
+        move.putText({ ...theirs, chat: his }, 99);
+        return Promise.resolve();
+      }),
+    ).rejects.toMatchObject(isMismatch);
+    await expect(
+      kept.move(async (move) => {
+        const line = (await move.ownText(mine)) ?? expect.fail();
+        expect(line.writtenFor).toEqual(forBen(ben));
+        move.putText({ ...line, chat: hers }, 99);
+      }),
+    ).rejects.toMatchObject(isMismatch);
+    // Nothing of such a step stays, also not what came before it.
+    expect([await ann.reads(his), await ann.reads(hers)]).toEqual([first, second]);
+    expect(ann.chat(his).unread).not.toBe(7);
+    await ann.restart();
+    expect([await ann.reads(his), await ann.reads(hers)]).toEqual([first, second]);
   });
 });

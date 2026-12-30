@@ -1,7 +1,8 @@
 import { Engine } from '../client/engine.ts';
 import type { EngineNews } from '../client/engine.ts';
 import { httpPost } from '../client/http-post.ts';
-import type { Line } from '../client/rows.ts';
+import { onScreen } from '../client/rows.ts';
+import type { ChatOnScreen, Line } from '../client/rows.ts';
 import { memoryStore } from '../client/store-memory.ts';
 import type { DeviceStore } from '../client/store.ts';
 import { ProtectedError } from '../types.ts';
@@ -346,5 +347,13 @@ export class Device {
     const row = this.engine.kept.chats.get(this.engine.kept.chatOf(chat));
     if (row === undefined) throw new Error('This device does not know the chat.');
     return row;
+  }
+  /** As this device draws it now, by whatever id. A page keeps it, whoever the id leads to later. */
+  shown(chat: Uuid): ChatOnScreen {
+    const { kept } = this.engine;
+    const row = kept.chats.get(kept.chatOf(chat));
+    return row === undefined
+      ? { kind: 'dm', chat, person: null }
+      : { ...onScreen(row, this.account), chat };
   }
 }

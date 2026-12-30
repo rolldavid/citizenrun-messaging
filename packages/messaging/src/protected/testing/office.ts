@@ -116,6 +116,11 @@ export interface OfficeOfTests {
   asked: (of?: Uuid | null) => string[];
 }
 
+/** How the application's own routes are called in `fault` and `onItsWay`. */
+export const ACCEPT = 'the application: accept';
+export const BLOCK = 'the application: block';
+export const DOWNLOAD = 'the application: download';
+
 const refuse = (status: number, code: string): never => {
   throw new ServerRefusal(status, code);
 };
@@ -169,47 +174,67 @@ export class Office implements OfficeOfTests {
     this.#sessions.add(me);
     return {
       now: () => this.now,
-      request: async (request) => {
+      request: (request) => {
         // What travels is text, both ways.
         const sent = JSON.parse(JSON.stringify(request)) as PostRequest;
         const { route, id } = routeOf(sent);
         this.#asked.push({ account, route });
-        const fault = this.fault(route, device());
-        await this.onItsWay(route, device(), false);
-        if (fault === 'lost') throw new Error('no answer');
-        if (fault === 'silent') return new Promise<never>(() => undefined);
-        if (fault instanceof ServerRefusal) {
+        const work = (): unknown => {
+          const handler = this.#handlers[route] as
+            ((me: Session, input: object) => unknown) | undefined;
+          this.#gate.take(account, route, sent, this.now);
+          this.#endRequests();
+          if (handler === undefined) return refuse(404, 'not_found');
+          const answer: unknown = handler(me, { id, query: sent.query, body: sent.body });
+          return this.#gate.say(route, answer);
+        };
+        const onNo = (): void => {
           if (route.endsWith('/texts')) this.onRefused(sent.body as TextBody);
-          throw fault;
-        }
-        const handler = this.#handlers[route] as
-          ((me: Session, input: object) => unknown) | undefined;
-        this.#gate.take(account, route, sent, this.now);
-        this.#endRequests();
-        if (handler === undefined) return refuse(404, 'not_found');
-        const answer: unknown = handler(me, { id, query: sent.query, body: sent.body });
-        if (fault === 'unanswered') throw new Error('no answer');
-        const said = this.#gate.say(route, answer);
-        await this.onItsWay(route, device(), true);
-        return said;
+        };
+        return this.#travels(route, device(), work, onNo);
       },
-      block: (person, isBlocked) => {
-        if (isBlocked) this.blocks.add(`${account} ${person}`);
-        else this.blocks.delete(`${account} ${person}`);
-        return Promise.resolve();
-      },
-      download: () => Promise.reject(new Error('no answer')),
+      block: (person, isBlocked) =>
+        this.#travels(BLOCK, device(), () => {
+          if (isBlocked) this.blocks.add(`${account} ${person}`);
+          else this.blocks.delete(`${account} ${person}`);
+        }),
+      download: () =>
+        this.#travels(DOWNLOAD, device(), () => {
+          throw new Error('no answer');
+        }),
       // The application's own route: it knows conversations and nothing of chats.
-      accept: (conversation) => {
-        if (conversation === null) return Promise.reject(new Error('no conversation'));
-        const found = [...this.chats.values()].find((one) => conversationOf(one) === conversation);
-        if (found?.people.has(account) !== true || this.#hasDeclined(found, account)) {
-          return Promise.reject(new ServerRefusal(404, 'not_found'));
-        }
-        if (found.asked === account) found.asked = null;
-        return Promise.resolve();
-      },
+      accept: (conversation) =>
+        this.#travels(ACCEPT, device(), () => {
+          if (conversation === null) throw new Error('no conversation');
+          const found = [...this.chats.values()].find(
+            (one) => conversationOf(one) === conversation,
+          );
+          if (found?.people.has(account) !== true || this.#hasDeclined(found, account)) {
+            throw new ServerRefusal(404, 'not_found');
+          }
+          if (found.asked === account) found.asked = null;
+        }),
     };
+  }
+  /** The one way there and back. Whatever a client asks for goes through it, and can fail or be late. */
+  async #travels<T>(
+    route: string,
+    device: Uuid,
+    work: () => T,
+    onNo: () => void = () => undefined,
+  ): Promise<T> {
+    const fault = this.fault(route, device);
+    await this.onItsWay(route, device, false);
+    if (fault === 'lost') throw new Error('no answer');
+    if (fault === 'silent') return new Promise<never>(() => undefined);
+    if (fault instanceof ServerRefusal) {
+      onNo();
+      throw fault;
+    }
+    const answer = work();
+    if (fault === 'unanswered') throw new Error('no answer');
+    await this.onItsWay(route, device, true);
+    return answer;
   }
 
   /** What was asked since the last time, of one account or of all. */

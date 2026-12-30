@@ -144,7 +144,7 @@ describe('a request nobody has accepted', () => {
       expect(ben.chat(chat).status?.state).toBe('broken');
       const step = async (): Promise<void> => {
         await isStillAsked(ben, chat);
-        await ben.engine.markRead(chat, 10_000);
+        await ben.engine.markRead(chat, { chat: chat, order: 10_000 });
         await world.settled();
         expect(told).toEqual([]);
       };
@@ -167,7 +167,7 @@ describe('a request nobody has accepted', () => {
       expect(isAskedAtServer(other)).toBe(true);
       expect(await viewOf(ben, other)).toMatchObject({ isRequest: true, state: 'request' });
       expect(await ben.reads(other)).toContain('other: four');
-      await ben.engine.markRead(other, 10_000);
+      await ben.engine.markRead(other, { chat: other, order: 10_000 });
       await ben.restart();
       expect(await viewOf(ben, other)).toMatchObject({ isRequest: true, state: 'request' });
       expect(told).toEqual([]);

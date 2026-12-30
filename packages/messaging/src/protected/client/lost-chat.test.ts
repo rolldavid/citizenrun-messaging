@@ -108,9 +108,53 @@ describe('texts that go once more after a chat was lost', () => {
     await hours(3, ann, ben);
     expect((await read(ben, ann)).slice(2)).toEqual(['other: before', 'other: after']);
     expect((await read(ann, ben)).slice(2)).toEqual(['me: before', 'me: after']);
-    const thread = await chatsOf(ann.engine).thread({ chat, before: null, limit: 30 });
+    const thread = await chatsOf(ann.engine).thread({
+      chat: ann.shown(chat),
+      before: null,
+      limit: 30,
+    });
     const unsure = thread?.lines.filter((line) => line.type === 'text' && line.mayBeUnread);
     expect(unsure).toEqual([]);
+  });
+  it('are not called read by a screen that shows the lines of before', async () => {
+    const { ann, ben, chat } = await pair();
+    for (let at = 0; at < 6; at += 1) await ben.write(chat, String(at));
+    await rounds(ann, ben);
+    const chats = chatsOf(ann.engine);
+    const page = { before: null, limit: 50 };
+    const drawn = await chats.thread({ chat: ann.shown(chat), ...page });
+    const [first, last] = [drawn?.lines[0], drawn?.lines.at(-1)];
+    if (drawn === null || first === undefined || last === undefined) throw new Error('no lines');
+    lose();
+    await ben.write(chat, 'not seen yet');
+    await hours(3, ben, ann);
+    const view = async () => (await chats.list(null))[0];
+    expect(await view()).toMatchObject({ last: { content: { body: 'not seen yet' } } });
+    const unread = (await view())?.unread ?? 0;
+    expect(unread).toBeGreaterThan(0);
+    // The number it was drawn with is above every line of the chat that has followed.
+    await chats.markRead({ chat: drawn.chat.onScreen, upTo: last.stands });
+    await hours(1, ann, ben);
+    expect(await view()).toMatchObject({ unread: 1 });
+    const now = await chats.thread({ chat: ann.shown(chat), ...page });
+    const told = now?.lines.findLast(
+      (line) => line.type === 'text' && line.content !== null && 'body' in line.content,
+    );
+    if (told?.type !== 'text') throw new Error('no text');
+    const his = await chatsOf(ben.engine).thread({ chat: ben.shown(chat), ...page });
+    const mine = his?.lines.find((line) => line.type === 'text' && line.message === told.message);
+    expect(mine).toMatchObject({ content: { body: 'not seen yet' }, isSeen: false });
+    // The page before the first line that is drawn is none, and not one from the middle.
+    const before = await chats.thread({ ...page, chat: ann.shown(chat), before: first.stands });
+    expect(before).toMatchObject({ lines: [], hasBefore: false });
+    // Of another chat, or of one that waits, a number says nothing.
+    await chats.markRead({ chat: ann.shown(chat), upTo: { chat: world.newId(), order: 99 } });
+    expect(await view()).toMatchObject({ unread: 1 });
+    await chats.markRead({ chat: ann.shown(chat), upTo: told.stands });
+    await hours(1, ann, ben);
+    expect(await view()).toMatchObject({ unread: 0 });
+    const seen = await chatsOf(ben.engine).thread({ chat: ben.shown(chat), ...page });
+    expect(seen?.lines.find(({ key }) => key === mine?.key)).toMatchObject({ isSeen: true });
   });
   it('do not go to somebody this person has blocked', async () => {
     const { ann, ben, chat } = await pair();
@@ -132,7 +176,11 @@ describe('texts that go once more after a chat was lost', () => {
     await ann.write(chat, 'after');
     await hours(2, ann, ben);
     expect((await read(ann, ben)).slice(2)).toEqual(['me: before', 'me: after ...']);
-    const thread = await chatsOf(ann.engine).thread({ chat, before: null, limit: 30 });
+    const thread = await chatsOf(ann.engine).thread({
+      chat: ann.shown(chat),
+      before: null,
+      limit: 30,
+    });
     const before = thread?.lines.find(
       (line) =>
         line.type === 'text' && line.content?.t === 'text' && line.content.body === 'before',
@@ -230,7 +278,11 @@ describe('a text its author took back', () => {
     await hours(1, ann, ben);
     const now = await chatWith(ann, ben);
     expect((await read(ben, ann)).filter((line) => line.includes('PIN'))).toHaveLength(2);
-    const thread = await chatsOf(ann.engine).thread({ chat: now, before: null, limit: 30 });
+    const thread = await chatsOf(ann.engine).thread({
+      chat: ann.shown(now),
+      before: null,
+      limit: 30,
+    });
     const again = thread?.lines.findLast(
       (line) =>
         line.type === 'text' && line.content?.t === 'text' && line.content.body?.includes('PIN'),
@@ -359,7 +411,7 @@ describe('a conversation that was deleted', () => {
       device === ann.id && route.includes('envelopes') ? 'lost' : null;
     await ann.write(chat, 'my secret plan');
     await world.pass(30);
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await world.pass(60);
     world.office.fault = () => null;
     await hours(2, ann, ben);
@@ -372,7 +424,7 @@ describe('a conversation that was deleted', () => {
     world.office.fault = (route, device) =>
       device === ann.id && route === 'POST /protected-chats' ? 'unanswered' : null;
     await ann.write(chat, 'my secret plan');
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await world.settled();
     lose();
     if (kept !== undefined) world.office.chats.set(chat, kept);
@@ -385,7 +437,7 @@ describe('a conversation that was deleted', () => {
     const { ann, ben, chat } = await pair();
     const kept = world.office.chats.get(chat);
     const sendAgain = async (body: string): Promise<void> => {
-      const asked = { chat: await chatWith(ann, ben), before: null, limit: 50 };
+      const asked = { chat: ann.shown(await chatWith(ann, ben)), before: null, limit: 50 };
       const lines = (await chatsOf(ann.engine).thread(asked))?.lines ?? [];
       for (const line of lines) {
         if (line.type !== 'text' || line.content?.t !== 'text') continue;
@@ -413,7 +465,7 @@ describe('a conversation that was deleted', () => {
   });
   it('is no request because of one answer of the server', async () => {
     const { ann, ben, chat } = await pair();
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await world.settled();
     world.office.fault = (route, device) =>
       device === ann.id && route.endsWith('/texts')

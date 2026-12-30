@@ -405,10 +405,10 @@ describe('several devices of one person', () => {
     await ben.write(chat, 'news');
     await world.pass(30);
     expect([ann.chat(chat).unread, web.chat(chat).unread]).toEqual([1, 1]);
-    await web.engine.markRead(chat, web.chat(chat).last?.place ?? 0);
+    await web.engine.markRead(chat, { chat: chat, order: web.chat(chat).last?.place ?? 0 });
     await world.pass(30);
     expect(ann.chat(chat).unread).toBe(0);
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await world.pass(30);
     expect(await web.reads(chat)).toEqual([]);
     expect(await chatsOf(web.engine).list(null)).toEqual([]);
@@ -422,14 +422,14 @@ describe('several devices of one person', () => {
     await ben.write(chat, 'three');
     // The browser has read further already when the word comes, and once it has not read so far.
     await web.engine.sync();
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await world.settled();
     await web.engine.sync();
     expect(await web.reads(chat)).toEqual(['other: three']);
     expect(web.chat(chat).unread).toBe(1);
     await ben.write(chat, 'four');
     await ann.engine.sync();
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await ben.write(chat, 'five');
     await web.engine.sync();
     expect(await web.reads(chat)).toEqual(['other: five']);
@@ -492,7 +492,7 @@ describe('several devices of one person', () => {
     const seen = await web.reads(chat);
     // The server has it from the one device. What that one says to the other does not get there.
     world.office.fault = (route) => (route.endsWith('/texts') ? 'lost' : null);
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await world.settled();
     await web.engine.sync();
     expect(await web.reads(chat)).toEqual(seen);

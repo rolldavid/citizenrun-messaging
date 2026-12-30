@@ -24,7 +24,11 @@ const CONTENTS: Record<string, ProtectedContent> = {
 const texts = async (who: Device, chat: Uuid): Promise<string[]> =>
   (await who.reads(chat)).filter((line) => line.includes('from the train'));
 const stateOf = async (who: Device, chat: Uuid, message: Uuid): Promise<string | undefined> => {
-  const thread = await chatsOf(who.engine).thread({ chat, before: null, limit: 50 });
+  const thread = await chatsOf(who.engine).thread({
+    chat: who.shown(chat),
+    before: null,
+    limit: 50,
+  });
   const line = thread?.lines.find((one) => one.type === 'text' && one.message === message);
   return line?.type === 'text' ? line.state : undefined;
 };

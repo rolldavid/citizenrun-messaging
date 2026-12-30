@@ -100,7 +100,11 @@ describe('a chat with a device that is on no list any more', () => {
       await old.engine.sync();
       expect(await old.reads(chat)).toEqual(['other: first']);
       // The person sees that it did not go.
-      const thread = await chatsOf(ann.engine).thread({ chat, before: null, limit: 9 });
+      const thread = await chatsOf(ann.engine).thread({
+        chat: ann.shown(chat),
+        before: null,
+        limit: 9,
+      });
       expect(
         thread?.lines.find((line) => 'message' in line && line.message === message),
       ).toMatchObject({

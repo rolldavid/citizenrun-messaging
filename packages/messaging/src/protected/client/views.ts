@@ -13,9 +13,17 @@ import type {
 import { isShown } from './content.ts';
 import type { Kept } from './kept.ts';
 import type { NamesView } from './names.ts';
-import type { ChatRow, Line, OutgoingRow, TextRow, WaitReason } from './rows.ts';
+import type {
+  ChatOnScreen,
+  ChatRow,
+  Line,
+  LineStand,
+  OutgoingRow,
+  TextRow,
+  WaitReason,
+} from './rows.ts';
 import type { Why } from './rests.ts';
-import { isAsked, isDeclined } from './rows.ts';
+import { isAsked, isDeclined, onScreen } from './rows.ts';
 
 // What a screen draws of the protected chats: plain data, times in seconds, no key and no handle of the
 // core. Words, names and pictures of people are the application's.
@@ -75,6 +83,8 @@ export type DeviceView = {
 
 export type ChatView = {
   chat: Uuid;
+  /** What every call about this chat is given, as it was drawn when the person pressed. */
+  onScreen: ChatOnScreen;
   kind: Exclude<ChatKind, 'own'>;
   conversation: Uuid | null;
   room: Uuid | null;
@@ -129,11 +139,6 @@ export type ChatView = {
   unread: number;
   readPlace: number;
   /**
-   * In a chat of two: own texts up to this place have been read by the other one. Null while it is a
-   * request, and when nothing was read or it is not known.
-   */
-  otherReadPlace: number | null;
-  /**
    * Somebody had read these texts in another order than they stand here: the server gave two people two
    * orders. One line for the whole chat. Texts that were only on their way at the same time do not do it.
    */
@@ -142,8 +147,10 @@ export type ChatView = {
 
 export type LineView = {
   key: string;
-  /** Where it stands. The first one of a page is what the page before it is asked for with. */
+  /** Rises from line to line of one answer. */
   order: number;
+  /** Where it stands: for `markRead`, and for the page before this one, with its first line. */
+  stands: LineStand;
 } & (
   | {
       type: 'text';
@@ -167,6 +174,11 @@ export type LineView = {
        * server took it and it never came in the queue.
        */
       mayBeUnread: boolean;
+      /**
+       * Of an own text in a chat of two: the other one has read as far as this one. False while it is a
+       * request, and beside `mayBeUnread`: how far somebody has read says nothing of a text they never had.
+       */
+      isSeen: boolean;
       waitsFor: WaitReason | null;
       /** The server's code, when it was refused. */
       refusal: string | null;
@@ -284,12 +296,9 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     };
   }
   const asks = isAsked(row) && !isDeclined(row);
-  const read =
-    row.otherRead === null || asks
-      ? null
-      : ((await kept.get('texts', row.otherRead)) as Line | null);
   return {
     chat,
+    onScreen: onScreen(row, account),
     kind,
     conversation,
     room,
@@ -305,7 +314,6 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     last,
     unread,
     readPlace,
-    otherReadPlace: read?.chat === chat ? read.place : null,
     orderDiffers: row.orderDiffersAt !== null,
   };
 }
@@ -343,14 +351,16 @@ export async function listView(kept: Kept): Promise<ChatView[]> {
 
 export async function threadView(
   kept: Kept,
-  { chat, before, limit }: { chat: Uuid; before: number | null; limit: number },
-  personOf: (account: Uuid) => Promise<PersonView>,
-): Promise<ThreadView | null> {
+  { chat, before, limit }: { chat: Uuid; before: LineStand | null; limit: number },
+): Promise<Omit<ThreadView, 'people'> | null> {
   const row = kept.chats.get(chat);
   const view = row === undefined ? null : await chatView(kept, row);
   if (view === null) return null;
+  const order = before === null ? null : kept.orderIn(chat, before);
+  // Counted in a chat that is none of these two any more: there is no page before it here.
+  if (before !== null && order === null) return { chat: view, lines: [], hasBefore: false };
   const read = await kept.lines(chat, {
-    ...(before === null ? {} : { before }),
+    ...(order === null ? {} : { before: order }),
     limit: limit + 1,
     isNewestFirst: true,
   });
@@ -362,24 +372,33 @@ export async function threadView(
       line.type === 'text' ? [[line.message, line] as [Uuid, TextRow]] : [],
     ),
   );
+  const seen = view.isRequest || row === undefined ? null : await seenUpTo(kept, row);
   const lines: LineView[] = [];
   for (const { order, line } of rows) {
     if (line.type === 'text' && line.sentAgainAs !== undefined) continue;
     lines.push(
       line.type === 'text'
-        ? await textView(kept, order, line, outgoing, page)
+        ? await textView(kept, order, line, outgoing, page, seen)
         : noteView(kept, order, line),
     );
   }
-  const writers = lines.flatMap((line) => (line.type === 'text' && !line.isOwn ? [line.from] : []));
-  const accounts = new Set(view.other === null ? writers : [view.other]);
-  const people = await Promise.all([...accounts].map(personOf));
-  return { chat: view, lines, hasBefore, people };
+  return { chat: view, lines, hasBefore };
+}
+/** Of whom a screen of a chat tells something. */
+export function peopleOf({ chat, lines }: Pick<ThreadView, 'chat' | 'lines'>): Uuid[] {
+  if (chat.other !== null) return [chat.other];
+  return [
+    ...new Set(lines.flatMap((line) => (line.type === 'text' && !line.isOwn ? [line.from] : []))),
+  ];
 }
 
 function noteView(kept: Kept, order: number, note: Exclude<Line, TextRow>): LineView {
   const { at } = note;
-  const base = { key: `${note.type}/${String(order)}`, order };
+  const base = {
+    key: `${note.type}/${String(order)}`,
+    order,
+    stands: { chat: note.chat, order },
+  };
   switch (note.type) {
     case 'unreadable':
     case 'restarted':
@@ -405,12 +424,18 @@ function noteView(kept: Kept, order: number, note: Exclude<Line, TextRow>): Line
   }
 }
 
+/** Where the last text stands that the other one of two has read, in this chat. */
+async function seenUpTo(kept: Kept, { chat, otherRead }: ChatRow): Promise<number | null> {
+  const read = otherRead === null ? null : ((await kept.get('texts', otherRead)) as Line | null);
+  return read?.chat === chat ? read.place : null;
+}
 async function textView(
   kept: Kept,
   order: number,
   row: TextRow,
   outgoing: readonly OutgoingRow[],
   page: ReadonlyMap<Uuid, TextRow>,
+  seen: number | null,
 ): Promise<LineView> {
   const { key, chat, message, time, place, content } = row;
   const from = row.from.account;
@@ -424,6 +449,11 @@ async function textView(
   if (content === null) state = 'removed';
   else if (isHidden) state = 'blocked';
   else if (waiting !== undefined) state = onItsWay(waiting);
+  const mayBeUnread =
+    state === 'sent' &&
+    row.isUnsure != null &&
+    // While the queue is still being read, its place may come.
+    (row.isUnsure !== 'place' || (kept.chats.get(chat)?.status?.place ?? 0) > order);
   let replyTo: Extract<LineView, { type: 'text' }>['replyTo'] = null;
   if (row.replyTo !== null && !isHidden) {
     const known =
@@ -439,6 +469,7 @@ async function textView(
   return {
     key,
     order,
+    stands: { chat, order },
     type: 'text',
     message,
     from,
@@ -448,11 +479,8 @@ async function textView(
     content: isHidden ? null : content,
     replyTo,
     state,
-    mayBeUnread:
-      state === 'sent' &&
-      row.isUnsure != null &&
-      // While the queue is still being read, its place may come.
-      (row.isUnsure !== 'place' || (kept.chats.get(chat)?.status?.place ?? 0) > order),
+    mayBeUnread,
+    isSeen: state === 'sent' && !mayBeUnread && place !== null && seen !== null && place <= seen,
     waitsFor: waiting?.waitsFor?.reason ?? null,
     refusal: waiting?.refusal ?? null,
     removal: removing === undefined ? null : removing.state === 'refused' ? 'refused' : 'waiting',

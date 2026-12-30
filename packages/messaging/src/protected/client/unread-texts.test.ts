@@ -23,7 +23,11 @@ const rounds = async (...all: Device[]): Promise<void> => {
 };
 /** The own texts of a chat: those that stand as sent, and those that may not have been read. */
 async function ownOf(who: Device, chat: Uuid): Promise<{ sent: string[]; doubtful: string[] }> {
-  const thread = await chatsOf(who.engine).thread({ chat, before: null, limit: 50 });
+  const thread = await chatsOf(who.engine).thread({
+    chat: who.shown(chat),
+    before: null,
+    limit: 50,
+  });
   const own = (thread?.lines ?? []).flatMap((line) =>
     line.type === 'text' && line.isOwn && line.content?.t === 'text' ? [line] : [],
   );
@@ -34,7 +38,11 @@ async function ownOf(who: Device, chat: Uuid): Promise<{ sent: string[]; doubtfu
   return { sent: bodies(false), doubtful: bodies(true) };
 }
 const messageOf = async (who: Device, chat: Uuid, body: string): Promise<Uuid> => {
-  const thread = await chatsOf(who.engine).thread({ chat, before: null, limit: 50 });
+  const thread = await chatsOf(who.engine).thread({
+    chat: who.shown(chat),
+    before: null,
+    limit: 50,
+  });
   const line = thread?.lines.find(
     (one) => one.type === 'text' && one.content?.t === 'text' && one.content.body === body,
   );

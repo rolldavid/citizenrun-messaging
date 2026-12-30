@@ -11,8 +11,8 @@ import type {
   StateRecord,
 } from '../types.ts';
 import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from './bytes.ts';
-import { keyOfNote, newChat, waitedForYes } from './rows.ts';
-import type { ChatRow, Line, OutgoingRow, TextRow } from './rows.ts';
+import { UNPLACED, keyOfNote, newChat, waitedForYes } from './rows.ts';
+import type { ChatRow, Line, LineStand, OutgoingRow, TextRow } from './rows.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Why } from './rests.ts';
 import type { DeviceStore, Part, StoreChange, Table } from './store.ts';
@@ -84,7 +84,17 @@ export class Move {
     const row = this.chats.get(chat);
     return row === undefined ? (this.#kept.chats.get(chat) ?? null) : row;
   }
+  /** Where an id leads, with what this move has written. Null: it leads nowhere. */
+  leadOf(id: Uuid): Followed | null {
+    const lead = this.moved.get(id);
+    return lead === undefined ? (this.#kept.moved.get(id) ?? null) : lead;
+  }
+  /**
+   * An id is a chat, or it leads to one, and never both: else whoever asks for the chat is given another
+   * one's lines. The store holds one row for an id, and here neither is written over the other.
+   */
   putChat(given: ChatRow): void {
+    if (this.leadOf(given.chat) !== null) throw new Error('This id leads to another chat.');
     const row = given.isAccepted ? { ...given, waitsForYes: false } : given;
     this.chats.set(row.chat, row);
     this.put('chats', row.chat, '', 0, row);
@@ -107,21 +117,26 @@ export class Move {
     this.lead(from, { to, up, status, waitsForYes, isUnproven });
   }
   lead(from: Uuid, followed: Followed): void {
+    if (this.chat(from) !== null) throw new Error('This id is one of a chat.');
+    for (let to: Uuid | undefined = followed.to; to !== undefined; to = this.leadOf(to)?.to) {
+      if (to === from) throw new Error('This id would lead to itself.');
+    }
     this.moved.set(from, followed);
-    this.put('notes', `moved/${from}`, 'moved', 0, { from, ...followed });
+    this.put('chats', from, LEADS, 0, { from, ...followed });
   }
   /**
    * The server goes on with a chat another one had followed. Its id is that of a chat again, and what led
    * to it leads to the other one. Gives where this device stood in it: the core has kept that.
    */
   comesBack(chat: Uuid): Pick<Followed, 'status' | 'waitsForYes'> {
-    const followed = this.#kept.moved.get(chat);
-    if (followed === undefined) return { status: null, waitsForYes: true };
-    for (const [from, one] of this.#kept.moved) {
-      if (one.to === chat) this.lead(from, { ...one, to: followed.to, up: one.up + followed.up });
-    }
+    const followed = this.leadOf(chat);
+    if (followed === null) return { status: null, waitsForYes: true };
     this.moved.set(chat, null);
-    this.put('notes', `moved/${chat}`, 'moved', 0, null);
+    this.put('chats', chat, '', 0, null);
+    for (const from of this.#kept.moved.keys()) {
+      const one = this.leadOf(from);
+      if (one?.to === chat) this.lead(from, { ...one, to: followed.to, up: one.up + followed.up });
+    }
     return followed;
   }
 
@@ -176,7 +191,18 @@ export class Move {
     const key = `${chat}/${account}/${message}`;
     return { key, row: (await this.get('texts', key)) as TextRow | null };
   }
+  /** No line stands in a chat its author is not in, nor one this person has written for somebody else. */
   putText(row: TextRow, order: number): void {
+    const { kind = null, people = [] } = this.chat(row.chat) ?? {};
+    if (kind === 'dm') {
+      const { from, writtenFor } = row;
+      const isOwn = from.account === this.device.account;
+      const isFor =
+        writtenFor?.kind === 'dm' && (people.length === 0 || people.includes(writtenFor.person));
+      if (isOwn ? !isFor : !people.includes(from.account)) {
+        throw new ProtectedError('binding_mismatch');
+      }
+    }
     this.put('texts', row.key, row.chat, order, row);
   }
   outgoing(message: Uuid): Promise<OutgoingRow | null> {
@@ -191,6 +217,8 @@ export class Move {
 }
 
 const BLOCKED = 'blocked';
+/** Ids that lead to a chat stand beside the chats, each in the row the chat had. */
+const LEADS = 'moved';
 /** Neither opened nor begun here. Who is in it is known from the server alone. */
 export const neverOpened = ({ status, isNew, pending }: ChatRow): boolean =>
   status === null && !isNew && pending === null;
@@ -250,16 +278,20 @@ export class Kept {
       this.chats.set(chat.chat, { ...before, ...chat });
     }
     this.blocked = new Set((await this.get('notes', BLOCKED)) as Uuid[] | null);
-    for (const { value } of await this.list('notes', 'moved')) {
-      const {
-        from,
-        to,
-        up = 0,
-        status = null,
-        waitsForYes = waitedForYes({ status }),
-        isUnproven = false,
-      } = value as Partial<Followed> & { from: Uuid; to: Uuid };
-      this.moved.set(from, { to, up, status, waitsForYes, isUnproven });
+    for (const { value } of await this.list('chats', LEADS)) {
+      const { from, ...followed } = value as Followed & { from: Uuid };
+      this.moved.set(from, followed);
+    }
+  }
+
+  #commit({ chats, moved }: Move): void {
+    for (const [chat, row] of chats) {
+      if (row === null) this.chats.delete(chat);
+      else this.chats.set(chat, row);
+    }
+    for (const [from, followed] of moved) {
+      if (followed === null) this.moved.delete(from);
+      else this.moved.set(from, followed);
     }
   }
 
@@ -295,6 +327,13 @@ export class Kept {
       now = { chat: next.to, place: next.up === 0 ? now.place : Math.min(now.place - next.up, -1) };
     }
     return now;
+  }
+  /** The same for a line as a screen has drawn it. Null: it is none of this chat. */
+  orderIn(chat: Uuid, { chat: counted, order }: LineStand): number | null {
+    const now = this.placeOf(counted, order);
+    if (now.chat !== chat) return null;
+    // One that waits stands below all others, in whatever chat.
+    return order >= UNPLACED ? order : now.place;
   }
   /** What waits in a chat, the text included with which another one begins that is to follow it. */
   async waiting(chat: Uuid): Promise<OutgoingRow[]> {
@@ -360,6 +399,12 @@ export class Kept {
     });
   }
 
+  /** Reads in turn with the moves: what it gives was all true at one moment. It writes nothing. */
+  look<T>(work: () => Promise<T>): Promise<T> {
+    const answer = this.#turn.then(work);
+    this.#turn = answer.catch(() => undefined);
+    return answer;
+  }
   /** One move. If anything of it fails, the chats it touched are as they were stored. */
   move<T>(work: (move: Move) => Promise<T>): Promise<T> {
     const answer = this.#turn.then(async () => {
@@ -370,14 +415,7 @@ export class Kept {
         this.#owed.clear();
         // Only a move that took something from the core says that it works.
         if (move.writes.size > 0) this.#brokenInARow = 0;
-        for (const [chat, row] of move.chats) {
-          if (row === null) this.chats.delete(chat);
-          else this.chats.set(chat, row);
-        }
-        for (const [from, followed] of move.moved) {
-          if (followed === null) this.moved.delete(from);
-          else this.moved.set(from, followed);
-        }
+        this.#commit(move);
         return { given, touched: this.#touchedBy(move) };
       } catch (error) {
         await this.#undo(move);

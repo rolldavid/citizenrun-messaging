@@ -60,7 +60,7 @@ const numbersMatch = async (who: Device, person: Uuid): Promise<void> => {
   await chats.match({ person, code });
 };
 const thread = (who: Device, chat: Uuid) =>
-  chatsOf(who.engine).thread({ chat, before: null, limit: 50 });
+  chatsOf(who.engine).thread({ chat: who.shown(chat), before: null, limit: 50 });
 
 describe('a text the server withholds', () => {
   it('leaves a line each time a chat is ended to hide it', async () => {
@@ -308,7 +308,7 @@ describe('a chat the server says it does not know any more', () => {
     await rounds(ben, ann, ben);
     expect((await ben.reads(chat)).slice(0, before.length)).toEqual(before);
     expect((await thread(ben, chat))?.chat.orderDiffers).toBe(true);
-    await chatsOf(ben.engine).deleteChat({ chat });
+    await chatsOf(ben.engine).deleteChat({ chat: ben.shown(chat) });
     expect(await ben.reads(chat)).toEqual([]);
     expect(ben.chat(chat).orderDiffersAt).toBeNull();
   });
@@ -438,7 +438,7 @@ describe('two accounts with one name', () => {
     await rounds(ann);
     const chats = chatsOf(ann.engine);
     const isSaid = async (of: Uuid) =>
-      (await chats.thread({ chat: of, before: null, limit: 9 }))?.people[0]?.alsoNamed;
+      (await chats.thread({ chat: ann.shown(of), before: null, limit: 9 }))?.people[0]?.alsoNamed;
     const sees = (account: Uuid, handle: string, name: string) =>
       chats.sawNames({ people: [{ account, handle, name }] });
     expect(await isSaid(theirs)).toBe(false);
@@ -543,7 +543,7 @@ describe('a first text from a device that is on no list any more', () => {
     await ben.write(chat, 'from my phone');
     await rounds(ann);
     expect(await ann.reads(chat)).toEqual([...first, 'me: hello', 'other: from my phone']);
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     expect(await ann.reads(chat)).toEqual([]);
   });
   it('says nothing of a device that is on the list', async () => {

@@ -1,5 +1,6 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type {
+  ChatBinding,
   Hash,
   ChatStatus,
   Comparison,
@@ -36,8 +37,27 @@ import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './po
 import { Reader } from './reading.ts';
 import type { Halt } from './reading.ts';
 import { unsureAfterEnd } from './unsure.ts';
-import { UNPLACED, isAsked, isInvited, isDeclined, isPair, keyOfNote, newChat } from './rows.ts';
-import type { ChatRow, NoteRow, OutgoingRow, TextRow, WaitReason } from './rows.ts';
+import {
+  UNPLACED,
+  isAsked,
+  isInvited,
+  isDeclined,
+  isPair,
+  keyOfNote,
+  newChat,
+  onScreen,
+  writtenForIn,
+} from './rows.ts';
+import type {
+  ChatOnScreen,
+  ChatRow,
+  LineStand,
+  NoteRow,
+  OutgoingRow,
+  TextRow,
+  WaitReason,
+  WrittenFor,
+} from './rows.ts';
 import { StoreError } from './store.ts';
 import type { DeviceStore } from './store.ts';
 import { coreSealer, sealedStore } from './store-sealed.ts';
@@ -435,14 +455,18 @@ export class Engine {
       if (!this.#isRenamed(one)) continue;
       await this.#inTurn(one.chat, async () => {
         if (this.#isRenamed(one)) await this.#notTheirs(one.chat);
+        // While its turn was waited for, the chat with the one it was named for has followed it.
+        else if (this.#isUnled(one)) await this.#unlead(one.chat);
       });
     }
     await this.#kept.move(async (move) => {
       for (const one of news) {
+        if (!this.#isHeard(one)) continue;
         await this.#hear(move, one);
         await this.#isForeign(move, one);
       }
     });
+    news = news.filter((one) => this.#isHeard(one));
     for (const { chat, head } of news) this.#knowHead(chat, head);
     for (const { chat, isAccepted } of [...this.#kept.chats.values()]) {
       if (isAccepted) await this.#byItself('accepting', chat, () => this.#acceptedElsewhere(chat));
@@ -1073,14 +1097,16 @@ export class Engine {
         line.type === 'text' && line.from.account === account ? [{ order, line }] : [],
       );
       const hasTexts = waiting.length + own.length > 0;
+      // A screen may still hold an id that led here: it goes on leading to the one who was named.
+      const isHeld = [...this.#kept.moved.values()].some((one) => one.to === chat);
       const to = next?.chat ?? fresh;
-      if (hasTexts) {
+      if (hasTexts || isHeld) {
         if (next === undefined) move.putChat({ ...begunHere(fresh), people });
         // Also what waits there already, and what waits no more.
         for (const { order, line } of own) move.putText({ ...line, chat: to }, order);
         await this.#putTogether(move, chat, to, next === undefined ? WRONG_PERSON : null);
       }
-      if (hasTexts || next !== undefined) {
+      if (hasTexts || isHeld) {
         for (const [from, one] of this.#kept.moved) {
           if (one.to === chat) move.lead(from, { ...one, to, up: 0 });
         }
@@ -1266,9 +1292,7 @@ export class Engine {
    * application was closed. The same message id a second time changes nothing.
    */
   async send(input: {
-    chat: Uuid;
-    /** Whose name stands over it on the screen. In a chat with anybody else it is not sent. */
-    person?: Uuid | null;
+    chat: Named;
     message: Uuid;
     content: ProtectedContent;
     replyTo?: Uuid | null;
@@ -1279,15 +1303,10 @@ export class Engine {
     if (!maySend(input.content, input.files?.length ?? 0)) throw new AskedError('content_invalid');
     const chat = await this.#kept.move(async (move) => {
       // Only now: another chat may have taken the place of this one while the move waited.
-      const chat = this.#kept.chatOf(input.chat);
+      const chat = this.#kept.chatOf(idOf(input.chat));
       const row = move.chat(chat);
       if (row === null) throw new ProtectedError('unknown_chat');
-      const { person } = input;
-      if (person !== undefined) {
-        const { account } = this.#core.device;
-        const other = row.kind === 'dm' ? row.people.find((one) => one !== account) : null;
-        if (other !== person) throw new AskedError(WRONG_PERSON);
-      }
+      this.#mustBeAs(input.chat, row);
       const before = await this.#kept.outgoing(chat);
       wroteFirst(move, chat);
       await this.#put(move, { ...input, chat }, (before.at(-1)?.number ?? 0) + 1);
@@ -1301,13 +1320,20 @@ export class Engine {
     return this.#byItself('writing', chat, work, true);
   }
   /** Within a move. `number`: its place among those that wait. */
-  async #put(move: Move, input: Parameters<Engine['send']>[0], number: number): Promise<void> {
+  /** `writtenFor`: of a text that goes again, whom it was written for then. */
+  async #put(
+    move: Move,
+    input: Omit<Parameters<Engine['send']>[0], 'chat'> & { chat: Uuid; writtenFor?: WrittenFor },
+    number: number,
+  ): Promise<void> {
     const { chat, message, content, replyTo = null, files = [], uploads = [] } = input;
     const time = this.#host.now();
     if ((await move.outgoing(message)) !== null || (await move.ownText(message)) !== null) return;
+    const writtenFor = input.writtenFor ?? this.#writtenForIn(move, chat);
     move.putOutgoing({
       chat,
       message,
+      writtenFor,
       number,
       time,
       state: 'not_sent',
@@ -1331,6 +1357,7 @@ export class Engine {
         key: message,
         chat,
         message,
+        writtenFor,
         from,
         time,
         place: null,
@@ -1343,6 +1370,14 @@ export class Engine {
       },
       UNPLACED + number,
     );
+  }
+
+  /** Of what is written now. To somebody nobody has named yet nothing is written. */
+  #writtenForIn(move: Move, chat: Uuid): WrittenFor {
+    const row = move.chat(chat);
+    const writtenFor = row === null ? null : writtenForIn(row, this.#core.device.account);
+    if (writtenFor === null) throw new AskedError(WRONG_PERSON);
+    return writtenFor;
   }
 
   /** The first chat with somebody: it begins with its first text. The chat's id is made here. */
@@ -1375,11 +1410,12 @@ export class Engine {
     const chat = await this.#kept.move(async (move) => {
       const text = await move.ownText(message);
       if (text?.isUnsure == null || text.content === null) return null;
-      const { chat, content, files, replyTo } = text;
+      const { chat, content, files, replyTo, writtenFor } = text;
+      if (writtenFor === null) return null;
       const sentAgainAs = this.#host.newMessageId();
       move.putText({ ...text, sentAgainAs }, text.place ?? 0);
       const before = await this.#kept.outgoing(chat);
-      const again = { chat, message: sentAgainAs, content, files, replyTo };
+      const again = { chat, message: sentAgainAs, content, files, replyTo, writtenFor };
       await this.#put(move, again, (before.at(-1)?.number ?? 0) + 1);
       return chat;
     });
@@ -1431,19 +1467,44 @@ export class Engine {
       if (!isOver) throw error;
     }
   }
-  /** "Accept" under a request. From here on this device writes to the chat. */
-  async accept(of: Uuid): Promise<void> {
-    const chat = this.#kept.chatOf(of);
-    const row = this.#kept.chats.get(chat);
-    if (row === undefined) return;
-    if (isAsked(row) || row.isRequest) await this.#sayYes(row);
-    await this.#kept.move(async (move) => {
+  /** Whose name stood over a chat when something was said about it. What is said counts for nobody else. */
+  #mustBeAs(shown: Named, row: ChatRow | null): void {
+    if (typeof shown === 'string' || row === null) return;
+    const now = onScreen(row, this.#core.device.account);
+    const isSame =
+      now.kind === 'dm'
+        ? shown.kind === 'dm' && shown.person === now.person
+        : shown.kind === now.kind;
+    if (!isSame) throw new AskedError(WRONG_PERSON);
+  }
+  /** The chat behind the id a screen holds, when it is the one the screen shows. */
+  shownAs(shown: ChatOnScreen): Uuid {
+    const chat = this.#kept.chatOf(shown.chat);
+    this.#mustBeAs(shown, this.#kept.chats.get(chat) ?? null);
+    return chat;
+  }
+  /**
+   * "Accept" under a request. From here on this device writes to the chat. `person`: the one whose name
+   * stood there. While the server is told, the chat may turn out to be with somebody else: the yes was not
+   * said to that one.
+   */
+  async accept(of: Named): Promise<void> {
+    const asked = this.#kept.chats.get(this.#kept.chatOf(idOf(of)));
+    if (asked === undefined) return;
+    this.#mustBeAs(of, asked);
+    const named = onScreen(asked, this.#core.device.account);
+    if (isAsked(asked) || asked.isRequest) await this.#sayYes(asked);
+    // Another chat with the same person may have taken its place meanwhile.
+    const chat = await this.#kept.move(async (move) => {
+      const chat = this.#kept.chatOf(idOf(of));
       const known = move.chat(chat);
-      if (known?.status == null) {
+      if (known === null) return chat;
+      this.#mustBeAs(named, known);
+      if (known.status === null) {
         // Its keys come with the next text of either side.
         move.changeChat(chat, { isRequest: false, isAccepted: true });
         await this.#tellAccepted(move, chat);
-        return;
+        return chat;
       }
       await this.#kept.open(chat);
       const { status } = move.took(await this.#core.chats.acceptRequest(chat, this.#host.now()));
@@ -1452,6 +1513,7 @@ export class Engine {
       // Now the other one may see how far this person has read.
       const message = await this.#newestSeen(move, chat, 0);
       if (message !== null) this.#reader.hasRead(move, chat, message);
+      return chat;
     });
     void this.#guarded(async () => {
       const own = this.#own;
@@ -1469,11 +1531,12 @@ export class Engine {
   }
 
   /** Takes an own text away, here and on every device, once the server has the word of it. */
-  async remove(from: Uuid, message: Uuid): Promise<void> {
+  async remove(from: Named, message: Uuid): Promise<void> {
     const chat = await this.#kept.move(async (move) => {
-      const chat = this.#kept.chatOf(from);
+      const chat = this.#kept.chatOf(idOf(from));
+      this.#mustBeAs(from, move.chat(chat));
       const text = await move.ownText(message);
-      if (text?.chat !== chat || text.content === null) return null;
+      if (text?.chat !== chat || text.content === null || text.writtenFor === null) return null;
       const waiting = await move.waiting(chat);
       if (text.state === 'sending' && (await move.outgoing(message))?.goesAgain === undefined)
         return null;
@@ -1503,7 +1566,10 @@ export class Engine {
         for (const word of words) move.dropOutgoing(word.message);
         number += 1;
         isNew = true;
-        const word = waitsNew(chat, this.#host.newMessageId(), { t: 'remove', message: id });
+        const word = waitsNew(chat, text.writtenFor, this.#host.newMessageId(), {
+          t: 'remove',
+          message: id,
+        });
         move.putOutgoing({ ...word, number, time: this.#host.now() });
       }
       if (isNew) move.changeChat(chat, { hasOutgoing: true });
@@ -1550,17 +1616,22 @@ export class Engine {
   }
 
   /** The person has seen the chat up to a place. */
-  async markRead(of: Uuid, place: number): Promise<void> {
-    const chat = this.#kept.chatOf(of);
-    const row = this.#kept.chats.get(chat);
-    if (row === undefined || place <= row.readPlace) return;
-    await this.#kept.move(async (move) => {
-      const before = move.chat(chat)?.readPlace ?? place;
+  async markRead(of: Named, upTo: LineStand): Promise<void> {
+    const isTold = await this.#kept.move(async (move) => {
+      const chat = this.#kept.chatOf(idOf(of));
+      const row = move.chat(chat);
+      if (row === null) return false;
+      this.#mustBeAs(of, row);
+      // Counted in another chat it says nothing here: seen a little later is no harm, seen by nobody is.
+      const place = this.#kept.orderIn(chat, upTo);
+      // One that waits does not tell which of the others were there to be seen.
+      if (place === null || place >= UNPLACED || place <= row.readPlace) return false;
       await this.#seen(move, chat, place);
-      const message = await this.#newestSeen(move, chat, before);
+      const message = await this.#newestSeen(move, chat, row.readPlace);
       if (message !== null) this.#reader.hasRead(move, chat, message);
+      return row.kind === 'dm';
     });
-    if (row.kind === 'dm') void this.#guarded(() => this.#errands.run());
+    if (isTold) void this.#guarded(() => this.#errands.run());
   }
   async #seen(move: Move, chat: Uuid, place: number): Promise<void> {
     const now = move.chat(chat);
@@ -1594,12 +1665,13 @@ export class Engine {
    * among them, and from the other devices of this person. The other one keeps theirs. A new text brings
    * the chat back, with that text alone.
    */
-  async deleteChat(of: Uuid): Promise<void> {
+  async deleteChat(of: Named): Promise<void> {
     const chat = await this.#kept.move(async (move) => {
-      const chat = this.#kept.chatOf(of);
+      const chat = this.#kept.chatOf(idOf(of));
       const row = move.chat(chat);
       if (row === null) return chat;
       if (row.kind !== 'dm') throw new AskedError('not_of_two_people');
+      this.#mustBeAs(of, row);
       // One that could not be opened is declined up to where the server says that it stands.
       const place =
         row.status === null ? Math.max(placeOf(row), this.#heads.get(chat) ?? 0) : placeOf(row);
@@ -2075,16 +2147,17 @@ export class Engine {
         const text = await this.#seal(next).catch((error: unknown) => {
           if (error instanceof ProtectedError && stepAfter(error.code) === 'wait') return null;
           if (error instanceof ProtectedError && error.code === 'malformed') return 'malformed';
+          if (error instanceof NotForThem) return WRONG_PERSON;
           throw error;
         });
         if (text === null) return null;
-        if (text === 'malformed') return text;
+        if (text === 'malformed' || text === WRONG_PERSON) return text;
         const lists = move.chat(chat)?.lists ?? 0;
         return this.#keepSealed(move, next, move.took(text), lists);
       }));
     if (sealed === null) return 'not_now';
     if (sealed === 'gone') return 'went';
-    if (sealed === 'malformed') {
+    if (sealed === 'malformed' || sealed === WRONG_PERSON) {
       // It never leaves, whatever comes. The ones behind it are not held up by it.
       await this.#notStored(next, { state: 'refused', refusal: sealed });
       return 'went';
@@ -2139,7 +2212,13 @@ export class Engine {
     return 'went';
   }
 
-  #seal({ chat, message, time, replyTo, content, files }: OutgoingRow): Promise<SealedText> {
+  /** The one way out. Whatever has led here: it is encrypted for whom it was written, or not at all. */
+  async #seal(row: OutgoingRow): Promise<SealedText> {
+    const { chat, message, time, replyTo, content, files, writtenFor } = row;
+    const { binding } = await this.#core.chats.status(chat, this.#host.now());
+    if (!isGroupFor(binding, writtenFor, this.#core.device.account)) {
+      throw new NotForThem();
+    }
     return this.#core.chats.seal({ chat, message, time, replyTo, content, files });
   }
   async #keepSealed(
@@ -2923,7 +3002,11 @@ export class Engine {
           },
         });
       })
-      .catch((error: unknown) => this.#unlessUnusable(by, error));
+      .catch((error: unknown) =>
+        error instanceof NotForThem && next !== null
+          ? this.#notStored(next, { state: 'refused', refusal: WRONG_PERSON })
+          : this.#unlessUnusable(by, error),
+      );
     return 'went';
   }
 
@@ -2958,9 +3041,15 @@ export class Engine {
       hasOutgoing: true,
     };
     try {
-      await this.#inTurn(chat, async () => {
+      const isTheirs = await this.#inTurn(chat, async () => {
+        // The server was told, and the turn waited for: the chat may be one with somebody else by now.
+        const now = this.#kept.chats.get(chat);
+        const isThere = aside === undefined || now !== undefined;
+        if (!isThere || (now !== undefined && !isPair(now.people, people))) return false;
         await this.#begin(row, next);
+        return true;
       });
+      if (!isTheirs) return 'went';
     } catch (error) {
       const isNo = error instanceof PostError && error.reason === 'not_found';
       if (aside === undefined || !isNo) throw error;
@@ -3369,11 +3458,12 @@ export class Engine {
     const onTheWay = takenBack(await move.waiting(chat));
     return (await move.lines(chat)).flatMap(({ line }) => {
       if (line.type !== 'text' || line.removedAt === undefined) return [];
-      const { message, removedAt, sealedFor = null } = line;
+      const { message, removedAt, writtenFor, sealedFor = null } = line;
+      if (writtenFor === null) return [];
       const isRecent = now - removedAt <= CLIENT_PACE.newIdAfterSeconds;
       if (!isRecent || onTheWay.has(message) || sealedFor !== (list?.identity ?? null)) return [];
       const word = { t: 'remove', message } as const;
-      return [{ ...waitsNew(chat, this.#host.newMessageId(), word), time: now }];
+      return [{ ...waitsNew(chat, writtenFor, this.#host.newMessageId(), word), time: now }];
     });
   }
   /** After a new period: it begins behind whatever waits. */
@@ -3413,7 +3503,12 @@ export class Engine {
       isAny = true;
     }
     const answered = old?.newestOther?.place ?? 0;
-    const again: { order: number; line: TextRow; content: NonNullable<TextRow['content']> }[] = [];
+    const again: {
+      order: number;
+      line: TextRow;
+      content: ProtectedContent;
+      writtenFor: WrittenFor;
+    }[] = [];
     for (const { order, line } of lines) {
       if (line.type !== 'text' || line.from.account !== account) continue;
       const { message, time, content, files, sealedFor = null, isUnsure = null } = line;
@@ -3423,8 +3518,10 @@ export class Engine {
       const isOfToday = now - time <= CLIENT_PACE.newIdAfterSeconds;
       const isTheirs = sealedFor !== null && sealedFor === list?.identity;
       if (!isDoubtful || !isOfToday || !isTheirs || line.sentAgainAs !== undefined) continue;
-      if (content === null || files.length > 0) continue;
-      if ((await move.outgoing(message)) === null) again.push({ order, line, content });
+      if (content === null || files.length > 0 || line.writtenFor === null) continue;
+      if ((await move.outgoing(message)) === null) {
+        again.push({ order, line, content, writtenFor: line.writtenFor });
+      }
     }
     const words = await this.#wordsAgain(move, chat);
     if (again.length + words.length === 0) return isAny;
@@ -3435,10 +3532,10 @@ export class Engine {
       const text = await move.ownText(row.message);
       if (text !== null) move.putText(text, UNPLACED + number);
     }
-    for (const [at, { order, line, content }] of again.entries()) {
+    for (const [at, { order, line, content, writtenFor }] of again.entries()) {
       const { message, time, files, replyTo, place, contentHash, isUnsure } = line;
       const number = at + 1;
-      const row = { ...waitsNew(chat, message, content), number, time, replyTo, files };
+      const row = { ...waitsNew(chat, writtenFor, message, content), number, time, replyTo, files };
       move.putOutgoing({ ...row, goesAgain: true });
       const stoodIn = [...(line.stoodIn ?? []), ...(place === null ? [] : [chat])];
       const stood = { chat, place, order, contentHash, isUnsure };
@@ -3744,8 +3841,14 @@ const throughNextPeriod = ({ outside, notJoined, unopened, passedInvitation }: C
 const takenBack = (waiting: readonly OutgoingRow[]): ReadonlySet<Uuid> =>
   new Set(waiting.flatMap(({ content }) => (content.t === 'remove' ? [content.message] : [])));
 /** Nothing has happened to it yet. */
-const waitsNew = (chat: Uuid, message: Uuid, content: ProtectedContent): OutgoingRow => ({
+const waitsNew = (
+  chat: Uuid,
+  writtenFor: WrittenFor,
+  message: Uuid,
+  content: ProtectedContent,
+): OutgoingRow => ({
   chat,
+  writtenFor,
   message,
   number: 0,
   time: 0,
@@ -3834,3 +3937,16 @@ function hasSamePeople(move: Move, from: Uuid, to: Uuid): boolean {
   if (one === null || two === null || one.kind !== two.kind) return false;
   return one.kind === 'dm' ? isPair(one.people, two.people) : one.kind === 'own';
 }
+/** Somebody is in the group a text was not written for. */
+class NotForThem extends Error {}
+/** By the group of the core alone, whatever a row or the server says. */
+const isGroupFor = (binding: ChatBinding, writtenFor: WrittenFor, self: Uuid): boolean => {
+  if (binding.kind !== writtenFor.kind) return false;
+  const others = binding.roster.map(({ account }) => account).filter((one) => one !== self);
+  if (writtenFor.kind === 'group') return binding.chat === writtenFor.chat;
+  if (writtenFor.kind === 'own') return others.length === 0;
+  return others.length === 1 && others[0] === writtenFor.person;
+};
+/** From a screen always as it was shown. By its id alone only within, and in tests. */
+export type Named = Uuid | ChatOnScreen;
+const idOf = (named: Named): Uuid => (typeof named === 'string' ? named : named.chat);
