@@ -97,3 +97,121 @@ describe('a place the server tells for a text', () => {
     expect(read.includes('other: two') || read.includes('(missing)')).toBe(true);
   });
 });
+
+describe('a change the server keeps back', () => {
+  /** Both know each other, and Ben reads nothing of the change of Ann. */
+  async function kept() {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await ben.engine.sync();
+    await ben.engine.accept(chat);
+    await ben.write(chat, 'two');
+    await ann.engine.sync();
+    let isLying = true;
+    const queue = world.office.chats.get(chat);
+    lyingServer(
+      world,
+      (account, route, answer: { queues?: { envelopes: { kind: string }[] }[] }) =>
+        isLying && account === ben.account && route === 'POST /chat-queues/envelopes'
+          ? {
+              ...answer,
+              queues: answer.queues?.map((one) => ({
+                ...one,
+                envelopes: one.envelopes.filter(({ kind }) => kind !== 'change'),
+              })),
+            }
+          : answer,
+    );
+    await ben.restart();
+    world.office.now += 15 * 86_400;
+    await ann.restart();
+    await ann.write(chat, 'three');
+    expect(queue?.envelopes.some(({ kind }) => kind === 'change')).toBe(true);
+    await ben.engine.sync();
+    await world.pass(600);
+    return { ann, ben, chat, honest: () => (isLying = false) };
+  }
+
+  it('does not end what the two write to each other', async () => {
+    const { ann, ben, chat, honest } = await kept();
+    honest();
+    await ben.write(chat, 'four');
+    for (let hour = 0; hour < 12; hour += 1) await world.pass(3_600);
+    await ann.engine.sync();
+    await ann.write(chat, 'five');
+    await world.pass(600);
+    await ben.engine.sync();
+    expect(await ann.reads(chat)).toContain('other: four');
+    expect(await ben.reads(chat)).toContain('other: five');
+    expect(await ben.reads(chat)).toContain('(missing)');
+  });
+});
+
+describe('a server that was set back', () => {
+  it('goes on with the chat before, and both are in it', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await ben.engine.sync();
+    await ben.engine.accept(chat);
+    await ben.write(chat, 'two');
+    await ann.engine.sync();
+    const before = world.office.chats.get(chat);
+    if (before === undefined) throw new Error('no chat');
+    world.office.chats.delete(chat);
+    await ann.write(chat, 'three');
+    for (let hour = 0; hour < 3; hour += 1) await world.pass(3_600);
+    await ben.engine.sync();
+    await world.pass(60);
+    expect(await ben.reads(chat)).toContain('other: three');
+    const [after] = [...world.office.chats.values()].filter(({ kind }) => kind === 'dm');
+    expect(after?.chat).not.toBe(chat);
+    world.office.chats.delete(after?.chat ?? chat);
+    world.office.chats.set(chat, before);
+    await ann.write(chat, 'four');
+    for (let hour = 0; hour < 3; hour += 1) await world.pass(3_600);
+    await ben.write(chat, 'five');
+    for (let hour = 0; hour < 3; hour += 1) await world.pass(3_600);
+    for (const who of [ann, ben]) await who.engine.sync();
+    const words = async (who: Device): Promise<string[]> =>
+      (await who.reads(chat)).map((line) => line.replace(/^\w+: /, ''));
+    for (const who of [ann, ben]) {
+      const read = await words(who);
+      expect(read.filter((line) => !line.startsWith('('))).toEqual([
+        'one',
+        'two',
+        'three',
+        'four',
+        'five',
+      ]);
+      expect(read).toContain('(restarted)');
+    }
+  });
+});
+
+describe('a period both begin', () => {
+  it('is that of the one whose request came first, also when the other one had no answer', async () => {
+    const { ann, ben, chat } = await lost();
+    // Ann has lost the change as well, and Ben is the first to begin again.
+    let isLost = true;
+    const id = ann.id;
+    world.office.fault = (route, device) =>
+      isLost && device === id && route.endsWith('/periods') ? 'lost' : null;
+    await ann.engine.kept.move(async (move) => {
+      await ann.engine.kept.open(chat);
+      const { place = 0 } = ann.chat(chat).status ?? {};
+      const { status } = move.took(
+        await ann.engine.core.chats.skip(chat, place, true, world.office.now),
+      );
+      move.changeChat(chat, { status });
+    });
+    await ann.engine.sync();
+    expect(ann.chat(chat).pending).toMatchObject({ way: 'period', isUnanswered: true });
+    await ben.restart();
+    isLost = false;
+    for (let hour = 0; hour < 3; hour += 1) await world.pass(3_600);
+    expect(ann.chat(chat)).toMatchObject({ pending: null, trouble: null });
+    await bothWrite({ ann, ben, chat });
+  });
+});

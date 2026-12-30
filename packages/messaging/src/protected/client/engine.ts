@@ -950,6 +950,7 @@ export class Engine {
       await this.#stopFor(chat, 'not_in');
       return;
     }
+    await this.#giveWay(chat, period);
     let isSecond = false;
     for (;;) {
       const step = await this.#tryToJoin(chat, { ...invitation, place }, period);
@@ -2713,7 +2714,10 @@ export class Engine {
       } else if (line.place !== null) {
         const place = line.place - above;
         move.putText({ ...line, chat: to, place }, place);
-      } else if (!outgoing.has(line.message)) move.putText({ ...line, chat: to }, order);
+      } else if (!outgoing.has(line.message)) {
+        // The server had it, and its place was never read: it stays among those it was written with.
+        move.putText({ ...line, chat: to }, order - above);
+      }
     }
     const { last } = old;
     if (last !== null && move.chat(to)?.last === null) {
@@ -2836,17 +2840,30 @@ export class Engine {
       await this.#started(chat, pending, null);
       return 'went';
     }
-    const { before } = pending;
-    await this.#kept.move(async (move) => {
-      // The core has given up the period before for this one. It goes back there: from a period that came
-      // to nothing it could not join another one of the same number, nor begin it again.
-      if (before != null) await this.#kept.putBack(move, chat, before);
-      move.changeChat(chat, { pending: null });
-    });
+    await this.#goBack(chat, pending);
     if (isBegun) await this.#join(chat, place, period);
     // Else a text came to the old period first. It is passed, and the start goes behind it.
     await this.#readFirst(chat);
     return 'read_first';
+  }
+  /**
+   * The core has given up the period before for this one. It goes back there: from a period that came to
+   * nothing it could not join another one of the same number, nor begin it again.
+   */
+  #goBack(
+    chat: Uuid,
+    { before }: Extract<OutgoingChange, { way: 'start' | 'period' }>,
+  ): Promise<void> {
+    return this.#kept.move(async (move) => {
+      if (before != null) await this.#kept.putBack(move, chat, before);
+      move.changeChat(chat, { pending: null });
+    });
+  }
+  /** Somebody else has begun the period this device was about to begin, and brings it in. */
+  async #giveWay(chat: Uuid, period: number): Promise<void> {
+    const pending = this.#kept.chats.get(chat)?.pending ?? null;
+    if (pending === null || pending.way === 'change' || pending.before == null) return;
+    if (pending.prepared.period <= period) await this.#goBack(chat, pending);
   }
   async #isBegunAt(chat: Uuid, place: number): Promise<boolean> {
     const [first] = (await this.#arrivedIn(chat, place - 1))?.arrived ?? [];
