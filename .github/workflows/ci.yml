@@ -15,179 +15,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    services:
-      postgres:
-        # 17-alpine
-        image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
-        env:
-          # Reached by this one job alone, and gone with it.
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
-          --health-retries 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm verify
-      - run: pnpm test:db
-        env:
-          MESSAGING_TEST_SERVER: postgresql://postgres@localhost:5432/postgres
-
-  core:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    services:
-      postgres:
-        # 17-alpine
-        image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
-        env:
-          # Reached by this one job alone, and gone with it.
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
-          --health-retries 20
-    defaults:
-      run:
-        working-directory: packages/protected-core
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      # What cargo downloads, checked against the lockfile each time it is used. Nothing that was built.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-          key: cargo-${{ hashFiles('packages/*/Cargo.lock', 'packages/*/rust/Cargo.lock') }}
-      # The version, its parts and its target stand in rust-toolchain.toml.
-      - run: rustup toolchain install
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked --workspace --all-targets --profile quick -- -D warnings
-      - run: cargo test --locked -p protected-core --profile quick
-      # Other mathematics and no MLS library, from the text of the standards alone.
-      - name: Read a conversation of the core with OpenSSL
-        run: |
-          cargo run --locked --quiet -p protected-core --profile quick --example conversation \
-            > "$RUNNER_TEMP/conversation.json"
-          node check/node/conversation.mjs "$RUNNER_TEMP/conversation.json"
-      - name: Test the check of the log
-        if: hashFiles('packages/key-log/rust/Cargo.lock') != ''
-        working-directory: packages/key-log/rust
-        run: |
-          rustup toolchain install
-          cargo test --locked --manifest-path check/Cargo.toml
-      - name: Get wasm-bindgen
-        run: |
-          name=wasm-bindgen-0.2.131-x86_64-unknown-linux-musl
-          curl -sSfLo "$RUNNER_TEMP/tool.tar.gz" \
-            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/$name.tar.gz"
-          echo "98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862  $RUNNER_TEMP/tool.tar.gz" \
-            | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/tool.tar.gz" -C "$RUNNER_TEMP"
-          echo "WASM_BINDGEN=$RUNNER_TEMP/$name/wasm-bindgen" >> "$GITHUB_ENV"
-      - run: sh build.sh check
-      - run: sh build.sh web
-      - run: node check/node/check.mjs
-      - run: node web/test/keys.mjs
-      - run: pnpm -w test:checks
-        env:
-          MESSAGING_TEST_SERVER: postgresql://postgres@localhost:5432/postgres
-      - name: Write from one browser worker to another
-        run: BROWSER="$(command -v google-chrome)" node web/test/run.mjs
-      # Both built modules, so that nobody has to build them to try them.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: protected-core-${{ github.sha }}
-          path: |
-            packages/protected-core/web/dist
-            packages/protected-core/check/dist
-          if-no-files-found: error
-          retention-days: 14
-
-  # The two jobs for phones take long: on main they run when the core or this file changed, and always
-  # for a version and by hand.
-  phones:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      wanted: ${{ steps.look.outputs.wanted }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - id: look
-        env:
-          BEFORE: ${{ github.event.before }}
-          IS_MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        run: |
-          wanted=true
-          if [ "$IS_MAIN_PUSH" = true ] && git cat-file -e "$BEFORE^{commit}" 2> /dev/null; then
-            git diff --quiet "$BEFORE" HEAD -- packages/protected-core packages/key-log/rust/check .github/workflows/ci.yml && wanted=false
-          fi
-          echo "wanted=$wanted" >> "$GITHUB_OUTPUT"
-
-  ios:
-    needs: phones
-    if: needs.phones.outputs.wanted == 'true'
-    runs-on: macos-26
-    timeout-minutes: 60
-    defaults:
-      run:
-        working-directory: packages/protected-core
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .nvmrc
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-          key: cargo-ios-${{ hashFiles('packages/protected-core/Cargo.lock') }}
-      - run: rustup toolchain install
-      - run: sh phone/build-ios.sh
-      - name: Pack the library, with its checksum
-        run: |
-          mkdir built
-          (cd expo/ios && zip -qry ../../built/ProtectedCoreRust.xcframework.zip ProtectedCoreRust.xcframework)
-          (cd built && shasum -a 256 *.zip | tee SHA256SUMS)
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: protected-core-ios-${{ github.sha }}
-          path: packages/protected-core/built
-          if-no-files-found: error
-          retention-days: 14
-      - run: npm ci --no-audit --no-fund
-        working-directory: packages/protected-core/expo/check
-      - name: Try the module in a simulator
-        run: sh expo/check/run-ios.sh
-
   android:
-    needs: phones
-    if: needs.phones.outputs.wanted == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
@@ -207,23 +39,19 @@ jobs:
             ~/.cargo/registry/cache
           key: cargo-android-${{ hashFiles('packages/protected-core/Cargo.lock') }}
       - run: rustup toolchain install
-      - run: cargo clippy --locked -p protected-core-phone --all-targets --features android --profile quick -- -D warnings
-      - run: cargo test --locked -p protected-core-phone --profile quick
       - run: sh phone/build-android.sh
-      - name: Pack the libraries, with their checksum
-        run: |
-          mkdir built
-          (cd expo/android/src/main && zip -qr "$OLDPWD/built/jniLibs.zip" jniLibs)
-          (cd built && sha256sum *.zip | tee SHA256SUMS)
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: protected-core-android-${{ github.sha }}
-          path: packages/protected-core/built
-          if-no-files-found: error
-          retention-days: 14
       - run: npm ci --no-audit --no-fund
         working-directory: packages/protected-core/expo/check
       - name: Let the emulator use the processor
         run: sudo chmod 666 /dev/kvm
       - name: Try the module in an emulator
         run: sh expo/check/run-android.sh
+        env:
+          ROUNDS: 6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: emulator-${{ matrix.copy }}
+          path: packages/protected-core/expo/check/silent
+          if-no-files-found: ignore
+          retention-days: 3

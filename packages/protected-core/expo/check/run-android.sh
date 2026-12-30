@@ -62,23 +62,69 @@ done
 echo "the emulator started after about $waited seconds"
 
 "$adb" install android/app/build/outputs/apk/release/app-release.apk
-"$adb" logcat -c
-"$adb" shell am start -W -n org.example.protectedcorecheck/.MainActivity
-result=
-tries=0
-while [ -z "$result" ] && [ "$tries" -lt 150 ]; do
-  sleep 2
-  tries=$((tries + 1))
-  result=$("$adb" logcat -d | grep -o 'protected-core-check: .*' | head -1 || true)
+app=org.example.protectedcorecheck
+silent=$PWD/silent
+mkdir -p "$silent"
+
+# Everything about an application that says nothing, before anything is done to it.
+look() {
+  echo "=== round $1, silent for $2 seconds"
+  "$adb" exec-out screencap -p > "$silent/round-$1-$2.png" || true
+  pid=$("$adb" shell pidof $app || true)
+  echo "--- the process: ${pid:-gone}"
+  "$adb" shell uptime || true
+  echo '--- its whole log'
+  [ -z "$pid" ] || "$adb" logcat -d --pid="$pid" | tail -150 || true
+  echo '--- what is resumed and has the focus'
+  "$adb" shell dumpsys activity activities \
+    | grep -E 'Resumed|mFocused|mSleeping|KeyguardShowing|mLastPaused' || true
+  "$adb" shell dumpsys window \
+    | grep -E 'mCurrentFocus|mFocusedApp|mFocusedWindow|KeyguardShowing|mAwake|mScreenOn' || true
+  "$adb" shell dumpsys power | grep -E 'mWakefulness=|mIsPowered|Display Power' || true
+  "$adb" root > /dev/null || true
+  sleep 3
+  "$adb" wait-for-device
+  if [ -n "$pid" ]; then
+    echo '--- the threads'
+    "$adb" shell ps -T -p "$pid" -o TID,S,WCHAN:32,CMD || true
+    echo '--- the stacks of Java'
+    "$adb" shell kill -3 "$pid" || true
+    sleep 5
+    "$adb" shell 'cat "/data/anr/$(ls -t /data/anr | head -1)"' > "$silent/round-$1-$2-java.txt" || true
+    cat "$silent/round-$1-$2-java.txt"
+    echo '--- the stacks below Java'
+    "$adb" shell debuggerd -b "$pid" > "$silent/round-$1-$2-native.txt" || true
+    cat "$silent/round-$1-$2-native.txt"
+  fi
+  echo '--- the Keystore'
+  "$adb" shell 'debuggerd -b "$(pidof keystore2)"' | grep -vE '^$' | head -150 || true
+  "$adb" logcat -d > "$silent/round-$1-$2-log.txt" || true
+}
+
+failed=0
+round=1
+while [ "$round" -le "${ROUNDS:-1}" ]; do
+  "$adb" shell am force-stop $app
+  "$adb" shell pm clear $app > /dev/null
+  "$adb" logcat -c
+  "$adb" shell am start -W -n $app/.MainActivity
+  started=$(date +%s)
+  result=
+  looked=
+  while [ -z "$result" ] && [ $(($(date +%s) - started)) -lt 200 ]; do
+    sleep 1
+    result=$("$adb" logcat -d | grep -o 'protected-core-check: .*' | head -1 || true)
+    if [ -z "$result" ] && [ -z "$looked" ] && [ $(($(date +%s) - started)) -ge 40 ]; then
+      look "$round" 40
+      looked=yes
+    fi
+  done
+  echo "ROUND $round: ${result:-no result} (after $(($(date +%s) - started)) seconds)"
+  "$adb" logcat -d | grep -o 'protected-core-s.*' || true
+  case $result in
+    'protected-core-check: ok'*) ;;
+    *) failed=1 ;;
+  esac
+  round=$((round + 1))
 done
-echo "${result:-no result}"
-case $result in
-  'protected-core-check: ok'*) ;;
-  *)
-    "$adb" logcat -d '*:E' | tail -80
-    echo '--- what the application said, and whether it still runs'
-    "$adb" logcat -d | grep -E 'protected-core-|ReactNative|AndroidRuntime|SoLoader|ANR in' | tail -40 || true
-    "$adb" shell pidof org.example.protectedcorecheck || true
-    exit 1
-    ;;
-esac
+exit "$failed"

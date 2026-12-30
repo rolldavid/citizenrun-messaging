@@ -1,6 +1,6 @@
 import { registerRootComponent, requireNativeModule } from 'expo';
 import { createElement, useEffect, useState } from 'react';
-import { Text } from 'react-native';
+import { AppState, Text } from 'react-native';
 
 // Tries the module on a real system: a device opens, is found again with its records, and is erased.
 // The result goes to the log of the system in one line that run-ios.sh and run-android.sh look for.
@@ -11,6 +11,8 @@ const NOW = Math.floor(Date.now() / 1000);
 function expect(what, isRight) {
   if (!isRight) throw new Error(what);
 }
+/** The last one in the log is the one that did not end. */
+const step = (name) => globalThis.console.log(`protected-core-step: ${name}`);
 /** What gives no answer must not be waited for, a window nobody closes for one. */
 const within = (seconds, promise) =>
   Promise.race([
@@ -20,7 +22,9 @@ const within = (seconds, promise) =>
     ),
   ]);
 async function answerOf(promise, what) {
+  step(`${what}, asked`);
   const { answer, error, handle } = await within(60, promise);
+  step(`${what}, answered`);
   expect(`${what}: ${error}`, error === undefined);
   return { answer, handle };
 }
@@ -33,7 +37,9 @@ async function askPasskey(core, handle) {
       'recovery.create',
       JSON.stringify({ secret: { type: 'ask', options: JSON.stringify(options) }, now: NOW }),
     );
+  step('a wrong question');
   const wrong = await ask({ rpId: 'example.org' });
+  step('a passkey');
   expect(`a question without its parts: ${wrong.error}`, wrong.error === 'malformed');
   const options = { challenge: 'AQIDBAUGBwgJCgsMDQ4PEA', rpId: 'example.org' };
   const none = await within(60, ask(options));
@@ -47,7 +53,14 @@ async function askPasskey(core, handle) {
 
 async function run() {
   globalThis.console.error('protected-core-started');
+  globalThis.setInterval(
+    () => step(`a timer runs, the application is ${AppState.currentState}`),
+    5_000,
+  );
+  AppState.addEventListener('change', (state) => step(`the application is ${state}`));
+  step(`load, the application is ${AppState.currentState}`);
   const core = requireNativeModule('ProtectedCore');
+  step('loaded');
   const input = (records) => JSON.stringify({ account: ANN, deviceClass: 'ios', records });
   const open = (records, isKept = true) =>
     core.open(ANN, input(records), isKept, records.length > 0);
@@ -65,6 +78,7 @@ async function run() {
   const wrong = await core.call(first.handle, 'begin', '{');
   expect('a code for what is refused', wrong.error === 'malformed' && !('answer' in wrong));
   const passkey = await askPasskey(core, first.handle);
+  step('a passkey, answered');
   await answerOf(core.close(first.handle), 'close');
   expect(
     'nothing after closing',
