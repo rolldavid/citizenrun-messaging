@@ -1348,11 +1348,23 @@ impl Core {
                 }
             };
         }
-        // Everybody goes by the lists this device knows now.
-        for (account, person) in &mut after.0 {
-            if let (Some(_), Some(list)) = (person.list, self.known.list(account)) {
-                person.list = Some((list.identity, list.number()));
+        // Everybody goes by the lists this device knows now, but for those of whom an old device stays: it
+        // waits for an owner or admin, or its identity was never seen here and may be the newer one.
+        let mut stays: BTreeSet<Id> = BTreeSet::new();
+        for (_, leaf) in &members {
+            let is_out = removed.iter().any(|(_, gone)| gone.name == leaf.name);
+            let list = self.known.list(&leaf.name.account);
+            if !is_out && list.is_none_or(|list| !is_listed(&list.devices, leaf)) {
+                stays.insert(leaf.name.account);
             }
+        }
+        for (account, person) in &mut after.0 {
+            let before = chat.roster.0.get(account).and_then(|person| person.list);
+            person.list = match (person.list, self.known.list(account)) {
+                (Some(_), _) if before.is_some() && stays.contains(account) => before,
+                (Some(_), Some(list)) => Some((list.identity, list.number())),
+                (list, _) => list,
+            };
         }
         let binding = chat.binding.with(&self.crypto, &after)?;
         let change = chat.roster.change_to(&after);

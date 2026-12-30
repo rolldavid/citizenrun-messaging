@@ -267,6 +267,64 @@ fn everybody_reads_everybody_and_a_stranger_only_once_their_list_is_here() {
     learn(&mut world.phones[DAN], id(CAT), vec![cats]);
     assert_eq!(body(&world.next(DAN).unwrap()), "from Cat");
 }
+/// Dan came in when he had never heard of Cat, and asks for her list only after she has lost her phone. He
+/// knows a Cat who is not the one in the group, and cannot tell which of the two came first.
+#[test]
+fn a_stranger_with_another_identity_by_now_does_not_keep_anybody_from_changing_the_group() {
+    let mut world = World::new(4);
+    let (mut dan, entry) = phone(id(DAN));
+    for who in [ANN, BEN] {
+        learn(&mut dan, id(who), vec![world.entries[who].clone()]);
+    }
+    world.phones[DAN] = dan;
+    world.entries[DAN] = entry.clone();
+    for who in [ANN, BEN, CAT] {
+        learn_new(&mut world.phones[who], id(DAN), &entry);
+    }
+    let invitation = world.start(&GROUP);
+    for who in [BEN, CAT, DAN] {
+        world.join(who, &invitation, 1).unwrap();
+    }
+    let (cat, entry) = phone(id(CAT));
+    world.phones[CAT] = cat;
+    world.entries[CAT] = entry.clone();
+    for who in [ANN, BEN, DAN] {
+        learn_new(&mut world.phones[who], id(CAT), &entry);
+    }
+    // He leaves her as she is in the group, and does everything else.
+    assert_eq!(world.status(DAN).unchecked, vec![id(CAT)]);
+    assert!(world.status(DAN).needed.is_none());
+    world.change(DAN, nothing()).unwrap();
+    for who in [ANN, BEN, DAN] {
+        assert!(matches!(world.read(who), Item::Change { .. }));
+    }
+    world.write(DAN, "I can write").unwrap();
+    assert_eq!(body(&world.read(BEN)), "I can write");
+    // Whoever knew her before takes the old phone out and the new one in, and Dan follows.
+    let needed = world.status(BEN).needed.unwrap();
+    assert_eq!((needed.add.len(), needed.remove.len()), (1, 1));
+    let package = world.package(CAT);
+    let input = ChangeInput {
+        add: vec![package],
+        remove: needed.remove,
+        ..nothing()
+    };
+    let prepared = world.change(BEN, input).unwrap();
+    for who in [ANN, BEN, DAN] {
+        assert!(matches!(world.read(who), Item::Change { .. }));
+    }
+    assert!(world.status(DAN).unchecked.is_empty());
+    for who in [ANN, BEN, DAN] {
+        learn_new(&mut world.phones[CAT], id(who), &world.entries[who].clone());
+    }
+    let place = world.queue.len() as u64;
+    world
+        .join(CAT, &prepared.invitation.unwrap(), place)
+        .unwrap();
+    world.write(CAT, "back again").unwrap();
+    assert_eq!(body(&world.read(DAN)), "back again");
+}
+
 /// A person who was known under other keys, as after the loss of all devices.
 fn learn_new(core: &mut Core, account: Uid, entry: &Raw) {
     learn(core, account, vec![entry.clone()]);
@@ -387,6 +445,32 @@ fn a_stopped_account_waits_for_an_owner_and_texts_go_on() {
     world.read(BEN);
     assert!(world.status(BEN).waits_for_lead.is_empty());
     assert_eq!(world.role(BEN, CAT), None);
+}
+
+/// Cat has another phone, and before anybody has changed the group her account is stopped. Her old one waits
+/// for Ann, and nobody else waits with it.
+#[test]
+fn a_stopped_account_whose_list_has_moved_holds_nobody_up() {
+    let mut world = World::group(&GROUP);
+    let (cat, entry) = phone(id(CAT));
+    world.phones[CAT] = cat;
+    for who in [ANN, BEN, DAN] {
+        learn_new(&mut world.phones[who], id(CAT), &entry);
+        world.stop(who, CAT, false);
+    }
+    let bens = world.status(BEN);
+    assert_eq!((bens.needed, bens.waits_for_lead), (None, vec![id(CAT)]));
+    world.change(BEN, nothing()).unwrap();
+    for who in [ANN, BEN, DAN] {
+        assert!(matches!(world.read(who), Item::Change { .. }));
+    }
+    world.write(BEN, "on we go").unwrap();
+    assert_eq!(body(&world.read(DAN)), "on we go");
+    world.needed(ANN).unwrap();
+    for who in [ANN, BEN, DAN] {
+        world.read(who);
+        assert_eq!(world.role(who, CAT), None);
+    }
 }
 
 #[test]
