@@ -34,11 +34,17 @@ say(`${size} people with ${devices} each are there`);
 let peak = 0;
 const run = promisify(execFile);
 async function weigh() {
-  const { stdout } = await run('ps', ['-A', '-o', 'ppid=,rss=,command=']);
+  const { stdout } = await run('ps', ['-A', '-o', 'pid=,ppid=,rss=,command=']);
+  const all = new Map();
   for (const line of stdout.split('\n')) {
-    const [, parent, kept, command] = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line) ?? [];
-    if (Number(parent) !== browser?.pid || !command.includes('--type=renderer')) continue;
-    peak = Math.max(peak, Number(kept) * 1024);
+    const [, pid, parent, kept, command] = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/.exec(line) ?? [];
+    if (pid) all.set(Number(pid), { parent: Number(parent), kept: Number(kept) * 1024, command });
+  }
+  // On Linux there are processes between the browser and its pages.
+  const isOurs = (pid) =>
+    pid === browser?.pid || (pid > 1 && all.has(pid) && isOurs(all.get(pid).parent));
+  for (const [pid, { kept, command }] of all) {
+    if (command.includes('--type=renderer') && isOurs(pid)) peak = Math.max(peak, kept);
   }
 }
 const others = {
