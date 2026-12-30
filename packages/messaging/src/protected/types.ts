@@ -1407,10 +1407,11 @@ export type QueueAnswer = {
   roomId: Uuid | null;
   period: number;
   /**
-   * The lowest number the next period may have. After a restore of the server's database it is above every
-   * number that was ever given, so that no device takes a new period for one it knows.
+   * The lowest number the next period may have, after a restore of the server's database and until one was
+   * begun: above every number that was ever given, so that no device takes a new period for one it knows.
+   * Null or missing: one more than this period.
    */
-  nextPeriod?: number | undefined;
+  nextPeriod?: number | null | undefined;
   epoch: number;
   head: number;
   ended: number;

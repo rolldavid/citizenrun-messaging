@@ -40,7 +40,7 @@ type QueueRow = Omit<Queue, 'epoch' | 'head' | 'ended' | 'lists'> & {
 };
 
 /** SQL: above every number a device may know from before a restore. */
-export const nextPeriodOf = (q: SQL): SQL => sql`greatest(${q}.period + 1, ${q}.next_period)`;
+const nextPeriodOf = (q: SQL): SQL => sql`greatest(${q}.period + 1, ${q}.next_period)`;
 
 const COLUMNS = sql`q.id, q.kind, q.conversation_id as "conversationId", q.room_id as "roomId",
   q.account_id as "accountId", q.period,

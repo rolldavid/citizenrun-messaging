@@ -338,7 +338,11 @@ describe('the mark of a restore', () => {
       await restore();
       await markAll(later(at));
       const queue = await readQueue(db(), chat);
-      expect(queue).toMatchObject({ period: 1 });
+      const { visibleTo: sees } = host.store;
+      const device = await deviceOf(db(), ben);
+      const of = { accountId: ben.account, deviceId: device.id, queueId: chat, sees };
+      const { period, nextPeriod } = (await readQueueOfDevice(db(), of)) ?? {};
+      expect({ period, nextPeriod }).toEqual({ period: 1, nextPeriod: queue?.nextPeriod });
       expect(queue?.nextPeriod).toBeGreaterThan(last);
       expect(await send(ann, chat)).toMatchObject({ ok: true });
       for (const lost of [2, last]) {
@@ -347,10 +351,7 @@ describe('the mark of a restore', () => {
       last = queue?.nextPeriod ?? 0;
       const begun = await begin(last);
       expect(begun).toMatchObject({ ok: true, queue: { period: last, nextPeriod: last + 1 } });
-      const { visibleTo: sees } = host.store;
-      const device = await deviceOf(db(), ben);
-      const of = { accountId: ben.account, deviceId: device.id, queueId: chat, sees };
-      expect(await readQueueOfDevice(db(), of)).toMatchObject({ nextPeriod: last + 1 });
+      expect(await readQueueOfDevice(db(), of)).toMatchObject({ nextPeriod: null });
     }
   });
 
