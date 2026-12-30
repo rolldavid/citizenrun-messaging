@@ -77,6 +77,21 @@ describe('a chat whose invitation never opens', () => {
     expect(await ben.reads(chat)).toContain('other: from ann');
   });
 
+  it('goes on when no answer came to the period this person began, and the old invitation is still named', async () => {
+    const { ann, ben, chat, lies } = await usedKeys();
+    lies.on = false;
+    world.office.fault = (route, device) =>
+      device === ben.id && route.endsWith('/periods') ? 'unanswered' : null;
+    await ben.write(chat, 'from ben');
+    await world.pass(30);
+    world.office.fault = () => null;
+    await hours(3, ann, ben);
+    expect(await ann.reads(chat)).toContain('other: from ben');
+    await ann.write(chat, 'from ann');
+    await hours(1, ann, ben);
+    expect(await ben.reads(chat)).toContain('other: from ann');
+  });
+
   it('goes on once this person has said yes, though nobody writes here', async () => {
     const { ann, ben, lies } = await usedKeys();
     lies.on = false;

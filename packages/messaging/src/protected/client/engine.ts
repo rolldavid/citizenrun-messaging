@@ -36,7 +36,7 @@ import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './po
 import { Reader } from './reading.ts';
 import type { Halt } from './reading.ts';
 import { unsureAfterEnd } from './unsure.ts';
-import { UNPLACED, isAsked, isDeclined, isPair, keyOfNote, newChat } from './rows.ts';
+import { UNPLACED, isAsked, isInvited, isDeclined, isPair, keyOfNote, newChat } from './rows.ts';
 import type { ChatRow, NoteRow, OutgoingRow, TextRow, WaitReason } from './rows.ts';
 import { StoreError } from './store.ts';
 import type { DeviceStore } from './store.ts';
@@ -442,8 +442,7 @@ export class Engine {
     }
     const invited = news.filter((one) => {
       const row = this.#kept.chats.get(one.chat);
-      const isNews = one.invitedAt !== null && one.period > (row?.notJoined ?? -1);
-      return isNews && row?.isOver !== true && !isInside(row);
+      return isInvited(row, one) && row?.isOver !== true && !isInside(row);
     });
     const unknown = invited.filter((one) => this.#isUnknown(one.chat));
     for (const one of invited) {
@@ -754,7 +753,7 @@ export class Engine {
     const conversation = this.#conversationOf(move, row, news);
     // A text from tomorrow would make all that come until then look as if they had been read.
     const read = news.read !== null && this.#isFromNow(news.read) ? news.read : null;
-    const isIn = news.invitedAt !== null && news.period > (row.notJoined ?? -1);
+    const isIn = isInvited(row, news);
     const outside =
       row.status === null && !row.isNew && !isIn ? { period: news.period, place: news.head } : null;
     if (
@@ -1106,8 +1105,10 @@ export class Engine {
         move.put('texts', keyOfNote(note), note.chat, note.place, note);
       }
       const outside = { period, place: Math.max(place, this.#heads.get(chat) ?? 0) };
+      const passedInvitation = place;
       // Whatever kept it out before is over: what is begun here has to go.
-      move.changeChat(chat, { people, notJoined: period, outside, isNew: false, trouble: null });
+      const isOut = { notJoined: period, outside, passedInvitation, trouble: null };
+      move.changeChat(chat, { ...isOut, people, isNew: false });
       return Promise.resolve();
     });
   }
@@ -3320,8 +3321,13 @@ export class Engine {
     const sealed = there.findLastIndex((row) => row.sealed !== null) + 1;
     const rest = there.slice(sealed);
     const all: OutgoingRow[] = there.slice(0, sealed);
+    // One that was to follow the other has a text from there, with its number. Times say less: one that got
+    // an id of another day has a new one.
+    const isBack = move.chat(from)?.previous === to;
+    const isBefore = (one: OutgoingRow, two: OutgoingRow): boolean =>
+      isBack ? one.number < two.number : one.time < two.time;
     for (const row of await move.waiting(from)) {
-      while (rest[0] !== undefined && rest[0].time < row.time) all.push(...rest.splice(0, 1));
+      while (rest[0] !== undefined && isBefore(rest[0], row)) all.push(...rest.splice(0, 1));
       all.push(row);
     }
     all.push(...rest);
@@ -3588,10 +3594,11 @@ const isStranger = (row: ChatRow | undefined): boolean => {
   return waitsForYes && !hasOutgoing && previous === null;
 };
 /** The way into a chat whose invitation does not open: a period of this device's own after that one. */
-const throughNextPeriod = ({ outside, notJoined, unopened }: ChatRow) => ({
+const throughNextPeriod = ({ outside, notJoined, unopened, passedInvitation }: ChatRow) => ({
   trouble: null,
   outside: outside ?? unopened,
   notJoined: Math.max(notJoined ?? 0, unopened?.period ?? 0),
+  passedInvitation: Math.max(passedInvitation ?? 0, unopened?.place ?? 0),
 });
 /** The texts whose author has taken them back, and the word of it still waits. */
 const takenBack = (waiting: readonly OutgoingRow[]): ReadonlySet<Uuid> =>

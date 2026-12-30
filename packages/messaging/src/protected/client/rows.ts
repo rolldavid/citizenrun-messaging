@@ -111,6 +111,8 @@ export type ChatRow = {
    * this device in, and it reads nothing: once this person writes or has said yes, the next period ends that.
    */
   unopened: { period: number; place: number } | null;
+  /** The place of the last invitation that brought this device nowhere. The server goes on naming it. */
+  passedInvitation?: number;
   /** The chat this one is to follow, as long as the server has not taken it. Nobody sees it before. */
   previous: Uuid | null;
 };
@@ -178,6 +180,21 @@ export const waitedForYes = ({
   !isAccepted &&
   !isNew &&
   (status === null ? isRequest : status.state === 'request');
+/**
+ * Whether the server names an invitation that is worth a try: not one that was tried in vain, nor one from
+ * before a period this device has begun itself and has no answer to yet.
+ */
+export function isInvited(
+  row: ChatRow | undefined,
+  { invitedAt, period }: { invitedAt: number | null; period: number },
+): boolean {
+  if (invitedAt === null) return false;
+  if (row === undefined) return true;
+  const { notJoined, passedInvitation = -1, pending } = row;
+  if (period <= (notJoined ?? -1) || invitedAt <= passedInvitation) return false;
+  const isBegunHere = pending !== null && pending.way !== 'change';
+  return !isBegunHere || invitedAt >= pending.prepared.place;
+}
 /** It has ended, and nothing of it is left here: it was declined. The next text begins another one. */
 export const isDeclined = ({ isOver, cleared, newestOther }: ChatRow): boolean =>
   isOver && cleared > 0 && newestOther === null;

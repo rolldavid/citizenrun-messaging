@@ -626,7 +626,8 @@ async function run(seed: number, story: string[]): Promise<void> {
     for (const who of both.filter((one) => !full.has(one))) {
       // No line that warns is taken away by anything a server does.
       const now = await warned(who);
-      expect(now).toBeGreaterThanOrEqual(warnings.get(who) ?? 0);
+      // But by the word of an author: whoever takes a text back explains where it is missing.
+      expect(now + takenBack.size).toBeGreaterThanOrEqual(warnings.get(who) ?? 0);
       warnings.set(who, now);
       await holdsRequests(who);
       await holdsWords(who);
