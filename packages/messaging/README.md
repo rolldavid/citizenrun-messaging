@@ -24,4 +24,20 @@ The first three load no other package. An entry never loads more than it says, s
 
 The application makes the tables, in migrations of its own, and opens every connection and transaction. The store says what it relies on: a server calls `requireDatabase(db)` when it starts, and stops when a column, a default or a unique key is not there, before anybody sends a message.
 
+What it needs of the application is passed in once, as a `Host`: who may see whom, whether sending is open, what is known about the public records, how other servers are told. Every part of it works in the transaction it is given.
+
+```ts
+const { enterDiscussion } = roomEntry(host);
+await db.transaction((tx) => enterDiscussion(tx, { subject, userIds, source, joinsOpen, now }));
+```
+
+Two rows of a room are held to the end of a transaction, always in this order:
+
+1. the room (`lockRoom`), by every message, removal, sanction and closing;
+2. its seats, by everything that changes who is in it. Seats of several rooms are taken in the order of their ids.
+
+A change of a group holds both (`lockGroup`). Whatever was read before a lock is read again under it. A server sets `lock_timeout` for each request and takes its turn with `./server/rules` first, so that a crowd at one room holds up no other.
+
+Only `text.ts` reads or writes what people wrote: the text of messages and the names of groups, invitations and files.
+
 Licensed under the Apache License 2.0.

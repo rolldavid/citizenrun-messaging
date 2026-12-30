@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { expect } from 'vitest';
+import { refusalOf, slowModeEnd } from '../../standing.ts';
 import { subjectKey } from '../../subject.ts';
 import type {
   DiscussionRecord,
@@ -14,6 +15,9 @@ import { roomEntry } from '../enter.ts';
 import type { EnterInput, EnterResult } from '../enter.ts';
 import { leaveDiscussion } from '../leave.ts';
 import type { LeaveOutcome } from '../leave.ts';
+import { roomLive } from '../live.ts';
+import { lockRoom, roomWrites } from '../send.ts';
+import { findSentRoomMessage, insertRoomMessage } from '../text.ts';
 
 // A small application around the store: people, blocks, records that lead to one another, a switch.
 
@@ -198,4 +202,54 @@ export async function waiting(db: Db, count = 1): Promise<void> {
       return row?.waiters;
     })
     .toBe(count);
+}
+
+export type Sent =
+  | { outcome: 'sent' | 'same' | 'conflict'; id: string }
+  | { outcome: 'not_found' | 'membership_changed' | 'slow_mode' }
+  | { outcome: 'refused'; reason: string };
+
+/** Sends as a server does: the room is held, then everything that may refuse is looked at again. */
+export async function send(
+  db: Db,
+  input: { roomId: string; userId: string; body?: string; sendKey?: string; now?: Date },
+): Promise<Sent> {
+  const { roomId, userId, body = 'Words', sendKey = randomUUID(), now = NOW } = input;
+  const content = { roomId, senderId: userId, sendKey, body, replyToId: null, shared: null };
+  return db.transaction(async (tx): Promise<Sent> => {
+    await lockRoom(tx, roomId);
+    const twin = await findSentRoomMessage(tx, { ...content, uploadId: null });
+    if (twin !== null) {
+      return { outcome: twin.same ? 'same' : 'conflict', id: twin.id };
+    }
+    const facts = await roomWrites(host).readWriteFacts(tx, { roomId, userId, now });
+    if (facts === null) {
+      return { outcome: 'not_found' };
+    }
+    const [behind] = await tx.execute<{ standing: RecordStanding }>(
+      sql`select t.standing from rooms r join test_records t on t.id = r.subject_id
+          where r.id = ${roomId}::uuid`,
+      'objects',
+    );
+    const refusal = refusalOf(facts, { record: behind ?? null, movedTo: null });
+    if (refusal !== null) {
+      return { outcome: 'refused', reason: refusal.reason };
+    }
+    if (slowModeEnd(facts, now) !== null) {
+      return { outcome: 'slow_mode' };
+    }
+    const id = randomUUID();
+    await insertRoomMessage(tx, { ...content, id, epoch: facts.epoch, status: 'sent', now });
+    await roomLive(host).emitRoomChange(tx, roomId);
+    return { outcome: 'sent', id };
+  });
+}
+
+/** Sends what nothing refuses, and gives its id. */
+export async function say(db: Db, roomId: string, userId: string, body: string): Promise<string> {
+  const sent = await send(db, { roomId, userId, body });
+  if (sent.outcome !== 'sent') {
+    throw new Error(`The message was not sent: ${sent.outcome}`);
+  }
+  return sent.id;
 }

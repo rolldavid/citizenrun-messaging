@@ -2,9 +2,11 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { build } from './lib/build.ts';
 import { privateIn, problemsOfPackage, undeclared } from './lib/content.ts';
+import { textOutside } from './lib/message-text.ts';
 import { ROOT, output, report } from './lib/repo.ts';
 
 // Reads every file git knows or would add, the sources of the package and the package as it is built.
+// Nothing private is in them, and only one file of the store touches what people wrote.
 
 const problems: string[] = [];
 const files = output('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'])
@@ -26,7 +28,7 @@ for (const name of files) {
     continue;
   }
   const text = bytes.toString('utf8');
-  problems.push(...privateIn(name, text));
+  problems.push(...privateIn(name, text), ...textOutside(name, text));
   if (/^packages\/[^/]+\/src\/(?!.*\/testing\/).*(?<!\.test)\.ts$/.test(name)) {
     problems.push(...undeclared(name, text, declared));
   }
