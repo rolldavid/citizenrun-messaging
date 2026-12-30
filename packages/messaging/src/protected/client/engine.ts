@@ -20,7 +20,7 @@ import { DeviceSetup } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
-import { isShown, readOwnWord } from './content.ts';
+import { isShown, maySend, readOwnWord } from './content.ts';
 import { Kept } from './kept.ts';
 import type { Move } from './kept.ts';
 import { requestOf } from './link-code.ts';
@@ -1167,6 +1167,7 @@ export class Engine {
     uploads?: readonly Uuid[];
   }): Promise<void> {
     if (!MESSAGE_ID.test(input.message)) throw new AskedError('message_id_invalid');
+    if (!maySend(input.content, input.files?.length ?? 0)) throw new AskedError('content_invalid');
     const chat = this.#kept.chatOf(input.chat);
     await this.#kept.move(async (move) => {
       const row = move.chat(chat);
@@ -1884,14 +1885,21 @@ export class Engine {
         await this.#kept.open(chat);
         const text = await this.#seal(next).catch((error: unknown) => {
           if (error instanceof ProtectedError && stepAfter(error.code) === 'wait') return null;
+          if (error instanceof ProtectedError && error.code === 'malformed') return 'malformed';
           throw error;
         });
         if (text === null) return null;
+        if (text === 'malformed') return text;
         const lists = move.chat(chat)?.lists ?? 0;
         return this.#keepSealed(move, next, move.took(text), lists);
       }));
     if (sealed === null) return 'not_now';
     if (sealed === 'gone') return 'went';
+    if (sealed === 'malformed') {
+      // It never leaves, whatever comes. The ones behind it are not held up by it.
+      await this.#notStored(next, { state: 'refused', refusal: sealed });
+      return 'went';
+    }
     const sent = { ...next, sealed };
     let place: number;
     try {

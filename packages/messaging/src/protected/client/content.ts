@@ -65,6 +65,23 @@ export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
     : null;
 }
 
+/** Half a sign cannot be written as bytes: what comes out at the other end would be another text. */
+const isWhole = (text: string): boolean => {
+  for (const sign of text) {
+    const code = sign.codePointAt(0) ?? 0;
+    if (code >= 0xd800 && code <= 0xdfff) return false;
+  }
+  return true;
+};
+const isWholeIn = (value: unknown): boolean =>
+  typeof value === 'string'
+    ? isWhole(value)
+    : typeof value !== 'object' || value === null || Object.values(value).every(isWholeIn);
+
+/** Whether it can be read at the other end. What cannot is not taken: it would never leave. */
+export const maySend = (content: ProtectedContent, files: number): boolean =>
+  isWholeIn(content) && readContent(content, files) !== null;
+
 /** What people write to each other. `null` when it is something else, or not whole. */
 export function readContent(value: unknown, handles: number): ProtectedContent | null {
   if (!isFields(value)) return null;
