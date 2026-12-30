@@ -526,3 +526,47 @@ fn a_new_period_gives_nobody_a_role_even_if_the_server_lets_it_through() {
     assert_eq!(world.role(CAT, ANN), Some(Role::Owner));
     assert_eq!(world.role(CAT, BEN), Some(Role::Member));
 }
+
+/// The time of a package is for whoever uses it. Whoever reads the change later, or by another clock, goes
+/// by the change.
+#[test]
+fn a_change_is_read_after_the_package_in_it_has_ended() {
+    let mut world = World::new(3);
+    let invitation = world.start(&GROUP[..2]);
+    world.join(BEN, &invitation, 1).unwrap();
+    let until = now() + 6;
+    let made = until - 84 * 86_400;
+    let (package, _, _) = world.phones[CAT]
+        .packages(1, false, made)
+        .unwrap()
+        .remove(0);
+    let cat = world.device(CAT);
+    let add = DevicePackage {
+        account: cat.account,
+        device: cat.device,
+        package: Raw(package),
+    };
+    let role = Some(Role::Member);
+    let input = ChangeInput {
+        add: vec![add],
+        roster: vec![RoleChange {
+            account: id(CAT),
+            role,
+        }],
+        ..nothing()
+    };
+    let change = world.change(ANN, input).unwrap();
+    while now() <= until {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    for who in [ANN, BEN] {
+        let item = world.read(who);
+        assert!(matches!(item, Item::Change { .. }), "{item:?}");
+        assert_eq!(world.status(who).brief.state, ChatState::Active);
+    }
+    world.join(CAT, &change.invitation.unwrap(), 2).unwrap();
+    world.write(BEN, "to all three").unwrap();
+    for who in [ANN, CAT] {
+        assert_eq!(body(&world.read(who)), "to all three");
+    }
+}

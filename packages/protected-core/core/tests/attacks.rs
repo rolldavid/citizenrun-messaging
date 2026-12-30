@@ -495,6 +495,46 @@ fn rubbish_as_a_change_ends_the_period_and_nothing_else() {
 }
 
 #[test]
+fn a_phone_whose_clock_is_wrong_by_up_to_two_days_can_be_written_to() {
+    // The clock of whoever makes the package, against that of whoever uses it.
+    let made_at = |time: u64| {
+        let (mut ann, mut ben) = (Phone::new(ANN), Phone::new(BEN));
+        ann.learn(&ben);
+        ben.learn(&ann);
+        let (package, _, _) = ben.core.packages(1, false, time).unwrap().remove(0);
+        ben.keep();
+        let device = Uid(ben.core.name().device);
+        let package = DevicePackage {
+            account: BEN,
+            device,
+            package: Raw(package),
+        };
+        let prepared = start(&mut ann, vec![package])?;
+        ann.core.chat_started(&CHAT.0, now()).unwrap();
+        ben.core.chat_join(join_input(&prepared, device)).unwrap();
+        ben.core.chat_accept(&CHAT.0, now()).unwrap();
+        let mut queue = Queue(vec![None]);
+        queue.text(&ann.seal(1, "to a wrong clock").unwrap());
+        Ok::<_, Error>(bodies(&ben.read(&queue)))
+    };
+    let some_hours = 5 * 3_600 + 36 * 60;
+    let clocks = [
+        now(),
+        now() + some_hours,
+        now() + DAY,
+        now() + 2 * DAY - 60,
+        now() - some_hours,
+        now() - DAY,
+    ];
+    for time in clocks {
+        assert_eq!(made_at(time).unwrap(), ["to a wrong clock"], "{time}");
+    }
+    // The end does not move, and a clock that is further ahead is still refused.
+    assert!(made_at(now() + 3 * DAY).is_err());
+    assert!(made_at(now() - 84 * DAY - 60).is_err());
+}
+
+#[test]
 fn an_old_package_does_not_get_in() {
     let (mut ann, mut ben) = (Phone::new(ANN), Phone::new(BEN));
     ann.learn(&ben);

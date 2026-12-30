@@ -1973,8 +1973,11 @@ impl Core {
                 None,
             ),
             None => {
+                // RFC 9420, 7.3: the time of a package is checked by whoever sends the change. Its reader
+                // may be days later, or go by another clock, and would lose the chat over it.
+                let policy = LeafNodeLifetimePolicy::Skip;
                 let done = group
-                    .process_message(&chat.provider, sealed)
+                    .process_message_with_lifetime_policy(&chat.provider, sealed, policy)
                     .map_err(|_| Error::ChangeRefused)?;
                 if done.aad() != open_part(id, period, None) {
                     return Err(Error::TextMismatch);

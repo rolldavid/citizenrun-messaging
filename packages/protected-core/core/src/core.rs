@@ -1343,14 +1343,14 @@ impl Core {
     }
 
     pub(crate) fn package(&mut self, last_resort: bool, now: u64) -> Result<Vec<u8>> {
+        let begins = now.saturating_sub(PACKAGE_BEGINS_BEFORE);
+        self.package_for(last_resort, Lifetime::init(begins, now + PACKAGE_LASTS))
+    }
+    fn package_for(&mut self, last_resort: bool, lifetime: Lifetime) -> Result<Vec<u8>> {
         let keys = self.device.keys.pair()?;
         let mut builder = KeyPackage::builder()
             .leaf_node_capabilities(Self::capabilities())
-            // An hour back, for a clock that is a little ahead.
-            .key_package_lifetime(Lifetime::init(
-                now.saturating_sub(3_600),
-                now + PACKAGE_LASTS,
-            ));
+            .key_package_lifetime(lifetime);
         if last_resort {
             builder = builder.mark_as_last_resort();
         }
@@ -1617,5 +1617,22 @@ mod tests {
             assert_eq!(learn(&mut core, &first), DeviceState::Active);
             assert_eq!(core.device.identity, home);
         }
+    }
+
+    #[test]
+    fn a_package_for_longer_than_any_of_ours_is_refused() {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let mut core = open(PEOPLE[0], Vec::new()).unwrap();
+        core.begin(now).unwrap();
+        let begins = now - PACKAGE_BEGINS_BEFORE;
+        let mut read = |ends: u64| {
+            let package = core
+                .package_for(false, Lifetime::init(begins, ends))
+                .unwrap();
+            read_package(&core.crypto, &package).map(|(_, name)| name.account)
+        };
+        assert_eq!(read(now + PACKAGE_LASTS).unwrap(), PEOPLE[0]);
+        assert_eq!(read(now + PACKAGE_LASTS + 1), Err(Error::Malformed));
+        assert_eq!(read(u64::MAX), Err(Error::Malformed));
     }
 }
