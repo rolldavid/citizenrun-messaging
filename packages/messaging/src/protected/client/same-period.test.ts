@@ -161,43 +161,59 @@ async function goesOn(ann: Device, fresh: Device, chat: Uuid): Promise<void> {
   expect(await all(fresh)).toContain('other: after it');
 }
 
+/** The chat breaks for Ann, and the laptop, on the list no more, brings her into the same period again. */
+async function afterLoss(): Promise<{ ann: Device; fresh: Device; chat: Uuid }> {
+  const { ann, old, fresh, chat } = await movedOn();
+  const real = chatOf(chat);
+  const was = { period: real.period, epoch: real.epoch };
+  put(chat, { kind: 'change', bytes: toBase64Url(new Uint8Array(300).fill(7)) });
+  // Between the two the server names a period nobody has invited her to.
+  put(chat, { kind: 'start', period: was.period + 1, epoch: 1 });
+  Object.assign(real, { period: was.period + 1, epoch: 1 });
+  await rounds(ann);
+  Object.assign(real, was);
+  await falseStart(old, ann, chat, was.period);
+  await rounds(ann);
+  await world.pass(60);
+  await rounds(ann);
+  await ann.restart();
+  await rounds(ann);
+  return { ann, fresh, chat };
+}
+/** A true change takes her out, and the laptop brings her in again. */
+async function afterChange(): Promise<{ ann: Device; fresh: Device; chat: Uuid }> {
+  const { ann, old, fresh, chat } = await movedOn();
+  const isOver = await takeOut(ann, fresh, chat);
+  expect(ann.chat(chat).status).toMatchObject({ state: 'out', period: 1 });
+  const { period, epoch } = chatOf(chat);
+  expect(period).toBe(1);
+  await falseStart(old, ann, chat, period);
+  isOver();
+  await rounds(ann);
+  await world.pass(60);
+  await rounds(ann);
+  Object.assign(chatOf(chat), { period, epoch });
+  return { ann, fresh, chat };
+}
+
 describe('a period this device has been in', () => {
-  it('lets nobody in who is on the list no more', async () => {
-    const { ann, old, fresh, chat } = await movedOn();
-    const real = chatOf(chat);
-    const was = { period: real.period, epoch: real.epoch };
-    put(chat, { kind: 'change', bytes: toBase64Url(new Uint8Array(300).fill(7)) });
-    // Between the two the server names a period nobody has invited her to.
-    put(chat, { kind: 'start', period: was.period + 1, epoch: 1 });
-    Object.assign(real, { period: was.period + 1, epoch: 1 });
-    await rounds(ann);
-    Object.assign(real, was);
-    await falseStart(old, ann, chat, was.period);
-    await rounds(ann);
-    await world.pass(60);
-    await rounds(ann);
-    await ann.restart();
-    await rounds(ann);
+  it('lets nobody in who is on the list no more, after a loss', async () => {
+    const { ann } = await afterLoss();
     expect(await all(ann)).not.toContain('other: It is me, Ben');
+  });
+  it('lets nobody in who is on the list no more, after a change that took this device out', async () => {
+    const { ann } = await afterChange();
+    expect(await all(ann)).not.toContain('other: It is me, Ben');
+  });
+  it('is not waited for: the chat goes on in the next one', async () => {
+    const { ann, fresh, chat } = await afterLoss();
     await goesOn(ann, fresh, chat);
   });
-
-  it('lets nobody in who is on the list no more, after a true change took this device out', async () => {
-    const { ann, old, fresh, chat } = await movedOn();
-    const isOver = await takeOut(ann, fresh, chat);
-    expect(ann.chat(chat).status).toMatchObject({ state: 'out', period: 1 });
-    expect(chatOf(chat).period).toBe(1);
-    const { period, epoch } = chatOf(chat);
-    await falseStart(old, ann, chat, period);
-    isOver();
-    await rounds(ann);
-    await world.pass(60);
-    await rounds(ann);
-    expect(await all(ann)).not.toContain('other: It is me, Ben');
-    // The server is honest again. A device that was taken out comes in with the next text of the other one.
-    Object.assign(chatOf(chat), { period, epoch });
+  it('is the one a device that was taken out comes back into with the next text of the other one', async () => {
+    const { ann, fresh, chat } = await afterChange();
     await fresh.write(chat, 'come in');
     await world.pass(60);
+    expect(ann.chat(chat).status).toMatchObject({ state: 'active', period: 1 });
     await goesOn(ann, fresh, chat);
   });
 });
