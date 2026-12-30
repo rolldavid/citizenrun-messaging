@@ -1,0 +1,115 @@
+# @citizenrun/key-log
+
+A log of keys that is the same for everybody. A server that shows one person a false device list of another has to write it where that other person's own devices look every day, or keep two logs, which two people find out who compare one epoch.
+
+The tree, the hidden names and the proofs are those of [`akd`](https://github.com/facebook/akd) 0.13.1 (MIT or Apache-2.0), in the configuration `whatsapp_v1`. States are signed with ML-DSA-44, rows and pages are hidden with HMAC-SHA-256 and AES-256-GCM of Node. Nothing here is a construction of our own, and nobody outside has examined it.
+
+| Part          | What it is                                                                                               |
+| ------------- | -------------------------------------------------------------------------------------------------------- |
+| `rust/check`  | what a device checks: `lookup`, `history`, `same_log`, and the bytes of names, values and signed states  |
+| `rust/server` | the log of a server as one WebAssembly module                                                            |
+| `src/server`  | Postgres, the job that makes epochs, the proofs, the journal, and the checks again for a watcher in Node |
+
+## Why WebAssembly
+
+1. It runs in the server and the worker as they are: no compiler, no second build for each processor, no line in a Dockerfile.
+2. The module is 0.8 MB, packed into one source file of 380 KB, so that every bundler takes it along.
+3. It imports nothing. It cannot open a file, a connection or a clock.
+4. If the library stops the program, one instance is dropped and its jobs fail. A native part would take the whole process with it.
+5. It asks for rows and stops; Node reads them in the transaction it holds. There is no second pool and no second TLS library.
+6. An epoch has an instance of its own, whose memory goes back with it.
+7. It pauses after every 16 names, so that a large epoch holds up nothing else.
+8. A native part would be faster, by how much was not measured. A proof takes some milliseconds here.
+
+## What it proves, and what not
+
+| Call               | Proves                                                                                                          |
+| ------------------ | --------------------------------------------------------------------------------------------------------------- |
+| `lookup(name)`     | the newest value of a name in the newest state                                                                  |
+| `history(name, n)` | every value of a name after its entry `n`, or as many as fit (60)                                               |
+| `state(epoch)`     | nothing alone: the root of an epoch, signed                                                                     |
+| `follow(from, to)` | that nothing was taken out or changed from one epoch to the next, as many steps as fit into 1 MB. For a watcher |
+
+It does **not** prove that a name is absent: `null` is the word of the server. It does not say who holds an account. A second log is found only where two states of one epoch meet.
+
+## Setting it up
+
+The database is one of its own. `newSecrets()` makes the secrets, which belong into the host's store of secrets:
+
+- **`names`** hides the names. The worker and the server need it. It stays for the whole life of the log; another one is another log. Who has it can test whether a name is in the log and can prove nothing false with it.
+- **`signer`** signs states. **Only the worker** has it. Make two pairs: the app carries both public keys, the second private one stays offline. To replace the first, give the worker the second and ship an app with a new reserve.
+
+```ts
+await migrateLog(pool);
+await beginLog(writer); // once; does nothing when the log is there
+await allowReading(pool, 'a_role_of_the_server'); // cannot write a line
+await runLog(writer); // every minute, by one job
+```
+
+An app carries `vrf`, the first state it accepts, and both public keys of the signer.
+
+## Epochs
+
+`runLog` asks the source for names that changed and for what is true of them **now**, so that a wish that comes twice changes nothing. It takes 500 names for an epoch and goes on until none is left. Without a change there is no epoch; after an hour the newest state is signed again, so that its time stays fresh and a device can refuse an old one.
+
+- An epoch is one transaction: rows, root, proof of the step and signature, or nothing. The step from the state before is checked before it is stored. If rows beside the new entries were damaged or changed by hand, no epoch comes out. Damage elsewhere in the tree leaves the new state true, and shows where a name below it is asked for: its proof does not hold.
+- The row in `log_head` is locked by whoever writes. A second writer gets `busy`. Triggers refuse to take anything out.
+- A value that would go back is refused and reported: `list_behind`, `list_forked`, `identity_returned`. One that cannot be written down is `malformed` and holds up nobody else.
+- `value: null` gives a name up: all zeros are logged and what stood before is emptied. Whoever takes the handle later does not learn who had it.
+
+## Is this the newest list?
+
+The question that matters most: nothing else finds a server that hides that a device was removed. `lookup` answers it, with the number and hash of the newest list, the epoch it came in with, and the signed time at which this was the newest state. `state(epoch)` has the latest time at which it can have come in. A device
+
+- takes no state that is older than the newest one it has seen, here or in what others wrote;
+- takes no state whose time is long past. An honest log signs again every hour, so a limit of some hours is kept without effort;
+- compares the time of the **state** with the time of its own list, and not its own clock, before it says that a list does not come in. While the log stands still it gives no state, or an old one: that says nothing about the list.
+
+A change comes in with the next run, so **within one to two minutes** when the job runs every minute. Behind a crowd it waits longer: 100,000 other names took two minutes on a busy laptop. A server that restarts adds its restart. Longer than an hour means that the job does not run, that the log stands still, or that the list was refused. The host should watch the time of the newest state; `runLog` returns the other two.
+
+## A database that was set back
+
+Every epoch goes, encrypted, to a store outside the database that writes each key once (`LogStore`). No epoch is made while the one before is not there. Each run first compares:
+
+- **The store is further:** the database was set back. The missing epochs are made again out of the store. The same entries give the same roots, so nobody ever sees a second truth. A state that is older for a while is a true one. Forgotten names are emptied again as well.
+- **Pages are missing** (`journal_gap`): the log stands still and gives out nothing. Put back a newer backup, or call `acceptLostJournal` when this database is the newest there is.
+- **Another root for one epoch** (`split`): it stands still for good. A new log needs a new secret and an app that names it.
+
+The pages are kept for 35 days. A backup may not be older than that. Left open: a database set back by exactly the one epoch whose page had not reached the store yet.
+
+## What others learn
+
+- A proof shows how often a name changed, when it did last, and hashes of neighbours that say nothing about whose they are.
+- The size of the tree, and how many entries each epoch brought, are visible to whoever asks for proofs or follows.
+- Who once had a proof of a name knows where its next change will stand, and sees in `follow` when it comes. Only that one: for the following one a new proof is needed.
+- An error is a code. Names, ids and values are in no message, and a handle is in no row. An account's id stands in the values.
+
+`history` is for the holder of a name alone. The host counts the questions. Suggested for each person: 200 newest values and 10 histories in an hour, 600 states; for each address `follow` 60 times an hour.
+
+## Sizes and times
+
+Measured with `node scripts/key-log/measure.ts <names>` against Postgres 17 in a container on a laptop with other work on it; the middle value.
+
+|                                          | 10,000 names |
+| ---------------------------------------- | -----------: |
+| Newest value: proof                      |       3.0 KB |
+| … made / checked                         | 5.9 / 1.1 ms |
+| History, 1 new entry of 61: proof        |       8.4 KB |
+| … made / checked                         | 9.6 / 2.9 ms |
+| History, 60 entries: proof               |       124 KB |
+| … made / checked                         |   57 / 39 ms |
+| State of an epoch                        |       2.4 ms |
+| Step of an epoch with one name, signed   |       3.8 KB |
+| … checked                                |       0.3 ms |
+| Epoch with one name, with its journal    |        23 ms |
+| All 10,000 names, 20 epochs              |        2.9 s |
+| Longest time the process answered nobody |        19 ms |
+| Signature that comes with every state    |       2.4 KB |
+| 1,000 newest values asked for at once    |        2.1 s |
+| Tables, with the proof of every step     |      13.1 MB |
+
+With 200,000 names the proof of a newest value has 3.7 KB, 60 entries of a history 156 KB, and the tables about 250 MB; the times of that run say little, for the laptop was busy with other work. A step with 500 names has about 0.2 MB: a log that is filled at once keeps large steps, one that grows by the day small ones.
+
+## Changing it
+
+`pnpm test` and `pnpm test:db` need no Rust. After a change in `rust/`: `cargo test -p key-log-check`, then `node scripts/key-log/build-wasm.ts`. `rust/check/tests/vectors.txt` holds a log with fixed secrets; `WRITE_VECTORS=1 pnpm test` writes it anew, and a change in it means that logs in use would no longer hold.

@@ -221,6 +221,15 @@ importers:
         specifier: 'catalog:'
         version: 5.1.2(@types/node@26.6.6)(vite@8.4.6(@types/node@26.6.6))
 
+  packages/key-log:
+    devDependencies:
+      '@types/pg':
+        specifier: 'catalog:'
+        version: 8.23.1
+      pg:
+        specifier: 'catalog:'
+        version: 8.23.1
+
   packages/messaging:
     devDependencies:
       '@types/pg':

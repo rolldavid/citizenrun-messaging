@@ -1,0 +1,478 @@
+import { Buffer } from 'node:buffer';
+import { list, long, Reader, u8 } from './bytes.ts';
+import type { LogPool, Query } from './database.ts';
+import { bytes, whole, writing } from './database.ts';
+import { LogError } from './error.ts';
+import type { JournalPage, LogStore } from './journal.ts';
+import { epochOfKey, journalKey, openPage, sealPage } from './journal.ts';
+import type { NameSecret, StateSigner } from './keys.ts';
+import { certain, KeyLogModule } from './module.ts';
+import type { LogName, LogValue } from './names.ts';
+import { nameBytes, readValue, released, valueBytes } from './names.ts';
+import { answers } from './rows.ts';
+
+export const LOG_LIMITS = {
+  /** Names in one epoch. More wait for the next one, which follows at once. */
+  namesPerEpoch: 500,
+  /**
+   * Without a change the newest state is signed again after this time. A server that holds a change
+   * back can show the state before it no longer than a device accepts an old signature.
+   */
+  signAgainSeconds: 3600,
+  /** So long the journal is kept outside: as long as the oldest backup that may be put back. */
+  journalSeconds: 35 * 24 * 3600,
+  /** What one call of `runLog` does at most. */
+  steps: 50,
+} as const;
+
+export type Pending = {
+  name: LogName;
+  /** What is true now, read when it is asked for. Null: the account is gone, nobody has the handle. */
+  value: LogValue | null;
+  /** Whatever the source needs to know which wish this was. */
+  mark: string;
+};
+export type Refusal =
+  /** The log has a newer list of this identity. The database of the lists was set back. */
+  | 'list_behind'
+  /** Another list with the same number stands in the log. */
+  | 'list_forked'
+  /** An identity that another one took the place of already. */
+  | 'identity_returned'
+  /** No name or value of a log. It is put aside, so that it holds up nobody else. */
+  | 'malformed';
+
+/** Where the entries come from: the database of the application. */
+export type LogSource = {
+  /** The oldest wishes, each name once. The same wish may come again until `done` had it. */
+  pending(most: number): Promise<readonly Pending[]>;
+  /** They stand in the log, or never will. */
+  done(
+    logged: readonly string[],
+    refused: readonly { mark: string; why: Refusal }[],
+  ): Promise<void>;
+};
+
+export type LogWriter = {
+  pool: LogPool;
+  names: NameSecret;
+  signer: StateSigner;
+  store: LogStore;
+  source: LogSource;
+  /** Seconds since 1970. */
+  now: () => number;
+};
+
+export type LogRun = {
+  /**
+   * `quiet`: everything is in. `more`: there is more to do, call again. `busy`: another process is
+   * at it. `split`, `journal_gap`: the log stands still, and only a person may go on.
+   */
+  end: 'quiet' | 'more' | 'busy' | 'split' | 'journal_gap';
+  epochs: number;
+  entries: number;
+  /** Epochs a database that was set back made again out of the journal. */
+  caughtUp: number;
+  refused: number;
+};
+
+type Stop = 'split' | 'journal_gap';
+class Stopped extends Error {
+  readonly why: Stop;
+  constructor(why: Stop) {
+    super(why);
+    this.why = why;
+  }
+}
+
+type Head = { epoch: number; vrf: Buffer; stopped: Stop | null };
+
+const isLocked = (error: unknown): boolean =>
+  error instanceof Error && 'code' in error && error.code === '55P03';
+
+/** The one place where a process becomes the writer: whoever holds this row, until it commits. */
+async function lock(query: Query, names: NameSecret, module: KeyLogModule): Promise<Head> {
+  const [row] = await query('SELECT epoch, vrf, stopped FROM log_head FOR UPDATE NOWAIT');
+  if (row === undefined) {
+    throw new LogError('no_log');
+  }
+  const vrf = bytes(row, 'vrf');
+  if (!vrf.equals(await publicName(names, module))) {
+    throw new LogError('wrong_key');
+  }
+  return { epoch: whole(row, 'epoch'), vrf, stopped: row['stopped'] as Stop | null };
+}
+
+async function publicName(names: NameSecret, module: KeyLogModule): Promise<Buffer> {
+  return certain(await module.run(Buffer.concat([u8(4), names.bytes])));
+}
+
+/** Makes the empty log. On a database that has one it does nothing but check the secret. */
+export async function beginLog(
+  writer: Pick<LogWriter, 'pool' | 'names' | 'signer' | 'store' | 'now'>,
+): Promise<void> {
+  const module = new KeyLogModule();
+  const { pool, names, signer, store, now } = writer;
+  const vrf = await publicName(names, module);
+  // Looked at first: a new log beside the journal of an older one would be a second truth.
+  const newest = await store.first();
+  await writing(pool, async (query) => {
+    await query('LOCK TABLE log_head IN EXCLUSIVE MODE');
+    const [head] = await query('SELECT vrf FROM log_head');
+    if (head !== undefined) {
+      if (!bytes(head, 'vrf').equals(vrf)) {
+        throw new LogError('wrong_key');
+      }
+      return;
+    }
+    if (newest !== null) {
+      const epoch = epochOfKey(newest);
+      openPage(names, vrf, epoch, (await store.get(newest)) ?? Buffer.alloc(0));
+    }
+    await query('INSERT INTO log_head (vrf, epoch, nodes) VALUES ($1, 0, 1)', [vrf]);
+    const answer = answers(query, names);
+    const HEAD = 2;
+    const root = certain(
+      await module.run(u8(0), (question) =>
+        question[0] === HEAD ? Promise.resolve(Buffer.alloc(0)) : answer(question),
+      ),
+    );
+    const time = now();
+    const state = { epoch: 0, root: root.toString('hex') };
+    await query(
+      `INSERT INTO log_epochs
+         (epoch, root, entries, made_at, step, signed_at, signer, signature, journal_state)
+       VALUES (0, $1, 0, $2, '', $2, $3, $4, 'dropped')`,
+      [root, time, signer.name, signer.sign(vrf, state, time)],
+    );
+  });
+}
+
+type Made = { epoch: number; page: JournalPage };
+
+/** Puts entries into the tree as the next epoch. Null when every value stood there already. */
+async function publish(
+  query: Query,
+  writer: LogWriter,
+  head: Head,
+  entries: readonly { name: Buffer; value: Buffer }[],
+  again: JournalPage | null,
+): Promise<Made | null> {
+  const { names, signer, now } = writer;
+  const [last] = await query('SELECT root, signed_at FROM log_epochs WHERE epoch = $1', [
+    head.epoch,
+  ]);
+  // One instance for each epoch: its memory goes back with it.
+  const out = new Reader(
+    certain(
+      await new KeyLogModule().run(
+        Buffer.concat([
+          u8(1),
+          names.bytes,
+          bytes(last, 'root'),
+          list(entries.map(({ name, value }) => Buffer.concat([long(name), long(value)]))),
+        ]),
+        answers(query, names),
+      ),
+    ),
+  );
+  const epoch = out.u64();
+  const root = out.take(32);
+  const step = out.long();
+  if (epoch === head.epoch) {
+    return null;
+  }
+  const time = again?.time ?? Math.max(now(), whole(last, 'signed_at'));
+  const state = { epoch, root: root.toString('hex') };
+  const page: JournalPage = again ?? {
+    epoch,
+    root,
+    time,
+    signer: signer.name,
+    signature: signer.sign(head.vrf, state, time),
+    entries,
+  };
+  if (!page.root.equals(root) || page.epoch !== epoch) {
+    throw new Stopped('split');
+  }
+  await query(
+    `INSERT INTO log_epochs (epoch, root, entries, made_at, step, signed_at, signer, signature,
+       journal, journal_state)
+     VALUES ($1, $2, $3, $4, $5, $4, $6, $7, $8, $9)`,
+    [
+      ...[epoch, root, entries.length, time, step, page.signer, page.signature],
+      again === null ? sealPage(names, head.vrf, page) : null,
+      again === null ? 'held' : 'stored',
+    ],
+  );
+  const gone = entries.filter(({ value }) =>
+    [released('account'), released('handle')].some((empty) => empty.equals(value)),
+  );
+  if (gone.length > 0) {
+    await query(
+      `UPDATE log_values SET value = '' WHERE name = ANY($1) AND epoch < $2 AND value <> ''`,
+      [gone.map(({ name }) => names.row(name)), epoch],
+    );
+  }
+  return { epoch, page };
+}
+
+/**
+ * Compares the database with the journal outside, and makes them the same again. True when one step
+ * was made and there may be more.
+ */
+async function settle(query: Query, writer: LogWriter, head: Head): Promise<boolean> {
+  const { store, names } = writer;
+  const key = await store.first();
+  const outside = key === null ? 0 : epochOfKey(key);
+
+  if (outside > head.epoch) {
+    // The database is older than what people were shown. The same entries give the same states.
+    const next = head.epoch + 1;
+    const sealed = await store.get(journalKey(next));
+    if (sealed === null) {
+      throw new Stopped('journal_gap');
+    }
+    const page = openPage(names, head.vrf, next, sealed);
+    if ((await publish(query, writer, head, page.entries, page)) === null) {
+      throw new Stopped('split');
+    }
+    return true;
+  }
+
+  const rootOf = async (epoch: number): Promise<Buffer> =>
+    bytes((await query('SELECT root FROM log_epochs WHERE epoch = $1', [epoch]))[0], 'root');
+  const isSame = async (epoch: number): Promise<boolean> => {
+    const sealed = await store.get(journalKey(epoch));
+    return (
+      sealed !== null && openPage(names, head.vrf, epoch, sealed).root.equals(await rootOf(epoch))
+    );
+  };
+  if (outside > 0 && !(await isSame(outside))) {
+    throw new Stopped('split');
+  }
+  const [stored] = await query(
+    `SELECT coalesce(max(epoch), 0) AS epoch FROM log_epochs WHERE journal_state = 'stored'`,
+  );
+  if (whole(stored, 'epoch') > outside) {
+    throw new Stopped('journal_gap');
+  }
+  const held = await query(
+    `SELECT epoch, journal FROM log_epochs WHERE journal_state = 'held' ORDER BY epoch`,
+  );
+  for (const row of held) {
+    const epoch = whole(row, 'epoch');
+    const put = await store.put(journalKey(epoch), bytes(row, 'journal'));
+    if (put === 'exists' && !(await isSame(epoch))) {
+      throw new Stopped('split');
+    }
+    await query(`UPDATE log_epochs SET journal = NULL, journal_state = 'stored' WHERE epoch = $1`, [
+      epoch,
+    ]);
+  }
+  return false;
+}
+
+/** Ends the journal of old epochs outside. The newest one stays, whatever its age. */
+async function dropOld(query: Query, writer: LogWriter, head: Head): Promise<void> {
+  const old = await query(
+    `SELECT epoch FROM log_epochs
+     WHERE journal_state = 'stored' AND epoch < $1 AND made_at < $2 ORDER BY epoch LIMIT 100`,
+    [head.epoch, writer.now() - LOG_LIMITS.journalSeconds],
+  );
+  for (const row of old) {
+    const epoch = whole(row, 'epoch');
+    await writer.store.remove(journalKey(epoch));
+    await query(`UPDATE log_epochs SET journal_state = 'dropped' WHERE epoch = $1`, [epoch]);
+  }
+}
+
+/** Whether a value may follow those that stand under this name. */
+function refusal(value: LogValue | null, before: readonly LogValue[]): Refusal | null {
+  const newest = before.at(-1);
+  if (value?.type !== 'account' || newest?.type !== 'account') {
+    return null;
+  }
+  if (value.identity !== newest.identity) {
+    return before.some((one) => one.type === 'account' && one.identity === value.identity)
+      ? 'identity_returned'
+      : null;
+  }
+  if (value.number === newest.number) {
+    return value.listHash === newest.listHash ? null : 'list_forked';
+  }
+  return value.number < newest.number ? 'list_behind' : null;
+}
+
+type Wish = { mark: string; value: LogValue | null; name: LogName; bytes: Buffer; next: Buffer };
+
+/** Null when it cannot be written down. */
+function wish({ mark, name, value }: Pending): Wish | null {
+  try {
+    if (value !== null && value.type !== name.type) {
+      return null;
+    }
+    const next = value === null ? released(name.type) : valueBytes(value);
+    return { mark, value, name, bytes: nameBytes(name), next };
+  } catch (error) {
+    if (error instanceof LogError && error.code === 'malformed') {
+      return null;
+    }
+    throw error;
+  }
+}
+
+type Chosen = {
+  entries: { name: Buffer; value: Buffer }[];
+  logged: string[];
+  refused: { mark: string; why: Refusal }[];
+};
+
+async function choose(
+  query: Query,
+  names: NameSecret,
+  pending: readonly Pending[],
+): Promise<Chosen> {
+  const chosen: Omit<Chosen, 'entries'> = { logged: [], refused: [] };
+  const wishes = pending.flatMap((one) => {
+    const read = wish(one);
+    if (read === null) {
+      chosen.refused.push({ mark: one.mark, why: 'malformed' });
+    }
+    return read ?? [];
+  });
+  const rows = await query(
+    'SELECT name, value FROM log_values WHERE name = ANY($1) ORDER BY name, epoch',
+    [wishes.map((one) => names.row(one.bytes))],
+  );
+  const known = new Map<string, Buffer[]>();
+  for (const row of rows) {
+    const name = bytes(row, 'name').toString('hex');
+    known.set(name, [...(known.get(name) ?? []), bytes(row, 'value')]);
+  }
+  const entries = new Map<string, { name: Buffer; value: Buffer }>();
+  for (const { name, value, mark, bytes: bytesOfName, next } of wishes) {
+    const { type } = name;
+    const row = names.row(bytesOfName).toString('hex');
+    const before = known.get(row) ?? [];
+    const why = refusal(
+      value,
+      before.filter((one) => one.length > 0).map((one) => readValue(type, one)),
+    );
+    if (why !== null) {
+      chosen.refused.push({ mark, why });
+      continue;
+    }
+    chosen.logged.push(mark);
+    // A name that never stood in the log needs no line that it is given up.
+    if (value !== null || before.length > 0) {
+      entries.set(row, { name: bytesOfName, value: next });
+    }
+  }
+  return { ...chosen, entries: [...entries.values()] };
+}
+
+type StepDone =
+  | { did: 'caught_up' }
+  | { did: 'nothing' }
+  | { did: 'stopped'; why: Stop }
+  | { did: 'took'; made: boolean; entries: number; chosen: Chosen };
+
+async function step(writer: LogWriter, module: KeyLogModule): Promise<StepDone> {
+  const { pool, names, signer, source, now } = writer;
+  return writing(pool, async (query): Promise<StepDone> => {
+    const head = await lock(query, names, module);
+    if (head.stopped !== null) {
+      return { did: 'stopped', why: head.stopped };
+    }
+    if (await settle(query, writer, head)) {
+      return { did: 'caught_up' };
+    }
+    const pending = await source.pending(LOG_LIMITS.namesPerEpoch);
+    if (pending.length > 0) {
+      const chosen = await choose(query, names, pending);
+      const made =
+        chosen.entries.length === 0
+          ? null
+          : await publish(query, writer, head, chosen.entries, null);
+      return { did: 'took', made: made !== null, entries: chosen.entries.length, chosen };
+    }
+    await dropOld(query, writer, head);
+    const [last] = await query('SELECT root, signed_at FROM log_epochs WHERE epoch = $1', [
+      head.epoch,
+    ]);
+    const time = now();
+    if (time - whole(last, 'signed_at') < LOG_LIMITS.signAgainSeconds) {
+      return { did: 'nothing' };
+    }
+    const state = { epoch: head.epoch, root: bytes(last, 'root').toString('hex') };
+    await query(
+      'UPDATE log_epochs SET signed_at = $2, signer = $3, signature = $4 WHERE epoch = $1',
+      [head.epoch, time, signer.name, signer.sign(head.vrf, state, time)],
+    );
+    return { did: 'nothing' };
+  });
+}
+
+/**
+ * Brings the log up to date: called every minute by one job, and harmless when it is called twice.
+ * Each epoch is one transaction. A process that ends in the middle of one leaves nothing of it.
+ */
+export async function runLog(writer: LogWriter): Promise<LogRun> {
+  const module = new KeyLogModule();
+  const run: LogRun = { end: 'more', epochs: 0, entries: 0, caughtUp: 0, refused: 0 };
+  // The journal of an epoch is written with the step after it.
+  for (let steps = 0; steps < LOG_LIMITS.steps; steps += 1) {
+    let done: StepDone;
+    try {
+      done = await step(writer, module);
+    } catch (error) {
+      if (isLocked(error)) {
+        return { ...run, end: 'busy' };
+      }
+      if (!(error instanceof Stopped)) {
+        throw error;
+      }
+      const { why } = error;
+      await writing(writer.pool, (query) =>
+        query('UPDATE log_head SET stopped = $1, stopped_at = now() WHERE stopped IS NULL', [why]),
+      );
+      return { ...run, end: why };
+    }
+    if (done.did === 'stopped') {
+      return { ...run, end: done.why };
+    }
+    if (done.did === 'nothing') {
+      return { ...run, end: 'quiet' };
+    }
+    if (done.did === 'caught_up') {
+      run.caughtUp += 1;
+      continue;
+    }
+    const { logged, refused } = done.chosen;
+    await writer.source.done(logged, refused);
+    run.epochs += done.made ? 1 : 0;
+    run.entries += done.made ? done.entries : 0;
+    run.refused += refused.length;
+  }
+  return run;
+}
+
+/**
+ * Lets a log go on whose journal outside was lost, after a person made sure that this database is the
+ * newest one. A log that is split cannot go on: it needs a new secret, and an app that names it.
+ */
+export async function acceptLostJournal(pool: LogPool): Promise<void> {
+  await writing(pool, async (query) => {
+    const rows = await query(
+      `UPDATE log_head SET stopped = NULL, stopped_at = NULL
+       WHERE stopped = 'journal_gap' RETURNING epoch`,
+    );
+    if (rows.length > 0) {
+      await query(
+        `UPDATE log_epochs SET journal = NULL, journal_state = 'dropped'
+         WHERE journal_state = 'stored'`,
+      );
+    }
+  });
+}
