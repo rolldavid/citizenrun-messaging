@@ -11,3 +11,13 @@ export { KeyLog, PROOF_LIMITS } from './reader.ts';
 export type { KeyLogOptions, Proof } from './reader.ts';
 export { acceptLostJournal, beginLog, LOG_LIMITS, runLog } from './writer.ts';
 export type { LogRun, LogSource, LogWriter, Pending, Refusal } from './writer.ts';
+export { witness, WITNESS_LIMITS } from './witness.ts';
+export type {
+  Evidence,
+  WaitReason,
+  WitnessKeys,
+  WitnessRecord,
+  WitnessResult,
+  WitnessSource,
+} from './witness.ts';
+export { logAt, readRecord, writeRecord } from './witness-http.ts';

@@ -57,12 +57,13 @@ export async function checkHistory(
   };
 }
 
-/** Walks from a state that is known to the last one of the answer, and returns that one. */
-export async function checkFollow(
-  keys: CheckKeys,
-  from: LogState,
-  answer: Uint8Array,
-): Promise<LogState> {
+export type FollowStep = SignedState & {
+  /** That this state follows from the one before. */
+  step: Buffer;
+};
+
+/** The answer of `follow` taken apart. Nothing of it is checked. */
+export function readFollow(answer: Uint8Array): FollowStep[] {
   const reader = new Reader(answer);
   if (reader.u8() !== 1) {
     throw new LogError('too_new');
@@ -75,14 +76,26 @@ export async function checkFollow(
     step: reader.long(),
   }));
   reader.end();
+  return steps;
+}
+
+/** Throws unless nothing was taken out or changed between the two. The signatures are not looked at. */
+export async function checkStep(from: LogState, to: LogState, step: Uint8Array): Promise<void> {
+  certain(await module.run(Buffer.concat([u8(7), state(from), root(to.root), long(step)])));
+}
+
+/** Walks from a state that is known to the last one of the answer, and returns that one. */
+export async function checkFollow(
+  keys: CheckKeys,
+  from: LogState,
+  answer: Uint8Array,
+): Promise<LogState> {
   let at = from;
-  for (const next of steps) {
+  for (const next of readFollow(answer)) {
     if (next.state.epoch !== at.epoch + 1 || !isSigned(next, keys.vrf, keys.signers)) {
       throw new LogError('invalid');
     }
-    certain(
-      await module.run(Buffer.concat([u8(7), state(at), root(next.state.root), long(next.step)])),
-    );
+    await checkStep(at, next.state, next.step);
     at = next.state;
   }
   return at;

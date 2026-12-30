@@ -169,9 +169,10 @@ export async function world(
   pool: LogWriter['pool'],
   secrets = newSecrets(),
   shelf = new Shelf(),
+  start = START,
 ): Promise<World> {
   const app = new Application();
-  const clock = { now: START };
+  const clock = { now: start };
   const made: World = {
     pool,
     names: new NameSecret(secrets.names),
