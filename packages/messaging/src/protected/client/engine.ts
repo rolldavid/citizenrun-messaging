@@ -1168,8 +1168,9 @@ export class Engine {
   }): Promise<void> {
     if (!MESSAGE_ID.test(input.message)) throw new AskedError('message_id_invalid');
     if (!maySend(input.content, input.files?.length ?? 0)) throw new AskedError('content_invalid');
-    const chat = this.#kept.chatOf(input.chat);
-    await this.#kept.move(async (move) => {
+    const chat = await this.#kept.move(async (move) => {
+      // Only now: another chat may have taken the place of this one while the move waited.
+      const chat = this.#kept.chatOf(input.chat);
       const row = move.chat(chat);
       if (row === null) throw new ProtectedError('unknown_chat');
       const { person } = input;
@@ -1180,6 +1181,7 @@ export class Engine {
       }
       const before = await this.#kept.outgoing(chat);
       await this.#put(move, { ...input, chat }, (before.at(-1)?.number ?? 0) + 1);
+      return chat;
     });
     void this.#guarded(() => this.#workNow(chat));
   }
@@ -1450,18 +1452,19 @@ export class Engine {
    * the chat back, with that text alone.
    */
   async deleteChat(of: Uuid): Promise<void> {
-    const chat = this.#kept.chatOf(of);
-    await this.#kept.move(async (move) => {
+    const chat = await this.#kept.move(async (move) => {
+      const chat = this.#kept.chatOf(of);
       const row = move.chat(chat);
-      if (row === null) return;
+      if (row === null) return chat;
       if (row.kind !== 'dm') throw new AskedError('not_of_two_people');
       // One that could not be opened is declined up to where the server says that it stands.
       const place =
         row.status === null ? Math.max(placeOf(row), this.#heads.get(chat) ?? 0) : placeOf(row);
       await this.#reader.clear(move, chat, place, true);
-      if (place === 0) return;
+      if (place === 0) return chat;
       putErrand(move, { do: 'cleared', chat, place });
       await this.#tellCleared(move, chat, place);
+      return chat;
     });
     void this.#guarded(async () => {
       const own = this.#own;
@@ -1927,7 +1930,9 @@ export class Engine {
           await this.#notStored(sent, { state, refusal: null });
         } else if (reason === 'not_found' && this.#isGone(this.#kept.chats.get(chat))) {
           // A request that is over, or somebody is blocked. A new chat tells, and the text goes with it.
-          await this.#notStored(sent, { state: 'sending', refusal: null });
+          // An answer may have been lost before: what the server has does not go a second time.
+          if (await this.#post.isStored(sent.message)) await this.#hasArrived(sent);
+          else await this.#notStored(sent, { state: 'sending', refusal: null });
           await this.#isOver(chat);
         } else if (reason === NOT_ACCEPTED) {
           // The other one was faster and asks now. Nobody has refused this text: the next round finds the
@@ -1935,9 +1940,9 @@ export class Engine {
           await this.#sentBack(sent);
           // Unless this person has said yes already, and the server has not heard of it.
           const row = this.#kept.chats.get(chat);
-          if (row?.status != null && !isAsked(row)) {
+          if (row?.isAccepted === true && row.status !== null) {
             await this.#kept.move((move) => {
-              putErrand(move, { do: 'accept', chat, conversation: row.conversation });
+              putErrand(move, { do: 'accept', chat });
               return Promise.resolve();
             });
             this.#wantRound();
@@ -2445,11 +2450,11 @@ export class Engine {
   ): Promise<never> {
     this.lastRefusal = { chat, route, reason: reason ?? CHANGE_LOST };
     const known = this.#kept.chats.get(chat);
-    if (reason === NOT_ACCEPTED && known?.status != null && !isAsked(known)) {
+    if (reason === NOT_ACCEPTED && known?.isAccepted === true && known.status !== null) {
       // This person has said yes, and the server has not heard of it.
       await this.#kept.move(async (move) => {
         await also(move);
-        putErrand(move, { do: 'accept', chat, conversation: known.conversation });
+        putErrand(move, { do: 'accept', chat });
       });
       this.#wantRound();
       throw new Waits('later');
@@ -2767,7 +2772,7 @@ export class Engine {
         move.changeChat(to, { status });
       }
       move.changeChat(to, { isAccepted: true, isRequest: false });
-      putErrand(move, { do: 'accept', chat: to, conversation: now.conversation });
+      putErrand(move, { do: 'accept', chat: to });
     }
     const outgoing = new Set((await this.#kept.outgoing(from)).map(({ message }) => message));
     const above = Math.floor(Math.max(0, ...lines.map(({ line }) => line.place ?? 0))) + 1;

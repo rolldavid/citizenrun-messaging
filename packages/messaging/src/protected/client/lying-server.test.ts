@@ -3,6 +3,7 @@ import type { ProtectedRoutes, Uuid } from '../types.ts';
 import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
+import { ServerRefusal } from './http-post.ts';
 
 // What a server can do that says something untrue. It may keep a text back or be of no use: no text goes
 // to another person by its word, nothing that was read goes away, and nothing is missing without a line.
@@ -12,8 +13,8 @@ type Queue = Queues['queues'][number];
 type Envelopes = ProtectedRoutes['POST /chat-queues/envelopes']['answer'];
 type Envelope = Envelopes['queues'][number]['envelopes'][number];
 type Lies = {
-  /** What the device of one person hears of its chats, one by one. */
-  queue?: (queue: Queue) => Queue;
+  /** What the device of one person hears of its chats, one by one. Null leaves a chat out. */
+  queue?: (queue: Queue) => Queue | null;
   /** The answer to a new chat. */
   start?: (queue: Queue) => Queue;
   /** Null leaves a place out. */
@@ -29,7 +30,7 @@ const begin = (): World => {
     const { queue, start, envelope } = lies.tells;
     if (route === 'GET /chat-queues' && queue !== undefined) {
       const { queues, nextCursor } = answer as Queues;
-      return { queues: queues.map(queue), nextCursor };
+      return { queues: queues.map(queue).filter((one) => one !== null), nextCursor };
     }
     if (route === 'POST /protected-chats' && start !== undefined) return start(answer);
     if (route === 'POST /chat-queues/envelopes' && envelope !== undefined) {
@@ -151,6 +152,35 @@ describe('a first text', () => {
   });
 });
 
+describe('a text the server took and then knows nothing of', () => {
+  it('is asked for before it goes again, and is not read twice', async () => {
+    const { ann, ben } = await people();
+    const chat = await pair(ann, ben);
+    // It takes the text and never says so, and shows its place empty.
+    const envelope = (one: Envelope): Envelope => ({ ...one, bytes: null });
+    lieTo(ann, { envelope });
+    world.office.fault = (route) => (route.endsWith('/texts') ? 'unanswered' : null);
+    await ann.write(chat, 'one');
+    await world.pass(600);
+    // Then it names the chat no more, and says that there is none.
+    lieTo(ann, { envelope, queue: (queue) => (queue.chat === chat ? null : queue) });
+    await ann.engine.look();
+    world.office.fault = (route) => {
+      if (route.endsWith('/texts')) return new ServerRefusal(404, 'not_found');
+      return route === 'POST /chat-packages' ? new ServerRefusal(429, 'later') : null;
+    };
+    await world.pass(21 * 3_600);
+    lieTo(ann, {});
+    world.office.fault = () => null;
+    await world.pass(6 * 3_600);
+    await ann.engine.look();
+    await world.pass(60);
+    await ben.engine.sync();
+    const read = (await ben.reads(chat)).filter((line) => line === 'other: one');
+    expect(read).toHaveLength(1);
+  });
+});
+
 describe('who a chat is with', () => {
   it('is what the group says, whatever conversation the server puts it under', async () => {
     const { ann, ben, eve } = await people();
@@ -162,7 +192,7 @@ describe('who a chat is with', () => {
     });
     const his = await pair(ann, ben);
     await ann.engine.sync();
-    const hers = await pair(eve, ann);
+    const hers = await pair(ann, eve);
     // From now on hers stands under his conversation.
     lieTo(ann, {
       queue: (queue) => ({

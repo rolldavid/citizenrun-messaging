@@ -212,6 +212,11 @@ async function run(seed: number, story: string[]): Promise<void> {
     return new ServerRefusal(status, code, status === 429 ? 1 + random(30) : null);
   };
 
+  // Requests of the two pass each other on the way, there and back.
+  office.onItsWay = async () => {
+    for (let turns = random(3) === 0 ? random(400) : 0; turns > 0; turns -= 1) await Promise.resolve();
+  };
+
   const ann = await world.device('ann');
   const ben = await world.device('ben');
   const both = [ann, ben] as const;
@@ -391,6 +396,7 @@ async function run(seed: number, story: string[]): Promise<void> {
     'one writes': () => write(random.of(both)),
     'one writes again': () => write(random.of(both)),
     'one looks': () => random.of(both).engine.look(),
+    'both write at once': () => Promise.all(both.map((who) => write(who))),
     'both read and accept': async () => {
       for (const who of both) {
         await who.engine.sync();

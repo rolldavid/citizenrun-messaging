@@ -73,6 +73,9 @@ type Chat = {
   read: Map<Uuid, Uuid>;
   cleared: Map<Uuid, number>;
 };
+/** Where the application keeps what it knows of two people beside their chat. Each chat has its own. */
+const conversationOf = ({ kind, chat }: Chat): Uuid | null =>
+  kind === 'dm' ? chat.replace(/^./, 'c') : null;
 type Person = { entries: string[]; version: number };
 type Pairing = {
   account: Uuid;
@@ -196,8 +199,13 @@ export class Office implements OfficeOfTests {
         return Promise.resolve();
       },
       download: () => Promise.reject(new Error('no answer')),
-      accept: (_conversation, chat) => {
-        const found = this.#chat(chat);
+      // The application's own route: it knows conversations and nothing of chats.
+      accept: (conversation) => {
+        if (conversation === null) return Promise.reject(new Error('no conversation'));
+        const found = [...this.chats.values()].find((one) => conversationOf(one) === conversation);
+        if (found?.people.has(account) !== true || this.#hasDeclined(found, account)) {
+          return Promise.reject(new ServerRefusal(404, 'not_found'));
+        }
         if (found.asked === account) found.asked = null;
         return Promise.resolve();
       },
@@ -430,7 +438,7 @@ export class Office implements OfficeOfTests {
     return {
       chat: chat.chat,
       kind: chat.kind,
-      conversationId: null,
+      conversationId: conversationOf(chat),
       roomId: chat.room,
       period: chat.period,
       epoch: chat.epoch,

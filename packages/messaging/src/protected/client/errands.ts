@@ -16,7 +16,7 @@ export type Errand =
   /** This person has deleted the chat up to that place. */
   | { do: 'cleared'; chat: Uuid; place: number }
   /** This person has accepted the other one before, and the server asks once more. */
-  | { do: 'accept'; chat: Uuid; conversation: Uuid | null };
+  | { do: 'accept'; chat: Uuid; conversation?: Uuid | null };
 
 const GROUP = 'errands';
 const keyOf = (errand: Errand): string => {
@@ -57,6 +57,8 @@ export class Errands {
       if (!isMeant(errand)) continue;
       const about = 'chat' in errand ? errand.chat : errand.person;
       if (this.#rests.isResting('errand', about)) continue;
+      // Until the server has named the conversation of a chat there is nobody to say yes to.
+      if (errand.do === 'accept' && this.#conversationOf(errand) === null) continue;
       try {
         await this.#do(errand);
         this.#rests.went('errand', about);
@@ -89,6 +91,12 @@ export class Errands {
     return all.filter((errand) => errand.do === 'block');
   }
 
+  /** As it is known now. When the yes was noted the server may not have named it yet, or another one. */
+  #conversationOf({ chat, conversation }: Extract<Errand, { do: 'accept' }>): Uuid | null {
+    const now = this.#kept.chats.get(this.#kept.chatOf(chat));
+    return now?.conversation ?? conversation ?? null;
+  }
+
   #do(errand: Errand): Promise<void> {
     switch (errand.do) {
       case 'clear':
@@ -103,9 +111,11 @@ export class Errands {
         return this.#post.clear(errand.chat, errand.place);
       case 'accept':
         // The application's own way, with errors of its own.
-        return this.#post.accept(errand.chat, errand.conversation).catch((error: unknown) => {
-          throw errorOf(error, 'accept');
-        });
+        return this.#post
+          .accept(errand.chat, this.#conversationOf(errand))
+          .catch((error: unknown) => {
+            throw errorOf(error, 'accept');
+          });
     }
   }
 }
