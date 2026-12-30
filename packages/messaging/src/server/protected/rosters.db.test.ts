@@ -6,8 +6,9 @@ import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { Role, Uuid } from '../../protected/types.ts';
 import { DAY_MS, NOW, later, user, waiting } from '../store/testing/world.ts';
 import type { RosterPerson } from './host.ts';
+import { readEnvelopes } from './read.ts';
 import { holdQueue, noteAccountMoved, noteRoomMoved, readPeople, readQueue } from './queues.ts';
-import { followerByKeys, hasGoodNumbers, keepRoster, takesRoster } from './rosters.ts';
+import { countApart, followerByKeys, hasGoodNumbers, keepRoster, takesRoster } from './rosters.ts';
 import {
   change,
   changeOf,
@@ -18,6 +19,7 @@ import {
   put,
   ref,
   rosterBytes,
+  say,
   writes,
 } from './testing/chats.ts';
 import { deviceOf, protectedDatabase } from './testing/world.ts';
@@ -113,6 +115,11 @@ const as = (one: Phone, role: Role, since = 1): RosterPerson => ({
   role,
   since,
 });
+
+const isOne =
+  (phone: Phone) =>
+  ({ account }: { account: Uuid }): boolean =>
+    account === phone.account;
 
 describe('the roster beside a change', () => {
   it('gives the group to nobody who takes everybody in again without its owner', async () => {
@@ -291,27 +298,28 @@ it('names who follows only once a change that is being stored has its end', asyn
   expect(await next).toBe(cat.account);
 });
 
-describe('the roster of a new period', () => {
-  const begin = async (
-    chat: string,
-    by: Phone,
-    others: readonly Phone[],
-    roster: readonly RosterPerson[],
-  ) => {
-    const queue = await readQueue(db(), chat);
-    const next = {
-      ...{ period: (queue?.period ?? 0) + 1, epoch: 1, previousPlace: queue?.head ?? 0 },
-      ...{ invitation: await invitationFor(db(), others, roster), roster: null, text: null },
-    };
-    const device = await deviceOf(db(), by);
-    return db()
-      .transaction((tx) => writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }))
-      .catch((error: unknown) => {
-        if (error instanceof ChatRefusedError) return error.refusal;
-        throw error;
-      });
+/** A new period of `by` with these people beside it. */
+const begin = async (
+  chat: string,
+  by: Phone,
+  others: readonly Phone[],
+  roster: readonly RosterPerson[],
+) => {
+  const queue = await readQueue(db(), chat);
+  const next = {
+    ...{ period: (queue?.period ?? 0) + 1, epoch: 1, previousPlace: queue?.head ?? 0 },
+    ...{ invitation: await invitationFor(db(), others, roster), roster: null, text: null },
   };
+  const device = await deviceOf(db(), by);
+  return db()
+    .transaction((tx) => writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }))
+    .catch((error: unknown) => {
+      if (error instanceof ChatRefusedError) return error.refusal;
+      throw error;
+    });
+};
 
+describe('the roster of a new period', () => {
   it('has the roles and the numbers of before, and everybody', async () => {
     const [ann, ben, cat, dan] = (await people(4)) as [Phone, Phone, Phone, Phone];
     const { room, chat } = await group(db(), [ann, ben, cat]);
@@ -383,6 +391,155 @@ describe('the roster of a new period', () => {
   });
 });
 
+describe('a change that takes out somebody the room still names', () => {
+  const four = async () => {
+    const [ann, ben, cat, dan] = (await people(4)) as [Phone, Phone, Phone, Phone];
+    const { room, chat } = await group(db(), [ann, ben, cat, dan]);
+    await setRole(room, ben, 'admin');
+    const all = [as(ann, 'owner'), as(ben, 'admin', 2), as(cat, 'member'), as(dan, 'member')];
+    expect(await claim(chat, ann, all)).toMatchObject(ok);
+    return { ann, ben, cat, dan, room, chat, all };
+  };
+  /** The devices of a person that get what comes, and those inside by the book. */
+  const waitsFor = async (chat: string, one: Phone) => {
+    const device = await deviceOf(db(), one);
+    const asked = [{ chat, after: 0 }];
+    const given = { accountId: one.account, deviceId: device.id, queues: asked };
+    return (await readEnvelopes(db(), given)).queues[0]?.envelopes.at(-1)?.place;
+  };
+  const since = async (chat: string) =>
+    ((await readPeople(db(), chat, null))?.people ?? []).map((one) => [one.account, one.since]);
+
+  it('is taken from anybody, and what comes still goes to them until they left the room', async () => {
+    const { ann, ben, cat, dan, room, chat, all } = await four();
+    const [a, b, , d] = all as [RosterPerson, RosterPerson, RosterPerson, RosterPerson];
+    // Not without saying so in the roster, and not while a device of theirs stays.
+    const silent = await changeOf(db(), chat, dan, { remove: [ref(cat)] }, { roster: null });
+    expect(await put(db(), chat, dan, silent)).toEqual(refused);
+    expect(await claim(chat, dan, [a, b, d])).toEqual(refused);
+    expect(await claim(chat, dan, [a, b, d], { remove: [cat] })).toMatchObject(ok);
+    expect(await book(chat, ann, ben, cat, dan)).toEqual(['owner 1', 'admin 2', null, 'member 1']);
+    const queue = await readQueue(db(), chat);
+    expect(await waitsFor(chat, cat)).toBe(queue?.head);
+    // Nobody waits for her, and she holds up nothing.
+    expect(queue?.changeDue).toBe('no');
+    const wrote = await say(db(), chat, ben);
+    expect(wrote).toMatchObject(ok);
+    expect(await waitsFor(chat, cat)).toBe((await readQueue(db(), chat))?.head);
+    expect(await say(db(), chat, cat)).toMatchObject({ ok: false });
+    expect((await readPeople(db(), chat, null))?.people.find(isOne(cat))).toMatchObject({
+      ...{ role: 'member', devices: [], since: null },
+    });
+    await leave(room, cat);
+    expect(await waitsFor(chat, cat)).toBeUndefined();
+    expect((await readQueue(db(), chat))?.changeDue).toBe('no');
+  });
+
+  it('names the one who follows when it is the owner, and nobody else', async () => {
+    const { ann, ben, cat, dan, chat, all } = await four();
+    const [, b, c, d] = all as [RosterPerson, RosterPerson, RosterPerson, RosterPerson];
+    for (const roster of [
+      [b, c, d],
+      [b, c, as(dan, 'owner', 3)],
+      [as(ben, 'member', 3), c, as(dan, 'owner', 3)],
+    ]) {
+      expect(await claim(chat, dan, roster, { remove: [ann] })).toEqual(refused);
+    }
+    const said = [as(ben, 'owner', 3), c, d];
+    expect(await claim(chat, dan, said, { remove: [ann] })).toMatchObject(ok);
+    expect(await book(chat, ann, ben, cat, dan)).toEqual([null, 'owner 3', 'member 1', 'member 1']);
+    // No device can be asked which is true: where the two differ no number is given out.
+    expect(Object.fromEntries(await since(chat))).toEqual({
+      ...{ [ann.account]: null, [ben.account]: null, [cat.account]: 1, [dan.account]: 1 },
+    });
+  });
+
+  it('leaves the group to its true owner, who begins the next period as it was before', async () => {
+    const { ann, ben, cat, dan, room, chat, all } = await four();
+    const [a, b, c, d] = all as [RosterPerson, RosterPerson, RosterPerson, RosterPerson];
+    expect(await claim(chat, dan, [as(ben, 'owner', 3), c, d], { remove: [ann] })).toMatchObject(
+      ok,
+    );
+    // What comes after moves the newer one alone.
+    expect(await claim(chat, dan, [as(ben, 'owner', 3), d], { remove: [cat] })).toMatchObject(ok);
+    expect(await begin(chat, dan, [ann, ben, cat], all)).toEqual(refused);
+    for (const roster of [
+      [a, b, d],
+      [a, as(ben, 'owner', 3), c, d],
+      [as(ann, 'owner', 4), b, c, d],
+    ]) {
+      expect(await begin(chat, ann, [ben, cat, dan], roster)).toEqual(refused);
+    }
+    // Who left the room since goes, as in any new period.
+    await leave(room, cat);
+    expect(await begin(chat, ann, [ben, dan], [a, b, d])).toMatchObject(ok);
+    expect(await book(chat, ann, ben, cat, dan)).toEqual(['owner 1', 'admin 2', null, 'member 1']);
+    expect(Object.fromEntries(await since(chat))).toEqual({
+      ...{ [ann.account]: 1, [ben.account]: 2, [dan.account]: 1 },
+    });
+    // It is one again: from now on leaving somebody out in a period is refused as ever.
+    expect(await begin(chat, ann, [ben], [a, b])).toEqual(refused);
+  });
+
+  it('lets the one who leads by the keys begin a period too, with whoever left or without', async () => {
+    const { ann, ben, cat, dan, room, chat, all } = await four();
+    const [, , c, d] = all as [RosterPerson, RosterPerson, RosterPerson, RosterPerson];
+    await setRole(room, ben, 'member');
+    const said = [as(ben, 'owner', 3), c, d];
+    expect(await claim(chat, dan, said, { remove: [ann] })).toMatchObject(ok);
+    // By the room he is a member by now, and by the newest keys he has the group.
+    expect(await begin(chat, dan, [ben, cat], said)).toEqual(refused);
+    expect(await begin(chat, ben, [ann, cat, dan], [as(ann, 'owner', 1), ...said])).toEqual(
+      refused,
+    );
+    expect(await begin(chat, ben, [cat, dan], said)).toMatchObject(ok);
+    expect(await book(chat, ann, ben)).toEqual([null, 'owner 3']);
+  });
+
+  it('does not decide who has the group next', async () => {
+    const { ann, ben, cat, dan, room, chat, all } = await four();
+    const [a, , c, d] = all as [RosterPerson, RosterPerson, RosterPerson, RosterPerson];
+    expect(await claim(chat, dan, [a, c, d], { remove: [ben] })).toMatchObject(ok);
+    const next = await db().transaction((tx) =>
+      followerByKeys(tx, { roomId: room, ownerId: ann.account }),
+    );
+    expect(next).toBe(ben.account);
+    expect(cat.account).not.toBe(next);
+  });
+
+  it('is counted for whoever sends it, and one too many holds up no text', async () => {
+    const { ann, ben, cat, dan, chat, all } = await four();
+    const [a, b, c, d] = all as [RosterPerson, RosterPerson, RosterPerson, RosterPerson];
+    await db().execute(
+      sql`update chat_people set changes = ${SHARE_OF_ONE.changes},
+                                 changes_since = ${NOW.toISOString()}::timestamptz
+          where queue_id = ${chat}::uuid and account_id = ${dan.account}::uuid`,
+    );
+    const out = { remove: [cat] };
+    expect(await claim(chat, dan, [a, b, d], out)).toEqual(no('too_many_changes'));
+    expect(await book(chat, cat)).toEqual(['member 1']);
+    expect(await say(db(), chat, dan)).toMatchObject(ok);
+    expect(await claim(chat, ben, [a, b, d], out)).toMatchObject(ok);
+    // Somebody who leads can take her in again.
+    const back = [a, b, as(cat, 'member', 3), d];
+    expect(await claim(chat, dan, back, { add: [cat] })).toEqual(refused);
+    expect(await claim(chat, ann, back, { add: [cat] })).toMatchObject(ok);
+    expect(c.since).toBe(1);
+  });
+
+  it('is counted, without a name, when keys and room stay apart for long', async () => {
+    const { cat, dan, room, chat, all } = await four();
+    const [a, b, , d] = all as [RosterPerson, RosterPerson, RosterPerson, RosterPerson];
+    const before = await countApart(db(), later(DAY_MS));
+    expect(await claim(chat, dan, [a, b, d], { remove: [cat] })).toMatchObject(ok);
+    // Not yet, while it is new.
+    expect(await countApart(db(), later(-DAY_MS))).toBe(0);
+    expect(await countApart(db(), later(DAY_MS))).toBe(before + 1);
+    await leave(room, cat);
+    expect(await countApart(db(), later(DAY_MS))).toBe(before);
+  });
+});
+
 // The same cases as those of the core and of the core of tests.
 type Told = { account: Uuid; role: Role; since: number };
 const cases = JSON.parse(
@@ -444,7 +601,7 @@ describe('the cases of the core', () => {
       const late = own(after).map((one) => ({ ...one, since: one.since + 1 }));
       return [good, await takesRoster(tx, { ...given, ...rest, people: late })];
     });
-    expect(took).toEqual([true, false]);
+    expect(took).toEqual(['follows', 'no']);
   });
 
   it.each(cases.heirs)('who follows: $title', async ({ roster, gone, suspended, heir }) => {

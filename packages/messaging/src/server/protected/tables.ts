@@ -153,6 +153,9 @@ export const chatQueues = pgTable(
     lists: bigint('lists', { mode: 'number' }).notNull().default(1),
     /** The highest number in the last roster of a group; 0 while none is known. */
     rosterTop: bigint('roster_top', { mode: 'number' }).notNull().default(0),
+    /** Since when two rosters are kept, and the highest number of the one before it. */
+    splitAt: time('split_at'),
+    firstTop: bigint('first_top', { mode: 'number' }).notNull().default(0),
     changeDue: text('change_due').notNull().default('all'),
     renewalsFirst: integer('renewals_first').notNull().default(0),
     renewalsOn: date('renewals_on', { mode: 'string' }),
@@ -233,6 +236,9 @@ export const chatPeople = pgTable(
     /** In a group, as the last roster has it: the role in the keys, and which change gave it. */
     role: text('role'),
     since: bigint('since', { mode: 'number' }),
+    /** The same before a change left out somebody the room still names, until a new period. */
+    firstRole: text('first_role'),
+    firstSince: bigint('first_since', { mode: 'number' }),
     /** Of what is counted for a whole group, how much was this person's: by the day, and by the hour. */
     renewals: integer('renewals').notNull().default(0),
     renewalsSince: time('renewals_since'),

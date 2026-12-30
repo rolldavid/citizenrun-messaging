@@ -259,7 +259,19 @@ export async function noteAccountMoved(tx: Tx, accountId: string): Promise<void>
 /** Somebody came into a group, left it or has another role. In the transaction that did it. */
 export async function noteRoomMoved(tx: Tx, roomId: string): Promise<void> {
   // index: chat_queues_room
-  await move(tx, sql`(select q.id from chat_queues q where q.room_id = ${roomId}::uuid)`);
+  const held = await move(
+    tx,
+    sql`(select q.id from chat_queues q where q.room_id = ${roomId}::uuid)`,
+  );
+  // Whoever was out of the keys before leaving the room has nothing more to fetch.
+  // index: chat_cursors_out, chat_devices_pkey, room_members_pkey
+  await tx.execute<never>(
+    sql`delete from chat_cursors k using chat_devices d
+        where k.queue_id = any(${idArray(held)}) and k.status = 'out' and d.id = k.device_id
+          and not exists (select 1 from room_members m
+                          where m.room_id = ${roomId}::uuid and m.user_id = d.account_id
+                            and m.status = 'active')`,
+  );
 }
 
 /** So many requests that wait for a person are named to them at a time. */
@@ -337,7 +349,10 @@ export type PersonInChat = {
   account: Uuid;
   /** Of a group. `invited` is said to those alone who lead it. */
   role: 'owner' | 'admin' | 'member' | 'invited';
-  /** Which change gave it, by the last roster of the group; null when that has another role, or nobody. */
+  /**
+   * Which change gave it, by the last roster of the group; null when that has another role, or nobody, and
+   * while two rosters are kept that differ about this person.
+   */
   since: number | null;
   /** Whose list it is; null while there is none. */
   identity: string | null;
@@ -391,8 +406,11 @@ export async function readPeople(
   const people = await db.execute<PersonInChat>(
     sql`select p.id as account, p.role,
                (select said.since::float8 from chat_people said
+                join chat_queues own on own.id = said.queue_id
                 where said.queue_id = p.queue_id and said.account_id = p.id
-                  and said.role = p.role) as since,
+                  and said.role = p.role
+                  and (own.split_at is null or (said.role, said.since)
+                         is not distinct from (said.first_role, said.first_since))) as since,
                encode(i.identity, 'hex') as identity,
                i.list_number as "listNumber", p.status not in ('active', 'suspended') as "isClosed",
                p.status = 'suspended' as "isSuspended",

@@ -33,7 +33,7 @@ import { checkedPackage } from './packages.ts';
 import type { PackageRefusal } from './packages.ts';
 import { noteFetched } from './read.ts';
 import { MARK_HASH } from './restore.ts';
-import { keepRoster, takesRoster } from './rosters.ts';
+import { joinRosters, keepRoster, leadsByKeys, splitRoster, takesRoster } from './rosters.ts';
 import { holdPieces, treeBytesMax } from './trees.ts';
 
 // What a device puts into a chat: a text, a change of the group's keys, the start of a chat or period.
@@ -463,6 +463,8 @@ export function protectedWrites(
   async function isFitting(
     tx: Tx,
     input: {
+      /** People whom the roster beside the change leaves out: all their devices may go. */
+      leavesOut?: (account: string) => boolean;
       queueId: string;
       device: ActiveDevice;
       added: readonly DeviceRef[];
@@ -471,7 +473,7 @@ export function protectedWrites(
       isGroup: boolean;
     },
   ): Promise<'no' | 'moves' | 'moves_nobody'> {
-    const { queueId, device, added, removed, isStart, isGroup } = input;
+    const { queueId, device, added, removed, isStart, isGroup, leavesOut } = input;
     const [comers, goers] = [added, removed].map(
       (refs) => new Set(refs.map((each) => each.device)),
     ) as [Set<string>, Set<string>];
@@ -499,8 +501,9 @@ export function protectedWrites(
       }) &&
       removed.every(({ device: id }) => {
         const place = places.get(id);
+        const isLeaver = place?.accountId != null && leavesOut?.(place.accountId) === true;
         return place?.isInside === true
-          ? !place.isWanted || (place.asksAgain && comers.has(id))
+          ? !place.isWanted || (comers.has(id) ? place.asksAgain : isLeaver)
           : isGroup && (place?.isWanted !== true || comers.has(id));
       });
     if (!isGood) {
@@ -728,26 +731,32 @@ export function protectedWrites(
     const added = invitation?.devices ?? [];
     const isGroup = queue.kind === 'group';
     const given = { queueId, device, added, removed };
-    const fits = await isFitting(tx, { ...given, isStart: false, isGroup });
-    if (fits === 'no') {
+    const isLed = may.role === 'owner' || may.role === 'admin';
+    const roster = isGroup ? (invitation?.roster ?? change.roster) : null;
+    const people = roster === null ? null : readPeopleIn(roster);
+    const by = { queue, account: accountId, isLed, added, removed, now };
+    const said =
+      roster === null ? 'follows' : await takesRoster(tx, { ...by, isStart: false, people });
+    const named = new Set((people ?? []).map(({ account }) => account));
+    const leavesOut = (account: string): boolean => said === 'leaves_out' && !named.has(account);
+    const fits = await isFitting(tx, { ...given, isStart: false, isGroup, leavesOut });
+    if (fits === 'no' || said === 'no') {
       return no('members_changed');
     }
     if (isGroup && (await isOverfull(tx, given))) {
       return no('too_large');
     }
-    const isLed = may.role === 'owner' || may.role === 'admin';
-    const roster = isGroup ? (invitation?.roster ?? change.roster) : null;
-    const people = roster === null ? null : readPeopleIn(roster);
-    const by = { queue, account: accountId, isLed, added, removed, now };
-    if (roster !== null && !(await takesRoster(tx, { ...by, isStart: false, people }))) {
-      return no('members_changed');
-    }
     const lacking = await refusedTree(tx, queue, invitation, now);
     if (lacking !== null) {
       return lacking;
     }
-    // What brings somebody in or takes somebody out is not counted.
-    if (fits === 'moves_nobody') {
+    // What brings somebody in or takes somebody out is not counted, unless the room does not have it so.
+    if (said === 'leaves_out') {
+      if (!(await countForOne(tx, { queueId, account: accountId, isRenewal: false, now }))) {
+        return no('too_many_changes');
+      }
+      await splitRoster(tx, queueId, now);
+    } else if (fits === 'moves_nobody') {
       const isRepair = added.length > 0 || removed.length > 0;
       const isRenewal = change.isRenewal && !isRepair;
       const one = { queueId, account: accountId, isRenewal, now };
@@ -780,8 +789,18 @@ export function protectedWrites(
     const comers = new Set(added.map((each) => each.device));
     const gone = removed.map((each) => each.device).filter((id) => !comers.has(id));
     if (gone.length > 0) {
+      // A change that is false would cut somebody off. So whoever belongs into the chat may still fetch.
+      // index: chat_cursors_pkey, chat_devices_pkey, chat_queues_pkey
       await tx.execute<never>(
-        sql`delete from chat_cursors where queue_id = ${q} and device_id = any(${idArray(gone)})`,
+        sql`update chat_cursors k set status = 'out', rejoin_package = null
+            from chat_devices d, chat_queues q
+            where k.queue_id = ${q} and k.device_id = any(${idArray(gone)}) and q.id = k.queue_id
+              and d.id = k.device_id and d.status = 'active'
+              and exists (select 1 from ${peopleOf(sql`q`)} p where p.account_id = d.account_id)`,
+      );
+      await tx.execute<never>(
+        sql`delete from chat_cursors
+            where queue_id = ${q} and device_id = any(${idArray(gone)}) and status = 'active'`,
       );
       await tx.execute<never>(
         sql`delete from chat_welcomes where queue_id = ${q} and device_id = any(${idArray(gone)})`,
@@ -830,7 +849,7 @@ export function protectedWrites(
     const roster = isGroup ? (invitation?.roster ?? start.roster) : null;
     const people = roster === null ? null : readPeopleIn(roster);
     const by = { queue, account: device.accountId, isLed: true, added, removed: [], now };
-    if (roster !== null && !(await takesRoster(tx, { ...by, isStart: true, people }))) {
+    if (roster !== null && (await takesRoster(tx, { ...by, isStart: true, people })) === 'no') {
       return no('members_changed');
     }
     const lacking = await refusedTree(tx, queue, invitation, now);
@@ -868,6 +887,7 @@ export function protectedWrites(
     await letIn(tx, { queueId, place, invitation, starter: device.id, now });
     if (isGroup) {
       await keepRoster(tx, queueId, people ?? []);
+      await joinRosters(tx, queueId);
     }
     await settleChangeDue(tx, queueId);
     if (text === null) {
@@ -923,12 +943,12 @@ export function protectedWrites(
     if (!may.ok) {
       return may;
     }
-    if (may.role === 'member') {
-      return no('members_changed');
-    }
     const queue = await holdQueue(tx, queueId);
     if (queue === null) {
       return no('not_found');
+    }
+    if (may.role === 'member' && !(await leadsByKeys(tx, queueId, accountId))) {
+      return no('members_changed');
     }
     // After a restore the devices may be some periods ahead of what the server has.
     if (start.period < queue.nextPeriod || start.period >= queue.nextPeriod + PERIODS_AHEAD) {
