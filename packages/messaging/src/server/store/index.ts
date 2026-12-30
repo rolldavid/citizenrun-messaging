@@ -1,5 +1,10 @@
-// The rooms in a Postgres database. The application gives the connection and makes the tables.
+// The rooms in a Postgres database: what is read and written, in which order the locks are taken, and
+// what each statement says. The application gives its connection, its tables and a Host.
 export * from './check.ts';
 export * from './database.ts';
+export * from './enter.ts';
+export * from './host.ts';
+export * from './intents.ts';
+export * from './leave.ts';
 export * from './sql.ts';
 export * from './tables.ts';

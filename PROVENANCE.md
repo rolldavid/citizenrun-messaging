@@ -56,12 +56,16 @@ The rules of a server come from commit `f40760144303397f9fdcf78c44dcfaff3ce11160
 | `server/direct.ts`, with its test   | `apps/api/src/services/messages/{send,queries}.ts`, `apps/api/src/services/limits/first-contacts.ts` | the decisions alone; a refused id is an answer and not an error |
 | `server/ids.ts`                     | `packages/shared/src/rooms/ids.ts`                                                                   | made with Node instead of a library; the ids are the same       |
 
-The store comes from the same commit. What a table is relied on for is written here; making it stays in the application. Paths in the middle are under `packages/db/` of the application.
+The store comes from the same commit. What a table is relied on for is written here; making it stays in the application. The statements were not changed: both versions were run side by side on the application's own tables and gave the same statements, parameters and results. Paths in the middle are under `packages/db/` of the application.
 
 | File here                         | Taken from                                                       | Changed                                          |
 | --------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------ |
 | `server/store/tables.ts`          | `src/schema/rooms.ts`                                            | the columns and the unique keys alone            |
 | `server/store/sql.ts`             | `src/room-body.ts`                                               | two parts of statements alone                    |
+| `server/store/enter.ts`           | `src/rooms/enter.ts`                                             | what is known about records is passed in         |
+| `server/store/leave.ts`           | `src/rooms/leave.ts`                                             | imports                                          |
+| `server/store/intents.ts`         | `src/rooms/intents.ts`                                           | who may be added without asking is passed in     |
+| `server/store/enter.db.test.ts`   | `src/rooms/rooms.int.test.ts`                                    | on small tables of its own, with more races      |
 | `server/store/testing/schema.sql` | `migrations/`, those that add rooms, messages of rooms and files | with stand-ins for the tables of the application |
 
 Everything else in this repository was written here.

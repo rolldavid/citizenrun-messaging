@@ -1,0 +1,201 @@
+import { randomUUID } from 'node:crypto';
+import { sql } from 'drizzle-orm';
+import { expect } from 'vitest';
+import { subjectKey } from '../../subject.ts';
+import type {
+  DiscussionRecord,
+  DiscussionSubjectRef,
+  RecordRoom,
+  RecordStanding,
+} from '../../subject.ts';
+import type { Db, Tx } from '../database.ts';
+import type { Host, ServerNote } from '../host.ts';
+import { roomEntry } from '../enter.ts';
+import type { EnterInput, EnterResult } from '../enter.ts';
+import { leaveDiscussion } from '../leave.ts';
+import type { LeaveOutcome } from '../leave.ts';
+
+// A small application around the store: people, blocks, records that lead to one another, a switch.
+
+export const NOW = new Date('2027-03-01T12:00:00.000Z');
+export const MINUTE_MS = 60_000;
+export const DAY_MS = 24 * 60 * MINUTE_MS;
+export const later = (ms: number): Date => new Date(NOW.getTime() + ms);
+
+const records: Host['records'] = {
+  async readDiscussionRecords(db, subjects) {
+    const rows = await db.execute<DiscussionRecord & { asked: string }>(
+      sql`select a.kind, a.id as asked, coalesce(t.id, a.id) as id, coalesce(t.standing, a.standing) as standing
+          from test_records a left join test_records t on t.id = a.leads_to
+          where a.id = any(${sql.param(subjects.map(({ id }) => id))}::uuid[])`,
+      'objects',
+    );
+    return new Map(
+      [...rows].map(({ asked, ...record }) => [
+        subjectKey({ kind: record.kind, id: asked }),
+        record,
+      ]),
+    );
+  },
+  async readRecordIds(db, wanted) {
+    const found = new Map<string, string[]>();
+    for (const record of wanted) {
+      const rows = await db.execute<{ id: string }>(
+        sql`select id from test_records where leads_to = ${record.id}::uuid`,
+        'objects',
+      );
+      found.set(subjectKey(record), [record.id, ...rows.map(({ id }) => id)]);
+    }
+    return found;
+  },
+  async readRecordRooms(db, wanted) {
+    const found = new Map<string, RecordRoom[]>();
+    for (const record of wanted) {
+      const rows = await db.execute<RecordRoom>(
+        sql`select r.id, r.subject_id as "subjectId", r.state, s.member_limit as "memberLimit",
+                   s.active_count as "activeCount"
+            from test_records t join rooms r on r.subject_kind = t.kind and r.subject_id = t.id
+            join room_seats s on s.room_id = r.id
+            where t.id = ${record.id}::uuid or t.leads_to = ${record.id}::uuid
+            order by (t.id = ${record.id}::uuid) desc, r.created_at, r.id`,
+        'objects',
+      );
+      found.set(subjectKey(record), [...rows]);
+    }
+    return found;
+  },
+  standingPerson: (id) =>
+    sql`(select coalesce(sp.leads_to, sp.id) from test_records sp where sp.id = ${id})`,
+};
+
+async function tell(tx: Tx, note: object): Promise<void> {
+  await tx.execute(sql`insert into test_told (note) values (${JSON.stringify(note)}::jsonb)`);
+}
+
+export const host: Host = {
+  records,
+  newId: randomUUID,
+  visibleTo: (viewerId, authorId) =>
+    viewerId === null
+      ? sql`(true)`
+      : sql`(not exists (select 1 from blocks b
+               where (b.blocker_id = ${viewerId}::uuid and b.blocked_id = ${authorId})
+                  or (b.blocker_id = ${authorId} and b.blocked_id = ${viewerId}::uuid)))`,
+  sendsOpen: sql`coalesce((select t.enabled from test_switches t where t.key = 'sends'), true)`,
+  mayFillNow: (_tx, { userIds }) => Promise.resolve(userIds),
+  emit: tell,
+  settleFlags: (tx, { messageId, adminId }) => tell(tx, { flagsOf: messageId, adminId }),
+  settleInvitation: (tx, input) => tell(tx, { noticeOf: input.invitationId }),
+};
+
+/** What the servers were told of one room or one person, in the order in which it was committed. */
+export async function toldOf(db: Db, id: string): Promise<(ServerNote | object)[]> {
+  const rows = await db.execute<{ note: ServerNote }>(
+    sql`select note from test_told
+        where note->>'r' = ${id} or note->>'u' = ${id} or note->>'flagsOf' = ${id}
+        order by place`,
+    'objects',
+  );
+  return rows.map(({ note }) => note);
+}
+
+export async function user(db: Db): Promise<string> {
+  const id = randomUUID();
+  await db.execute(sql`insert into users (id) values (${id}::uuid)`);
+  return id;
+}
+
+export async function record(
+  db: Db,
+  kind: DiscussionSubjectRef['kind'] = 'office',
+  standing: RecordStanding = 'current',
+): Promise<DiscussionSubjectRef> {
+  const id = randomUUID();
+  await db.execute(
+    sql`insert into test_records (id, kind, standing) values (${id}::uuid, ${kind}, ${standing})`,
+  );
+  return { kind, id };
+}
+
+/** Joins one record to another one, or parts it again. */
+export async function lead(db: Db, from: string, to: string | null): Promise<void> {
+  await db.execute(sql`update test_records set leads_to = ${to}::uuid where id = ${from}::uuid`);
+}
+
+export async function enter(
+  db: Db,
+  subject: DiscussionSubjectRef,
+  userId: string,
+  input: Partial<EnterInput> = {},
+): Promise<EnterResult> {
+  const results = await db.transaction((tx) =>
+    roomEntry(host).enterDiscussion(tx, {
+      subject,
+      userIds: [userId],
+      source: 'discuss',
+      joinsOpen: true,
+      now: NOW,
+      ...input,
+    }),
+  );
+  const result = results?.get(userId);
+  if (result === undefined) {
+    throw new Error('The join gave no result.');
+  }
+  return result;
+}
+
+/** A discussion with these people in it, in that order. */
+export async function discussionOf(
+  db: Db,
+  members: readonly string[],
+): Promise<{ roomId: string; subject: DiscussionSubjectRef }> {
+  const subject = await record(db);
+  let roomId = '';
+  for (const member of members) {
+    roomId = (await enter(db, subject, member)).roomId ?? '';
+  }
+  return { roomId, subject };
+}
+
+export function leave(
+  db: Db,
+  roomId: string,
+  userId: string,
+  epoch: number,
+): Promise<LeaveOutcome> {
+  return db.transaction((tx) => leaveDiscussion(tx, { roomId, userId, epoch, now: NOW }));
+}
+
+/** The taken seats of a room, which are always as many as its active members. */
+export async function seats(db: Db, roomId: string): Promise<number> {
+  const [row] = await db.execute<{ taken: number; members: number }>(
+    sql`select s.active_count as taken,
+               (select count(*)::int from room_members m
+                where m.room_id = s.room_id and m.status = 'active') as members
+        from room_seats s where s.room_id = ${roomId}::uuid`,
+    'objects',
+  );
+  expect(row?.taken).toBe(row?.members);
+  return row?.taken ?? -1;
+}
+
+export async function limitTo(db: Db, roomId: string, memberLimit: number): Promise<void> {
+  await db.execute(
+    sql`update room_seats set member_limit = ${memberLimit} where room_id = ${roomId}::uuid`,
+  );
+}
+
+/** Resolves once `count` statements of this database wait for a lock another one holds. */
+export async function waiting(db: Db, count = 1): Promise<void> {
+  await expect
+    .poll(async () => {
+      const [row] = await db.execute<{ waiters: number }>(
+        sql`select count(*)::int as waiters from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'`,
+        'objects',
+      );
+      return row?.waiters;
+    })
+    .toBe(count);
+}

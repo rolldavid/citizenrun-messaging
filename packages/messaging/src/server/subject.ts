@@ -16,3 +16,15 @@ export type RoomState = 'open' | 'read_only' | 'archived' | 'hidden';
 export function subjectKey(subject: DiscussionSubjectRef): string {
   return `${subject.kind}:${subject.id.toLowerCase()}`;
 }
+
+/** The record a subject leads to, and whether it is still there. */
+export type DiscussionRecord = DiscussionSubjectRef & { standing: RecordStanding };
+
+/** A room of a record. The first one of a record stands for it, every other one is frozen. */
+export type RecordRoom = {
+  id: string;
+  subjectId: string;
+  state: RoomState;
+  memberLimit: number;
+  activeCount: number;
+};
