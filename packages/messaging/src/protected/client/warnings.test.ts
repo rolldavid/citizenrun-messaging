@@ -63,6 +63,91 @@ const thread = (who: Device, chat: Uuid) =>
   chatsOf(who.engine).thread({ chat, before: null, limit: 50 });
 
 describe('a text the server withholds', () => {
+  it('leaves a line each time a chat is ended to hide it', async () => {
+    const { ann, ben, chat } = await two();
+    for (const round of [1, 2, 3]) {
+      const n = String(round);
+      await ann.write(chat, `${n} I will pay on Friday`);
+      await rounds(ben, ann, ben);
+      await ann.write(chat, `${n} Do NOT send the money`);
+      for (const [id, { kind }] of [...world.office.chats]) {
+        if (kind === 'dm') world.office.chats.delete(id);
+      }
+      await ann.write(chat, `${n} I will explain`);
+      await world.pass(60);
+      await rounds(ann, ben, ann, ben);
+      await ben.engine.accept(chat);
+      await rounds(ben);
+      await ben.write(chat, `ok ${n}`);
+      await rounds(ben, ann, ben);
+      const lines = await ben.reads(chat);
+      const paid = lines.indexOf(`other: ${n} I will pay on Friday`);
+      const explained = lines.indexOf(`other: ${n} I will explain`);
+      expect(paid).toBeGreaterThanOrEqual(0);
+      expect(explained).toBeGreaterThan(paid);
+      expect(lines.slice(paid + 1, explained).some((line) => line.startsWith('('))).toBe(true);
+    }
+  });
+
+  it('leaves a line when the server puts it under a text of the reader', async () => {
+    const { ann, ben, chat } = await two();
+    const { envelopes = [] } = world.office.chats.get(chat) ?? {};
+    const head = envelopes.at(-1)?.place ?? 0;
+    // A text Ben has not read takes this place. It is given to his own, and said to be gone.
+    const taken = head + 2;
+    let mine: Uuid = '';
+    const low = (place: number): number => (place > taken ? place - 1 : place);
+    lie = (account, route, answer) => {
+      const isBen = account === ben.account;
+      if (isBen && route === `POST /chat-queues/${chat}/texts`) {
+        return { place: low((answer as { place: number }).place) };
+      }
+      if (!isBen) return answer;
+      if (route === 'GET /chat-queues') {
+        const { queues, nextCursor } = answer as Queues;
+        return { queues: queues.map((one) => ({ ...one, head: low(one.head) })), nextCursor };
+      }
+      if (route !== 'POST /chat-queues/envelopes') return answer;
+      const { queues, more } = answer as Fetched;
+      const turned = queues.map((one) => ({
+        ...one,
+        head: low(one.head),
+        envelopes: one.envelopes.flatMap((each) => {
+          if (each.place === taken) return [{ ...each, message: mine, bytes: null }];
+          const place = low(each.place);
+          const isRead = place <= (ben.chat(chat).status?.place ?? 0);
+          return isRead || each.place === taken + 1 ? [] : [{ ...each, place }];
+        }),
+      }));
+      return { queues: turned, more };
+    };
+    await ann.write(chat, 'About the money');
+    await ann.write(chat, 'Do NOT send it');
+    mine = await ben.write(chat, 'Shall I send it?');
+    await rounds(ben, ann);
+    await ann.write(chat, 'As I said. See you');
+    await rounds(ben, ann);
+    await ben.write(chat, 'Bye');
+    await rounds(ann, ben);
+    await ann.write(chat, 'Bye you');
+    await rounds(ben, ann, ben);
+    const lines = await ben.reads(chat);
+    expect(lines.some((line) => line.startsWith('('))).toBe(true);
+  });
+
+  it('believes no answer that puts an own text above what was read', async () => {
+    const { ann, ben, chat } = await two();
+    lie = (account, route, answer) =>
+      account === ben.account && route === `POST /chat-queues/${chat}/texts`
+        ? { place: 1 }
+        : answer;
+    await ben.write(chat, 'three');
+    lie = null;
+    await rounds(ben, ann, ben);
+    expect(await ben.reads(chat)).toEqual(['other: one', 'me: two', 'me: three']);
+    expect(await ann.reads(chat)).toEqual(['me: one', 'other: two', 'other: three']);
+  });
+
   const WAYS: Record<string, (one: EnvelopeAnswer) => EnvelopeAnswer> = {
     'as one that is gone': (one) => ({ ...one, message: null, bytes: null }),
     'as the start of this period': (one) => ({
@@ -308,7 +393,8 @@ describe('a former device that begins another chat', () => {
       await rounds(ann);
       await world.pass(60);
       await rounds(ann);
-      expect(await ann.reads(chat)).toEqual(seen);
+      // Nothing of it is shown, and that is said.
+      expect(await ann.reads(chat)).toEqual([...seen, '(set_aside)']);
       const list = await chatsOf(ann.engine).list(null);
       expect(list.map((one) => one.chat)).toEqual([chat]);
       expect(ann.engine.setAside.get(second.chat)).toBe('older_lists');

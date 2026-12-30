@@ -1,4 +1,5 @@
 import type { Uuid } from '../types.ts';
+import { errorOf } from './http-post.ts';
 import type { Kept, Move } from './kept.ts';
 import { PostError, stopsAll } from './post.ts';
 import type { Post } from './post.ts';
@@ -13,7 +14,9 @@ export type Errand =
   /** This person has read up to that text of the other one. */
   | { do: 'read'; chat: Uuid; message: Uuid }
   /** This person has deleted the chat up to that place. */
-  | { do: 'cleared'; chat: Uuid; place: number };
+  | { do: 'cleared'; chat: Uuid; place: number }
+  /** This person has accepted the other one before, and the server asks once more. */
+  | { do: 'accept'; chat: Uuid; conversation: Uuid | null };
 
 const GROUP = 'errands';
 const keyOf = (errand: Errand): string => {
@@ -27,6 +30,7 @@ const keyOf = (errand: Errand): string => {
       return `block/${errand.person}`;
     case 'read':
     case 'cleared':
+    case 'accept':
       // The furthest one is told; the one before it says nothing any more.
       return `${errand.do}/${errand.chat}`;
   }
@@ -46,10 +50,11 @@ export class Errands {
   }
 
   /** One that fails does not hold up the others. The first failure is told at the end. */
-  async run(): Promise<void> {
+  async run(isMeant: (errand: Errand) => boolean = () => true): Promise<void> {
     const failures: unknown[] = [];
     for (const { value } of await this.#kept.list('notes', GROUP)) {
       const errand = value as Errand;
+      if (!isMeant(errand)) continue;
       const about = 'chat' in errand ? errand.chat : errand.person;
       if (this.#rests.isResting('errand', about)) continue;
       try {
@@ -96,6 +101,11 @@ export class Errands {
         return this.#post.read(errand.chat, errand.message);
       case 'cleared':
         return this.#post.clear(errand.chat, errand.place);
+      case 'accept':
+        // The application's own way, with errors of its own.
+        return this.#post.accept(errand.chat, errand.conversation).catch((error: unknown) => {
+          throw errorOf(error, 'accept');
+        });
     }
   }
 }

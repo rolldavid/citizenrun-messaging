@@ -41,7 +41,10 @@ export class Lists {
   waitedFor(people: readonly Uuid[]): { reason: WaitReason; account: Uuid | null } {
     const account = people.find((one) => this.#refused.has(one)) ?? null;
     const isAhead = account !== null && this.#kept.fromAhead.has(account);
-    return { reason: isAhead ? 'clock_wrong' : 'lists_missing', account };
+    return {
+      reason: isAhead && this.#kept.isClockWrong ? 'clock_wrong' : 'lists_missing',
+      account,
+    };
   }
 
   async #known(account: Uuid): Promise<KnownList> {

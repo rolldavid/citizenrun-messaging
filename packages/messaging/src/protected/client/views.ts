@@ -14,6 +14,7 @@ import { isShown } from './content.ts';
 import type { Kept } from './kept.ts';
 import type { NamesView } from './names.ts';
 import type { ChatRow, Line, OutgoingRow, TextRow, WaitReason } from './rows.ts';
+import { isAsked, isDeclined } from './rows.ts';
 
 // What a screen draws of the protected chats: plain data, times in seconds, no key and no handle of the
 // core. Words, names and pictures of people are the application's.
@@ -81,14 +82,21 @@ export type ChatView = {
   /**
    * "This chat could not be opened": the server fails on it, refuses it, or says of it what makes no sense.
    * It is tried again by itself, more and more seldom, and holds up no other. What was read before stays.
-   * The person can decline, block or delete it as any other.
+   * A request can be declined or blocked. In any other chat it says "New messages can't be opened right
+   * now", and "Delete" is not the advice.
    */
   isNotOpened: boolean;
   waitsFor: readonly { reason: HeldReason; account: Uuid | null }[];
   /** This application cannot read what others send there. */
   isTooOld: boolean;
-  /** Somebody unknown writes for the first time: Accept, Block or Report. */
+  /**
+   * Somebody unknown writes for the first time: Accept, Block or Report. Once this device is in the chat
+   * only this person's yes ends it, whatever the server says. "Delete" is offered under a request alone:
+   * in a chat that is known it would take the history along, and every line that warns.
+   */
   isRequest: boolean;
+  /** "This request has ended." It can still be accepted: the next text begins another chat. */
+  hasEnded: boolean;
   name: string | null;
   /** The newest text, also one that has not left yet. */
   last: {
@@ -151,6 +159,11 @@ export type LineView = {
    * connected to their account any more. The text can be read all the same.
    */
   | { type: 'former_device'; at: UnixSeconds; by: Uuid }
+  /**
+   * This person has written from a device this one does not take: it stands on an older list than the one
+   * known here. What was written there is not shown. Comparing the numbers, or asking them, tells more.
+   */
+  | { type: 'set_aside'; at: UnixSeconds; by: Uuid }
   | { type: 'missing'; from: UnixSeconds; to: UnixSeconds }
   | { type: 'people'; at: UnixSeconds; by: Uuid; came: readonly Uuid[]; left: readonly Uuid[] }
   | { type: 'named'; at: UnixSeconds; by: Uuid; name: string }
@@ -189,15 +202,12 @@ export type NumbersView = {
 };
 
 /** What stands still for a reason of its own, in the words of the core. */
-function standingOf({
-  status,
-  trouble,
-  isNew,
-  outside,
-  isRequest,
-  isOver,
-}: ChatRow): Pick<ChatView, 'state' | 'waitsFor'> {
+function standingOf(
+  { status, trouble, isNew, outside, isRequest, isOver }: ChatRow,
+  asks: boolean,
+): Pick<ChatView, 'state' | 'waitsFor'> {
   // It can be written to: the next text begins another one.
+  if (isOver && asks) return { state: 'request', waitsFor: [] };
   if (isOver) return { state: 'active', waitsFor: [] };
   if (trouble === 'not_in') return { state: 'out', waitsFor: [] };
   if (trouble === 'stopped') {
@@ -219,7 +229,7 @@ const isBubble = ({ content, isDropped }: OutgoingRow): boolean => !isDropped &&
 
 /** Null for what is in no list: the own group, a chat without a word, and one with a blocked person. */
 export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | null> {
-  const { chat, kind, conversation, room, people, isRequest, name, unread, readPlace } = row;
+  const { chat, kind, conversation, room, people, name, unread, readPlace } = row;
   const { account } = kept.core.device;
   if (kind === 'own') return null;
   const other = kind === 'dm' ? (people.find((one) => one !== account) ?? null) : null;
@@ -243,7 +253,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
       state: isOwn ? 'sent' : null,
     };
   }
-  const asks = !row.isOver && (isRequest || row.status?.state === 'request');
+  const asks = isAsked(row) && !isDeclined(row);
   const read =
     row.otherRead === null || asks
       ? null
@@ -255,10 +265,11 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     room,
     other,
     people,
-    ...standingOf(row),
+    ...standingOf(row, asks),
     isNotOpened: !row.isOver && row.trouble === null && kept.isNotOpened(chat),
     isTooOld: row.trouble === 'update',
     isRequest: asks,
+    hasEnded: asks && row.isOver,
     name,
     last,
     unread,
@@ -356,6 +367,7 @@ function noteView(kept: Kept, order: number, note: Exclude<Line, TextRow>): Line
       };
     case 'new_keys':
     case 'former_device':
+    case 'set_aside':
     case 'left':
       return { ...base, type: note.type, at, by: note.by };
   }

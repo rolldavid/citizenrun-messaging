@@ -70,9 +70,8 @@ export class DeviceSetup {
   hasCodeFailed = false;
   /** The core has seen two versions of the own list, both signed. It keeps that until a fresh start. */
   isListForged = false;
-  /** A list says something of days ahead: the clock of this device may be wrong. */
   get isClockWrong(): boolean {
-    return this.#kept.fromAhead.size > 0;
+    return this.#kept.isClockWrong;
   }
   get listEntries(): number {
     return this.entries.length;

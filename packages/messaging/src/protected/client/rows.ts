@@ -142,8 +142,12 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
 /** Nothing is left of a change once it is in the chat. */
 export const CHANGE_IS_IN = { pending: null, refusals: null, spare: null } as const;
 /** Somebody unknown asks here, and nobody has answered. */
-export const isAsked = ({ isRequest, status }: ChatRow): boolean =>
-  isRequest || status?.state === 'request';
+export const isAsked = ({ isRequest, isAccepted, status }: ChatRow): boolean =>
+  // Once this device is in the chat, the server is not asked any more what it is.
+  status === null ? isRequest && !isAccepted : status.state === 'request';
+/** It has ended, and nothing of it is left here: it was declined. The next text begins another one. */
+export const isDeclined = ({ isOver, cleared, newestOther }: ChatRow): boolean =>
+  isOver && cleared > 0 && newestOther === null;
 /** Two chats of the same two people. */
 export const isPair = (one: readonly Uuid[], two: readonly Uuid[]): boolean =>
   one.length === 2 && two.length === 2 && one.every((each) => two.includes(each));
@@ -194,11 +198,14 @@ export type NoteRow = { chat: Uuid; place: number; at: UnixSeconds } & (
   | { type: 'new_keys'; by: Uuid }
   /** The first text of somebody came from a device that was on their list no more. */
   | { type: 'former_device'; by: Uuid }
+  /** A chat of the same person is not shown, for it goes by an older list than this one. */
+  | { type: 'set_aside'; by: Uuid }
 );
 export const keyOfMissing = (chat: Uuid, message: Uuid): string => `${chat}/missing/${message}`;
 export function keyOfNote(note: NoteRow): string {
   const { chat, place, type } = note;
   if (type === 'missing' && note.message !== null) return keyOfMissing(chat, note.message);
+  if (type === 'set_aside') return `${chat}/set_aside/${note.by}`;
   const by = type === 'new_keys' ? `/${note.by}` : '';
   return `${chat}/${String(place)}/${type}${by}`;
 }

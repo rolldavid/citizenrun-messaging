@@ -77,7 +77,7 @@ const CODES: Readonly<Record<string, PostErrorCode>> = {
   chat_protected: 'later',
   too_many_changes: 'later',
 };
-function errorOf(error: unknown, route: string): PostError {
+export function errorOf(error: unknown, route: string): PostError {
   if (error instanceof PostError) return error;
   if (!(error instanceof ServerRefusal)) return new PostError('no_answer', null, null, route);
   const { status, code, afterSeconds } = error;

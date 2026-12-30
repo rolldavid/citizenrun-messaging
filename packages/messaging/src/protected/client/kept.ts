@@ -162,6 +162,10 @@ export class Kept {
   isNotOpened: (chat: Uuid) => boolean = () => false;
   /** Whose lists hold an entry from days ahead, by this clock or by the server's. Their clock may be right. */
   readonly fromAhead = new Set<Uuid>();
+  /** The own list says so, or those of two people at once. For a single one nobody sets a clock. */
+  get isClockWrong(): boolean {
+    return this.fromAhead.has(this.core.device.account) || this.fromAhead.size > 1;
+  }
   /** Opens another core, from what is stored. */
   onBroken: () => Promise<void> = () => Promise.resolve();
   #brokenInARow = 0;

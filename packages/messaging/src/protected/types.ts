@@ -753,6 +753,8 @@ export type OwnContactNote = {
 export type OwnChatNote = {
   chat: Uuid;
   kind: ChatKind;
+  /** The other one of two. An id alone says nothing: the server may give it to another chat. */
+  person: Uuid | null;
   period: number;
   isRequest: boolean;
   readPlace: number;

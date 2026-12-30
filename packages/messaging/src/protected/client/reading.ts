@@ -106,7 +106,11 @@ export class Reader {
     }
     if (item.type === 'gone') {
       await this.#skip(move, row, place, item.kind === 'change');
-      await this.#gone(move, chat, item);
+      if (await this.#gone(move, chat, item)) {
+        // Nobody else has written it: what others left out is not explained by it.
+        const { passed, heardSince } = row;
+        move.changeChat(chat, { passed, heardSince });
+      }
       return null;
     }
     if (item.period > row.status.period) return { step: 'join', place, period: item.period };
@@ -167,24 +171,24 @@ export class Reader {
 
   /**
    * That a text was taken away is for its author to say, not for the server. Until that word comes a line
-   * says that something is missing.
+   * says that something is missing. True when it is a text of this device.
    */
   async #gone(
     move: Move,
     chat: Uuid,
     { place, at, message }: Extract<Arrived, { type: 'gone' }>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const since = move.chat(chat)?.last?.time ?? null;
     const lines = await move.lines(chat, { after: place - 0.1, before: place + 0.1 });
     // An own text whose place the server's answer has told already.
     const isOwn = ({ line }: { line: Line }): boolean =>
       line.type === 'text' && line.place === place && line.message === message;
-    if (lines.some(isOwn)) return;
+    if (lines.some(isOwn)) return true;
     let named = message;
     if (message !== null) {
       if ((await move.get('notes', keyOfDropped(message))) !== null) {
         this.forgetDropped(move, message);
-        return;
+        return true;
       }
       // The word about one text explains one place. The server may name the same id for two.
       const isTaken =
@@ -193,6 +197,7 @@ export class Reader {
       if (isTaken) named = null;
     }
     this.#note(move, { type: 'missing', chat, place, at, texts: 1, since, message: named });
+    return false;
   }
 
   /**

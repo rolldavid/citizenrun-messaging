@@ -34,8 +34,8 @@ import type { Failing, InParts, Rest } from './rests.ts';
 import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './post.ts';
 import { Reader } from './reading.ts';
 import type { Halt } from './reading.ts';
-import { UNPLACED, isAsked, isPair, keyOfNote, newChat } from './rows.ts';
-import type { ChatRow, NoteRow, OutgoingRow, WaitReason } from './rows.ts';
+import { UNPLACED, isAsked, isDeclined, isPair, keyOfNote, newChat } from './rows.ts';
+import type { ChatRow, NoteRow, OutgoingRow, TextRow, WaitReason } from './rows.ts';
 import { StoreError } from './store.ts';
 import type { DeviceStore } from './store.ts';
 import { coreSealer, sealedStore } from './store-sealed.ts';
@@ -133,6 +133,8 @@ export class Engine {
   #retryAt: UnixSeconds = 0;
   #cancelReport: (() => void) | null = null;
   #cancelAsk: (() => void) | null = null;
+  /** When chats of strangers were taken in last. */
+  #strangers: UnixSeconds[] = [];
   #isClosed = false;
   #state: EngineState = 'ready';
   #told = 'false/false';
@@ -400,28 +402,28 @@ export class Engine {
     for (const { chat, isAccepted } of [...this.#kept.chats.values()]) {
       if (isAccepted) await this.#byItself('accepting', chat, () => this.#acceptedElsewhere(chat));
     }
-    for (const one of news) {
-      const {
-        status = null,
-        notJoined = null,
-        isOver = false,
-      } = this.#kept.chats.get(one.chat) ?? {};
-      const isNews = one.invitedAt !== null && one.period > (notJoined ?? -1) && !isOver;
-      if (isNews && status === null) {
-        await unlessRefused(() =>
-          this.#byItself('reading', one.chat, () =>
-            this.#inTurn(one.chat, async () => {
-              await this.#lists.read(one.chat);
-              await this.#join(one.chat, one.invitedAt ?? 0, one.period);
-            }),
-          ),
-        );
-      }
+    const invited = news.filter((one) => {
+      const row = this.#kept.chats.get(one.chat);
+      const isNews = one.invitedAt !== null && one.period > (row?.notJoined ?? -1);
+      return isNews && row?.isOver !== true && row?.status == null;
+    });
+    const unknown = invited.filter((one) => this.#isUnknown(one.chat));
+    for (const one of invited) {
+      if (!unknown.includes(one)) await unlessRefused(() => this.#takeIn(one));
     }
     await this.#gather();
     await this.#leave(gone);
     // Without a list of the chats the ones that are known go on all the same.
     const known = this.#isWell ? news.map(({ chat }) => chat) : [...this.#kept.chats.keys()];
+    /** What a chat has to tell the server, each in its turn. */
+    const tell = (all: readonly { chat: Uuid; isRenewal: boolean }[]) =>
+      this.#each(all, ({ chat, isRenewal }) =>
+        this.rests.isWaiting(chat, this.#standsOf(chat))
+          ? Promise.resolve()
+          : this.#byItself('writing', chat, () =>
+              this.#inBothTurns(chat, () => this.#work(chat, isRenewal)),
+            ),
+      );
     await unlessRefused(() => this.#fetch(known, !this.#isWell));
     let renewals = 0;
     const work = [...this.#kept.chats.values()].map((row) => {
@@ -429,13 +431,28 @@ export class Engine {
       if (isDue) renewals += 1;
       return { chat: row.chat, isRenewal: isDue && renewals <= CLIENT_PACE.renewalsPerRound };
     });
-    await this.#each(work, ({ chat, isRenewal }) =>
-      this.rests.isWaiting(chat, this.#standsOf(chat))
-        ? Promise.resolve()
-        : this.#byItself('writing', chat, () =>
-            this.#inBothTurns(chat, () => this.#work(chat, isRenewal)),
-          ),
-    );
+    // Before a text the server would refuse without it.
+    await this.#errands.run((errand) => errand.do === 'accept');
+    await tell(work);
+    // Whoever is unknown comes after everybody who is known, and a few at a time.
+    const taken: Uuid[] = [];
+    for (const one of unknown) {
+      if (this.rests.isResting('reading', one.chat)) continue;
+      const pause = this.#pauseForStrangers();
+      if (pause > 0) {
+        this.#roundIn(pause);
+        break;
+      }
+      await unlessRefused(() => this.#takeIn(one));
+      taken.push(one.chat);
+    }
+    if (taken.length > 0) {
+      // One of them may follow a chat that has ended.
+      await this.#gather();
+      await this.#leave(gone);
+      await unlessRefused(() => this.#fetch(taken));
+      await tell(taken.map((chat) => ({ chat, isRenewal: false })));
+    }
     await this.#errands.run();
     this.#reportLater();
     const pause = this.rests.nextAfter(begun);
@@ -443,6 +460,35 @@ export class Engine {
     if (this.#kept.isBroken) throw new ProtectedError('internal');
     const [refusal] = refusals;
     if (refusal !== undefined) throw refusal;
+  }
+
+  /** Joins a chat this device was invited to. One it does not get into rests, as any that fails. */
+  #takeIn({ chat, invitedAt, period }: ChatNews): Promise<void> {
+    return this.#byItself('reading', chat, () =>
+      this.#inTurn(chat, async () => {
+        await this.#lists.read(chat);
+        await this.#join(chat, invitedAt ?? 0, period);
+        const { status = null, trouble = null } = this.#kept.chats.get(chat) ?? {};
+        if (status === null && trouble !== null) throw new ServerFault();
+      }),
+    );
+  }
+  /** Begun by somebody this person has no other chat with. */
+  #isUnknown(chat: Uuid): boolean {
+    const row = this.#kept.chats.get(chat);
+    if (row === undefined || !isStranger(row)) return false;
+    return ![...this.#kept.chats.values()].some(
+      (one) => one.chat !== chat && isPair(one.people, row.people) && !isStranger(one),
+    );
+  }
+  /** Seconds until another stranger's chat may be taken in; 0 counts one now. */
+  #pauseForStrangers(): number {
+    const now = this.#host.now();
+    this.#strangers = this.#strangers.filter((at) => at > now - 60 && at <= now);
+    const [first = now] = this.#strangers;
+    if (this.#strangers.length >= CLIENT_PACE.strangersPerMinute) return first + 60 - now;
+    this.#strangers.push(now);
+    return 0;
   }
 
   /**
@@ -571,7 +617,12 @@ export class Engine {
       ({ kind, isNew }) => kind === 'dm' && isNew,
     )) {
       const there = [...this.#kept.chats.values()].find(
-        (one) => one.kind === 'dm' && !one.isNew && isPair(people, one.people),
+        (one) =>
+          one.kind === 'dm' &&
+          !one.isNew &&
+          // One this device did not get into takes no text.
+          (one.status !== null || one.trouble === null) &&
+          isPair(people, one.people),
       );
       if (there === undefined || pending !== null) continue;
       await this.#byItself('accepting', chat, () =>
@@ -616,10 +667,11 @@ export class Engine {
   async #hear(move: Move, news: ChatNews): Promise<void> {
     const { account } = this.#core.device;
     const known = move.chat(news.chat) ?? newChat(news.chat, news.kind);
-    const row =
-      known.people.length === 0 && news.person !== null
-        ? { ...known, people: [account, news.person] }
-        : known;
+    // A request that was missing in a list once is there again.
+    const isOver = known.isOver && (!isAsked(known) || isDeclined(known));
+    const people =
+      known.people.length === 0 && news.person !== null ? [account, news.person] : known.people;
+    const row = { ...known, people, isOver };
     const conversation = this.#conversationOf(move, row, news);
     // A text from tomorrow would make all that come until then look as if they had been read.
     const read = news.read !== null && this.#isFromNow(news.read) ? news.read : null;
@@ -627,6 +679,7 @@ export class Engine {
     const outside =
       row.status === null && !row.isNew && !isIn ? { period: news.period, place: news.head } : null;
     if (
+      isOver === known.isOver &&
       row.outside?.period === outside?.period &&
       row.outside?.place === outside?.place &&
       row.newestLists === news.lists &&
@@ -913,7 +966,24 @@ export class Engine {
     people: readonly Uuid[],
   ): Promise<void> {
     this.setAside.set(chat, 'older_lists');
+    const { account } = this.#core.device;
+    const shown = [...this.#kept.chats.values()].find(
+      (one) =>
+        one.kind === 'dm' && one.chat !== chat && one.status !== null && isPair(one.people, people),
+    );
     await this.#kept.move((move) => {
+      const by = people.find((one) => one !== account);
+      if (shown?.status != null && by !== undefined) {
+        const at = this.#host.now();
+        const note = {
+          type: 'set_aside',
+          chat: shown.chat,
+          place: shown.status.place + 0.3,
+          at,
+          by,
+        } as const;
+        move.put('texts', keyOfNote(note), note.chat, note.place, note);
+      }
       const outside = { period, place: Math.max(place, this.#heads.get(chat) ?? 0) };
       move.changeChat(chat, { people, notJoined: period, outside, isNew: false });
       return Promise.resolve();
@@ -1125,12 +1195,20 @@ export class Engine {
     });
   }
 
+  async #sayYes({ chat, conversation, isOver }: ChatRow): Promise<void> {
+    try {
+      await this.#post.accept(chat, conversation);
+    } catch (error) {
+      // One that has ended is accepted here all the same: the next text begins another chat.
+      if (!isOver) throw error;
+    }
+  }
   /** "Accept" under a request. From here on this device writes to the chat. */
   async accept(of: Uuid): Promise<void> {
     const chat = this.#kept.chatOf(of);
     const row = this.#kept.chats.get(chat);
     if (row === undefined) return;
-    if (row.isRequest) await this.#post.accept(chat, row.conversation);
+    if (isAsked(row) || row.isRequest) await this.#sayYes(row);
     await this.#kept.move(async (move) => {
       const known = move.chat(chat);
       if (known?.status == null) {
@@ -1281,10 +1359,14 @@ export class Engine {
   #tellCleared(move: Move, chat: Uuid, place: number): Promise<void> {
     return this.#tellOthers(move, { t: 'own_cleared', chat, place });
   }
+  #otherOf({ people }: ChatRow): Uuid | null {
+    return people.find((one) => one !== this.#core.device.account) ?? null;
+  }
   /** Nor do they accept anybody by it. */
   async #tellAccepted(move: Move, chat: Uuid): Promise<void> {
     const row = move.chat(chat);
-    if (row?.kind === 'dm') await this.#tellOthers(move, acceptedNote(row));
+    const person = row?.kind === 'dm' ? this.#otherOf(row) : null;
+    if (row !== null && person !== null) await this.#tellOthers(move, acceptedNote(row, person));
   }
   async #tellOthers(move: Move, word: ProtectedContent): Promise<void> {
     const own = this.#own;
@@ -1427,6 +1509,7 @@ export class Engine {
     }
     if (row.isOver) {
       if (next === undefined || this.#isFollowed(chat)) return 'nothing_left';
+      if (isAsked(row) && !isDeclined(row)) throw new Waits('request');
       if (await this.#isNotToday(next)) return 'went';
       return this.#beginAnew(row, next);
     }
@@ -1459,7 +1542,7 @@ export class Engine {
       }
       if (next === undefined) return 'nothing_left';
       if (await this.#isNotToday(next)) return 'went';
-      if (row.isRequest) throw new Waits('request');
+      if (isAsked(row)) throw new Waits('request');
       if (!row.isNew && !(await this.#mayBeginAnew(row))) throw new Waits('not_in');
       return this.#begin(row, next);
     }
@@ -1567,7 +1650,7 @@ export class Engine {
     }
     if (age <= askAgainAfterSeconds) return false;
     if (row.sealed === null || !(await this.#post.isStored(row.message))) {
-      await this.#notStored(row, { state: 'ask_again', refusal: null });
+      await this.#notStored(row, { state: 'ask_again', refusal: null }, row.waitsFor);
       return true;
     }
     await this.#hasArrived(row);
@@ -1704,6 +1787,13 @@ export class Engine {
     // It goes on: when the server wants a pause now, it is a short one again.
     this.#failures = 0;
     const before = this.#kept.chats.get(chat)?.read;
+    const known = this.#kept.chats.get(chat)?.status?.place ?? 0;
+    const text = (await this.#kept.get('texts', row.message)) as TextRow | null;
+    if (place <= known && text?.place !== place && !(await this.#isEmpty(chat, place))) {
+      // That place was read, and another thing stood there. Where the text stands the queue will tell.
+      await this.#hasArrived(row);
+      return;
+    }
     const halt = await this.#kept.move(async (move) => {
       await this.#kept.open(chat);
       const text = await move.ownText(row.message);
@@ -1728,6 +1818,11 @@ export class Engine {
     this.#reportLater();
   }
 
+  /** Nothing was read from that place, and a line says so. */
+  async #isEmpty(chat: Uuid, place: number): Promise<boolean> {
+    const lines = await this.#kept.lines(chat, { after: place - 1, before: place + 0.1 });
+    return lines.some(({ line }) => line.type === 'missing' && line.place === place);
+  }
   /**
    * The server does not take an envelope now. As long as the chat has the same keys the same one goes
    * again: so many encryptions fit into one epoch.
@@ -1742,6 +1837,7 @@ export class Engine {
   #notStored(
     row: OutgoingRow,
     outcome: { state: 'sending' | 'refused' | 'ask_again'; refusal: string | null },
+    waitsFor: OutgoingRow['waitsFor'] = null,
   ): Promise<void> {
     return this.#kept.move(async (move) => {
       if (row.sealed !== null) {
@@ -1752,7 +1848,7 @@ export class Engine {
       if (now === null || now.isDropped) {
         move.dropOutgoing(row.message);
         this.#reader.forgetDropped(move, row.message);
-      } else move.putOutgoing({ ...row, ...outcome, waitsFor: null, sealed: null });
+      } else move.putOutgoing({ ...row, ...outcome, waitsFor, sealed: null });
     });
   }
 
@@ -1951,7 +2047,10 @@ export class Engine {
       );
       const words = [
         this.#nameWord(),
-        ...open.map(acceptedNote),
+        ...open.flatMap((row) => {
+          const person = this.#otherOf(row);
+          return person === null ? [] : [acceptedNote(row, person)];
+        }),
         { t: 'own_summary', contacts: 0, chats } as const,
       ];
       for (const [at, word] of words.entries()) {
@@ -1997,8 +2096,11 @@ export class Engine {
     if (word.t === 'own_chat') {
       const { chat } = this.#kept.placeOf(word.chat, 0);
       // The word may be here before the chat is.
-      if (move.chat(chat) === null) move.putChat(newChat(chat, 'dm'));
-      if (move.chat(chat)?.kind !== 'dm') return;
+      const people = [this.#core.device.account, word.person];
+      if (move.chat(chat) === null) move.putChat({ ...newChat(chat, 'dm'), people });
+      const row = move.chat(chat);
+      // The server may have given that id to a chat with somebody else.
+      if (row?.kind !== 'dm' || !isPair(row.people, people)) return;
       move.changeChat(chat, { isAccepted: true });
       this.#wantRound();
       return;
@@ -2396,7 +2498,9 @@ export class Engine {
     const at = this.#host.now();
     // A text that was withheld at the very end has no other trace. Whoever only asked hears nothing of an
     // end: it may have been a no.
-    if (old.newestOther !== null && !notes.some(({ type }) => type === 'restarted')) {
+    // Each time anew: a line from an earlier end says nothing of this one.
+    const hasBegun = (await move.lines(to)).some(({ line }) => line.type === 'restarted');
+    if (old.newestOther !== null && !hasBegun) {
       add({ type: 'restarted', chat: to, place: 0, at });
     }
     if (old.status !== null) {
@@ -2415,6 +2519,17 @@ export class Engine {
       }
       move.took(await this.#core.chats.forget(from));
       this.#kept.isOpen(from, false);
+    }
+    // Whom this person knows does not ask again because the server has ended their chat.
+    const now = move.chat(to);
+    if (now !== null && !isAsked(old) && isAsked(now)) {
+      if (now.status !== null) {
+        await this.#kept.open(to);
+        const { status } = move.took(await this.#core.chats.acceptRequest(to, at));
+        move.changeChat(to, { status });
+      }
+      move.changeChat(to, { isAccepted: true, isRequest: false });
+      putErrand(move, { do: 'accept', chat: to, conversation: now.conversation });
     }
     const outgoing = new Set((await this.#kept.outgoing(from)).map(({ message }) => message));
     const above = Math.floor(Math.max(0, ...lines.map(({ line }) => line.place ?? 0))) + 1;
@@ -2845,12 +2960,13 @@ class OlderLists extends Error {
   }
 }
 /** What the other devices of this person hear of a chat that is no request any more. */
-const acceptedNote = ({ chat, status, outside, readPlace }: ChatRow) =>
+const acceptedNote = ({ chat, status, outside, readPlace }: ChatRow, person: Uuid) =>
   ({
     t: 'own_chat',
     chat: {
       chat,
       kind: 'dm',
+      person,
       period: status?.period ?? outside?.period ?? 0,
       isRequest: false,
       readPlace: Math.max(readPlace, 0),

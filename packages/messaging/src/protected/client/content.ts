@@ -48,15 +48,16 @@ export type OwnWord = Extract<
   { t: 'own_summary' | 'own_device' | 'own_cleared' }
 >;
 /** Of a chat note this application reads one thing: that the person has accepted who began it. */
-export type OwnAccepted = { t: 'own_chat'; chat: Uuid };
+export type OwnAccepted = { t: 'own_chat'; chat: Uuid; person: Uuid };
 export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
   if (!isFields(value)) return null;
   const { t, contacts, chats, device, name, chat, place } = value;
   if (t === 'own_summary')
     return isCount(contacts) && isCount(chats) ? { t, contacts, chats } : null;
   if (t === 'own_chat') {
-    const isOne = isFields(chat) && isId(chat['chat']) && chat['kind'] === 'dm';
-    return isOne && chat['isRequest'] === false ? { t, chat: chat['chat'] as Uuid } : null;
+    if (!isFields(chat) || chat['kind'] !== 'dm' || chat['isRequest'] !== false) return null;
+    const { chat: id, person } = chat;
+    return isId(id) && isId(person) ? { t, chat: id, person } : null;
   }
   if (t === 'own_cleared') return isId(chat) && isCount(place) ? { t, chat, place } : null;
   return t === 'own_device' && isId(device) && isText(name, DEVICE_NAME)

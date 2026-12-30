@@ -40,6 +40,11 @@ export const CLIENT_PACE = {
    * often the application is opened.
    */
   strangerRestSeconds: [60, 3_600, 8 * 3_600],
+  /**
+   * Chats somebody unknown has begun that are taken in within a minute. Each costs a few answers of the
+   * server, which gives an account so many a minute: what is left is for the chats that are known.
+   */
+  strangersPerMinute: 10,
   /** Tries of reading a chat that failed. From then on the screen says that it could not be opened. */
   failuresUntilSaid: 2,
   /** Requests a day for the keys of one person's devices. The server gives no more. */
