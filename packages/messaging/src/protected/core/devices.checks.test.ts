@@ -14,3 +14,4 @@ await import('../client/one-of-many.test.ts');
 await import('../client/order.test.ts');
 await import('../client/points.test.ts');
 await import('../client/refused-change.test.ts');
+await import('../client/unaccepted.test.ts');

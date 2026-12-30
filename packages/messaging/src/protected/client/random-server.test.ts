@@ -311,8 +311,16 @@ async function run(seed: number, story: string[]): Promise<void> {
       }
     }
   };
-  const warned = async (who: Device): Promise<number> =>
-    (await who.lines(await chatOf(who))).filter(({ type }) => WARNS.includes(type)).length;
+  /** In every chat with that person: a server that names two of them at once takes nothing away by it. */
+  const warned = async (who: Device): Promise<number> => {
+    const person = other(who).account;
+    let count = 0;
+    for (const { chat, people } of [...who.engine.kept.chats.values()]) {
+      if (!people.includes(person)) continue;
+      count += (await who.lines(chat)).filter(({ type }) => WARNS.includes(type)).length;
+    }
+    return count;
+  };
 
   // The lists that are true, and one that is not for each of them.
   let version = 5_000;
