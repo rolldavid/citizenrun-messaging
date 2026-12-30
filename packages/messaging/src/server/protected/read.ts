@@ -1,4 +1,5 @@
 import { sql } from 'drizzle-orm';
+import type { SQL } from 'drizzle-orm';
 import type { DeviceRef, EnvelopeKind, Hash, Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
 import { toDate } from '../store/params.ts';
@@ -18,8 +19,6 @@ import type { StoredPiece } from './trees.ts';
 const ANSWER_BYTES = 1024 * 1024;
 /** Envelopes of one chat in one answer, so that small ones do not fill it for ever. */
 const ENVELOPES_PER_CHAT = 200;
-/** Chats in one request. */
-export const QUEUES_PER_REQUEST = 200;
 export const QUEUES_PAGE = 100;
 /** Devices named for one chat that ask to be taken in again. The others follow. */
 const REJOINS_PER_CHAT = 8;
@@ -50,6 +49,26 @@ export async function readQueues(
   db: Db | Tx,
   input: { accountId: string; deviceId: string; after: Uuid | null },
 ): Promise<{ queues: QueueOfDevice[]; next: Uuid | null }> {
+  const { after } = input;
+  const found = await readSome(db, input, sql`${after}::uuid is null or q.id > ${after}::uuid`);
+  const queues = found.slice(0, QUEUES_PAGE);
+  return { queues, next: found.length > QUEUES_PAGE ? (queues.at(-1)?.id ?? null) : null };
+}
+
+/** One of them; null when it is not among them. */
+export async function readQueueOfDevice(
+  db: Db | Tx,
+  input: { accountId: string; deviceId: string; queueId: string },
+): Promise<QueueOfDevice | null> {
+  const [found] = await readSome(db, input, sql`q.id = ${input.queueId}::uuid`);
+  return found ?? null;
+}
+
+async function readSome(
+  db: Db | Tx,
+  input: { accountId: string; deviceId: string },
+  which: SQL,
+): Promise<QueueOfDevice[]> {
   const a = sql`${input.accountId}::uuid`;
   const d = sql`${input.deviceId}::uuid`;
   // index: chat_queues_account, conversations_user_a, conversations_user_b, room_members_user,
@@ -80,28 +99,24 @@ export async function readQueues(
                          from conversations c where c.id = q.conversation_id), false) as "isRequest"
         from mine join chat_queues q on q.id = mine.id
         left join chat_cursors k on k.queue_id = q.id and k.device_id = ${d}
-        where ${input.after}::uuid is null or q.id > ${input.after}::uuid
+        where ${which}
         order by q.id limit ${QUEUES_PAGE + 1}`,
     'objects',
   );
-  const page = rows.slice(0, QUEUES_PAGE);
   const asking = await readRejoins(
     db,
-    page.flatMap(({ id, isInside }) => (isInside ? [id] : [])),
+    rows.flatMap(({ id, isInside }) => (isInside ? [id] : [])),
   );
-  return {
-    queues: page.map((row) => ({
-      ...row,
-      epoch: Number(row.epoch),
-      head: Number(row.head),
-      ended: Number(row.ended),
-      lists: Number(row.lists),
-      fetched: Number(row.fetched),
-      invitedAt: row.invitedAt === null ? null : Number(row.invitedAt),
-      rejoins: asking.get(row.id) ?? [],
-    })),
-    next: rows.length > QUEUES_PAGE ? (page.at(-1)?.id ?? null) : null,
-  };
+  return rows.map((row) => ({
+    ...row,
+    epoch: Number(row.epoch),
+    head: Number(row.head),
+    ended: Number(row.ended),
+    lists: Number(row.lists),
+    fetched: Number(row.fetched),
+    invitedAt: row.invitedAt === null ? null : Number(row.invitedAt),
+    rejoins: asking.get(row.id) ?? [],
+  }));
 }
 
 async function readRejoins(

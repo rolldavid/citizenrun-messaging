@@ -41,6 +41,8 @@ export const PROTECTED_LIMITS = {
   packagesPerCall: 100,
   /** People asked for in one request, and devices of whom packages are asked. */
   peoplePerRequest: 100,
+  /** Chats named in one request for envelopes, or in one that says what was fetched. */
+  queuesPerRequest: 200,
   packageLastsSeconds: 84 * DAY,
   ownLogCheckSeconds: DAY,
   contactLogCheckSeconds: 3 * DAY,

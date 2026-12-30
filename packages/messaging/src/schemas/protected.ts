@@ -1,0 +1,401 @@
+import { z } from 'zod';
+import { PROTECTED_BYTES_MAX, PROTECTED_LIMITS } from '../protected/types.ts';
+import { InstantSchema } from './instant.ts';
+
+// What the routes of protected chats take and answer, as `ProtectedRoutes` names it. An entry of its own,
+// so that a page without a protected chat does not load it. Every length has a limit here, so that nothing
+// larger is decoded.
+
+const HASH_HEX = 96;
+
+/** Bytes as base64url without padding, no more than `most` of them. */
+export function bytesText(most: number): z.ZodString {
+  return z
+    .string()
+    .regex(/^[A-Za-z0-9_-]*$/)
+    .max(Math.ceil((most * 4) / 3));
+}
+const some = (most: number) => bytesText(most).min(1);
+/** What the server answers was measured when it was taken. */
+const answered = z.string();
+
+const id = z.uuid();
+const hash = z
+  .string()
+  .regex(/^[0-9a-f]+$/)
+  .length(HASH_HEX);
+const count = z.number().int().min(0);
+const place = z.number().int().min(1);
+const period = z
+  .number()
+  .int()
+  .min(1)
+  .max(2 ** 31 - 1);
+const seconds = z.number().int().min(0).max(8_640_000_000_000);
+
+const deviceRef = { account: id, device: id };
+const DeviceRefSchema = z.strictObject(deviceRef);
+const DeviceClassSchema = z.enum(['ios', 'android', 'web', 'recovery']);
+const ChatKindSchema = z.enum(['dm', 'group', 'own']);
+
+const named = <T extends z.ZodType>(name: string, schema: T): T => schema.meta({ id: name });
+
+// Parts of requests
+
+const InvitationBodySchema = named(
+  'ProtectedInvitationBody',
+  z.strictObject({
+    welcome: some(PROTECTED_BYTES_MAX.welcome),
+    devices: z
+      .array(z.strictObject({ ...deviceRef, secrets: some(PROTECTED_BYTES_MAX.welcomeSecrets) }))
+      .min(1)
+      .max(PROTECTED_LIMITS.groupDevices),
+    tree: z.array(hash).min(1).max(1_024),
+    pieces: z.array(some(PROTECTED_BYTES_MAX.treePiece)).max(1_024),
+    roster: some(PROTECTED_BYTES_MAX.roster),
+  }),
+);
+
+export const ProtectedChangeBodySchema = named(
+  'ProtectedChangeBody',
+  z.strictObject({
+    period,
+    epoch: count,
+    change: some(PROTECTED_BYTES_MAX.change),
+    invitation: InvitationBodySchema.nullable(),
+    removed: z.array(DeviceRefSchema).max(PROTECTED_LIMITS.groupDevices),
+    sendNumber: count,
+    lists: count,
+    isRenewal: z.boolean(),
+  }),
+);
+
+export const ProtectedTextBodySchema = named(
+  'ProtectedTextBody',
+  z.strictObject({
+    message: id,
+    period,
+    epoch: count,
+    envelope: some(PROTECTED_BYTES_MAX.text),
+    sendNumber: count,
+    lists: count,
+    removeHash: hash,
+    files: z.array(id).max(10),
+  }),
+);
+
+export const ProtectedStartBodySchema = named(
+  'ProtectedStartBody',
+  z.strictObject({
+    period,
+    epoch: count,
+    previousPlace: count.nullable(),
+    invitation: InvitationBodySchema.nullable(),
+    text: ProtectedTextBodySchema.nullable(),
+  }),
+);
+
+// Devices
+
+const LogProofSchema = named(
+  'ProtectedLogProof',
+  z.object({
+    type: z.enum(['lookup', 'history']),
+    state: z.object({ epoch: count, root: z.string() }),
+    time: seconds,
+    bytes: answered,
+  }),
+);
+
+const deviceList = {
+  account: id,
+  identity: hash,
+  entries: z.array(answered),
+  proof: LogProofSchema.nullable(),
+  handleProof: LogProofSchema.nullable(),
+};
+export const ProtectedDeviceListSchema = named('ProtectedDeviceList', z.object(deviceList));
+
+export const ProtectedDevicesSchema = named(
+  'ProtectedDevices',
+  z.object({
+    ...deviceList,
+    devices: z.array(
+      z.object({
+        device: id,
+        deviceClass: DeviceClassSchema,
+        lastSeenOn: z.iso.date().nullable(),
+        isThis: z.boolean(),
+      }),
+    ),
+    packagesLeft: count,
+  }),
+);
+
+export const ProtectedProofValueSchema = named(
+  'ProtectedProofValue',
+  z.object({ value: answered, session: id, expiresAt: InstantSchema }),
+);
+
+export const ProtectedProofBodySchema = named(
+  'ProtectedProofBody',
+  z.strictObject({
+    device: id,
+    value: some(32),
+    signature: some(PROTECTED_BYTES_MAX.deviceProof),
+  }),
+);
+
+export const ProtectedEntryBodySchema = named(
+  'ProtectedEntryBody',
+  z.strictObject({
+    entry: some(PROTECTED_BYTES_MAX.listEntry),
+    expected: count,
+    device: z.strictObject({ signatureKey: some(PROTECTED_BYTES_MAX.listEntry) }).nullable(),
+  }),
+);
+export const ProtectedEntryTakenSchema = named('ProtectedEntryTaken', z.object({ number: place }));
+
+export const ProtectedPackagesBodySchema = named(
+  'ProtectedPackagesBody',
+  z.strictObject({
+    packages: z
+      .array(
+        z.strictObject({
+          package: some(PROTECTED_BYTES_MAX.package),
+          lastResort: z.boolean(),
+          expiresAt: seconds,
+        }),
+      )
+      .min(1)
+      // The last resort one is beside the others.
+      .max(PROTECTED_LIMITS.packagesPerDevice + 1),
+  }),
+);
+export const ProtectedPackagesLeftSchema = named(
+  'ProtectedPackagesLeft',
+  z.object({ left: count }),
+);
+
+export const ProtectedPairingBodySchema = named(
+  'ProtectedPairingBody',
+  z.strictObject({ request: id, offer: some(PROTECTED_BYTES_MAX.linkOffer) }),
+);
+export const ProtectedPairingOpenSchema = named(
+  'ProtectedPairingOpen',
+  z.object({ expiresAt: InstantSchema }),
+);
+export const ProtectedPairingSchema = named(
+  'ProtectedPairing',
+  z.object({
+    offer: answered,
+    entries: z.array(answered),
+    answer: answered.nullable(),
+    place: place.nullable(),
+  }),
+);
+export const ProtectedPairingAnswerBodySchema = named(
+  'ProtectedPairingAnswerBody',
+  z.strictObject({
+    entry: some(PROTECTED_BYTES_MAX.listEntry),
+    expected: count,
+    answer: some(PROTECTED_BYTES_MAX.linkAnswer),
+    ownChange: ProtectedChangeBodySchema,
+  }),
+);
+export const ProtectedResetBodySchema = named(
+  'ProtectedResetBody',
+  z.strictObject({ entry: some(PROTECTED_BYTES_MAX.listEntry) }),
+);
+
+export const ProtectedIdentitiesBodySchema = named(
+  'ProtectedIdentitiesBody',
+  z.strictObject({
+    people: z
+      .array(z.strictObject({ account: id, known: count, identity: hash.nullable() }))
+      .min(1)
+      .max(PROTECTED_LIMITS.peoplePerRequest),
+    handles: z.boolean(),
+  }),
+);
+export const ProtectedIdentitiesSchema = named(
+  'ProtectedIdentities',
+  z.object({ lists: z.array(ProtectedDeviceListSchema) }),
+);
+
+export const ProtectedClaimBodySchema = named(
+  'ProtectedClaimBody',
+  z.strictObject({
+    chat: id.nullable(),
+    devices: z.array(DeviceRefSchema).min(1).max(PROTECTED_LIMITS.packagesPerCall),
+  }),
+);
+export const ProtectedClaimedSchema = named(
+  'ProtectedClaimed',
+  z.object({ packages: z.array(z.object({ ...deviceRef, package: answered })) }),
+);
+
+export const ProtectedTreesBodySchema = named(
+  'ProtectedTreesBody',
+  z.strictObject({ pieces: z.array(some(PROTECTED_BYTES_MAX.treePiece)).min(1).max(256) }),
+);
+
+// Chats
+
+/** What a new chat is about: exactly one of the three. */
+export const ProtectedChatBodySchema = named(
+  'ProtectedChatBody',
+  z
+    .strictObject({
+      chat: id,
+      kind: ChatKindSchema,
+      person: id.nullable(),
+      room: id.nullable(),
+      start: ProtectedStartBodySchema,
+    })
+    .refine(
+      ({ kind, person, room }) =>
+        (kind === 'dm') === (person !== null) && (kind === 'group') === (room !== null),
+    ),
+);
+
+export const ProtectedQueueSchema = named(
+  'ProtectedQueue',
+  z.object({
+    chat: id,
+    kind: ChatKindSchema,
+    conversationId: id.nullable(),
+    roomId: id.nullable(),
+    period,
+    epoch: count,
+    head: count,
+    ended: count,
+    fetched: count,
+    invitedAt: place.nullable(),
+    isRequest: z.boolean(),
+    lists: count,
+    rejoins: z.array(z.object({ ...deviceRef, package: answered })),
+  }),
+);
+export const ProtectedQueuePageSchema = named(
+  'ProtectedQueuePage',
+  z.object({ queues: z.array(ProtectedQueueSchema), nextCursor: z.string().nullable() }),
+);
+export const ProtectedQueuesQuerySchema = named(
+  'ProtectedQueuesQuery',
+  z.object({ cursor: z.string().max(200).optional() }),
+);
+/** Any text: an id that is none answers like a chat nobody may see. */
+export const ProtectedIdParamsSchema = named('ProtectedIdParams', z.object({ id: z.string() }));
+
+export const ProtectedPeopleQuerySchema = named(
+  'ProtectedPeopleQuery',
+  z.object({ known: z.coerce.number().int().min(0).optional() }),
+);
+/** Null while `known` is still the number. */
+export const ProtectedPeopleSchema = named(
+  'ProtectedPeople',
+  z
+    .object({
+      lists: count,
+      people: z.array(
+        z.object({
+          account: id,
+          role: z.enum(['owner', 'admin', 'member', 'invited']),
+          listNumber: count.nullable(),
+          devices: z.array(id),
+          absent: z.array(id),
+          isClosed: z.boolean(),
+        }),
+      ),
+    })
+    .nullable(),
+);
+
+export const ProtectedFetchBodySchema = named(
+  'ProtectedFetchBody',
+  z.strictObject({
+    queues: z
+      .array(z.strictObject({ chat: id, after: count }))
+      .min(1)
+      .max(PROTECTED_LIMITS.queuesPerRequest),
+  }),
+);
+export const ProtectedEnvelopesSchema = named(
+  'ProtectedEnvelopes',
+  z.object({
+    queues: z.array(
+      z.object({
+        chat: id,
+        envelopes: z.array(
+          z.object({
+            place,
+            period,
+            epoch: count,
+            kind: z.enum(['text', 'change', 'start']),
+            message: id.nullable(),
+            bytes: answered.nullable(),
+            createdAt: InstantSchema,
+          }),
+        ),
+        head: count,
+        ended: count,
+        lostChange: z.boolean(),
+      }),
+    ),
+    more: z.boolean(),
+  }),
+);
+export const ProtectedFetchedBodySchema = named(
+  'ProtectedFetchedBody',
+  z.strictObject({
+    queues: z
+      .array(z.strictObject({ chat: id, place: count }))
+      .min(1)
+      .max(PROTECTED_LIMITS.queuesPerRequest),
+  }),
+);
+
+export const ProtectedTextTakenSchema = named(
+  'ProtectedTextTaken',
+  z.object({ place, createdAt: InstantSchema }),
+);
+export const ProtectedPlaceSchema = named('ProtectedPlace', z.object({ place }));
+export const ProtectedRemovalBodySchema = named(
+  'ProtectedRemovalBody',
+  z.strictObject({ message: id, token: some(64) }),
+);
+
+export const ProtectedInvitationQuerySchema = named(
+  'ProtectedInvitationQuery',
+  z.object({ place: z.coerce.number().int().min(1) }),
+);
+export const ProtectedInvitationSchema = named(
+  'ProtectedInvitation',
+  z.object({
+    place,
+    welcome: answered,
+    secrets: answered,
+    roster: answered,
+    tree: z.array(z.object({ hash, bytes: answered.nullable(), url: z.string().nullable() })),
+  }),
+);
+export const ProtectedPlaceBodySchema = named('ProtectedPlaceBody', z.strictObject({ place }));
+export const ProtectedRejoinBodySchema = named(
+  'ProtectedRejoinBody',
+  z.strictObject({ package: some(PROTECTED_BYTES_MAX.package) }),
+);
+export const ProtectedMessageStateSchema = named(
+  'ProtectedMessageState',
+  z.object({ stored: z.boolean(), place: place.nullable() }),
+);
+
+/** Tells an open app that something changed. */
+export const ProtectedFrameSchema = named(
+  'ProtectedFrame',
+  z.discriminatedUnion('type', [
+    z.object({ type: z.literal('chat_queue'), chat: id, head: count }),
+    z.object({ type: z.literal('chat_devices') }),
+    z.object({ type: z.literal('chat_out'), chat: id }),
+  ]),
+);
