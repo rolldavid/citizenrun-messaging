@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
-import { PROTECTED_BYTES_MAX } from '../../protected/types.ts';
+import { PROTECTED_BYTES_MAX, PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { DeviceClass, Hash, Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
 import { timestamptz as at, toDate } from '../store/params.ts';
@@ -22,6 +22,10 @@ export type EntryRefusal =
   | 'list_changed'
   /** It is not signed as it has to be, or says something it may not. */
   | 'list_invalid'
+  /** This identity has as many entries as it may have: devices can only be taken off now. */
+  | 'list_full'
+  /** Recovery is closed. */
+  | 'protected_paused'
   /** It is signed by a device that this session does not belong to. */
   | 'device_not_active';
 export type EntryResult = { ok: true; number: number } | { ok: false; code: EntryRefusal };
@@ -57,7 +61,9 @@ async function readEntries(
   return rows.map(({ entry }) => entry);
 }
 
-export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessions'>) {
+export function deviceLists(
+  host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessions' | 'isOpen'>,
+) {
   function checked(accountId: string, entries: readonly Uint8Array[]): CheckedList | null {
     if (entries.some((entry) => entry.length > PROTECTED_BYTES_MAX.listEntry)) {
       return null;
@@ -68,6 +74,14 @@ export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSe
     } catch {
       return null;
     }
+  }
+
+  async function isRecoveryOpen(tx: Tx): Promise<boolean> {
+    const [row] = await tx.execute<{ open: boolean }>(
+      sql`select ${host.isOpen('protected_recovery_open')} as open`,
+      'objects',
+    );
+    return row?.open === true;
   }
 
   /** Makes the first list of an identity the current one. False when another one was first. */
@@ -205,12 +219,20 @@ export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSe
     if ((current?.listNumber ?? 0) !== expected) {
       return { ok: false, code: 'list_changed' };
     }
+    // Every device can still be taken off a full list, and no more is looked at than that.
+    if (expected > PROTECTED_LIMITS.listEntries + PROTECTED_LIMITS.devicesPerAccount) {
+      return { ok: false, code: 'list_full' };
+    }
     const before = current === null ? [] : await readEntries(tx, accountId, current.identity);
     const list = checked(accountId, [...before, entry]);
     if (list === null || (letIn !== undefined) !== (list.newest.request !== null)) {
       return { ok: false, code: 'list_invalid' };
     }
     const { newest } = list;
+    const takesOff = newest.action === 'remove' || newest.action === 'recovery_remove';
+    if (expected >= PROTECTED_LIMITS.listEntries && !takesOff) {
+      return { ok: false, code: 'list_full' };
+    }
     if (letIn !== undefined && (newest.action !== 'add' || newest.request !== letIn.request)) {
       return { ok: false, code: 'list_invalid' };
     }
@@ -219,6 +241,10 @@ export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSe
     const byRecovery =
       signer?.deviceClass === 'recovery' ||
       (newest.action === 'recovery_remove' && newest.by === newest.device);
+    const isRecovery = byRecovery || newest.action === 'recovery_add';
+    if (isRecovery && newest.action !== 'recovery_remove' && !(await isRecoveryOpen(tx))) {
+      return { ok: false, code: 'protected_paused' };
+    }
     if (newest.action === 'add' && letIn === undefined && !byRecovery) {
       return { ok: false, code: 'list_invalid' };
     }

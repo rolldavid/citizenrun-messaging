@@ -155,6 +155,15 @@ const open = (part: string) =>
   db().execute(sql`update test_switches set enabled = true where key = ${part}`);
 
 describe('a chat of two people', () => {
+  it('begins with the epoch of a new group, and no other', async () => {
+    const [ann, ben] = [await person(db()), await person(db())];
+    for (const epoch of [0, 2, 2 ** 31 - 1, Number.MAX_SAFE_INTEGER]) {
+      expect(await start(db(), ann, toPerson(ben), [ben], { epoch })).toEqual(no('epoch_over'));
+    }
+    expect(await start(db(), ann, { kind: 'own' }, [], { epoch: 1 })).toEqual(no('epoch_over'));
+    expect(await start(db(), ann, toPerson(ben), [ben])).toMatchObject({ ok: true });
+  });
+
   it('begins with a place without bytes and lets the other device in with an invitation', async () => {
     const { ann, ben, chat } = await two(db());
     expect(await listOf(ann)).toMatchObject([
@@ -704,13 +713,19 @@ describe('a group', () => {
 });
 
 describe('a new period', () => {
-  const begin = async (one: Phone, other: Phone, chat: string, previousPlace?: number) => {
+  const begin = async (
+    one: Phone,
+    other: Phone,
+    chat: string,
+    previousPlace?: number,
+    epoch = 1,
+  ) => {
     const queue = await readQueue(db(), chat);
     const { invitation } = await changeOf(db(), chat, one, { add: [other] });
     const device = await deviceOf(db(), one);
     const next = {
       period: (queue?.period ?? 0) + 1,
-      epoch: 1,
+      epoch,
       previousPlace: previousPlace ?? queue?.head ?? 0,
       invitation,
       text: firstText({ period: (queue?.period ?? 0) + 1, sendNumber: 8 }),
@@ -732,6 +747,22 @@ describe('a new period', () => {
     expect(await listOf(ann)).toMatchObject([{ fetched: 1, invitedAt: 3, isInside: true }]);
     expect(await say(db(), chat, ann)).toMatchObject({ ok: true, place: 5 });
     expect(await say(db(), chat, ben)).toMatchObject({ ok: true, place: 6 });
+  });
+
+  it('begins with the epoch of a new group, and no other', async () => {
+    const { ann, ben, chat } = await two(db());
+    expect(await begin(ben, ann, chat, undefined, 2 ** 31 - 1)).toEqual(no('epoch_over'));
+    expect(await begin(ben, ann, chat, undefined, 0)).toEqual(no('epoch_over'));
+  });
+
+  it('gives no new count of renewals', async () => {
+    const { ann, ben, chat } = await two(db());
+    const most = PROTECTED_LIMITS.renewOnEntering + PROTECTED_LIMITS.renewalsPerDay;
+    for (let n = 0; n < most; n += 1) {
+      expect(await change(db(), chat, ann)).toMatchObject({ ok: true });
+    }
+    expect(await begin(ben, ann, chat)).toMatchObject({ ok: true });
+    expect(await change(db(), chat, ann)).toEqual(no('later'));
   });
 
   it('is begun once when both do it at the same moment', async () => {

@@ -7,7 +7,7 @@ import type { CheckedList, SignatureChecks } from '../host.ts';
 // The checks of a server for the core of tests, which signs nothing: what it makes is read, and a chain
 // that does not hold is refused. Every key it has is the hash of the device's id.
 
-type Entry = {
+export type Entry = {
   is: 'entry';
   account: Uuid;
   identity: Hash;
@@ -44,7 +44,7 @@ const refuse = (): never => {
   throw new ProtectedError('signature_invalid');
 };
 export const fakeKey = (device: Uuid): Hash => fakeHash(`key ${device}`);
-const entryHash = (entry: Entry): Hash => fakeHash(JSON.stringify(entry));
+export const entryHash = (entry: Entry): Hash => fakeHash(JSON.stringify(entry));
 
 const checkList: SignatureChecks['checkList'] = (account, entries) => {
   let devices: CheckedList['devices'] = [];

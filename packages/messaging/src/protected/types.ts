@@ -18,6 +18,8 @@ export const PROTECTED_LIMITS = {
    */
   suite: 0x0020,
   devicesPerAccount: 5,
+  /** Entries of one identity. After them devices only go; whoever wants another begins a new identity. */
+  listEntries: 256,
   groupPeople: 1_000,
   groupDevices: 3_000,
   /** Devices added to a running group with one change. A start may bring in all at once. */
@@ -1061,6 +1063,8 @@ export const PROTECTED_SERVER_ERRORS = {
   /** Names the pieces the server does not have. */
   tree_missing: 409,
   archive_moved: 409,
+  /** `listEntries` are used up. */
+  list_full: 409,
   proof_invalid: 403,
   device_not_active: 403,
   too_many_changes: 429,

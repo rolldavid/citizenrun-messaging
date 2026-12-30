@@ -684,8 +684,7 @@ export function protectedWrites(
     // index: chat_queues_pkey, chat_cursors_pkey, chat_invitations_pkey
     await tx.execute<never>(
       sql`update chat_queues
-          set period = ${start.period}, epoch = ${start.epoch}, head_place = ${place},
-              renewals_first = 0
+          set period = ${start.period}, epoch = ${start.epoch}, head_place = ${place}
           where id = ${q}`,
     );
     // What waited for the old group is of no use. Who belongs into the chat may still fetch from it.
@@ -711,6 +710,10 @@ export function protectedWrites(
     const stored = await writeText(tx, { queue: fresh, device, role, text: own, now });
     return stored.ok ? { ok: true, head: stored.place } : stored;
   }
+
+  /** A new group has the epoch 0, and 1 once it has brought others in. */
+  const hasFirstEpoch = ({ epoch, invitation }: StartIn): boolean =>
+    epoch === (invitation === null ? 0 : 1);
 
   const isStartTooLarge = ({ invitation, text }: StartIn): boolean =>
     isInvitationTooLarge(invitation, PROTECTED_LIMITS.groupDevices) ||
@@ -759,7 +762,7 @@ export function protectedWrites(
     if (start.period !== queue.period + 1) {
       return no('period_over');
     }
-    if (start.previousPlace !== queue.head) {
+    if (start.previousPlace !== queue.head || !hasFirstEpoch(start)) {
       return no('epoch_over');
     }
     const person = queue.kind === 'dm' ? await otherIn(tx, queueId, accountId) : null;
@@ -823,6 +826,9 @@ export function protectedWrites(
     }
     if (start.period !== 1 || start.previousPlace !== null) {
       return no('period_over');
+    }
+    if (!hasFirstEpoch(start)) {
+      return no('epoch_over');
     }
     await holdDevices(tx, start.invitation);
     const behind = await holdSubject(tx, { of, accountId, chat, now });

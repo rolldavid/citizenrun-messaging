@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
+import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { SignedEntry } from '../../protected/types.ts';
 import { databaseProblems } from '../store/check.ts';
 import { DAY_MS, MINUTE_MS, NOW, later, toldOf, user, waiting } from '../store/testing/world.ts';
@@ -10,7 +11,8 @@ import { claimPackages, countPackages, keyPackages } from './packages.ts';
 import { pairings, readPairing } from './pairings.ts';
 import { PROTECTED_STORE_TABLES } from './tables.ts';
 import { person, start } from './testing/chats.ts';
-import { makeFake, readFake } from './testing/fake-checks.ts';
+import { entryHash, makeFake, readFake } from './testing/fake-checks.ts';
+import type { Entry } from './testing/fake-checks.ts';
 import { SECONDS, deviceOf, firstPhone, host, phone, protectedDatabase } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
 
@@ -231,6 +233,46 @@ describe('the list of an account', () => {
     expect(results).toContainEqual({ ok: false, code: 'list_changed' });
     expect(await devicesOf(one)).toHaveLength(2);
   });
+
+  it('has an end: after its last entry devices are only taken off', async () => {
+    const { one, two } = await pair();
+    const { listEntries } = PROTECTED_LIMITS;
+    const list = await readDeviceList(db(), { accountId: one.account });
+    const second = list?.entries.at(-1) ?? new Uint8Array();
+    let last = readFake<Entry>(second, 'entry');
+    const recovery = randomUUID();
+    const next = (action: Entry['action'], device: string): Entry => ({
+      ...last,
+      number: last.number + 1,
+      previous: entryHash(last),
+      action,
+      device,
+      deviceClass: action.startsWith('recovery_') ? 'recovery' : 'ios',
+      by: one.core.device.device,
+      request: undefined as never,
+    });
+    const add = (entry: Entry) =>
+      db().transaction((tx) =>
+        addEntry(tx, {
+          accountId: one.account,
+          sessionId: one.session,
+          entry: makeFake(entry),
+          expected: entry.number - 1,
+          now: NOW,
+        }),
+      );
+    while (last.number < listEntries) {
+      const entry = next(last.number % 2 === 0 ? 'recovery_add' : 'recovery_remove', recovery);
+      expect(await add(entry)).toEqual({ ok: true, number: entry.number });
+      last = readFake<Entry>(makeFake(entry), 'entry');
+    }
+    expect(await add(next('recovery_add', recovery))).toEqual({ ok: false, code: 'list_full' });
+    expect(await add(next('remove', two.core.device.device))).toEqual({
+      ok: true,
+      number: listEntries + 1,
+    });
+    expect(await devicesOf(one)).toEqual([one.core.device.device]);
+  });
 });
 
 describe('a device that goes', () => {
@@ -344,6 +386,21 @@ describe('the recovery key', () => {
     expect(await devicesOf(one)).toContain(lost.core.device.device);
     const mine = await readDevices(db(), { accountId: lost.account, sessionId: lost.session });
     expect(mine.find(({ isThis }) => isThis)?.device).toBe(lost.core.device.device);
+  });
+
+  it('comes onto no list while recovery is closed', async () => {
+    const one = await firstPhone(db());
+    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
+    const setup = await one.core.recovery.create(secret, SECONDS);
+    await db().execute(
+      sql`insert into test_switches (key, enabled) values ('protected_recovery_open', false)`,
+    );
+    expect(await hand(one, { ...setup, view: undefined as never }, 1)).toEqual({
+      ok: false,
+      code: 'protected_paused',
+    });
+    await db().execute(sql`delete from test_switches where key = 'protected_recovery_open'`);
+    expect(await hand(one, { ...setup, view: undefined as never }, 1)).toMatchObject({ ok: true });
   });
 
   it('lets a device into a full list in the place of one other, which goes with its session', async () => {
