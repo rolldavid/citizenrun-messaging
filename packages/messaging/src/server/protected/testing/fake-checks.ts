@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { FAKE_MARK, fakeHash, isInTime } from '../../../protected/testing/fake-core.ts';
 import { PROTECTED_LIMITS, ProtectedError } from '../../../protected/types.ts';
 import type { DeviceClass, Hash, ListAction, Uuid } from '../../../protected/types.ts';
-import type { CheckedList, SignatureChecks } from '../host.ts';
+import type { CheckedList, RosterPerson, SignatureChecks } from '../host.ts';
 
 // The checks of a server for the core of tests, which signs nothing: what it makes is read, and a chain
 // that does not hold is refused. Every key it has is the hash of the device's id.
@@ -173,5 +173,11 @@ export const fakeChecks: SignatureChecks = {
       refuse();
     }
     if (!isInTime(given.expiresAt, now)) throw new ProtectedError('clock_wrong');
+    return { expiresAt: given.expiresAt };
   },
+  readRoster: (roster) => ({
+    people: readFake<{ is: 'roster'; people: RosterPerson[] }>(roster, 'roster').people.map(
+      ({ account, role, since }) => ({ account, role, since }),
+    ),
+  }),
 };

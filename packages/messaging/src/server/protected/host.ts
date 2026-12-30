@@ -5,6 +5,7 @@ import type {
   Hash,
   ListAction,
   ProtectedSwitch,
+  Role,
   Uuid,
 } from '../../protected/types.ts';
 import type { Tx } from '../store/database.ts';
@@ -38,6 +39,9 @@ export type CheckedList = {
   state: Uint8Array;
 };
 
+/** `since`: which change gave the role. The smaller, the longer in it. */
+export type RosterPerson = { account: Uuid; role: Role; since: number };
+
 /**
  * The signatures, checked by the core's build for servers. Nothing here knows how. Whatever throws is a
  * no: also a failure of the module itself.
@@ -66,12 +70,17 @@ export type SignatureChecks = {
     value: Uint8Array,
     signature: Uint8Array,
   ) => void;
-  /** `now` in seconds. Throws `clock_wrong` for a good package whose time has not begun or is over. */
+  /**
+   * `now` in seconds. Throws `clock_wrong` for a good package whose time has not begun or is over, and
+   * another code for one that could bring nobody in. `expiresAt`, in seconds, stands in the package itself.
+   */
   checkPackage: (
     device: { account: Uuid; device: Uuid; signatureKey: Uint8Array },
     bytes: Uint8Array,
     now: number,
-  ) => void;
+  ) => { expiresAt: number };
+  /** Who is in a group by the roster beside a change, as whoever sent it says. It is not signed. */
+  readRoster: (roster: Uint8Array) => { people: readonly RosterPerson[] };
 };
 
 /** What the servers tell each other, once the transaction is committed: ids and places. */

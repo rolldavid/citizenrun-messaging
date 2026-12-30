@@ -10,6 +10,8 @@ import { keyPackages } from '../packages.ts';
 import { noteRoomMoved, readQueue } from '../queues.ts';
 import { storePieces, treePieces } from '../trees.ts';
 import { protectedWrites } from '../write.ts';
+import type { RosterPerson } from '../host.ts';
+import { makeFake } from './fake-checks.ts';
 import type { ChangeIn, ChatOf, InvitationIn, StartIn, TextIn } from '../write.ts';
 import { SECONDS, deviceOf, firstPhone, host } from './world.ts';
 import type { Phone } from './world.ts';
@@ -33,10 +35,7 @@ export const messageId = (now = NOW): string =>
 export async function leavePackages(db: Db, one: Phone): Promise<void> {
   const device = await deviceOf(db, one);
   const made = await one.core.packages.make(2, true, SECONDS);
-  const packages = made.packages.map((each) => ({
-    ...each,
-    expiresAt: new Date(each.expiresAt * 1000),
-  }));
+  const { packages } = made;
   const stored = await db.transaction((tx) => storePackages(tx, { device, packages, now: NOW }));
   if (!stored.ok) {
     throw new Error('The packages were refused.');
@@ -59,15 +58,67 @@ export async function tree(db: Db, now = NOW): Promise<Hash[]> {
   return pieces.map(({ hash }) => hash);
 }
 
+type Known = {
+  account: string;
+  role: RosterPerson['role'] | null;
+  since: number | null;
+  place: RosterPerson['role'] | null;
+  isActive: boolean;
+};
+
+/**
+ * The people of a group as the core of an honest device would have them after this. `by` leads the group,
+ * or only names who follows its owner. `without`: whose devices go with it.
+ */
+export async function rosterFor(
+  db: Db,
+  room: string,
+  given: { by: string; add?: readonly string[]; without?: readonly string[]; isStart?: boolean },
+): Promise<RosterPerson[]> {
+  const { by, add = [], without = [], isStart = false } = given;
+  const known = await db.execute<Known>(
+    sql`select u.id as account, said.role, said.since::float8 as since, m.role as place,
+               u.status = 'active' as "isActive"
+        from users u
+        left join chat_people said on said.account_id = u.id and said.role is not null
+          and said.queue_id = (select id from chat_queues where room_id = ${room}::uuid)
+        left join room_members m on m.user_id = u.id and m.room_id = ${room}::uuid
+          and m.status = 'active'
+        where said.role is not null or m.role is not null order by u.id`,
+    'objects',
+  );
+  const next = Math.max(0, ...known.map(({ since }) => since ?? 0)) + 1;
+  const isLed = ['owner', 'admin'].includes(
+    known.find(({ account }) => account === by)?.place ?? 'member',
+  );
+  return known.flatMap(({ account, role, since, place, isActive }) => {
+    const belongs = place === 'owner' || (place !== null && isActive);
+    if (!belongs && (role === null || isStart || without.includes(account))) {
+      return [];
+    }
+    if (role !== null && since !== null && (place === null || place === role)) {
+      return [{ account, role, since }];
+    }
+    const isBrought = isStart || (isLed && (role !== null || add.includes(account)));
+    if (place !== null && (isBrought || (place === 'owner' && role !== null))) {
+      return [{ account, role: place, since: next }];
+    }
+    return role === null || since === null ? [] : [{ account, role, since }];
+  });
+}
+export const rosterBytes = (people: readonly RosterPerson[]): Uint8Array =>
+  makeFake({ is: 'roster', people } as { is: string });
+
 export async function invitationFor(
   db: Db,
   others: readonly Phone[],
+  roster: readonly RosterPerson[] = [],
 ): Promise<InvitationIn | null> {
   return others.length === 0
     ? null
     : {
         welcome: randomBytes(20),
-        roster: randomBytes(20),
+        roster: rosterBytes(roster),
         tree: await tree(db),
         devices: others.map((one) => ({ ...ref(one), secrets: randomBytes(20) })),
       };
@@ -108,12 +159,15 @@ export async function start(
   change: Partial<StartIn> & { chat?: string } = {},
 ) {
   const { chat = randomUUID(), ...rest } = change;
-  const invitation = await invitationFor(db, others);
+  const people =
+    of.kind === 'group' ? await rosterFor(db, of.room, { by: one.account, isStart: true }) : [];
+  const invitation = await invitationFor(db, others, people);
   const from: StartIn = {
     period: 1,
     epoch: others.length === 0 ? 0 : 1,
     previousPlace: null,
     invitation,
+    roster: null,
     text: null,
     ...rest,
   };
@@ -176,14 +230,25 @@ export async function changeOf(
   change: Partial<ChangeIn> = {},
 ): Promise<ChangeIn> {
   const { period, epoch, lists, sendNumber } = await textOf(db, chat, one);
+  const { add = [], remove = [] } = who;
+  const room = (await readQueue(db, chat))?.roomId ?? null;
+  const people =
+    room === null
+      ? []
+      : await rosterFor(db, room, {
+          by: one.account,
+          add: add.map(({ account }) => account),
+          without: remove.map(({ account }) => account),
+        });
   return {
     period,
     epoch,
     lists,
     sendNumber,
     change: randomBytes(50),
-    invitation: await invitationFor(db, who.add ?? []),
-    removed: who.remove ?? [],
+    invitation: await invitationFor(db, add, people),
+    roster: room === null || add.length > 0 || remove.length === 0 ? null : rosterBytes(people),
+    removed: remove,
     isRenewal: who.add === undefined && who.remove === undefined,
     ...change,
   };

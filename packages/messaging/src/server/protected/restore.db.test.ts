@@ -326,7 +326,7 @@ describe('the mark of a restore', () => {
       const { invitation } = await changeOf(db(), chat, ann, { add: [ben] });
       const device = await deviceOf(db(), ann);
       const previousPlace = queue?.head ?? 0;
-      const next = { period, epoch: 1, previousPlace, invitation, text: null };
+      const next = { period, epoch: 1, previousPlace, invitation, roster: null, text: null };
       return db().transaction((tx) =>
         writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
       );

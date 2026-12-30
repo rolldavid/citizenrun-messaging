@@ -66,6 +66,7 @@ export const ProtectedChangeBodySchema = named(
     sendNumber: count,
     lists: count,
     isRenewal: z.boolean(),
+    roster: some(PROTECTED_BYTES_MAX.roster).nullable().optional(),
   }),
 );
 
@@ -91,6 +92,7 @@ export const ProtectedStartBodySchema = named(
     epoch,
     previousPlace: count.nullable(),
     invitation: InvitationBodySchema.nullable(),
+    roster: some(PROTECTED_BYTES_MAX.roster).nullable().optional(),
     text: ProtectedTextBodySchema.nullable(),
   }),
 );
@@ -325,6 +327,7 @@ export const ProtectedPeopleSchema = named(
           absent: z.array(id),
           isClosed: z.boolean(),
           isSuspended: z.boolean().optional(),
+          since: count.nullable().optional(),
         }),
       ),
     })

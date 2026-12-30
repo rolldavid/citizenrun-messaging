@@ -15,7 +15,8 @@ import { noteAccountMoved } from './queues.ts';
 /** The clock of the device that made a package may be ahead by this much. */
 const CLOCK_AHEAD_SECONDS = 24 * 3_600;
 
-export type NewPackage = { package: Uint8Array; lastResort: boolean; expiresAt: Date };
+/** How long it is good stands in the package, and is read there. */
+export type NewPackage = { package: Uint8Array; lastResort: boolean };
 
 /** How many single ones are left. */
 export async function countPackages(db: Db | Tx, deviceId: string, now: Date): Promise<number> {
@@ -41,19 +42,19 @@ async function hasPackage(tx: Tx, deviceId: string, now: Date): Promise<boolean>
 /** `clock_wrong`: good, but its time has not begun or is over, so the clock of its maker is wrong. */
 export type PackageRefusal = 'package_invalid' | 'clock_wrong';
 
-/** Whatever else is thrown is a no as well, a failure of the module among it. */
-export function packageRefusal(
+/** Until when a package is good, as it says itself. Whatever else is thrown is a no, a failure of the module too. */
+export function checkedPackage(
   checks: ProtectedHost['checks'],
   owner: Parameters<ProtectedHost['checks']['checkPackage']>[0],
   bytes: Uint8Array,
   now: Date,
-): PackageRefusal | null {
+): { ok: true; expiresAt: Date } | { ok: false; code: PackageRefusal } {
   try {
-    checks.checkPackage(owner, bytes, Math.floor(now.getTime() / 1_000));
-    return null;
+    const { expiresAt } = checks.checkPackage(owner, bytes, Math.floor(now.getTime() / 1_000));
+    return { ok: true, expiresAt: new Date(expiresAt * 1_000) };
   } catch (error) {
     const isClock = error instanceof Error && 'code' in error && error.code === 'clock_wrong';
-    return isClock ? 'clock_wrong' : 'package_invalid';
+    return { ok: false, code: isClock ? 'clock_wrong' : 'package_invalid' };
   }
 }
 
@@ -73,20 +74,21 @@ export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'newId'>) {
     ) {
       return { ok: false, code: 'package_invalid' };
     }
-    if (packages.some(({ expiresAt }) => expiresAt <= now || expiresAt > latest)) {
-      return { ok: false, code: 'clock_wrong' };
-    }
     const owner = {
       account: device.accountId,
       device: device.id,
       signatureKey: device.signatureKey,
     };
-    for (const { package: bytes } of packages) {
-      const refusal = packageRefusal(host.checks, owner, bytes, now);
-      if (refusal !== null) return { ok: false, code: refusal };
+    const checked: (NewPackage & { expiresAt: Date })[] = [];
+    for (const one of packages) {
+      const good = checkedPackage(host.checks, owner, one.package, now);
+      if (!good.ok) return good;
+      const { expiresAt } = good;
+      if (expiresAt <= now || expiresAt > latest) return { ok: false, code: 'clock_wrong' };
+      checked.push({ ...one, expiresAt });
     }
     const before = await hasPackage(tx, device.id, now);
-    for (const { package: bytes, lastResort, expiresAt } of packages) {
+    for (const { package: bytes, lastResort, expiresAt } of checked) {
       const again = lastResort
         ? sql`on conflict (device_id) where last_resort do update
                 set id = excluded.id, package = excluded.package, expires_at = excluded.expires_at,

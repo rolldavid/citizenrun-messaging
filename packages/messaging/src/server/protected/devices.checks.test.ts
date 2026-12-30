@@ -29,6 +29,8 @@ type Vectors = {
   /** First entries of others' devices, whose ids are no uuids. */
   strange: string[];
   package: string;
+  /** Good, but it lacks what a group asks of whoever comes in. */
+  barePackage: string;
   /** A second longer than any device makes them. */
   longPackage: string;
   proof: { session: Uuid; value: string; signature: string };
@@ -44,9 +46,8 @@ const checks: SignatureChecks = {
   checkProof: (device, session, value, signature) => {
     built.checkProof(device, session, value, signature);
   },
-  checkPackage: (device, given, now) => {
-    built.checkPackage(device, given, now);
-  },
+  checkPackage: (device, given, now) => built.checkPackage(device, given, now),
+  readRoster: (roster) => built.readRoster(roster),
   hashOf: (given) => createHash('sha384').update(given).digest('hex'),
 };
 const AT = Math.floor(NOW.getTime() / 1_000);
@@ -87,6 +88,14 @@ async function placeTablet(isStateKept = true): Promise<void> {
                   ${hex(newest.signatureKey)}, ${tabletSession}::uuid)`,
     );
   });
+}
+
+async function keyOf(device: Uuid): Promise<Uint8Array> {
+  const [row] = await db().execute<{ key: Uint8Array }>(
+    sql`select signature_key as key from chat_devices where id = ${device}::uuid`,
+    'objects',
+  );
+  return row?.key ?? new Uint8Array();
 }
 
 const names = async () =>
@@ -171,11 +180,22 @@ describe('with real signatures', () => {
     expect(await hand(first, 0)).toEqual({ ok: true, number: 1 });
   });
 
+  it('says who is in a roster, as what and since when', () => {
+    const { full } = JSON.parse(readFileSync(at('rosters.json'), 'utf8')) as { full: string };
+    const { people } = checks.readRoster(bytes(full));
+    expect(people.length).toBeGreaterThan(1);
+    expect(people[0]).toEqual({
+      account: expect.any(String) as string,
+      role: expect.stringMatching(/^(owner|admin|member|invited)$/) as string,
+      since: expect.any(Number) as number,
+    });
+    expect(() => checks.readRoster(bytes(full).slice(1))).toThrow();
+  });
+
   it('a package is taken from the device that made it alone', async () => {
     await placeTablet();
     const store = async (sessionId: string, given: Uint8Array, now = NOW) => {
-      const expiresAt = new Date(now.getTime() + 1000);
-      const packages = [{ package: given, lastResort: true, expiresAt }];
+      const packages = [{ package: given, lastResort: true }];
       return db().transaction(async (tx) => {
         const device = await holdDeviceOfSession(tx, { accountId: account, sessionId });
         if (device === null) {
@@ -189,12 +209,25 @@ describe('with real signatures', () => {
     changed[made.length - 1] = (changed[made.length - 1] ?? 0) ^ 1;
     expect(await store(phoneSession, changed)).toEqual(no('package_invalid'));
     expect(await store(tabletSession, made)).toEqual(no('package_invalid'));
-    expect(await store(phoneSession, bytes(vectors.longPackage))).toEqual(no('package_invalid'));
+    for (const refused of [vectors.longPackage, vectors.barePackage]) {
+      expect(await store(phoneSession, bytes(refused))).toEqual(no('package_invalid'));
+    }
     const days = (count: number) => new Date(NOW.getTime() + count * 86_400_000);
     for (const now of [days(-100), days(100)]) {
       expect(await store(phoneSession, made, now)).toEqual(no('clock_wrong'));
     }
     expect(await store(phoneSession, made)).toEqual({ ok: true, left: 0 });
+    const { expiresAt } = built.checkPackage(
+      { account, device: phone, signatureKey: await keyOf(phone) },
+      made,
+      AT,
+    );
+    const [row] = await db().execute<{ at: string }>(
+      sql`select extract(epoch from expires_at)::text as at from chat_key_packages
+          where device_id = ${phone}::uuid`,
+      'objects',
+    );
+    expect(Number(row?.at)).toBe(expiresAt);
   });
 });
 

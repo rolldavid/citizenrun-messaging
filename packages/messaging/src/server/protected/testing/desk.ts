@@ -117,10 +117,12 @@ const changeIn = (body: ChangeBody): ChangeIn => ({
   ...body,
   change: bytesOf(body.change),
   invitation: invitationIn(body.invitation),
+  roster: body.roster == null ? null : bytesOf(body.roster),
 });
 const startIn = (body: StartBody): StartIn => ({
   ...body,
   invitation: invitationIn(body.invitation),
+  roster: body.roster == null ? null : bytesOf(body.roster),
   text: body.text === null ? null : textIn(body.text),
 });
 

@@ -31,6 +31,7 @@ import {
   person,
   put,
   ref,
+  rosterFor,
   say,
   send,
   start,
@@ -432,7 +433,7 @@ describe('a request', () => {
         device: await deviceOf(db(), one),
         start: {
           ...{ period: 1, epoch: 1, previousPlace: null, text: firstText() },
-          invitation: await invitationFor(db(), [other]),
+          ...{ invitation: await invitationFor(db(), [other]), roster: null },
         },
         now: later(DAY_MS),
       };
@@ -846,6 +847,7 @@ describe('an invitation', () => {
         epoch: 1,
         previousPlace: queue.head,
         invitation: await bringing(cat, named),
+        roster: null,
         text: null,
       };
       const period = db().transaction((tx) =>
@@ -1032,6 +1034,7 @@ describe('a group', () => {
     expect(news?.people.find(({ account }) => account === cat.account)).toEqual({
       account: cat.account,
       role: 'member',
+      since: null,
       identity: expect.any(String) as string,
       listNumber: 1,
       devices: [],
@@ -1039,7 +1042,9 @@ describe('a group', () => {
       isClosed: false,
       isSuspended: false,
     });
-    expect(await change(db(), chat, ben, { add: [cat] })).toMatchObject({ ok: true });
+    // Only those who lead it bring a person.
+    expect(await change(db(), chat, ben, { add: [cat] })).toEqual(no('members_changed'));
+    expect(await change(db(), chat, ann, { add: [cat] })).toMatchObject({ ok: true });
     expect(await say(db(), chat, cat)).toMatchObject({ ok: true });
   });
 
@@ -1052,9 +1057,10 @@ describe('a group', () => {
     const again = async (one: Phone, others: readonly Phone[]) => {
       const queue = await readQueue(db(), chat);
       const device = await deviceOf(db(), one);
+      const people = await rosterFor(db(), room, { by: one.account, isStart: true });
       const next = {
         ...{ period: (queue?.period ?? 0) + 1, epoch: 1, previousPlace: queue?.head ?? 0 },
-        ...{ invitation: await invitationFor(db(), others), text: null },
+        ...{ invitation: await invitationFor(db(), others, people), roster: null, text: null },
       };
       return db().transaction((tx) =>
         writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
@@ -1156,7 +1162,7 @@ describe('a group', () => {
     const queue = await readQueue(db(), chat);
     const next = {
       ...{ period: 2, epoch: 1, previousPlace: queue?.head ?? 0 },
-      ...{ invitation: tooMany as InvitationIn, text: null },
+      ...{ invitation: tooMany as InvitationIn, roster: null, text: null },
     };
     expect(
       await db().transaction((tx) =>
@@ -1209,6 +1215,8 @@ describe('a group', () => {
     const { chat } = await group(db(), [ann, ben]);
     const renewUntilLater = async (): Promise<number> => {
       for (let n = 0; ; n += 1) {
+        // What one person may do of it has a test of its own.
+        await db().execute(sql`update chat_people set renewals = 0 where queue_id = ${chat}::uuid`);
         const answer = await change(db(), chat, ann);
         if (!answer.ok) {
           expect(answer).toEqual(no('later'));
@@ -1223,7 +1231,7 @@ describe('a group', () => {
     const device = await deviceOf(db(), ann);
     const next = {
       ...{ period: 2, epoch: 1, previousPlace: queue?.head ?? 0 },
-      ...{ invitation, text: null },
+      ...{ invitation, roster: null, text: null },
     };
     const begun = await db().transaction((tx) =>
       writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
@@ -1252,6 +1260,7 @@ describe('a new period', () => {
       epoch,
       previousPlace: previousPlace ?? queue?.head ?? 0,
       invitation,
+      roster: null,
       text: firstText({ period: (queue?.period ?? 0) + by, sendNumber: 8 }),
     };
     return () =>

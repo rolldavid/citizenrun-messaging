@@ -112,6 +112,8 @@ create table chat_queues (
   -- The last change among the places that ended; 0 while there is none.
   ended_change bigint not null default 0,
   lists bigint not null default 1,
+  -- The highest number in the last roster of a group; 0 while none is known.
+  roster_top bigint not null default 0,
   change_due text not null default 'all',
   -- Changes that only renewed keys: the first ones, in a group those of its period, then those of a day.
   renewals_first integer not null default 0,
@@ -179,7 +181,17 @@ create table chat_people (
   account_id uuid not null references users (id) on delete cascade,
   read_message uuid,
   cleared_place bigint not null default 0,
+  -- In a group, as the last roster has it: the role in the keys, and which change gave it.
+  role text,
+  since bigint,
+  -- Of what is counted for a whole group, how much was this person's: by the day, and by the hour.
+  renewals integer not null default 0,
+  renewals_since timestamptz,
+  changes integer not null default 0,
+  changes_since timestamptz,
   constraint chat_people_pkey primary key (queue_id, account_id),
+  constraint chat_people_role_check check (case when role is null then since is null
+    else role in ('owner', 'admin', 'member', 'invited') and since is not null end),
   constraint chat_people_cleared_check check (cleared_place >= 0)
 );
 create index chat_people_account on chat_people (account_id);

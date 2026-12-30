@@ -1510,12 +1510,19 @@ export type ChangeBody = {
   /** `lists` of the chat as this device knows it. Another number: `list_changed`. */
   lists: number;
   isRenewal: boolean;
+  /**
+   * In a group, `roster` of the prepared change: whom it leads to when people or roles change and no
+   * invitation brings it.
+   */
+  roster?: Base64Url | null | undefined;
 };
 export type StartBody = {
   period: number;
   epoch: number;
   previousPlace: number | null;
   invitation: InvitationBody | null;
+  /** In a group that nobody is invited to with it: who is in it. */
+  roster?: Base64Url | null | undefined;
   /** Stored with the start, or neither of them. */
   text: TextBody | null;
 };
@@ -1689,6 +1696,11 @@ export type ProtectedRoutes = {
         account: Uuid;
         /** `invited`: for those alone who lead the group. Such an invitation does not raise `lists`. */
         role: Role;
+        /**
+         * In a group, for `start`: which change gave this role, by the last roster. Null when it is not known
+         * there, or the role of the room is another by now: the core gives a new number then.
+         */
+        since?: number | null | undefined;
         /** Whose list it is: with another one it began anew. Null while there is none. */
         identity: Hash | null;
         listNumber: number | null;

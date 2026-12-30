@@ -419,8 +419,9 @@ export function groupRooms(host: Pick<Host, 'emit' | 'newId' | 'settleInvitation
   }
 
   /**
-   * Takes a going owner out of their groups, one group to a call: the admin of longest standing takes
-   * over, or else the member who came first; a group with nobody left is closed. Returns false when
+   * Takes a going owner out of their groups, one group to a call: whoever has been an admin longest
+   * takes over, or else whoever has been a member longest, also while suspended. Whoever becomes a member
+   * again starts anew. A group with nobody left is closed. Returns false when
    * there is no more to do.
    */
   async function handOnOneGroup(tx: Tx, ownerId: string, now: Date): Promise<boolean> {
@@ -454,11 +455,10 @@ export function groupRooms(host: Pick<Host, 'emit' | 'newId' | 'settleInvitation
     // index: room_members_room
     const [next] = await tx.execute<{ userId: string }>(
       sql`select m.user_id as "userId" from room_members m
-          join users u on u.id = m.user_id and u.status = 'active'
+          join users u on u.id = m.user_id and u.status in ('active', 'suspended')
           where m.room_id = ${roomId}::uuid and m.status = 'active'
             and m.user_id <> ${ownerId}::uuid
-          order by m.role = 'admin' desc, case when m.role = 'admin' then m.role_since end,
-                   m.joined_at, m.user_id
+          order by m.role = 'admin' desc, m.role_since, m.user_id
           limit 1`,
       'objects',
     );

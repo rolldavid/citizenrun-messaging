@@ -337,6 +337,8 @@ export type PersonInChat = {
   account: Uuid;
   /** Of a group. `invited` is said to those alone who lead it. */
   role: 'owner' | 'admin' | 'member' | 'invited';
+  /** Which change gave it, by the last roster of the group; null when that has another role, or nobody. */
+  since: number | null;
   /** Whose list it is; null while there is none. */
   identity: string | null;
   /** The newest entry of this person's list; null while there is none. */
@@ -385,9 +387,13 @@ export async function readPeople(
     return null;
   }
   // index: chat_queues_pkey, room_members_room, users_pkey, chat_identities_current,
-  // chat_devices_account, chat_cursors_pkey, chat_key_packages_next
+  // chat_devices_account, chat_cursors_pkey, chat_key_packages_next, chat_people_pkey
   const people = await db.execute<PersonInChat>(
-    sql`select p.id as account, p.role, encode(i.identity, 'hex') as identity,
+    sql`select p.id as account, p.role,
+               (select said.since::float8 from chat_people said
+                where said.queue_id = p.queue_id and said.account_id = p.id
+                  and said.role = p.role) as since,
+               encode(i.identity, 'hex') as identity,
                i.list_number as "listNumber", p.status not in ('active', 'suspended') as "isClosed",
                p.status = 'suspended' as "isSuspended",
                array(select k.device_id::text from chat_devices d

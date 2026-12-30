@@ -11,6 +11,7 @@ export * from './people.ts';
 export * from './queues.ts';
 export * from './read.ts';
 export * from './restore.ts';
+export * from './rosters.ts';
 export * from './tables.ts';
 export * from './trees.ts';
 export * from './waking.ts';

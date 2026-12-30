@@ -16,7 +16,7 @@ import {
 import { claimPackages, countPackages, keyPackages } from './packages.ts';
 import { pairings, readPairing } from './pairings.ts';
 import { PROTECTED_STORE_TABLES } from './tables.ts';
-import { person, start } from './testing/chats.ts';
+import { person, ref, start } from './testing/chats.ts';
 import { entryHash, makeFake, readFake } from './testing/fake-checks.ts';
 import type { Entry } from './testing/fake-checks.ts';
 import { SECONDS, deviceOf, firstPhone, host, phone, protectedDatabase } from './testing/world.ts';
@@ -1049,24 +1049,25 @@ describe('packages', () => {
     const device = await deviceOf(db(), one);
     const own = await one.core.packages.make(11, false, SECONDS);
     const theirs = await other.core.packages.make(1, false, SECONDS);
-    const at = (seconds: number) => new Date(seconds * 1000);
-    const store = (packages: { package: Uint8Array; lastResort: boolean; expiresAt: Date }[]) =>
+    const store = (packages: { package: Uint8Array; lastResort: boolean }[]) =>
       db().transaction((tx) => storePackages(tx, { device, packages, now: NOW }));
-    const all = [...own.packages, ...theirs.packages].map((each) => ({
-      ...each,
-      expiresAt: at(each.expiresAt),
-    }));
+    const all = [...own.packages, ...theirs.packages];
     const no = { ok: false, code: 'package_invalid' };
     expect(await store(all.slice(0, 11))).toEqual(no);
     expect(await store(all.slice(10))).toEqual(no);
-    const [first] = all;
-    if (first === undefined) {
-      throw new Error('No package was made.');
-    }
+    const endsAt = (expiresAt: number) => {
+      const { account, device: id } = ref(one);
+      const made = { is: 'package', account, device: id, expiresAt };
+      return { package: makeFake(made), lastResort: false };
+    };
     const clock = { ok: false, code: 'clock_wrong' };
-    expect(await store([{ ...first, expiresAt: later(90 * DAY_MS) }])).toEqual(clock);
-    expect(await store([{ ...first, expiresAt: NOW }])).toEqual(clock);
+    expect(await store([endsAt(SECONDS + 90 * 86_400)])).toEqual(clock);
+    expect(await store([endsAt(SECONDS)])).toEqual(clock);
     expect(await countPackages(db(), device.id, NOW)).toBe(0);
+    // Its end is what stands in it, whatever is said beside it.
+    const short = { ...endsAt(SECONDS + 2), expiresAt: later(84 * DAY_MS) };
+    expect(await store([short])).toEqual({ ok: true, left: 1 });
+    expect(await countPackages(db(), device.id, later(3_000))).toBe(0);
   });
 });
 

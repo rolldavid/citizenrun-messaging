@@ -151,6 +151,8 @@ export const chatQueues = pgTable(
     endedPlace: bigint('ended_place', { mode: 'number' }).notNull().default(0),
     endedChange: bigint('ended_change', { mode: 'number' }).notNull().default(0),
     lists: bigint('lists', { mode: 'number' }).notNull().default(1),
+    /** The highest number in the last roster of a group; 0 while none is known. */
+    rosterTop: bigint('roster_top', { mode: 'number' }).notNull().default(0),
     changeDue: text('change_due').notNull().default('all'),
     renewalsFirst: integer('renewals_first').notNull().default(0),
     renewalsOn: date('renewals_on', { mode: 'string' }),
@@ -228,6 +230,14 @@ export const chatPeople = pgTable(
     accountId: uuid('account_id').notNull(),
     readMessage: uuid('read_message'),
     clearedPlace: bigint('cleared_place', { mode: 'number' }).notNull().default(0),
+    /** In a group, as the last roster has it: the role in the keys, and which change gave it. */
+    role: text('role'),
+    since: bigint('since', { mode: 'number' }),
+    /** Of what is counted for a whole group, how much was this person's: by the day, and by the hour. */
+    renewals: integer('renewals').notNull().default(0),
+    renewalsSince: time('renewals_since'),
+    changes: integer('changes').notNull().default(0),
+    changesSince: time('changes_since'),
   },
   (table) => [primaryKey({ name: 'chat_people_pkey', columns: [table.queueId, table.accountId] })],
 );

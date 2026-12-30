@@ -163,6 +163,7 @@ export class App {
       epoch: prepared.epoch,
       previousPlace: null,
       invitation: await this.invitation(prepared.invitation),
+      roster: null,
       text: body === null ? null : await this.seal(chat, body),
     };
     const device = await deviceOf(this.db, this.me);
@@ -181,7 +182,8 @@ export class App {
     const { period, epoch, change, removed, sendNumber, isRenewal } = prepared;
     const invitation = await this.invitation(prepared.invitation);
     const lists = (await readQueue(this.db, chat))?.lists ?? 0;
-    return { period, epoch, change, removed, sendNumber, isRenewal, invitation, lists };
+    const { roster } = prepared;
+    return { period, epoch, change, removed, sendNumber, isRenewal, invitation, roster, lists };
   }
 
   /** Learns who is in the chat and makes the change that is needed, if there is one. */
