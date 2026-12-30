@@ -60,6 +60,19 @@ export function nameBytes(name: LogName): Buffer {
   return Buffer.concat([VALUE, u8(nameKind(name)), nameBody(name)]);
 }
 
+/** The other way round, for the pages of the journal. */
+export function readName(bytes: Buffer): LogName {
+  const rest = bytes.subarray(VALUE.length + 1);
+  const name: LogName =
+    bytes[VALUE.length] === 1
+      ? { type: 'account', account: uuid(rest) }
+      : { type: 'handle', handle: rest.toString('latin1') };
+  if (!nameBytes(name).equals(bytes)) {
+    throw new LogError('damaged');
+  }
+  return name;
+}
+
 export function valueBytes(value: LogValue): Buffer {
   if (value.type === 'handle') {
     return Buffer.concat([VALUE, id(value.account)]);

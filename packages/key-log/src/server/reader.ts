@@ -8,6 +8,7 @@ import { KeyLogModule } from './module.ts';
 import type { LogName } from './names.ts';
 import { nameBytes } from './names.ts';
 import { answers } from './rows.ts';
+import { publicKeyOf } from './writer.ts';
 
 export const PROOF_LIMITS = {
   /** Entries of one history: 256 KB hold them for some millions of names. */
@@ -51,6 +52,7 @@ export class KeyLog {
   readonly #module = new KeyLogModule();
   readonly #pool: LogPool;
   readonly #names: NameSecret;
+  #isItsSecret = false;
 
   constructor({ pool, names }: KeyLogOptions) {
     this.#pool = pool;
@@ -86,6 +88,7 @@ export class KeyLog {
   ): Promise<Proof | null> {
     return reading(this.#pool, async (query) => {
       await open(query);
+      await this.#checkSecret(query);
       const job = typeof input === 'function' ? await input(query) : input;
       const out = await this.#module.run(job, answers(query, this.#names));
       if (out === null) {
@@ -100,6 +103,18 @@ export class KeyLog {
       }
       return { type, ...signedState(row), bytes: reader.long() };
     });
+  }
+
+  /** With another secret every name would look as if it had never been logged. Asked once. */
+  async #checkSecret(query: Query): Promise<void> {
+    if (this.#isItsSecret) {
+      return;
+    }
+    const [head] = await query('SELECT vrf FROM log_head');
+    if (!bytes(head, 'vrf').equals(await publicKeyOf(this.#names))) {
+      throw new LogError('wrong_key');
+    }
+    this.#isItsSecret = true;
   }
 
   /** The state of an epoch, or the newest. Null when the log has not come that far. */

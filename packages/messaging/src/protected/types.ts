@@ -1432,6 +1432,11 @@ export type DeviceListAnswer = {
   entries: readonly Base64Url[];
   proof: LogProofAnswer | null;
   handleProof: LogProofAnswer | null;
+  /**
+   * Which handle `handleProof` is for: the one the account had when it was read, in lower case. There only
+   * beside such a proof. One that a device shows and that differs is out of date, and no lie.
+   */
+  provenHandle?: string | undefined;
 };
 export type SignedLogStateAnswer = Omit<SignedLogState, 'signature'> & { signature: Base64Url };
 export type LogProofAnswer = SignedLogStateAnswer & { type: LogProof['type']; bytes: Base64Url };
@@ -1588,6 +1593,11 @@ export type ProtectedRoutes = {
     body: {
       people: readonly { account: Uuid; known: number; identity: Hash | null }[];
       handles: boolean;
+      /**
+       * Asks for what the log of keys says of these people. Only a core with `LogKeys` can use it, and one
+       * without them refuses a list that has a proof beside it: whoever does not ask gets none.
+       */
+      proofs?: boolean | undefined;
     };
     answer: { lists: readonly DeviceListAnswer[] };
   };
