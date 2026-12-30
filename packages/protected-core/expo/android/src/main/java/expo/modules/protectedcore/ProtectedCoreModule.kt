@@ -5,7 +5,10 @@ import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
+import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
 
 /**
  * Gives calls and answers on, and no key. Every answer is an object: a rejected promise would carry
@@ -20,81 +23,84 @@ class ProtectedCoreModule : Module() {
   private val context get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
   private val keys by lazy { Keys(File(context.noBackupFilesDir, "protected-keys")) }
 
-  /** One call after the other. */
-  @Synchronized
-  private fun answer(work: () -> Map<String, Any>): Map<String, Any> =
+  /** What reaches the Android Keystore. It is another process, and it can hang. */
+  private val reach = Limited("protected-core-keys", 15_000)
+
+  /** Everything else, one after the other: the thread Expo gives is that of all modules together. */
+  private val thread = Executors.newSingleThreadExecutor { Thread(it, "protected-core") }
+  private val line = thread.asCoroutineDispatcher()
+
+  /** Whatever waits in [work], for the keys or for a person, leaves the line to the others. */
+  private suspend fun answer(work: suspend () -> Map<String, Any>): Map<String, Any> =
     try {
-      work()
+      withContext(line) { work() }
     } catch (error: CodeException) {
       mapOf("error" to error.code)
+    } catch (error: CancellationException) {
+      throw error
     } catch (_: Throwable) {
       mapOf("error" to "internal")
     }
 
   private fun find(handle: Int) = devices[handle] ?: throw CodeException("internal")
 
-  /** A call that names a passkey asks the system first. Other calls go on while its window is open. */
-  private suspend fun call(handle: Int, name: String, input: String): Map<String, Any> {
-    var request: PasskeyRequest? = null
-    val answered = answer {
-      val device = find(handle).device
-      request = PasskeyRequest.of(name, input)
-      if (request == null) mapOf("answer" to device.call(name, input)) else emptyMap()
-    }
-    val filled = try {
-      Passkey.ask(request ?: return answered, appContext.throwingActivity)
-    } catch (error: CancellationException) {
-      throw error
-    } catch (error: Throwable) {
-      return answer { throw error }
-    }
-    return answer { mapOf("answer" to find(handle).device.call(name, filled)) }
-  }
-
   override fun definition() = ModuleDefinition {
     Name("ProtectedCore")
 
-    AsyncFunction("open") { account: String, input: String, isKept: Boolean, hasRecords: Boolean ->
+    AsyncFunction("open") Coroutine
+      { account: String, input: String, isKept: Boolean, hasRecords: Boolean ->
+        answer {
+          val key = when {
+            isKept && hasRecords -> reach.run { keys.read(account) }
+            isKept -> reach.run { keys.create(account) }
+            hasRecords -> throw CodeException("keys_unavailable")
+            else -> keys.fresh()
+          }
+          val device = try {
+            Device(input, key)
+          } finally {
+            key.fill(0)
+          }
+          count += 1
+          devices[count] = Opened(account, device)
+          mapOf("handle" to count, "answer" to device.id)
+        }
+      }
+
+    // A call that names a passkey asks the system first.
+    AsyncFunction("call") Coroutine { handle: Int, name: String, input: String ->
       answer {
-        val key = when {
-          isKept && hasRecords -> keys.read(account)
-          isKept -> keys.create(account)
-          hasRecords -> throw CodeException("keys_unavailable")
-          else -> keys.fresh()
+        find(handle)
+        val request = PasskeyRequest.of(name, input)
+        val whole = if (request == null) {
+          input
+        } else {
+          // Before its first screen and after its last one the application has nobody to ask.
+          val activity = appContext.currentActivity ?: throw CodeException("passkey_cancelled")
+          Passkey.ask(request, activity)
         }
-        val device = try {
-          Device(input, key)
-        } finally {
-          key.fill(0)
-        }
-        count += 1
-        devices[count] = Opened(account, device)
-        mapOf("handle" to count, "answer" to device.id)
+        mapOf("answer" to find(handle).device.call(name, whole))
       }
     }
 
-    AsyncFunction("call") Coroutine { handle: Int, name: String, input: String ->
-      call(handle, name, input)
-    }
-
-    AsyncFunction("close") { handle: Int ->
+    AsyncFunction("close") Coroutine { handle: Int ->
       answer {
         devices.remove(handle)?.device?.close()
         mapOf("answer" to "")
       }
     }
 
-    AsyncFunction("erase") { handle: Int ->
+    // While the key is not erased the device stays open, so that it can be asked for again.
+    AsyncFunction("erase") Coroutine { handle: Int ->
       answer {
-        val opened = find(handle)
-        devices.remove(handle)
-        opened.device.close()
-        keys.delete(opened.account)
+        val account = find(handle).account
+        reach.run { keys.delete(account) }
+        devices.remove(handle)?.device?.close()
         mapOf("answer" to "")
       }
     }
 
-    AsyncFunction("storeDirectory") {
+    AsyncFunction("storeDirectory") Coroutine { ->
       answer {
         val folder = File(context.noBackupFilesDir, "protected")
         if (!folder.isDirectory && !folder.mkdirs()) throw CodeException("internal")
@@ -103,11 +109,12 @@ class ProtectedCoreModule : Module() {
     }
 
     OnDestroy {
-      answer {
+      thread.execute {
         devices.values.forEach { it.device.close() }
         devices.clear()
-        mapOf("answer" to "")
       }
+      thread.shutdown()
+      reach.close()
     }
   }
 }

@@ -13,6 +13,8 @@ function expect(what, isRight) {
 }
 /** The last one in the log is the one that did not end. */
 const step = (name) => globalThis.console.log(`protected-core-step: ${name}`);
+const pause = (seconds) =>
+  new Promise((resolve) => globalThis.setTimeout(resolve, seconds * 1_000));
 /** What gives no answer must not be waited for, a window nobody closes for one. */
 const within = (seconds, promise) =>
   Promise.race([
@@ -41,6 +43,9 @@ async function askPasskey(core, handle) {
   const wrong = await ask({ rpId: 'example.org' });
   expect(`a question without its parts: ${wrong.error}`, wrong.error === 'malformed');
   const options = { challenge: 'AQIDBAUGBwgJCgsMDQ4PEA', rpId: 'example.org' };
+  // On a fast start the code runs before its screen is in front.
+  for (let waited = 0; AppState.currentState !== 'active' && waited < 20; waited += 1)
+    await pause(1);
   step('a passkey, asked');
   const none = await within(60, ask(options));
   step('a passkey, answered');
@@ -51,9 +56,6 @@ async function askPasskey(core, handle) {
   );
   return none.error;
 }
-
-const pause = (seconds) =>
-  new Promise((resolve) => globalThis.setTimeout(resolve, seconds * 1_000));
 
 /** Keys that cannot be reached hold nobody for long, stop nothing else, and are there later. */
 async function openAt(core, open, what) {
@@ -121,9 +123,7 @@ async function report() {
   const text = await run().catch((error) => `failed, ${error.message}`);
   globalThis.console.error(`protected-core-check: ${text}`);
   // The simulator reaches the computer it runs on.
-  globalThis
-    .fetch('http://localhost:8099/', { method: 'POST', body: text })
-    .catch(() => undefined);
+  globalThis.fetch('http://localhost:8099/', { method: 'POST', body: text }).catch(() => undefined);
   return text;
 }
 

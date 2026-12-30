@@ -7,6 +7,8 @@ folder=$(mktemp -d)
 swiftc -parse-as-library -o "$folder/passkey" ../ios/CodeError.swift ../ios/PasskeyRequest.swift \
   test/passkey.swift
 "$folder/passkey"
+swiftc -parse-as-library -o "$folder/waiting" ../ios/CodeError.swift ../ios/Limited.swift test/waiting.swift
+"$folder/waiting"
 
 npx expo prebuild --platform ios --no-install --clean
 (cd ios && pod install)
