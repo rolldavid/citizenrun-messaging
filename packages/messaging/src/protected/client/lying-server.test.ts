@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ProtectedRoutes, Uuid } from '../types.ts';
 import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
+import { fromBase64Url } from './bytes.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 
@@ -12,11 +13,13 @@ type Queues = ProtectedRoutes['GET /chat-queues']['answer'];
 type Queue = Queues['queues'][number];
 type Envelopes = ProtectedRoutes['POST /chat-queues/envelopes']['answer'];
 type Envelope = Envelopes['queues'][number]['envelopes'][number];
+type Packages = ProtectedRoutes['POST /chat-packages']['answer'];
 type Lies = {
   /** What the device of one person hears of its chats, one by one. Null leaves a chat out. */
   queue?: (queue: Queue) => Queue | null;
   /** The answer to a new chat. */
   start?: (queue: Queue) => Queue;
+  packages?: (answer: Packages) => Packages;
   /** Null leaves a place out. */
   envelope?: (envelope: Envelope) => Envelope | null;
 };
@@ -27,7 +30,8 @@ const begin = (): World => {
   const made = new World();
   lyingServer(made, (account, route, answer) => {
     if (lies === null || lies.to !== account) return answer;
-    const { queue, start, envelope } = lies.tells;
+    const { queue, start, envelope, packages } = lies.tells;
+    if (route === 'POST /chat-packages' && packages !== undefined) return packages(answer);
     if (route === 'GET /chat-queues' && queue !== undefined) {
       const { queues, nextCursor } = answer as Queues;
       return { queues: queues.map(queue).filter((one) => one !== null), nextCursor };
@@ -178,6 +182,34 @@ describe('a text the server took and then knows nothing of', () => {
     await ben.engine.sync();
     const read = (await ben.reads(chat)).filter((line) => line === 'other: one');
     expect(read).toHaveLength(1);
+  });
+});
+
+describe('keys under a name that is not theirs', () => {
+  it('are refused by the core, and others are asked for', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const own = world.office.packages.get(ann.id)?.[0]?.package ?? '';
+    lieTo(ann, {
+      packages: ({ packages }) => ({ packages: packages.map((one) => ({ ...one, package: own })) }),
+    });
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    const start = ann.engine.core.chats.start({
+      chat: world.newId(),
+      kind: 'dm',
+      period: 1,
+      roster: [ann, ben].map(({ account }) => ({ account, role: 'member' })),
+      packages: [
+        { account: ben.account, device: ben.id, package: fromBase64Url(own) ?? new Uint8Array() },
+      ],
+      previousPlace: null,
+      now: world.office.now,
+    });
+    await expect(start).rejects.toMatchObject({ code: 'change_refused' });
+    lies = null;
+    await world.pass(3_600);
+    await ben.engine.sync();
+    expect(await ben.reads(chat)).toEqual(['other: one']);
   });
 });
 
