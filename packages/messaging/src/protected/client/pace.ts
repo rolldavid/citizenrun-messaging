@@ -42,6 +42,10 @@ export const CLIENT_PACE = {
   rowsOfFaultsPerRound: 3,
   /** Rests of a chat on which the server fails; the last one is repeated. */
   restSeconds: [2, 15, 60, 300, 1_800],
+  /** No rest of a chat is longer than this while a text of this person waits there. */
+  longestWithTextSeconds: 300,
+  /** Something says that it is worth another try: the rest of that chat ends, but no more often than this. */
+  wakeAgainSeconds: 60,
   /**
    * The same for a chat with somebody this person has never accepted: a few times a day at most, however
    * often the application is opened.

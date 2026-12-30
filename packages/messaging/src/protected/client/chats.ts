@@ -101,6 +101,10 @@ export interface ProtectedChats {
   /** Not this one: that is signing out. Fails with `change_refused` while this one is new itself. */
   removeDevice: (ask: { device: Uuid }) => Promise<null>;
 
+  /**
+   * When the application has opened or comes to the front again, when the network is back, and with each
+   * new connection. What waits is tried then, whatever its pause was.
+   */
   sync: (ask: null) => Promise<null>;
   /** A frame of the server: a chat has something new. */
   heard: (ask: { chat: Uuid; head: number }) => Promise<null>;
@@ -140,7 +144,10 @@ export function chatsOf(engine: Engine): ProtectedChats {
         round: engine.state,
       }),
     list: () => listView(kept),
-    thread: (ask) => threadView(kept, { ...ask, chat: kept.chatOf(ask.chat) }, personOf),
+    thread: (ask) => {
+      if (ask.before === null) engine.opened(ask.chat);
+      return threadView(kept, { ...ask, chat: kept.chatOf(ask.chat) }, personOf);
+    },
     chatWith: ({ person }) => engine.begin(person),
     async send(ask) {
       await engine.send(ask);

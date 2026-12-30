@@ -99,6 +99,8 @@ export type ChatRow = {
    * group does, no new period, no restart and nothing the server says.
    */
   waitsForYes: boolean;
+  /** Texts of this person that the server had were deleted here: what stands here says nothing of them. */
+  hasWritten?: boolean;
   /**
    * A period this device stays out of: it went by older lists than the chat of the same two people before
    * it. A later one is looked at again. Nobody sees the chat meanwhile.
@@ -219,6 +221,18 @@ export type TextRow = {
   isUnsure?: 'keys' | 'end' | 'place' | null;
   /** It was sent again under this id, and is not shown any more. */
   sentAgainAs?: Uuid;
+  /** Where it stands in its chat while it waits to go once more: there again, should it not go. */
+  stood?: {
+    chat: Uuid;
+    place: number | null;
+    order: number;
+    contentHash: Hash | null;
+    isUnsure: TextRow['isUnsure'];
+  } | null;
+  /** That chat is over, and it did not go once more for all that. It is not tried again for the same end. */
+  letStandIn?: Uuid;
+  /** Of an own text: when it was first taken back here. */
+  removedAt?: UnixSeconds;
 };
 /** Lines between the texts. */
 export type NoteRow = { chat: Uuid; place: number; at: UnixSeconds } & (
@@ -240,6 +254,8 @@ export type NoteRow = { chat: Uuid; place: number; at: UnixSeconds } & (
   /** A chat of the same person is not shown, for it goes by an older list than this one. */
   | { type: 'set_aside'; by: Uuid }
 );
+/** In the place of the hash of a text this device has deleted: its author has taken it back. */
+export const TAKEN_BACK = 'taken_back';
 export const keyOfMissing = (chat: Uuid, message: Uuid): string => `${chat}/missing/${message}`;
 export function keyOfNote(note: NoteRow): string {
   const { chat, place, type } = note;

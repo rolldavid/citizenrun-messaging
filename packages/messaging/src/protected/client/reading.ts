@@ -15,7 +15,7 @@ import { putErrand } from './errands.ts';
 import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
-import { CHANGE_IS_IN, isAsked, keyOfMissing, keyOfNote } from './rows.ts';
+import { CHANGE_IS_IN, TAKEN_BACK, isAsked, keyOfMissing, keyOfNote } from './rows.ts';
 import type { ChatRow, Line, NoteRow, TextRow } from './rows.ts';
 import { unsureAfterEnd } from './unsure.ts';
 
@@ -25,6 +25,10 @@ import { unsureAfterEnd } from './unsure.ts';
 
 const keyOfDropped = (message: Uuid): string => `dropped/${message}`;
 /** A text this person has deleted with its chat. Its author's device may send it once more. */
+/** Where a text without a place stands. */
+async function orderOf(move: Move, { chat, key }: TextRow): Promise<number> {
+  return (await move.lines(chat)).find((one) => one.key === key)?.order ?? 0;
+}
 const DELETED = 'deleted';
 const keyOfDeleted = (account: Uuid, message: Uuid): string => `deleted/${account}/${message}`;
 
@@ -393,7 +397,7 @@ export class Reader {
     if (known === null) {
       // The same one, and no other text under its id.
       const deleted = await move.get('notes', keyOfDeleted(from.account, message));
-      if (deleted === contentHash) return;
+      if (deleted === contentHash || deleted === TAKEN_BACK) return;
     }
     const row: TextRow =
       known !== null
@@ -473,6 +477,14 @@ export class Reader {
     if (isOther || isElsewhere || at >= place) move.changeChat(chat, { orderDiffersAt: place });
   }
 
+  /** Deleted texts are known when they come once more, but not for ever. */
+  async #forgetDeleted(move: Move): Promise<void> {
+    const before = this.#now() - CLIENT_PACE.deletedKnownSeconds;
+    for (const { key, order } of await this.#kept.list('notes', DELETED, { before })) {
+      move.put('notes', key, DELETED, order, null);
+    }
+  }
+
   /** Nothing of a dropped text comes any more. */
   forgetDropped(move: Move, message: Uuid): void {
     move.put('notes', keyOfDropped(message), 'dropped', 0, null);
@@ -486,13 +498,8 @@ export class Reader {
   async clear(move: Move, chat: Uuid, place: number, here: boolean): Promise<void> {
     const row = move.chat(chat);
     if (row === null) return;
-    const now = this.#now();
-    const { deletedKnownSeconds } = CLIENT_PACE;
-    for (const old of await this.#kept.list('notes', DELETED, {
-      before: now - deletedKnownSeconds,
-    })) {
-      move.put('notes', old.key, DELETED, old.order, null);
-    }
+    await this.#forgetDeleted(move);
+    const isOwn = ({ from }: TextRow): boolean => from.account === this.#core.device.account;
     let unread = 0;
     for (const { key, order, line } of await move.lines(chat)) {
       const isText = line.type === 'text';
@@ -500,9 +507,15 @@ export class Reader {
       const stands = Math.floor(line.place ?? order);
       if (stands <= place || (here && isText && line.place === null)) {
         move.put('texts', key, chat, order, null);
+        if (isText && isOwn(line) && line.state !== 'sending') {
+          move.changeChat(chat, { hasWritten: true });
+        }
         if (isText && line.contentHash !== null) {
           const name = keyOfDeleted(line.from.account, line.message);
           move.put('notes', name, DELETED, line.time, line.contentHash);
+        } else if (isText && isOwn(line) && (line.state !== 'sending' || line.stood != null)) {
+          // Its place was not read yet, or it was to go once more: it may still come from the server.
+          move.put('notes', keyOfDropped(line.message), 'dropped', 0, true);
         }
       } else if (isText && line.from.account !== this.#core.device.account) {
         unread += order > row.readPlace ? 1 : 0;
@@ -571,9 +584,11 @@ export class Reader {
   async remove(move: Move, chat: Uuid, message: Uuid, by: Uuid): Promise<void> {
     const { row: text } = await move.textOf(chat, by, message);
     if (text === null) {
-      // Taken away before this device had it: now its place is explained.
+      // Taken away before this device had it: now its place is explained, and should it come it is not shown.
       const key = keyOfMissing(chat, message);
       if ((await move.get('texts', key)) !== null) move.put('texts', key, chat, 0, null);
+      await this.#forgetDeleted(move);
+      move.put('notes', keyOfDeleted(by, message), DELETED, this.#now(), TAKEN_BACK);
       return;
     }
     if (text.removeToken !== null) {
@@ -585,8 +600,9 @@ export class Reader {
       files: [],
       state: 'removed',
       removeToken: null,
+      ...(by === this.#core.device.account ? { removedAt: text.removedAt ?? this.#now() } : {}),
     };
-    move.putText(gone, text.place ?? 0);
+    move.putText(gone, text.place ?? (await orderOf(move, text)));
     const last = move.chat(chat)?.last;
     if (last?.message === message && last.from === by) {
       move.changeChat(chat, { last: { ...last, content: null } });

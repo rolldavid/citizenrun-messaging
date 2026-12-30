@@ -1,0 +1,253 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { Uuid } from '../types.ts';
+import { World } from '../testing/world.ts';
+import type { Device } from '../testing/world.ts';
+import { chatsOf } from './chats.ts';
+import { ServerRefusal } from './http-post.ts';
+
+// The server loses a chat between two people and says nothing of it. What the other one reads afterwards
+// stands in the order it was written in, and nothing its author has taken back stays with them.
+
+const HOUR = 3_600;
+let world = new World();
+afterEach(() => {
+  expect(world.unforeseen).toEqual([]);
+  world = new World();
+});
+
+async function pair(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
+  const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+  const chat = await ann.engine.begin(ben.account);
+  await ann.write(chat, 'one');
+  await ben.engine.sync();
+  await ben.engine.accept(chat);
+  await ben.write(chat, 'two');
+  await world.pass(60);
+  // Nothing comes by itself from here on, but with a round.
+  world.office.hasFrames = false;
+  return { ann, ben, chat };
+}
+const rounds = async (...all: Device[]): Promise<void> => {
+  for (const one of all) {
+    await one.engine.sync();
+    await world.settled();
+  }
+};
+const hours = async (count: number, ...all: Device[]): Promise<void> => {
+  for (let hour = 0; hour < count; hour += 1) {
+    for (const one of all) await one.engine.look();
+    await world.pass(HOUR);
+  }
+};
+const lose = (): void => {
+  for (const [id, { kind }] of [...world.office.chats]) {
+    if (kind === 'dm') world.office.chats.delete(id);
+  }
+};
+const chatWith = async (who: Device, other: Device): Promise<Uuid> =>
+  who.engine.begin(other.account);
+/** What the author wrote and what the other one reads, each in its order. */
+const bothRead = async (author: Device, reader: Device): Promise<string[][]> => {
+  const wrote = (await read(author, reader)).filter((line) => line.startsWith('me: '));
+  const got = (await read(reader, author)).filter((line) => line.startsWith('other: '));
+  return [wrote.map((line) => line.slice(4)), got.map((line) => line.slice(7))];
+};
+/** Whatever warns is left out. */
+const read = async (who: Device, other: Device): Promise<string[]> =>
+  (await who.reads(await chatWith(who, other))).filter((line) => !line.startsWith('('));
+
+describe('texts that go once more after a chat was lost', () => {
+  it('come in the order they were written in', async () => {
+    const { ann, ben, chat } = await pair();
+    await ann.write(chat, 'Pay him 500.');
+    lose();
+    await ann.write(chat, 'No, stop.');
+    await ann.write(chat, 'Do not pay.');
+    await hours(2, ann, ben);
+    const said = ['one', 'Pay him 500.', 'No, stop.', 'Do not pay.'];
+    expect(await bothRead(ann, ben)).toEqual([said, said]);
+  });
+  it('come in that order although the page was opened anew in between', async () => {
+    const { ann, ben, chat } = await pair();
+    for (const body of ['first', 'second']) await ann.write(chat, body);
+    lose();
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'POST /protected-chats'
+        ? new ServerRefusal(500, 'internal', null)
+        : null;
+    await ann.write(chat, 'third');
+    await ann.restart();
+    world.office.fault = () => null;
+    await hours(3, ann, ben);
+    const said = ['one', 'first', 'second', 'third'];
+    expect(await bothRead(ann, ben)).toEqual([said, said]);
+  });
+  it('stand where they stood when the server had the chat after all', async () => {
+    const { ann, ben, chat } = await pair();
+    const kept = world.office.chats.get(chat);
+    await ann.write(chat, 'before');
+    await rounds(ben);
+    lose();
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'POST /protected-chats' ? 'unanswered' : null;
+    await ann.write(chat, 'after');
+    lose();
+    if (kept !== undefined) world.office.chats.set(chat, kept);
+    world.office.fault = () => null;
+    await hours(3, ann, ben);
+    expect((await read(ben, ann)).slice(2)).toEqual(['other: before', 'other: after']);
+    expect((await read(ann, ben)).slice(2)).toEqual(['me: before', 'me: after']);
+    const thread = await chatsOf(ann.engine).thread({ chat, before: null, limit: 30 });
+    const unsure = thread?.lines.filter((line) => line.type === 'text' && line.mayBeUnread);
+    expect(unsure).toEqual([]);
+  });
+  it('do not go to somebody this person has blocked', async () => {
+    const { ann, ben, chat } = await pair();
+    await ann.write(chat, 'I will testify');
+    await ann.engine.block(ben.account, true);
+    await world.settled();
+    lose();
+    world.office.blocks.clear();
+    await ben.write(chat, 'hello');
+    await hours(3, ann, ben);
+    expect(await read(ben, ann)).not.toContain('other: I will testify');
+  });
+  it('are the ones of before when the other one has blocked this person', async () => {
+    const { ann, ben, chat } = await pair();
+    await ann.write(chat, 'before');
+    await rounds(ben);
+    await ben.engine.block(ann.account, true);
+    await world.settled();
+    await ann.write(chat, 'after');
+    await hours(2, ann, ben);
+    expect((await read(ann, ben)).slice(2)).toEqual(['me: before', 'me: after ...']);
+    const thread = await chatsOf(ann.engine).thread({ chat, before: null, limit: 30 });
+    const before = thread?.lines.find(
+      (line) =>
+        line.type === 'text' && line.content?.t === 'text' && line.content.body === 'before',
+    );
+    expect(before).toMatchObject({ state: 'sent', mayBeUnread: false });
+  });
+});
+
+describe('a text its author took back', () => {
+  it('does not go once more when its chat was lost meanwhile', async () => {
+    const { ann, ben, chat } = await pair();
+    await ann.write(chat, 'three');
+    await rounds(ben);
+    const four = await ann.write(chat, 'four');
+    lose();
+    await ann.engine.remove(chat, four);
+    await world.settled();
+    await ben.write(chat, 'hello');
+    await hours(3, ann, ben);
+    expect(await read(ann, ben)).toContain('me: (removed)');
+    const seen = await read(ben, ann);
+    expect(seen).not.toContain('other: four');
+    expect(seen.filter((line) => line === 'other: three')).toHaveLength(1);
+  });
+  it.each([true, false])(
+    'is gone for the other one, though the word was lost with the chat: they write first %s',
+    async (isBen) => {
+      const { ann, ben, chat } = await pair();
+      const three = await ann.write(chat, 'three');
+      await rounds(ben);
+      await ann.engine.remove(chat, three);
+      await world.settled();
+      lose();
+      await (isBen ? ben : ann).write(chat, 'hello');
+      await hours(3, ann, ben);
+      expect(await read(ben, ann)).not.toContain('other: three');
+      expect(await read(ben, ann)).toContain('other: (removed)');
+    },
+  );
+  it('is gone under every id it was sent with', async () => {
+    const { ann, ben, chat } = await pair();
+    const pin = await ann.write(chat, 'my PIN is 1234');
+    await rounds(ben);
+    await world.pass(21 * HOUR);
+    lose();
+    await ben.write(chat, 'hello');
+    await hours(3, ann, ben);
+    await ann.engine.sendAgain(pin);
+    await hours(1, ann, ben);
+    const now = await chatWith(ann, ben);
+    expect((await read(ben, ann)).filter((line) => line.includes('PIN'))).toHaveLength(2);
+    const thread = await chatsOf(ann.engine).thread({ chat: now, before: null, limit: 30 });
+    const again = thread?.lines.findLast(
+      (line) =>
+        line.type === 'text' && line.content?.t === 'text' && line.content.body?.includes('PIN'),
+    );
+    if (again?.type !== 'text') throw new Error('It was sent again.');
+    await ann.engine.remove(now, again.message);
+    await hours(2, ann, ben);
+    expect((await read(ben, ann)).filter((line) => line.includes('PIN'))).toEqual([]);
+    expect((await read(ann, ben)).filter((line) => line.includes('PIN'))).toEqual([]);
+  });
+  it('is not shown when it comes after the word that took it back', async () => {
+    const { ann, ben, chat } = await pair();
+    const late = world.newMessage();
+    await ann.engine.send({
+      chat,
+      message: world.newMessage(),
+      content: { t: 'remove', message: late },
+    });
+    await world.settled();
+    await ann.engine.send({
+      chat,
+      message: late,
+      content: { t: 'text', body: 'too late', files: [] },
+    });
+    await hours(1, ann, ben);
+    expect(await read(ben, ann)).not.toContain('other: too late');
+  });
+  it('can be taken back while it waits to go once more', async () => {
+    const { ann, ben, chat } = await pair();
+    const three = await ann.write(chat, 'three');
+    await rounds(ben);
+    lose();
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'POST /protected-chats'
+        ? new ServerRefusal(500, 'internal', null)
+        : null;
+    await ann.write(chat, 'four');
+    await ann.engine.remove(await chatWith(ann, ben), three);
+    world.office.fault = () => null;
+    await hours(3, ann, ben);
+    const seen = await read(ben, ann);
+    expect(seen).not.toContain('other: three');
+    expect(seen).toContain('other: four');
+    expect(await read(ann, ben)).not.toContain('me: three');
+  });
+});
+
+describe('a conversation that was deleted', () => {
+  it('stays away when an own text had no place yet', async () => {
+    const { ann, ben, chat } = await pair();
+    await ben.write(chat, 'crossing');
+    world.office.fault = (route, device) =>
+      device === ann.id && route.includes('envelopes') ? 'lost' : null;
+    await ann.write(chat, 'my secret plan');
+    await world.pass(30);
+    await chatsOf(ann.engine).deleteChat({ chat });
+    await world.pass(60);
+    world.office.fault = () => null;
+    await hours(2, ann, ben);
+    expect(await read(ann, ben)).not.toContain('me: my secret plan');
+  });
+  it('is no request because of one answer of the server', async () => {
+    const { ann, ben, chat } = await pair();
+    await chatsOf(ann.engine).deleteChat({ chat });
+    await world.settled();
+    world.office.fault = (route, device) =>
+      device === ann.id && route.endsWith('/texts')
+        ? new ServerRefusal(409, 'request_not_accepted', null)
+        : null;
+    await ann.write(chat, 'three');
+    world.office.fault = () => null;
+    const [now] = await chatsOf(ann.engine).list(null);
+    expect(now?.isRequest).toBe(false);
+    await hours(3, ann, ben);
+    expect(await read(ben, ann)).toContain('other: three');
+  });
+});

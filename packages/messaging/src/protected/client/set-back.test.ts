@@ -258,8 +258,12 @@ describe('a text that goes once more by itself', () => {
   });
 
   it('does not go with another id when its day is over, and says that it may not have been read', async () => {
-    const { ann, ben, chat } = await unanswered();
-    // The chat that follows is begun, and no text comes through after it.
+    const { ann, ben, chat } = await pair();
+    await ann.write(chat, 'three');
+    await ann.write(chat, 'four');
+    await ben.engine.sync();
+    await lose(chat);
+    // The chat that follows is begun with the oldest of them, and no text comes through after it.
     let isShut = false;
     const { id } = ann;
     world.office.fault = (route, device) => {
@@ -272,12 +276,13 @@ describe('a text that goes once more by itself', () => {
     world.office.fault = () => null;
     await hours(4, ann, ben);
     expect(await times(ben, chat, 'other: three')).toBe(1);
+    expect(await times(ben, chat, 'other: four')).toBe(1);
     const thread = await chatsOf(ann.engine).thread({ chat, before: null, limit: 100 });
-    const three = (thread?.lines ?? []).filter(
-      (line) => line.type === 'text' && line.content?.t === 'text' && line.content.body === 'three',
+    const four = (thread?.lines ?? []).filter(
+      (line) => line.type === 'text' && line.content?.t === 'text' && line.content.body === 'four',
     );
-    expect(three).toHaveLength(1);
-    expect(three[0]).toMatchObject({ state: 'sent', mayBeUnread: true });
+    expect(four).toHaveLength(1);
+    expect(four[0]).toMatchObject({ state: 'sent', mayBeUnread: true });
   });
 });
 

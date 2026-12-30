@@ -143,6 +143,17 @@ export class Move {
     return [...lines.values()];
   }
 
+  /** What waits in a chat in its order, with what this move has written there. */
+  async waiting(chat: Uuid): Promise<OutgoingRow[]> {
+    const rows = new Map((await this.#kept.outgoing(chat)).map((row) => [row.message, row]));
+    for (const { table, key, group, value } of this.changes.values()) {
+      if (table !== 'outgoing') continue;
+      if (value === null || group !== chat) rows.delete(key);
+      else rows.set(key, value as OutgoingRow);
+    }
+    return [...rows.values()].sort((one, two) => one.number - two.number);
+  }
+
   /** An own text: its id was made here. */
   async ownText(message: Uuid): Promise<TextRow | null> {
     const row = (await this.get('texts', message)) as TextRow | null;
