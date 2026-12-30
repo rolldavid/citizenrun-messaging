@@ -66,6 +66,12 @@ export type ChatView = {
   other: Uuid | null;
   people: readonly Uuid[];
   state: ChatState;
+  /**
+   * "This chat could not be opened": the server fails on it, refuses it, or says of it what makes no sense.
+   * It is tried again by itself, more and more seldom, and holds up no other. What was read before stays.
+   * The person can decline, block or delete it as any other.
+   */
+  isNotOpened: boolean;
   waitsFor: readonly { reason: HeldReason; account: Uuid | null }[];
   /** This application cannot read what others send there. */
   isTooOld: boolean;
@@ -238,6 +244,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     other,
     people,
     ...standingOf(row),
+    isNotOpened: !row.isOver && row.trouble === null && kept.isNotOpened(chat),
     isTooOld: row.trouble === 'update',
     isRequest: asks,
     name,
@@ -252,11 +259,27 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
 /** Newest first. A chat somebody has begun and not written in is not among them, nor a deleted one. */
 export async function listView(kept: Kept): Promise<ChatView[]> {
   const rows = [...kept.chats.values()].filter(
-    ({ status, trouble, last, hasOutgoing, outside, isCleared, previous, notJoined }) =>
+    ({
+      chat,
+      status,
+      trouble,
+      last,
+      hasOutgoing,
+      outside,
+      isCleared,
+      isOver,
+      previous,
+      notJoined,
+    }) =>
       !isCleared &&
       (notJoined === null || status !== null || hasOutgoing) &&
       previous === null &&
-      (status !== null || outside !== null || trouble !== null || last !== null || hasOutgoing),
+      (status !== null ||
+        outside !== null ||
+        trouble !== null ||
+        last !== null ||
+        hasOutgoing ||
+        (kept.isNotOpened(chat) && !isOver)),
   );
   const chats = await Promise.all(rows.map((row) => chatView(kept, row)));
   return chats

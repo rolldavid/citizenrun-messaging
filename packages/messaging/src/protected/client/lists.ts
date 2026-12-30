@@ -114,8 +114,8 @@ export class Lists {
       const part = wanted.slice(at, at + peoplePerRequest);
       const doubtful: KnownList[] = [];
       const ask = (some: readonly KnownList[]) => this.#post.lists(some);
-      const { given: first, alone, left } = await inParts(part, ask);
-      if (first.length === 0 && part.length > 0) throw new ServerFault();
+      const { given: first, alone, left, refusal } = await inParts(part, ask);
+      if (first.length === 0 && part.length > 0) throw refusal ?? new ServerFault();
       // Whose list cannot be read is not written to for now. Nobody else has to wait for it.
       const broken = first.flatMap((answer) => answer.broken);
       if (alone.length + left.length + broken.length > 0) worst = held(worst);

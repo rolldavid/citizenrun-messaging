@@ -213,6 +213,8 @@ export type WaitReason =
   | 'paused'
   /** A person's device has handed in no keys to begin with. */
   | 'keys_missing'
+  /** So many keys of a person's devices were asked for today that the server gives no more. */
+  | 'keys_later'
   | 'request'
   | 'update'
   | 'stopped'

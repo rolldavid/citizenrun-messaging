@@ -18,7 +18,7 @@ import type {
 import { isCount, isFetched, isList, isPeople, isQueue, isRaw, nameIn } from './answers.ts';
 import { fromBase64Url, toBase64Url } from './bytes.ts';
 import { CLIENT_PACE } from './pace.ts';
-import { PAUSED, PostError, ServerFault } from './post.ts';
+import { PostError, SIGNED_OUT, ServerFault } from './post.ts';
 import type { Arrived, ChatNews, OutgoingText, PersonsLists, Post, PostErrorCode } from './post.ts';
 
 /** One request as the application sends it, with the session of the person. */
@@ -86,9 +86,9 @@ function errorOf(error: unknown, route: string): PostError {
     return new ServerFault(afterSeconds, route);
   }
   const known = CODES[code] ?? (status === 429 || status === 401 ? 'later' : 'refused');
-  const isPaused = code === 'protected_paused' || code === 'chat_protected';
-  const reason = isPaused ? PAUSED : known === 'refused' ? code : null;
-  return new PostError(known, reason, afterSeconds, route);
+  const isOut = status === 401 && known === 'later' && code !== 'proof_invalid';
+  const hasReason = known === 'refused' || known === 'later';
+  return new PostError(known, isOut ? SIGNED_OUT : hasReason ? code : null, afterSeconds, route);
 }
 
 /** Bytes of the server. What is no base64url is no answer. */
@@ -407,11 +407,15 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
           devices: devices.map(({ account, device }: DeviceRef) => ({ account, device })),
         },
       });
-      return packages.map((one): DevicePackage => ({
-        account: one.account,
-        device: one.device,
-        package: bytesOf(one.package),
-      }));
+      return rowsOf('POST /chat-packages', packages).map((one): DevicePackage => {
+        const account = nameIn(one, 'account');
+        const device = nameIn(one, 'device');
+        const bytes = isRaw(one) ? one['package'] : null;
+        if (account === null || device === null || typeof bytes !== 'string') {
+          throw new ServerFault(null, 'POST /chat-packages');
+        }
+        return { account, device, package: bytesOf(bytes) };
+      });
     },
 
     async ownDevices() {

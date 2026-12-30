@@ -83,7 +83,7 @@ export type PostErrorCode =
 export class PostError extends Error {
   override readonly name = 'PostError';
   readonly code: PostErrorCode;
-  /** With `refused`, the server's own code for the screen. With `later` it may be `PAUSED`. */
+  /** With `refused` the server's own code for the screen, and with `later` as well. */
   readonly reason: string | null;
   readonly afterSeconds: number | null;
   /** What was asked, without any id of it. */
@@ -108,8 +108,21 @@ export class ServerFault extends PostError {
     super('no_answer', null, afterSeconds, route);
   }
 }
-/** The reason of `later` while protected chats are closed. */
-export const PAUSED = 'paused';
+/** Protected chats are closed for now, or these two people write to each other in no other way. */
+export const PAUSES: readonly (string | null)[] = ['protected_paused', 'chat_protected'];
+/** The session is over, or not tied to this device. */
+export const SIGNED_OUT = 'signed_out';
+/**
+ * Whether an error stops everything: no connection, a session that is over, a device that is on no list,
+ * or protected chats closed for everybody. Every other one is about the chat that was asked for, and the
+ * others go on.
+ */
+export function stopsAll(error: PostError): boolean {
+  const { code, reason } = error;
+  if (error instanceof ServerFault || code === 'refused' || code === 'read_first') return false;
+  if (code !== 'later') return true;
+  return reason === 'protected_paused' || reason === 'proof_invalid' || reason === SIGNED_OUT;
+}
 
 /** A change or a start as it waits on this device and is posted, the same each time. */
 export type OutgoingChange =

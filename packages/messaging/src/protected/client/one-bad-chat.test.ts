@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ProtectedRoutes, Uuid } from '../types.ts';
 import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
+import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 
 // Eve has written something, or is something, that the server cannot deal with: its answers about her
@@ -35,6 +36,28 @@ type Way = (route: string, answer: never, eve: { chat: Uuid; account: Uuid }) =>
 const fail = (): never => {
   throw new ServerRefusal(500, 'internal');
 };
+const refuse = (): never => {
+  throw new ServerRefusal(404, 'not_found');
+};
+const texts =
+  (say: () => unknown): Way =>
+  (route, answer, { chat }) =>
+    route === 'POST /chat-queues/envelopes' &&
+    (answer as Fetched).queues.some((one) => one.chat === chat)
+      ? say()
+      : answer;
+const devices =
+  (say: () => unknown): Way =>
+  (route, answer, { account }) =>
+    route === 'POST /chat-identities' &&
+    (answer as Lists).lists.some((one) => one.account === account)
+      ? say()
+      : answer;
+/** The answer to one request about her chat alone. */
+const about =
+  (path: string, say: () => unknown): Way =>
+  (route, answer, { chat }) =>
+    route === `GET /chat-queues/${chat}/${path}` ? say() : answer;
 const queue =
   (change: object): Way =>
   (route, answer, { chat }) => {
@@ -76,24 +99,18 @@ const WAYS: Record<string, Way> = {
   'an epoch of a text no chat can have': envelopes({ epoch: 2 ** 53 }),
   'bytes that are none': envelopes({ bytes: '***' }),
   'a time that is none': envelopes({ createdAt: 'yesterday' }),
-  'texts that fail': (route, answer, { chat }) =>
-    route === 'POST /chat-queues/envelopes' &&
-    (answer as Fetched).queues.some((one) => one.chat === chat)
-      ? fail()
-      : answer,
+  'texts that fail': texts(fail),
+  'texts that are refused': texts(refuse),
   'a list of devices that is none': lists({ entries: ['***'] }),
   'a list of devices longer than any may be': lists({ entries: Array(257).fill('AAAA') }),
-  'a list of devices that fails': (route, answer, { account }) =>
-    route === 'POST /chat-identities' &&
-    (answer as Lists).lists.some((one) => one.account === account)
-      ? fail()
-      : answer,
-  'people who fail': (route, answer, { chat }) =>
-    route === `GET /chat-queues/${chat}/people` ? fail() : answer,
-  'an invitation that fails': (route, answer, { chat }) =>
-    route === `GET /chat-queues/${chat}/invitation` ? fail() : answer,
-  'an invitation that is none': (route, answer, { chat }) =>
-    route === `GET /chat-queues/${chat}/invitation` ? { welcome: 7 } : answer,
+  'a list of devices that fails': devices(fail),
+  'a list of devices that is refused': devices(refuse),
+  'people who fail': about('people', fail),
+  'people who are refused': about('people', refuse),
+  'people who are none': about('people', () => ({ people: 7 })),
+  'an invitation that fails': about('invitation', fail),
+  'an invitation that is refused': about('invitation', refuse),
+  'an invitation that is none': about('invitation', () => ({ welcome: 7 })),
 };
 
 async function crowd(hasAccepted: boolean) {
@@ -168,7 +185,8 @@ describe('one bad chat among twenty good ones', () => {
       // Once the server is well, Eve's texts are there too.
       world.office.hasFrames = true;
       isBad = false;
-      await world.pass(3 * 3_600);
+      // A stranger's chat is tried a few times a day.
+      await world.pass(hasAccepted ? 3 * 3_600 : 9 * 3_600);
       await ann.engine.sync();
       await world.pass(60);
       expect((await ann.reads(chat)).at(hasAccepted ? -2 : -1)).toBe('other: here I am');
@@ -254,5 +272,212 @@ describe('a list of chats with a row that names no chat', () => {
     await ann.write(first.chat, 'still here');
     await world.pass(3_600);
     expect((await first.who.reads(first.chat)).at(-1)).toBe('other: still here');
+  });
+});
+
+describe('what the person sees of a chat that cannot be opened', () => {
+  const BROKEN = ['people who fail', 'people who are none', 'people who are refused'];
+
+  async function stranger(name: string) {
+    const ann = await world.device('ann');
+    const ben = await world.device('ben');
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'hello');
+    await ben.engine.sync();
+    await ben.engine.accept(chat);
+    const eve = await world.device('eve');
+    const hers = await eve.engine.begin(ann.account);
+    eves = { chat: hers, account: eve.account };
+    way = WAYS[name] ?? null;
+    isBad = true;
+    await eve.write(hers, 'here I am');
+    await world.pass(600);
+    return { ann, ben, eve, chat, hers };
+  }
+
+  it.each(BROKEN)('says so there and nowhere else: %s', async (name) => {
+    const { ann, ben, chat, hers } = await stranger(name);
+    const chats = chatsOf(ann.engine);
+    const list = await chats.list(null);
+    expect(list.find((one) => one.chat === hers)).toMatchObject({
+      isNotOpened: true,
+      isRequest: true,
+      other: world.account('eve'),
+    });
+    expect(list.find((one) => one.chat === chat)).toMatchObject({ isNotOpened: false });
+    expect(ann.engine.state).toBe('ready');
+    await ann.restart();
+    await ben.write(chat, 'still there');
+    expect(ann.engine.state).toBe('ready');
+    expect((await chatsOf(ann.engine).list(null)).find((one) => one.chat === hers)).toMatchObject({
+      isNotOpened: true,
+    });
+  });
+
+  it.each(['deleted', 'blocked'])('goes when it is %s', async (how) => {
+    const { ann, hers } = await stranger('people who fail');
+    if (how === 'deleted') await ann.engine.deleteChat(hers);
+    else await ann.engine.block(world.account('eve'), true);
+    await world.pass(60);
+    const isListed = async (): Promise<boolean> =>
+      (await chatsOf(ann.engine).list(null)).some((one) => one.chat === hers);
+    expect(await isListed()).toBe(false);
+    if (how === 'deleted') expect(world.office.chats.get(hers)?.declinedAt).not.toBeNull();
+    await ann.restart();
+    expect(await isListed()).toBe(false);
+  });
+
+  it('is a chat as any other once the server is well', async () => {
+    const { ann, hers } = await stranger('people who fail');
+    isBad = false;
+    await world.pass(9 * 3_600);
+    const list = await chatsOf(ann.engine).list(null);
+    expect(list.find((one) => one.chat === hers)).toMatchObject({
+      isNotOpened: false,
+      isRequest: true,
+      last: { content: { body: 'here I am' } },
+    });
+  });
+
+  it.each(BROKEN)('is asked for a few times a day, whatever happens: %s', async (name) => {
+    const { ann, eve, hers } = await stranger(name);
+    world.office.asked();
+    // She writes on, and the application is opened again and again.
+    for (let at = 0; at < 24; at += 1) {
+      await eve.write(hers, 'and again');
+      await ann.restart();
+      await world.pass(3_600);
+    }
+    // Every other chat is one this device is in: only hers is asked about like this.
+    const about = world.office.asked(ann.account).filter((route) => route.endsWith('/people'));
+    expect(about.length).toBeLessThan(8);
+    expect(about.length).toBeGreaterThan(1);
+  });
+});
+
+describe('a new chat of this person that the server fails on', () => {
+  type Say = [string, () => unknown];
+  const SAYS: Say[] = [
+    ['fails', fail],
+    ['is refused', refuse],
+    ['makes no sense', () => ({ packages: 7, chat: 7 })],
+  ];
+  it.each(
+    ['POST /chat-packages', 'POST /protected-chats'].flatMap((route) =>
+      SAYS.map(([how, say]) => [route, how, say] as const),
+    ),
+  )('holds up nobody else: %s %s', async (at, _how, say) => {
+    const { ann, others } = await crowd(true);
+    const zoe = await world.device('zoe');
+    const chat = await ann.engine.begin(zoe.account);
+    eves = { chat, account: zoe.account };
+    way = (route, answer) => (route === at ? say() : answer);
+    isBad = true;
+    await ann.write(chat, 'to Zoe');
+    world.office.hasFrames = false;
+    for (const one of others) {
+      await one.who.write(one.chat, 'to Ann');
+      await ann.write(one.chat, 'from Ann');
+    }
+    await ann.engine.sync();
+    await world.pass(60);
+    for (const one of others) {
+      await one.who.engine.sync();
+      expect(await ann.reads(one.chat)).toContain('other: to Ann');
+      expect(await one.who.reads(one.chat)).toContain('other: from Ann');
+    }
+    expect(ann.engine.state).toBe('ready');
+  });
+});
+
+describe('the own group', () => {
+  it.each(['texts', 'changes', 'reading'])('holds up nobody when it fails: %s', async (what) => {
+    const { ann, others } = await crowd(true);
+    const own = [...ann.engine.kept.chats.values()].find(({ kind }) => kind === 'own')?.chat ?? '';
+    expect(own).not.toBe('');
+    eves = { chat: own, account: '' };
+    way = (route, answer, { chat }) =>
+      route === `POST /chat-queues/${chat}/${what}`
+        ? fail()
+        : texts(fail)(route, answer, { chat, account: '' });
+    isBad = true;
+    world.office.hasFrames = false;
+    // Each of them has something to tell the own devices.
+    for (const one of others) {
+      await one.who.write(one.chat, 'to Ann');
+      await ann.write(one.chat, 'from Ann');
+    }
+    await ann.engine.deleteChat(others[0]?.chat ?? '');
+    await ann.engine.sync();
+    await world.pass(60);
+    for (const one of others.slice(1)) {
+      await one.who.engine.sync();
+      expect(await ann.reads(one.chat)).toContain('other: to Ann');
+      expect(await one.who.reads(one.chat)).toContain('other: from Ann');
+    }
+    expect(ann.engine.state).toBe('ready');
+  });
+});
+
+describe('the keys of one person', () => {
+  const requests = (ann: Device): number =>
+    world.office.asked(ann.account).filter((route) => route.includes('/chat-packages')).length;
+
+  it('are asked for three times a day at most, also after the application was opened again', async () => {
+    const ann = await world.device('ann');
+    const ben = await world.device('ben');
+    world.office.packages.set(ben.id, []);
+    const chat = await ann.engine.begin(ben.account);
+    world.office.asked();
+    await ann.write(chat, 'hello');
+    let sum = requests(ann);
+    for (let at = 0; at < 46; at += 1) {
+      await ann.restart();
+      await world.pass(1_800);
+      sum += requests(ann);
+    }
+    expect(sum).toBe(3);
+    expect((await ann.engine.kept.outgoing(chat))[0]).toMatchObject({
+      state: 'waiting',
+      waitsFor: { reason: 'keys_later', account: ben.account },
+    });
+    // The press of the person is one more question, and one only.
+    const [text] = await ann.engine.kept.outgoing(chat);
+    await ann.engine.sendAgain(text?.message ?? '');
+    await world.pass(600);
+    expect(requests(ann)).toBe(1);
+  });
+
+  it('are asked for again later that day, and the text goes by itself', async () => {
+    const ann = await world.device('ann');
+    const ben = await world.device('ben');
+    const left = world.office.packages.get(ben.id) ?? [];
+    world.office.packages.set(ben.id, []);
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'hello');
+    await world.pass(6 * 3_600);
+    world.office.packages.set(ben.id, left);
+    await world.pass(7 * 3_600);
+    await ben.engine.sync();
+    expect(await ben.reads(chat)).toEqual(['other: hello']);
+  });
+
+  it('wait, and are never "not sent", when the server gives no more of them', async () => {
+    const ann = await world.device('ann');
+    const ben = await world.device('ben');
+    world.office.fault = (route) =>
+      route.includes('/chat-packages') ? new ServerRefusal(429, 'rate_limited', 7_200) : null;
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'hello');
+    await world.pass(3_600);
+    expect((await ann.engine.kept.outgoing(chat))[0]).toMatchObject({
+      state: 'waiting',
+      waitsFor: { reason: 'keys_later', account: ben.account },
+    });
+    expect(ann.engine.state).toBe('ready');
+    world.office.fault = () => null;
+    await world.pass(2 * 3_600);
+    await ben.engine.sync();
+    expect(await ben.reads(chat)).toEqual(['other: hello']);
   });
 });

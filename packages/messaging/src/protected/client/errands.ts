@@ -1,6 +1,6 @@
 import type { Uuid } from '../types.ts';
 import type { Kept, Move } from './kept.ts';
-import { PostError, ServerFault } from './post.ts';
+import { PostError, stopsAll } from './post.ts';
 import type { Post } from './post.ts';
 import type { Rests } from './rests.ts';
 
@@ -57,8 +57,9 @@ export class Errands {
         this.#rests.went('errand', about);
       } catch (error) {
         if (!(error instanceof PostError)) throw error;
-        if (error instanceof ServerFault) {
-          this.#rests.failed('errand', about);
+        if (error.code !== 'refused' && !stopsAll(error)) {
+          if (error.code === 'later') this.#rests.putOff('errand', about, error.afterSeconds);
+          else this.#rests.failed('errand', about);
           continue;
         }
         // What the server refuses it refuses the next time as well.

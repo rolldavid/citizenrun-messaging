@@ -158,6 +158,8 @@ export class Kept {
   readonly #owed = new Map<string, StateWrite>();
   #turn: Promise<unknown> = Promise.resolve();
   onStored: (chats: readonly Uuid[]) => void = () => undefined;
+  /** The server fails on this chat again and again, or what it says of it makes no sense. */
+  isNotOpened: (chat: Uuid) => boolean = () => false;
   /** Opens another core, from what is stored. */
   onBroken: () => Promise<void> = () => Promise.resolve();
   #brokenInARow = 0;

@@ -155,10 +155,10 @@ describe('two people and the rules of the server', () => {
     const { world, ann, ben, chat } = await pair();
     await world.office.setOpen('protected_send_open', false);
     await ann.write(chat, 'one');
-    expect((await ann.engine.kept.outgoing(chat))[0]).toMatchObject({
-      waitsFor: { reason: 'later' },
-    });
+    const [row] = await ann.engine.kept.outgoing(chat);
+    // The switch is for the whole server: it is on again before anything can fail here.
     await world.office.setOpen('protected_send_open', true);
+    expect(row).toMatchObject({ waitsFor: { reason: 'paused' } });
     await world.pass(600);
     expect(await ben.reads(chat)).toEqual(['other: first', 'other: one']);
   });
@@ -340,6 +340,9 @@ describe('"Start fresh", after every device of somebody is lost', () => {
     await chats.startFresh(null);
     await ann.write(chat, 'are you back');
     await world.pass(60);
+    // This device knows nobody yet, and the server's word that it was a chat before is not enough.
+    expect(await chats.list(null)).toMatchObject([{ chat, isRequest: true }]);
+    await chats.accept({ chat });
     await again.write(chat, 'I am');
     await world.pass(60);
     expect(await ann.reads(chat)).toEqual([
