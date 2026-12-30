@@ -555,7 +555,8 @@ describe('a second device of the same person', () => {
     expect(await wordsOf(web, chat)).toEqual(words);
     expect(await wordsOf(ann, chat)).toEqual(['first', ...words]);
     expect(await wordsOf(ben, chat)).toEqual(['first', ...words]);
-    expect(world.office.refused).toEqual([]);
+    // Whoever wrote before it had read the new list was told so, and nothing else was refused.
+    for (const refused of world.office.refused) expect(refused).toMatch(/ list_changed$/);
   });
 
   it('lets in a third one, and all know each other by name', async () => {
@@ -607,8 +608,12 @@ describe('a second device of the same person', () => {
     await web.open();
     await web.engine.sync();
     await world.settled();
-    expect(await stateOf(web)).toMatchObject({ state: 'linking' });
+    // No list takes a device twice: it needs new keys, and comes as another one.
+    expect(await stateOf(web)).toMatchObject({ state: 'removed' });
     await chatsOf(ann.engine).removeDevice({ device: web.id });
+    await web.engine.erase();
+    await web.open();
+    await web.engine.sync();
     await world.pass(60);
     await scan(ann, web);
     await world.pass(60);

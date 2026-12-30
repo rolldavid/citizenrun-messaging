@@ -68,7 +68,11 @@ export class DeviceSetup {
     const isFresh = (await this.#kept.get('notes', 'fresh')) !== null;
     if (begun.state === 'linking' && !isFresh) {
       this.hasOthers = entries.length > 0;
-      if (!(await this.#finishLink())) return false;
+      const isLate = (await this.#kept.get('notes', 'late')) !== null;
+      if (isLate || !(await this.#finishLink(isTied))) {
+        if ((await this.#kept.get('notes', 'late')) !== null) this.state = 'removed';
+        return false;
+      }
       this.state = 'waiting';
     } else if (begun.state === 'new' || begun.state === 'linking') {
       const isFirst = await this.#first(entries);
@@ -134,12 +138,12 @@ export class DeviceSetup {
   }
 
   /** Whether the code of this device was answered, and the answer is one to it. */
-  async #finishLink(): Promise<boolean> {
+  async #finishLink(isListed: boolean): Promise<boolean> {
     const request = (await this.#kept.get('notes', 'code')) as Uuid | null;
     if (request === null) return false;
     const found = await this.#post.pairing(request);
     if (found === null) {
-      await this.#endCode();
+      await this.#endCode(isListed);
       return false;
     }
     const { entries, answer, place } = found;
@@ -173,16 +177,21 @@ export class DeviceSetup {
       if (!(error instanceof ProtectedError)) throw error;
       // Whoever answered did not see this code, or the server changed something. Another code is needed.
       this.hasCodeFailed = true;
-      await this.#endCode();
+      await this.#endCode(isListed);
       return false;
     }
     this.codeUntil = null;
     return true;
   }
-  async #endCode(): Promise<void> {
+  /**
+   * `isListed`: somebody let this device in, and the answer was not taken in time. No list takes a device
+   * twice, so it needs new keys: from here on it counts as removed.
+   */
+  async #endCode(isListed: boolean): Promise<void> {
     this.codeUntil = null;
     await this.#kept.move((move) => {
       move.put('notes', 'code', '', 0, null);
+      if (isListed) move.put('notes', 'late', '', 0, true);
       return Promise.resolve();
     });
   }
