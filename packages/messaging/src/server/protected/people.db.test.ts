@@ -27,7 +27,9 @@ const reads = (one: Phone, chat: string, message: string) =>
     noteRead(tx, { queueId: chat, accountId: one.account, message, now: NOW }),
   );
 const clears = (one: Phone, chat: string, place: number) =>
-  db().transaction((tx) => clearChat(tx, { queueId: chat, accountId: one.account, place }));
+  db().transaction((tx) =>
+    clearChat(tx, { queueId: chat, accountId: one.account, place, now: NOW }),
+  );
 const toldAbout = async (chat: string, kind: string) =>
   (await toldOf(db(), chat)).filter((note) => 't' in note && (note.t as string) === kind);
 const setStatus = (conversationId: string, status: string) =>
@@ -147,8 +149,15 @@ describe('a chat that somebody deleted', () => {
   });
 
   it('declines a request that waits for this person, and says nothing to who asked', async () => {
-    const { ann, ben, chat } = await two(db(), 'request');
+    const { ann, ben, chat, conversationId } = await two(db(), 'request');
     expect(await clears(ben, chat, 1)).toEqual(DONE);
+    // At the time of who asks, which may be another than that of the database.
+    const [row] = await db().execute<{ isThen: boolean }>(
+      sql`select declined_at = ${NOW.toISOString()}::timestamptz as "isThen" from conversations
+          where id = ${conversationId}::uuid`,
+      'objects',
+    );
+    expect(row).toEqual({ isThen: true });
     expect(await chatOf(ben, chat)).toBeNull();
     expect(await chatOf(ann, chat)).toMatchObject({ isCleared: false, isRequest: false });
   });
