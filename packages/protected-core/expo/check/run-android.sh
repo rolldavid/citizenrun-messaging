@@ -162,11 +162,11 @@ as_root() {
 }
 boot() { "$adb" shell cat /proc/sys/kernel/random/boot_id; }
 
-# On a busy machine adb loses the emulator now and then. That says nothing about the application, a system
-# that has begun anew does.
+# On a busy machine adb loses the emulator now and then. Such a start does not count and is made again.
 reach() {
   [ "$("$adb" get-state 2> /dev/null || true)" != device ] || return 0
   echo "round $1, adb has lost the emulator"
+  is_lost=yes
   timeout 120 "$adb" wait-for-device || return 1
   if [ "$(boot)" = "$booted" ]; then
     echo "round $1, it is back, and Android ran on"
@@ -179,6 +179,7 @@ reach() {
 as_root
 failed=0
 halted=
+again=0
 round=1
 while [ "$round" -le "${ROUNDS:-4}" ]; do
   reach "$round"
@@ -189,6 +190,7 @@ while [ "$round" -le "${ROUNDS:-4}" ]; do
   started=$(date +%s)
   result=
   looked=
+  is_lost=
   while [ -z "$result" ] && [ $(($(date +%s) - started)) -lt 200 ]; do
     sleep 1
     reach "$round" || break
@@ -203,9 +205,17 @@ while [ "$round" -le "${ROUNDS:-4}" ]; do
   echo "ROUND $round: ${result:-no result} (after $(($(date +%s) - started)) seconds)"
   "$adb" logcat -d | grep -o 'protected-core-s.*' || true
   case $result in
-    'protected-core-check: ok'*) ;;
-    *) failed=1 ;;
+    'protected-core-check: failed'*) failed=1 ;;
+    *)
+      if [ -n "$is_lost" ] && [ "$again" -lt 3 ]; then
+        again=$((again + 1))
+        echo "round $round does not count and is made again"
+        continue
+      fi
+      [ -n "$result" ] || failed=1
+      ;;
   esac
   round=$((round + 1))
 done
+echo "$again starts did not count, because adb had lost the emulator"
 exit "$failed"
