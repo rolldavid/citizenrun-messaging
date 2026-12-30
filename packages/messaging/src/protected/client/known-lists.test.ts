@@ -80,15 +80,23 @@ describe('what a device knows of a list', () => {
     }
   });
 
-  it('takes a new identity with its line, and never one of before', async () => {
-    const { ada, one, two, false1, false2 } = await told();
+  it('takes back a former identity as a change, with everything that was known of it', async () => {
+    const { ada, one, two, other, false1, false2 } = await told();
+    const known = await ada.lists.contact(BEN, now);
     const seen = await learn(ada, BEN, [false1]);
     expect(seen.identityChangedAt).toBe(now);
     expect(seen.compared?.stillTrue).toBe(false);
+    // Not together with one that nobody has heard of.
     await expect(learn(ada, BEN, [false2, one, two])).rejects.toMatchObject(refused('list_older'));
-    const after = await learn(ada, BEN, [one, two]);
-    expect(after.list?.identity).toBe(seen.list?.identity);
+    // Cut off by the server, whole on this device.
+    const after = await learn(ada, BEN, [one], now + 60);
+    expect(after).toMatchObject({ list: known.list, identityChangedAt: now + 60 });
     expect(after.compared?.stillTrue).toBe(false);
+    // Two lists of it: from then on it stays away.
+    expect((await learn(ada, BEN, [one, other])).state).toBe('fraud');
+    await learn(ada, BEN, [false2]);
+    await expect(learn(ada, BEN, [one, two])).rejects.toMatchObject(refused('list_older'));
+    expect((await ada.lists.contact(BEN, now)).list?.identity).not.toBe(known.list?.identity);
   });
 
   it('holds for the own list as well', async () => {
@@ -103,17 +111,32 @@ describe('what a device knows of a list', () => {
     expect((await learn(ben, BEN, [one])).state).toBe('fraud');
   });
 
+  it('lets nothing new be built on an own list there are two of', async () => {
+    const { core: ben, entry: one } = await first(BEN);
+    const other = (await ben.lists.replace(now)).entry;
+    await ben.lists.accepted((await ben.recovery.create(passkey(1), now)).entry);
+    expect((await learn(ben, BEN, [one, other])).state).toBe('fraud');
+    expect((await ben.begin(now)).state).toBe('active');
+    const code = await (await device(BEN)).link.show(now);
+    for (const refusal of [
+      ben.recovery.create(passkey(2), now),
+      ben.link.read(code.text, code.offer, now),
+    ]) {
+      await expect(refusal).rejects.toMatchObject(refused('own_list_fraud'));
+    }
+  });
+
   it('gets no entry from days ahead, and accuses nobody of one', async () => {
     const { core: ada } = await first(ADA);
     const { core: ben, entry: one } = await first(BEN);
     await learn(ada, BEN, [one]);
     const known = await ada.lists.contact(BEN, now);
     const late = (await ben.lists.replace(now + 5 * DAY)).entry;
-    for (const at of [now, now + 4 * DAY - 1]) {
+    for (const at of [now, now + 3 * DAY - 1]) {
       await expect(learn(ada, BEN, [one, late], at)).rejects.toMatchObject(refused('list_ahead'));
     }
     expect(await ada.lists.contact(BEN, now)).toEqual(known);
-    const seen = await learn(ada, BEN, [one, late], now + 4 * DAY);
+    const seen = await learn(ada, BEN, [one, late], now + 3 * DAY);
     expect(seen).toMatchObject({ state: 'known', identityChangedAt: null });
     expect(seen.list?.number).toBe(2);
     expect((await learn(ada, BEN, [one, late])).list?.number).toBe(2);
@@ -216,7 +239,9 @@ describe('two devices of one person', () => {
     const line = { a: 'removed', chat: OWN, message: OWN } as const;
     const { bytes } = await fresh.recovery.add([line], 1, now);
     const back = await device(ADA);
-    await back.recovery.restore(passkey(2), { entries, sealed: second.sealed }, now);
+    const cut = { entries: entries.slice(0, -1), sealed: second.sealed, newest: bytes };
+    await expect(back.recovery.restore(passkey(2), cut, now)).rejects.toThrow();
+    await back.recovery.restore(passkey(2), { entries, sealed: second.sealed, newest: bytes }, now);
     expect((await back.recovery.read(bytes)).lines).toEqual([line]);
   });
 });

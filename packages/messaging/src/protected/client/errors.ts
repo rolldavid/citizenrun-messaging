@@ -45,6 +45,7 @@ const STEPS: Record<ProtectedErrorCode, Step> = {
   list_fraud: 'stop',
   list_full: 'learn',
   list_ahead: 'wait',
+  own_list_fraud: 'stop',
   log_split: 'stop',
   unknown_chat: 'reload',
   chat_not_open: 'reload',

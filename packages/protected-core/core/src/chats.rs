@@ -477,6 +477,18 @@ impl Chat {
         self.group.as_ref().ok_or(Error::NotAMember)
     }
 
+    /// When this device is to renew its keys here. A time further away than one whole interval was set by
+    /// a clock that stood ahead: it is due.
+    fn renew_at(&self, now: u64) -> u64 {
+        let at = self.meta.renew_at;
+        let devices = || self.group.as_ref().map_or(0, |g| g.members().count());
+        if at > now + RENEW_AFTER && at > now + Core::renew_every(devices()) {
+            now
+        } else {
+            at
+        }
+    }
+
     fn members(&self) -> Result<Vec<(LeafNodeIndex, Leaf)>> {
         match &self.group {
             Some(group) => leaves(group.members()),
@@ -795,11 +807,11 @@ impl Core {
         Ok(out)
     }
 
-    pub fn brief(&self, id: &Id, _now: u64) -> Result<ChatBrief> {
-        Ok(self.brief_and_needed(id)?.0)
+    pub fn brief(&self, id: &Id, now: u64) -> Result<ChatBrief> {
+        Ok(self.brief_and_needed(id, now)?.0)
     }
 
-    fn brief_and_needed(&self, id: &Id) -> Result<(ChatBrief, Option<NeededChange>)> {
+    fn brief_and_needed(&self, id: &Id, now: u64) -> Result<(ChatBrief, Option<NeededChange>)> {
         let chat = self.chat(id)?;
         let needed = if chat.group.is_some() {
             self.needed(chat)?
@@ -820,13 +832,13 @@ impl Core {
             place: chat.meta.place,
             waits_for,
             is_change_needed: needed.is_some(),
-            renew_at: chat.meta.renew_at,
+            renew_at: chat.renew_at(now),
         };
         Ok((brief, needed))
     }
 
-    pub fn chat_status(&self, id: &Id, _now: u64) -> Result<ChatStatus> {
-        let (brief, needed) = self.brief_and_needed(id)?;
+    pub fn chat_status(&self, id: &Id, now: u64) -> Result<ChatStatus> {
+        let (brief, needed) = self.brief_and_needed(id, now)?;
         let chat = self.chat(id)?;
         let class = |name: &Name| Some(self.known.list(&name.account)?.device(&name.device)?.class);
         let devices: Vec<MemberView> = chat

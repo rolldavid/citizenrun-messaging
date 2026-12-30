@@ -369,6 +369,7 @@ impl Core {
                     &of.secret,
                     entries,
                     &sealed.0,
+                    of.newest.as_ref().map(|newest| &newest.0[..]),
                     of.gone.map(|g| g.0),
                     now,
                 )?;
@@ -421,6 +422,7 @@ struct WithPasskey {
     sealed: Option<Raw>,
     #[serde(default)]
     entries: Vec<Raw>,
+    newest: Option<Raw>,
     gone: Option<Uid>,
     now: Option<u64>,
 }

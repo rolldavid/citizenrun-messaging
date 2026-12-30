@@ -191,6 +191,8 @@ type Piece = {
   /** Which passkey opens it. */
   key: string;
   account: Uuid;
+  /** Up to which entry the own list of its writer went. */
+  list: { number: number; hash: string };
   number: number;
   lines: ArchiveLine[];
 };
@@ -227,20 +229,34 @@ type StoredChat = {
 };
 /** A list of one identity, and whether two true entries were seen under one number of it. */
 type Book = { entries: Entry[]; fraud: boolean };
+/** `isOut`: it never comes back. Two true lists of it were seen, or this device ended it itself. */
+type Former = Book & { isOut: boolean };
 type StoredContact = Book & {
-  /** Lists of the identities before, the oldest first. None of them ever comes back. */
-  former: Book[];
+  /** Lists of the identities before, the oldest first. */
+  former: Former[];
   changedAt: number | null;
   firstSeen: number;
-  compared: { at: number; identity: string; own: string } | null;
+  /** `isOver`: this person had another identity since. `turns`: how many the own account had by then. */
+  compared: { at: number; identity: string; own: string; isOver: boolean; turns: number } | null;
 };
+/** Former identities whose list is held against whatever comes, and how many are remembered at all. */
+const [WHOLE_LISTS, IDENTITIES] = [5, 1_005];
+const DAY = 86_400;
 const identityOf = (book: Book | undefined): string | null => book?.entries[0]?.identity ?? null;
 type StoredDevice = {
   device: Uuid;
   state: DeviceState;
   entries: Entry[];
   fraud: boolean;
-  former: Book[];
+  former: Former[];
+  /** How often the own identity has changed. */
+  turns: number;
+  /** What this device was before the server gave its account another identity. */
+  was: DeviceState | null;
+  /** When the server gave the account another identity, or its own one back. */
+  changedAt: number | null;
+  /** People whose record could not be read, until their list is learned again. */
+  lost: Uuid[];
   /** What this one is called once its fresh start is accepted. */
   next: Uuid | null;
   packages: number;
@@ -408,6 +424,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     fraud: false,
     next: null,
     former: [],
+    turns: 0,
+    was: null,
+    changedAt: null,
+    lost: [],
     packages: 0,
     log: [],
     unsettled: [],
@@ -430,6 +450,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       return refuse('state_damaged');
     }
   };
+  const lost: string[] = [];
   for (const record of input.records) {
     if (record.key === 'device') {
       own = read(record) as StoredDevice;
@@ -437,9 +458,17 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     } else if (record.key === 'recovery') {
       recovery = read(record) as StoredRecovery;
     } else if (record.key.startsWith('contact/')) {
-      contacts.set(record.key.slice(8), read(record) as StoredContact);
+      // One person less, and not the whole device: this one is learned anew.
+      try {
+        const contact = read(record) as StoredContact;
+        devicesOf(contact.entries);
+        contacts.set(record.key.slice(8), contact);
+      } catch {
+        lost.push(record.key);
+      }
     }
   }
+  own.lost.push(...lost.map((key) => key.slice(8)));
 
   const ownRecord = (): StateWrite => keep('device', own);
   const chatRecord = (chat: Uuid): StateWrite => keep(`chat/${chat}/group`, chats.get(chat));
@@ -468,6 +497,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (own.state !== 'active') {
       refuse('device_not_active');
     }
+  };
+
+  /** Nothing is built on an own list there are two of. */
+  const mustBeOneList = (): void => {
+    if (own.fraud) refuse('own_list_fraud');
   };
 
   const sign = (action: ListAction, device: Uuid, kind: DeviceClass, now: number): Entry => {
@@ -508,7 +542,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         account: of,
         state: list === null ? 'none' : own.fraud ? 'fraud' : 'known',
         list,
-        identityChangedAt: null,
+        identityChangedAt: of === account ? own.changedAt : null,
         firstSeen: null,
         compared: null,
       };
@@ -532,6 +566,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               at: contact.compared.at,
               stillTrue:
                 !contact.fraud &&
+                !contact.compared.isOver &&
+                contact.compared.turns === own.turns &&
                 contact.compared.identity === identityOf(contact) &&
                 contact.compared.own === own.entries.at(-1)?.identity,
             },
@@ -698,7 +734,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       needed: change,
       absent: chat.absent.map(refOf),
       waitsForLead,
-      renewAt: chat.renewAt,
+      // Further away than one whole interval: it was set by a clock that stood ahead.
+      renewAt: chat.renewAt > now + renewEvery(chat.members.length) ? now : chat.renewAt,
       unchecked: chat.binding.kind === 'group' ? unlisted(chat, now) : [],
       hasWebDevice: chat.members.some((member) => member.deviceClass === 'web'),
     });
@@ -1156,7 +1193,13 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       const isOwn = learnt.account === account;
       if (isOwn && own.entries.length === 0) return refuse('device_not_active');
       const before = isOwn ? own : contacts.get(learnt.account);
-      const { book, former, news, isChanged } = told(before, entries, isNamed, learnt.now);
+      const { book, former, news, isChanged } = told(
+        before,
+        entries,
+        isNamed,
+        learnt.now,
+        isOwn ? 0 : WHOLE_LISTS,
+      );
       const newest = book.entries.at(-1);
       if (named !== null && newest !== undefined && !book.fraud) {
         const { identity, number, listHash } = named;
@@ -1177,18 +1220,30 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }
       }
       if (isOwn) {
+        if (isChanged) {
+          own.was ??= own.state;
+          own.state = own.was;
+          own.turns += 1;
+          own.changedAt = learnt.now;
+        }
         const writes = setOwn({ ...book, former });
-        if (isChanged) own.state = 'replaced';
+        const isMine = own.entries.some(({ device }) => device === own.device);
+        if (isChanged && !isMine) own.state = 'replaced';
+        else if (isChanged) own.was = null;
         writes.push(ownRecord());
         return { writes, contact: viewContact(account, learnt.now), news };
       }
       const known = contacts.get(learnt.account);
+      // What was known of a person is lost, so nobody can say that nothing has changed.
+      const isNew = isChanged || own.lost.includes(learnt.account);
+      own.lost = own.lost.filter((one) => one !== learnt.account);
+      const compared = known?.compared ?? null;
       contacts.set(learnt.account, {
         ...book,
         former,
-        changedAt: isChanged ? learnt.now : (known?.changedAt ?? null),
-        firstSeen: isChanged ? learnt.now : (known?.firstSeen ?? learnt.now),
-        compared: known?.compared ?? null,
+        changedAt: isNew ? learnt.now : (known?.changedAt ?? null),
+        firstSeen: isNew ? learnt.now : (known?.firstSeen ?? learnt.now),
+        compared: compared && { ...compared, isOver: compared.isOver || isNew },
       });
       return {
         writes: [ownRecord(), contactRecord(learnt.account)],
@@ -1198,73 +1253,96 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     });
 
   /**
-   * An answer about somebody's lists beside what is known of them. Nothing known is given up for what came
-   * in: an identity that was left never comes back, a list never gets shorter, and two entries under one
-   * number stay a proof. An answer that would undo any of it counts for nothing, but for a proof in it.
+   * An answer about somebody's lists beside what is known of them, on copies. Either all of it is taken or
+   * nothing, and then the device ends with the identity the answer ends with. Nothing known is given up
+   * for what came in: a list never gets shorter, and two entries under one number stay a proof.
    */
   const told = (
-    known: (Book & { former: Book[] }) | undefined,
+    known: (Book & { former: Former[] }) | undefined,
     entries: readonly Entry[],
     isNamed: (identity: string) => boolean,
     now: number,
-  ): { book: Book; former: Book[]; news: ListEntryView[]; isChanged: boolean } => {
-    const fresh = () => ({
-      book: known === undefined ? null : plain({ entries: known.entries, fraud: known.fraud }),
-      former: plain(known?.former ?? []),
-    });
-    let { book, former }: { book: Book | null; former: Book[] } = fresh();
-    let news: ListEntryView[] = [];
-    let isChanged = false;
-    let goesBack = false;
-    let proof: string | null = null;
-    const notAhead = (entry: Entry): void => {
-      if (entry.time > now + 86_400) refuse('list_ahead');
+    /** Of the former ones before these the end alone counts, so an answer has to bring all of it. */
+    wholeLists: number,
+  ): { book: Book; former: Former[]; news: ListEntryView[]; isChanged: boolean } => {
+    let current: Book | null = null;
+    if (known !== undefined && known.entries.length > 0) {
+      current = plain({ entries: known.entries, fraud: known.fraud });
+    }
+    const former = plain(known?.former ?? []);
+    const newest = entries.at(-1)?.identity;
+    if (newest === undefined) {
+      return { book: current ?? refuse('list_invalid'), former, news: [], isChanged: false };
+    }
+    /** Another entry stands under this number. Null: the list does not reach that far. */
+    const differs = (book: Book, entry: Entry): boolean | null => {
+      const same = book.entries.find(({ number }) => number === entry.number);
+      return same === undefined ? null : entryHash(same) !== entryHash(entry);
     };
-    for (const entry of entries) {
-      const isCurrent = book !== null && identityOf(book) === entry.identity;
-      const ofIt = isCurrent ? book : former.find((one) => identityOf(one) === entry.identity);
-      const same = ofIt?.entries.find(({ number }) => number === entry.number);
-      if (same !== undefined && entryHash(same) !== entryHash(entry)) {
-        proof = entry.identity;
-        break;
-      }
-      if (ofIt && (same !== undefined || !isCurrent)) {
-        goesBack ||= !isCurrent && (isChanged || same === undefined);
-        continue;
-      }
-      if (book !== null && isCurrent) {
-        book.entries.push(entry);
-        devicesOf(book.entries);
-      } else {
-        if (entry.action !== 'first') return refuse('list_invalid');
-        if (!isNamed(entry.identity)) return refuse('log_proof_invalid');
-        if (book !== null) {
-          former.push(book);
-          isChanged = true;
+    /** Up to entry `seen` no time is asked for. True: there are two entries under one number. */
+    const add = (book: Book, seen: number): boolean => {
+      for (const entry of entries.filter(({ identity }) => identity === newest)) {
+        const isOther = differs(book, entry);
+        if (isOther === true) {
+          book.fraud = true;
+          return true;
         }
-        book = { entries: [entry], fraud: false };
-        devicesOf(book.entries);
-        news = [];
+        if (isOther === null) {
+          book.entries.push(entry);
+          devicesOf(book.entries);
+          if (entry.number > seen && entry.time > now + 2 * DAY) refuse('list_ahead');
+        }
       }
-      notAhead(entry);
-      news.push(viewOf(entry));
+      return false;
+    };
+    const whole = (): Former[] => former.slice(Math.max(0, former.length - wholeLists));
+    const isOf = (identity: string) => (book: Book | null) =>
+      book !== null && identityOf(book) === identity;
+
+    // Of other identities than the one the answer is about, a proof alone is of use, and one that nobody
+    // has heard of has no place there.
+    let isDetour = false;
+    for (const entry of entries.filter(({ identity }) => identity !== newest)) {
+      const book = [...whole(), current].find(isOf(entry.identity));
+      if (book) book.fraud ||= differs(book, entry) === true;
+      else isDetour ||= !former.some(isOf(entry.identity));
     }
-    if (proof !== null) {
-      if (book === null || identityOf(book) !== proof) {
-        ({ book, former } = fresh());
-        news = [];
-        isChanged = false;
-      }
-      const ofIt = [book, ...former].find((one) => one !== null && identityOf(one) === proof);
-      (ofIt ?? refuse('list_invalid')).fraud = true;
-    } else if (goesBack) {
-      return refuse('list_older');
+    if (current !== null && isOf(newest)(current)) {
+      const before = current.entries.length;
+      if (!add(current, 0) && isDetour) return refuse('list_older');
+      const news = current.entries.slice(before).map(viewOf);
+      return { book: current, former, news, isChanged: false };
     }
-    return { book: book ?? refuse('list_invalid'), former, news, isChanged };
+
+    // From here on it is a change: to a new identity, or back to one of before, with all that was known.
+    const at = former.findIndex(isOf(newest));
+    const back = former[at];
+    if (isDetour) return refuse(back === undefined ? 'list_invalid' : 'list_older');
+    if (back !== undefined && (back.isOut || back.fraud)) return refuse('list_older');
+    const isWhole = back !== undefined && at >= former.length - wholeLists;
+    const first = entries.find(({ identity }) => identity === newest);
+    if (!isWhole && first?.action !== 'first') return refuse('list_invalid');
+    if (!isNamed(newest)) return refuse('log_proof_invalid');
+    const book: Book = { entries: isWhole ? back.entries : [], fraud: false };
+    if (add(book, back?.entries.length ?? 0) && back !== undefined) return refuse('list_fraud');
+    const end = back?.entries.at(-1);
+    if (end !== undefined) {
+      const shown = book.entries.find(({ number }) => number === end.number);
+      if (shown === undefined) return refuse('list_older');
+      if (entryHash(shown) !== entryHash(end)) return refuse('list_fraud');
+      former.splice(at, 1);
+    }
+    if (current !== null) former.push({ ...current, isOut: false });
+    return {
+      book,
+      former: former.slice(-IDENTITIES),
+      news: book.entries.map(viewOf),
+      isChanged: current !== null,
+    };
   };
 
   /** The own list has moved. What went by the one before goes with it. */
-  const setOwn = (next: Book & { former: Book[] }): StateWrite[] => {
+  const setOwn = (next: Book & { former: Former[] }): StateWrite[] => {
     const devices = devicesOf(next.entries);
     const isOn = (device: Uuid): boolean => devices.some((one) => one.device === device);
     const was = own.entries.length === 0 ? [] : devicesOf(own.entries);
@@ -1274,7 +1352,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       (was.some(({ device }) => device === recovery?.device) ||
         identityOf(own) !== identityOf(next));
     Object.assign(own, next);
-    if (!isOn(own.device)) own.state = 'removed';
+    if (!isOn(own.device) && own.state !== 'replaced') own.state = 'removed';
     for (const [request, { offer }] of requests) if (isOn(offer.device)) requests.delete(request);
     if (isGone) recovery = null;
     const isHeard = hearArchive();
@@ -1323,9 +1401,20 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const list = listFor(of, now) ?? refuse('unknown_chat');
     if (matches) {
       const { identity } = own.entries.at(-1) ?? refuse('device_not_active');
-      contact.compared = { at: now, identity: list.identity, own: identity };
+      const { turns } = own;
+      contact.compared = { at: now, identity: list.identity, own: identity, isOver: false, turns };
     }
     return { writes: matches ? [contactRecord(of)] : [], matches, contact: viewContact(of, now) };
+  };
+
+  /** A piece of this archive, written when the list had no entry that is not in this one. */
+  const pieceOf = (bytes: Uint8Array, key: string, entries: readonly Entry[]): Piece => {
+    const piece = fromBytes<Piece>(bytes, 'piece');
+    if (piece.key !== key || piece.account !== account) refuse('archive_damaged');
+    const { number, hash } = piece.list;
+    const entry = entries.find((one) => one.number === number);
+    if (entry === undefined || entryHash(entry) !== hash) refuse('list_older');
+    return piece;
   };
 
   const recoveryState = (now: number) => {
@@ -1349,7 +1438,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       call(() => {
         const isLinkOver = own.link !== null && isOver(own.link.offer, now);
         if (isLinkOver) own.link = null;
-        const writes = isKnown && !isLinkOver ? [] : [ownRecord()];
+        const writes: StateWrite[] = lost.splice(0).map((key) => ({ key, value: null }));
+        if (!isKnown || isLinkOver || writes.length > 0) writes.push(ownRecord());
         isKnown = true;
         return { writes, state: own.state, list: listOf(own.entries, now) };
       }),
@@ -1415,7 +1505,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           devicesOf(next);
           const former = [...own.former];
           if (isFirst && own.entries.length > 0) {
-            former.push({ entries: own.entries, fraud: own.fraud });
+            // Ended by this device itself, so it knows for certain that it is over.
+            former.push({ entries: own.entries, fraud: own.fraud, isOut: true });
+            own.turns += 1;
           }
           if (isNext) {
             own.device = entry.device;
@@ -1426,6 +1518,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             own.state = 'active';
             own.checked.account = null;
             own.link = null;
+            own.was = null;
+            own.changedAt = null;
           }
           if (entry.action === 'replace' && entry.by === own.device) {
             own.device = entry.device;
@@ -1457,6 +1551,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       read: (text, bytes, now) =>
         call(() => {
           mustBeActive();
+          mustBeOneList();
           const { request, hash, secret } = readCode(text);
           const offer = fromBytes<Offer>(bytes, 'offer');
           if (
@@ -1475,6 +1570,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       approve: (request, now) =>
         call(() => {
           mustBeActive();
+          mustBeOneList();
           const { offer: found, secret } = requests.get(request) ?? refuse('link_mismatch');
           if (found.expiresAt < now) {
             return refuse('link_expired');
@@ -1901,6 +1997,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       create: (secret, now) =>
         call(() => {
           mustBeActive();
+          mustBeOneList();
+          const listed = devicesOf(own.entries);
+          if (listed.some((one) => one.deviceClass === 'recovery')) refuse('list_invalid');
           recovery = {
             device: recoveryId(secretOf(secret)),
             key: secretOf(secret),
@@ -1931,10 +2030,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const listed = own.entries.length === 0 ? [] : devicesOf(own.entries);
           const kept = recovery ?? refuse('archive_damaged');
           if (!listed.some(({ device }) => device === kept.device)) refuse('archive_damaged');
+          const newest = own.entries.at(-1) ?? refuse('archive_damaged');
           const piece: Piece = {
             is: 'piece',
             key: kept.key,
             account,
+            list: { number: newest.number, hash: entryHash(newest) },
             number,
             lines: plain(lines) as ArchiveLine[],
           };
@@ -1951,6 +2052,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (sealed.key !== key || last?.device !== recoveryId(key)) {
             return refuse('archive_damaged');
           }
+          if (given.newest !== null) pieceOf(given.newest, key, entries);
           const isTaken = given.gone !== undefined;
           if (isFull(devicesOf(entries)) !== isTaken) {
             return refuse(isTaken ? 'list_invalid' : 'too_many_devices');
@@ -1967,11 +2069,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }),
       read: (bytes) =>
         call(() => {
-          const piece = fromBytes<Piece>(bytes, 'piece');
           const kept = recovery ?? refuse('archive_damaged');
-          if (piece.key !== kept.key || piece.account !== account || piece.number <= kept.read) {
-            return refuse('archive_damaged');
-          }
+          const piece = pieceOf(bytes, kept.key, own.entries);
+          if (piece.number <= kept.read) return refuse('archive_damaged');
           recovery = { ...kept, read: piece.number };
           return { writes: [keep('recovery', recovery)], lines: piece.lines };
         }),

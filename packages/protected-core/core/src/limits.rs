@@ -34,8 +34,11 @@ pub const FILE_PIECE: usize = 64 * KB;
 pub const FILES_AT_ONCE: usize = 16;
 pub const FILE_BYTES: u64 = 250 * 1024 * 1024;
 pub const DAY: u64 = 86_400;
-/// How far ahead the clock of another device may be.
-pub const CLOCK_AHEAD: u64 = DAY;
+/// How far ahead of the clock of this device a new entry of a list may be.
+pub const LIST_AHEAD: u64 = 2 * DAY;
+/// As a server asks for it. A day less, so that no device refuses what a server took, as long as its own
+/// clock is less than a day behind.
+pub const LIST_AHEAD_HERE: u64 = DAY;
 
 const KB: usize = 1024;
 pub mod max {
@@ -64,7 +67,7 @@ pub mod max {
 
 /// Former identities a device remembers of one person.
 pub const FORMER_LISTS: usize = 5;
-/// Of older ones the name alone is kept. Whoever has had so many gets no further one.
+/// Of older ones the end alone is kept, and of more than these the oldest is forgotten.
 pub const IDENTITIES: usize = 1_000;
 /// Text is padded to a multiple of this, so that its length says less.
 pub const PADDING: usize = 256;

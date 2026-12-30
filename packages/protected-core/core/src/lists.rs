@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::Crypto;
 use crate::error::{Error, Result};
 use crate::limits::{
-    max, CLOCK_AHEAD, CONTRACT_VERSION, DAY, DEVICES_PER_ACCOUNT, LIST_ENTRIES, LIST_RESERVE,
+    max, CONTRACT_VERSION, DAY, DEVICES_PER_ACCOUNT, LIST_AHEAD, LIST_ENTRIES, LIST_RESERVE,
 };
 use crate::wire::{is_proper, Format, Hash, Id, Reader, Writer};
 use openmls_basic_credential::SignatureKeyPair;
@@ -459,11 +459,11 @@ impl Head {
     }
 }
 
-/// The time of a new entry lies a day ahead at the most: an entry never goes back behind the one before,
+/// The time of a new entry lies `most` ahead and no more: an entry never goes back behind the one before,
 /// so one from far ahead would make every later device a new one for good. Asked only of an entry that
 /// holds and was not known. When the clock of the reader is wrong, waiting is all that follows.
-pub fn not_ahead(time: u64, now: u64) -> Result<()> {
-    if time > now.saturating_add(CLOCK_AHEAD) {
+pub fn not_ahead(time: u64, now: u64, most: u64) -> Result<()> {
+    if time > now.saturating_add(most) {
         return Err(Error::ListAhead);
     }
     Ok(())
@@ -519,7 +519,7 @@ impl List {
     ) -> Result<Self> {
         let list = Self::read(crypto, account, entries)?;
         for (entry, _) in &list.entries {
-            not_ahead(entry.time, now)?;
+            not_ahead(entry.time, now, LIST_AHEAD)?;
         }
         Ok(list)
     }

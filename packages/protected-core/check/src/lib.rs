@@ -3,7 +3,7 @@
 
 use protected_core::crypto::Crypto;
 use protected_core::error::{Error, Result};
-use protected_core::limits::{COUNT_MAX, LIST_ENTRIES};
+use protected_core::limits::{COUNT_MAX, LIST_AHEAD_HERE, LIST_ENTRIES};
 use protected_core::lists::{hash_of, not_ahead, Entry, Head};
 use protected_core::names::{read_package, Name};
 use protected_core::proof::DeviceProof;
@@ -110,10 +110,10 @@ pub fn check_list(
             return Err(Error::ListFull);
         }
         let (mut head, mut newest) = Head::begin(&crypto, account, first)?;
-        not_ahead(newest.time, now)?;
+        not_ahead(newest.time, now, LIST_AHEAD_HERE)?;
         for entry in rest {
             newest = head.next(&crypto, entry)?;
-            not_ahead(newest.time, now)?;
+            not_ahead(newest.time, now, LIST_AHEAD_HERE)?;
         }
         view(&crypto, &head, &newest)
     })())
@@ -145,7 +145,7 @@ pub fn check_next(
         let mut newest = None;
         for entry in &entries.0 {
             let entry = head.next(&crypto, entry)?;
-            not_ahead(entry.time, now)?;
+            not_ahead(entry.time, now, LIST_AHEAD_HERE)?;
             newest = Some(entry);
         }
         view(&crypto, &head, &newest.ok_or(Error::ListInvalid)?)
