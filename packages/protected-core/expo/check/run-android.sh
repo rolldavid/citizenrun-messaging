@@ -195,7 +195,10 @@ while [ "$round" -le "${ROUNDS:-4}" ]; do
     sleep 1
     reach "$round" || break
     result=$("$adb" logcat -d | grep -o 'protected-core-check: .*' | head -1 || true)
-    [ -n "$result" ] || tend "$round" || echo "round $round, the last step was not done"
+    if [ -z "$result" ] && ! tend "$round"; then
+      echo "round $round, a step did not reach the emulator"
+      is_lost=yes
+    fi
     if [ -z "$result" ] && [ -z "$looked" ] && [ $(($(date +%s) - started)) -ge 100 ]; then
       look "$round" 100
       looked=yes
