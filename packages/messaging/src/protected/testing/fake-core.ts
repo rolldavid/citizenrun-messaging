@@ -55,6 +55,30 @@ import { fromBase64Url } from '../client/bytes.ts';
 
 const MARK = 'FAKE CORE, NOT PROTECTED';
 
+/** Of the missing devices those that still fit: of people with the fewest first, then in the order of ids. */
+export function fittingDevices(
+  missing: readonly DeviceRef[],
+  stay: readonly DeviceRef[],
+  most: number,
+): DeviceRef[] {
+  const room = Math.max(0, most - stay.length);
+  if (missing.length <= room) return [...missing];
+  const has = new Map<Uuid, number>();
+  const next = (account: Uuid): number => {
+    const count = has.get(account) ?? 0;
+    has.set(account, count + 1);
+    return count;
+  };
+  for (const { account } of stay) next(account);
+  const keyOf = ({ account, device }: DeviceRef) => `${account}/${device}`;
+  return missing
+    .toSorted((a, b) => (keyOf(a) < keyOf(b) ? -1 : 1))
+    .map((ref) => ({ ref, count: next(ref.account) }))
+    .toSorted((a, b) => a.count - b.count)
+    .slice(0, room)
+    .map(({ ref }) => ref);
+}
+
 /** What the bytes of this core start with, for a check that none of them reached a real place. */
 export const FAKE_MARK = MARK;
 
@@ -686,7 +710,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   /** What this device changes before it writes, and who waits for an owner or admin. */
   const due = (chat: StoredChat, now: number) => {
     const wanted = new Set<string>();
-    const add: DeviceRef[] = [];
+    const missing: DeviceRef[] = [];
     const roster: { account: Uuid; role: Role | null }[] = [];
     const waitsForLead: Uuid[] = [];
     const gone = [...chat.leaving, ...closedIn(chat)];
@@ -736,13 +760,16 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         wanted.add(keyOf(ref));
         const isIn = chat.members.some((member) => keyOf(member) === keyOf(ref));
         if (!isIn && !chat.absent.includes(keyOf(ref))) {
-          add.push(ref);
+          missing.push(ref);
         }
       }
     }
     const remove = chat.members
       .filter((member) => !wanted.has(keyOf(member)))
       .map((member) => ({ account: member.account, device: member.device }));
+    const stay = chat.members.filter((member) => wanted.has(keyOf(member)));
+    const most = chat.binding.kind === 'group' ? PROTECTED_LIMITS.groupDevices : Infinity;
+    const add = fittingDevices(missing, stay, most);
     const isAny = add.length + remove.length + roster.length > 0;
     return { needed: isAny ? { add, remove, roster } : null, waitsForLead };
   };

@@ -116,6 +116,8 @@ A change that breaks a rule is `change_refused`, counts for nobody and leaves th
 
 **Before a device writes** it makes the change that is due, if it may make it: `needed` names devices that came off a list or onto one, people who said `leave`, and, for an owner or admin, people whose account is stopped. What somebody else has to do stands in `waitsForLead`, and texts go on.
 
+**A full group.** A group holds 3,000 devices (`groupDevices`), and its people may have more. A missing device makes a change due only while fewer than that stay in the group: `needed.add` names as many as fit, first those of people with the fewest devices there, and among equals in the order of the ids. The others hold nobody up, read nothing in that group, and come in when there is room.
+
 **Suspended and closed accounts** never hold up a group. The server delivers nothing more to them, and the next device of an owner or admin takes the person out with an ordinary change. **Until that change only the server keeps new texts from those devices:** their keys would still open them. Somebody who closes the account in the app first says `leave` in each group, and then any device may take the person out.
 
 **Who follows the last owner:** whoever has been an admin longest, else whoever has been a member longest; the roster numbers each change of a role, and of two with one number the smaller account id counts. When the owner said `leave`, any device names the one who follows, who leads from the next change on: somebody whose account is stopped goes with that one. When the owner's account is closed for good, the one who follows does it alone. That an account is closed is the server's word (`absent`, with `stopped`): a false one moves the role of the owner or keeps somebody out, and lets nobody read. A device that has not heard of it throws `list_older` at that change, asks, and opens the same place again. A suspended owner stays the owner.
@@ -215,7 +217,7 @@ Open, and only a real phone can show it:
 The core and the tests have the rules of section 4 for groups. These parts are missing, or do not hold for a large group:
 
 - **The client begins no groups.** It has no calls for roles, does not hand on who is stopped (`absent` with `stopped`), does not ask for the lists of `unchecked` people, and offers no `askAgain` with `asItIs`. It would give everybody the role of an owner, which the core refuses.
-- **More devices than fit.** A group holds 3,000 devices, and a thousand people with up to five each may have more. The core then names devices in `needed` that no change can add (`too_many_devices`), and nobody writes. Until both the core and the server name only as many as fit, a group must stay below 3,000 listed devices.
+- **More devices than fit** hold nobody up in the core (section 4). The server still asks for all of them (`members_changed`) and needs the same rule before a group may come near 3,000 listed devices.
 - **Checking everybody against the log.** One proof is 5.4 KB. For a thousand people that is 5.4 MB on each device each time, every three days: too much for a phone. It holds for a chat of two and a small group.
 - **Long lists are read from their first entry.** An entry is 4 to 6.5 KB, and there is no shorter beginning yet. Whoever changes devices often makes every new member of their groups load all of it.
 - **After `leave`** a device makes no further change in that group. The core does not refuse it one; the client has to keep to it.
@@ -305,7 +307,7 @@ Measured with this suite where the row says so. The rest is **calculated** from 
 | Memory of the core, group open              | 6 MB         | 9 MB       | 20 MB      | 28 MB      | 47 MB      | 84 MB        |
 
 - **A renewal sends no pieces of the tree.** Whoever adds the first person after the first renewals sends nearly the whole tree once, which is the 5.2 MB above. The next one sends only what is new.
-- **Reading the first renewals of a full group writes 180 MB**, because each writes the tree anew. It is work for the background.
+- **The table reads one envelope at a time.** By pages (`openPage`), on the faster computer and slowed down: 200 texts take 0.3 to 0.4 seconds with 15, 50 or 150 people instead of 2.1, 2.9 and 4.2; 2,000 texts with 150 people 3.1 seconds; the first renewals of 150 people 3.8 seconds instead of 8.6, with 1 MB written instead of 27. With 1,000 people 200 texts take 1.0 seconds; their first renewals still take 28, without a pause, with 5.6 MB written instead of 180. That is work for the background.
 - **250 people with four devices each** cost what 1,000 people with one cost, except for taking a person out (0.3 MB), the lists (5.7 MB) and what is stored (16 MB).
 - **At the usual sizes**, measured on a computer nearly twice as fast and slowed down in the same way: with 15, 50 and 150 people, entering and writing the first text takes 0.1, 0.3 and 0.6 seconds and loads 0.1, 0.4 and 0.9 MB. Adding the first person after the renewals takes 0.1, 0.3 and 0.5 seconds and sends 0.1, 0.4 and 0.9 MB.
 - `groupPeople` and `groupDevices` are values, so that they can be lowered when phones have been measured.

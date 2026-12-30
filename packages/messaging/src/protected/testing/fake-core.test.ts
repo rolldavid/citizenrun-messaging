@@ -19,6 +19,7 @@ import {
   fakeLogKeys,
   fakeLogProof,
   fakeLogState,
+  fittingDevices,
   readFake,
 } from './fake-core.ts';
 
@@ -278,6 +279,21 @@ async function three() {
   }
   return { server, ann, ben, cat, group };
 }
+
+it('names of the missing devices those that fit, one of each person first', () => {
+  const of = (account: Uuid, device: string) => ({
+    account,
+    device: `${ANN.slice(0, -2)}${device}`,
+  });
+  const stay = [of(ANN, '11'), of(ANN, '12'), of(BEN, '21')];
+  const [ann, ben, ben2] = [of(ANN, '13'), of(BEN, '22'), of(BEN, '23')];
+  const [cat, cat2] = [of(CAT, '31'), of(CAT, '32')];
+  const missing = [cat2, ann, ben2, ben, cat];
+  expect(fittingDevices(missing, stay, 8)).toEqual(missing);
+  expect(fittingDevices(missing, stay, 6)).toEqual([cat, ben, cat2]);
+  expect(fittingDevices(missing, stay, 4)).toEqual([cat]);
+  expect(fittingDevices(missing, stay, 2)).toEqual([]);
+});
 
 describe('the core of tests', () => {
   it('says what it is, on itself and on its bytes', async () => {

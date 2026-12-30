@@ -446,6 +446,37 @@ fn binding_of(extensions: &Extensions<GroupContext>) -> Result<Binding> {
     }
 }
 
+/// Of the devices that are missing in a group those that still fit beside `stays`. Whose person has the
+/// fewest devices there comes first, so that nobody is left without one for somebody else's third. The
+/// others hold nobody up: they come in when there is room. Nobody can bring in one that is `absent`, so
+/// it takes no place from another.
+fn fitting(
+    mut add: Vec<DeviceRef>,
+    absent: &[DeviceRef],
+    stays: &BTreeSet<Name>,
+    most: usize,
+) -> Vec<DeviceRef> {
+    add.retain(|one| !absent.contains(one));
+    let room = most.saturating_sub(stays.len());
+    if add.len() <= room {
+        return add;
+    }
+    let mut has: BTreeMap<Id, usize> = BTreeMap::new();
+    for name in stays {
+        *has.entry(name.account).or_default() += 1;
+    }
+    let mut ranked: Vec<(usize, DeviceRef)> = Vec::with_capacity(add.len());
+    for one in add.drain(..) {
+        let count = has.entry(one.account.0).or_default();
+        ranked.push((*count, one));
+        *count += 1;
+    }
+    // The order among equals is that of the names, on every device the same.
+    ranked.sort_by_key(|(count, _)| *count);
+    ranked.truncate(room);
+    ranked.into_iter().map(|(_, one)| one).collect()
+}
+
 /// Texts of one epoch come in the order in which they were written, so no key of a skipped one is kept.
 fn ratchet() -> SenderRatchetConfiguration {
     SenderRatchetConfiguration::new(0, 10_000)
@@ -780,8 +811,12 @@ impl Core {
         due.add = wanted
             .difference(&stays)
             .map(|name| DeviceRef::from(*name))
-            .filter(|one| !chat.meta.absent.contains(one))
             .collect();
+        let most = match chat.binding.kind {
+            Kind::Group => GROUP_DEVICES,
+            Kind::Dm | Kind::Own => usize::MAX,
+        };
+        due.add = fitting(due.add, &chat.meta.absent, &stays, most);
         due.remove = members
             .iter()
             .filter(|leaf| !stays.contains(&leaf.name))
@@ -2230,3 +2265,33 @@ fn unread<E>(error: &ProcessMessageError<E>) -> Error {
 
 #[cfg(test)]
 mod outside;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_group_names_only_devices_that_fit_and_one_of_each_person_first() {
+        let id = |number: u8| crate::wire::id_of([number; 16]);
+        let name = |account: u8, device: u8| Name {
+            account: id(account),
+            device: id(device),
+        };
+        // The first person has two devices in the group, the second one, the third none.
+        let stays = BTreeSet::from([name(1, 11), name(1, 12), name(2, 21)]);
+        let missing = [(1, 13), (2, 22), (2, 23), (3, 31), (3, 32)];
+        let missing: Vec<DeviceRef> = missing.map(|(a, d)| name(a, d).into()).to_vec();
+        let named = |most: usize| -> Vec<DeviceRef> { fitting(missing.clone(), &[], &stays, most) };
+        let of = |names: &[(u8, u8)]| -> Vec<DeviceRef> {
+            names.iter().map(|(a, d)| name(*a, *d).into()).collect()
+        };
+        assert_eq!(named(8), missing);
+        assert_eq!(named(6), of(&[(3, 31), (2, 22), (3, 32)]));
+        assert_eq!(named(4), of(&[(3, 31)]));
+        assert!(named(3).is_empty() && named(2).is_empty());
+        // One without a package does not block the last place.
+        let absent = of(&[(3, 31)]);
+        let named = fitting(missing.clone(), &absent, &stays, 4);
+        assert_eq!(named, of(&[(3, 32)]));
+    }
+}
