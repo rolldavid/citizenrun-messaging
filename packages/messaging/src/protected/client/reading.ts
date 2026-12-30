@@ -593,6 +593,18 @@ export class Reader {
     }
   }
 
+  /**
+   * A period came that this device was invited to, and its invitation does not open here. The chat is
+   * counted on to its beginning and cannot be read any more: the period after it ends that.
+   */
+  async leftBehind(move: Move, chat: Uuid, period: number, place: number): Promise<void> {
+    const row = move.chat(chat);
+    if (row?.status == null) return;
+    await this.#skip(move, row, place, true);
+    const status = move.chat(chat)?.status ?? row.status;
+    move.changeChat(chat, { status: { ...status, period, place } });
+  }
+
   /** What a chat is after this device joined it. */
   async joined(
     move: Move,
@@ -609,6 +621,7 @@ export class Reader {
       isNew: false,
       outside: null,
       notJoined: null,
+      unopened: null,
       takenAt: status.place,
       begunAt: null,
       trouble: null,

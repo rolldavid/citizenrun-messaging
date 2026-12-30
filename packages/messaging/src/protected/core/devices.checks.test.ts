@@ -15,3 +15,4 @@ await import('../client/order.test.ts');
 await import('../client/points.test.ts');
 await import('../client/refused-change.test.ts');
 await import('../client/unaccepted.test.ts');
+await import('../client/unopened.test.ts');

@@ -153,6 +153,7 @@ type Package = { is: 'package' } & DeviceRef & {
     deviceClass: DeviceClass;
     number: number;
     expiresAt: number;
+    isLast?: boolean;
   };
 type Member = DeviceRef & { deviceClass: DeviceClass };
 type Change = {
@@ -177,7 +178,7 @@ type Tree = {
 };
 type Roster = { is: 'roster'; people: RosterMember[] };
 type Welcome = { is: 'welcome'; tree: string; roster: string };
-type Secrets = { is: 'secrets'; welcome: string; device: Uuid };
+type Secrets = { is: 'secrets'; welcome: string; device: Uuid; package?: number | undefined };
 type Text = {
   is: 'text';
   chat: Uuid;
@@ -280,6 +281,8 @@ type StoredDevice = {
   /** What this one is called once its fresh start is accepted. */
   next: Uuid | null;
   packages: number;
+  /** Those that have brought this device in once. Their keys are gone; the last one's stay. */
+  usedPackages: number[];
   log: LogState[];
   unsettled: NamedLogState[];
   /** How many entries of a name were checked: of the account, and of one handle. */
@@ -450,6 +453,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     changedAt: null,
     lost: [],
     packages: 0,
+    usedPackages: [],
     log: [],
     unsettled: [],
     checked: { account: null, handle: null },
@@ -772,6 +776,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
   };
 
+  /** With which package a device is brought in. */
+  const packageOf = new WeakMap<Member, number>();
   const readPackages = (packages: readonly DevicePackage[], now: number): Member[] =>
     packages.map((one) => {
       const found = fromBytes<Package>(one.package, 'package');
@@ -781,7 +787,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       if (found.expiresAt < now || !list?.devices.some(({ device }) => device === found.device)) {
         return refuse('change_refused');
       }
-      return { account: found.account, device: found.device, deviceClass: found.deviceClass };
+      const { account: of, device, deviceClass: kind, number, isLast = false } = found;
+      const member: Member = { account: of, device, deviceClass: kind };
+      if (!isLast) packageOf.set(member, number);
+      return member;
     });
 
   /** Whether the list a chat goes by for a person is one this device has not learned. */
@@ -876,13 +885,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     } satisfies Welcome);
     return {
       welcome,
-      devices: add.map(({ account: of, device }) => ({
-        account: of,
-        device,
+      devices: add.map((member) => ({
+        account: member.account,
+        device: member.device,
         secrets: toBytes({
           is: 'secrets',
           welcome: fakeHash(welcome.join()),
-          device,
+          device: member.device,
+          package: packageOf.get(member),
         } satisfies Secrets),
       })),
       tree: [tree.slice(0, half), tree.slice(half)].map((bytes) => ({
@@ -1221,6 +1231,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         deviceClass,
         number: own.packages,
         expiresAt,
+        isLast: at === count,
       };
       return { package: toBytes(one), lastResort: at === count, expiresAt };
     });
@@ -1829,7 +1840,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         call(() => {
           joinChat(join);
           return {
-            writes: [chatRecord(join.expected.chat)],
+            writes: [ownRecord(), chatRecord(join.expected.chat)],
             status: briefOf(join.expected.chat, join.now),
           };
         }),
@@ -2271,6 +2282,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     ) {
       refuse('not_a_member');
     }
+    const used = secrets.package;
+    if (used !== undefined && own.usedPackages.includes(used)) refuse('change_refused');
     const binding: ChatBinding = { ...tree.binding, roster };
     const { expected } = join;
     const people = roster.map((person) => person.account);
@@ -2300,6 +2313,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     } else if (old !== undefined && !isLost(old)) {
       refuse('wrong_period');
     }
+    if (used !== undefined) own.usedPackages.push(used);
     const isOfSomebodyNew = binding.kind === 'dm' && tree.by.account !== account;
     const at = tree.members.findIndex(isMine);
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;

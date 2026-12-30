@@ -986,10 +986,18 @@ export class Engine {
         await this.#notTheirs(chat);
         return;
       }
-      await this.#stopFor(
-        chat,
-        step === 'update' ? 'update' : step === 'stop' ? 'stopped' : 'not_in',
-      );
+      const trouble = step === 'update' ? 'update' : step === 'stop' ? 'stopped' : 'not_in';
+      await this.#kept.move(async (move) => {
+        const row = move.chat(chat);
+        if (trouble !== 'not_in' || row?.kind === 'group') {
+          move.changeChat(chat, { trouble });
+        } else if (row?.status != null) {
+          await this.#kept.open(chat);
+          await this.#reader.leftBehind(move, chat, period, place);
+        } else {
+          move.changeChat(chat, { trouble, unopened: { period, place } });
+        }
+      });
       return;
     }
   }
@@ -1079,7 +1087,8 @@ export class Engine {
         move.put('texts', keyOfNote(note), note.chat, note.place, note);
       }
       const outside = { period, place: Math.max(place, this.#heads.get(chat) ?? 0) };
-      move.changeChat(chat, { people, notJoined: period, outside, isNew: false });
+      // Whatever kept it out before is over: what is begun here has to go.
+      move.changeChat(chat, { people, notJoined: period, outside, isNew: false, trouble: null });
       return Promise.resolve();
     });
   }
@@ -1653,6 +1662,13 @@ export class Engine {
       await this.#readFirst(chat);
       return 'went';
     }
+    if (this.#isShutOut(row) && !isAsked(row)) {
+      await this.#kept.move((move) => {
+        move.changeChat(chat, throughNextPeriod(row));
+        return Promise.resolve();
+      });
+      return 'went';
+    }
     if (row.trouble !== null) {
       if (next === undefined) return 'nothing_left';
       throw new Waits(isAsked(row) ? 'request' : row.trouble);
@@ -1677,7 +1693,13 @@ export class Engine {
         const isMine = row.isNew || (await this.#mayBeginAnew(row));
         return isMine ? this.#begin(row, null) : 'nothing_left';
       }
-      if (next === undefined) return 'nothing_left';
+      if (next === undefined) {
+        // The others write to keys this device does not have. Somebody it has said yes to need not wait.
+        const isLeftOut = row.unopened !== null && row.notJoined !== null && row.isAccepted;
+        if (!isLeftOut || !(await this.#mayBeginAnew(row))) return 'nothing_left';
+        this.#mustPauseForPeriod(row);
+        return this.#begin(row, null);
+      }
       if (await this.#isNotToday(next)) return 'went';
       if (!row.isNew && !(await this.#mayBeginAnew(row))) throw new Waits('not_in');
       return this.#begin(row, next);
@@ -1685,8 +1707,7 @@ export class Engine {
     if (row.status.state === 'broken') {
       // In a group others are still in it: one of them takes this device in again.
       if (row.kind === 'group') throw new Waits('not_in');
-      const pause = (this.#periodsOf(row)?.notBefore ?? 0) - this.#host.now();
-      if (pause > 0) throw new Waits('later', null, pause);
+      this.#mustPauseForPeriod(row);
       return this.#begin(row, null);
     }
     if (next !== undefined && (await this.#isNotToday(next))) return 'went';
@@ -2505,6 +2526,15 @@ export class Engine {
     const age = this.#host.now() - periods.notBefore;
     return age > periodsLastSeconds || -age > Math.max(...periodSeconds) ? null : periods;
   }
+  #mustPauseForPeriod(row: ChatRow): void {
+    const pause = (this.#periodsOf(row)?.notBefore ?? 0) - this.#host.now();
+    if (pause > 0) throw new Waits('later', null, pause);
+  }
+  /** Its invitation did not open here, and not by one bad answer: it was tried again after a rest. */
+  #isShutOut({ chat, kind, status, trouble, unopened }: ChatRow): boolean {
+    const isOut = kind === 'dm' && status === null && trouble === 'not_in' && unopened !== null;
+    return isOut && this.rests.isSaid(chat);
+  }
   #mustPause(chat: Uuid): void {
     const notBefore = this.#kept.chats.get(chat)?.refusals?.notBefore ?? 0;
     const pause = pauseUntil(notBefore, this.#host.now(), Math.max(...CLIENT_PACE.retrySeconds));
@@ -2711,9 +2741,14 @@ export class Engine {
     // The server hears of a decline first. Else it would name the old chat, and is asked again.
     await this.#errands.run();
     // One this device has stayed out of is the one the server knows for these two. It goes on there.
-    const aside = [...this.#kept.chats.values()].find(
-      (one) => one.notJoined !== null && one.status === null && isPair(one.people, people),
+    const known = [...this.#kept.chats.values()].find(
+      (one) =>
+        (one.notJoined !== null || this.#isShutOut(one)) &&
+        one.status === null &&
+        isPair(one.people, people),
     );
+    const isShutOut = known !== undefined && this.#isShutOut(known);
+    const aside = isShutOut ? { ...known, ...throughNextPeriod(known) } : known;
     if (aside?.isRequest === true) await this.#post.accept(aside.chat, aside.conversation);
     const from = aside ?? { ...begunHere(this.#host.newId()), people };
     const { chat } = from;
@@ -3380,6 +3415,12 @@ const isStranger = (row: ChatRow | undefined): boolean => {
   const { waitsForYes, hasOutgoing, previous } = row;
   return waitsForYes && !hasOutgoing && previous === null;
 };
+/** The way into a chat whose invitation does not open: a period of this device's own after that one. */
+const throughNextPeriod = ({ outside, notJoined, unopened }: ChatRow) => ({
+  trouble: null,
+  outside: outside ?? unopened,
+  notJoined: Math.max(notJoined ?? 0, unopened?.period ?? 0),
+});
 /** A chat this device begins waits for nobody's yes here. */
 const begunHere = (chat: Uuid): ChatRow => ({
   ...newChat(chat, 'dm'),

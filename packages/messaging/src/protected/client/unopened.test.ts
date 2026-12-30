@@ -1,0 +1,129 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { ProtectedRoutes, Uuid } from '../types.ts';
+import { World, lyingServer } from '../testing/world.ts';
+import type { Device } from '../testing/world.ts';
+import { chatsOf } from './chats.ts';
+
+// An invitation that never opens: the server gave the other one a key of this device that was used before.
+// Its keys are gone, so this device stands in the group and reads nothing. That is not the end of the chat.
+
+type Packages = ProtectedRoutes['POST /chat-packages']['answer'];
+const HOUR = 3_600;
+let world = new World();
+afterEach(() => {
+  expect(world.unforeseen).toEqual([]);
+  world = new World();
+});
+
+/** The server says that Ann has lost a change, though there was none: she begins the next period. */
+async function breaks(ann: Device, chat: Uuid): Promise<void> {
+  const place = ann.chat(chat).status?.place ?? 0;
+  await ann.engine.kept.move(async (move) => {
+    await ann.engine.kept.open(chat);
+    const lost = move.took(await ann.engine.core.chats.skip(chat, place, true, world.office.now));
+    move.changeChat(chat, { status: lost.status });
+  });
+  await ann.engine.sync();
+}
+
+/** They write to each other. Then the server loses the chat, and has only a used key of Ben to give. */
+async function usedKeys(isLost = true): Promise<{
+  ann: Device;
+  ben: Device;
+  chat: Uuid;
+  lies: { on: boolean };
+}> {
+  const lies = { on: false };
+  const seen = new Map<Uuid, string>();
+  lyingServer(world, (_account, route, answer) => {
+    if (route !== 'POST /chat-packages') return answer;
+    const { packages } = answer as Packages;
+    if (lies.on) {
+      return { packages: packages.map((one) => ({ ...one, package: seen.get(one.device) ?? '' })) };
+    }
+    for (const one of packages) seen.set(one.device, one.package);
+    return answer;
+  });
+  const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+  const chat = await ann.engine.begin(ben.account);
+  await ann.write(chat, 'one');
+  await ben.engine.sync();
+  await ben.engine.accept(chat);
+  await ben.write(chat, 'two');
+  await world.pass(60);
+  if (isLost) world.office.chats.delete(chat);
+  lies.on = true;
+  if (isLost) await ann.write(chat, 'three');
+  else await breaks(ann, chat);
+  await world.pass(HOUR);
+  return { ann, ben, chat, lies };
+}
+const hours = async (count: number, ...all: Device[]): Promise<void> => {
+  for (let hour = 0; hour < count; hour += 1) {
+    for (const one of all) await one.engine.look();
+    await world.pass(HOUR);
+  }
+};
+
+describe('a chat whose invitation never opens', () => {
+  it('goes on once this person writes', async () => {
+    const { ann, ben, chat, lies } = await usedKeys();
+    lies.on = false;
+    await ben.write(chat, 'from ben');
+    await hours(3, ann, ben);
+    expect(await ann.reads(chat)).toContain('other: from ben');
+    await ann.write(chat, 'from ann');
+    await hours(1, ann, ben);
+    expect(await ben.reads(chat)).toContain('other: from ann');
+  });
+
+  it('goes on once this person has said yes, though nobody writes here', async () => {
+    const { ann, ben, lies } = await usedKeys();
+    lies.on = false;
+    const list = await chatsOf(ben.engine).list(null);
+    const [asks] = list.filter(({ isRequest }) => isRequest);
+    if (asks !== undefined) await ben.engine.accept(asks.chat);
+    await hours(3, ann, ben);
+    const theirs = await ann.engine.begin(ben.account);
+    await ann.write(theirs, 'from ann');
+    await hours(2, ann, ben);
+    const all = await Promise.all(
+      (await chatsOf(ben.engine).list(null)).map(({ chat }) => ben.reads(chat)),
+    );
+    expect(all.flat()).toContain('other: from ann');
+  });
+
+  it('begins nothing by itself before that', async () => {
+    const { ben, lies } = await usedKeys();
+    lies.on = false;
+    world.office.asked();
+    await hours(24, ben);
+    const asked = world.office.asked(ben.account);
+    expect(asked.filter((route) => /periods|protected-chats|accept|\/read$/.test(route))).toEqual(
+      [],
+    );
+    expect(asked.filter((route) => route.endsWith('/invitation')).length).toBeLessThan(8);
+  });
+
+  it.each(['ben', 'ann'])('goes on in the period after it, whoever writes: %s', async (first) => {
+    const { ann, ben, chat, lies } = await usedKeys(false);
+    expect(world.office.chats.get(chat)?.period).toBeGreaterThan(1);
+    expect(ben.chat(chat).status?.state).toBe('broken');
+    lies.on = false;
+    await hours(3, ann, ben);
+    const [one, two] = first === 'ben' ? [ben, ann] : [ann, ben];
+    await one.write(chat, 'after it');
+    await hours(3, ann, ben);
+    await two.write(chat, 'an answer');
+    await hours(3, ann, ben);
+    expect(await two.reads(chat)).toContain('other: after it');
+    expect(await one.reads(chat)).toContain('other: an answer');
+  });
+  it('does not make the two begin one period after the other', async () => {
+    const { ann, ben } = await usedKeys(false);
+    world.office.asked();
+    await hours(24, ann, ben);
+    const asked = world.office.asked().filter((route) => route.includes('/periods'));
+    expect(asked.length).toBeLessThan(40);
+  });
+});

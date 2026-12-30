@@ -104,6 +104,11 @@ export type ChatRow = {
    * it. A later one is looked at again. Nobody sees the chat meanwhile.
    */
   notJoined: number | null;
+  /**
+   * Of a chat of two: the period and the place of an invitation that did not open here. The others count
+   * this device in, and it reads nothing: once this person writes or has said yes, the next period ends that.
+   */
+  unopened: { period: number; place: number } | null;
   /** The chat this one is to follow, as long as the server has not taken it. Nobody sees it before. */
   previous: Uuid | null;
 };
@@ -146,6 +151,7 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
     isAccepted: false,
     waitsForYes: kind === 'dm',
     notJoined: null,
+    unopened: null,
     previous: null,
   };
 }
