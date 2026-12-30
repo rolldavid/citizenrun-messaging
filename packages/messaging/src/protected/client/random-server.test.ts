@@ -214,7 +214,8 @@ async function run(seed: number, story: string[]): Promise<void> {
 
   // Requests of the two pass each other on the way, there and back.
   office.onItsWay = async () => {
-    for (let turns = random(3) === 0 ? random(400) : 0; turns > 0; turns -= 1) await Promise.resolve();
+    for (let turns = random(3) === 0 ? random(400) : 0; turns > 0; turns -= 1)
+      await Promise.resolve();
   };
 
   const ann = await world.device('ann');
