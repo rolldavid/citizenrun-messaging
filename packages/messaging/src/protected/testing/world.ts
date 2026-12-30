@@ -172,9 +172,13 @@ export class Device {
       session: this.session,
       device: () => this.#engine?.core.device.device ?? '',
       onFrame: (frame) => {
-        if (!life.isOver && frame.type === 'chat_queue') {
-          this.#engine?.heard(frame.chat, frame.head);
+        const engine = life.isOver ? null : this.#engine;
+        if (engine === null) return;
+        if (frame.type === 'chat_queue') engine.heard(frame.chat, frame.head);
+        if (frame.type === 'chat_read') {
+          void engine.heardRead(frame.chat, frame.message, frame.isOwn);
         }
+        if (frame.type === 'chat_cleared') void engine.heardCleared(frame.chat, frame.place);
       },
     });
     const engine = await Engine.open(

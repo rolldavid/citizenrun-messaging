@@ -63,7 +63,7 @@ const CODES: Readonly<Record<string, PostErrorCode>> = {
   // The value it signed ran out, or was another one's. The next try gets a new one.
   proof_invalid: 'later',
   // The person signs in once more, and asks for it again.
-  sign_in_again: 'refused',
+  recent_sign_in_required: 'refused',
   protected_paused: 'later',
   too_many_changes: 'later',
 };
@@ -96,6 +96,11 @@ const newsOf = (queue: QueueAnswer): ChatNews => ({
   invitedAt: queue.invitedAt,
   isRequest: queue.isRequest,
   lists: queue.lists,
+  person: queue.person,
+  read: queue.read,
+  otherRead: queue.otherRead,
+  cleared: queue.cleared,
+  isCleared: queue.isCleared,
 });
 const textOf = (text: OutgoingText): TextBody => ({
   message: text.message,
@@ -228,6 +233,12 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
         throw errorOf(error);
       });
     },
+    async read(chat, message) {
+      await send('POST /chat-queues/{id}/read', { id: chat, body: { message } });
+    },
+    async clear(chat, place) {
+      await send('POST /chat-queues/{id}/cleared', { id: chat, body: { place } });
+    },
 
     async block(person, isBlocked) {
       await host.block(person, isBlocked).catch((error: unknown) => {
@@ -313,7 +324,13 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
     },
 
     async ownDevices() {
-      const { entries, packagesLeft, devices } = await send('GET /chat-devices', {});
+      const answer = await send('GET /chat-devices', {}).catch((error: unknown) => {
+        // Nobody of this account has a list yet.
+        if (error instanceof PostError && error.reason === 'not_found') return null;
+        throw error;
+      });
+      if (answer === null) return { entries: [], packagesLeft: 0, isTied: false };
+      const { entries, packagesLeft, devices } = answer;
       const isTied = devices.some(({ isThis }) => isThis);
       return { entries: entries.map(bytesOf), packagesLeft, isTied };
     },

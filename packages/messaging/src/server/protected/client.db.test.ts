@@ -73,6 +73,9 @@ describe('two people and the rules of the server', () => {
     await world.pass(30);
     expect(await wordsOf(ann, chat)).toEqual(['first', 'a1', 'b1', 'a2', 'b2', 'a3', 'b3']);
     expect(await wordsOf(ben, chat)).toEqual(await wordsOf(ann, chat));
+    // What an answer says about reading was said when the screen showed the text.
+    await ann.engine.markRead(chat, ann.chat(chat).last?.place ?? 0);
+    await world.settled();
     world.office.asked();
     await ann.write(chat, 'one more');
     expect(world.office.asked(ann.account)).toEqual(['POST /chat-queues/{id}/texts']);
@@ -429,5 +432,95 @@ describe('"Start fresh", after every device of somebody is lost', () => {
     await ben.engine.sync();
     await world.settled();
     expect(await chatsOf(ben.engine).device(null)).toMatchObject({ state: 'new', hasOthers: true });
+  });
+});
+
+describe('how far somebody has read, and "Delete conversation"', () => {
+  const listOf = (who: Device) => chatsOf(who.engine).list(null);
+  const readAll = async (world: WorldAt<Desk>, who: Device, chat: Uuid): Promise<void> => {
+    await who.engine.markRead(chat, who.chat(chat).last?.place ?? 0);
+    await world.pass(5);
+  };
+  const isRead = async (who: Device, chat: Uuid): Promise<boolean> => {
+    const [row] = await listOf(who);
+    if (row?.chat !== chat) throw new Error('no chat');
+    return (row.otherReadPlace ?? 0) >= (who.chat(chat).last?.place ?? Infinity);
+  };
+
+  it('is seen by the other one once the chat is accepted', async () => {
+    const { world, ann, ben, chat } = await two();
+    await ann.write(chat, 'first');
+    await ben.engine.sync();
+    await readAll(world, ben, chat);
+    expect(await isRead(ann, chat)).toBe(false);
+    await ben.engine.accept(chat);
+    await world.pass(5);
+    expect(await isRead(ann, chat)).toBe(true);
+    await ann.write(chat, 'second');
+    expect(await isRead(ann, chat)).toBe(false);
+    world.office.hasFrames = false;
+    await ben.engine.sync();
+    await readAll(world, ben, chat);
+    await ann.engine.sync();
+    expect(await isRead(ann, chat)).toBe(true);
+    expect(world.office.refused).toEqual([]);
+  });
+
+  it('is not seen by somebody who was blocked', async () => {
+    const { world, ann, ben, chat } = await pair();
+    await ann.write(chat, 'second');
+    await ben.engine.block(ann.account, true);
+    await readAll(world, ben, chat);
+    await ann.engine.sync();
+    expect(ann.chat(chat).otherRead).toBeNull();
+  });
+
+  it('deletes for one person alone, until a new text comes', async () => {
+    const { world, ann, ben, chat } = await pair();
+    await ben.write(chat, 'an answer');
+    await world.pass(30);
+    await ann.engine.deleteChat(chat);
+    await world.pass(60);
+    await ann.restart();
+    expect(await listOf(ann)).toEqual([]);
+    expect(await ann.lines(chat)).toEqual([]);
+    expect(await ben.reads(chat)).toEqual(['other: first', 'me: an answer']);
+    await ben.write(chat, 'one more');
+    await world.pass(30);
+    expect(await ann.reads(chat)).toEqual(['other: one more']);
+    expect(await listOf(ann)).toMatchObject([{ chat, unread: 1 }]);
+    await ann.write(chat, 'yes');
+    await world.pass(30);
+    expect((await ben.reads(chat)).slice(-1)).toEqual(['other: yes']);
+    expect(world.office.refused).toEqual([]);
+  });
+
+  it('stays deleted on a new phone', async () => {
+    const { world, ann, ben, chat } = await pair();
+    await ben.engine.deleteChat(chat);
+    await world.pass(30);
+    ben.kill();
+    const again = await world.device('ben');
+    await chatsOf(again.engine).startFresh(null);
+    await world.pass(60);
+    expect(await listOf(again)).toEqual([]);
+    await ann.write(chat, 'hello again');
+    await world.pass(60);
+    expect((await again.reads(chat)).slice(-1)).toEqual(['other: hello again']);
+    expect(await listOf(again)).toHaveLength(1);
+  });
+
+  it('declines a request without a word to who asked', async () => {
+    const { world, ann, ben, chat } = await two();
+    await ann.write(chat, 'hello');
+    await ben.engine.sync();
+    await ben.engine.deleteChat(chat);
+    await world.pass(60);
+    expect(await listOf(ben)).toEqual([]);
+    expect(await world.office.queue(chat).then(({ head }) => head)).toBe(2);
+    await ben.restart();
+    expect(await listOf(ben)).toEqual([]);
+    await ann.engine.sync();
+    expect(await listOf(ann)).toMatchObject([{ chat, state: 'active', otherReadPlace: null }]);
   });
 });

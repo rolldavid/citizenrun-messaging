@@ -63,6 +63,16 @@ export type ChatRow = {
   hasOutgoing: boolean;
   unread: number;
   readPlace: number;
+  /** The newest text of somebody else that this device holds. */
+  newestOther: { message: Uuid; place: number } | null;
+  /** In a chat of two: the text up to which this person has read, as far as any device knows. */
+  read: Uuid | null;
+  /** The same of the other one. */
+  otherRead: Uuid | null;
+  /** Deleted up to that place: nothing from before it is kept or shown again. */
+  cleared: number;
+  /** Nothing was written since: it is in no list. */
+  isCleared: boolean;
 };
 export type LastLine = {
   message: Uuid;
@@ -131,6 +141,8 @@ export type OutgoingRow = {
   refusal: string | null;
   /** The person pressed "Send now": its age is no question any more. */
   isWanted: boolean;
+  /** Its chat was deleted while no answer had come: it is not shown, and not sent again. */
+  isDropped: boolean;
   replyTo: Uuid | null;
   content: ProtectedContent;
   files: readonly Uint8Array[];

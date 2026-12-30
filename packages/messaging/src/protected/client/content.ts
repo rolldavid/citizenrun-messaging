@@ -37,6 +37,10 @@ function fileOf(value: unknown, handles: number): ProtectedFile | null {
   return { kind, file, thumb, name, contentType, bytes, width, height, durationMs };
 }
 
+/** What stands in a chat as a bubble. The rest does something, and is not shown on its way. */
+export const isShown = ({ t }: ProtectedContent): boolean =>
+  t === 'text' || t === 'shared' || t === 'help';
+
 /** What people write to each other. `null` when it is something else, or not whole. */
 export function readContent(value: unknown, handles: number): ProtectedContent | null {
   if (!isFields(value)) return null;

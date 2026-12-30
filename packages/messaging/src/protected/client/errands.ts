@@ -8,7 +8,11 @@ export type Errand =
   /** The bytes of an own text that was taken away. */
   | { do: 'clear'; chat: Uuid; message: Uuid; token: Uint8Array }
   | { do: 'report'; id: Uuid; person: Uuid }
-  | { do: 'block'; person: Uuid; isBlocked: boolean };
+  | { do: 'block'; person: Uuid; isBlocked: boolean }
+  /** This person has read up to that text of the other one. */
+  | { do: 'read'; chat: Uuid; message: Uuid }
+  /** This person has deleted the chat up to that place. */
+  | { do: 'cleared'; chat: Uuid; place: number };
 
 const GROUP = 'errands';
 const keyOf = (errand: Errand): string => {
@@ -20,6 +24,10 @@ const keyOf = (errand: Errand): string => {
     case 'block':
       // The last word about somebody counts.
       return `block/${errand.person}`;
+    case 'read':
+    case 'cleared':
+      // The furthest one is told; the one before it says nothing any more.
+      return `${errand.do}/${errand.chat}`;
   }
 };
 export function putErrand(move: Move, errand: Errand): void {
@@ -51,9 +59,9 @@ export class Errands {
       }
       await this.#kept.move(async (move) => {
         const now = (await move.get('notes', keyOf(errand))) as Errand | null;
-        const isOther =
-          now?.do === 'block' && errand.do === 'block' && now.isBlocked !== errand.isBlocked;
-        if (!isOther) move.put('notes', keyOf(errand), GROUP, 0, null);
+        // Something newer may have come under the same name meanwhile: that is still to be told.
+        if (JSON.stringify(now) === JSON.stringify(errand))
+          move.put('notes', keyOf(errand), GROUP, 0, null);
       });
     }
     if (failures.length > 0) throw failures[0];
@@ -73,6 +81,10 @@ export class Errands {
         return this.#post.report(errand.id, errand.person);
       case 'block':
         return this.#post.block(errand.person, errand.isBlocked);
+      case 'read':
+        return this.#post.read(errand.chat, errand.message);
+      case 'cleared':
+        return this.#post.clear(errand.chat, errand.place);
     }
   }
 }

@@ -65,6 +65,9 @@ type Chat = {
   fetched: Map<Uuid, number>;
   /** Of a request: who has not accepted yet. */
   asked: Uuid | null;
+  /** How far each person has read, and has deleted. */
+  read: Map<Uuid, Uuid>;
+  cleared: Map<Uuid, number>;
 };
 type Person = { entries: string[]; version: number };
 /** One device's way to a server, as the server sees it. */
@@ -315,7 +318,20 @@ export class Office implements OfficeOfTests {
       refuse(409, 'id_out_of_window');
     }
   }
+  #tell(person: Uuid, frame: ProtectedFrame): void {
+    if (!this.hasFrames) return;
+    for (const { account, onFrame } of this.#sessions) if (account === person) onFrame(frame);
+  }
+  #isBlocked(one: Uuid, two: Uuid): boolean {
+    return this.blocks.has(`${one} ${two}`) || this.blocks.has(`${two} ${one}`);
+  }
   #queue(chat: Chat, me: Session): QueueAnswer {
+    const person =
+      chat.kind === 'dm'
+        ? ([...chat.people.keys()].find((one) => one !== me.account) ?? null)
+        : null;
+    const isOpen = person !== null && chat.asked === null && !this.#isBlocked(person, me.account);
+    const cleared = chat.cleared.get(me.account) ?? 0;
     return {
       chat: chat.chat,
       kind: chat.kind,
@@ -328,11 +344,13 @@ export class Office implements OfficeOfTests {
       fetched: chat.fetched.get(me.device()) ?? 0,
       invitedAt: chat.invitations.get(me.device())?.place ?? null,
       isRequest: chat.asked === me.account,
-      person: null,
-      read: null,
-      otherRead: null,
-      cleared: 0,
-      isCleared: false,
+      person,
+      read: chat.read.get(me.account) ?? null,
+      otherRead: isOpen ? (chat.read.get(person) ?? null) : null,
+      cleared,
+      isCleared:
+        cleared > 0 &&
+        !chat.envelopes.some(({ kind, place }) => kind === 'text' && place > cleared),
       lists: this.#versionOf(chat),
       rejoins: [],
     };
@@ -419,6 +437,8 @@ export class Office implements OfficeOfTests {
         invitations: new Map(),
         fetched: new Map(),
         asked: person,
+        read: new Map(),
+        cleared: new Map(),
       };
       this.#hasTree(start.invitation);
       this.chats.set(id, chat);
@@ -427,7 +447,10 @@ export class Office implements OfficeOfTests {
     },
     'GET /chat-queues': (me) => ({
       queues: [...this.chats.values()]
-        .filter(({ people }) => people.has(me.account))
+        .filter(({ people, asked, cleared }) => {
+          const isDeclined = asked === me.account && cleared.has(me.account);
+          return people.has(me.account) && !isDeclined;
+        })
         .map((chat) => this.#queue(chat, me)),
       nextCursor: null,
     }),
@@ -463,7 +486,9 @@ export class Office implements OfficeOfTests {
             break;
           }
           left -= 1;
-          const { place, period, epoch, kind, message, bytes, at } = one;
+          const { place, period, epoch, kind, at } = one;
+          const isGone = kind === 'text' && place <= (chat.cleared.get(me.account) ?? 0);
+          const [message, bytes] = isGone ? [null, null] : [one.message, one.bytes];
           const createdAt = new Date(at * 1_000).toISOString();
           envelopes.push({ place, period, epoch, kind, message, bytes, createdAt });
         }
@@ -527,6 +552,27 @@ export class Office implements OfficeOfTests {
       for (const { chat, place } of body.queues) {
         this.#mine(me, chat).fetched.set(me.device(), place);
       }
+      return null;
+    },
+    'POST /chat-queues/{id}/read': (me, { id, body }) => {
+      const chat = this.#mine(me, id);
+      const [other] = [...chat.people.keys()].filter((one) => one !== me.account);
+      if (chat.kind !== 'dm' || other === undefined) return refuse(404, 'not_found');
+      if (this.#isBlocked(other, me.account)) return refuse(404, 'not_found');
+      const { message } = body;
+      if (chat.asked !== null || message <= (chat.read.get(me.account) ?? '')) return null;
+      chat.read.set(me.account, message);
+      this.#tell(me.account, { type: 'chat_read', chat: id, message, isOwn: true });
+      this.#tell(other, { type: 'chat_read', chat: id, message, isOwn: false });
+      return null;
+    },
+    'POST /chat-queues/{id}/cleared': (me, { id, body }) => {
+      const chat = this.#mine(me, id);
+      if (chat.kind !== 'dm') return refuse(404, 'not_found');
+      const place = Math.min(body.place, this.#headOf(chat));
+      if (place <= (chat.cleared.get(me.account) ?? 0)) return null;
+      chat.cleared.set(me.account, place);
+      this.#tell(me.account, { type: 'chat_cleared', chat: id, place });
       return null;
     },
     'POST /chat-queues/{id}/removals': (me, { id, body }) => {

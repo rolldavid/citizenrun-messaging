@@ -9,6 +9,7 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
+import { isShown } from './content.ts';
 import type { Kept } from './kept.ts';
 import type { ChatRow, Line, OutgoingRow, TextRow, WaitReason } from './rows.ts';
 
@@ -51,6 +52,11 @@ export type ChatView = {
   } | null;
   unread: number;
   readPlace: number;
+  /**
+   * In a chat of two: own texts up to this place have been read by the other one. Null while it is a
+   * request, and when nothing was read or it is not known.
+   */
+  otherReadPlace: number | null;
 };
 
 export type LineView = {
@@ -137,8 +143,7 @@ function standingOf({
 function onItsWay({ state, waitsFor }: OutgoingRow): OutgoingState {
   return waitsFor !== null && (state === 'not_sent' || state === 'sending') ? 'waiting' : state;
 }
-const isBubble = ({ content: { t } }: OutgoingRow): boolean =>
-  t === 'text' || t === 'shared' || t === 'help';
+const isBubble = ({ content, isDropped }: OutgoingRow): boolean => !isDropped && isShown(content);
 
 /** Null for what is in no list: the own group, a chat without a word, and one with a blocked person. */
 export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | null> {
@@ -164,6 +169,11 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
       state: isOwn ? 'sent' : null,
     };
   }
+  const asks = isRequest || row.status?.state === 'request';
+  const read =
+    row.otherRead === null || asks
+      ? null
+      : ((await kept.get('texts', row.otherRead)) as Line | null);
   return {
     chat,
     kind,
@@ -173,19 +183,21 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     people,
     ...standingOf(row),
     isTooOld: row.trouble === 'update',
-    isRequest: isRequest || row.status?.state === 'request',
+    isRequest: asks,
     name,
     last,
     unread,
     readPlace,
+    otherReadPlace: read?.chat === chat ? read.place : null,
   };
 }
 
-/** Newest first. A chat somebody has begun and not written in is not among them. */
+/** Newest first. A chat somebody has begun and not written in is not among them, nor a deleted one. */
 export async function listView(kept: Kept): Promise<ChatView[]> {
   const rows = [...kept.chats.values()].filter(
-    ({ status, trouble, last, hasOutgoing, outside }) =>
-      status !== null || outside !== null || trouble !== null || last !== null || hasOutgoing,
+    ({ status, trouble, last, hasOutgoing, outside, isCleared }) =>
+      !isCleared &&
+      (status !== null || outside !== null || trouble !== null || last !== null || hasOutgoing),
   );
   const chats = await Promise.all(rows.map((row) => chatView(kept, row)));
   return chats

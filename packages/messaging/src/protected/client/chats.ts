@@ -34,7 +34,14 @@ export interface ProtectedChats {
   /** "Discard". False: it may have been sent, and stays. */
   discard: (ask: { message: Uuid }) => Promise<boolean>;
   remove: (ask: { chat: Uuid; message: Uuid }) => Promise<null>;
+  /** Seen up to a line. In a chat of two the other one learns of it, but not while it is a request. */
   markRead: (ask: { chat: Uuid; place: number }) => Promise<null>;
+  /**
+   * "Delete conversation", of a chat of two: its texts and what was not sent yet go from every device of
+   * this person. The other one keeps theirs and is not told. A new text brings the chat back, alone. A
+   * request is declined by it.
+   */
+  deleteChat: (ask: { chat: Uuid }) => Promise<null>;
 
   accept: (ask: { chat: Uuid }) => Promise<null>;
   block: (ask: { person: Uuid; isBlocked: boolean }) => Promise<null>;
@@ -50,13 +57,17 @@ export interface ProtectedChats {
 
   /**
    * "Start fresh", when `device` says that this one is new and there are others. The server wants a sign-in
-   * of the last minutes, and refuses with `sign_in_again` otherwise.
+   * of the last minutes, and refuses with `recent_sign_in_required` otherwise.
    */
   startFresh: (ask: null) => Promise<null>;
 
   sync: (ask: null) => Promise<null>;
   /** A frame of the server: a chat has something new. */
   heard: (ask: { chat: Uuid; head: number }) => Promise<null>;
+  /** The frame `chat_read`. `isOwn`: another device of this person has shown it. */
+  heardRead: (ask: { chat: Uuid; message: Uuid; isOwn: boolean }) => Promise<null>;
+  /** The frame `chat_cleared`. */
+  heardCleared: (ask: { chat: Uuid; place: number }) => Promise<null>;
 }
 type Question = keyof ProtectedChats;
 
@@ -98,6 +109,10 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.markRead(chat, place);
       return null;
     },
+    async deleteChat({ chat }) {
+      await engine.deleteChat(chat);
+      return null;
+    },
     async accept({ chat }) {
       await engine.accept(chat);
       return null;
@@ -134,6 +149,14 @@ export function chatsOf(engine: Engine): ProtectedChats {
     heard({ chat, head }) {
       engine.heard(chat, head);
       return Promise.resolve(null);
+    },
+    async heardRead({ chat, message, isOwn }) {
+      await engine.heardRead(chat, message, isOwn);
+      return null;
+    },
+    async heardCleared({ chat, place }) {
+      await engine.heardCleared(chat, place);
+      return null;
     },
   };
 }
@@ -173,6 +196,7 @@ const QUESTIONS = {
   discard: true,
   remove: true,
   markRead: true,
+  deleteChat: true,
   accept: true,
   block: true,
   report: true,
@@ -183,6 +207,8 @@ const QUESTIONS = {
   startFresh: true,
   sync: true,
   heard: true,
+  heardRead: true,
+  heardCleared: true,
 } as const satisfies Record<Question, true>;
 
 /** The questions, asked of whichever page runs the engine. */

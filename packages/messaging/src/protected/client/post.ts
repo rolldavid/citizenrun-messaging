@@ -34,6 +34,16 @@ export type ChatNews = {
   isRequest: boolean;
   /** The version of the chat's people and of their lists. */
   lists: number;
+  /** The other one of two people, also of a chat this device is not in. */
+  person: Uuid | null;
+  /** In a chat of two: the text up to which this person has read, on any device. */
+  read: Uuid | null;
+  /** The same of the other one. Null while it is a request, or somebody is blocked. */
+  otherRead: Uuid | null;
+  /** This person deleted the chat up to that place; 0: never. */
+  cleared: number;
+  /** No text has come since then. */
+  isCleared: boolean;
 };
 
 export type Arrived = { place: number; at: UnixSeconds } & (
@@ -146,6 +156,13 @@ export interface Post {
   invitationTaken(chat: Uuid, place: number): Promise<void>;
   /** The person accepts a request: from now on the server takes texts of this side. */
   accept(chat: Uuid, conversation: Uuid | null): Promise<void>;
+  /** This person has read a chat of two up to that text of the other one, who may see it. */
+  read(chat: Uuid, message: Uuid): Promise<void>;
+  /**
+   * This person has deleted a chat of two up to a place: the other devices do the same. A request that has
+   * no answer is declined by it, and the other one is not told.
+   */
+  clear(chat: Uuid, place: number): Promise<void>;
   /** The application's own way to block somebody. */
   block(person: Uuid, isBlocked: boolean): Promise<void>;
   /** Who is reported, and nothing else. The same id again is the same report. */
