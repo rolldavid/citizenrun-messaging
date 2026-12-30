@@ -970,6 +970,10 @@ impl Core {
         within(input.period.into(), TURN_MAX)?;
         let id = input.chat.0;
         if let Some(chat) = self.chats.get(&id) {
+            // An invitation of the own account opens a chat on the other own devices: it takes a yes.
+            if chat.meta.waits_for_yes {
+                return Err(Error::Held);
+            }
             let known = chat.binding.period;
             let is_lost = matches!(chat.meta.state, ChatState::Broken | ChatState::Out);
             let follows = known.checked_add(1) == Some(input.period);

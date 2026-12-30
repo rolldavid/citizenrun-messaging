@@ -190,7 +190,7 @@ export type ChatState =
   | 'active'
   /**
    * Other people's request: read, and nothing put into the queue before it is accepted. It stays one
-   * through a loss and through every new period, whoever begins it.
+   * through a loss and through every new period of the other side, and this device begins none.
    */
   | 'request'
   /** A change must go first: `neededChange` says which. */

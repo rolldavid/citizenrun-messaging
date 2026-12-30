@@ -1752,6 +1752,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const place = (start.previousPlace ?? 0) + 1;
           const old = chats.get(start.chat);
           if (old !== undefined) {
+            // An invitation of the own account opens a chat on the other own devices: it takes a yes.
+            if (old.waitsForYes) return refuse('held');
             mustFollow(old, start.period);
             const stays = ({ account: of }: { account: Uuid }): boolean =>
               old.binding.roster.some((person) => person.account === of);
