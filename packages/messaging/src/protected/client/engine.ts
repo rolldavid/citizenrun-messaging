@@ -1379,6 +1379,13 @@ export class Engine {
       const own = this.#own;
       if (own !== null) await this.#inTurn(own, () => this.#work(own, false));
       await this.#errands.run();
+      // A chat this person was about to begin as well gives way to this one now.
+      const now = this.#kept.chats.get(chat);
+      const begun = now === undefined ? null : await this.#beginningBefore(now, null);
+      if (begun !== null) {
+        this.#waitsNoMore(begun);
+        await this.#guarded(() => this.#inTurn(begun, () => this.#work(begun, false)));
+      }
       await this.#inTurn(chat, () => this.#work(chat, false));
     });
   }
@@ -1761,6 +1768,9 @@ export class Engine {
       return this.#begin(row, null);
     }
     if (next !== undefined && (await this.#isNotToday(next))) return 'went';
+    if (next?.sealed === null && (await this.#beginningBefore(row, next)) !== null) {
+      throw new Waits('later');
+    }
     const isRenewal = mayRenew && this.#isRenewalDue(row);
     if (next === undefined && !isRenewal && !row.wantsChange) return 'nothing_left';
     if (row.newestLists > row.lists) {
@@ -1809,6 +1819,24 @@ export class Engine {
     return 'went';
   }
 
+  /**
+   * When both begin a chat at the same moment, one of the two beginnings gives way, and its text comes over
+   * into the chat of the other one. Until the server has answered it, nothing written later goes there:
+   * it would stand above the earlier one. The chat in question, or null.
+   */
+  async #beginningBefore(
+    { chat, people, kind }: ChatRow,
+    next: OutgoingRow | null,
+  ): Promise<Uuid | null> {
+    if (kind !== 'dm') return null;
+    for (const one of this.#kept.chats.values()) {
+      if (one.chat === chat || one.pending?.way !== 'start' || !isPair(one.people, people))
+        continue;
+      const [first] = (await this.#kept.outgoing(one.chat)).filter(({ state }) => !isStuck(state));
+      if (first !== undefined && (next === null || first.time <= next.time)) return one.chat;
+    }
+    return null;
+  }
   #withoutList(people: readonly Uuid[]): Waits {
     const { reason, account } = this.#lists.waitedFor(people);
     return new Waits(reason, account);
@@ -3194,6 +3222,8 @@ export class Engine {
       move.changeChat(news.chat, { isOver: false });
       this.#wantRound();
     });
+    // What waited there for the answer to this beginning waits no more.
+    this.#waitsNoMore(news.chat);
     return true;
   }
   /** What waits in one chat waits in another, and nothing is left of the first. */

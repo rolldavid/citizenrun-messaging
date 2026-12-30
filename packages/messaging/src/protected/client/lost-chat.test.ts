@@ -130,6 +130,52 @@ describe('texts that go once more after a chat was lost', () => {
   });
 });
 
+describe('a chat both have begun', () => {
+  it.each([false, true])(
+    'keeps the order of the one whose beginning was not heard, opened anew: %s',
+    async (isAnew) => {
+      const ann = await world.device('ann');
+      const ben = await world.device('ben');
+      world.office.hasFrames = false;
+      const own = await chatWith(ben, ann);
+      world.office.fault = (route, device) =>
+        device === ben.id && route === 'POST /protected-chats' ? 'lost' : null;
+      await ben.write(own, 'first');
+      await ann.write(await chatWith(ann, ben), 'hello');
+      await rounds(ben);
+      const asked = await chatWith(ben, ann);
+      await ben.write(asked, 'second');
+      if (isAnew) await ben.restart();
+      world.office.fault = () => null;
+      await ben.engine.accept(asked);
+      await world.settled();
+      await hours(1, ann, ben);
+      const said = ['first', 'second'];
+      expect(await bothRead(ben, ann)).toEqual([said, said]);
+    },
+  );
+  it('does not wait for a beginning that was refused', async () => {
+    const ann = await world.device('ann');
+    const ben = await world.device('ben');
+    world.office.hasFrames = false;
+    const own = await chatWith(ben, ann);
+    world.office.fault = (route, device) =>
+      device === ben.id && route === 'POST /protected-chats' ? 'lost' : null;
+    await ben.write(own, 'first');
+    await ann.write(await chatWith(ann, ben), 'hello');
+    await rounds(ben);
+    const asked = await chatWith(ben, ann);
+    await ben.write(asked, 'second');
+    world.office.fault = (route, device) =>
+      device === ben.id && route === 'POST /protected-chats'
+        ? new ServerRefusal(400, 'invalid_request')
+        : null;
+    await ben.engine.accept(asked);
+    await hours(3, ann, ben);
+    expect(await read(ann, ben)).toContain('other: second');
+  });
+});
+
 describe('a text its author took back', () => {
   it('does not go once more when its chat was lost meanwhile', async () => {
     const { ann, ben, chat } = await pair();
