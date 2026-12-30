@@ -379,6 +379,28 @@ describe('who a chat is with', () => {
     expect(invitations.length).toBeLessThan(30);
   });
 
+  it('stays a request that is seen, although the server called it none for a while', async () => {
+    const { ann, eve } = await people();
+    const opensNothing: Lies = { invitation: (one) => ({ ...one, welcome: one.secrets }) };
+    lieTo(ann, opensNothing);
+    const hers = await eve.engine.begin(ann.account);
+    await eve.write(hers, 'let me in');
+    const hours = async (count: number): Promise<void> => {
+      for (let hour = 0; hour < count; hour += 1) {
+        await ann.engine.look();
+        await world.pass(3_600);
+      }
+    };
+    await hours(3);
+    const request = { chat: hers, other: eve.account, isRequest: true };
+    expect(await listOf(ann)).toMatchObject([request]);
+    lieTo(ann, { ...opensNothing, queue: (queue) => ({ ...queue, isRequest: false }) });
+    await hours(3);
+    lieTo(ann, opensNothing);
+    await hours(3);
+    expect(await listOf(ann)).toMatchObject([request]);
+  });
+
   it('keeps the conversation it was first under', async () => {
     const { ann, ben } = await people();
     lieTo(ann, { queue: (queue) => ({ ...queue, conversationId: CONVERSATION }) });

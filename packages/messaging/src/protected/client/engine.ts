@@ -1768,7 +1768,8 @@ export class Engine {
       await this.#readFirst(chat);
       return 'went';
     }
-    if (this.#isShutOut(row) && !isAsked(row)) {
+    // Whether this person has said yes is known here. That the server calls it no request is none.
+    if (this.#isShutOut(row) && !row.waitsForYes) {
       await this.#kept.move((move) => {
         move.changeChat(chat, throughNextPeriod(row));
         return Promise.resolve();
