@@ -76,6 +76,9 @@ case $result in
   'protected-core-check: ok'*) ;;
   *)
     "$adb" logcat -d '*:E' | tail -80
+    echo '--- what the application said, and whether it still runs'
+    "$adb" logcat -d | grep -E 'protected-core-|ReactNative|AndroidRuntime|SoLoader|ANR in' | tail -40 || true
+    "$adb" shell pidof org.example.protectedcorecheck || true
     exit 1
     ;;
 esac
