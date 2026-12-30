@@ -1321,8 +1321,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       });
       return { type: 'out', place: envelope.place, by: change.by };
     }
+    // What was known of somebody who is taken out does not hold when they come back.
+    const stays = (of: Uuid): boolean => roleOf(after.binding.roster, of) !== null;
     chats.set(chatId, {
       ...after,
+      leaving: after.leaving.filter(stays),
+      stopped: after.stopped.filter((one) => stays(one.account)),
       pending: null,
       renewAt: isOwn ? now + renewEvery(after.members.length) : after.renewAt,
     });
