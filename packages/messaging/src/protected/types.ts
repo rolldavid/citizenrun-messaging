@@ -1505,7 +1505,12 @@ export type ProtectedRoutes = {
   };
   'GET /chat-queues': {
     query: { cursor?: string };
-    answer: { queues: readonly QueueAnswer[]; nextCursor: string | null };
+    answer: {
+      queues: readonly QueueAnswer[];
+      nextCursor: string | null;
+      /** More people ask than are named here. Then a request is not over because it is missing. */
+      moreRequests?: boolean | undefined;
+    };
   };
   /** Null when `known` is still the number. */
   'GET /chat-queues/{id}/people': {

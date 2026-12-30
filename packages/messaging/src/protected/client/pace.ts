@@ -66,6 +66,20 @@ export const CLIENT_PACE = {
   renewalsPerRound: 3,
   /** A request without an answer after this counts as lost. What the server did with it is asked then. */
   answerWithinSeconds: 30,
+  /**
+   * So many requests about a chat in a row without any answer, and there is no connection. Fewer say
+   * something of these chats alone: they rest, and the others go on.
+   */
+  silencesInARow: 3,
+  /**
+   * What an answer may weigh, as it travels. Whatever is larger is read no further, and is a fault of the
+   * server about that one request.
+   */
+  answerBytes: 4 * 1024 * 1024,
+  /** An invitation into a chat of two people. An honest one is far smaller. */
+  invitationBytes: 1024 * 1024,
+  /** Into a group, and an answer with envelopes, one of which may be a change of a large group. */
+  largeAnswerBytes: 36 * 1024 * 1024,
   /** The same for a part of a large group, which may weigh much. */
   downloadWithinSeconds: 180,
   /** While a code is shown, the server is asked again so often whether it was answered. */

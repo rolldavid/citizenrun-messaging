@@ -28,7 +28,13 @@ export type PostRequest = {
   path: string;
   query: Readonly<Record<string, string>>;
   body: unknown;
+  /** Past so many bytes of the answer's body the application stops reading: `AnswerTooLarge`. */
+  mostBytes: number;
 };
+/** Thrown by the application when an answer weighs more than it may. */
+export class AnswerTooLarge extends Error {
+  override readonly name = 'AnswerTooLarge';
+}
 /** The server answered, and the answer was no. Every other failure counts as no answer. */
 export class ServerRefusal extends Error {
   override readonly name = 'ServerRefusal';
@@ -45,8 +51,8 @@ export class ServerRefusal extends Error {
 export type HttpPostHost = {
   /** The answer's body, read as JSON. */
   request: (request: PostRequest) => Promise<unknown>;
-  /** The bytes behind an address the server gave. */
-  download: (url: string) => Promise<Uint8Array>;
+  /** The bytes behind an address the server gave, and no more than so many: `AnswerTooLarge`. */
+  download: (url: string, mostBytes: number) => Promise<Uint8Array>;
   /** The application's own way to accept a request. */
   accept: (conversation: Uuid | null, chat: Uuid) => Promise<void>;
   /** The application's own way to block somebody, and to take it back. */
@@ -79,6 +85,7 @@ const CODES: Readonly<Record<string, PostErrorCode>> = {
 };
 export function errorOf(error: unknown, route: string): PostError {
   if (error instanceof PostError) return error;
+  if (error instanceof AnswerTooLarge) return new ServerFault(null, route);
   if (!(error instanceof ServerRefusal)) return new PostError('no_answer', null, null, route);
   const { status, code, afterSeconds } = error;
   // Of an error of its own a server cannot say what it has stored.
@@ -109,6 +116,11 @@ function rowsOf(route: ProtectedRoute, value: unknown): readonly unknown[] {
   if (!Array.isArray(value)) throw new ServerFault(null, route);
   return value;
 }
+/** A piece weighs something of its own, so that not even empty ones come without end. */
+const PIECE_BYTES = 64;
+const sizeOf = (value: unknown): number => (typeof value === 'string' ? value.length : 0);
+/** Requests about everything this device has. */
+const BASE = ['/chat-queues', '/chat-devices'];
 const secondsOf = (time: string): UnixSeconds => Math.floor(Date.parse(time) / 1_000);
 const proofOf = (proof: LogProofAnswer | null): LogProof | null =>
   proof === null
@@ -151,18 +163,37 @@ const textOf = (text: OutgoingText): TextBody => ({
 
 /** The way over the routes of `ProtectedRoutes`. */
 export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post {
-  const within = <T>(seconds: number, work: Promise<T>): Promise<T> =>
+  let silences = 0;
+  const within = <T>(seconds: number, work: Promise<T>, isOfOne = false): Promise<T> =>
     new Promise((resolve, reject) => {
       const cancel = given.later(seconds, () => {
-        reject(new PostError('no_answer'));
+        silences += 1;
+        const isAll = !isOfOne || silences > CLIENT_PACE.silencesInARow;
+        reject(isAll ? new PostError('no_answer') : new ServerFault());
       });
-      work.then(resolve, reject).finally(cancel);
+      const isHeard = (error: unknown): void => {
+        if (error === null || error instanceof ServerRefusal) silences = 0;
+      };
+      work
+        .then(
+          (answer) => {
+            isHeard(null);
+            resolve(answer);
+          },
+          (error: unknown) => {
+            isHeard(error);
+            reject(error instanceof Error ? error : new Error('no answer'));
+          },
+        )
+        .finally(cancel);
     });
   const { answerWithinSeconds, downloadWithinSeconds } = CLIENT_PACE;
   const host: Omit<HttpPostHost, 'later'> = {
     now: given.now,
-    request: (request) => within(answerWithinSeconds, given.request(request)),
-    download: (url) => within(downloadWithinSeconds, given.download(url)),
+    // Without the list of the chats, or the device's own, nothing goes on. Any other is about some chats.
+    request: (request) =>
+      within(answerWithinSeconds, given.request(request), !BASE.includes(request.path)),
+    download: (url, most) => within(downloadWithinSeconds, given.download(url, most), true),
     accept: (conversation, chat) => within(answerWithinSeconds, given.accept(conversation, chat)),
     block: (person, isBlocked) => within(answerWithinSeconds, given.block(person, isBlocked)),
   };
@@ -173,6 +204,7 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
       query?: Readonly<Record<string, string | number>>;
       body?: Body<R>;
     },
+    mostBytes: number = CLIENT_PACE.answerBytes,
   ): Promise<Answer<R>> => {
     const [method, path] = route.split(' ') as ['GET' | 'POST', string];
     const query = Object.entries(input.query ?? {}).map(([name, value]) => [name, String(value)]);
@@ -182,6 +214,7 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
         path: path.replace('{id}', input.id ?? ''),
         query: Object.fromEntries(query) as Record<string, string>,
         body: input.body ?? null,
+        mostBytes,
       })) as Answer<R>;
     } catch (error) {
       throw errorOf(error, route);
@@ -236,6 +269,7 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
       const chats: ChatNews[] = [];
       const broken: Uuid[] = [];
       let isWhole = true;
+      let hasMoreRequests = false;
       let cursor: string | null = null;
       do {
         const query: Record<string, string> = cursor === null ? {} : { cursor };
@@ -246,16 +280,18 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
           else if (chat !== null) broken.push(chat);
           else isWhole = false;
         }
+        hasMoreRequests ||= answer.moreRequests === true;
         // The same page again would never end.
         const isSame: boolean = answer.nextCursor !== null && answer.nextCursor === cursor;
         if (isSame) isWhole = false;
         cursor = isSame ? null : answer.nextCursor;
       } while (cursor !== null);
-      return { chats, broken, isWhole };
+      return { chats, broken, isWhole, hasMoreRequests };
     },
     async arrived(wanted) {
       const route = 'POST /chat-queues/envelopes';
-      const { queues, more } = await send(route, { body: { queues: wanted } });
+      const { largeAnswerBytes } = CLIENT_PACE;
+      const { queues, more } = await send(route, { body: { queues: wanted } }, largeAnswerBytes);
       const from = new Map(wanted.map(({ chat, after }) => [chat, after]));
       const broken: Uuid[] = [];
       const chats = rowsOf(route, queues).flatMap((row) => {
@@ -284,23 +320,33 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
     async fetched(places) {
       await send('POST /chat-queues/fetched', { body: { queues: places } });
     },
-    async invitation(chat, place) {
-      const query = { place };
-      const answer = await send('GET /chat-queues/{id}/invitation', { id: chat, query });
+    async invitation(chat, place, kind) {
+      const route = 'GET /chat-queues/{id}/invitation';
+      const { invitationBytes, largeAnswerBytes } = CLIENT_PACE;
+      const most = kind === 'group' ? largeAnswerBytes : invitationBytes;
+      const answer = await send(route, { id: chat, query: { place } }, most);
       const tree: Uint8Array[] = [];
-      const pieces = rowsOf('GET /chat-queues/{id}/invitation', answer.tree);
-      for (const { bytes, url } of pieces as typeof answer.tree) {
+      const pieces = rowsOf(route, answer.tree) as typeof answer.tree;
+      let left = most;
+      const takes = (bytes: number): void => {
+        left -= bytes;
+        if (left < 0) throw new ServerFault(null, route);
+      };
+      // An application may have read more than it was told. Nothing of that is worked on.
+      for (const one of [answer.welcome, answer.secrets, answer.roster]) takes(sizeOf(one));
+      for (const { bytes } of pieces) takes(sizeOf(bytes) + PIECE_BYTES);
+      for (const { bytes, url } of pieces) {
         if (bytes !== null) tree.push(bytesOf(bytes));
         else if (url !== null) {
-          tree.push(
-            await host.download(url).catch(() => {
-              throw new PostError('no_answer');
-            }),
-          );
+          const piece = await host.download(url, left).catch((error: unknown) => {
+            throw errorOf(error, route);
+          });
+          takes(piece.length);
+          tree.push(piece);
         }
       }
       const { welcome, secrets, roster } = answer;
-      return readAs('GET /chat-queues/{id}/invitation', () => ({
+      return readAs(route, () => ({
         welcome: bytesOf(welcome),
         secrets: bytesOf(secrets),
         roster: bytesOf(roster),

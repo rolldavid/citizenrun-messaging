@@ -3,7 +3,7 @@ import type { ProtectedRoutes, Uuid } from '../types.ts';
 import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
-import { ServerRefusal } from './http-post.ts';
+import { AnswerTooLarge, ServerRefusal } from './http-post.ts';
 
 // Whom this person has not accepted stays a request, whatever the server says, and however many of them
 // there are, they keep nobody's own chats waiting.
@@ -92,6 +92,22 @@ describe('a request nobody has accepted', () => {
     });
   });
 
+  it('does not end because the server names only some of them', async () => {
+    const { ann, chat } = await asked();
+    world.office.requestsNamed = 0;
+    world.office.asked();
+    await rounds(ann);
+    expect(await rowOf(ann, chat)).toMatchObject({ state: 'request', hasEnded: false });
+    // Nor does it ask again and again because there are more.
+    await world.pass(3_600);
+    expect(world.office.asked(ann.account).length).toBeLessThan(6);
+    world.office.requestsNamed = 20;
+    await ann.engine.accept(chat);
+    world.office.requestsNamed = 0;
+    await rounds(ann);
+    expect(await rowOf(ann, chat)).toMatchObject({ state: 'active', isRequest: false });
+  });
+
   it('can be accepted after its end, and the next text begins another chat', async () => {
     const { ann, eve, chat } = await asked();
     world.office.chats.delete(chat);
@@ -174,6 +190,7 @@ describe('many strangers', () => {
         isBad && account === ann.account && [...strange].some((one) => route.includes(`${one}/inv`))
           ? { ...(answer as Invitation), welcome: 'AAAA' }
           : answer;
+      world.office.requestsNamed = Infinity;
       isLimited(ann);
       void ann.engine.sync();
       await world.settled();
@@ -198,4 +215,88 @@ describe('many strangers', () => {
     },
     60_000,
   );
+});
+
+describe('an invitation that is slow or too large', () => {
+  /** Ann knows Ben. Eve asks, and Cleo, whom Ann knows, has begun another chat. */
+  async function invited() {
+    const ann = await world.device('ann');
+    const ben = await world.device('ben');
+    const eve = await world.device('eve');
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await rounds(ben);
+    await ben.engine.accept(chat);
+    await rounds(ben, ann);
+    world.office.hasFrames = false;
+    const hers = await eve.engine.begin(ann.account);
+    await eve.write(hers, 'buy this');
+    return { ann, ben, eve, chat, hers };
+  }
+  const isInvitation = (route: string): boolean => route.endsWith('/invitation');
+
+  it('keeps no text waiting, neither one to write nor one to read', async () => {
+    const { ann, ben, chat, hers } = await invited();
+    let isSlow = true;
+    world.office.fault = (route, device) =>
+      isSlow && device === ann.id && route.endsWith('/invitation') ? 'silent' : null;
+    void ann.engine.sync();
+    await world.settled();
+    await ann.write(chat, 'two');
+    await ben.write(chat, 'three');
+    void ann.engine.sync();
+    await world.pass(3);
+    await rounds(ben);
+    expect(await ben.reads(chat)).toContain('other: two');
+    expect(await ann.reads(chat)).toContain('other: three');
+    await world.pass(60);
+    expect(ann.engine.state).toBe('ready');
+    isSlow = false;
+    await world.pass(2 * 3_600);
+    expect(await ann.reads(hers)).toEqual(['other: buy this']);
+  });
+
+  it.each(['the application', 'the client'])('ends that one request, by %s', async (by) => {
+    const { ann, ben, chat, hers } = await invited();
+    await ben.write(chat, 'two');
+    let isLarge = true;
+    lie = (account, route, answer) => {
+      if (!isLarge || account !== ann.account || !isInvitation(route.split('?')[0] ?? '')) {
+        return answer;
+      }
+      if (by === 'the application') throw new AnswerTooLarge();
+      return { ...(answer as Invitation), welcome: 'A'.repeat(4 * 1024 * 1024) };
+    };
+    const joined = ann.calls.get('join') ?? 0;
+    await rounds(ann);
+    expect(ann.engine.state).toBe('ready');
+    expect(await ann.reads(chat)).toContain('other: two');
+    await world.pass(2 * 3_600);
+    expect(await rowOf(ann, hers)).toMatchObject({ isNotOpened: true });
+    expect(ann.calls.get('join') ?? 0).toBe(joined);
+    isLarge = false;
+    await world.pass(9 * 3_600);
+    expect(await ann.reads(hers)).toEqual(['other: buy this']);
+  });
+
+  it('says how much an answer may weigh', async () => {
+    const { ann } = await invited();
+    const most = new Map<string, number>();
+    const { office } = world;
+    const host = office.host.bind(office);
+    office.host = (session) => {
+      const own = host(session);
+      return {
+        ...own,
+        request: (request) => {
+          most.set(request.path.split('/').at(-1) ?? '', request.mostBytes);
+          return own.request(request);
+        },
+      };
+    };
+    await ann.restart();
+    await rounds(ann);
+    expect(most.get('invitation')).toBeLessThanOrEqual(1024 * 1024);
+    expect([...most.values()].every((one) => one > 0 && one < 64 * 1024 * 1024)).toBe(true);
+  });
 });

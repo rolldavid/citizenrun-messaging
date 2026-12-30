@@ -202,6 +202,8 @@ export interface Post {
     broken: readonly Uuid[];
     /** False: some may be missing, so that one which is not named may still be there. */
     isWhole: boolean;
+    /** More people ask than the server names: a request that is missing is not over because of it. */
+    hasMoreRequests: boolean;
   }>;
   /**
    * What came after a place, of many chats at once and in its order. With `more` there is something
@@ -218,6 +220,7 @@ export interface Post {
   invitation(
     chat: Uuid,
     place: number,
+    kind: ChatKind,
   ): Promise<Pick<JoinInput, 'welcome' | 'secrets' | 'roster' | 'tree'>>;
   invitationTaken(chat: Uuid, place: number): Promise<void>;
   /** The person accepts a request: from now on the server takes texts of this side. */

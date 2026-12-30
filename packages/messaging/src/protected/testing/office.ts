@@ -143,6 +143,8 @@ export class Office implements OfficeOfTests {
   readonly pieces = new Map<Hash, string>();
   readonly pairings = new Map<Uuid, Pairing>();
   readonly #asked: { account: Uuid; route: string }[] = [];
+  /** Waiting requests a list of chats names. The others come when there is room. */
+  requestsNamed = 20;
   /** Envelopes in one answer. */
   answerSize = 200;
   fault: (route: string, device: Uuid) => Fault = () => null;
@@ -610,18 +612,22 @@ export class Office implements OfficeOfTests {
       this.#begin(chat, me, start);
       return this.#queue(chat, me);
     },
-    'GET /chat-queues': (me) => ({
-      queues: [...this.chats.values()]
-        .filter(
-          ({ people, asked, declinedAt }) =>
-            people.has(me.account) &&
-            !this.#hasDeclined({ asked, declinedAt }, me.account) &&
-            // A chat with somebody blocked is hidden from both, and comes back afterwards.
-            ![...people.keys()].some((one) => this.#isBlocked(one, me.account)),
-        )
-        .map((chat) => this.#queue(chat, me)),
-      nextCursor: null,
-    }),
+    'GET /chat-queues': (me) => {
+      const all = [...this.chats.values()].filter(
+        ({ people, asked, declinedAt }) =>
+          people.has(me.account) &&
+          !this.#hasDeclined({ asked, declinedAt }, me.account) &&
+          // A chat with somebody blocked is hidden from both, and comes back afterwards.
+          ![...people.keys()].some((one) => this.#isBlocked(one, me.account)),
+      );
+      const waiting = all.filter(({ asked }) => asked === me.account);
+      const unnamed = waiting.slice(this.requestsNamed);
+      return {
+        queues: all.filter((one) => !unnamed.includes(one)).map((chat) => this.#queue(chat, me)),
+        nextCursor: null,
+        moreRequests: unnamed.length > 0,
+      };
+    },
     'GET /chat-queues/{id}/people': (me, { id, query }) => {
       const chat = this.#mine(me, id);
       const lists = this.#versionOf(chat);

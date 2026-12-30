@@ -287,7 +287,11 @@ export const ProtectedQueueSchema = named(
 );
 export const ProtectedQueuePageSchema = named(
   'ProtectedQueuePage',
-  z.object({ queues: z.array(ProtectedQueueSchema), nextCursor: z.string().nullable() }),
+  z.object({
+    queues: z.array(ProtectedQueueSchema),
+    nextCursor: z.string().nullable(),
+    moreRequests: z.boolean().optional(),
+  }),
 );
 export const ProtectedQueuesQuerySchema = named(
   'ProtectedQueuesQuery',

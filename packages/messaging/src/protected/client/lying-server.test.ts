@@ -142,7 +142,8 @@ describe('a first text', () => {
       await ben.engine.sync();
       const [his] = await listOf(ben);
       expect(his?.last?.content).toMatchObject({ body: 'for ben only' });
-      await ann.engine.sync();
+      // She had not been let in before, for the server had named another one. That rests for a while.
+      await world.pass(9 * 3_600);
       const asks = (await listOf(ann)).find(({ other }) => other === eve.account);
       expect(asks?.chat).toBe(hers);
       expect(world.unforeseen).toEqual([]);

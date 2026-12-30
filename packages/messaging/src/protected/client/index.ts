@@ -4,7 +4,7 @@ export { askedEngine, chatsOf, chatsThrough } from './chats.ts';
 export type { ProtectedChats } from './chats.ts';
 export { Engine } from './engine.ts';
 export type { EngineHost, EngineNews, EngineState } from './engine.ts';
-export { ServerRefusal, httpPost } from './http-post.ts';
+export { AnswerTooLarge, ServerRefusal, httpPost } from './http-post.ts';
 export type { HttpPostHost, PostRequest } from './http-post.ts';
 export { AskedError, oneOfMany, processLocks } from './one-of-many.ts';
 export type { Channel, Engine as AskedEngine, Locks, OneOfMany, PagesHost } from './one-of-many.ts';

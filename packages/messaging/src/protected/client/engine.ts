@@ -123,6 +123,9 @@ export class Engine {
   #isListening = false;
   readonly #noRenewalBefore = new Map<Uuid, UnixSeconds>();
   #round: Promise<void> | null = null;
+  /** Strangers are being taken in, beside the rounds. */
+  #meeting: Promise<void> | null = null;
+  #onRoundWanted: (() => void) | null = null;
   #isRoundWanted = false;
   #failures = 0;
   /** Chats on which the server failed one after the other. */
@@ -280,7 +283,9 @@ export class Engine {
     this.#cancelRetry?.();
     this.#cancelReport?.();
     this.#cancelAsk?.();
+    this.#onRoundWanted?.();
     await this.#round;
+    await this.#meeting;
     await Promise.all(this.#turns.values());
     await this.#kept.settled();
   }
@@ -337,6 +342,7 @@ export class Engine {
     if (this.#isClosed) return Promise.resolve();
     if (this.#round !== null) {
       this.#isRoundWanted = true;
+      this.#onRoundWanted?.();
       return this.#round;
     }
     this.#cancelRetry?.();
@@ -351,8 +357,10 @@ export class Engine {
     return this.#round;
   }
   #wantRound(): void {
-    if (this.#round !== null) this.#isRoundWanted = true;
-    else this.#roundIn(CLIENT_PACE.retrySeconds[0]);
+    if (this.#round !== null) {
+      this.#isRoundWanted = true;
+      this.#onRoundWanted?.();
+    } else this.#roundIn(CLIENT_PACE.retrySeconds[0]);
   }
   #wantsRound(): boolean {
     return this.#isRoundWanted && !this.#isClosed;
@@ -381,13 +389,16 @@ export class Engine {
     const before = [...this.#kept.chats.values()].filter(({ isNew }) => !isNew);
     await unlessRefused(async () => {
       try {
-        const { chats: all, broken, isWhole } = await this.#post.chats();
+        const { chats: all, broken, isWhole, hasMoreRequests } = await this.#post.chats();
         this.#isWell = true;
         news = all.filter((one) => this.#isHeard(one));
         for (const { chat } of all) this.rests.went('row', chat);
         for (const chat of broken) this.rests.failed('row', chat);
         const there = new Set([...all.map(({ chat }) => chat), ...broken]);
-        const isGone = ({ kind, chat }: ChatRow) => isWhole && kind === 'dm' && !there.has(chat);
+        const isUnnamed = (row: ChatRow): boolean =>
+          hasMoreRequests && (isAsked(row) || row.isRequest);
+        const isGone = (row: ChatRow): boolean =>
+          isWhole && row.kind === 'dm' && !there.has(row.chat) && !isUnnamed(row);
         gone.push(...before.filter(isGone));
       } catch (error) {
         if (!(error instanceof ServerFault)) throw error;
@@ -415,15 +426,6 @@ export class Engine {
     await this.#leave(gone);
     // Without a list of the chats the ones that are known go on all the same.
     const known = this.#isWell ? news.map(({ chat }) => chat) : [...this.#kept.chats.keys()];
-    /** What a chat has to tell the server, each in its turn. */
-    const tell = (all: readonly { chat: Uuid; isRenewal: boolean }[]) =>
-      this.#each(all, ({ chat, isRenewal }) =>
-        this.rests.isWaiting(chat, this.#standsOf(chat))
-          ? Promise.resolve()
-          : this.#byItself('writing', chat, () =>
-              this.#inBothTurns(chat, () => this.#work(chat, isRenewal)),
-            ),
-      );
     await unlessRefused(() => this.#fetch(known, !this.#isWell));
     let renewals = 0;
     const work = [...this.#kept.chats.values()].map((row) => {
@@ -433,27 +435,21 @@ export class Engine {
     });
     // Before a text the server would refuse without it.
     await this.#errands.run((errand) => errand.do === 'accept');
-    await tell(work);
-    // Whoever is unknown comes after everybody who is known, and a few at a time.
-    const taken: Uuid[] = [];
-    for (const one of unknown) {
-      if (this.rests.isResting('reading', one.chat)) continue;
-      const pause = this.#pauseForStrangers();
-      if (pause > 0) {
-        this.#roundIn(pause);
-        break;
-      }
-      await unlessRefused(() => this.#takeIn(one));
-      taken.push(one.chat);
-    }
-    if (taken.length > 0) {
-      // One of them may follow a chat that has ended.
-      await this.#gather();
-      await this.#leave(gone);
-      await unlessRefused(() => this.#fetch(taken));
-      await tell(taken.map((chat) => ({ chat, isRenewal: false })));
-    }
+    await this.#tell(work);
     await this.#errands.run();
+    // Whoever is unknown comes after everybody who is known. Nothing else waits for them to end.
+    if (unknown.length > 0) {
+      this.#meeting ??= this.#guarded(() => this.#meet(unknown, gone)).finally(() => {
+        this.#meeting = null;
+      });
+    }
+    if (this.#meeting !== null && !this.#isRoundWanted) {
+      const wanted = new Promise<void>((resolve) => {
+        this.#onRoundWanted = resolve;
+      });
+      await Promise.race([this.#meeting, wanted]);
+      this.#onRoundWanted = null;
+    }
     this.#reportLater();
     const pause = this.rests.nextAfter(begun);
     if (pause !== null) this.#roundIn(pause);
@@ -462,10 +458,44 @@ export class Engine {
     if (refusal !== undefined) throw refusal;
   }
 
+  /** What chats have to tell the server, each in its turn. */
+  #tell(all: readonly { chat: Uuid; isRenewal: boolean }[]): Promise<void> {
+    return this.#each(all, ({ chat, isRenewal }) =>
+      this.rests.isWaiting(chat, this.#standsOf(chat))
+        ? Promise.resolve()
+        : this.#byItself('writing', chat, () =>
+            this.#inBothTurns(chat, () => this.#work(chat, isRenewal)),
+          ),
+    );
+  }
+  /** Takes in a few of the chats somebody unknown has begun. */
+  async #meet(unknown: readonly ChatNews[], gone: readonly ChatRow[]): Promise<void> {
+    const taken: Uuid[] = [];
+    for (const one of unknown) {
+      if (this.#isClosed) return;
+      if (this.rests.isResting('reading', one.chat)) continue;
+      const pause = this.#pauseForStrangers();
+      if (pause > 0) {
+        this.#roundIn(pause);
+        break;
+      }
+      await this.#takeIn(one);
+      taken.push(one.chat);
+    }
+    if (taken.length === 0) return;
+    // One of them may follow a chat that has ended.
+    await this.#gather();
+    await this.#leave(gone);
+    await this.#fetch(taken);
+    await this.#tell(taken.map((chat) => ({ chat, isRenewal: false })));
+    await this.#errands.run();
+  }
   /** Joins a chat this device was invited to. One it does not get into rests, as any that fails. */
   #takeIn({ chat, invitedAt, period }: ChatNews): Promise<void> {
     return this.#byItself('reading', chat, () =>
       this.#inTurn(chat, async () => {
+        // It may have been done while this one waited for its turn.
+        if (this.#kept.chats.get(chat)?.status != null) return;
         await this.#lists.read(chat);
         await this.#join(chat, invitedAt ?? 0, period);
         const { status = null, trouble = null } = this.#kept.chats.get(chat) ?? {};
@@ -869,10 +899,11 @@ export class Engine {
 
   /** Takes the invitation that stands at a place. */
   async #join(chat: Uuid, place: number, period: number): Promise<void> {
-    if (!this.#kept.chats.has(chat)) return;
+    const { kind } = this.#kept.chats.get(chat) ?? {};
+    if (kind === undefined) return;
     let invitation: Awaited<ReturnType<Post['invitation']>>;
     try {
-      invitation = await this.#post.invitation(chat, place);
+      invitation = await this.#post.invitation(chat, place, kind);
     } catch (error) {
       if (!(error instanceof PostError) || error.code !== 'refused') throw error;
       // Nobody brought this device in.
@@ -2503,12 +2534,14 @@ export class Engine {
     if (old.newestOther !== null && !hasBegun) {
       add({ type: 'restarted', chat: to, place: 0, at });
     }
+    let hasSameKeys = old.status !== null;
     if (old.status !== null) {
       await this.#kept.open(from);
       const { binding } = await this.#core.chats.status(from, at);
       for (const { account, identity } of binding.roster) {
         if (account === this.#core.device.account || identity === null) continue;
         const { list, identityChangedAt } = await this.#core.lists.contact(account, at);
+        if (list?.identity !== identity) hasSameKeys = false;
         if (identityChangedAt === null || list === null || list.identity === identity) continue;
         const isSaid = notes.some(
           (note) => note.type === 'new_keys' && note.by === account && note.at >= identityChangedAt,
@@ -2520,9 +2553,11 @@ export class Engine {
       move.took(await this.#core.chats.forget(from));
       this.#kept.isOpen(from, false);
     }
-    // Whom this person knows does not ask again because the server has ended their chat.
+    // Whom this person has written with does not ask again because the server has ended their chat. With
+    // other keys they do.
     const now = move.chat(to);
-    if (now !== null && !isAsked(old) && isAsked(now)) {
+    const isKnown = !isAsked(old) && (old.isAccepted || old.newestOther !== null) && hasSameKeys;
+    if (now !== null && isKnown && isAsked(now)) {
       if (now.status !== null) {
         await this.#kept.open(to);
         const { status } = move.took(await this.#core.chats.acceptRequest(to, at));
@@ -2666,7 +2701,7 @@ export class Engine {
   }
   async #isInvited(chat: Uuid, place: number): Promise<boolean> {
     try {
-      await this.#post.invitation(chat, place);
+      await this.#post.invitation(chat, place, this.#kept.chats.get(chat)?.kind ?? 'dm');
       return true;
     } catch (error) {
       if (error instanceof PostError && error.code === 'refused') return false;

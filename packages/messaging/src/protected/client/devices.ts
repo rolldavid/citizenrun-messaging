@@ -241,7 +241,7 @@ export class DeviceSetup {
     if (answer === null || place === null) return false;
     const own = (await this.#post.chats()).chats.find(({ kind }) => kind === 'own');
     if (own === undefined) return false;
-    const invitation = await this.#post.invitation(own.chat, place);
+    const invitation = await this.#post.invitation(own.chat, place, 'own');
     const { account } = this.#core.device;
     const { chat, period, conversation, room, lists } = own;
     try {
