@@ -99,6 +99,49 @@ describe('another list in the place of the own one', () => {
     await both(ann, ben, chat);
   });
 
+  // Whoever stands in it: the identity is another one, and this client leaves that to the core.
+  it.each(['began the list', 'came by a code'])(
+    'takes no text out, and puts nobody out for good, when it names a device that %s',
+    async (how) => {
+      const { ann, ben, chat, say, false1 } = await two();
+      let who = ann;
+      if (how === 'came by a code') {
+        who = await world.device('ann', 'Browser');
+        const { text } = await chatsOf(who.engine).showCode(null);
+        const { request } = await chatsOf(ann.engine).readCode({ text });
+        await chatsOf(ann.engine).connect({ request });
+        await world.pass(120);
+      }
+      const truth = world.office.people.get(ann.account)?.entries ?? [];
+      const like = new Uint8Array(Buffer.from(false1[0] ?? '', 'base64url'));
+      const forged = kit().forged(like, ann.account, who.id);
+      await rounds(ann, ben, who);
+      say([Buffer.from(forged).toString('base64url')]);
+      await who.restart();
+      await rounds(who, who);
+      expect(await deviceOf(who)).toMatchObject({ state: 'replaced' });
+      const count = (): number => world.office.chats.get(chat)?.envelopes.length ?? 0;
+      const before = count();
+      await who.write(chat, 'three');
+      for (let hour = 0; hour < 3; hour += 1) {
+        await world.pass(3_600);
+        await rounds(who);
+      }
+      expect(count()).toBe(before);
+      expect(await deviceOf(who)).toMatchObject({ state: 'replaced' });
+      say(truth);
+      await world.pass(3_600);
+      await rounds(who, ben, who);
+      expect(await deviceOf(who)).toMatchObject({ state: 'active' });
+      expect(who.engine.state).toBe('ready');
+      expect(await ben.reads(chat)).toContain('other: three');
+      await ben.write(chat, 'four');
+      await world.pass(300);
+      await rounds(who);
+      expect(await who.reads(chat)).toContain('other: four');
+    },
+  );
+
   it('is seen, and over, while the application is open', async () => {
     const { ann, ben, chat, say, truth, false1 } = await two();
     say(false1);
