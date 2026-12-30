@@ -2,7 +2,7 @@
 
 Private messages and groups that only the devices of the people in them can read. This page is the interface between four parts: the **core** (all cryptography), the **client** (order, sending, storage), the **server** and the **screens**. The exact shapes are in [`src/protected/types.ts`](src/protected/types.ts); where the two differ, the types count and this page has a mistake.
 
-The interface stands. The core behind it is being built. **Two people can write to each other with it today.** A second device comes in by its code. Groups are in it, tested with four people and with a thousand of three devices each, on a desktop computer and not yet on a phone. Files are in it. Recovery with a passkey is in it; on a phone the module asks for the passkey, and no real phone has tried that yet. The checks of the log are in it, and count as soon as the application opens the core with the keys of a log. Nothing here has been examined by anybody outside, and no screen may say so.
+The interface stands. The core behind it is being built. **Two people can write to each other with it today.** A second device comes in by its code. Groups are in the core and not yet in the client: tested with up to a thousand people, in a browser on a desktop computer and not yet on a phone. What they still lack stands at the end of section 5. Files are in it. Recovery with a passkey is in it; on a phone the module asks for the passkey, and no real phone has tried that yet. The checks of the log are in it, and count as soon as the application opens the core with the keys of a log. Nothing here has been examined by anybody outside, and no screen may say so.
 
 Contents: 1 What it does and does not · 2 Building blocks · 3 Byte formats · 4 Rules of the core · 5 Order of calls · 6 States and errors · 7 Server · 8 Sizes · 9 The core of tests · 10 Every cryptographic step
 
@@ -171,7 +171,7 @@ Every call that returns `writes` is followed by **one transaction** that stores 
 - **Removing a text:** the content `remove` to the chat, which every device follows when the author sent it, and `POST …/removals` with the token, which clears the bytes for whoever has not fetched them. Another device of the author has no token and sends `remove` alone.
 - **Reading:** `open` in the order of places. A place the server says has ended is passed with `skip`. `broken` is ended by a new period: `start` with the next number and `previousPlace`, `POST periods`; the first in the queue wins. Places and running numbers go on through the new period.
 - **Joining:** `GET invitation`, the pieces of the tree, `join`, store, `invitation/taken`. In a group the lists follow in the background, those of people who write first.
-- **Large groups:** the state of a full one takes much memory (about 140 MB with 3,000 devices, measured on a desktop computer). One is open in the core at a time, and `unload` closes it when the chat is left. Measured on the same computer, natively and not in a browser: to start one takes 5 seconds, to enter it 1 second, to make or read a change half a second, a text 25 to 50 milliseconds. A change is 3.4 MB, 4.2 MB with 99 new devices. Each change writes the record of the tree anew, 15 MB, and each text records of 200 KB: store them in one step, and do not copy them more often than needed.
+- **Large groups:** the figures stand in section 8. One group is open in the core at a time, and `unload` closes it when the chat is left. Each change writes the record of the tree anew, 6 MB with a thousand devices, and each text about 130 KB: store what one answer of the server brings in one step, and do not copy it more often than needed.
 - **Requests:** a chat of two people from somebody else starts as `request`. **Whether a chat waits for the person's yes is a fact of its own:** `acceptRequest` alone ends it, in every state, and may be said again. It stays through `broken`, `out`, a restart and every new period, whoever begins it: after `started` or `join` the chat is `request` again. Until then nothing is sealed and no change is made, not even with an own start. The client calls `acceptRequest` when the person pressed "Accept" or writes to that person first, or when another own device says that it was done there; never because of a word of the server, its `isRequest` among them. A chat of which this device has no record, after `forget` or a restore, counts as begun here when this device begins its next period: there the client's own note of the missing yes has to do.
 - **Files:** `files.seal`, pieces of 64 KB in order, upload, `finish`; the handle goes into `seal`. Opening: pieces in order; nothing is shown or saved before `finish`. A small picture is a file of its own.
 - **Recovery:** `recovery.create`, `POST entries`, `POST /chat-archive` with the sealed recovery key, then `check` with the passkey asked again and the sealed key as the server gives it back; only then "ready". `own_archive` in the own group gives the other devices the public key they write to, and names the recovery key of the list it belongs to (`device`, from the answer of `create`); none of them can read the archive. A word for a recovery key that is not on the list waits until the list names it, a later word takes the place of an earlier one, and once the recovery key goes from the list no device writes for it any more. `add` takes the next number the server names; `archive_moved` means ask and call again. Back on a new device: `restore` with the sealed key and the last piece of the archive (`newest`), `POST entries`, `read` every piece from 1 and pass those that are refused, `done`; a new period of the own group follows. `remove` gives an entry, and the server deletes the archive with it. Until the server has taken the entry of `restore`, the same call is made again with the list as it is then. The sealed recovery key opens only if the same passkey made it (HPKE with a pre-shared key) and names the identity of the list, so that a server cannot put a list or key of its own in its place. A piece counts only with the signature of a device that was on the list at the number it names; **a device that was taken off and a server that helps it could add false pieces with an older number.** **Each piece says up to which entry and hash the own list went when it was written.** If the server gives a shorter list or another one, `restore` and `read` throw `list_older`: `restore` signs nothing, and the client ends the restoring, says so, and asks for the list again; `done` is not called. **Without the log a restore cannot see a list and an archive that were cut off together,** nor that there is an archive when the server says there is none: the server chooses which piece is the last. The device then lacks the newest texts and goes by a list of before, on which a device that was taken off stands again, and signs an entry under a number that is taken. Contacts who saw the true one are told `fraud`. So after a restore the client shows the devices of the list and asks whether one of them is gone. With the log the restored device sees on its first look at the own name that the list was longer.
@@ -207,6 +207,17 @@ Open, and only a real phone can show it:
 - whether one passkey gives the same 32 bytes in a browser, on iOS and on Android. If it does not, an archive opens only where it was made;
 - which applications that keep passkeys on Android answer to `prf`;
 - whether a passkey that was made without asking for `prf` can do it later. Where it cannot, a new passkey is needed.
+
+### Groups: what is not there yet
+
+The core and the tests have the rules of section 4 for groups. These parts are missing, or do not hold for a large group:
+
+- **The client begins no groups.** It has no calls for roles, does not hand on who is stopped (`absent` with `stopped`), does not ask for the lists of `unchecked` people, and offers no `askAgain` with `asItIs`. It would give everybody the role of an owner, which the core refuses.
+- **More devices than fit.** A group holds 3,000 devices, and a thousand people with up to five each may have more. The core then names devices in `needed` that no change can add (`too_many_devices`), and nobody writes. Until both the core and the server name only as many as fit, a group must stay below 3,000 listed devices.
+- **Checking everybody against the log.** One proof is 5.4 KB. For a thousand people that is 5.4 MB on each device each time, every three days: too much for a phone. It holds for a chat of two and a small group.
+- **Long lists are read from their first entry.** An entry is 4 to 6.5 KB, and there is no shorter beginning yet. Whoever changes devices often makes every new member of their groups load all of it.
+- **After `leave`** a device makes no further change in that group. The core does not refuse it one; the client has to keep to it.
+- **A suspended person's devices** still hold the keys until somebody who leads makes a change. Only the server keeps new texts from them until then.
 
 ## 6. States and errors
 
@@ -257,24 +268,42 @@ Order of the checks for a text, in that transaction: (1) message id known: the s
 
 Measured with this suite where the row says so. The rest is **calculated** from measurements with the suite `0x0011`, which differs in the signatures alone, and the lengths of keys and signatures.
 
-| Thing                                                 | Size                                |
-| ----------------------------------------------------- | ----------------------------------- |
-| Public key, signature                                 | 1.3 KB, 2.4 KB                      |
-| Key package                                           | about 8.7 KB                        |
-| Short text                                            | 2.9 KB, measured                    |
-| A renewal between two devices                         | 10 KB, measured                     |
-| Offer of a new device, answer to it                   | 13.7 KB, 1.3 KB; measured           |
-| The core in a browser                                 | 2.2 MB, 0.8 MB compressed; measured |
-| Proof of the newest list, with its state's signature  | 5.4 KB with 10,000 names; measured  |
-| A renewal once 32 devices have renewed, 3,000 devices | 104 KB, measured                    |
-| Taking out a phone then                               | 258 KB, measured                    |
-| First change after the start, 3,000 devices           | about 3.6 MB                        |
-| Tree of 3,000 devices                                 | about 15 MB                         |
-| Pieces of it that one addition alters                 | about 0.3 MB                        |
-| Welcome: part for all, for each device                | about 3 KB, 1.4 KB                  |
-| List entry: first, later device                       | about 4 KB, 6.5 KB                  |
+| Thing                                                | Size                                |
+| ---------------------------------------------------- | ----------------------------------- |
+| Public key, signature                                | 1.3 KB, 2.4 KB                      |
+| Key package                                          | about 8.7 KB                        |
+| Short text                                           | 2.9 KB, measured                    |
+| A renewal between two devices                        | 10 KB, measured                     |
+| Offer of a new device, answer to it                  | 13.7 KB, 1.3 KB; measured           |
+| The core in a browser                                | 2.2 MB, 0.8 MB compressed; measured |
+| Proof of the newest list, with its state's signature | 5.4 KB with 10,000 names; measured  |
+| Tree of 3,000 devices                                | about 15 MB                         |
+| Welcome: part for all, for each device               | about 3 KB, 1.4 KB                  |
+| List entry: first, later device                      | about 4 KB, 6.5 KB                  |
 
-Joining a full group is a download of the whole tree, once for each device. Starting a group of 3,000 devices at once means 26 MB of packages and a tree of 15 MB for the phone that does it. What a phone carries has to be measured on phones; `groupPeople` and `groupDevices` are values for that reason.
+**Groups, measured** in Chrome on a desktop computer with other work on it, one device each. Bytes are those of the routes, where base64 adds a third. The times are the longest to expect on such a computer; a phone is slower and has not been measured.
+
+| People                                      | 2      | 32        | 160        | 256        | 500        | 1,000        |
+| ------------------------------------------- | ------ | --------- | ---------- | ---------- | ---------- | ------------ |
+| Loading the lists of all                    | 4 KB   | 0.1 MB    | 0.6 MB     | 1.0 MB     | 1.9 MB     | 3.8 MB       |
+| Beginning: fetched (packages)               | 9 KB   | 0.3 MB    | 1.4 MB     | 2.2 MB     | 4.3 MB     | 8.7 MB       |
+| Beginning: sent                             | 14 KB  | 0.2 MB    | 1.0 MB     | 1.6 MB     | 3.2 MB     | 6.4 MB       |
+| The first renewals, for each device         | 10 KB  | 1.1 MB    | 3.6 MB     | 5.3 MB     | 9.6 MB     | 18.7 MB      |
+| The first of them, the last of them         | 10 KB  | 51, 20 KB | 206, 27 KB | 321, 32 KB | 612, 26 KB | 1,207, 32 KB |
+| A renewal after them                        | 10 KB  | 20 KB     | 30 KB      | 30 KB      | 40 KB      | 60 KB        |
+| Adding one person: sent                     | 40 KB  | 0.2 MB    | 1.0 MB     | 1.5 MB     | 2.8 MB     | 5.2 MB       |
+| Entering as that person: fetched            | 30 KB  | 0.2 MB    | 1.0 MB     | 1.5 MB     | 2.8 MB     | 5.1 MB       |
+| Adding fifty at once: sent                  | 0.8 MB | 1.0 MB    | 1.0 MB     | 1.0 MB     | 1.2 MB     | 1.2 MB       |
+| Taking one out                              | 80 KB  | 80 KB     | 90 KB      | 90 KB      | 0.1 MB     | 0.1 MB       |
+| Time to begin                               | 0.03 s | 0.1 s     | 0.3 s      | 0.6 s      | 1.0 s      | 1.9 s        |
+| Time to open the stored group and the lists | 0.06 s | 0.1 s     | 0.2 s      | 0.3 s      | 0.5 s      | 1.1 s        |
+| Time to read 200 waiting texts              | 0.9 s  | 0.9 s     | 1.8 s      | 1.9 s      | 2.5 s      | 6.0 s        |
+| Stored: group and lists                     | 0.6 MB | 1.0 MB    | 2.5 MB     | 3.6 MB     | 6.3 MB     | 11.4 MB      |
+| Memory of the core, group open              | 6 MB   | 9 MB      | 20 MB      | 28 MB      | 47 MB      | 84 MB        |
+
+- **A renewal sends no pieces of the tree.** Whoever adds the first person after the first renewals sends nearly the whole tree once, which is the 5.2 MB above. The next one sends only what is new.
+- **Reading the first renewals of a full group writes 180 MB**, because each writes the tree anew, and takes 20 seconds. It is work for the background.
+- `groupPeople` and `groupDevices` are values, so that they can be lowered when phones have been measured.
 
 ## 9. The core of tests
 
