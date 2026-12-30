@@ -12,26 +12,34 @@ const DAY = 24 * HOUR;
 export const PROTECTED_LIMITS = {
   /** The number a list entry, a text and a chat carry. A device below it cannot take part. */
   contractVersion: 1,
-  /** `0x0022`: ML-KEM-1024, AES-256-GCM, SHA-384, ML-DSA-87. Each period names its own. */
-  suite: 0x0022,
+  /**
+   * `0x0020`: ML-KEM-768 with X25519, ChaCha20-Poly1305, SHA-384, ML-DSA-44. Each period names its own,
+   * and the length of a key or a signature follows from it: no format fixes one.
+   */
+  suite: 0x0020,
   devicesPerAccount: 5,
-  groupPeople: 32,
-  groupDevices: 160,
-  /** Devices added with one change. A larger group is filled by several. */
-  addPerChange: 40,
+  groupPeople: 1_000,
+  groupDevices: 3_000,
+  /** Devices added to a running group with one change. A start may bring in all at once. */
+  addPerChange: 100,
   /** A list without a confirmation for this long holds back the texts of contacts. */
   confirmEverySeconds: 14 * DAY,
   confirmationLastsSeconds: 35 * DAY,
   /** Keys are renewed after this time, in chats where texts came since. */
   renewAfterSeconds: 14 * DAY,
+  /** So many devices renew as soon as they are in. The others follow by chance within the time below. */
+  renewOnEntering: 32,
+  renewSpreadSeconds: 7 * DAY,
   /** So long a new device counts as new on the own list and cannot remove older ones. */
   newDeviceNoticeSeconds: 7 * DAY,
   linkSeconds: 600,
-  linkSymbols: 6,
   envelopesKeptSeconds: 60 * DAY,
   /** How long a sender's device keeps an envelope, to send it again after a server went back. */
   sentKeptSeconds: 7 * DAY,
   packagesPerDevice: 10,
+  packagesPerCall: 100,
+  /** People asked for in one request, and devices of whom packages are asked. */
+  peoplePerRequest: 100,
   packageLastsSeconds: 84 * DAY,
   ownLogCheckSeconds: DAY,
   contactLogCheckSeconds: 3 * DAY,
@@ -46,6 +54,7 @@ export const PROTECTED_LIMITS = {
   filePieceBytes: 64 * KB,
   /** The largest file before it is encrypted. The application may allow less for a kind. */
   fileBytes: 250 * MB,
+  /** Lines of one piece, before they are encrypted. */
   archivePieceBytes: 1 * MB,
 } as const;
 
@@ -53,21 +62,21 @@ export const PROTECTED_LIMITS = {
 export const PROTECTED_BYTES_MAX = {
   listEntry: 16 * KB,
   confirmation: 6 * KB,
-  package: 20 * KB,
+  package: 12 * KB,
   text: 32 * KB,
-  /** Forty devices added at once. */
-  change: 1 * MB,
-  welcome: 512 * KB,
-  tree: 3 * MB,
+  /** The first change after a start in the largest group, with a hundred devices added. */
+  change: 8 * MB,
+  /** The part for all, and what each device gets beside it. */
+  welcome: 16 * KB,
+  welcomeSecrets: 4 * KB,
+  roster: 96 * KB,
+  treePiece: 512 * KB,
+  tree: 24 * MB,
   linkCode: 256,
-  linkOffer: 32 * KB,
-  linkStep: 32 * KB,
-  linkAnswer: 16 * KB,
+  linkOffer: 16 * KB,
   compareCode: 256,
   deviceAct: 6 * KB,
   logProof: 256 * KB,
-  archiveHead: 8 * KB,
-  archiveIndex: 1 * KB,
   body: 16 * KB,
 } as const;
 
@@ -76,20 +85,18 @@ export const PROTECTED_FORMATS = {
   deviceName: { number: 1, version: 1 },
   listEntry: { number: 2, version: 1 },
   confirmation: { number: 3, version: 1 },
+  roster: { number: 4, version: 1 },
   binding: { number: 5, version: 1 },
   text: { number: 6, version: 1 },
   linkCode: { number: 7, version: 1 },
-  linkSymbols: { number: 8, version: 1 },
-  linkAnswer: { number: 9, version: 1 },
   compareCode: { number: 10, version: 1 },
   deviceAct: { number: 11, version: 1 },
   file: { number: 12, version: 1 },
-  archiveHead: { number: 13, version: 1 },
   archivePiece: { number: 14, version: 1 },
   record: { number: 15, version: 1 },
   logValue: { number: 16, version: 1 },
   linkOffer: { number: 17, version: 1 },
-  archiveIndex: { number: 18, version: 1 },
+  rosterChange: { number: 19, version: 1 },
 } as const;
 
 // ---------------------------------------------------------------------------------------------------
@@ -145,7 +152,7 @@ export type ContactState =
 export type ChatKind = 'dm' | 'group' | 'own';
 
 export type ChatState =
-  /** Made here; the server has not taken it yet. */
+  /** Made here; the server has not taken it yet. Texts are sealed already. */
   | 'starting'
   | 'active'
   /** Other people's request: read, and nothing put into the queue before it is accepted. */
@@ -154,7 +161,10 @@ export type ChatState =
   | 'change_needed'
   /** Something about a person is not settled; `waitsFor` of the status says what. */
   | 'held'
-  /** The two sides do not match, or a change could not be read. A new period ends it. */
+  /**
+   * This device cannot follow any more: a change was lost or could not be read. Another device takes it
+   * in again (`askAgain`); when nobody can follow, a new period ends it.
+   */
   | 'broken'
   /** This device was taken out. */
   | 'out';
@@ -184,8 +194,6 @@ export type IncomingState =
   /** From somebody this person blocked: kept from sight on this device alone. */
   | 'blocked'
   | 'removed'
-  /** Hidden by the server's word alone. */
-  | 'hidden'
   | 'unreadable'
   | 'missing';
 
@@ -319,7 +327,8 @@ export type ContactView = {
   /** When another identity took the place of the known one: one quiet line in the chat. */
   identityChangedAt: UnixSeconds | null;
   firstSeen: UnixSeconds | null;
-  compared: { at: UnixSeconds; listNumber: number; stillTrue: boolean } | null;
+  /** True as long as the person has the same identity. A new device does not end it. */
+  compared: { at: UnixSeconds; stillTrue: boolean } | null;
 };
 
 export type LearnInput = {
@@ -343,8 +352,8 @@ export type SignedEntry = Moved & { entry: Uint8Array; view: ListEntryView };
 // Linking a device
 
 /**
- * The code the new device shows; `text` goes into the QR code. `offer` goes to the server: it holds the
- * keys, a package for the own group and the new device's own signature.
+ * The code the new device shows; `text` goes into the QR code and holds no secret, only the hash of
+ * `offer`. That goes to the server: keys, a package for the own group and the new device's signature.
  */
 export type LinkCode = Moved & {
   request: Uuid;
@@ -362,26 +371,18 @@ export type LinkRequestView = {
   expiresAt: UnixSeconds;
 };
 
-/** What the old device hands to the server: the entry, and the answer only the new one can use. */
+/** What the old device hands to the server. */
 export type LinkApproval = Moved & {
   entry: Uint8Array;
-  answer: Uint8Array;
   /** The change that brings the new device into the own group. */
   ownChange: PreparedChange;
 };
-
-/**
- * Linking without a camera takes four messages, two of each device. Both then show the same symbols, and
- * the person says on the old device that they are the same.
- */
-export type SymbolsStep = Moved & { message: Uint8Array };
-/** Places in the table of 64 symbols, `linkSymbols` of them. */
-export type Symbols = readonly number[];
 
 // ---------------------------------------------------------------------------------------------------
 // Chats
 
 export type Role = 'owner' | 'admin' | 'member' | 'invited';
+/** Known to every device of the chat, whole after joining and then by what each change says. */
 export type RosterMember = {
   account: Uuid;
   role: Role;
@@ -394,7 +395,10 @@ export type RosterMember = {
   listNumber: number | null;
 };
 
-/** What the group itself carries about the chat. Every device checks it before it joins. */
+/**
+ * What the group itself carries about the chat. Every device checks it before it joins. Of the roster it
+ * carries the hash, so that its size does not grow with the group.
+ */
 export type ChatBinding = {
   contractVersion: number;
   kind: ChatKind;
@@ -409,8 +413,20 @@ export type ChatBinding = {
 export type DevicePackage = DeviceRef & { package: Uint8Array };
 
 /**
- * A change, not in force yet. The server stores all of it or nothing. It counts once `accepted` was
- * called, which happens when this device reads it at its place in the queue.
+ * For the devices that come in. The core cuts the welcome of MLS: `welcome` is the part for all of them,
+ * `secrets` what each one needs beside it, and a device is given nothing of another one. The tree goes
+ * in pieces, of which a change alters few: the server keeps them by hash and is sent only the others.
+ */
+export type Invitation = {
+  welcome: Uint8Array;
+  devices: readonly (DeviceRef & { secrets: Uint8Array })[];
+  tree: readonly { hash: Hash; bytes: Uint8Array }[];
+  roster: Uint8Array;
+};
+
+/**
+ * A change, not in force yet. The server stores all of it or nothing. It counts when this device reads
+ * it at its place in the queue.
  */
 export type PreparedChange = {
   chat: Uuid;
@@ -418,26 +434,33 @@ export type PreparedChange = {
   /** The epoch it ends. */
   epoch: number;
   change: Uint8Array;
-  /** For the devices that come in: one welcome and one tree for all of them. */
-  invitation: { welcome: Uint8Array; tree: Uint8Array; devices: readonly DeviceRef[] } | null;
+  invitation: Invitation | null;
+  /** Devices it takes out, for the server's own book. */
+  removed: readonly DeviceRef[];
   /** One higher with each text or change of this device in this chat. */
   sendNumber: number;
-  lists: ListsMark;
 };
 export type Prepared = Moved & { prepared: PreparedChange };
 
-/** The lists a sender goes by: its own, and all of the chat's as one hash. The server compares it. */
-export type ListsMark = {
-  own: { number: number; hash: Hash };
-  all: Hash;
-  /** For the server: account and number of each. */
-  numbers: readonly { account: Uuid; number: number }[];
+/**
+ * A new chat or period. `seal` works at once, and the first text goes to the server in the same request.
+ * After its yes `started` is called; after a no, `forget`.
+ */
+export type PreparedStart = {
+  chat: Uuid;
+  period: number;
+  /** The epoch it begins with. */
+  epoch: number;
+  /** The place it takes: one after `previousPlace`, or 1. */
+  place: number;
+  invitation: Invitation | null;
 };
+export type Started = Moved & { prepared: PreparedStart; status: ChatBrief };
 
 export type StartInput = {
   chat: Uuid;
   kind: ChatKind;
-  /** 1 for the first group of a chat, one more for each new start. */
+  /** 1 for the first group of a chat, one more for each new start. Places and send numbers go on. */
   period: number;
   /** The core fills in identities and list numbers. */
   roster: readonly { account: Uuid; role: Role }[];
@@ -448,18 +471,22 @@ export type StartInput = {
 
 export type JoinInput = {
   welcome: Uint8Array;
-  tree: Uint8Array;
-  /** The place of the change that brought this device in. */
+  secrets: Uint8Array;
+  /** All pieces, in the order of the invitation. */
+  tree: readonly Uint8Array[];
+  roster: Uint8Array;
+  /** The place of the start or change that brought this device in. */
   place: number;
   /** What the app believes this chat to be. Anything else is refused. */
   expected: { chat: Uuid; kind: ChatKind; period: number; people: readonly Uuid[] | null };
   now: UnixSeconds;
 };
-export type Joined = Moved & { status: ChatStatus };
+export type Joined = Moved & { status: ChatBrief };
 
 export type ChangeInput = {
   chat: Uuid;
   add: readonly DevicePackage[];
+  /** A device in both `remove` and `add` is taken in again. */
   remove: readonly DeviceRef[];
   /** People who come, go or get another role, with this change. Only an owner or admin may. */
   roster: readonly { account: Uuid; role: Role | null }[];
@@ -469,19 +496,26 @@ export type ChangeInput = {
 /** What must change before this device may send: devices off a list, on a list, or people who left. */
 export type NeededChange = { add: readonly DeviceRef[]; remove: readonly DeviceRef[] };
 
-export type ChatStatus = {
+/** What comes back with every call. */
+export type ChatBrief = {
   chat: Uuid;
   state: ChatState;
-  binding: ChatBinding;
+  period: number;
   epoch: number;
   /** The last place read. */
   place: number;
-  devices: readonly (DeviceRef & { deviceClass: DeviceClass })[];
   waitsFor: readonly { reason: HeldReason; account: Uuid | null }[];
+  /** `status` says which. */
+  isChangeNeeded: boolean;
+  renewAt: UnixSeconds;
+};
+/** The whole of it: for a large group only when a screen or a change asks. */
+export type ChatStatus = ChatBrief & {
+  binding: ChatBinding;
+  devices: readonly (DeviceRef & { deviceClass: DeviceClass })[];
   needed: NeededChange | null;
   /** In a group: people without a fresh confirmation. They hold nobody back. */
   unconfirmed: readonly Uuid[];
-  renewAt: UnixSeconds;
   hasWebDevice: boolean;
 };
 
@@ -505,15 +539,16 @@ export type SealedText = Moved & {
   /** Kept with the text by this device alone; the server gets `removeHash`. */
   removeToken: Uint8Array;
   removeHash: Hash;
-  lists: ListsMark;
+  status: ChatBrief;
 };
 
-export type EnvelopeKind = 'text' | 'change';
+/** `start` has no bytes: whoever is in the new period has an invitation at that place. */
+export type EnvelopeKind = 'text' | 'change' | 'start';
 export type Envelope = {
   chat: Uuid;
   period: number;
   place: number;
-  kind: EnvelopeKind;
+  kind: Exclude<EnvelopeKind, 'start'>;
   message: Uuid | null;
   bytes: Uint8Array;
 };
@@ -532,7 +567,7 @@ export type OpenedText = {
   missingBefore: number;
   /** The newest log state the sender has seen; compared already when this device knew that epoch. */
   logState: LogState | null;
-  /** The sender goes by a newer list than this device: it is fetched before anything is sent. */
+  /** The sender's own list is newer than the one known here: it is fetched before anything is sent. */
   newerLists: boolean;
 };
 export type OpenedChange = {
@@ -541,7 +576,8 @@ export type OpenedChange = {
   by: DeviceRef;
   added: readonly DeviceRef[];
   removed: readonly DeviceRef[];
-  roster: readonly RosterMember[] | null;
+  /** People who came, changed or left (`role` null) with it. */
+  roster: readonly { account: Uuid; role: Role | null }[];
   /** Our own change, now in force. */
   isOwn: boolean;
 };
@@ -552,8 +588,8 @@ export type Opened = Moved & {
     /** This device was taken out; its keys for the chat are gone. */
     | { type: 'out'; place: number; by: DeviceRef }
     /** Could not be read. The place is passed; a change of this kind makes the chat `broken`. */
-    | { type: 'unreadable'; place: number; kind: EnvelopeKind; error: ProtectedErrorCode };
-  status: ChatStatus;
+    | { type: 'unreadable'; place: number; kind: Envelope['kind']; error: ProtectedErrorCode };
+  status: ChatBrief;
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -585,31 +621,48 @@ export type ProtectedContent =
   /** The own group alone, all below. */
   | { t: 'own_contact'; contact: OwnContactNote }
   | { t: 'own_chat'; chat: OwnChatNote }
-  /** Closes a summary: a new device is `active` only after it. */
+  /** All blocked people. */
+  | { t: 'own_blocked'; people: readonly Uuid[] }
+  /**
+   * Closes the small part: contacts, chats, blocked people, drafts. A new device is `active` only after
+   * it. The history follows.
+   */
   | { t: 'own_summary'; contacts: number; chats: number }
   | { t: 'own_device_name'; device: Uuid; name: string }
   /** What this person has read, sent together after a pause. */
   | { t: 'own_read'; chats: readonly { chat: Uuid; place: number }[] }
   | { t: 'own_draft'; chat: Uuid; body: string | null; time: UnixSeconds }
-  /** History for a new device: a file of `HistoryLine`s, one JSON object a line. */
+  /** History for a new device, the newest first: a file of `HistoryLine`s, one JSON object a line. */
   | { t: 'own_history'; request: Uuid; part: number; parts: number }
-  | { t: 'own_history_wanted'; request: Uuid; device: Uuid }
-  /** The key of the archive for the other own devices. The core adds it and takes it out by itself. */
-  | { t: 'own_archive' };
+  /** Sent again after a break, with the last part that came. */
+  | { t: 'own_history_wanted'; request: Uuid; device: Uuid; after: number | null }
+  /** Packages of a new device, one for each chat, for the device that takes it in: `count` files. */
+  | { t: 'own_packages'; device: Uuid; count: number }
+  /** What the other own devices write the archive to. A public key, not a secret. */
+  | { t: 'own_archive'; key: Base64Url; credential: Base64Url };
 
+/** A person who was ever protected, and what the screens show before anything is fetched. */
 export type OwnContactNote = {
   account: Uuid;
   identity: Hash;
   listNumber: number;
   listHash: Hash;
   firstSeen: UnixSeconds;
-  compared: { at: UnixSeconds; listNumber: number } | null;
+  comparedAt: UnixSeconds | null;
+  handle: string | null;
+  name: string | null;
+  picture: string | null;
 };
 export type OwnChatNote = {
   chat: Uuid;
   kind: ChatKind;
   period: number;
+  isRequest: boolean;
+  readPlace: number;
   clearedAt: UnixSeconds | null;
+  /** Null: not muted. 0: until the person says otherwise. */
+  mutedUntil: UnixSeconds | null;
+  pinnedAt: UnixSeconds | null;
 };
 export type HistoryLine = {
   chat: Uuid;
@@ -628,7 +681,7 @@ export type HistoryLine = {
 export type SafetyNumber = {
   /** Twelve groups of five digits; the half of the smaller account id first. */
   digits: readonly string[];
-  /** For a QR code: the full fingerprints and both list hashes. */
+  /** For a QR code: both fingerprints. */
   code: string;
   own: ListView;
   other: ListView;
@@ -673,13 +726,13 @@ export const PASSKEY_PRF_SALT = 'protected-chat recovery v1';
 export type RecoverySetup = Moved & {
   /** The recovery key as an entry of the device list. */
   entry: Uint8Array;
-  /** Written once: the key of the archive and the recovery key, under the passkey. */
-  head: Uint8Array;
-  /** Written with each piece: how many there are and what the last one was. */
-  index: Uint8Array;
+  /** What the archive is written to: goes to the other own devices as `own_archive`. */
+  key: Uint8Array;
   credential: Base64Url;
 };
-export type ArchivePiece = Moved & { number: number; bytes: Uint8Array; index: Uint8Array };
+/** Where an archive stands, by the server's word: the next piece names it. */
+export type ArchivePlace = { pieces: number; last: Hash | null };
+export type ArchivePiece = Moved & { number: number; hash: Hash; bytes: Uint8Array };
 export type ArchiveLine =
   | { a: 'contact'; note: OwnContactNote }
   | { a: 'chat'; note: OwnChatNote }
@@ -688,9 +741,6 @@ export type ArchiveLine =
 export type RecoveredDevice = Moved & {
   /** The new device's entry, signed by the recovery key. */
   entry: Uint8Array;
-  pieces: number;
-  /** Time of the newest piece. */
-  updatedAt: UnixSeconds;
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -779,22 +829,14 @@ export interface ProtectedCore {
     approve(request: Uuid, now: UnixSeconds): Promise<LinkApproval>;
     /** The new device. `entries` are the whole list, the own one included. */
     finish(
-      input: { entries: readonly Uint8Array[]; answer: Uint8Array; join: Omit<JoinInput, 'now'> },
+      input: {
+        entries: readonly Uint8Array[];
+        /** The own account in the log. */
+        proof: LogProof;
+        join: Omit<JoinInput, 'now'>;
+      },
       now: UnixSeconds,
-    ): Promise<Moved & { list: ListView; own: ChatStatus }>;
-    /** Without a camera. Every message goes through the server and is the next of its pairing. */
-    readonly symbols: {
-      /** New device, message 1: its keys and a commitment. */
-      commit(now: UnixSeconds): Promise<SymbolsStep & { request: Uuid }>;
-      /** Old device, message 2: its own keys and a commitment. */
-      offer(message: Uint8Array, now: UnixSeconds): Promise<SymbolsStep & { request: Uuid }>;
-      /** New device, message 3: opens its commitment. */
-      reveal(message: Uint8Array): Promise<SymbolsStep>;
-      /** Old device, message 4: opens its own. It shows the symbols, and `approve` follows. */
-      show(message: Uint8Array): Promise<SymbolsStep & { symbols: Symbols; view: LinkRequestView }>;
-      /** New device: what it shows. */
-      see(message: Uint8Array): Promise<Moved & { symbols: Symbols }>;
-    };
+    ): Promise<Moved & { list: ListView; own: ChatBrief }>;
   };
 
   readonly packages: {
@@ -812,22 +854,26 @@ export interface ProtectedCore {
 
   readonly chats: {
     /** The records of one chat, `chat/<chat>/…`. */
-    load(chat: Uuid, records: readonly StateRecord[]): Promise<ChatStatus>;
+    load(chat: Uuid, records: readonly StateRecord[], now: UnixSeconds): Promise<ChatBrief>;
     unload(chat: Uuid): Promise<void>;
     status(chat: Uuid, now: UnixSeconds): Promise<ChatStatus>;
-    start(input: StartInput): Promise<Prepared>;
+    start(input: StartInput): Promise<Started>;
+    /** The server took the start. */
+    started(chat: Uuid, now: UnixSeconds): Promise<Joined>;
     join(input: JoinInput): Promise<Joined>;
     /** After "Accept" in a request. From here on this device may put something into the queue. */
     acceptRequest(chat: Uuid, now: UnixSeconds): Promise<Joined>;
     /** Without anything to add or remove it renews the keys. */
     change(input: ChangeInput): Promise<Prepared>;
-    /** The server stored it: it still counts only when it is read in the queue. */
+    /** The server took another change first, or refused this one. */
     dropped(chat: Uuid): Promise<Moved>;
     seal(input: SealInput): Promise<SealedText>;
     /** In the order of the places, without a gap but for those the server says have ended. */
     open(envelope: Envelope, now: UnixSeconds): Promise<Opened>;
     /** Places the server no longer has. A missing change makes the chat `broken`. */
-    skip(chat: Uuid, toPlace: number, lostChange: boolean): Promise<Joined>;
+    skip(chat: Uuid, toPlace: number, lostChange: boolean, now: UnixSeconds): Promise<Joined>;
+    /** A package with which any device of the chat takes this one in again: `POST …/rejoin`. */
+    askAgain(chat: Uuid, now: UnixSeconds): Promise<Moved & { package: Uint8Array }>;
     /** Takes away all keys of a chat on this device. */
     forget(chat: Uuid): Promise<Moved>;
   };
@@ -847,21 +893,24 @@ export interface ProtectedCore {
 
   readonly recovery: {
     state(now: UnixSeconds): Promise<RecoveryState>;
+    /** One passkey, one archive: another passkey begins a new one. */
     create(secret: PasskeySecret, now: UnixSeconds): Promise<RecoverySetup>;
     /** Whether the passkey really opens the archive. "Ready" is shown only after it. */
-    check(secret: PasskeySecret, head: Uint8Array): Promise<Moved & { opens: boolean }>;
-    /**
-     * `index` is the server's newest. Two devices may write at once: the server takes the one with the
-     * next number, and the other calls again.
-     */
-    add(lines: readonly ArchiveLine[], index: Uint8Array, now: UnixSeconds): Promise<ArchivePiece>;
+    check(secret: PasskeySecret): Promise<Moved & { opens: boolean }>;
+    /** Two devices may write at once: the server takes one, and the other calls again. */
+    add(
+      lines: readonly ArchiveLine[],
+      after: ArchivePlace,
+      now: UnixSeconds,
+    ): Promise<ArchivePiece>;
     /** A device without any other one: opens the archive and signs itself in. */
     restore(
       secret: PasskeySecret,
-      input: { head: Uint8Array; index: Uint8Array; entries: readonly Uint8Array[] },
+      entries: readonly Uint8Array[],
       now: UnixSeconds,
     ): Promise<RecoveredDevice>;
-    read(number: number, bytes: Uint8Array): Promise<{ lines: readonly ArchiveLine[] }>;
+    /** From 1 on, in order. The device is `active` after the last. */
+    read(bytes: Uint8Array, isLast: boolean): Promise<Moved & { lines: readonly ArchiveLine[] }>;
     remove(now: UnixSeconds): Promise<SignedEntry>;
   };
 
@@ -893,8 +942,8 @@ export type OpenCore = (input: OpenInput) => Promise<ProtectedCore>;
 export type PhoneCore = {
   open: OpenCore;
   /**
-   * The folder for the client's store. The module makes it, keeps it out of every backup and sets the
-   * system's file protection on it: open after the first unlock.
+   * The folder for the client's store, a plain database whose values were sealed. The module makes it,
+   * keeps it out of every backup and sets the system's file protection on it: open after the first unlock.
    */
   storeDirectory(): Promise<string>;
 };
@@ -910,6 +959,7 @@ export const DEVICE_ACTS = [
   'invitation_taken',
   'archive_write',
   'archive_remove',
+  'rejoin',
 ] as const;
 export type DeviceActName = (typeof DEVICE_ACTS)[number];
 export type DeviceAct = {
@@ -951,6 +1001,8 @@ export const PROTECTED_SERVER_ERRORS = {
   state_old: 409,
   /** A readable private message. The server takes none. */
   chat_protected: 409,
+  /** Names the pieces the server does not have. */
+  tree_missing: 409,
   archive_moved: 409,
   act_invalid: 403,
   device_not_active: 403,
@@ -1004,10 +1056,11 @@ export type ProtectedTables = {
   chat_pairings: {
     id: Uuid;
     account_id: Uuid;
-    way: 'code' | 'symbols';
-    /** The messages of the symbols in order, or the answer to a code. */
-    messages: Uint8Array[];
-    entry: Uint8Array | null;
+    /** Of the new device. */
+    session_id: Uuid;
+    offer: Uint8Array;
+    /** The entry that answered it. */
+    list_number: number | null;
     expires_at: Date;
     used_at: Date | null;
   };
@@ -1023,6 +1076,8 @@ export type ProtectedTables = {
     head_place: number;
     /** Places up to here have ended. */
     ended_place: number;
+    /** One higher whenever somebody comes or goes, or the list of somebody in it changes. */
+    lists: number;
     created_at: Date;
   };
   /**
@@ -1038,14 +1093,28 @@ export type ProtectedTables = {
     message_id: Uuid | null;
     /** SHA-384 of the token its author's device keeps to take it away. Null for a change. */
     remove_hash: Uint8Array | null;
-    /** Null once it was removed or hidden; the place stays. */
+    /** Null for a start, and once it was removed; the place stays. */
     bytes: Uint8Array | null;
-    hidden: boolean;
     created_at: Date;
   };
-  /** One for each change that brings devices in; who has not taken it stands in the second table. */
-  chat_welcomes: { queue_id: Uuid; place: number; welcome: Uint8Array; tree: Uint8Array };
-  chat_welcome_devices: { queue_id: Uuid; place: number; device_id: Uuid; taken_at: Date | null };
+  /** One for each start or change that brings devices in, until all of them have taken it. */
+  chat_invitations: {
+    queue_id: Uuid;
+    place: number;
+    welcome: Uint8Array;
+    roster: Uint8Array;
+    /** Hashes of the pieces, in order. */
+    tree: Uint8Array[];
+  };
+  chat_welcomes: {
+    queue_id: Uuid;
+    place: number;
+    device_id: Uuid;
+    secrets: Uint8Array | null;
+    taken_at: Date | null;
+  };
+  /** By SHA-384 of the bytes. Goes when no invitation names it and a day has passed. */
+  chat_tree_pieces: { hash: Uint8Array; object_key: string; bytes: number; created_at: Date };
   chat_cursors: {
     queue_id: Uuid;
     device_id: Uuid;
@@ -1053,6 +1122,8 @@ export type ProtectedTables = {
     fetched_place: number;
     /** The last one taken. A lower or equal one is refused with `state_old`. */
     send_number: number;
+    /** The package of a device that asks to be taken in again. */
+    rejoin_package: Uint8Array | null;
   };
   /** Encrypted objects. The store of objects holds the bytes; nothing says what they are. */
   chat_sealed_files: {
@@ -1070,20 +1141,17 @@ export type ProtectedTables = {
     account_id: Uuid;
     identity: Uint8Array;
     credential: Uint8Array;
-    head: Uint8Array;
-    archive_index: Uint8Array;
     pieces: number;
+    last_hash: Uint8Array | null;
     updated_at: Date;
   };
   chat_archive_pieces: { account_id: Uuid; number: number; object_key: string; bytes: number };
   chat_challenges: { session_id: Uuid; challenge: Uint8Array; count: number; expires_at: Date };
-  /** A report holds nothing of a chat but its name. */
+  /** A report says who, and nothing else. */
   chat_reports: {
     /** Random, made by the app: the same report sent twice is one. */
     id: Uuid;
-    /** Null when the group itself is reported. */
-    account_id: Uuid | null;
-    queue_id: Uuid;
+    account_id: Uuid;
     created_at: Date;
   };
 };
@@ -1107,16 +1175,29 @@ export type LogProofAnswer = {
 };
 export type InvitationBody = {
   welcome: Base64Url;
-  tree: Base64Url;
-  devices: readonly DeviceRef[];
+  devices: readonly (DeviceRef & { secrets: Base64Url })[];
+  /** All pieces by hash, in order, and those the client believes to be new. */
+  tree: readonly Hash[];
+  pieces: readonly Base64Url[];
+  roster: Base64Url;
 };
 export type ChangeBody = {
   period: number;
   epoch: number;
   change: Base64Url;
   invitation: InvitationBody | null;
+  removed: readonly DeviceRef[];
   sendNumber: number;
-  numbers: ListsMark['numbers'];
+  /** `lists` of the chat as this device knows it. Another number: `list_changed`. */
+  lists: number;
+};
+export type StartBody = {
+  period: number;
+  epoch: number;
+  previousPlace: number | null;
+  invitation: InvitationBody | null;
+  /** Stored with the start, or neither of them. */
+  text: TextBody | null;
 };
 export type TextBody = {
   message: Uuid;
@@ -1124,7 +1205,8 @@ export type TextBody = {
   epoch: number;
   envelope: Base64Url;
   sendNumber: number;
-  numbers: ListsMark['numbers'];
+  /** As in a change; a first text beside a start says 0. */
+  lists: number;
   removeHash: Hash;
   files: readonly Uuid[];
 };
@@ -1134,9 +1216,8 @@ export type EnvelopeAnswer = {
   epoch: number;
   kind: EnvelopeKind;
   message: Uuid | null;
-  /** Null for a message that was removed or hidden. */
+  /** Null for a start and for a message that was removed. */
   bytes: Base64Url | null;
-  hidden: boolean;
   createdAt: string;
 };
 export type QueueAnswer = {
@@ -1152,7 +1233,10 @@ export type QueueAnswer = {
   /** A welcome waits for this device at that place. */
   invitedAt: number | null;
   isRequest: boolean;
-  people: readonly Uuid[];
+  /** A hint when to ask for the people and their lists. What binds is the core's own check. */
+  lists: number;
+  /** Devices that ask to be taken in again, for whoever makes the next change. */
+  rejoins: readonly (DeviceRef & { package: Base64Url })[];
 };
 
 export type ProtectedRoutes = {
@@ -1181,40 +1265,42 @@ export type ProtectedRoutes = {
     answer: { left: number };
   };
   'POST /chat-devices/pairings': {
-    body: { request: Uuid; way: 'code' | 'symbols'; message: Base64Url | null };
+    body: { request: Uuid; offer: Base64Url };
     answer: { expiresAt: string };
   };
+  /** `entries` and `place` come once it was answered. */
   'GET /chat-devices/pairings/{id}': {
     answer: {
-      messages: readonly Base64Url[];
-      isUsed: boolean;
+      offer: Base64Url;
       entries: readonly Base64Url[];
+      proof: LogProofAnswer | null;
       place: number | null;
     };
   };
+  /** The entry and the change of the own group are stored together, or neither. */
   'POST /chat-devices/pairings/{id}': {
-    body:
-      | { step: 'message'; message: Base64Url }
-      | {
-          step: 'approve';
-          entry: Base64Url;
-          expected: number;
-          answer: Base64Url;
-          ownChange: ChangeBody;
-        };
-    answer: null;
+    body: { entry: Base64Url; expected: number; ownChange: ChangeBody };
+    answer: { place: number };
   };
   /** Needs a sign-in of the last ten minutes. */
   'POST /chat-devices/reset': { body: { entry: Base64Url }; answer: null };
-  /** `known` is the newest number this device has. Null: this person has no device yet. */
-  'GET /users/{id}/chat-identity': {
-    query: { known?: number; identity?: Hash };
-    answer: DeviceListAnswer | null;
+  /**
+   * The lists of up to `peoplePerRequest` people, each from the number known on. Who has no device yet is
+   * left out. With `handles` each comes with the proof of its handle.
+   */
+  'POST /chat-identities': {
+    body: {
+      people: readonly { account: Uuid; known: number; identity: Hash | null }[];
+      handles: boolean;
+    };
+    answer: { lists: readonly DeviceListAnswer[] };
   };
-  'POST /users/{id}/chat-packages': {
-    body: { chat: Uuid | null; devices: readonly Uuid[] | null };
+  'POST /chat-packages': {
+    body: { chat: Uuid | null; devices: readonly DeviceRef[] };
     answer: { packages: readonly (DeviceRef & { package: Base64Url })[] };
   };
+  /** Pieces of a large tree ahead of the change that names them, about 1 MB a request. */
+  'POST /chat-trees': { body: { pieces: readonly Base64Url[] }; answer: null };
   /** A new chat of two people, a group or the own group. All of it is stored, or nothing. */
   'POST /protected-chats': {
     body: {
@@ -1223,14 +1309,27 @@ export type ProtectedRoutes = {
       /** The other person of a `dm`. */
       person: Uuid | null;
       room: Uuid | null;
-      start: ChangeBody;
-      text: TextBody | null;
+      start: StartBody;
     };
     answer: QueueAnswer;
   };
   'GET /chat-queues': {
     query: { cursor?: string };
     answer: { queues: readonly QueueAnswer[]; nextCursor: string | null };
+  };
+  /** Null when `known` is still the number. */
+  'GET /chat-queues/{id}/people': {
+    query: { known?: number };
+    answer: {
+      lists: number;
+      people: readonly {
+        account: Uuid;
+        role: Role;
+        listNumber: number | null;
+        /** In the group by the server's book. */
+        devices: readonly Uuid[];
+      }[];
+    } | null;
   };
   /**
    * Many chats at once, about 1 MB an answer. With `more` the client asks again from where it is.
@@ -1258,7 +1357,14 @@ export type ProtectedRoutes = {
   'POST /chat-queues/{id}/changes': { body: ChangeBody; answer: { place: number } };
   'GET /chat-queues/{id}/invitation': {
     query: { place: number };
-    answer: { welcome: Base64Url; tree: Base64Url; place: number };
+    answer: {
+      place: number;
+      welcome: Base64Url;
+      secrets: Base64Url;
+      roster: Base64Url;
+      /** In order. A small tree comes with its bytes, a large one with an address for each piece. */
+      tree: readonly { hash: Hash; bytes: Base64Url | null; url: string | null }[];
+    };
   };
   'POST /chat-queues/{id}/invitation/taken': { body: { place: number }; answer: null };
   'POST /chat-queues/fetched': {
@@ -1266,9 +1372,11 @@ export type ProtectedRoutes = {
     answer: null;
   };
   'POST /chat-queues/{id}/periods': {
-    body: { previousPlace: number; start: ChangeBody };
+    body: StartBody;
     answer: QueueAnswer;
   };
+  /** A device that cannot follow asks the others. Its keys on the list have signed the package. */
+  'POST /chat-queues/{id}/rejoin': { body: { package: Base64Url }; answer: null };
   /** Looks the id up before it judges its age. */
   'GET /messages/{id}/state': { answer: { stored: boolean; place: number | null } };
   'POST /chat-files': {
@@ -1281,20 +1389,19 @@ export type ProtectedRoutes = {
   };
   'GET /chat-archive': {
     answer: {
-      head: Base64Url;
-      index: Base64Url;
       credential: Base64Url;
       pieces: number;
+      last: Hash | null;
       updatedAt: string;
     } | null;
   };
   'POST /chat-archive': {
-    body: { head: Base64Url; index: Base64Url; credential: Base64Url };
+    body: { credential: Base64Url };
     answer: null;
   };
   /** `number` is the next one, or 409 `archive_moved`. It counts once the upload is there. */
   'POST /chat-archive/pieces': {
-    body: { number: number; bytes: number; index: Base64Url };
+    body: { number: number; bytes: number; hash: Hash };
     answer: { upload: { url: string; fields: Record<string, string> } };
   };
   'GET /chat-archive/pieces': {
@@ -1304,7 +1411,7 @@ export type ProtectedRoutes = {
   'POST /chat-archive/remove': { body: null; answer: null };
   /** Never a text, a file or a part of one: nobody but the people in a chat ever sees any. */
   'POST /protected-reports': {
-    body: { id: Uuid; chat: Uuid; person: Uuid | null };
+    body: { id: Uuid; person: Uuid };
     answer: { received: true };
   };
   'GET /chat-log/state': {
@@ -1327,6 +1434,7 @@ export const SIGNED_ROUTES = {
   'POST /chat-archive': 'archive_write',
   'POST /chat-archive/pieces': 'archive_write',
   'POST /chat-archive/remove': 'archive_remove',
+  'POST /chat-queues/{id}/rejoin': 'rejoin',
 } as const satisfies Partial<Record<ProtectedRoute, DeviceActName>>;
 
 /** Frames over the open socket. No sender, no size, no text. */
