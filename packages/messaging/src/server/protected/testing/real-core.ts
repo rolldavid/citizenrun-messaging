@@ -4,6 +4,7 @@ import type * as Built from '../../../../../protected-core/check/node/index.mjs'
 import { openBy } from '../../../protected/core/by-call.ts';
 import type { CoreDoor } from '../../../protected/core/by-call.ts';
 import type { Kit } from '../../../protected/testing/kit.ts';
+import { forgedList } from './forged-list.ts';
 
 // The real core as it is built for browsers, without the worker around it, and the checks of a server.
 // `packages/protected-core/build.sh` makes both modules.
@@ -84,5 +85,6 @@ export const realKit: Kit = {
       return { ...list.newest, identity: list.identity };
     });
   },
+  forged: forgedList,
   proof: null,
 };

@@ -85,6 +85,14 @@ export function readFake(bytes: Uint8Array): Readonly<Record<string, unknown>> {
   return JSON.parse(decodeURIComponent(text).slice(MARK.length)) as Record<string, unknown>;
 }
 
+let forgeries = 0;
+/** A first entry under an account and an id that somebody else has. */
+export function forgeFake(like: Uint8Array, account: Uuid, device: Uuid): Uint8Array {
+  forgeries += 1;
+  const forgery = `forged ${String(forgeries)}`;
+  return toBytes({ ...readFake(like), is: 'entry', account, device, by: device, forgery });
+}
+
 /** Whatever is not an object of the kind asked for is refused, as the real core refuses it. */
 const ID_KEYS = 'account device by addedBy gone request chat message replyTo'.split(' ');
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;

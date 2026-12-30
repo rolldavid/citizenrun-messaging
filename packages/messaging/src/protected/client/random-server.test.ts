@@ -18,6 +18,7 @@ import { StoreError } from './store.ts';
 
 type Fetched = ProtectedRoutes['POST /chat-queues/envelopes']['answer'];
 type Queues = ProtectedRoutes['GET /chat-queues']['answer'];
+type Packages = ProtectedRoutes['POST /chat-packages']['answer'];
 type Random = { (below: number): number; of: <T>(all: readonly T[]) => T };
 
 const MINUTE = 60;
@@ -114,6 +115,18 @@ const QUEUES: Record<string, (random: Random, answer: Queues) => Queues> = {
     queues: answer.queues.map((one) => ({ ...one, head: Math.max(0, one.head + random(9) - 4) })),
   }),
 };
+/** What a server can do to an answer that brings keys: each stands under a name that is not its own. */
+const PACKAGES: Record<string, (random: Random, answer: Packages, seen: Packages) => Packages> = {
+  // The keys of another device under the id that was asked for.
+  gives_others: (random, { packages }, seen) => ({
+    packages: packages.map((one) => ({ ...one, package: random.of(seen.packages).package })),
+  }),
+  // The keys that were asked for under the id of another device.
+  names_others: (random, { packages }, seen) => ({
+    packages: packages.map((one) => ({ ...random.of(seen.packages), package: one.package })),
+  }),
+  repeats: (_random, { packages }) => ({ packages: [...packages, ...packages] }),
+};
 const REFUSALS = [
   [404, 'not_found'],
   [409, 'epoch_over'],
@@ -130,6 +143,15 @@ const REFUSALS = [
 const isText = (line: Line) => line.type === 'text';
 const WARNS = ['missing', 'unreadable', 'restarted', 'set_aside', 'new_keys', 'former_device'];
 
+const HONEST = {
+  envelopes: null,
+  queues: null,
+  packages: null,
+  invitation: false,
+  place: 0,
+  faults: 0,
+  to: null,
+};
 /** Refusals that say nothing of the request itself. */
 const TROUBLES = [
   [429, 'rate_limited'],
@@ -148,13 +170,29 @@ async function run(seed: number): Promise<void> {
   const lies: {
     envelopes: string | null;
     queues: string | null;
+    packages: string | null;
+    invitation: boolean;
     place: number;
     faults: number;
     /** Whom it lies to; null: to both. */
     to: Uuid | null;
-  } = { envelopes: null, queues: null, place: 0, faults: 0, to: null };
+  } = { ...HONEST };
+  const packages: Packages = { packages: [] };
+  const invitations: unknown[] = [];
   lyingServer(world, (account, route, answer) => {
+    if (route === 'POST /chat-packages') {
+      const { packages: some } = answer as Packages;
+      packages.packages = [...packages.packages, ...some].slice(-6);
+    }
+    if (route.endsWith('/invitation')) invitations.push(answer);
     if (lies.to !== null && account !== lies.to) return answer;
+    if (route === 'POST /chat-packages' && lies.packages !== null && packages.packages.length > 0) {
+      return PACKAGES[lies.packages]?.(random, answer, packages) ?? answer;
+    }
+    // The invitation of another chat, or of another person, at the place that was asked for.
+    if (route.endsWith('/invitation') && lies.invitation) {
+      return { ...(random.of(invitations) as object), place: (answer as { place: number }).place };
+    }
     if (route === 'POST /chat-queues/envelopes' && lies.envelopes !== null) {
       return ENVELOPES[lies.envelopes]?.(random, answer) ?? answer;
     }
@@ -220,13 +258,18 @@ async function run(seed: number): Promise<void> {
 
   // The lists that are true, and one that is not for each of them.
   let version = 5_000;
-  const falseLists = new Map<Uuid, string>();
+  const falseLists = new Map<Uuid, string[]>();
   for (const [at, { account }] of both.entries()) {
     const input = { account, deviceClass: 'web', keep: 'session' } as const;
     const stranger = await kit().cores(900 + at)({ ...input, records: [], log: null });
     await stranger.begin(office.now);
     const { entry } = await stranger.lists.first(office.now);
-    falseLists.set(account, Buffer.from(entry).toString('base64url'));
+    // One with a device of its own, and two that name devices these people have, under other keys.
+    const named = both.map(({ id }) => kit().forged(entry, account, id));
+    falseLists.set(
+      account,
+      [entry, ...named].map((bytes) => Buffer.from(bytes).toString('base64url')),
+    );
   }
   const truth = new Map(both.map(({ account }) => [account, office.people.get(account)?.entries]));
   const name = (account: Uuid, entries: readonly string[]): void => {
@@ -243,7 +286,7 @@ async function run(seed: number): Promise<void> {
       .filter(({ people }) => both.every(({ account }) => people.has(account)))
       .sort((one, two) => two.since - one.since);
     for (const { chat } of shared.slice(1)) office.chats.delete(chat);
-    Object.assign(lies, { envelopes: null, queues: null, place: 0, faults: 0, to: null });
+    Object.assign(lies, HONEST);
     for (const [account, entries] of truth) {
       if (office.people.get(account)?.entries.join() !== entries?.join()) {
         name(account, entries ?? []);
@@ -270,8 +313,23 @@ async function run(seed: number): Promise<void> {
     },
     () => {
       const { account } = random.of(both);
-      name(account, [falseLists.get(account) ?? '']);
+      name(account, [random.of(falseLists.get(account) ?? [''])]);
     },
+    () => {
+      // Its own id under another key, for both of them alike.
+      const at = random(2);
+      const { account } = random.of(both);
+      const of = both[at] ?? ann;
+      name(account, [falseLists.get(of.account)?.[1 + at] ?? '']);
+    },
+    () => {
+      // The list of the one under the name of the other.
+      const { account } = random.of(both);
+      const [theirs] = both.filter((who) => who.account !== account);
+      name(account, truth.get(theirs?.account ?? account) ?? []);
+    },
+    () => (lies.packages = random.of(Object.keys(PACKAGES))),
+    () => (lies.invitation = true),
     honest,
   ];
   /** Time goes by while it is done: some of it waits for an answer that never comes. */

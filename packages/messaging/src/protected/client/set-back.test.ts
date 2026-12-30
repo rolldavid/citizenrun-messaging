@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fromBase64Url } from './bytes.ts';
+import { ProtectedError } from '../types.ts';
 import type { Uuid } from '../types.ts';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
@@ -55,7 +56,20 @@ async function canRead(who: Device, chat: Uuid): Promise<string[]> {
     const bytes = fromBase64Url(one.bytes ?? '');
     if (kind === 'start' || bytes === null) continue;
     const envelope = { chat, place, kind, message, period, epoch, bytes };
-    const opened = await who.engine.core.chats.open(envelope, world.office.now).catch(() => null);
+    const { chats, lists } = who.engine.core;
+    const open = () => chats.open(envelope, world.office.now);
+    const opened = await open()
+      .catch(async (error: unknown) => {
+        // It asks for the lists as a device does, and has every one the server has.
+        if (!(error instanceof ProtectedError) || error.code !== 'list_older') throw error;
+        for (const [account, { entries }] of world.office.people) {
+          const bytes = entries.map((entry) => fromBase64Url(entry) ?? new Uint8Array());
+          const learnt = { account, entries: bytes, handle: null, proof: null };
+          await lists.learn({ ...learnt, now: world.office.now }).catch(() => null);
+        }
+        return open();
+      })
+      .catch(() => null);
     const item = opened?.item;
     if (item?.type === 'out') read.push('(out)');
     if (item?.type === 'text' && item.content.t === 'text') read.push(item.content.body ?? '');
