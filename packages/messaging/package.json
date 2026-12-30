@@ -6,6 +6,10 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
     "./constants": {
       "types": "./dist/messages/constants.d.ts",
       "default": "./dist/messages/constants.js"

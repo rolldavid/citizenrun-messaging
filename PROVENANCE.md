@@ -26,7 +26,7 @@ Everywhere, comments that pointed to documents outside of this repository were r
 | `messages/content.ts`, with its test      | the same path               | comments                                                                     |
 | `messages/policy.ts`, with its test       | the same path               | comments, imports                                                            |
 | `rooms/constants.ts`                      | the same path               | nothing                                                                      |
-| `rooms/limits.ts`                         | the same path               | nothing                                                                      |
+| `rooms/limits.ts`                         | the same path               | the highest number of a watch, which stood in the frames                     |
 | `rooms/file-name.ts`, with its test       | the same path               | nothing                                                                      |
 | `rooms/file-types.ts`, with its test      | the same path               | the test names the endings of pictures itself                                |
 | `rooms/group-name.ts`, with its test      | the same path               | what counts as a link is passed in                                           |
@@ -101,5 +101,19 @@ Paths in the middle are under `packages/db/` of the application; those that begi
 | `server/store/copies.db.test.ts`      | `src/message-body.int.test.ts`, `src/sql/read-in-pages.int.test.ts`            | on small tables, with rooms and races                                                                                                        |
 | `server/store/endings.db.test.ts`     | the same, and `delete-rooms.int.test.ts` of the worker                         | on small tables, with more races                                                                                                             |
 | `server/store/testing/schema.sql`     | `migrations/`, those that add messages, rooms and files                        | with stand-ins for the tables of the application                                                                                             |
+
+What an app knows of its chats comes from the commit compared last. Only rules without a state of their own are here so far; asking the server, keeping what was read and drawing it stayed in the application, as did its paths, its wording and how it shows a person, a public record or a picture. Without their types, 63 of the 75 functions and constants are the same text as before; the others are handed what they took from the application, answer without its paths, or name a number differently. Paths in the middle are under `apps/mobile/src/` of the application; `messages` stands for `features/messages`.
+
+| File here                              | Taken from                                                                                          | Changed                                                                                               |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `client/shapes.ts`                     | `messages/data/chat-types.ts`                                                                       | written anew: what the rules rely on of an answer, open in how a person and a shared record are shown |
+| `client/room-window.ts`, with its test | the same name in `messages/data`                                                                    | types                                                                                                 |
+| `client/chats-list.ts`, with its test  | the same name in `messages/data`, `messages/view-models/inbox.build.ts`                             | types                                                                                                 |
+| `client/room-frame.ts`, with its test  | the same name in `messages/data`, `lib/realtime/frame.ts`                                           | the name of a number                                                                                  |
+| `client/unsent.ts`                     | `messages/data/{chat-types,use-send-message,room-store}.ts`, `messages/view-models/thread.build.ts` | types                                                                                                 |
+| `client/thread.ts`, with its test      | `messages/view-models/thread.{build,types}.ts`                                                      | how a photo is shown, what the device still holds and where a record leads are passed in              |
+| `client/room.ts`                       | `messages/view-models/room.{build,types}.ts`                                                        | what the device still holds is passed in; the test is new                                             |
+| `client/group.ts`, with its test       | `messages/view-models/group.{build,types}.ts`                                                       | types                                                                                                 |
+| `client/new-chat.ts`, with its test    | `messages/view-models/new-chat.build.ts`                                                            | answers with people and ids, not with paths; a refusal is a code and its fields, not an error         |
 
 Everything else in this repository was written here.

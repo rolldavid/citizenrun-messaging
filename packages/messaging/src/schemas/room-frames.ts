@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { WATCH_SEQ_MAX } from '../rooms/limits.ts';
 
 // What a server and an app tell each other about rooms over an open socket. An application may send
 // other frames over the same one.
@@ -12,7 +13,7 @@ export const WS_ROOM_FRAME_TYPES = [
   'rooms_reset',
 ] as const;
 const room = z.enum(WS_ROOM_FRAME_TYPES).enum;
-const watchSeq = z.number().int().min(0).max(2_147_483_647);
+const watchSeq = z.number().int().min(0).max(WATCH_SEQ_MAX);
 const revision = z.number().int().min(0);
 /** The time over which readers spread their next question. */
 const spreadMs = z.number().int().min(0);

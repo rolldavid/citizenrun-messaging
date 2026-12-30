@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { describe, expect, it } from 'vitest';
+import * as client from './client/index.ts';
 import * as messages from './messages/index.ts';
 import * as rooms from './rooms/index.ts';
 import * as schemas from './schemas/index.ts';
@@ -38,6 +39,12 @@ describe('the entries', () => {
     expect(loaded('./rooms/index.ts')).not.toContain('./rooms/file-name.ts');
   });
 
+  it('an app that shows its chats loads no library', () => {
+    const files = [...loaded('./client/index.ts')];
+    expect(files.filter((name) => !name.startsWith('.'))).toEqual([]);
+    expect(files.filter((name) => /^\.\/(schemas|server)\//.test(name))).toEqual([]);
+  });
+
   it('the shape an account answer holds loads nothing else of messaging', () => {
     expect([...loaded('./schemas/dm-policy.ts')]).toEqual(['./schemas/dm-policy.ts', 'zod']);
   });
@@ -59,7 +66,7 @@ describe('the entries', () => {
   });
 
   it('no name means two things', () => {
-    const names = [messages, rooms, schemas, server, rules, ids, store].flatMap((entry) =>
+    const names = [client, messages, rooms, schemas, server, rules, ids, store].flatMap((entry) =>
       Object.keys(entry),
     );
     expect(names.filter((name, at) => names.indexOf(name) !== at)).toEqual([]);

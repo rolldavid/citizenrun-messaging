@@ -4,17 +4,18 @@ Rules and shapes of direct messages, private groups and moderated discussions.
 
 Messages are not end-to-end encrypted.
 
-| Entry                                     | What it holds                                                                  |
-| ----------------------------------------- | ------------------------------------------------------------------------------ |
-| `@citizenrun/messaging/constants`         | the numbers of direct messages                                                 |
-| `@citizenrun/messaging/messages`          | text of a message, and who may start, send, accept, decline, mute and see what |
-| `@citizenrun/messaging/rooms`             | names and limits of groups and discussions, kinds of files                     |
-| `@citizenrun/messaging/schemas`           | what a client sends, and the states, counts and frames it is told              |
-| `@citizenrun/messaging/schemas/dm-policy` | who may write to a person, apart from the rest                                 |
-| `@citizenrun/messaging/server`            | what only a server needs                                                       |
-| `@citizenrun/messaging/server/rules`      | what a server decides out of facts it has read, and turns at its database      |
-| `@citizenrun/messaging/server/ids`        | ids of rooms; needs Node                                                       |
-| `@citizenrun/messaging/server/store`      | rooms in a Postgres database; needs `drizzle-orm`                              |
+| Entry                                     | What it holds                                                                             |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `@citizenrun/messaging/constants`         | the numbers of direct messages                                                            |
+| `@citizenrun/messaging/messages`          | text of a message, and who may start, send, accept, decline, mute and see what            |
+| `@citizenrun/messaging/rooms`             | names and limits of groups and discussions, kinds of files                                |
+| `@citizenrun/messaging/schemas`           | what a client sends, and the states, counts and frames it is told                         |
+| `@citizenrun/messaging/schemas/dm-policy` | who may write to a person, apart from the rest                                            |
+| `@citizenrun/messaging/client`            | what an app shows of its chats: the part of a room it holds, the list, what is on its way |
+| `@citizenrun/messaging/server`            | what only a server needs                                                                  |
+| `@citizenrun/messaging/server/rules`      | what a server decides out of facts it has read, and turns at its database                 |
+| `@citizenrun/messaging/server/ids`        | ids of rooms; needs Node                                                                  |
+| `@citizenrun/messaging/server/store`      | rooms in a Postgres database; needs `drizzle-orm`                                         |
 
 The first three load no other package. An entry never loads more than it says, so that a page without a chat stays small.
 

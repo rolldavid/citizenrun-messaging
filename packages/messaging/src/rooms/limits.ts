@@ -45,6 +45,9 @@ export const CHATS_REFRESH_SECONDS = { least: 30, most: 300 } as const;
 /** A list of members or invitations. */
 export const GROUP_LIST_PAGE = 50;
 
+/** The highest number of a `watch`; the next one is 0. */
+export const WATCH_SEQ_MAX = 2_147_483_647;
+
 /** How open apps are told that a room has changed. */
 export const ROOM_WATCH = {
   /**
