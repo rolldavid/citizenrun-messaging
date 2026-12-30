@@ -32,6 +32,12 @@ class PasskeyRequestTest {
     )
     .toString()
 
+  /** Two of them are compared by what they hold: Android's own class has no comparison. */
+  private fun all(of: JSONObject): Map<String, Any> = of.keys().asSequence().associateWith { key ->
+    val value = of.get(key)
+    if (value is JSONObject) all(value) else value
+  }
+
   private fun codeOf(work: () -> Unit) = assertThrows(CodeException::class.java) { work() }.code
 
   @Test
@@ -39,7 +45,7 @@ class PasskeyRequestTest {
     val asked = JSONObject(PasskeyRequest.of("recovery.check", input(options))!!.options)
     assertEquals("-_8", asked.getString("challenge"))
     val salt = asked.getJSONObject("extensions").getJSONObject("prf").getJSONObject("eval")
-    assertEquals(setOf("first"), salt.keySet())
+    assertEquals(setOf("first"), salt.keys().asSequence().toSet())
     val bytes = java.util.Base64.getUrlDecoder().decode(salt.getString("first"))
     assertEquals("protected-chat recovery v1", String(bytes))
   }
@@ -54,7 +60,7 @@ class PasskeyRequestTest {
     )
     for (id in listOf("__4", "__4=")) {
       val filled = asked.filled(answer(id, "$output="))
-      assertTrue(wanted.similar(JSONObject(filled)))
+      assertEquals(all(wanted), all(JSONObject(filled)))
       assertTrue(filled.contains("1800000000"))
     }
   }
