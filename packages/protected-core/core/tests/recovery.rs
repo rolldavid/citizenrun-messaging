@@ -53,7 +53,7 @@ fn is_ready_only_after_the_passkey_opened_it() {
     let setup = ann.recovery_create(&passkey(9), NOW).unwrap();
     println!("a sealed recovery key is {} bytes", setup.sealed.len());
     ann.list_accepted(&setup.entry, NOW).unwrap();
-    assert_eq!(state(&ann, NOW), RecoveryState::OnlyThisDevice);
+    assert_eq!(state(&ann, NOW), RecoveryState::Unfinished);
 
     assert_eq!(ann.recovery_check(&passkey(8), &setup.sealed), Ok(false));
     for byte in [6, 22, 40, 1_200, setup.sealed.len() - 1] {
@@ -61,7 +61,7 @@ fn is_ready_only_after_the_passkey_opened_it() {
         changed[byte] ^= 1;
         assert_eq!(ann.recovery_check(&passkey(9), &changed), Ok(false));
     }
-    assert_eq!(state(&ann, NOW), RecoveryState::OnlyThisDevice);
+    assert_eq!(state(&ann, NOW), RecoveryState::Unfinished);
     assert_eq!(ann.recovery_check(&passkey(9), &setup.sealed), Ok(true));
     assert_eq!(state(&ann, NOW), RecoveryState::Ready);
     assert_eq!(state(&ann, NOW + 15 * DAY), RecoveryState::Stale);

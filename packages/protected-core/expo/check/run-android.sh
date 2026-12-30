@@ -215,7 +215,8 @@ while [ "$round" -le "${ROUNDS:-4}" ]; do
   "$adb" shell am force-stop $app || true
   "$adb" shell pm clear $app > /dev/null || true
   "$adb" logcat -c || true
-  "$adb" shell am start -W -n $app/.MainActivity || true
+  # A main thread that stands still keeps the application from the front: its stacks, at once.
+  "$adb" shell am start -W -n $app/.MainActivity || look "$round" start
   started=$(date +%s)
   result=
   looked=

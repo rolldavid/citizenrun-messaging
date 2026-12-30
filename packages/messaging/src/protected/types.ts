@@ -223,7 +223,18 @@ export type IncomingState =
   | 'unreadable'
   | 'missing';
 
-export type RecoveryState = 'off' | 'only_this_device' | 'ready' | 'stale' | 'unavailable_here';
+export type RecoveryState =
+  | 'off'
+  | 'only_this_device'
+  /**
+   * This device made the recovery key on the own list, and no passkey was seen to open the archive.
+   * Such a key alone may be taken away without the person: `remove`, then `create`.
+   */
+  | 'unfinished'
+  | 'ready'
+  | 'stale'
+  /** The key on the list is another device's, and may be a good one. */
+  | 'unavailable_here';
 
 // ---------------------------------------------------------------------------------------------------
 // Errors

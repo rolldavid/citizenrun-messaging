@@ -85,6 +85,8 @@ pub struct Said {
 pub enum RecoveryState {
     Off,
     OnlyThisDevice,
+    /// This device made the recovery key on the list and has not seen the passkey open it.
+    Unfinished,
     Ready,
     Stale,
     UnavailableHere,
@@ -301,7 +303,7 @@ impl Core {
             None if has_key => RecoveryState::UnavailableHere,
             None => without,
             // Nobody is told "ready" before the passkey was seen to open it.
-            Some(record) if !record.is_checked => without,
+            Some(record) if !record.is_checked => RecoveryState::Unfinished,
             Some(record) if now.saturating_sub(record.written_at) > ARCHIVE_STALE => {
                 RecoveryState::Stale
             }

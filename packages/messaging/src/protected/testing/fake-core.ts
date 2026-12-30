@@ -270,6 +270,8 @@ type StoredRecovery = {
   key: string;
   /** Another own device said it. */
   isHeard: boolean;
+  /** Whether a passkey was seen to open the archive. */
+  isChecked: boolean;
   /** Pieces read while the device is being brought back. */
   read: number;
   time: number;
@@ -1181,9 +1183,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
 
   const sealedKey = (device: Uuid, key: string) => toBytes({ is: 'recovery', device, key });
 
-  const recoveryId = (key: string): Uuid =>
-    `${key.slice(0, 8)}-${key.slice(8, 12)}-4${key.slice(12, 15)}-8${key.slice(15, 18)}-${key.slice(18, 30)}`;
-
   const learn: ProtectedCore['lists']['learn'] = (learnt) =>
     call((): LearnedList => {
       const entries = learnt.entries.map((bytes) => fromBytes<Entry>(bytes, 'entry'));
@@ -1392,7 +1391,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (recovery?.device === said.device && (!recovery.isHeard || recovery.key === said.key)) {
       return false;
     }
-    recovery = { device: said.device, key: said.key, isHeard: true, read: 0, time: said.time };
+    recovery = {
+      device: said.device,
+      key: said.key,
+      isHeard: true,
+      isChecked: true,
+      read: 0,
+      time: said.time,
+    };
     return true;
   };
 
@@ -1442,6 +1448,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (recovery === null || !isOn) {
       return (list?.devices.length ?? 0) > 1 ? ('off' as const) : ('only_this_device' as const);
     }
+    if (!recovery.isChecked) return 'unfinished' as const;
     return now - recovery.time > PROTECTED_LIMITS.renewAfterSeconds
       ? ('stale' as const)
       : ('ready' as const);
@@ -2011,9 +2018,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const listed = devicesOf(own.entries);
           if (listed.some((one) => one.deviceClass === 'recovery')) refuse('list_invalid');
           recovery = {
-            device: recoveryId(secretOf(secret)),
+            device: id(),
             key: secretOf(secret),
             isHeard: false,
+            isChecked: false,
             read: 0,
             time: now,
           };
@@ -2033,7 +2041,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             sealed,
             'recovery',
           );
-          return { writes: [], opens: recovery?.device === device && key === secretOf(secret) };
+          if (recovery?.device !== device || key !== secretOf(secret)) {
+            return { writes: [], opens: false };
+          }
+          recovery = { ...recovery, isChecked: true };
+          return { writes: [keep('recovery', recovery)], opens: true };
         }),
       add: (lines, number, now) =>
         call(() => {
@@ -2057,9 +2069,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         call(() => {
           const entries = given.entries.map((bytes) => fromBytes<Entry>(bytes, 'entry'));
           const key = secretOf(secret);
-          const sealed = fromBytes<{ is: 'recovery'; key: string }>(given.sealed, 'recovery');
+          const sealed = fromBytes<{ is: 'recovery'; device: Uuid; key: string }>(
+            given.sealed,
+            'recovery',
+          );
           const last = devicesOf(entries).find((one) => one.deviceClass === 'recovery');
-          if (sealed.key !== key || last?.device !== recoveryId(key)) {
+          if (sealed.key !== key || last?.device !== sealed.device) {
             return refuse('archive_damaged');
           }
           if (given.newest !== null) pieceOf(given.newest, key, entries);
@@ -2069,7 +2084,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           }
           own.entries = entries;
           own.state = 'waiting';
-          recovery = { device: last.device, key, isHeard: false, read: 0, time: now };
+          recovery = {
+            device: last.device,
+            key,
+            isHeard: false,
+            isChecked: true,
+            read: 0,
+            time: now,
+          };
           const next = signed({
             ...sign(isTaken ? 'recovery_replace' : 'add', own.device, deviceClass, now),
             by: last.device,

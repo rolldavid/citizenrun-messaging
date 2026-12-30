@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { PROTECTED_LIMITS } from '../types.ts';
-import type { PasskeySecret, ProtectedCore, SealedText, Uuid } from '../types.ts';
+import type { PasskeySecret, ProtectedCore, SealedText, StateWrite, Uuid } from '../types.ts';
 import { kit } from '../testing/kit.ts';
 import { toBase64Url } from './bytes.ts';
 
@@ -243,5 +243,85 @@ describe('two devices of one person', () => {
     await expect(back.recovery.restore(passkey(2), cut, now)).rejects.toThrow();
     await back.recovery.restore(passkey(2), { entries, sealed: second.sealed, newest: bytes }, now);
     expect((await back.recovery.read(bytes)).lines).toEqual([line]);
+  });
+});
+
+describe('a recovery key whose entry was sent when the application was closed', () => {
+  it('is unfinished after the start, and goes for a new one of the same passkey', async () => {
+    made += 1;
+    const open = kit().cores(500 + made);
+    const store = new Map<string, Uint8Array>();
+    const input = { account: ADA, deviceClass: 'web', keep: 'session', log: null } as const;
+    const start = () =>
+      open({ ...input, records: [...store].map(([key, value]) => ({ key, value })) });
+    /** One transaction, before anything leaves the device. */
+    const kept = <T extends { writes: readonly StateWrite[] }>(moved: T): T => {
+      for (const { key, value } of moved.writes) {
+        if (value === null) store.delete(key);
+        else store.set(key, value);
+      }
+      return moved;
+    };
+    const core = await start();
+    kept(await core.begin(now));
+    const { entry } = kept(await core.lists.first(now));
+    kept(await core.lists.accepted(entry));
+    const half = kept(await core.recovery.create(passkey(1), now));
+
+    // The server has taken it, and its answer came too late for this process.
+    const again = await start();
+    const { contact } = kept(
+      await again.lists.learn({
+        account: ADA,
+        entries: [entry, half.entry],
+        proof: null,
+        handle: null,
+        now,
+      }),
+    );
+    expect(contact.list?.hasRecoveryKey).toBe(true);
+    expect(await again.recovery.state(now)).toBe('unfinished');
+    await expect(again.recovery.create(passkey(1), now)).rejects.toMatchObject(
+      refused('list_invalid'),
+    );
+    const away = kept(await again.recovery.remove(now));
+    kept(await again.lists.accepted(away.entry));
+    const whole = kept(await again.recovery.create(passkey(1), now));
+    expect(whole.device).not.toBe(half.device);
+    kept(await again.lists.accepted(whole.entry));
+    expect(kept(await again.recovery.check(passkey(1), whole.sealed)).opens).toBe(true);
+    expect(await (await start()).recovery.state(now)).toBe('ready');
+  });
+
+  it('is never confused with a whole one of another own device', async () => {
+    const { old, fresh, given, entries } = await two();
+    await fresh.link.finish(given, now);
+    const said = await old.chats.seal({
+      chat: OWN,
+      message: '00000000-0000-4000-8000-000000000013',
+      time: now,
+      replyTo: null,
+      content: { t: 'own_summary', contacts: 0, chats: 0 },
+      files: [],
+    });
+    const at = { place: 3, message: '00000000-0000-4000-8000-000000000013' };
+    await fresh.chats.open(
+      { chat: OWN, period: 1, kind: 'text', bytes: said.envelope, ...at },
+      now,
+    );
+    const half = (await old.recovery.create(passkey(1), now)).entry;
+    await old.lists.accepted(half);
+    expect(await old.recovery.state(now)).toBe('unfinished');
+    // The tablet does not know whether it was finished, and takes it away for its own person.
+    await learn(fresh, ADA, [...entries, half]);
+    expect(await fresh.recovery.state(now)).toBe('unavailable_here');
+    const away = (await fresh.recovery.remove(now)).entry;
+    await fresh.lists.accepted(away);
+    const whole = await fresh.recovery.create(passkey(2), now);
+    await fresh.lists.accepted(whole.entry);
+    expect((await fresh.recovery.check(passkey(2), whole.sealed)).opens).toBe(true);
+    expect(await fresh.recovery.state(now)).toBe('ready');
+    await learn(old, ADA, [...entries, half, away, whole.entry]);
+    expect(await old.recovery.state(now)).toBe('unavailable_here');
   });
 });
