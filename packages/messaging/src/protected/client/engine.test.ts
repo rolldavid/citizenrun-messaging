@@ -481,15 +481,14 @@ describe('reading', () => {
     expect([ann, ben].map((one) => one.chat(chat).pending)).toEqual([null, null]);
   });
 
-  it('does not show a text under an id that another person used', async () => {
-    const { ann, ben, chat } = await pair();
-    const message = await ann.write(chat, 'mine');
-    const { period, epoch, envelope } = await ben.engine.core.chats.seal({
+  /** Puts a text of a device into the queue without asking its engine, as a changed application could. */
+  async function smuggle(by: Device, chat: Uuid, message: Uuid, body: string): Promise<void> {
+    const { period, epoch, envelope } = await by.engine.core.chats.seal({
       chat,
       message,
       time: world.office.now,
       replyTo: null,
-      content: { t: 'text', body: 'forged', files: [] },
+      content: { t: 'text', body, files: [] },
       files: [],
     });
     const queue = world.office.chats.get(chat);
@@ -503,10 +502,37 @@ describe('reading', () => {
       removeHash: null,
       at: world.office.now,
     });
-    await ann.engine.sync();
-    expect(ann.chat(chat).status?.place).toBe(queue?.envelopes.length);
-    expect(await ann.reads(chat)).toEqual(['me: first', 'me: mine']);
-    expect(await ann.engine.kept.lines(chat)).toHaveLength(2);
+  }
+
+  it('shows two texts under one id when two people wrote them', async () => {
+    const { ann, ben, chat } = await pair();
+    const message = await ann.write(chat, 'mine');
+    await smuggle(ben, chat, message, 'forged');
+    await Promise.all([ann.engine.sync(), ben.engine.sync()]);
+    expect(await ann.reads(chat)).toEqual(['me: first', 'me: mine', 'other: forged']);
+    expect(await ben.reads(chat)).toEqual(['other: first', 'other: mine', 'me: forged']);
+    // Each takes away his own.
+    await ben.engine.send({ chat, message: world.newId(), content: { t: 'remove', message } });
+    await world.pass(60);
+    expect(await ann.reads(chat)).toEqual(['me: first', 'me: mine', 'other: (removed)']);
+  });
+
+  it('drops the same text of the same person under the same id', async () => {
+    const { ann, ben, chat } = await pair();
+    const message = await ann.write(chat, 'once');
+    await smuggle(ann, chat, message, 'once');
+    await Promise.all([ann.engine.sync(), ben.engine.sync()]);
+    expect(await ben.reads(chat)).toEqual(['other: first', 'other: once']);
+    expect(await ann.reads(chat)).toEqual(['me: first', 'me: once']);
+    expect(ben.chat(chat).unread).toBe(2);
+  });
+
+  it('keeps the first of two texts of one person under one id, and says that there is another', async () => {
+    const { ann, ben, chat } = await pair();
+    const message = await ann.write(chat, 'one thing');
+    await smuggle(ann, chat, message, 'another thing');
+    await ben.engine.sync();
+    expect(await ben.reads(chat)).toEqual(['other: first', 'other: one thing', '(unreadable)']);
   });
 
   it('begins anew after a change was lost, and both sides read on', async () => {

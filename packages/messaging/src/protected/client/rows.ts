@@ -56,6 +56,8 @@ export type ChatRow = {
   name: string | null;
   /** The newest line that is shown in a list. */
   last: LastLine | null;
+  /** Something of this person may be on its way there. */
+  hasOutgoing: boolean;
   unread: number;
   readPlace: number;
 };
@@ -69,6 +71,8 @@ export type LastLine = {
 
 export type TextRow = {
   type: 'text';
+  /** The message id; where another person used that one first, with the chat and the sender before it. */
+  key: string;
   chat: Uuid;
   message: Uuid;
   from: DeviceRef;
@@ -80,7 +84,7 @@ export type TextRow = {
   content: ProtectedContent | null;
   /** Handles of its files, sealed for this device. */
   files: readonly Uint8Array[];
-  state: 'read' | 'blocked' | 'removed' | 'sending' | 'sent';
+  state: 'read' | 'removed' | 'sending' | 'sent';
   /** Of an own text: takes its bytes away from the server. */
   removeToken: Uint8Array | null;
 };

@@ -1,0 +1,293 @@
+import type {
+  ChatKind,
+  ChatState,
+  DeviceState,
+  HeldReason,
+  IncomingState,
+  OutgoingState,
+  ProtectedContent,
+  UnixSeconds,
+  Uuid,
+} from '../types.ts';
+import type { Kept } from './kept.ts';
+import type { ChatRow, Line, OutgoingRow, TextRow, WaitReason } from './rows.ts';
+
+// What a screen draws of the protected chats: plain data, times in seconds, no key and no handle of the
+// core. Words, names and pictures of people are the application's.
+
+export type ThisDevice = {
+  account: Uuid;
+  state: DeviceState;
+  /** The account has devices, and this one is none of them: it can be added. */
+  hasOthers: boolean;
+  /** How the last round with the server ended. */
+  round: 'ready' | 'offline' | 'full' | 'locked' | 'device' | 'failed';
+};
+
+export type ChatView = {
+  chat: Uuid;
+  kind: Exclude<ChatKind, 'own'>;
+  conversation: Uuid | null;
+  room: Uuid | null;
+  /** The other one of two people. */
+  other: Uuid | null;
+  people: readonly Uuid[];
+  state: ChatState;
+  waitsFor: readonly { reason: HeldReason; account: Uuid | null }[];
+  /** This application cannot read what others send there. */
+  isTooOld: boolean;
+  /** Somebody unknown writes for the first time: Accept, Block or Report. */
+  isRequest: boolean;
+  name: string | null;
+  /** The newest text, also one that has not left yet. */
+  last: {
+    message: Uuid;
+    from: Uuid;
+    isOwn: boolean;
+    time: UnixSeconds;
+    /** Null when it was removed, or is hidden. */
+    content: ProtectedContent | null;
+    state: OutgoingState | null;
+  } | null;
+  unread: number;
+  readPlace: number;
+};
+
+export type LineView = {
+  key: string;
+  /** Where it stands. The first one of a page is what the page before it is asked for with. */
+  order: number;
+} & (
+  | {
+      type: 'text';
+      message: Uuid;
+      from: Uuid;
+      isOwn: boolean;
+      time: UnixSeconds;
+      /** Null until the server has it. */
+      place: number | null;
+      /** Null when it was removed, or is hidden. */
+      content: ProtectedContent | null;
+      replyTo: {
+        message: Uuid;
+        from: Uuid | null;
+        content: ProtectedContent | null;
+      } | null;
+      state: OutgoingState | Extract<IncomingState, 'read' | 'blocked' | 'removed'>;
+      waitsFor: WaitReason | null;
+      /** The server's code, when it was refused. */
+      refusal: string | null;
+      /** Its author took it away, and that has not reached the server yet, or was refused. */
+      removal: 'waiting' | 'refused' | null;
+    }
+  /** Stands in place of a message. */
+  | { type: 'unreadable'; at: UnixSeconds }
+  | { type: 'restarted'; at: UnixSeconds }
+  | { type: 'missing'; from: UnixSeconds; to: UnixSeconds }
+  | { type: 'people'; at: UnixSeconds; by: Uuid; came: readonly Uuid[]; left: readonly Uuid[] }
+  | { type: 'named'; at: UnixSeconds; by: Uuid; name: string }
+  | { type: 'left'; at: UnixSeconds; by: Uuid }
+);
+
+/** What a chat shows of somebody's devices. */
+export type PersonView = {
+  account: Uuid;
+  /** Somebody has another identity since then: one quiet line. */
+  changedAt: UnixSeconds | null;
+  compared: { at: UnixSeconds; stillTrue: boolean } | null;
+};
+
+export type ThreadView = {
+  chat: ChatView;
+  /** Oldest first. */
+  lines: readonly LineView[];
+  hasBefore: boolean;
+  people: readonly PersonView[];
+};
+
+export type NumbersView = {
+  /** The half of the smaller account id first. */
+  digits: readonly string[];
+  /** For a QR code. */
+  code: string;
+  person: PersonView;
+};
+
+/** What stands still for a reason of its own, in the words of the core. */
+function standingOf({ status, trouble, isNew }: ChatRow): Pick<ChatView, 'state' | 'waitsFor'> {
+  if (trouble === 'not_in') return { state: 'out', waitsFor: [] };
+  if (trouble === 'stopped') {
+    return { state: 'held', waitsFor: [{ reason: 'fraud', account: null }] };
+  }
+  if (status === null) return { state: isNew ? 'active' : 'starting', waitsFor: [] };
+  return { state: status.state, waitsFor: status.waitsFor };
+}
+
+/** A text on its way. Whatever holds it up, it waits, until the person is asked. */
+function onItsWay({ state, waitsFor }: OutgoingRow): OutgoingState {
+  return waitsFor !== null && (state === 'not_sent' || state === 'sending') ? 'waiting' : state;
+}
+const isBubble = ({ content: { t } }: OutgoingRow): boolean =>
+  t === 'text' || t === 'shared' || t === 'help';
+
+/** Null for what is in no list: the own group, a chat without a word, and one with a blocked person. */
+export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | null> {
+  const { chat, kind, conversation, room, people, isRequest, name, unread, readPlace } = row;
+  const { account } = kept.core.device;
+  if (kind === 'own') return null;
+  const other = kind === 'dm' ? (people.find((one) => one !== account) ?? null) : null;
+  if (other !== null && kept.blocked.has(other)) return null;
+  const waiting = row.hasOutgoing ? (await kept.outgoing(chat)).findLast(isBubble) : undefined;
+  let last: ChatView['last'] = null;
+  if (waiting !== undefined) {
+    const { message, time, content } = waiting;
+    last = { message, from: account, isOwn: true, time, content, state: onItsWay(waiting) };
+  } else if (row.last !== null) {
+    const { message, from, time, content } = row.last;
+    const isOwn = from === account;
+    last = {
+      message,
+      from,
+      isOwn,
+      time,
+      content: kept.blocked.has(from) ? null : content,
+      state: isOwn ? 'sent' : null,
+    };
+  }
+  return {
+    chat,
+    kind,
+    conversation,
+    room,
+    other,
+    people,
+    ...standingOf(row),
+    isTooOld: row.trouble === 'update',
+    isRequest: isRequest || row.status?.state === 'request',
+    name,
+    last,
+    unread,
+    readPlace,
+  };
+}
+
+/** Newest first. A chat somebody has begun and not written in is not among them. */
+export async function listView(kept: Kept): Promise<ChatView[]> {
+  const rows = [...kept.chats.values()].filter(
+    ({ status, trouble, last, hasOutgoing }) =>
+      status !== null || trouble !== null || last !== null || hasOutgoing,
+  );
+  const chats = await Promise.all(rows.map((row) => chatView(kept, row)));
+  return chats
+    .filter((chat) => chat !== null)
+    .sort((a, b) => (b.last?.time ?? 0) - (a.last?.time ?? 0) || (a.chat < b.chat ? -1 : 1));
+}
+
+export async function threadView(
+  kept: Kept,
+  { chat, before, limit }: { chat: Uuid; before: number | null; limit: number },
+  personOf: (account: Uuid) => Promise<PersonView>,
+): Promise<ThreadView | null> {
+  const row = kept.chats.get(chat);
+  const view = row === undefined ? null : await chatView(kept, row);
+  if (view === null) return null;
+  const read = await kept.lines(chat, {
+    ...(before === null ? {} : { before }),
+    limit: limit + 1,
+    isNewestFirst: true,
+  });
+  const hasBefore = read.length > limit;
+  const rows = read.slice(0, limit).reverse();
+  const outgoing = row?.hasOutgoing === true ? await kept.outgoing(chat) : [];
+  const page = new Map(
+    rows.flatMap(({ line }) =>
+      line.type === 'text' ? [[line.message, line] as [Uuid, TextRow]] : [],
+    ),
+  );
+  const lines: LineView[] = [];
+  for (const { order, line } of rows) {
+    lines.push(
+      line.type === 'text'
+        ? await textView(kept, order, line, outgoing, page)
+        : noteView(kept, order, line),
+    );
+  }
+  const writers = lines.flatMap((line) => (line.type === 'text' && !line.isOwn ? [line.from] : []));
+  const accounts = new Set(view.other === null ? writers : [view.other]);
+  const people = await Promise.all([...accounts].map(personOf));
+  return { chat: view, lines, hasBefore, people };
+}
+
+function noteView(kept: Kept, order: number, note: Exclude<Line, TextRow>): LineView {
+  const { at } = note;
+  const base = { key: `${note.type}/${String(order)}`, order };
+  switch (note.type) {
+    case 'unreadable':
+    case 'restarted':
+      return { ...base, type: note.type, at };
+    case 'missing':
+      return { ...base, type: 'missing', from: note.since ?? at, to: at };
+    case 'people':
+      return { ...base, type: 'people', at, by: note.by, came: note.came, left: note.left };
+    case 'named':
+      // What a blocked person writes stays from sight, a name as well.
+      return {
+        ...base,
+        type: 'named',
+        at,
+        by: note.by,
+        name: kept.blocked.has(note.by) ? '' : note.name,
+      };
+    case 'left':
+      return { ...base, type: 'left', at, by: note.by };
+  }
+}
+
+async function textView(
+  kept: Kept,
+  order: number,
+  row: TextRow,
+  outgoing: readonly OutgoingRow[],
+  page: ReadonlyMap<Uuid, TextRow>,
+): Promise<LineView> {
+  const { key, chat, message, time, place, content } = row;
+  const from = row.from.account;
+  const isOwn = from === kept.core.device.account;
+  const isHidden = kept.blocked.has(from);
+  const waiting = place === null ? outgoing.find((one) => one.message === message) : undefined;
+  const removing = isOwn
+    ? outgoing.find(({ content: word }) => word.t === 'remove' && word.message === message)
+    : undefined;
+  let state: Extract<LineView, { type: 'text' }>['state'] = isOwn ? 'sent' : 'read';
+  if (content === null) state = 'removed';
+  else if (isHidden) state = 'blocked';
+  else if (waiting !== undefined) state = onItsWay(waiting);
+  let replyTo: Extract<LineView, { type: 'text' }>['replyTo'] = null;
+  if (row.replyTo !== null && !isHidden) {
+    const known =
+      page.get(row.replyTo) ?? ((await kept.get('texts', row.replyTo)) as TextRow | null);
+    const answered = known?.chat === chat ? known : null;
+    const by = answered?.from.account ?? null;
+    replyTo = {
+      message: row.replyTo,
+      from: by,
+      content: by !== null && kept.blocked.has(by) ? null : (answered?.content ?? null),
+    };
+  }
+  return {
+    key,
+    order,
+    type: 'text',
+    message,
+    from,
+    isOwn,
+    time,
+    place,
+    content: isHidden ? null : content,
+    replyTo,
+    state,
+    waitsFor: waiting?.waitsFor?.reason ?? null,
+    refusal: waiting?.refusal ?? null,
+    removal: removing === undefined ? null : removing.state === 'refused' ? 'refused' : 'waiting',
+  };
+}

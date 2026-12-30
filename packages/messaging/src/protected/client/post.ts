@@ -144,6 +144,10 @@ export interface Post {
   invitationTaken(chat: Uuid, place: number): Promise<void>;
   /** The person accepts a request: from now on the server takes texts of this side. */
   accept(chat: Uuid, conversation: Uuid | null): Promise<void>;
+  /** The application's own way to block somebody. */
+  block(person: Uuid, isBlocked: boolean): Promise<void>;
+  /** Who is reported, and nothing else. The same id again is the same report. */
+  report(id: Uuid, person: Uuid): Promise<void>;
 
   /** The same text again gets the same answer. */
   text(chat: Uuid, text: OutgoingText): Promise<{ place: number }>;

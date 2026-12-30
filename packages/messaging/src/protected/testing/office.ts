@@ -89,6 +89,9 @@ export class Office {
   now: UnixSeconds;
   readonly people = new Map<Uuid, Person>();
   readonly packages = new Map<Uuid, { package: string; lastResort: boolean }[]>();
+  readonly reports = new Map<Uuid, Uuid>();
+  /** Who blocked whom. */
+  readonly blocks = new Set<string>();
   /** Devices whose session is known to be theirs. */
   readonly tied = new Set<Uuid>();
   readonly chats = new Map<Uuid, Chat>();
@@ -136,6 +139,11 @@ export class Office {
         const answer: unknown = handler(me, { id, query: sent.query, body: sent.body });
         if (fault === 'unanswered') throw new Error('no answer');
         return JSON.parse(JSON.stringify(answer)) as unknown;
+      },
+      block: (person, isBlocked) => {
+        if (isBlocked) this.blocks.add(`${account} ${person}`);
+        else this.blocks.delete(`${account} ${person}`);
+        return Promise.resolve();
       },
       download: () => Promise.reject(new Error('no answer')),
       accept: (_conversation, chat) => {
@@ -495,6 +503,10 @@ export class Office {
       if (found?.removeHash !== hash) return refuse(404, 'not_found');
       found.bytes = null;
       return null;
+    },
+    'POST /protected-reports': (_me, { body }) => {
+      this.reports.set(body.id, body.person);
+      return { received: true };
     },
     'GET /messages/{id}/state': (me, { id }) => {
       for (const { people, envelopes } of this.chats.values()) {

@@ -128,14 +128,14 @@ Every call that returns `writes` is followed by **one transaction** that stores 
 
 ## 6. States and errors
 
-| State of          | Values                                                                                                          |
-| ----------------- | --------------------------------------------------------------------------------------------------------------- |
-| This device       | `new` → `linking` → `waiting` → `active`; then `removed`, `replaced`, `state_old`                               |
-| A person          | `none`, `first_seen`, `known`, `fraud`; beside them `identityChangedAt` and `compared.stillTrue`                |
-| A chat            | `starting`, `request`, `active`, `change_needed`, `held` (with reasons), `broken`, `out`                        |
-| A text on its way | `not_sent` → `sending` → `sent`; or `waiting` (with the chat's reason), `ask_again`, `refused`, `not_delivered` |
-| A text received   | `read`, `blocked`, `removed` (by its author's device), `unreadable`, `missing`                                  |
-| Recovery          | `off`, `only_this_device`, `ready`, `stale`, `unavailable_here`                                                 |
+| State of          | Values                                                                                           |
+| ----------------- | ------------------------------------------------------------------------------------------------ |
+| This device       | `new` → `linking` → `waiting` → `active`; then `removed`, `replaced`, `state_old`                |
+| A person          | `none`, `first_seen`, `known`, `fraud`; beside them `identityChangedAt` and `compared.stillTrue` |
+| A chat            | `starting`, `request`, `active`, `change_needed`, `held` (with reasons), `broken`, `out`         |
+| A text on its way | `not_sent` → `sending` → `sent`; or `waiting` (with the chat's reason), `ask_again`, `refused`   |
+| A text received   | `read`, `blocked`, `removed` (by its author's device), `unreadable`, `missing`                   |
+| Recovery          | `off`, `only_this_device`, `ready`, `stale`, `unavailable_here`                                  |
 
 `sent` means that the text reached the server, and nothing more.
 
