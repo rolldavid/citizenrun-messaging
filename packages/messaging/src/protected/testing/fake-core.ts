@@ -413,6 +413,10 @@ function listOf(entries: readonly Entry[], now: number): ListView | null {
 }
 
 const SIGNER = fakeHash('the key of the log');
+/** A package is good from two days before the clock of its maker to its end. */
+export const isInTime = (expiresAt: UnixSeconds, now: UnixSeconds): boolean =>
+  now < expiresAt && now >= expiresAt - PROTECTED_LIMITS.packageLastsSeconds - 2 * DAY;
+
 /** What an app carries of a log of tests. */
 export const fakeLogKeys = (first: LogState): LogKeys => ({
   vrf: new Uint8Array(32),
@@ -803,7 +807,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     packages.map((one) => {
       const found = fromBytes<Package>(one.package, 'package');
       const list = listFor(found.account, now);
-      if (found.expiresAt < now || !list?.devices.some(({ device }) => device === found.device)) {
+      if (!isInTime(found.expiresAt, now)) return refuse('clock_wrong');
+      if (!list?.devices.some(({ device }) => device === found.device)) {
         return refuse('change_refused');
       }
       return { account: found.account, device: found.device, deviceClass: found.deviceClass };
@@ -1637,6 +1642,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             fakeHash(JSON.stringify(offer)) !== hash
           ) {
             return refuse('link_mismatch');
+          }
+          // With the offer comes a package of the new device.
+          const { linkSeconds, packageLastsSeconds } = PROTECTED_LIMITS;
+          if (!isInTime(offer.expiresAt - linkSeconds + packageLastsSeconds, now)) {
+            return refuse('clock_wrong');
           }
           if (offer.expiresAt < now) {
             return refuse('link_expired');

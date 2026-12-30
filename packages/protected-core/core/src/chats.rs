@@ -958,11 +958,15 @@ impl Core {
     }
 
     /// Packages of devices that stand on their person's list, under the names they were asked for.
-    fn read_packages(&self, packages: &[DevicePackage]) -> Result<Vec<(KeyPackage, Name)>> {
+    fn read_packages(
+        &self,
+        packages: &[DevicePackage],
+        now: u64,
+    ) -> Result<Vec<(KeyPackage, Name)>> {
         packages
             .iter()
             .map(|one| {
-                let (package, name) = self.known_package(&one.package.0)?;
+                let (package, name) = self.known_package(&one.package.0, now)?;
                 let is_asked = name.account == one.account.0 && name.device == one.device.0;
                 if is_asked {
                     Ok((package, name))
@@ -1022,7 +1026,7 @@ impl Core {
             return Err(Error::BindingMismatch);
         }
         let binding = unbound.with(&self.crypto, &roster)?;
-        let added = self.read_packages(&input.packages)?;
+        let added = self.read_packages(&input.packages, input.now)?;
         let is_reached = added.iter().any(|(_, name)| name.account != own.account);
         if input.kind == Kind::Dm && !is_reached {
             return Err(Error::Held);
@@ -1354,7 +1358,7 @@ impl Core {
         if input.add.len() > ADD_PER_CHANGE {
             return Err(Error::TooManyDevices);
         }
-        let added = self.read_packages(&input.add)?;
+        let added = self.read_packages(&input.add, input.now)?;
         let members = chat.members()?;
         let mut removed = Vec::new();
         for one in &input.remove {

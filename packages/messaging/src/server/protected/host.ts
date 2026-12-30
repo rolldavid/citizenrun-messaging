@@ -52,9 +52,11 @@ export type SignatureChecks = {
     value: Uint8Array,
     signature: Uint8Array,
   ) => void;
+  /** `now` in seconds. Throws `clock_wrong` for a good package whose time has not begun or is over. */
   checkPackage: (
     device: { account: Uuid; device: Uuid; signatureKey: Uint8Array },
     bytes: Uint8Array,
+    now: number,
   ) => void;
 };
 

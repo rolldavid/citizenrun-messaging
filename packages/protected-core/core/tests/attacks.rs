@@ -529,9 +529,10 @@ fn a_phone_whose_clock_is_wrong_by_up_to_two_days_can_be_written_to() {
     for time in clocks {
         assert_eq!(made_at(time).unwrap(), ["to a wrong clock"], "{time}");
     }
-    // The end does not move, and a clock that is further ahead is still refused.
-    assert!(made_at(now() + 3 * DAY).is_err());
-    assert!(made_at(now() - 84 * DAY - 60).is_err());
+    // The end does not move. A clock that is further off is told apart from a package that is not good.
+    for time in [now() + 2 * DAY + 60, now() + 400 * DAY, now() - 84 * DAY] {
+        assert_eq!(made_at(time), Err(Error::ClockWrong), "{time}");
+    }
 }
 
 #[test]
@@ -549,7 +550,13 @@ fn an_old_package_does_not_get_in() {
         device,
         package: Raw(bytes),
     };
-    assert!(start(&mut ann, vec![package(old)]).is_err());
+    // Whether a package is good is looked at before its time.
+    let mut spoiled = old.clone();
+    *spoiled.last_mut().unwrap() ^= 1;
+    let refused = start(&mut ann, vec![package(spoiled)]);
+    assert_eq!(refused.err(), Some(Error::SignatureInvalid));
+    let refused = start(&mut ann, vec![package(old)]);
+    assert_eq!(refused.err(), Some(Error::ClockWrong));
     let mut fresh = ben.package().package.0;
     let good = fresh.clone();
     // Bytes 6 and 7 name the suite. The others are real ones, with and without a post-quantum part.

@@ -284,6 +284,8 @@ export const PROTECTED_ERRORS = [
    */
   'entry_pending',
   'signature_invalid',
+  /** A package is good, but not at this time: the clock of this device is wrong, or that of its maker. */
+  'clock_wrong',
   'too_many_devices',
   'too_many_people',
   'held',
@@ -1241,6 +1243,8 @@ export const PROTECTED_SERVER_ERRORS = {
   list_full: 409,
   /** The clock of the device is more than a day ahead. */
   list_ahead: 409,
+  /** Packages whose time has not begun or is over: the clock of the device that made them is wrong. */
+  clock_wrong: 409,
   state_old: 409,
   /** A readable private message. The server takes none. */
   chat_protected: 409,

@@ -747,6 +747,26 @@ describe('packages', () => {
     expect(row?.n).toBe(11);
   });
 
+  it('of a device whose clock is wrong are refused with that word, up to a day ahead they are taken', async () => {
+    const one = await firstPhone(db());
+    const device = await deviceOf(db(), one);
+    const madeAt = async (seconds: number) => {
+      const made = await one.core.packages.make(1, true, seconds);
+      const packages = made.packages.map((each) => ({
+        ...each,
+        expiresAt: new Date(each.expiresAt * 1000),
+      }));
+      return db().transaction((tx) => storePackages(tx, { device, packages, now: NOW }));
+    };
+    const DAY = DAY_MS / 1000;
+    for (const seconds of [SECONDS + DAY + 1, SECONDS + 3 * DAY, SECONDS - 84 * DAY]) {
+      expect(await madeAt(seconds)).toEqual({ ok: false, code: 'clock_wrong' });
+    }
+    expect(await countPackages(db(), device.id, NOW)).toBe(0);
+    expect(await madeAt(SECONDS + DAY)).toMatchObject({ ok: true });
+    expect(await madeAt(SECONDS - DAY)).toMatchObject({ ok: true });
+  });
+
   it('of another device, too many or for too long are refused, and none of them stays', async () => {
     const [one, other] = [await firstPhone(db()), await firstPhone(db())];
     const device = await deviceOf(db(), one);
@@ -766,8 +786,9 @@ describe('packages', () => {
     if (first === undefined) {
       throw new Error('No package was made.');
     }
-    expect(await store([{ ...first, expiresAt: later(90 * DAY_MS) }])).toEqual(no);
-    expect(await store([{ ...first, expiresAt: NOW }])).toEqual(no);
+    const clock = { ok: false, code: 'clock_wrong' };
+    expect(await store([{ ...first, expiresAt: later(90 * DAY_MS) }])).toEqual(clock);
+    expect(await store([{ ...first, expiresAt: NOW }])).toEqual(clock);
     expect(await countPackages(db(), device.id, NOW)).toBe(0);
   });
 });

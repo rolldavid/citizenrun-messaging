@@ -175,16 +175,17 @@ pub fn check_proof(
     })())
 }
 
-/// Throws when a package is not one of this device.
+/// Throws when a package is not one of this device, or not good by the clock of the server.
 #[wasm_bindgen(js_name = checkPackage)]
 pub fn check_package(
     account: &str,
     device: &str,
     signature_key: &[u8],
     package: &[u8],
+    now: f64,
 ) -> std::result::Result<(), JsError> {
     js((|| {
-        let (package, name) = read_package(&Crypto::default(), package)?;
+        let (package, name) = read_package(&Crypto::default(), package, seconds(now)?)?;
         let ours = name.account == id_from(account)?
             && name.device == id_from(device)?
             && package.leaf_node().signature_key().as_slice() == signature_key;

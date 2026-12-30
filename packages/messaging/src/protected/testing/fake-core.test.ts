@@ -373,6 +373,24 @@ describe('the core of tests', () => {
     await expect(chats.openPage([], NOW)).rejects.toMatchObject({ code: 'malformed' });
   });
 
+  it('says of a package from another time that a clock is wrong', async () => {
+    const server = new Server();
+    const ann = await first(server, ANN);
+    const ben = await first(server, BEN);
+    await ann.learn(BEN);
+    const DAY = 86_400;
+    const startWith = async (now: number) => {
+      const [one] = (await ben.core.packages.make(1, false, now)).packages;
+      const { account, device } = ben.core.device;
+      const given = { account, device, package: one?.package ?? new Uint8Array() };
+      return ann.start(CHAT, 'dm', [given]);
+    };
+    for (const now of [NOW + 3 * DAY, NOW - 84 * DAY]) {
+      await expect(startWith(now)).rejects.toMatchObject({ code: 'clock_wrong' });
+    }
+    await startWith(NOW + 2 * DAY);
+  });
+
   it('goes on after a restart from what was stored', async () => {
     const { ann, ben } = await pair();
     await ann.send(CHAT, say('one'));

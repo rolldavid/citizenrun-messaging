@@ -28,6 +28,8 @@ import {
   settleChangeDue,
 } from './queues.ts';
 import type { ChangeDue, Queue } from './queues.ts';
+import { packageRefusal } from './packages.ts';
+import type { PackageRefusal } from './packages.ts';
 import { holdPieces } from './trees.ts';
 
 // What a device puts into a chat: a text, a change of the group's keys, the start of a chat or period.
@@ -933,14 +935,14 @@ export function protectedWrites(
    */
   async function askAgain(
     tx: Tx,
-    input: { queueId: string; device: ActiveDevice; package: Uint8Array },
-  ): Promise<{ ok: true } | { ok: false; code: 'package_invalid' | 'device_not_active' }> {
-    const { queueId, device, package: bytes } = input;
+    input: { queueId: string; device: ActiveDevice; package: Uint8Array; now: Date },
+  ): Promise<{ ok: true } | { ok: false; code: PackageRefusal | 'device_not_active' }> {
+    const { queueId, device, package: bytes, now } = input;
     const { id, accountId: account, signatureKey } = device;
-    try {
-      host.checks.checkPackage({ account, device: id, signatureKey }, bytes);
-    } catch {
-      return { ok: false, code: 'package_invalid' };
+    const owner = { account, device: id, signatureKey };
+    const refusal = packageRefusal(host.checks, owner, bytes, now);
+    if (refusal !== null) {
+      return { ok: false, code: refusal };
     }
     if (bytes.length > PROTECTED_BYTES_MAX.package) {
       return { ok: false, code: 'package_invalid' };

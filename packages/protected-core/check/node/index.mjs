@@ -50,6 +50,6 @@ export const checkProof = (device, session, value, signature) =>
     const { account, device: id, signatureKey } = device;
     built.checkProof(account, id, signatureKey, session, value, signature);
   });
-export const checkPackage = (device, bytes) =>
-  run(() => built.checkPackage(device.account, device.device, device.signatureKey, bytes));
+export const checkPackage = (device, bytes, now) =>
+  run(() => built.checkPackage(device.account, device.device, device.signatureKey, bytes, now));
 export const entryHash = (entry) => run(() => built.entryHash(entry));
