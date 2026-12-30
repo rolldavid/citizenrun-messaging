@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import type { Tx } from './database.ts';
-import { leaveDiscussion } from './leave.ts';
+import { roomExit } from './leave.ts';
 import { lockRoom, roomWrites } from './send.ts';
 import { testDatabase } from './testing/database.ts';
 import {
@@ -187,7 +187,7 @@ describe('a send that waits for the room', () => {
     ).toEqual({ outcome: 'refused', reason: 'restricted' });
     expect(
       await sendBehind(roomId, cam, (tx) =>
-        leaveDiscussion(tx, { roomId, userId: cam, epoch: 1, now: NOW }),
+        roomExit(host).leaveDiscussion(tx, { roomId, userId: cam, epoch: 1, now: NOW }),
       ),
     ).toEqual({ outcome: 'not_found' });
   });

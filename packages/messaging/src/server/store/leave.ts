@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { Db, Tx } from './database.ts';
+import type { Host } from './host.ts';
 import { idArray as uuidArray } from './sql.ts';
 
 // The ways out of a room. A seat is freed exactly with the change from `active`, under the row of the
@@ -11,42 +12,47 @@ export type LeaveOutcome =
   | { outcome: 'changed' }
   | { outcome: 'not_member' };
 
-/**
- * Ends a person's own membership of a discussion; a group is left by its own rules. `epoch` is the entry
- * they saw when they asked.
- */
-export async function leaveDiscussion(
-  tx: Tx,
-  input: { roomId: string; userId: string; epoch: number; now: Date },
-): Promise<LeaveOutcome> {
-  const { roomId, userId, epoch, now } = input;
-  // index: room_seats_pkey
-  await tx.execute<never>(
-    sql`select 1 from room_seats where room_id = ${roomId}::uuid for no key update`,
-  );
-  // index: room_members_pkey, rooms_pkey
-  const [member] = await tx.execute<{ status: string; epoch: number }>(
-    sql`select m.status, m.epoch from room_members m
-        join rooms r on r.id = m.room_id and r.kind = 'discussion'
-        where m.room_id = ${roomId}::uuid and m.user_id = ${userId}::uuid`,
-    'objects',
-  );
-  if (member === undefined || member.status === 'removed') {
-    return { outcome: 'not_member' };
-  }
-  if (member.epoch !== epoch) {
-    return { outcome: 'changed' };
-  }
-  if (member.status === 'active') {
+export function roomExit({ emit: emitEvent }: Pick<Host, 'emit'>) {
+  /**
+   * Ends a person's own membership of a discussion; a group is left by its own rules. `epoch` is the entry
+   * they saw when they asked. Their own open apps are told, and nobody else.
+   */
+  async function leaveDiscussion(
+    tx: Tx,
+    input: { roomId: string; userId: string; epoch: number; now: Date },
+  ): Promise<LeaveOutcome> {
+    const { roomId, userId, epoch, now } = input;
+    // index: room_seats_pkey
     await tx.execute<never>(
-      sql`update room_members set status = 'left', ended_at = ${now.toISOString()}::timestamptz
-          where room_id = ${roomId}::uuid and user_id = ${userId}::uuid`,
+      sql`select 1 from room_seats where room_id = ${roomId}::uuid for no key update`,
     );
-    await tx.execute<never>(
-      sql`update room_seats set active_count = active_count - 1 where room_id = ${roomId}::uuid`,
+    // index: room_members_pkey, rooms_pkey
+    const [member] = await tx.execute<{ status: string; epoch: number }>(
+      sql`select m.status, m.epoch from room_members m
+          join rooms r on r.id = m.room_id and r.kind = 'discussion'
+          where m.room_id = ${roomId}::uuid and m.user_id = ${userId}::uuid`,
+      'objects',
     );
+    if (member === undefined || member.status === 'removed') {
+      return { outcome: 'not_member' };
+    }
+    if (member.epoch !== epoch) {
+      return { outcome: 'changed' };
+    }
+    if (member.status === 'active') {
+      await tx.execute<never>(
+        sql`update room_members set status = 'left', ended_at = ${now.toISOString()}::timestamptz
+            where room_id = ${roomId}::uuid and user_id = ${userId}::uuid`,
+      );
+      await tx.execute<never>(
+        sql`update room_seats set active_count = active_count - 1 where room_id = ${roomId}::uuid`,
+      );
+      await emitEvent(tx, { u: userId, t: 'room_out', r: roomId });
+    }
+    return { outcome: 'left', epoch };
   }
-  return { outcome: 'left', epoch };
+
+  return { leaveDiscussion };
 }
 
 /**

@@ -13,6 +13,8 @@ describe('what people wrote', () => {
     'sql`select ${sql`m.body`} from room_messages m`',
     'sql`select * from room_messages`',
     'sql`select m.* from room_messages m`',
+    'sql`select * from (select * from room_messages limit 1) m`',
+    'sql`select m.body from (select * from room_messages limit 1) m`',
     'sql`delete from room_messages returning *`',
     "client.query('select body from room_messages')",
     'db.select().from(roomMessages)',
@@ -29,6 +31,7 @@ describe('what people wrote', () => {
   it('leaves every other statement alone', () => {
     for (const code of [
       'sql`select m.id, count(*) from room_messages m`',
+      'sql`select m.id from (select * from room_messages limit 1) m`',
       'sql`select w.name from unnest(${x}) as w (name)`',
       'await renameGroupRoom(tx, { name: input.name });',
       "import { rooms } from './tables.ts';",

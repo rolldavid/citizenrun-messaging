@@ -6,7 +6,7 @@ import type { DiscussionSubjectRef } from '../subject.ts';
 import type { Tx } from './database.ts';
 import { roomEntry } from './enter.ts';
 import { expireJoinIntents, noteJoinIntent, waitingJoins } from './intents.ts';
-import { isInAnyRoom, leaveDiscussion, reconcileSeats, releaseMemberships } from './leave.ts';
+import { isInAnyRoom, reconcileSeats, releaseMemberships, roomExit } from './leave.ts';
 import { testDatabase } from './testing/database.ts';
 import {
   DAY_MS,
@@ -21,12 +21,14 @@ import {
   limitTo,
   record,
   seats,
+  toldOf,
   user,
   waiting,
 } from './testing/world.ts';
 
 const db = testDatabase();
 const { enterDiscussion, previewDiscussion } = roomEntry(host);
+const { leaveDiscussion } = roomExit(host);
 
 type Member = {
   status: string;
@@ -304,6 +306,17 @@ describe('leaving and coming back', () => {
     expect(answers).toEqual(Array.from({ length: 6 }, () => ({ outcome: 'left', epoch: 1 })));
     expect(await seats(db(), roomId)).toBe(1);
     expect(await leave(db(), roomId, await user(db()), 1)).toEqual({ outcome: 'not_member' });
+  });
+
+  it('tells the own open apps of who left, once, and nobody else', async () => {
+    const [ann, ben] = [await user(db()), await user(db())];
+    const { roomId } = await discussionOf(db(), [ann, ben]);
+    expect(await leave(db(), roomId, ann, 7)).toEqual({ outcome: 'changed' });
+    expect(await toldOf(db(), roomId)).toEqual([]);
+    for (let n = 0; n < 3; n += 1) {
+      expect(await leave(db(), roomId, ann, 1)).toEqual({ outcome: 'left', epoch: 1 });
+    }
+    expect(await toldOf(db(), roomId)).toEqual([{ t: 'room_out', u: ann, r: roomId }]);
   });
 
   it('neither a follow, the fill-in nor a plain Discuss brings back who left', async () => {

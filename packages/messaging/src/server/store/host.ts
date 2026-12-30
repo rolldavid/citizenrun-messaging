@@ -16,6 +16,12 @@ export type ServerNote =
   /** What waits for the person `u` has changed. */
   | { t: 'unread'; u: string };
 
+/** What the notifications are told, by ids alone. Whoever writes a notice looks at everything again. */
+export type RoomNotice =
+  | { event: 'discussion_added'; userId: string; roomId: string }
+  | { event: 'room_reply'; messageId: string }
+  | { event: 'group_active'; roomId: string };
+
 /** What the application knows about the public records behind its discussions. */
 export type Records = {
   /** The record each subject leads to now, by subjectKey. One that names nothing is left out. */
@@ -53,10 +59,29 @@ export type Host = {
   newId: () => string;
   /** Tells the other servers, once the transaction is committed and not before. */
   emit: (tx: Tx, note: ServerNote) => Promise<void>;
+  /**
+   * Tells the notifications: with `tx` only if it is committed, and with `throttle` at most once in so
+   * many seconds for that key.
+   */
+  notify: (
+    notice: RoomNotice,
+    options: { tx?: Tx; throttle?: { seconds: number; key: string } },
+  ) => Promise<unknown>;
+  /** Notes why a message is held: the list of words it hit, or the reason of a report. */
+  flagMessage: (
+    tx: Tx,
+    input: { messageId: string; source: 'keyword' | 'reports'; label: string; now: Date },
+  ) => Promise<void>;
   /** Marks what was reported or found about a message as answered: it was taken away. */
   settleFlags: (
     tx: Tx,
     input: { messageId: string; adminId: string | null; now: Date },
+  ) => Promise<void>;
+  /** These people have read the room, each up to a place: the notices of answers to them are settled. */
+  settleReplies: (
+    db: Db,
+    roomId: string,
+    readers: ReadonlyMap<string, { position: number }>,
   ) => Promise<void>;
   /** Takes back the notice of an invitation that waits no longer. */
   settleInvitation: (tx: Tx, input: { userId: string; invitationId: string }) => Promise<void>;

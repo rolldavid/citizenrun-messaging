@@ -24,7 +24,7 @@ The first three load no other package. An entry never loads more than it says, s
 
 The application makes the tables, in migrations of its own, and opens every connection and transaction. The store says what it relies on: a server calls `requireDatabase(db)` when it starts, and stops when a column, a default or a unique key is not there, before anybody sends a message.
 
-What it needs of the application is passed in once, as a `Host`: who may see whom, whether sending is open, what is known about the public records, how other servers are told. Every part of it works in the transaction it is given.
+What it needs of the application is passed in once, as a `Host`: who may see whom, whether sending is open, what is known about the public records, how other servers and the notifications are told. Every part of it works in the transaction it is given.
 
 ```ts
 const { enterDiscussion } = roomEntry(host);

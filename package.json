@@ -17,6 +17,7 @@
     "check:licenses": "node scripts/check-licenses.ts",
     "check:content": "node scripts/check-content.ts",
     "check:release": "node scripts/check-release.ts",
+    "compare:source": "node scripts/compare-source.ts",
     "pack:release": "node scripts/pack-release.ts",
     "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm check:licenses && pnpm check:content && pnpm check:release"
   },

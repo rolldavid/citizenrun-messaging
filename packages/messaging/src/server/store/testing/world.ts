@@ -13,7 +13,7 @@ import type { Db, Tx } from '../database.ts';
 import type { Host, ServerNote } from '../host.ts';
 import { roomEntry } from '../enter.ts';
 import type { EnterInput, EnterResult } from '../enter.ts';
-import { leaveDiscussion } from '../leave.ts';
+import { roomExit } from '../leave.ts';
 import type { LeaveOutcome } from '../leave.ts';
 import { roomLive } from '../live.ts';
 import { lockRoom, roomWrites } from '../send.ts';
@@ -89,14 +89,24 @@ export const host: Host = {
   mayFillNow: (_tx, { userIds }) => Promise.resolve(userIds),
   emit: tell,
   settleFlags: (tx, { messageId, adminId }) => tell(tx, { flagsOf: messageId, adminId }),
+  notify: (notice, { tx, throttle }) =>
+    tx === undefined ? Promise.resolve() : tell(tx, { notice, every: throttle?.seconds ?? null }),
+  flagMessage: (tx, { messageId, source, label }) =>
+    tell(tx, { flagsOf: messageId, source, label }),
+  settleReplies: (db, roomId, readers) =>
+    db.transaction(async (tx) => {
+      for (const [userId, { position }] of readers) {
+        await tell(tx, { repliesOf: userId, roomId, position });
+      }
+    }),
   settleInvitation: (tx, input) => tell(tx, { noticeOf: input.invitationId }),
 };
 
-/** What the servers were told of one room or one person, in the order in which it was committed. */
+/** What was told of one room, person or message, in the order in which it was committed. */
 export async function toldOf(db: Db, id: string): Promise<(ServerNote | object)[]> {
   const rows = await db.execute<{ note: ServerNote }>(
     sql`select note from test_told
-        where note->>'r' = ${id} or note->>'u' = ${id} or note->>'flagsOf' = ${id}
+        where note::text like ${`%${id}%`}
         order by place`,
     'objects',
   );
@@ -168,7 +178,9 @@ export function leave(
   userId: string,
   epoch: number,
 ): Promise<LeaveOutcome> {
-  return db.transaction((tx) => leaveDiscussion(tx, { roomId, userId, epoch, now: NOW }));
+  return db.transaction((tx) =>
+    roomExit(host).leaveDiscussion(tx, { roomId, userId, epoch, now: NOW }),
+  );
 }
 
 /** The taken seats of a room, which are always as many as its active members. */

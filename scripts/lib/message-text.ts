@@ -12,8 +12,11 @@ const CHECKED = /^packages\/[^/]+\/src\/server\/store\/(?!testing\/).*(?<!\.test
 const WORDS = /\b(?:body|group_name|last_preview)\b/i;
 /** `name` is a column of other tables too. */
 const NAMED = /\b(?:rooms|chat_attachments)\b/i;
-/** Reads every column, those among them. */
-const ALL_COLUMNS = /(?:\bselect|\breturning|,)\s+(?:\w+\.)?\*/i;
+/**
+ * Reads every column, those among them. A table within a statement, `from (select * …)`, gives nothing
+ * away: what leaves is what the statement around it names.
+ */
+const ALL_COLUMNS = /(?:(?<!\b(?:from|lateral)\s*\(\s*)\bselect|\breturning|,)\s+(?:\w+\.)?\*/i;
 /** Calls that write a statement without a word of SQL in it. */
 const BUILDERS: ReadonlySet<string> = new Set([
   'select',
