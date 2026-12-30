@@ -1,7 +1,7 @@
 -- The database of the tests: the tables of messaging as the application makes them, with all their
 -- rules and indexes, and small stand-ins for the tables that are the application's alone.
 
-create table users (id uuid primary key, status text not null default 'active', dm_policy text not null default 'everyone');
+create table users (id uuid primary key, status text not null default 'active', dm_policy text not null default 'everyone', created_at timestamptz not null default now());
 create table uploads (
   id uuid primary key,
   user_id uuid not null references users (id) on delete cascade,

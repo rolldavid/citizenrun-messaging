@@ -22,13 +22,16 @@ import type { ProtectedHost } from './host.ts';
 import {
   emitQueue,
   holdQueue,
+  isNamed,
   peopleOf,
   readPlaces,
   readQueue,
   settleChangeDue,
 } from './queues.ts';
 import type { ChangeDue, Queue } from './queues.ts';
-import { holdPieces } from './trees.ts';
+import { noteFetched } from './read.ts';
+import { MARK_HASH } from './restore.ts';
+import { holdPieces, treeBytesMax } from './trees.ts';
 
 // What a device puts into a chat: a text, a change of the group's keys, the start of a chat or period.
 // Everything that may refuse it is looked at before the first thing is written, under the locks that
@@ -124,7 +127,10 @@ const no = (
 /** `role`: of somebody in a group. */
 type May = { ok: true; isRequest: boolean; role: 'owner' | 'admin' | 'member' | null };
 
-type Cursor = { status: 'active' | 'out'; sendNumber: number };
+type Cursor = { status: 'active' | 'out'; sendNumber: number; isAsking: boolean };
+
+/** So many periods may be passed over at once: far more than a chat has begun since a backup. */
+const PERIODS_AHEAD = 1_000;
 
 export function protectedWrites(
   host: Pick<ProtectedHost, 'checks' | 'emit' | 'isOpen' | 'store' | 'wake'>,
@@ -161,12 +167,16 @@ export function protectedWrites(
       : { ok: true, place: Number(row.place), createdAt: toDate(row.createdAt) };
   }
 
-  /** The texts in a queue. While a request waits none of them ends, so this is how many were sent. */
+  /**
+   * The texts in a queue, but for the marks of a restore. While a request waits none of them ends, so this
+   * is how many were sent.
+   */
   async function countTexts(tx: Tx, queueId: string): Promise<number> {
     // index: chat_envelopes_pkey
     const [row] = await tx.execute<{ n: number }>(
       sql`select count(*)::int as n from chat_envelopes
-          where queue_id = ${queueId}::uuid and kind = 'text'`,
+          where queue_id = ${queueId}::uuid and kind = 'text'
+            and not (bytes is null and remove_hash = ${bytesParam(MARK_HASH)})`,
       'objects',
     );
     return row?.n ?? 0;
@@ -192,6 +202,8 @@ export function protectedWrites(
       }
       const { other } = row;
       const isActive = row.status === 'active';
+      // Who asked is answered after a decline as before it, and nobody hears of what they still write.
+      const isDeclined = row.status === 'declined' && row.requestedBy === accountId;
       const helpGate =
         isText &&
         isActive &&
@@ -203,9 +215,9 @@ export function protectedWrites(
       const decided = decideExisting({
         dmsOpen: true,
         visible: true,
-        status: row.status,
+        status: isDeclined ? 'request' : row.status,
         viewerIsRequester: row.requestedBy === accountId,
-        declinedAt: row.declinedAt,
+        declinedAt: null,
         now,
         requesterMessagesSinceStart: isText && !isActive ? await countTexts(tx, queue.id) : 0,
         startModeForViewer: startMode(other.dmPolicy, other.followsViewer),
@@ -215,7 +227,7 @@ export function protectedWrites(
       if (!decided.ok) {
         return no(decided.code);
       }
-      // A request that was declined is over: who may ask again begins a new chat.
+      // For whoever declined it is over: they begin a new chat, or none.
       return decided.effect === 'append_active' || decided.effect === 'append_request'
         ? { ok: true, isRequest: !isActive, role: null }
         : no('not_found');
@@ -240,8 +252,9 @@ export function protectedWrites(
 
   async function readCursor(tx: Tx, queueId: string, deviceId: string): Promise<Cursor | null> {
     // index: chat_cursors_pkey
-    const [row] = await tx.execute<{ status: Cursor['status']; sendNumber: string }>(
-      sql`select status, send_number as "sendNumber" from chat_cursors
+    const [row] = await tx.execute<Omit<Cursor, 'sendNumber'> & { sendNumber: string }>(
+      sql`select status, send_number as "sendNumber", rejoin_package is not null as "isAsking"
+          from chat_cursors
           where queue_id = ${queueId}::uuid and device_id = ${deviceId}::uuid`,
       'objects',
     );
@@ -341,7 +354,8 @@ export function protectedWrites(
     await useFiles(tx, files);
     // index: chat_queues_pkey, chat_cursors_pkey
     await tx.execute<never>(
-      sql`update chat_queues set head_place = ${place} where id = ${queue.id}::uuid`,
+      sql`update chat_queues set head_place = ${place}, last_text = ${place}
+          where id = ${queue.id}::uuid`,
     );
     await tx.execute<never>(
       sql`update chat_cursors set send_number = ${text.sendNumber}
@@ -392,7 +406,7 @@ export function protectedWrites(
     }
     const stored = await writeText(tx, { queue, device, role: may.role, text, now });
     if (stored.ok) {
-      await emitQueue(tx, host, queue, stored.place);
+      await emitQueue(tx, host, queue, { place: stored.place, isText: true });
       if (!may.isRequest) {
         const { id, kind } = queue;
         await host.wake(tx, { queueId: id, kind, place: stored.place, from: device.accountId });
@@ -469,20 +483,28 @@ export function protectedWrites(
     );
   }
 
-  /** Whether the pieces of a tree are here, and are not too much together. Holds them. */
+  /**
+   * Whether the pieces of a tree are here, and are not too much together. Holds them. In a chat of few
+   * no piece stands twice; the tree of a large group may have two parts that are the same.
+   */
   async function refusedTree(
     tx: Tx,
+    { kind }: Pick<Queue, 'kind'>,
     invitation: InvitationIn | null,
     now: Date,
   ): Promise<WriteRefusal | null> {
     if (invitation === null) {
       return null;
     }
-    const { missing, bytes } = await holdPieces(tx, invitation.tree, now);
+    const { tree } = invitation;
+    if (kind !== 'group' && new Set(tree).size !== tree.length) {
+      return no('too_large');
+    }
+    const { missing, bytes } = await holdPieces(tx, tree, now);
     if (missing.length > 0) {
       return { ok: false, code: 'tree_missing', missing };
     }
-    return bytes > PROTECTED_BYTES_MAX.tree ? no('too_large') : null;
+    return bytes > treeBytesMax(kind) ? no('too_large') : null;
   }
 
   /** Counts a change that only renews keys. False when there were enough. */
@@ -582,7 +604,7 @@ export function protectedWrites(
     if (seen === null) {
       return no('not_found');
     }
-    if (!(await isOpen(tx, 'protected_send_open'))) {
+    if (!(await isOpen(tx, 'protected_changes_open'))) {
       return no('protected_paused');
     }
     const { accountId } = device;
@@ -602,7 +624,7 @@ export function protectedWrites(
     if (!(await isFitting(tx, { queueId, device, added, removed, isStart: false }))) {
       return no('members_changed');
     }
-    const lacking = await refusedTree(tx, invitation, now);
+    const lacking = await refusedTree(tx, queue, invitation, now);
     if (lacking !== null) {
       return lacking;
     }
@@ -645,7 +667,7 @@ export function protectedWrites(
       await letIn(tx, { queueId, place, invitation, starter: null, now });
     }
     await settleChangeDue(tx, queueId);
-    await emitQueue(tx, host, queue, place);
+    await emitQueue(tx, host, queue, { place, isText: false });
     return { ok: true, place, createdAt: now };
   }
 
@@ -670,7 +692,7 @@ export function protectedWrites(
     ) {
       return no('members_changed');
     }
-    const lacking = await refusedTree(tx, invitation, now);
+    const lacking = await refusedTree(tx, queue, invitation, now);
     if (lacking !== null) {
       return lacking;
     }
@@ -680,11 +702,14 @@ export function protectedWrites(
       sql`insert into chat_envelopes (queue_id, place, period, epoch, kind, created_at)
           values (${q}, ${place}, ${start.period}, ${start.epoch}, 'start', ${at(now)})`,
     );
+    // The tree of a group is new with it, and changes are large until its first devices have renewed.
+    // Only the owner begins one. A chat of two has a small tree and gets no new count, for either of
+    // them could begin periods for the sake of it.
     // index: chat_queues_pkey, chat_cursors_pkey, chat_invitations_pkey
     await tx.execute<never>(
       sql`update chat_queues
-          set period = ${start.period}, epoch = ${start.epoch}, head_place = ${place},
-              renewals_first = 0
+          set period = ${start.period}, next_period = null, epoch = ${start.epoch}, head_place = ${place},
+              renewals_first = case when kind = 'group' then 0 else renewals_first end
           where id = ${q}`,
     );
     // What waited for the old group is of no use. Who belongs into the chat may still fetch from it.
@@ -710,6 +735,10 @@ export function protectedWrites(
     const stored = await writeText(tx, { queue: fresh, device, role, text: own, now });
     return stored.ok ? { ok: true, head: stored.place } : stored;
   }
+
+  /** A new group has the epoch 0, and 1 once it has brought others in. */
+  const hasFirstEpoch = ({ epoch, invitation }: StartIn): boolean =>
+    epoch === (invitation === null ? 0 : 1);
 
   const isStartTooLarge = ({ invitation, text }: StartIn): boolean =>
     isInvitationTooLarge(invitation, PROTECTED_LIMITS.groupDevices) ||
@@ -755,10 +784,11 @@ export function protectedWrites(
     if (queue === null) {
       return no('not_found');
     }
-    if (start.period !== queue.period + 1) {
+    // After a restore the devices may be some periods ahead of what the server has.
+    if (start.period < queue.nextPeriod || start.period >= queue.nextPeriod + PERIODS_AHEAD) {
       return no('period_over');
     }
-    if (start.previousPlace !== queue.head) {
+    if (start.previousPlace !== queue.head || !hasFirstEpoch(start)) {
       return no('epoch_over');
     }
     const person = queue.kind === 'dm' ? await otherIn(tx, queueId, accountId) : null;
@@ -766,7 +796,12 @@ export function protectedWrites(
     if (!begun.ok) {
       throw new ChatRefusedError(begun);
     }
-    await emitQueue(tx, host, queue, begun.head);
+    // Whoever begins anew has read up to here, so nothing of before is kept for this device.
+    await noteFetched(tx, {
+      deviceId: device.id,
+      queues: [{ chat: queueId, place: start.previousPlace }],
+    });
+    await emitQueue(tx, host, queue, { place: begun.head, isText: start.text !== null });
     if (start.text !== null && !may.isRequest) {
       const { id, kind } = queue;
       await host.wake(tx, { queueId: id, kind, place: begun.head, from: accountId });
@@ -823,7 +858,16 @@ export function protectedWrites(
     if (start.period !== 1 || start.previousPlace !== null) {
       return no('period_over');
     }
+    if (!hasFirstEpoch(start)) {
+      return no('epoch_over');
+    }
     await holdDevices(tx, start.invitation);
+    const waiting = of.kind === 'dm' ? await holdDeclined(tx, accountId, of.person) : null;
+    if (waiting !== null && of.kind === 'dm') {
+      return of.mode === 'not_allowed'
+        ? no('awaiting_reply')
+        : { ok: false, code: 'exists', queue: await settled(tx, waiting) };
+    }
     const behind = await holdSubject(tx, { of, accountId, chat, now });
     if (!behind.ok) {
       return behind;
@@ -841,8 +885,11 @@ export function protectedWrites(
       if (plan === null || plan.stateChange === null) {
         return { ok: false, code: 'exists', queue: await settled(tx, there.id) };
       }
-      // A request that was declined is over, and a new one begins.
+      // Whoever declined a request begins a chat after all: a new one.
       await tx.execute<never>(sql`delete from chat_queues where id = ${there.id}::uuid`);
+    } else if (of.kind === 'dm' && plan?.created === false && plan.resulting === 'request') {
+      // There was a conversation without a chat: a request in it counts like one to somebody new.
+      await of.mayStart();
     }
     // index: chat_queues_pkey
     const made = await tx.execute<never>(
@@ -869,10 +916,12 @@ export function protectedWrites(
     if (!begun.ok) {
       throw new ChatRefusedError(begun);
     }
-    await emitQueue(tx, host, queue, begun.head);
+    await emitQueue(tx, host, queue, { place: begun.head, isText: start.text !== null });
     if (of.kind === 'dm' && conversationId !== null) {
       if (plan?.resulting === 'request') {
-        await host.store.emit(tx, { t: 'request', u: of.person, c: conversationId });
+        if (await isNamed(tx, host, queue.id, of.person)) {
+          await host.store.emit(tx, { t: 'request', u: of.person, c: conversationId });
+        }
       } else {
         const notice = { event: 'chat_started', conversationId, userId: of.person } as const;
         await host.store.notify(notice, { tx });
@@ -881,6 +930,37 @@ export function protectedWrites(
       await host.wake(tx, { queueId: chat, kind: of.kind, place: begun.head, from: accountId });
     }
     return { ok: true, queue: await settled(tx, chat) };
+  }
+
+  /**
+   * The chat this person asked for and the other one declined, with its conversation held. It is answered
+   * like one that still waits, for as long as that would be there.
+   */
+  async function holdDeclined(tx: Tx, accountId: string, person: string): Promise<string | null> {
+    // index: conversations_pair_key, chat_queues_conversation
+    const [row] = await tx.execute<{ id: string }>(
+      sql`select q.id from conversations c join chat_queues q on q.conversation_id = c.id
+          where c.user_a = least(${accountId}::uuid, ${person}::uuid)
+            and c.user_b = greatest(${accountId}::uuid, ${person}::uuid)
+            and c.status = 'declined' and c.requested_by = ${accountId}::uuid
+          for no key update of c`,
+      'objects',
+    );
+    return row?.id ?? null;
+  }
+
+  /** Whether this person may write into a chat now: for what they may ask about the others in it. */
+  async function mayWriteInto(
+    tx: Tx,
+    input: { queueId: string; accountId: string; now: Date },
+  ): Promise<{ ok: true } | WriteRefusal> {
+    const { queueId, accountId, now } = input;
+    const queue = await readQueue(tx, queueId);
+    if (queue === null) {
+      return no('not_found');
+    }
+    const may = await mayWrite(tx, { queue, accountId, isText: false, now });
+    return may.ok ? { ok: true } : may;
   }
 
   /** Holds what a new chat is about, and looks whether this person may begin it. */
@@ -933,9 +1013,9 @@ export function protectedWrites(
    */
   async function askAgain(
     tx: Tx,
-    input: { queueId: string; device: ActiveDevice; package: Uint8Array },
-  ): Promise<{ ok: true } | { ok: false; code: 'package_invalid' | 'device_not_active' }> {
-    const { queueId, device, package: bytes } = input;
+    input: { queueId: string; device: ActiveDevice; package: Uint8Array; now: Date },
+  ): Promise<{ ok: true } | { ok: false; code: 'package_invalid' } | WriteRefusal> {
+    const { queueId, device, package: bytes, now } = input;
     const { id, accountId: account, signatureKey } = device;
     try {
       host.checks.checkPackage({ account, device: id, signatureKey }, bytes);
@@ -945,7 +1025,20 @@ export function protectedWrites(
     if (bytes.length > PROTECTED_BYTES_MAX.package) {
       return { ok: false, code: 'package_invalid' };
     }
+    // Between two people only who may write there may stir the other one's devices.
+    const seen = await readQueue(tx, queueId);
+    if (seen?.kind === 'dm') {
+      const may = await mayWrite(tx, { queue: seen, accountId: account, isText: false, now });
+      if (!may.ok) {
+        return may;
+      }
+      // Nobody can take a device in before the request is answered.
+      if (may.isRequest) {
+        return no('awaiting_reply');
+      }
+    }
     const queue = await holdQueue(tx, queueId);
+    const isAsking = (await readCursor(tx, queueId, id))?.isAsking === true;
     // index: chat_cursors_pkey
     const asked = await tx.execute<never>(
       sql`update chat_cursors k set rejoin_package = ${bytesParam(bytes)}
@@ -957,11 +1050,14 @@ export function protectedWrites(
     if (queue === null || asked.rowCount !== 1) {
       return { ok: false, code: 'device_not_active' };
     }
-    await emitQueue(tx, host, queue, queue.head);
+    // Told once: whoever asks again and again stirs nobody.
+    if (!isAsking) {
+      await emitQueue(tx, host, queue, { place: queue.head, isText: false });
+    }
     return { ok: true };
   }
 
-  return { storeText, storeChange, startPeriod, startChat, askAgain };
+  return { storeText, storeChange, startPeriod, startChat, mayWriteInto, askAgain };
 }
 
 /** What a chat is made of: the other person, a group that is there, or the own devices. */

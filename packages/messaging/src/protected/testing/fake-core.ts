@@ -1,4 +1,6 @@
 import type { Role, StoppedAccount } from '../types.ts';
+import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from '../client/bytes.ts';
+import { requestOf } from '../client/link-code.ts';
 import {
   PROTECTED_LIMITS,
   ProtectedError,
@@ -46,7 +48,6 @@ import {
   type UnixSeconds,
   type Uuid,
 } from '../types.ts';
-import { fromBase64Url } from '../client/bytes.ts';
 
 // NO PROTECTION. This core encrypts nothing and signs nothing: every envelope, list and record is JSON
 // that anybody can read and forge. It answers with the shapes, states and refusals of the real core, so
@@ -360,6 +361,7 @@ const isFull = (devices: readonly ListedDevice[]): boolean =>
 function devicesOf(entries: readonly Entry[]): ListedDevice[] {
   let devices: ListedDevice[] = [];
   let previous: Entry | null = null;
+  if ((entries.at(-1)?.number ?? 0) > PROTECTED_LIMITS.listEntries) return refuse('list_full');
   for (const entry of entries) {
     const isFirst = previous === null;
     if (
@@ -598,6 +600,13 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (entry.action !== 'first') {
       const pending = pendingOn(own.entries);
       if (pending !== null && entryHash(pending) !== entryHash(entry)) refuse('entry_pending');
+      const signer = devicesOf(own.entries).find(({ device }) => device === entry.by);
+      const isForAll =
+        entry.action === 'remove' ||
+        entry.action === 'recovery_remove' ||
+        signer?.deviceClass === 'recovery';
+      const { listEntries, listReserve } = PROTECTED_LIMITS;
+      if (entry.number > listEntries - listReserve && !isForAll) return refuse('list_full');
       devicesOf([...own.entries, entry]);
       own.signed = entry;
     }
@@ -1204,6 +1213,18 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
 
   /** Requests this device has read and may approve. */
   const requests = new Map<Uuid, { offer: Offer; secret: string }>();
+  /** The outer form of the real code: the id of the request stands behind six bytes. */
+  const codeOf = (request: Uuid, hash: string, secret: string): string => {
+    const id = request.replaceAll('-', '').match(/../g) ?? [];
+    const head = [0, 0, 0, 0, 0, 0, ...id.map((byte) => Number.parseInt(byte, 16))];
+    return `pc-link1:${toBase64Url(new Uint8Array([...head, ...toUtf8(`${hash}:${secret}`)]))}`;
+  };
+  const readCode = (text: string) => {
+    const request = requestOf(text) ?? refuse('malformed');
+    const bytes = fromBase64Url(text.slice('pc-link1:'.length)) ?? refuse('malformed');
+    const [hash, secret] = fromUtf8(bytes.slice(22)).split(':');
+    return secret === undefined ? refuse('malformed') : { request, hash, secret };
+  };
   const newOffer = (now: number): Offer => ({
     is: 'offer',
     request: id(),
@@ -1647,7 +1668,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           return {
             writes: [ownRecord()],
             request: offer.request,
-            text: `fake-link:${offer.request}:${fakeHash(JSON.stringify(offer))}:${secret}`,
+            text: codeOf(offer.request, fakeHash(JSON.stringify(offer)), secret),
             offer: toBytes(offer),
             expiresAt: offer.expiresAt,
           };
@@ -1656,11 +1677,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         call(() => {
           mustBeActive();
           mustBeOneList();
-          const [kind, request, hash, secret] = text.split(':');
+          const { request, hash, secret } = readCode(text);
           const offer = fromBytes<Offer>(bytes, 'offer');
-          if (kind !== 'fake-link' || secret === undefined) {
-            return refuse('malformed');
-          }
           if (
             offer.request !== request ||
             offer.account !== account ||
@@ -2370,6 +2388,18 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (binding.contractVersion > PROTECTED_LIMITS.contractVersion) {
       refuse('too_new');
     }
+    // The real one checks every device against its person's list. In a group that may come later.
+    const isUnknown = roster.some((person) => {
+      if (person.account === account || person.identity === null || binding.kind === 'group') {
+        return false;
+      }
+      const list = listFor(person.account, join.now);
+      // A start that was true when it was made is often read after its author's list has moved on.
+      const { former = [] } = contacts.get(person.account) ?? {};
+      if (list !== null && former.some((one) => identityOf(one) === person.identity)) return false;
+      return list?.identity !== person.identity || list.number < (person.listNumber ?? 0);
+    });
+    if (isUnknown) refuse('list_older');
     // What this device sent and heard in the chat goes on, also when it is taken in again.
     const old = chats.get(binding.chat);
     if (old !== undefined && expected.period !== old.binding.period) {

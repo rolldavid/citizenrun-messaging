@@ -53,6 +53,10 @@ export const chatIdentities = pgTable(
     createdAt: time('created_at').notNull().defaultNow(),
     listNumber: integer('list_number').notNull(),
     listHash: bytea('list_hash').notNull(),
+    /** What the next entry is checked against. It goes to nobody. */
+    listState: bytea('list_state'),
+    /** For the account alone. */
+    hasRecoveryKey: boolean('has_recovery_key').notNull().default(false),
   },
   (table) => [
     primaryKey({ name: 'chat_identities_pkey', columns: [table.accountId, table.identity] }),
@@ -139,8 +143,11 @@ export const chatQueues = pgTable(
     roomId: uuid('room_id'),
     accountId: uuid('account_id'),
     period: integer('period').notNull().default(1),
+    /** The lowest number of the next period, where that is not simply one more: after a restore. */
+    nextPeriod: integer('next_period'),
     epoch: bigint('epoch', { mode: 'number' }).notNull().default(0),
     headPlace: bigint('head_place', { mode: 'number' }).notNull().default(0),
+    lastText: bigint('last_text', { mode: 'number' }).notNull().default(0),
     endedPlace: bigint('ended_place', { mode: 'number' }).notNull().default(0),
     endedChange: bigint('ended_change', { mode: 'number' }).notNull().default(0),
     lists: bigint('lists', { mode: 'number' }).notNull().default(1),
@@ -204,6 +211,21 @@ export const chatCursors = pgTable(
     rejoinPackage: bytea('rejoin_package'),
   },
   (table) => [primaryKey({ name: 'chat_cursors_pkey', columns: [table.queueId, table.deviceId] })],
+);
+
+/**
+ * What a person has said about a chat of two: up to which message it was read, and up to which place it
+ * was deleted. Who and when, and never what.
+ */
+export const chatPeople = pgTable(
+  'chat_people',
+  {
+    queueId: uuid('queue_id').notNull(),
+    accountId: uuid('account_id').notNull(),
+    readMessage: uuid('read_message'),
+    clearedPlace: bigint('cleared_place', { mode: 'number' }).notNull().default(0),
+  },
+  (table) => [primaryKey({ name: 'chat_people_pkey', columns: [table.queueId, table.accountId] })],
 );
 
 /** Encrypted objects. The store of objects has the bytes, and nothing says what they are. */
@@ -276,6 +298,7 @@ export const PROTECTED_STORE_TABLES = [
   chatQueues,
   chatEnvelopes,
   chatCursors,
+  chatPeople,
   chatSealedFiles,
   chatTreePieces,
   chatInvitations,

@@ -15,3 +15,8 @@ export function microInstant(column: SQL): SQL {
 export function idArray(ids: readonly string[]): SQL {
   return sql`${sql.param([...new Set(ids)])}::uuid[]`;
 }
+
+/** The time a caller gives, or that of the database. */
+export function timeOf(now: Date | undefined): SQL {
+  return now === undefined ? sql`now()` : sql`${now.toISOString()}::timestamptz`;
+}

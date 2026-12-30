@@ -1,12 +1,27 @@
 import { ProtectedError } from '../types.ts';
-import type { ContactView, ProtectedContent, Uuid } from '../types.ts';
+import type {
+  ContactView,
+  LinkRequestView,
+  ProtectedContent,
+  UnixSeconds,
+  Uuid,
+} from '../types.ts';
 import type { Engine } from './engine.ts';
+import { isAlsoNamed, namesOf, noteNames } from './names.ts';
+import type { NamesView } from './names.ts';
 import { AskedError } from './one-of-many.ts';
 import type { Engine as AskedEngine, OneOfMany } from './one-of-many.ts';
 import { PostError } from './post.ts';
 import { StoreError } from './store.ts';
 import { listView, threadView } from './views.ts';
-import type { ChatView, NumbersView, PersonView, ThisDevice, ThreadView } from './views.ts';
+import type {
+  ChatView,
+  DeviceView,
+  NumbersView,
+  PersonView,
+  ThisDevice,
+  ThreadView,
+} from './views.ts';
 
 /**
  * What an application asks of the protected chats. The same in the page that runs the engine and in the
@@ -22,9 +37,14 @@ export interface ProtectedChats {
   /** The chat with somebody, a new one if there is none. The server hears of it with the first text. */
   chatWith: (ask: { person: Uuid }) => Promise<Uuid>;
 
-  /** Answered when it is on this device. The same id again changes nothing. */
+  /**
+   * Answered when it is on this device. The same id again changes nothing. `person`: the one whose name
+   * stands over the chat on the screen; null in a group. Fails with `wrong_person` when the chat is with
+   * somebody else.
+   */
   send: (ask: {
     chat: Uuid;
+    person: Uuid | null;
     message: Uuid;
     content: ProtectedContent;
     replyTo: Uuid | null;
@@ -34,7 +54,14 @@ export interface ProtectedChats {
   /** "Discard". False: it may have been sent, and stays. */
   discard: (ask: { message: Uuid }) => Promise<boolean>;
   remove: (ask: { chat: Uuid; message: Uuid }) => Promise<null>;
+  /** Seen up to a line. In a chat of two the other one learns of it, but not while it is a request. */
   markRead: (ask: { chat: Uuid; place: number }) => Promise<null>;
+  /**
+   * "Delete conversation", of a chat of two: its texts and what was not sent yet go from every device of
+   * this person. The other one keeps theirs and is not told. A new text brings the chat back, alone. A
+   * request is declined by it.
+   */
+  deleteChat: (ask: { chat: Uuid }) => Promise<null>;
 
   accept: (ask: { chat: Uuid }) => Promise<null>;
   block: (ask: { person: Uuid; isBlocked: boolean }) => Promise<null>;
@@ -43,24 +70,53 @@ export interface ProtectedChats {
   /** Everybody this person has blocked, whenever the application has read it. */
   setBlocked: (ask: { people: readonly Uuid[] }) => Promise<null>;
 
+  /** What the server calls somebody, whenever a screen shows it. `PersonView.named` tells of a change. */
+  sawNames: (ask: {
+    people: readonly { account: Uuid; handle: string; name: string }[];
+  }) => Promise<null>;
   numbers: (ask: { person: Uuid }) => Promise<NumbersView>;
-  /** "They match", with the `code` of the digits that were shown. */
+  /** "They match", with the `code` of the digits that were shown. Fails with `numbers_changed`. */
   match: (ask: { person: Uuid; code: string }) => Promise<PersonView>;
   scan: (ask: { person: Uuid; code: string }) => Promise<{ matches: boolean; person: PersonView }>;
 
   /**
    * "Start fresh", when `device` says that this one is new and there are others. The server wants a sign-in
-   * of the last minutes, and refuses with `sign_in_again` otherwise.
+   * of the last minutes, and refuses with `recent_sign_in_required` otherwise.
    */
   startFresh: (ask: null) => Promise<null>;
+
+  /**
+   * On a new device: the code to show, as a QR code alone. It lets this device read everything, so it is
+   * never written down or sent. When it has run out, another one is asked for. `device` says how it goes:
+   * `linking`, then `waiting`, then `active`.
+   */
+  showCode: (ask: null) => Promise<{ text: string; expiresAt: UnixSeconds }>;
+  /** On a device in use: what the camera read. Fails with `link_expired`, `link_mismatch` or `malformed`. */
+  readCode: (ask: { text: string }) => Promise<LinkRequestView>;
+  /** "Connect", for the code that was read last, once the person has unlocked the device. */
+  connect: (ask: { request: Uuid }) => Promise<null>;
+  /** The person's own, in the order in which they came. */
+  devices: (ask: null) => Promise<DeviceView[]>;
+  /** Not this one: that is signing out. Fails with `change_refused` while this one is new itself. */
+  removeDevice: (ask: { device: Uuid }) => Promise<null>;
 
   sync: (ask: null) => Promise<null>;
   /** A frame of the server: a chat has something new. */
   heard: (ask: { chat: Uuid; head: number }) => Promise<null>;
+  /** The frame `chat_read`. `isOwn`: another device of this person has shown it. */
+  heardRead: (ask: { chat: Uuid; message: Uuid; isOwn: boolean }) => Promise<null>;
+  /** The frame `chat_devices`. */
+  heardDevices: (ask: null) => Promise<null>;
 }
 type Question = keyof ProtectedChats;
 
-const personView = ({ account, identityChangedAt, compared }: ContactView): PersonView => ({
+const personView = (
+  { account, identityChangedAt, compared }: ContactView,
+  named: NamesView | null,
+  alsoNamed: boolean,
+): PersonView => ({
+  named,
+  alsoNamed,
   account,
   changedAt: identityChangedAt,
   compared: compared === null ? null : { at: compared.at, stillTrue: compared.stillTrue },
@@ -70,7 +126,11 @@ const personView = ({ account, identityChangedAt, compared }: ContactView): Pers
 export function chatsOf(engine: Engine): ProtectedChats {
   const { core, kept } = engine;
   const personOf = async (account: Uuid): Promise<PersonView> =>
-    personView(await core.lists.contact(account, engine.now()));
+    personView(
+      await core.lists.contact(account, engine.now()),
+      await namesOf(kept, account),
+      await isAlsoNamed(kept, account),
+    );
   return {
     device: () =>
       Promise.resolve({
@@ -98,6 +158,10 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.markRead(chat, place);
       return null;
     },
+    async deleteChat({ chat }) {
+      await engine.deleteChat(chat);
+      return null;
+    },
     async accept({ chat }) {
       await engine.accept(chat);
       return null;
@@ -118,13 +182,39 @@ export function chatsOf(engine: Engine): ProtectedChats {
       const { digits, code } = await core.numbers.make(person, engine.now());
       return { digits, code, person: await personOf(person) };
     },
-    match: async ({ person, code }) => personView((await engine.compare(person, code)).contact),
+    async match({ person, code }) {
+      const { matches } = await engine.compare(person, code);
+      if (!matches) throw new AskedError('numbers_changed');
+      return personOf(person);
+    },
     async scan({ person, code }) {
-      const { matches, contact } = await engine.compare(person, code);
-      return { matches, person: personView(contact) };
+      const { matches } = await engine.compare(person, code);
+      return { matches, person: await personOf(person) };
     },
     async startFresh() {
       await engine.startFresh();
+      return null;
+    },
+    showCode: () => engine.showCode(),
+    readCode: ({ text }) => engine.readCode(text),
+    async connect({ request }) {
+      await engine.connect(request);
+      return null;
+    },
+    async devices() {
+      const { list, lastSeen, names } = await engine.devices();
+      return (list?.devices ?? []).map(({ device, deviceClass, since, isNew }) => ({
+        device,
+        deviceClass,
+        name: names.get(device) ?? null,
+        isThis: device === core.device.device,
+        since,
+        lastSeenOn: lastSeen.find((one) => one.device === device)?.on ?? null,
+        isNew,
+      }));
+    },
+    async removeDevice({ device }) {
+      await engine.removeDevice(device);
       return null;
     },
     async sync() {
@@ -134,6 +224,18 @@ export function chatsOf(engine: Engine): ProtectedChats {
     heard({ chat, head }) {
       engine.heard(chat, head);
       return Promise.resolve(null);
+    },
+    async heardRead({ chat, message, isOwn }) {
+      await engine.heardRead(chat, message, isOwn);
+      return null;
+    },
+    async heardDevices() {
+      await engine.heardDevices();
+      return null;
+    },
+    async sawNames({ people }) {
+      await kept.move((move) => noteNames(move, people, engine.now()));
+      return null;
     },
   };
 }
@@ -156,6 +258,8 @@ export function askedEngine(engine: Engine): AskedEngine {
       try {
         return await question(input);
       } catch (error) {
+        const isBroken = error instanceof ProtectedError && error.code === 'internal';
+        if (isBroken) void engine.kept.mendIfBroken();
         throw askedError(error);
       }
     },
@@ -173,6 +277,7 @@ const QUESTIONS = {
   discard: true,
   remove: true,
   markRead: true,
+  deleteChat: true,
   accept: true,
   block: true,
   report: true,
@@ -181,8 +286,16 @@ const QUESTIONS = {
   match: true,
   scan: true,
   startFresh: true,
+  showCode: true,
+  readCode: true,
+  connect: true,
+  devices: true,
+  removeDevice: true,
   sync: true,
   heard: true,
+  heardRead: true,
+  heardDevices: true,
+  sawNames: true,
 } as const satisfies Record<Question, true>;
 
 /** The questions, asked of whichever page runs the engine. */

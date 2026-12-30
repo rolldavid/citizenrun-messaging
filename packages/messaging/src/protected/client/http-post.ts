@@ -1,11 +1,13 @@
 import { PROTECTED_BYTES_MAX } from '../types.ts';
 import type {
+  ChangeBody,
   DeviceRef,
   DevicePackage,
   Invitation,
   InvitationBody,
   LogProof,
   LogProofAnswer,
+  PreparedChange,
   ProtectedRoute,
   ProtectedRoutes,
   QueueAnswer,
@@ -13,9 +15,11 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
+import { isCount, isFetched, isList, isPeople, isQueue, isRaw, nameIn } from './answers.ts';
 import { fromBase64Url, toBase64Url } from './bytes.ts';
-import { PostError } from './post.ts';
-import type { Arrived, ChatNews, OutgoingText, Post, PostErrorCode } from './post.ts';
+import { CLIENT_PACE } from './pace.ts';
+import { PostError, SIGNED_OUT, ServerFault } from './post.ts';
+import type { Arrived, ChatNews, OutgoingText, PersonsLists, Post, PostErrorCode } from './post.ts';
 
 /** One request as the application sends it, with the session of the person. */
 export type PostRequest = {
@@ -48,6 +52,8 @@ export type HttpPostHost = {
   /** The application's own way to block somebody, and to take it back. */
   block: (person: Uuid, isBlocked: boolean) => Promise<void>;
   now: () => UnixSeconds;
+  /** The same as the engine's. A request that is never answered ends with it. */
+  later: (seconds: number, work: () => void) => () => void;
 };
 
 type Answer<R extends ProtectedRoute> = ProtectedRoutes[R] extends { answer: infer A } ? A : never;
@@ -60,34 +66,62 @@ const CODES: Readonly<Record<string, PostErrorCode>> = {
   list_changed: 'read_first',
   state_old: 'state_old',
   device_not_active: 'device_gone',
+  // In no group of this chat: the queue tells how it left, and another device takes it in.
+  device_not_in_chat: 'read_first',
   // The value it signed ran out, or was another one's. The next try gets a new one.
   proof_invalid: 'later',
   // The person signs in once more, and asks for it again.
-  sign_in_again: 'refused',
+  recent_sign_in_required: 'refused',
   protected_paused: 'later',
+  // An older way of the application was asked. There is no way back to it for these two people.
+  chat_protected: 'later',
   too_many_changes: 'later',
 };
-function errorOf(error: unknown): PostError {
+function errorOf(error: unknown, route: string): PostError {
   if (error instanceof PostError) return error;
-  if (!(error instanceof ServerRefusal)) return new PostError('no_answer');
+  if (!(error instanceof ServerRefusal)) return new PostError('no_answer', null, null, route);
   const { status, code, afterSeconds } = error;
   // Of an error of its own a server cannot say what it has stored.
-  if (status >= 500 && CODES[code] === undefined) return new PostError('no_answer');
+  if (status >= 500 && CODES[code] === undefined) {
+    return new ServerFault(afterSeconds, route);
+  }
   const known = CODES[code] ?? (status === 429 || status === 401 ? 'later' : 'refused');
-  return new PostError(known, known === 'refused' ? code : null, afterSeconds);
+  const isOut = status === 401 && known === 'later' && code !== 'proof_invalid';
+  const hasReason = known === 'refused' || known === 'later';
+  return new PostError(known, isOut ? SIGNED_OUT : hasReason ? code : null, afterSeconds, route);
 }
 
 /** Bytes of the server. What is no base64url is no answer. */
 function bytesOf(text: string): Uint8Array {
   const bytes = fromBase64Url(text);
-  if (bytes === null) throw new PostError('no_answer');
+  if (bytes === null) throw new ServerFault();
   return bytes;
+}
+/** Reads an answer. What cannot be read is a fault of the server, and no fault of this application. */
+function readAs<T>(route: ProtectedRoute, read: () => T): T {
+  try {
+    return read();
+  } catch {
+    throw new ServerFault(null, route);
+  }
+}
+function rowsOf(route: ProtectedRoute, value: unknown): readonly unknown[] {
+  if (!Array.isArray(value)) throw new ServerFault(null, route);
+  return value;
 }
 const secondsOf = (time: string): UnixSeconds => Math.floor(Date.parse(time) / 1_000);
 const proofOf = (proof: LogProofAnswer | null): LogProof | null =>
   proof === null
     ? null
     : { ...proof, bytes: bytesOf(proof.bytes), signature: bytesOf(proof.signature) };
+const startedOf = (route: ProtectedRoute, queue: unknown): ChatNews => {
+  if (!isQueue(queue)) throw new ServerFault(null, route);
+  return newsOf(queue);
+};
+const placeIn = (route: ProtectedRoute, answer: unknown): { place: number } => {
+  if (!isRaw(answer) || !isCount(answer['place'])) throw new ServerFault(null, route);
+  return { place: answer['place'] };
+};
 const newsOf = (queue: QueueAnswer): ChatNews => ({
   chat: queue.chat,
   kind: queue.kind,
@@ -98,6 +132,11 @@ const newsOf = (queue: QueueAnswer): ChatNews => ({
   invitedAt: queue.invitedAt,
   isRequest: queue.isRequest,
   lists: queue.lists,
+  person: queue.person,
+  read: queue.read,
+  otherRead: queue.otherRead,
+  cleared: queue.cleared,
+  isCleared: queue.isCleared,
 });
 const textOf = (text: OutgoingText): TextBody => ({
   message: text.message,
@@ -111,7 +150,22 @@ const textOf = (text: OutgoingText): TextBody => ({
 });
 
 /** The way over the routes of `ProtectedRoutes`. */
-export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post {
+export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post {
+  const within = <T>(seconds: number, work: Promise<T>): Promise<T> =>
+    new Promise((resolve, reject) => {
+      const cancel = given.later(seconds, () => {
+        reject(new PostError('no_answer'));
+      });
+      work.then(resolve, reject).finally(cancel);
+    });
+  const { answerWithinSeconds, downloadWithinSeconds } = CLIENT_PACE;
+  const host: Omit<HttpPostHost, 'later'> = {
+    now: given.now,
+    request: (request) => within(answerWithinSeconds, given.request(request)),
+    download: (url) => within(downloadWithinSeconds, given.download(url)),
+    accept: (conversation, chat) => within(answerWithinSeconds, given.accept(conversation, chat)),
+    block: (person, isBlocked) => within(answerWithinSeconds, given.block(person, isBlocked)),
+  };
   const send = async <R extends ProtectedRoute>(
     route: R,
     input: {
@@ -130,7 +184,7 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
         body: input.body ?? null,
       })) as Answer<R>;
     } catch (error) {
-      throw errorOf(error);
+      throw errorOf(error, route);
     }
   };
   /** Small trees go with the change, large ones ahead of it. */
@@ -162,40 +216,70 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
       roster: toBase64Url(roster),
     };
   };
+  const changeOf = async (prepared: PreparedChange, lists: number): Promise<ChangeBody> => {
+    const { period, epoch, change, removed, sendNumber, isRenewal } = prepared;
+    const invitation = await invite(prepared.invitation);
+    return {
+      period,
+      epoch,
+      change: toBase64Url(change),
+      invitation,
+      removed,
+      sendNumber,
+      lists,
+      isRenewal,
+    };
+  };
 
   return {
     async chats() {
       const chats: ChatNews[] = [];
+      const broken: Uuid[] = [];
+      let isWhole = true;
       let cursor: string | null = null;
       do {
         const query: Record<string, string> = cursor === null ? {} : { cursor };
         const answer: Answer<'GET /chat-queues'> = await send('GET /chat-queues', { query });
-        chats.push(...answer.queues.map(newsOf));
-        cursor = answer.nextCursor;
+        for (const row of rowsOf('GET /chat-queues', answer.queues)) {
+          const chat = nameIn(row, 'chat');
+          if (isQueue(row)) chats.push(newsOf(row));
+          else if (chat !== null) broken.push(chat);
+          else isWhole = false;
+        }
+        // The same page again would never end.
+        const isSame: boolean = answer.nextCursor !== null && answer.nextCursor === cursor;
+        if (isSame) isWhole = false;
+        cursor = isSame ? null : answer.nextCursor;
       } while (cursor !== null);
-      return chats;
+      return { chats, broken, isWhole };
     },
     async arrived(wanted) {
-      const { queues, more } = await send('POST /chat-queues/envelopes', {
-        body: { queues: wanted },
-      });
+      const route = 'POST /chat-queues/envelopes';
+      const { queues, more } = await send(route, { body: { queues: wanted } });
       const from = new Map(wanted.map(({ chat, after }) => [chat, after]));
-      const chats = queues.map(({ chat, envelopes, head, ended, lostChange }) => {
+      const broken: Uuid[] = [];
+      const chats = rowsOf(route, queues).flatMap((row) => {
+        const named = nameIn(row, 'chat');
+        if (!isFetched(row, from.get(named ?? '') ?? 0)) {
+          if (named !== null) broken.push(named);
+          return [];
+        }
+        const { chat, envelopes, head, ended, lostChange } = row;
         const arrived = envelopes.map((one): Arrived => {
           const { place, period, kind, message } = one;
           const at = secondsOf(one.createdAt);
           if (kind === 'start') return { type: 'start', place, at, period };
           return one.bytes === null
-            ? { type: 'gone', place, at }
+            ? { type: 'gone', place, at, kind, message }
             : { type: 'envelope', place, at, kind, period, message, bytes: bytesOf(one.bytes) };
         });
         if (ended > (from.get(chat) ?? ended)) {
           const at = arrived[0]?.at ?? host.now();
           arrived.unshift({ type: 'ended', place: ended, at, lostChange });
         }
-        return { chat, head, arrived };
+        return [{ chat, head, arrived }];
       });
-      return { chats, more };
+      return { chats, broken, more };
     },
     async fetched(places) {
       await send('POST /chat-queues/fetched', { body: { queues: places } });
@@ -204,7 +288,8 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
       const query = { place };
       const answer = await send('GET /chat-queues/{id}/invitation', { id: chat, query });
       const tree: Uint8Array[] = [];
-      for (const { bytes, url } of answer.tree) {
+      const pieces = rowsOf('GET /chat-queues/{id}/invitation', answer.tree);
+      for (const { bytes, url } of pieces as typeof answer.tree) {
         if (bytes !== null) tree.push(bytesOf(bytes));
         else if (url !== null) {
           tree.push(
@@ -215,46 +300,45 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
         }
       }
       const { welcome, secrets, roster } = answer;
-      return {
+      return readAs('GET /chat-queues/{id}/invitation', () => ({
         welcome: bytesOf(welcome),
         secrets: bytesOf(secrets),
         roster: bytesOf(roster),
         tree,
-      };
+      }));
     },
     async invitationTaken(chat, place) {
       await send('POST /chat-queues/{id}/invitation/taken', { id: chat, body: { place } });
     },
     async accept(chat, conversation) {
       await host.accept(conversation, chat).catch((error: unknown) => {
-        throw errorOf(error);
+        throw errorOf(error, 'accept');
       });
+    },
+    async read(chat, message) {
+      await send('POST /chat-queues/{id}/read', { id: chat, body: { message } });
+    },
+    async clear(chat, place) {
+      await send('POST /chat-queues/{id}/cleared', { id: chat, body: { place } });
     },
 
     async block(person, isBlocked) {
       await host.block(person, isBlocked).catch((error: unknown) => {
-        throw errorOf(error);
+        throw errorOf(error, 'block');
       });
     },
     async report(id, person) {
       await send('POST /protected-reports', { body: { id, person } });
     },
 
-    text: (chat, text) => send('POST /chat-queues/{id}/texts', { id: chat, body: textOf(text) }),
+    async text(chat, text) {
+      const route = 'POST /chat-queues/{id}/texts';
+      return placeIn(route, await send(route, { id: chat, body: textOf(text) }));
+    },
     async change(chat, prepared, lists) {
-      const { period, epoch, change, removed, sendNumber, isRenewal } = prepared;
-      const invitation = await invite(prepared.invitation);
-      const body = {
-        period,
-        epoch,
-        change: toBase64Url(change),
-        invitation,
-        removed,
-        sendNumber,
-        lists,
-        isRenewal,
-      };
-      return send('POST /chat-queues/{id}/changes', { id: chat, body });
+      const body = await changeOf(prepared, lists);
+      const route = 'POST /chat-queues/{id}/changes';
+      return placeIn(route, await send(route, { id: chat, body }));
     },
     async start(chat, { way, prepared, previousPlace, kind, person, room, text }) {
       const start = {
@@ -264,7 +348,8 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
         invitation: await invite(prepared.invitation),
         text: text === null ? null : textOf(text),
       };
-      return newsOf(
+      return startedOf(
+        way === 'start' ? 'POST /protected-chats' : 'POST /chat-queues/{id}/periods',
         way === 'start'
           ? await send('POST /protected-chats', { body: { chat, kind, person, room, start } })
           : await send('POST /chat-queues/{id}/periods', { id: chat, body: start }),
@@ -278,11 +363,13 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
 
     async people(chat, since) {
       const query: Record<string, number> = since === 0 ? {} : { known: since };
-      const answer = await send('GET /chat-queues/{id}/people', { id: chat, query });
+      const route = 'GET /chat-queues/{id}/people';
+      const answer = await send(route, { id: chat, query });
       if (answer === null) return null;
+      if (!isPeople(answer)) throw new ServerFault(null, route);
       const people = answer.people.flatMap(
-        ({ account, role, listNumber, devices, absent, isClosed }) =>
-          role === 'invited' ? [] : [{ account, number: listNumber, devices, absent, isClosed }],
+        ({ account, role, identity, listNumber: number, devices, absent, isClosed }) =>
+          role === 'invited' ? [] : [{ account, identity, number, devices, absent, isClosed }],
       );
       return { lists: answer.lists, people };
     },
@@ -292,13 +379,26 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
         identity,
         known: number,
       }));
-      const { lists } = await send('POST /chat-identities', { body: { people, handles: false } });
-      return lists.map(({ account, entries, proof }) => ({
-        account,
-        entries: entries.map(bytesOf),
-        proof: proofOf(proof),
-        handle: null,
-      }));
+      const route = 'POST /chat-identities';
+      const answer = await send(route, { body: { people, handles: false } });
+      const lists: PersonsLists[] = [];
+      const broken: Uuid[] = [];
+      for (const row of rowsOf(route, answer.lists)) {
+        try {
+          if (!isList(row)) throw new ServerFault(null, route);
+          const { account, entries, proof } = row;
+          lists.push({
+            account,
+            entries: entries.map(bytesOf),
+            proof: proofOf(proof),
+            handle: null,
+          });
+        } catch {
+          const account = nameIn(row, 'account');
+          if (account !== null) broken.push(account);
+        }
+      }
+      return { lists, broken };
     },
     async packages(chat, devices) {
       const { packages } = await send('POST /chat-packages', {
@@ -307,17 +407,46 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
           devices: devices.map(({ account, device }: DeviceRef) => ({ account, device })),
         },
       });
-      return packages.map((one): DevicePackage => ({
-        account: one.account,
-        device: one.device,
-        package: bytesOf(one.package),
-      }));
+      return rowsOf('POST /chat-packages', packages).map((one): DevicePackage => {
+        const account = nameIn(one, 'account');
+        const device = nameIn(one, 'device');
+        const bytes = isRaw(one) ? one['package'] : null;
+        if (account === null || device === null || typeof bytes !== 'string') {
+          throw new ServerFault(null, 'POST /chat-packages');
+        }
+        return { account, device, package: bytesOf(bytes) };
+      });
     },
 
     async ownDevices() {
-      const { entries, packagesLeft, devices } = await send('GET /chat-devices', {});
+      const answer = await send('GET /chat-devices', {}).catch((error: unknown) => {
+        // Nobody of this account has a list yet.
+        if (error instanceof PostError && error.reason === 'not_found') return null;
+        throw error;
+      });
+      if (answer === null) {
+        return {
+          entries: [],
+          proof: null,
+          packagesLeft: 0,
+          isTied: false,
+          hasReader: false,
+          hasPasskey: false,
+          lastSeen: [],
+        };
+      }
+      const { entries, proof, packagesLeft, devices } = answer;
       const isTied = devices.some(({ isThis }) => isThis);
-      return { entries: entries.map(bytesOf), packagesLeft, isTied };
+      const lastSeen = devices.map(({ device, lastSeenOn: on }) => ({ device, on }));
+      return {
+        entries: entries.map(bytesOf),
+        proof: proofOf(proof),
+        packagesLeft,
+        isTied,
+        hasReader: devices.some(({ deviceClass: is }) => is === 'ios' || is === 'android'),
+        hasPasskey: answer.hasRecoveryKey ?? null,
+        lastSeen,
+      };
     },
     async entry(entry, expected) {
       const body = { entry: toBase64Url(entry), expected, device: null };
@@ -332,6 +461,35 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
       const { signature } = await prove({ value: bytesOf(value), account, session });
       const body = { device, value, signature: toBase64Url(signature) };
       await send('POST /chat-devices/proofs/answer', { body });
+    },
+    async offer(request, offer) {
+      await send('POST /chat-devices/pairings', { body: { request, offer: toBase64Url(offer) } });
+    },
+    async pairing(request) {
+      try {
+        const found = await send('GET /chat-devices/pairings/{id}', { id: request });
+        const { offer, entries, answer, place } = found;
+        return {
+          offer: bytesOf(offer),
+          entries: entries.map(bytesOf),
+          answer: answer === null ? null : bytesOf(answer),
+          place,
+        };
+      } catch (error) {
+        if (error instanceof PostError && error.reason === 'not_found') return null;
+        throw error;
+      }
+    },
+    async letIn(request, { entry, expected, answer, ownChange, lists }) {
+      await send('POST /chat-devices/pairings/{id}', {
+        id: request,
+        body: {
+          entry: toBase64Url(entry),
+          expected,
+          answer: toBase64Url(answer),
+          ownChange: await changeOf(ownChange, lists),
+        },
+      });
     },
     async givePackages(packages) {
       await send('POST /chat-devices/packages', {

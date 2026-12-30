@@ -1,13 +1,13 @@
 import { Buffer } from 'node:buffer';
 import { FAKE_MARK, fakeHash } from '../../../protected/testing/fake-core.ts';
-import { ProtectedError } from '../../../protected/types.ts';
+import { PROTECTED_LIMITS, ProtectedError } from '../../../protected/types.ts';
 import type { DeviceClass, Hash, ListAction, Uuid } from '../../../protected/types.ts';
 import type { CheckedList, SignatureChecks } from '../host.ts';
 
 // The checks of a server for the core of tests, which signs nothing: what it makes is read, and a chain
 // that does not hold is refused. Every key it has is the hash of the device's id.
 
-type Entry = {
+export type Entry = {
   is: 'entry';
   account: Uuid;
   identity: Hash;
@@ -44,12 +44,55 @@ const refuse = (): never => {
   throw new ProtectedError('signature_invalid');
 };
 export const fakeKey = (device: Uuid): Hash => fakeHash(`key ${device}`);
-const entryHash = (entry: Entry): Hash => fakeHash(JSON.stringify(entry));
+export const entryHash = (entry: Entry): Hash => fakeHash(JSON.stringify(entry));
 
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const checkList: SignatureChecks['checkList'] = (account, entries, now) => {
-  let devices: CheckedList['devices'] = [];
-  let last: Entry | null = null;
+
+/** What this check keeps of a list: in the clear, for it signs nothing. */
+type FakeState = {
+  is: 'state of a list';
+  account: Uuid;
+  devices: CheckedList['devices'];
+  last: Entry;
+};
+
+const { listEntries, listReserve } = PROTECTED_LIMITS;
+const TAKES_OFF: readonly ListAction[] = ['remove', 'recovery_remove', 'recovery_replace'];
+
+const checkList: SignatureChecks['checkList'] = (account, entries, now) =>
+  readOn(account, { devices: [], last: null }, entries, now);
+
+const checkNext: SignatureChecks['checkNext'] = (account, head, state, entries, now) => {
+  const old = (): never => {
+    throw new ProtectedError('state_old');
+  };
+  const kept = (() => {
+    try {
+      return readFake<FakeState>(state, 'state of a list');
+    } catch {
+      return old();
+    }
+  })();
+  const { identity, number, hash } = head;
+  const { last } = kept;
+  const isOfIt =
+    kept.account === account &&
+    last.identity === identity &&
+    last.number === number &&
+    entryHash(last) === hash;
+  return isOfIt ? readOn(account, kept, entries, now) : old();
+};
+
+function readOn(
+  account: Uuid,
+  from: { devices: CheckedList['devices']; last: Entry | null },
+  entries: readonly Uint8Array[],
+  now: number,
+): CheckedList {
+  let { devices, last } = from;
+  if (entries.length === 0) {
+    return refuse();
+  }
   for (const bytes of entries) {
     const entry = readFake<Entry>(bytes, 'entry');
     const ids = [entry.account, entry.device, entry.by, entry.gone, entry.request ?? null];
@@ -67,6 +110,14 @@ const checkList: SignatureChecks['checkList'] = (account, entries, now) => {
       return refuse();
     }
     const { device, deviceClass, action } = entry;
+    const signer = devices.find((one) => one.device === entry.by);
+    const isKept =
+      listEntries - listReserve < entry.number &&
+      !TAKES_OFF.includes(action) &&
+      signer?.deviceClass !== 'recovery';
+    if (entry.number > listEntries || isKept) {
+      throw new ProtectedError('list_full');
+    }
     const isTaken = action === 'recovery_replace';
     if (action === 'remove' || action === 'recovery_remove' || action === 'replace' || isTaken) {
       const goes = isTaken ? entry.gone : action === 'replace' ? entry.by : device;
@@ -94,11 +145,13 @@ const checkList: SignatureChecks['checkList'] = (account, entries, now) => {
     request: last.request ?? null,
     signatureKey: fakeKey(device),
   };
-  return { account, identity, number, hash: newest.hash, devices, newest };
-};
+  const state = makeFake({ is: 'state of a list', account, devices, last } as FakeState);
+  return { account, identity, number, hash: newest.hash, devices, newest, state };
+}
 
 export const fakeChecks: SignatureChecks = {
   checkList,
+  checkNext,
   hashOf: (bytes) => fakeHash(bytes.join()),
   // The core of tests does not say which device it is, for it has no keys.
   checkProof: ({ account }, session, value, signature) => {

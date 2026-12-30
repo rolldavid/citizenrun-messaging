@@ -1,6 +1,7 @@
 import type {
   ChatBrief,
   ChatKind,
+  DevicePackage,
   DeviceRef,
   Hash,
   HeldReason,
@@ -44,6 +45,13 @@ export type ChatRow = {
   takenAt: number | null;
   /** A change on its way. The core holds one as well: both are stored together. */
   pending: OutgoingChange | null;
+  /** Changes and beginnings in a row that came to nothing, and when the next one may be tried. */
+  refusals: { count: number; notBefore: UnixSeconds } | null;
+  /**
+   * Packages that were asked for such a change. The next try goes with the same ones: a device has few,
+   * and a server at fault must not use them up.
+   */
+  spare: { packages: readonly DevicePackage[]; since: UnixSeconds } | null;
   trouble: ChatTrouble | null;
   /** The version of its people's lists this device has read, and the newest it heard of. */
   lists: number;
@@ -63,7 +71,83 @@ export type ChatRow = {
   hasOutgoing: boolean;
   unread: number;
   readPlace: number;
+  /** The newest text of somebody else that this device holds. */
+  newestOther: { message: Uuid; place: number } | null;
+  /** In a chat of two: the text up to which this person has read, as far as any device knows. */
+  read: Uuid | null;
+  /** The same of the other one. */
+  otherRead: Uuid | null;
+  /** Place of the first text whose author had read these texts in another order than they came here. */
+  orderDiffersAt: number | null;
+  /** Deleted up to that place: nothing from before it is kept or shown again. */
+  cleared: number;
+  /** Deleted up to there on another device of this person. It is done once this one has read so far. */
+  clearTo: number | null;
+  /** Nothing was written since: it is in no list. */
+  isCleared: boolean;
+  /** Declined here, or gone on the server: the next text of a chat of two begins another one. */
+  isOver: boolean;
+  /** The person has accepted whoever began it, here or on another own device. The server never says so. */
+  isAccepted: boolean;
+  /**
+   * A period this device stays out of: it went by older lists than the chat of the same two people before
+   * it. A later one is looked at again. Nobody sees the chat meanwhile.
+   */
+  notJoined: number | null;
+  /** The chat this one is to follow, as long as the server has not taken it. Nobody sees it before. */
+  previous: Uuid | null;
 };
+export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
+  return {
+    chat,
+    kind,
+    conversation: null,
+    room: null,
+    people: [],
+    isRequest: false,
+    isNew: false,
+    status: null,
+    outside: null,
+    reported: 0,
+    takenAt: null,
+    pending: null,
+    refusals: null,
+    spare: null,
+    trouble: null,
+    lists: 0,
+    newestLists: 0,
+    wantsRenewal: false,
+    wantsChange: false,
+    passed: 0,
+    heardSince: [],
+    name: null,
+    last: null,
+    hasOutgoing: false,
+    unread: 0,
+    readPlace: 0,
+    newestOther: null,
+    read: null,
+    otherRead: null,
+    orderDiffersAt: null,
+    cleared: 0,
+    clearTo: null,
+    isCleared: false,
+    isOver: false,
+    isAccepted: false,
+    notJoined: null,
+    previous: null,
+  };
+}
+
+/** Nothing is left of a change once it is in the chat. */
+export const CHANGE_IS_IN = { pending: null, refusals: null, spare: null } as const;
+/** Somebody unknown asks here, and nobody has answered. */
+export const isAsked = ({ isRequest, status }: ChatRow): boolean =>
+  isRequest || status?.state === 'request';
+/** Two chats of the same two people. */
+export const isPair = (one: readonly Uuid[], two: readonly Uuid[]): boolean =>
+  one.length === 2 && two.length === 2 && one.every((each) => two.includes(each));
+
 export type LastLine = {
   message: Uuid;
   from: Uuid;
@@ -101,9 +185,23 @@ export type NoteRow = { chat: Uuid; place: number; at: UnixSeconds } & (
   | { type: 'restarted' }
   /** A text or a change that is there and says nothing to this device. */
   | { type: 'unreadable' }
-  /** `texts` of one sender, or every one between two times. */
-  | { type: 'missing'; texts: number | null; since: UnixSeconds | null }
+  /**
+   * `texts` of one sender, or every one between two times. `message`: the server says that this text was
+   * taken away, and its author has not said so yet.
+   */
+  | { type: 'missing'; texts: number | null; since: UnixSeconds | null; message: Uuid | null }
+  /** Somebody has another identity from here on. */
+  | { type: 'new_keys'; by: Uuid }
+  /** The first text of somebody came from a device that was on their list no more. */
+  | { type: 'former_device'; by: Uuid }
 );
+export const keyOfMissing = (chat: Uuid, message: Uuid): string => `${chat}/missing/${message}`;
+export function keyOfNote(note: NoteRow): string {
+  const { chat, place, type } = note;
+  if (type === 'missing' && note.message !== null) return keyOfMissing(chat, note.message);
+  const by = type === 'new_keys' ? `/${note.by}` : '';
+  return `${chat}/${String(place)}/${type}${by}`;
+}
 export type Line = TextRow | NoteRow;
 
 /** Why a text waits. */
@@ -111,8 +209,12 @@ export type WaitReason =
   | HeldReason
   | 'offline'
   | 'later'
+  /** Protected chats are closed for now. Nothing goes another way meanwhile. */
+  | 'paused'
   /** A person's device has handed in no keys to begin with. */
   | 'keys_missing'
+  /** So many keys of a person's devices were asked for today that the server gives no more. */
+  | 'keys_later'
   | 'request'
   | 'update'
   | 'stopped'
@@ -131,6 +233,8 @@ export type OutgoingRow = {
   refusal: string | null;
   /** The person pressed "Send now": its age is no question any more. */
   isWanted: boolean;
+  /** Its chat was deleted while no answer had come: it is not shown, and not sent again. */
+  isDropped: boolean;
   replyTo: Uuid | null;
   content: ProtectedContent;
   files: readonly Uint8Array[];

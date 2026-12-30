@@ -117,6 +117,12 @@ describe('the shapes of protected chats', () => {
     expectTypeOf<Of<typeof schemas.ProtectedMessageStateSchema>>().toEqualTypeOf<
       Answer<'GET /messages/{id}/state'>
     >();
+    expectTypeOf<Of<typeof schemas.ProtectedReportBodySchema>>().toEqualTypeOf<
+      Body<'POST /protected-reports'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedReportTakenSchema>>().toEqualTypeOf<
+      Answer<'POST /protected-reports'>
+    >();
     expectTypeOf<Of<typeof schemas.ProtectedFrameSchema>>().toEqualTypeOf<ProtectedFrame>();
   });
 
@@ -128,6 +134,33 @@ describe('the shapes of protected chats', () => {
     expect(body.safeParse({ ...text, envelope: '' }).success).toBe(false);
     expect(body.safeParse({ ...text, envelope: 'AQ==' }).success).toBe(false);
     expect(body.safeParse({ ...text, body: 'a readable text' }).success).toBe(false);
+  });
+
+  it('take no epoch and period that a table or an answer could not hold', () => {
+    const { ProtectedStartBodySchema: begins, ProtectedTextBodySchema: writes } = schemas;
+    for (const body of [begins, writes]) {
+      const whole = body === begins ? start : text;
+      expect(body.safeParse({ ...whole, epoch: 2 ** 31 - 1 }).success).toBe(true);
+      for (const wrong of [{ epoch: 2 ** 31 }, { epoch: Number.MAX_SAFE_INTEGER }, { epoch: -1 }]) {
+        expect(body.safeParse({ ...whole, ...wrong }).success).toBe(false);
+      }
+      expect(body.safeParse({ ...whole, period: 2 ** 31 }).success).toBe(false);
+    }
+  });
+
+  it('take ten files with a small picture each into one text', () => {
+    const { ProtectedTextBodySchema: body } = schemas;
+    const files = (n: number) => ({ ...text, files: Array.from({ length: n }, () => id) });
+    expect(body.safeParse(files(2 * PROTECTED_LIMITS.filesPerText)).success).toBe(true);
+    expect(body.safeParse(files(2 * PROTECTED_LIMITS.filesPerText + 1)).success).toBe(false);
+  });
+
+  it('take nothing of a chat into a report', () => {
+    const { ProtectedReportBodySchema: body } = schemas;
+    expect(body.safeParse({ id, person: id }).success).toBe(true);
+    for (const more of [{ chat: id }, { message: id }, { text: 'a readable text' }, { note: '' }]) {
+      expect(body.safeParse({ id, person: id, ...more }).success).toBe(false);
+    }
   });
 
   it('name what a chat is about once', () => {

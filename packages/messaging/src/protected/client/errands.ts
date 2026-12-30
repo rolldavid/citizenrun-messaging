@@ -1,14 +1,19 @@
 import type { Uuid } from '../types.ts';
 import type { Kept, Move } from './kept.ts';
-import { PostError } from './post.ts';
+import { PostError, stopsAll } from './post.ts';
 import type { Post } from './post.ts';
+import type { Rests } from './rests.ts';
 
 /** What the server still has to be told beside texts and changes. It is stored, and tried again quietly. */
 export type Errand =
   /** The bytes of an own text that was taken away. */
   | { do: 'clear'; chat: Uuid; message: Uuid; token: Uint8Array }
   | { do: 'report'; id: Uuid; person: Uuid }
-  | { do: 'block'; person: Uuid; isBlocked: boolean };
+  | { do: 'block'; person: Uuid; isBlocked: boolean }
+  /** This person has read up to that text of the other one. */
+  | { do: 'read'; chat: Uuid; message: Uuid }
+  /** This person has deleted the chat up to that place. */
+  | { do: 'cleared'; chat: Uuid; place: number };
 
 const GROUP = 'errands';
 const keyOf = (errand: Errand): string => {
@@ -20,6 +25,10 @@ const keyOf = (errand: Errand): string => {
     case 'block':
       // The last word about somebody counts.
       return `block/${errand.person}`;
+    case 'read':
+    case 'cleared':
+      // The furthest one is told; the one before it says nothing any more.
+      return `${errand.do}/${errand.chat}`;
   }
 };
 export function putErrand(move: Move, errand: Errand): void {
@@ -29,9 +38,11 @@ export function putErrand(move: Move, errand: Errand): void {
 export class Errands {
   readonly #kept: Kept;
   readonly #post: Post;
-  constructor(kept: Kept, post: Post) {
+  readonly #rests: Rests;
+  constructor(kept: Kept, post: Post, rests: Rests) {
     this.#kept = kept;
     this.#post = post;
+    this.#rests = rests;
   }
 
   /** One that fails does not hold up the others. The first failure is told at the end. */
@@ -39,10 +50,18 @@ export class Errands {
     const failures: unknown[] = [];
     for (const { value } of await this.#kept.list('notes', GROUP)) {
       const errand = value as Errand;
+      const about = 'chat' in errand ? errand.chat : errand.person;
+      if (this.#rests.isResting('errand', about)) continue;
       try {
         await this.#do(errand);
+        this.#rests.went('errand', about);
       } catch (error) {
         if (!(error instanceof PostError)) throw error;
+        if (error.code !== 'refused' && !stopsAll(error)) {
+          if (error.code === 'later') this.#rests.putOff('errand', about, error.afterSeconds);
+          else this.#rests.failed('errand', about);
+          continue;
+        }
         // What the server refuses it refuses the next time as well.
         if (error.code !== 'refused') {
           failures.push(error);
@@ -51,9 +70,9 @@ export class Errands {
       }
       await this.#kept.move(async (move) => {
         const now = (await move.get('notes', keyOf(errand))) as Errand | null;
-        const isOther =
-          now?.do === 'block' && errand.do === 'block' && now.isBlocked !== errand.isBlocked;
-        if (!isOther) move.put('notes', keyOf(errand), GROUP, 0, null);
+        // Something newer may have come under the same name meanwhile: that is still to be told.
+        if (JSON.stringify(now) === JSON.stringify(errand))
+          move.put('notes', keyOf(errand), GROUP, 0, null);
       });
     }
     if (failures.length > 0) throw failures[0];
@@ -73,6 +92,10 @@ export class Errands {
         return this.#post.report(errand.id, errand.person);
       case 'block':
         return this.#post.block(errand.person, errand.isBlocked);
+      case 'read':
+        return this.#post.read(errand.chat, errand.message);
+      case 'cleared':
+        return this.#post.clear(errand.chat, errand.place);
     }
   }
 }

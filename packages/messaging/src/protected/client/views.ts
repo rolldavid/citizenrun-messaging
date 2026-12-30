@@ -1,6 +1,7 @@
 import type {
   ChatKind,
   ChatState,
+  DeviceClass,
   DeviceState,
   HeldReason,
   IncomingState,
@@ -9,7 +10,9 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
+import { isShown } from './content.ts';
 import type { Kept } from './kept.ts';
+import type { NamesView } from './names.ts';
 import type { ChatRow, Line, OutgoingRow, TextRow, WaitReason } from './rows.ts';
 
 // What a screen draws of the protected chats: plain data, times in seconds, no key and no handle of the
@@ -20,8 +23,39 @@ export type ThisDevice = {
   state: DeviceState;
   /** The account has devices, and this one is none of them: it can be added. */
   hasOthers: boolean;
+  /**
+   * One of the account's devices is a phone, which can read the code of this one. The server says so and
+   * nobody has checked it: it only decides which page is shown. Nothing is sent, opened or trusted
+   * because of it.
+   */
+  hasReader: boolean;
+  /** The account has a passkey for recovery. The same holds for it. Null: the server did not say. */
+  hasPasskey: boolean | null;
+  /** Entries of the own list, of which there is an end: `PROTECTED_LIMITS.listEntries`. */
+  listEntries: number;
+  /**
+   * Something comes from more than a day ahead by the clock of this device or of the server: "The time on
+   * this device may be wrong." It accuses nobody, and what waits for it goes on once the time is right.
+   */
+  isClockWrong: boolean;
+  /** Somebody answered the code of this device, and it did not fit: nothing was connected. */
+  hasCodeFailed: boolean;
   /** How the last round with the server ended. */
   round: 'ready' | 'offline' | 'full' | 'locked' | 'device' | 'failed';
+};
+
+/** One of the person's own devices. */
+export type DeviceView = {
+  device: Uuid;
+  deviceClass: DeviceClass;
+  /** Null until it has said what it is called. */
+  name: string | null;
+  isThis: boolean;
+  since: UnixSeconds;
+  /** A day, or null when it is not known. */
+  lastSeenOn: string | null;
+  /** In its first days it cannot remove the ones before it. */
+  isNew: boolean;
 };
 
 export type ChatView = {
@@ -29,10 +63,20 @@ export type ChatView = {
   kind: Exclude<ChatKind, 'own'>;
   conversation: Uuid | null;
   room: Uuid | null;
-  /** The other one of two people. */
+  /**
+   * The other one of two people: as the encrypted group says it, and before this device is in the group
+   * the one the next text would be encrypted for. A screen shows this person's name, whatever the server
+   * says of `conversation`.
+   */
   other: Uuid | null;
   people: readonly Uuid[];
   state: ChatState;
+  /**
+   * "This chat could not be opened": the server fails on it, refuses it, or says of it what makes no sense.
+   * It is tried again by itself, more and more seldom, and holds up no other. What was read before stays.
+   * The person can decline, block or delete it as any other.
+   */
+  isNotOpened: boolean;
   waitsFor: readonly { reason: HeldReason; account: Uuid | null }[];
   /** This application cannot read what others send there. */
   isTooOld: boolean;
@@ -51,6 +95,16 @@ export type ChatView = {
   } | null;
   unread: number;
   readPlace: number;
+  /**
+   * In a chat of two: own texts up to this place have been read by the other one. Null while it is a
+   * request, and when nothing was read or it is not known.
+   */
+  otherReadPlace: number | null;
+  /**
+   * Somebody had read these texts in another order than they stand here: the server gave two people two
+   * orders. One line for the whole chat. Texts that were only on their way at the same time do not do it.
+   */
+  orderDiffers: boolean;
 };
 
 export type LineView = {
@@ -83,6 +137,13 @@ export type LineView = {
   /** Stands in place of a message. */
   | { type: 'unreadable'; at: UnixSeconds }
   | { type: 'restarted'; at: UnixSeconds }
+  /** Somebody has another identity from here on. The place counts, not the time. */
+  | { type: 'new_keys'; at: UnixSeconds; by: Uuid }
+  /**
+   * Stands under the first text of somebody this person had no chat with: the device it came from is not
+   * connected to their account any more. The text can be read all the same.
+   */
+  | { type: 'former_device'; at: UnixSeconds; by: Uuid }
   | { type: 'missing'; from: UnixSeconds; to: UnixSeconds }
   | { type: 'people'; at: UnixSeconds; by: Uuid; came: readonly Uuid[]; left: readonly Uuid[] }
   | { type: 'named'; at: UnixSeconds; by: Uuid; name: string }
@@ -95,6 +156,13 @@ export type PersonView = {
   /** Somebody has another identity since then: one quiet line. */
   changedAt: UnixSeconds | null;
   compared: { at: UnixSeconds; stillTrue: boolean } | null;
+  /**
+   * Another account is known here under the same handle: one quiet line, in the chat of either. False as
+   * well while `sawNames` has not told enough.
+   */
+  alsoNamed: boolean;
+  /** What `sawNames` was told. Null: nothing yet. */
+  named: NamesView | null;
 };
 
 export type ThreadView = {
@@ -120,7 +188,10 @@ function standingOf({
   isNew,
   outside,
   isRequest,
+  isOver,
 }: ChatRow): Pick<ChatView, 'state' | 'waitsFor'> {
+  // It can be written to: the next text begins another one.
+  if (isOver) return { state: 'active', waitsFor: [] };
   if (trouble === 'not_in') return { state: 'out', waitsFor: [] };
   if (trouble === 'stopped') {
     return { state: 'held', waitsFor: [{ reason: 'fraud', account: null }] };
@@ -137,8 +208,7 @@ function standingOf({
 function onItsWay({ state, waitsFor }: OutgoingRow): OutgoingState {
   return waitsFor !== null && (state === 'not_sent' || state === 'sending') ? 'waiting' : state;
 }
-const isBubble = ({ content: { t } }: OutgoingRow): boolean =>
-  t === 'text' || t === 'shared' || t === 'help';
+const isBubble = ({ content, isDropped }: OutgoingRow): boolean => !isDropped && isShown(content);
 
 /** Null for what is in no list: the own group, a chat without a word, and one with a blocked person. */
 export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | null> {
@@ -147,7 +217,9 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
   if (kind === 'own') return null;
   const other = kind === 'dm' ? (people.find((one) => one !== account) ?? null) : null;
   if (other !== null && kept.blocked.has(other)) return null;
-  const waiting = row.hasOutgoing ? (await kept.outgoing(chat)).findLast(isBubble) : undefined;
+  // Nobody has said yet who is in it.
+  if (kind === 'dm' && other === null && row.status === null) return null;
+  const waiting = row.hasOutgoing ? (await kept.waiting(chat)).findLast(isBubble) : undefined;
   let last: ChatView['last'] = null;
   if (waiting !== undefined) {
     const { message, time, content } = waiting;
@@ -164,6 +236,11 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
       state: isOwn ? 'sent' : null,
     };
   }
+  const asks = !row.isOver && (isRequest || row.status?.state === 'request');
+  const read =
+    row.otherRead === null || asks
+      ? null
+      : ((await kept.get('texts', row.otherRead)) as Line | null);
   return {
     chat,
     kind,
@@ -172,20 +249,42 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     other,
     people,
     ...standingOf(row),
+    isNotOpened: !row.isOver && row.trouble === null && kept.isNotOpened(chat),
     isTooOld: row.trouble === 'update',
-    isRequest: isRequest || row.status?.state === 'request',
+    isRequest: asks,
     name,
     last,
     unread,
     readPlace,
+    otherReadPlace: read?.chat === chat ? read.place : null,
+    orderDiffers: row.orderDiffersAt !== null,
   };
 }
 
-/** Newest first. A chat somebody has begun and not written in is not among them. */
+/** Newest first. A chat somebody has begun and not written in is not among them, nor a deleted one. */
 export async function listView(kept: Kept): Promise<ChatView[]> {
   const rows = [...kept.chats.values()].filter(
-    ({ status, trouble, last, hasOutgoing, outside }) =>
-      status !== null || outside !== null || trouble !== null || last !== null || hasOutgoing,
+    ({
+      chat,
+      status,
+      trouble,
+      last,
+      hasOutgoing,
+      outside,
+      isCleared,
+      isOver,
+      previous,
+      notJoined,
+    }) =>
+      !isCleared &&
+      (notJoined === null || status !== null || hasOutgoing) &&
+      previous === null &&
+      (status !== null ||
+        outside !== null ||
+        trouble !== null ||
+        last !== null ||
+        hasOutgoing ||
+        (kept.isNotOpened(chat) && !isOver)),
   );
   const chats = await Promise.all(rows.map((row) => chatView(kept, row)));
   return chats
@@ -208,7 +307,7 @@ export async function threadView(
   });
   const hasBefore = read.length > limit;
   const rows = read.slice(0, limit).reverse();
-  const outgoing = row?.hasOutgoing === true ? await kept.outgoing(chat) : [];
+  const outgoing = row?.hasOutgoing === true ? await kept.waiting(chat) : [];
   const page = new Map(
     rows.flatMap(({ line }) =>
       line.type === 'text' ? [[line.message, line] as [Uuid, TextRow]] : [],
@@ -248,8 +347,10 @@ function noteView(kept: Kept, order: number, note: Exclude<Line, TextRow>): Line
         by: note.by,
         name: kept.blocked.has(note.by) ? '' : note.name,
       };
+    case 'new_keys':
+    case 'former_device':
     case 'left':
-      return { ...base, type: 'left', at, by: note.by };
+      return { ...base, type: note.type, at, by: note.by };
   }
 }
 

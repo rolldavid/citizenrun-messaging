@@ -16,6 +16,7 @@ export type Manifest = {
   exports?: Record<string, { types: string; default: string }>;
   dependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
+  peerDependenciesMeta?: Record<string, { optional: boolean }>;
 };
 
 export type Build = {
@@ -26,6 +27,19 @@ export type Build = {
   bytes: Buffer;
 };
 
+function previewManifest(preview: number): Manifest {
+  const manifest = readManifest();
+  const file = './dist/protected/testing/index';
+  return {
+    ...manifest,
+    version: `${manifest.version}-preview.${preview}`,
+    exports: {
+      ...manifest.exports,
+      [PREVIEW_ENTRY]: { types: `${file}.d.ts`, default: `${file}.js` },
+    },
+  };
+}
+
 /** The manifest as it is written in the workspace. */
 export function readManifest(): Manifest {
   return JSON.parse(readFileSync(join(PACKAGE_DIR, 'package.json'), 'utf8')) as Manifest;
@@ -34,7 +48,7 @@ export function readManifest(): Manifest {
 /** What of the manifest is published: no script and nothing only a developer needs. */
 export function publishedManifest(manifest: Manifest): Manifest {
   const { name, version, description, license, repository, type, sideEffects } = manifest;
-  const { exports, dependencies, peerDependencies } = manifest;
+  const { exports, dependencies, peerDependencies, peerDependenciesMeta } = manifest;
   return {
     name,
     version,
@@ -46,19 +60,31 @@ export function publishedManifest(manifest: Manifest): Manifest {
     ...(exports === undefined ? {} : { exports }),
     ...(dependencies === undefined ? {} : { dependencies }),
     ...(peerDependencies === undefined ? {} : { peerDependencies }),
+    ...(peerDependenciesMeta === undefined ? {} : { peerDependenciesMeta }),
   };
 }
 
-/** Compiles the package into a folder of its own and packs it. */
-export function build(): Build {
+/** The entry that only a preview has, and the one folder of tests it brings. */
+export const PREVIEW_ENTRY = './protected/testing';
+const PREVIEW_FILES = /^dist\/protected\/testing\/(?:index|fake-core)\.(?:d\.ts|js)$/;
+const isOfTests = (name: string): boolean => /(?:^|\/)testing\//.test(name);
+
+/**
+ * Compiles the package into a folder of its own and packs it. `preview`: the number of a build that is no
+ * release and has the core of tests beside the rest, under an entry of its own.
+ */
+export function build(preview: number | null = null): Build {
   const folder = mkdtempSync(join(tmpdir(), 'messaging-'));
   try {
     if (existsSync(join(PACKAGE_DIR, 'src'))) {
       const compiler = join(ROOT, 'node_modules/typescript/bin/tsc');
-      const config = join(PACKAGE_DIR, 'tsconfig.build.json');
+      const config = join(
+        PACKAGE_DIR,
+        preview === null ? 'tsconfig.build.json' : 'tsconfig.preview.json',
+      );
       output(process.execPath, [compiler, '-p', config, '--outDir', folder]);
     }
-    const manifest = readManifest();
+    const manifest = preview === null ? readManifest() : previewManifest(preview);
     const files = new Map<string, Buffer>([
       ['package.json', Buffer.from(`${JSON.stringify(publishedManifest(manifest), null, 2)}\n`)],
       ['README.md', readFileSync(join(PACKAGE_DIR, 'README.md'))],
@@ -69,7 +95,8 @@ export function build(): Build {
       if (entry.isFile()) {
         const path = join(entry.parentPath, entry.name);
         const inside = relative(folder, path).split(sep).join('/');
-        files.set(`dist/${inside}`, readFileSync(path));
+        const name = `dist/${inside}`;
+        if (!isOfTests(name) || PREVIEW_FILES.test(name)) files.set(name, readFileSync(path));
       }
     }
     const fileName = `${manifest.name.replace('@', '').replace('/', '-')}-${manifest.version}.tgz`;

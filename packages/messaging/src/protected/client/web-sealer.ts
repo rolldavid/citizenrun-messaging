@@ -10,6 +10,13 @@ export interface WebCrypto {
       canBeTakenOut: false,
       uses: AesUse[],
     ): Promise<unknown>;
+    importKey(
+      format: 'raw',
+      bytes: Uint8Array<ArrayBuffer>,
+      name: { name: 'AES-GCM' },
+      canBeTakenOut: false,
+      uses: AesUse[],
+    ): Promise<unknown>;
     encrypt(how: AesInput, key: never, bytes: Uint8Array<ArrayBuffer>): Promise<ArrayBuffer>;
     decrypt(how: AesInput, key: never, bytes: Uint8Array<ArrayBuffer>): Promise<ArrayBuffer>;
   };
@@ -32,6 +39,13 @@ export async function makeWebKey(crypto: WebCrypto): Promise<WebKey> {
     'decrypt',
   ]);
   return key as WebKey;
+}
+
+/** One that is kept elsewhere as bytes. The browser does not give it out again. */
+export async function readWebKey(crypto: WebCrypto, bytes: Uint8Array): Promise<WebKey> {
+  const uses: AesUse[] = ['encrypt', 'decrypt'];
+  const raw = Uint8Array.from(bytes);
+  return (await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, uses)) as WebKey;
 }
 
 /** AES-GCM of the browser. Each row starts with the random value it was sealed with. */

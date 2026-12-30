@@ -1,15 +1,24 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { SignedEntry } from '../../protected/types.ts';
 import { databaseProblems } from '../store/check.ts';
 import { DAY_MS, MINUTE_MS, NOW, later, toldOf, user, waiting } from '../store/testing/world.ts';
 import { deviceSignIns, holdDeviceOfSession, issueProofValue, noteDeviceSeen } from './sessions.ts';
-import { DeviceIdTakenError, deviceLists, readDeviceList, readDevices } from './devices.ts';
+import {
+  DeviceIdTakenError,
+  deviceLists,
+  hasRecoveryKey,
+  readDeviceList,
+  readDevices,
+} from './devices.ts';
 import { claimPackages, countPackages, keyPackages } from './packages.ts';
 import { pairings, readPairing } from './pairings.ts';
 import { PROTECTED_STORE_TABLES } from './tables.ts';
-import { makeFake, readFake } from './testing/fake-checks.ts';
+import { person, start } from './testing/chats.ts';
+import { entryHash, makeFake, readFake } from './testing/fake-checks.ts';
+import type { Entry } from './testing/fake-checks.ts';
 import { SECONDS, deviceOf, firstPhone, host, phone, protectedDatabase } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
 
@@ -68,7 +77,12 @@ async function ask(two: Phone, now = NOW) {
 }
 
 /** Lets `two` in with a code, as `one`. */
-async function link(one: Phone, two: Phone, alongside = () => Promise.resolve(7)) {
+async function link(
+  one: Phone,
+  two: Phone,
+  alongside: Parameters<typeof approvePairing>[1]['alongside'] = () => Promise.resolve(7),
+  lists = 0,
+) {
   const { code } = await ask(two);
   await one.core.link.read(code.text, code.offer, SECONDS);
   const approval = await one.core.link.approve(code.request, SECONDS);
@@ -81,6 +95,7 @@ async function link(one: Phone, two: Phone, alongside = () => Promise.resolve(7)
       entry: approval.entry,
       expected: list?.number ?? 0,
       answer: approval.answer,
+      lists,
       alongside,
       now: NOW,
     }),
@@ -225,6 +240,159 @@ describe('the list of an account', () => {
     expect(results).toContainEqual({ ok: false, code: 'list_changed' });
     expect(await devicesOf(one)).toHaveLength(2);
   });
+
+  /** Signs what comes next on somebody's list, as the core of tests would, and hands it in. */
+  const listOf = async (one: Phone) => {
+    const list = await readDeviceList(db(), { accountId: one.account });
+    let last = readFake<Entry>(list?.entries.at(-1) ?? new Uint8Array(), 'entry');
+    const add = async (action: Entry['action'], device: string) => {
+      const entry = makeFake({
+        ...last,
+        number: last.number + 1,
+        previous: entryHash(last),
+        action,
+        device,
+        deviceClass: action.startsWith('recovery_') ? 'recovery' : 'ios',
+        by: one.core.device.device,
+        request: undefined as never,
+      } as Entry);
+      const { accountId, sessionId } = { accountId: one.account, sessionId: one.session };
+      const added = await db().transaction((tx) =>
+        addEntry(tx, { accountId, sessionId, entry, expected: last.number, now: NOW }),
+      );
+      last = added.ok ? readFake<Entry>(entry, 'entry') : last;
+      return added;
+    };
+    return { add, number: () => last.number };
+  };
+
+  it('names no device and no recovery key by an id that no answer can carry', async () => {
+    const invalid = { ok: false, code: 'list_invalid' };
+    const one = await firstPhone(db());
+    const { add } = await listOf(one);
+    for (const id of [
+      'deadbeef-dead-beef-dead-beefdeadbeef',
+      '00000000-0000-0000-0000-0000000000ee',
+      'ffffffff-ffff-ffff-ffff-fffffffffffe',
+      '018f4e6a-7b1c-9c3d-8a4b-0123456789ab',
+      '018f4e6a-7b1c-7c3d-ca4b-0123456789ab',
+    ]) {
+      expect(await add('recovery_add', id), id).toEqual(invalid);
+      expect(await add('replace', id), id).toEqual(invalid);
+      // As the first device of somebody, which needs nobody who lets it in.
+      const eve = await phone(await user(db()));
+      const first = await eve.core.lists.first(SECONDS);
+      const made = readFake<Entry>(first.entry, 'entry');
+      const entry = makeFake({ ...made, device: id, by: id } as Entry);
+      expect(await hand(eve, { ...first, entry }, 0), id).toEqual(invalid);
+      expect(await readDeviceList(db(), { accountId: eve.account })).toBeNull();
+      const stored = db().execute(
+        sql`insert into chat_devices (id, account_id, device_class, signature_key)
+            values (${id}::uuid, ${eve.account}::uuid, 'ios', '\\x00')`,
+      );
+      await expect(stored, id).rejects.toThrow();
+    }
+    expect(await add('recovery_add', randomUUID())).toMatchObject({ ok: true });
+  });
+
+  it('is held to what an answer can carry whatever the check of signatures lets through', async () => {
+    const strange = 'deadbeef-dead-beef-dead-beefdeadbeef';
+    const lax = deviceLists({
+      ...host,
+      checks: {
+        ...host.checks,
+        checkList: (...of) => {
+          const list = host.checks.checkList(...of);
+          return { ...list, newest: { ...list.newest, device: strange } };
+        },
+      },
+    });
+    const eve = await phone(await user(db()));
+    const { entry } = await eve.core.lists.first(SECONDS);
+    const input = { accountId: eve.account, sessionId: eve.session, entry, expected: 0, now: NOW };
+    expect(await db().transaction((tx) => lax.addEntry(tx, input))).toEqual({
+      ok: false,
+      code: 'list_invalid',
+    });
+  });
+
+  it('takes no entry from more than a day ahead, and says that the clock is wrong', async () => {
+    const ahead = { ok: false, code: 'list_ahead' };
+    const DAY = 86_400;
+    const eve = await phone(await user(db()));
+    expect(await hand(eve, await eve.core.lists.first(SECONDS + DAY + 1), 0)).toEqual(ahead);
+    expect(await readDeviceList(db(), { accountId: eve.account })).toBeNull();
+    // The same with what the check of the entry before has left, and without it.
+    for (const isKept of [true, false]) {
+      const one = await firstPhone(db());
+      if (!isKept) {
+        await db().execute(
+          sql`update chat_identities set list_state = null where account_id = ${one.account}::uuid`,
+        );
+      }
+      const late = await one.core.lists.replace(SECONDS + DAY + 1);
+      expect(await hand(one, late, 1)).toEqual(ahead);
+      const reset = await one.core.lists.reset(SECONDS + DAY + 1);
+      const again = await db().transaction((tx) =>
+        resetIdentity(tx, {
+          accountId: one.account,
+          sessionId: one.session,
+          entry: reset.entry,
+          signedInAt: NOW,
+          now: NOW,
+        }),
+      );
+      expect(again).toEqual(ahead);
+    }
+  });
+
+  it('has an end, and its last entries only take devices off', async () => {
+    const { one, two } = await pair();
+    const { listEntries, listReserve } = PROTECTED_LIMITS;
+    const { add, number } = await listOf(one);
+    const recovery = randomUUID();
+    const full = { ok: false, code: 'list_full' };
+    while (number() < listEntries - listReserve) {
+      const action = number() % 2 === 0 ? 'recovery_add' : 'recovery_remove';
+      expect(await add(action, recovery)).toMatchObject({ ok: true });
+      expect(await hasRecoveryKey(db(), one.account)).toBe(action === 'recovery_add');
+    }
+    expect(await add('recovery_add', recovery)).toEqual(full);
+    expect(await add('remove', two.core.device.device)).toEqual({
+      ok: true,
+      number: listEntries - listReserve + 1,
+    });
+    expect(await devicesOf(one)).toEqual([one.core.device.device]);
+    while (number() < listEntries) {
+      expect(await add('recovery_remove', recovery)).toMatchObject({ ok: true });
+    }
+    expect(await add('recovery_remove', recovery)).toEqual(full);
+    expect(await add('recovery_remove', recovery)).toEqual(full);
+  });
+
+  it('is read whole only when nothing is known of its last entry', async () => {
+    const { one } = await pair();
+    const { add } = await listOf(one);
+    const whole = vi.spyOn(host.checks, 'checkList');
+    try {
+      expect(await add('recovery_add', randomUUID())).toMatchObject({ ok: true });
+      expect(whole).not.toHaveBeenCalled();
+      // From a server before, and from another version of the checks.
+      for (const state of [null, 'another version', null]) {
+        await db().execute(
+          sql`update chat_identities set list_state = ${state}::text::bytea
+              where account_id = ${one.account}::uuid`,
+        );
+        expect(await add('recovery_remove', randomUUID())).toMatchObject({ ok: true });
+        expect(whole).toHaveBeenCalledTimes(1);
+        expect(await add('recovery_remove', randomUUID())).toMatchObject({ ok: true });
+        expect(whole).toHaveBeenCalledTimes(1);
+        whole.mockClear();
+      }
+    } finally {
+      whole.mockRestore();
+    }
+  });
 });
 
 describe('a device that goes', () => {
@@ -288,6 +456,31 @@ describe('a device that goes', () => {
     expect(await removed).toEqual({ ok: true, number: 3 });
   });
 
+  it('and somebody who writes into its chat at that moment never wait for each other', async () => {
+    const { one, two } = await pair();
+    const chat = randomUUID();
+    const gone = two.core.device.device;
+    await db().execute(
+      sql`insert into chat_queues (id, kind, account_id)
+          values (${chat}::uuid, 'own', ${one.account}::uuid)`,
+    );
+    await db().execute(
+      sql`insert into chat_cursors (queue_id, device_id, status)
+          values (${chat}::uuid, ${gone}::uuid, 'out')`,
+    );
+    const removal = await one.core.lists.remove(gone, SECONDS);
+    let removed: ReturnType<typeof hand> | undefined;
+    // As a new period does it: first the chat is held, then every place in it changes.
+    await db().transaction(async (tx) => {
+      await tx.execute(sql`select 1 from chat_queues where id = ${chat}::uuid for no key update`);
+      removed = hand(one, removal, 2);
+      removed.catch(() => undefined);
+      await waiting(db());
+      await tx.execute(sql`update chat_cursors set status = 'out' where queue_id = ${chat}::uuid`);
+    });
+    expect(await removed).toEqual({ ok: true, number: 3 });
+  });
+
   it('gives its place to new keys, and the session goes on with them', async () => {
     const one = await firstPhone(db());
     const before = one.core.device.device;
@@ -338,6 +531,45 @@ describe('the recovery key', () => {
     expect(await devicesOf(one)).toContain(lost.core.device.device);
     const mine = await readDevices(db(), { accountId: lost.account, sessionId: lost.session });
     expect(mine.find(({ isThis }) => isThis)?.device).toBe(lost.core.device.device);
+  });
+
+  it('is said to its own account, and a new identity begins without one', async () => {
+    const one = await firstPhone(db());
+    const has = () => hasRecoveryKey(db(), one.account);
+    expect(await has()).toBe(false);
+    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
+    const setup = await one.core.recovery.create(secret, SECONDS);
+    await hand(one, { ...setup, view: undefined as never }, 1);
+    expect(await has()).toBe(true);
+    const list = await readDeviceList(db(), { accountId: one.account });
+    expect(Object.keys(list ?? {}).sort()).toEqual(['account', 'entries', 'identity', 'number']);
+    const again = await phone(one.account);
+    const { entry } = await again.core.lists.reset(SECONDS + 60);
+    await db().transaction((tx) =>
+      resetIdentity(tx, {
+        accountId: one.account,
+        sessionId: again.session,
+        entry,
+        signedInAt: NOW,
+        now: NOW,
+      }),
+    );
+    expect(await has()).toBe(false);
+  });
+
+  it('comes onto no list while recovery is closed', async () => {
+    const one = await firstPhone(db());
+    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
+    const setup = await one.core.recovery.create(secret, SECONDS);
+    await db().execute(
+      sql`insert into test_switches (key, enabled) values ('protected_recovery_open', false)`,
+    );
+    expect(await hand(one, { ...setup, view: undefined as never }, 1)).toEqual({
+      ok: false,
+      code: 'protected_paused',
+    });
+    await db().execute(sql`delete from test_switches where key = 'protected_recovery_open'`);
+    expect(await hand(one, { ...setup, view: undefined as never }, 1)).toMatchObject({ ok: true });
   });
 
   it('lets a device into a full list in the place of one other, which goes with its session', async () => {
@@ -471,6 +703,22 @@ describe('a pairing', () => {
     expect(read?.place).toBe(7);
   });
 
+  it('gives its answer until twenty minutes after the code was shown, whenever it was approved', async () => {
+    const one = await firstPhone(db());
+    await withOwnGroup(one);
+    const two = await phone(one.account, 'web');
+    const { request } = await link(one, two);
+    const read = (minutes: number) =>
+      readPairing(db(), {
+        accountId: two.account,
+        sessionId: two.session,
+        request,
+        now: later(minutes * MINUTE_MS),
+      });
+    expect((await read(19))?.answer).toBeInstanceOf(Uint8Array);
+    expect(await read(20)).toBeNull();
+  });
+
   it('stores nothing at all when what goes with it is refused', async () => {
     const one = await firstPhone(db());
     await withOwnGroup(one);
@@ -479,6 +727,22 @@ describe('a pairing', () => {
       link(one, two, () => Promise.reject(new Error('The change was refused.'))),
     ).rejects.toThrow('The change was refused.');
     expect(await devicesOf(one)).toEqual([one.core.device.device]);
+  });
+
+  it('is let in by who knows the own group as it is, and moves its number itself', async () => {
+    const one = await person(db());
+    const begun = await start(db(), one, { kind: 'own' }, []);
+    if (!begun.ok) throw new Error(begun.code);
+    await withOwnGroup(one);
+    const { id, lists } = begun.queue;
+    const late = await link(one, await phone(one.account), undefined, lists - 1);
+    expect(late.approved).toEqual({ ok: false, code: 'list_changed' });
+    expect(await devicesOf(one)).toEqual([one.core.device.device]);
+    const seen: unknown[] = [];
+    const place = (own: unknown) => Promise.resolve(seen.push(own));
+    const { approved } = await link(one, await phone(one.account), place, lists);
+    expect(approved).toMatchObject({ ok: true });
+    expect(seen).toEqual([{ id, lists: lists + 1 }]);
   });
 
   it('is used once, and is over after ten minutes', async () => {
@@ -495,6 +759,7 @@ describe('a pairing', () => {
           entry: approval.entry,
           expected: 2,
           answer: SEALED,
+          lists: 0,
           alongside: () => Promise.resolve(7),
           now,
         }),
@@ -524,6 +789,7 @@ describe('a pairing', () => {
           entry: approval.entry,
           expected: 1,
           answer: SEALED,
+          lists: 0,
           alongside: () => Promise.resolve(7),
           now: NOW,
         }),

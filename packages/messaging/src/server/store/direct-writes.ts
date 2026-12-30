@@ -15,6 +15,7 @@ import type { ConversationRow } from './direct-reads.ts';
 import { insertMessage, removeMessage } from './direct-text.ts';
 import type { MessageRow } from './direct-text.ts';
 import type { Host } from './host.ts';
+import { timeOf } from './sql.ts';
 
 // What two people do to their conversation: a first message, every further one, and accept, decline,
 // read, mute, delete and remove. The row of the conversation is held from the first look to the end of
@@ -363,12 +364,12 @@ export function directWrites(
     return decided.ok ? { ok: true, row, effect: decided.effect } : decided;
   }
 
-  /** Declines the held request, silently: who asked is told nothing. */
-  async function applyDecline(tx: Tx, row: ConversationRow): Promise<void> {
+  /** Declines the held request at `now`, or by the database's clock, silently: who asked is told nothing. */
+  async function applyDecline(tx: Tx, row: ConversationRow, now?: Date): Promise<void> {
     const viewerId = row.viewer.userId;
     // index: conversations_pkey
     await tx.execute(
-      sql`update conversations set status = 'declined', declined_at = now()
+      sql`update conversations set status = 'declined', declined_at = ${timeOf(now)}
           where id = ${row.id}::uuid and status = 'request'`,
     );
     // greatest ignores a null: a conversation with no last message leaves the marker as it is.
@@ -409,13 +410,13 @@ export function directWrites(
   /** The recipient declines a request, silently. */
   async function declineConversation(
     tx: Tx,
-    input: { viewerId: string; conversationId: string },
+    input: { viewerId: string; conversationId: string; now?: Date },
   ): Promise<Done | Refused> {
     const acted = await act(tx, 'decline', input);
     if (!acted.ok) {
       return acted;
     }
-    await applyDecline(tx, acted.row);
+    await applyDecline(tx, acted.row, input.now);
     return { ok: true };
   }
 
@@ -482,7 +483,7 @@ export function directWrites(
   /** Deletes the conversation for the viewer alone; an incoming request is declined by it. */
   async function clearConversation(
     tx: Tx,
-    input: { viewerId: string; conversationId: string },
+    input: { viewerId: string; conversationId: string; now?: Date },
   ): Promise<Done | Refused> {
     const { viewerId } = input;
     const acted = await act(tx, 'clear', input);
@@ -491,13 +492,13 @@ export function directWrites(
     }
     const { row, effect } = acted;
     if (effect === 'decline') {
-      await applyDecline(tx, row);
+      await applyDecline(tx, row, input.now);
       return { ok: true };
     }
     // index: conversation_members_pkey
     await tx.execute(
       sql`update conversation_members
-          set cleared_at = now(), last_read_id = greatest(last_read_id, ${row.lastMessageId}::uuid)
+          set cleared_at = ${timeOf(input.now)}, last_read_id = greatest(last_read_id, ${row.lastMessageId}::uuid)
           where conversation_id = ${row.id}::uuid and user_id = ${viewerId}::uuid`,
     );
     await emitEvent(tx, { u: viewerId, t: 'unread' });

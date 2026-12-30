@@ -22,6 +22,8 @@ export type Queue = {
   roomId: Uuid | null;
   accountId: Uuid | null;
   period: number;
+  /** The lowest number the next period may have. */
+  nextPeriod: number;
   epoch: number;
   head: number;
   ended: number;
@@ -37,8 +39,12 @@ type QueueRow = Omit<Queue, 'epoch' | 'head' | 'ended' | 'lists'> & {
   lists: string;
 };
 
+/** SQL: above every number a device may know from before a restore. */
+const nextPeriodOf = (q: SQL): SQL => sql`greatest(${q}.period + 1, ${q}.next_period)`;
+
 const COLUMNS = sql`q.id, q.kind, q.conversation_id as "conversationId", q.room_id as "roomId",
-  q.account_id as "accountId", q.period, q.epoch, q.head_place as head, q.ended_place as ended,
+  q.account_id as "accountId", q.period,
+  ${nextPeriodOf(sql`q`)} as "nextPeriod", q.epoch, q.head_place as head, q.ended_place as ended,
   q.lists, q.change_due as "changeDue"`;
 
 const queueOf = (row: QueueRow): Queue => ({
@@ -196,6 +202,13 @@ function queuesOf(accountId: string): SQL {
           where d.account_id = ${a})`;
 }
 
+/** Holds every chat of an account, before anything of its devices in them is touched. */
+export async function holdQueuesOf(tx: Tx, accountId: string): Promise<void> {
+  await tx.execute<never>(
+    sql`select 1 from chat_queues where id in ${queuesOf(accountId)} order by id for no key update`,
+  );
+}
+
 async function move(tx: Tx, which: SQL): Promise<string[]> {
   const held = await tx.execute<{ id: string }>(
     sql`select id from chat_queues where id in ${which} order by id for no key update`,
@@ -248,32 +261,82 @@ export async function noteRoomMoved(tx: Tx, roomId: string): Promise<void> {
   await move(tx, sql`(select q.id from chat_queues q where q.room_id = ${roomId}::uuid)`);
 }
 
-/** Tells the servers that a chat has something new. */
+/** So many requests that wait for a person are named to them at a time. */
+export const REQUESTS_NAMED = 20;
+
+/**
+ * The requests a person finds: those of the oldest accounts. The others wait, and move up when one is
+ * answered or ends. Nobody who asks is told, and `isMore` names no number.
+ */
+export async function namedRequests(
+  db: Db | Tx,
+  input: { accountId: string; sees: ProtectedHost['store']['visibleTo'] },
+): Promise<{ ids: Uuid[]; isMore: boolean }> {
+  const a = sql`${input.accountId}::uuid`;
+  // index: conversations_user_a, conversations_user_b, chat_queues_conversation, users_pkey
+  const rows = await db.execute<{ id: string }>(
+    sql`select q.id from conversations c
+        join chat_queues q on q.conversation_id = c.id
+        join users u on u.id = c.requested_by
+        where (c.user_a = ${a} or c.user_b = ${a}) and c.status = 'request'
+          and c.requested_by <> ${a} and ${input.sees(input.accountId, sql`c.requested_by`)}
+        order by u.created_at, u.id limit ${REQUESTS_NAMED + 1}`,
+    'objects',
+  );
+  const ids = rows.slice(0, REQUESTS_NAMED).map(({ id }) => id);
+  return { ids, isMore: rows.length > REQUESTS_NAMED };
+}
+
+/**
+ * Tells the servers that a chat has something new. Whoever declined it hears nothing of it any more. Who
+ * has not answered yet hears of a text alone, and only when the request is among those they find.
+ */
 export async function emitQueue(
   tx: Tx,
-  host: Pick<ProtectedHost, 'emit'>,
+  host: Pick<ProtectedHost, 'emit' | 'store'>,
   queue: Pick<Queue, 'id' | 'kind'>,
-  head: number,
+  news: { place: number; isText: boolean },
 ): Promise<void> {
-  const people =
-    queue.kind === 'group'
-      ? null
-      : await tx.execute<{ id: string }>(
-          sql`select p.account_id as id from chat_queues q cross join lateral ${peopleOf(sql`q`)} p
-              where q.id = ${queue.id}::uuid order by 1`,
-          'objects',
-        );
-  await host.emit(tx, {
-    t: 'chat_queue',
-    q: queue.id,
-    h: head,
-    u: people?.map(({ id }) => id) ?? null,
-  });
+  const { place: h, isText } = news;
+  if (queue.kind === 'group') {
+    await host.emit(tx, { t: 'chat_queue', q: queue.id, h, u: null });
+    return;
+  }
+  const people = await tx.execute<{ id: string; isAsked: boolean }>(
+    sql`select p.account_id as id,
+               coalesce(c.status = 'request' and c.requested_by <> p.account_id, false) as "isAsked"
+        from chat_queues q cross join lateral ${peopleOf(sql`q`)} p
+        left join conversations c on c.id = q.conversation_id
+        where q.id = ${queue.id}::uuid
+          and (c.status = 'declined' and c.requested_by <> p.account_id) is not true
+        order by 1`,
+    'objects',
+  );
+  const told: string[] = [];
+  for (const { id, isAsked } of people) {
+    if (!isAsked || (isText && (await isNamed(tx, host, queue.id, id)))) {
+      told.push(id);
+    }
+  }
+  await host.emit(tx, { t: 'chat_queue', q: queue.id, h, u: told });
+}
+
+/** Whether a request that waits for this person is among those they find. */
+export async function isNamed(
+  tx: Tx,
+  host: Pick<ProtectedHost, 'store'>,
+  queueId: string,
+  accountId: string,
+): Promise<boolean> {
+  const { visibleTo: sees } = host.store;
+  return (await namedRequests(tx, { accountId, sees })).ids.includes(queueId);
 }
 
 export type PersonInChat = {
   account: Uuid;
   role: 'owner' | 'admin' | 'member';
+  /** Whose list it is; null while there is none. */
+  identity: string | null;
   /** The newest entry of this person's list; null while there is none. */
   listNumber: number | null;
   /** In the group by this book. */
@@ -301,7 +364,8 @@ export async function readPeople(
   // index: chat_queues_pkey, room_members_room, users_pkey, chat_identities_current,
   // chat_devices_account, chat_cursors_pkey, chat_key_packages_next
   const people = await db.execute<PersonInChat>(
-    sql`select p.id as account, p.role, i.list_number as "listNumber", p.is_closed as "isClosed",
+    sql`select p.id as account, p.role, encode(i.identity, 'hex') as identity,
+               i.list_number as "listNumber", p.is_closed as "isClosed",
                array(select k.device_id::text from chat_devices d
                      join chat_cursors k on k.device_id = d.id and k.queue_id = p.queue_id
                      where d.account_id = p.id and k.status = 'active'

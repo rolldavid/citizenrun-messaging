@@ -5,7 +5,7 @@
 //
 // No text lies open on a disk. Each row is sealed: on a phone by the core, whose key is in the system's
 // store of keys; in a browser by the browser itself, under a key that cannot be taken out. In a browser
-// that is used for one session alone, nothing is written at all.
+// that is used only for now, that key goes with the tab.
 
 export const TABLES = [
   /** Records of the core, sealed by it. Those of a chat stand in the group `chat/<chat>`. */
@@ -66,7 +66,7 @@ export class StoreError extends Error {
 }
 
 export interface DeviceStore {
-  /** False where everything is gone with the session. */
+  /** False where everything is gone with this page. */
   readonly lasts: boolean;
   /** False where rows would lie open on a disk: then `sealedStore` goes around it. */
   readonly isSealed: boolean;

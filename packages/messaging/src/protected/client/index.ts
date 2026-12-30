@@ -14,6 +14,8 @@ export type { DeviceStore, StoreErrorCode } from './store.ts';
 export { indexedDbStore } from './store-indexed-db.ts';
 export type { IdbHost } from './store-indexed-db.ts';
 export { memoryStore } from './store-memory.ts';
+export { removeEndedSession, tabSession } from './store-tab.ts';
+export type { TabHost, TabSession, TabStorage } from './store-tab.ts';
 export { sqliteStore } from './store-sqlite.ts';
 export type { SqliteConnection, SqliteValue } from './store-sqlite.ts';
 export type * from './views.ts';

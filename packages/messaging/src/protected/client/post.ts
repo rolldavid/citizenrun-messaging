@@ -5,6 +5,7 @@ import type {
   Hash,
   JoinInput,
   LearnInput,
+  LogProof,
   PreparedChange,
   PreparedStart,
   ProtectedCore,
@@ -34,6 +35,16 @@ export type ChatNews = {
   isRequest: boolean;
   /** The version of the chat's people and of their lists. */
   lists: number;
+  /** The other one of two people, also of a chat this device is not in. */
+  person: Uuid | null;
+  /** In a chat of two: the text up to which this person has read, on any device. */
+  read: Uuid | null;
+  /** The same of the other one. Null while it is a request, or somebody is blocked. */
+  otherRead: Uuid | null;
+  /** This person deleted the chat up to that place; 0: never. */
+  cleared: number;
+  /** No text has come since then. */
+  isCleared: boolean;
 };
 
 export type Arrived = { place: number; at: UnixSeconds } & (
@@ -46,8 +57,11 @@ export type Arrived = { place: number; at: UnixSeconds } & (
     }
   /** A new period begins. Whoever is in it has an invitation at this place. */
   | { type: 'start'; period: number }
-  /** A text that was taken away before this device fetched it. */
-  | { type: 'gone' }
+  /**
+   * There is something, and the server does not give it. It names a text that its author took away before
+   * this device fetched it, and nothing of one that it does not hand out to this device.
+   */
+  | { type: 'gone'; kind: 'text' | 'change'; message: Uuid | null }
   /** Every place up to this one has ended. */
   | { type: 'ended'; lostChange: boolean }
 );
@@ -69,24 +83,56 @@ export type PostErrorCode =
 export class PostError extends Error {
   override readonly name = 'PostError';
   readonly code: PostErrorCode;
-  /** With `refused`, the server's own code for the screen; else null. */
+  /** With `refused` the server's own code for the screen, and with `later` as well. */
   readonly reason: string | null;
   readonly afterSeconds: number | null;
+  /** What was asked, without any id of it. */
+  readonly route: string | null;
   constructor(
     code: PostErrorCode,
     reason: string | null = null,
     afterSeconds: number | null = null,
+    route: string | null = null,
   ) {
     super(code);
     this.code = code;
     this.reason = reason;
     this.afterSeconds = afterSeconds;
+    this.route = route;
   }
+}
+
+/** The server answered, and failed or made no sense. That may be so for this one question alone. */
+export class ServerFault extends PostError {
+  constructor(afterSeconds: number | null = null, route: string | null = null) {
+    super('no_answer', null, afterSeconds, route);
+  }
+}
+/** Protected chats are closed for now, or these two people write to each other in no other way. */
+export const PAUSES: readonly (string | null)[] = ['protected_paused', 'chat_protected'];
+/** The session is over, or not tied to this device. */
+export const SIGNED_OUT = 'signed_out';
+/**
+ * Whether an error stops everything: no connection, a session that is over, a device that is on no list,
+ * or protected chats closed for everybody. Every other one is about the chat that was asked for, and the
+ * others go on.
+ */
+export function stopsAll(error: PostError): boolean {
+  const { code, reason } = error;
+  if (error instanceof ServerFault || code === 'refused' || code === 'read_first') return false;
+  if (code !== 'later') return true;
+  return reason === 'protected_paused' || reason === 'proof_invalid' || reason === SIGNED_OUT;
 }
 
 /** A change or a start as it waits on this device and is posted, the same each time. */
 export type OutgoingChange =
-  | { way: 'change'; prepared: PreparedChange; lists: number }
+  | {
+      way: 'change';
+      prepared: PreparedChange;
+      lists: number;
+      /** The last place read when it was made. */
+      behind: number;
+    }
   | {
       way: 'start' | 'period';
       prepared: PreparedStart;
@@ -110,13 +156,30 @@ export type PersonsLists = Omit<LearnInput, 'now'>;
 export type KnownList = { account: Uuid; identity: Hash | null; number: number };
 export type OwnDevices = {
   entries: readonly Uint8Array[];
+  proof: LogProof | null;
   packagesLeft: number;
   /** The server knows that this session belongs to this device. */
   isTied: boolean;
+  /** Whether one of them is a phone, and whether a passkey opens the account. Null: it was not said. */
+  hasReader: boolean;
+  hasPasskey: boolean | null;
+  /** When each was last there, by the day. */
+  lastSeen: readonly { device: Uuid; on: string | null }[];
+};
+/** What the device that scanned a code hands in, all of it at once. */
+export type LetIn = {
+  entry: Uint8Array;
+  /** The number of the entry before it. */
+  expected: number;
+  answer: Uint8Array;
+  ownChange: PreparedChange;
+  lists: number;
 };
 
 export type PersonOfChat = {
   account: Uuid;
+  /** Whose list it is: a new identity counts from 1 again. Null: this person has none. */
+  identity: Hash | null;
   /** Of the newest list. Null: this person has none. */
   number: number | null;
   /** Those in the group, by the server's book. */
@@ -128,13 +191,21 @@ export type PersonOfChat = {
 };
 export interface Post {
   /** Every chat of this device. */
-  chats(): Promise<readonly ChatNews[]>;
+  chats(): Promise<{
+    chats: readonly ChatNews[];
+    /** There as well, but what is said of them makes no sense. */
+    broken: readonly Uuid[];
+    /** False: some may be missing, so that one which is not named may still be there. */
+    isWhole: boolean;
+  }>;
   /**
    * What came after a place, of many chats at once and in its order. With `more` there is something
    * left, and the engine asks again from where it is then.
    */
   arrived(wanted: readonly { chat: Uuid; after: number }[]): Promise<{
     chats: readonly { chat: Uuid; head: number; arrived: readonly Arrived[] }[];
+    /** Those of which the answer makes no sense. */
+    broken: readonly Uuid[];
     more: boolean;
   }>;
   /** The server may forget what stands up to these places. */
@@ -146,6 +217,14 @@ export interface Post {
   invitationTaken(chat: Uuid, place: number): Promise<void>;
   /** The person accepts a request: from now on the server takes texts of this side. */
   accept(chat: Uuid, conversation: Uuid | null): Promise<void>;
+  /** This person has read a chat of two up to that text of the other one, who may see it. */
+  read(chat: Uuid, message: Uuid): Promise<void>;
+  /**
+   * This person has deleted a chat of two up to a place: it leaves the lists of the server. The other
+   * devices are told in the own group. A request that has no answer is declined by it, and the other one
+   * is not told.
+   */
+  clear(chat: Uuid, place: number): Promise<void>;
   /** The application's own way to block somebody. */
   block(person: Uuid, isBlocked: boolean): Promise<void>;
   /** Who is reported, and nothing else. The same id again is the same report. */
@@ -171,7 +250,11 @@ export interface Post {
     since: number,
   ): Promise<{ lists: number; people: readonly PersonOfChat[] } | null>;
   /** What is new of the lists of these people. Who has no protected device is left out. */
-  lists(known: readonly KnownList[]): Promise<readonly PersonsLists[]>;
+  lists(known: readonly KnownList[]): Promise<{
+    lists: readonly PersonsLists[];
+    /** Whose list makes no sense, or is longer than any may be. */
+    broken: readonly Uuid[];
+  }>;
   /** One package for each device. A device without any is left out. */
   packages(chat: Uuid | null, devices: readonly DeviceRef[]): Promise<readonly DevicePackage[]>;
 
@@ -183,6 +266,17 @@ export interface Post {
   reset(entry: Uint8Array): Promise<void>;
   /** Ties this session to the device, which signs a value of the server for it. */
   tie(prove: ProtectedCore['proveDevice']): Promise<void>;
+  /** Leaves what a new device offers, for whoever scans its code. */
+  offer(request: Uuid, offer: Uint8Array): Promise<void>;
+  /** What stands under a code. `answer` and `place` once somebody let the device in. Null: it is over. */
+  pairing(request: Uuid): Promise<{
+    offer: Uint8Array;
+    entries: readonly Uint8Array[];
+    answer: Uint8Array | null;
+    /** Of the invitation into the own group. */
+    place: number | null;
+  } | null>;
+  letIn(request: Uuid, given: LetIn): Promise<void>;
   givePackages(
     packages: readonly { package: Uint8Array; lastResort: boolean; expiresAt: UnixSeconds }[],
   ): Promise<void>;

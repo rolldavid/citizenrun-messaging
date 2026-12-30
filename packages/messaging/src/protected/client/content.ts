@@ -30,6 +30,7 @@ const isId = (value: unknown): value is Uuid =>
 
 const BODY = PROTECTED_LIMITS.textCharacters;
 const NAME = 255;
+const DEVICE_NAME = 120;
 
 function fileOf(value: unknown, handles: number): ProtectedFile | null {
   if (!isFields(value)) return null;
@@ -49,6 +50,32 @@ function fileOf(value: unknown, handles: number): ProtectedFile | null {
     return null;
   }
   return { kind, file, thumb, name, contentType, bytes, width, height, durationMs };
+}
+
+/** What stands in a chat as a bubble. The rest does something, and is not shown on its way. */
+export const isShown = ({ t }: ProtectedContent): boolean =>
+  t === 'text' || t === 'shared' || t === 'help';
+
+/** What the devices of one person tell each other, as far as this application reads it. */
+export type OwnWord = Extract<
+  ProtectedContent,
+  { t: 'own_summary' | 'own_device' | 'own_cleared' }
+>;
+/** Of a chat note this application reads one thing: that the person has accepted who began it. */
+export type OwnAccepted = { t: 'own_chat'; chat: Uuid };
+export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
+  if (!isFields(value)) return null;
+  const { t, contacts, chats, device, name, chat, place } = value;
+  if (t === 'own_summary')
+    return isCount(contacts) && isCount(chats) ? { t, contacts, chats } : null;
+  if (t === 'own_chat') {
+    const isOne = isFields(chat) && isId(chat['chat']) && chat['kind'] === 'dm';
+    return isOne && chat['isRequest'] === false ? { t, chat: chat['chat'] as Uuid } : null;
+  }
+  if (t === 'own_cleared') return isId(chat) && isCount(place) ? { t, chat, place } : null;
+  return t === 'own_device' && isId(device) && isText(name, DEVICE_NAME)
+    ? { t, device, name }
+    : null;
 }
 
 /** What people write to each other. `null` when it is something else, or not whole. */

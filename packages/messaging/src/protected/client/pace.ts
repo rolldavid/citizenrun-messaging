@@ -11,16 +11,60 @@ export const CLIENT_PACE = {
   chatsAtOnce: 4,
   /** Tries of one text or change in a row while others are faster. Then it waits its turn. */
   triesInARow: 6,
+  /**
+   * Changes of a chat in a row that the server refused, or took and gave to nobody. Then the text that
+   * waits for one is "not sent". Between them pass the waits of `retrySeconds`.
+   */
+  refusalsInARow: 3,
+  /** After so long without another one they are forgotten. */
+  refusalsLastSeconds: 24 * 3_600,
+  /** Packages of a change that came to nothing go with the next try, but no longer than this. */
+  sparePackagesSeconds: 7 * 24 * 3_600,
+  /** Steps of one chat in a row, far more than a server takes in a minute. Then others have their turn. */
+  stepsInARow: 500,
+  /** Cores that are opened anew without one move that went well between them. */
+  coresInARow: 3,
   /** Waits before the next round after no answer came; the last one is repeated. */
   retrySeconds: [2, 5, 15, 60, 300],
+  /** Chats, or parts of a request, in a row on which the server fails. Then it is ill itself. */
+  faultsInARow: 12,
+  /**
+   * So often in one round the others are asked for after such a row. Once this many rounds have failed
+   * as well, once in a round is enough: then it is not a few chats, but the server.
+   */
+  rowsOfFaultsPerRound: 3,
+  /** Rests of a chat on which the server fails; the last one is repeated. */
+  restSeconds: [2, 15, 60, 300, 1_800],
+  /**
+   * The same for a chat with somebody this person has never accepted: a few times a day at most, however
+   * often the application is opened.
+   */
+  strangerRestSeconds: [60, 3_600, 8 * 3_600],
+  /** Tries of reading a chat that failed. From then on the screen says that it could not be opened. */
+  failuresUntilSaid: 2,
+  /** Requests a day for the keys of one person's devices. The server gives no more. */
+  keyRequestsPerDay: 3,
+  /**
+   * Pauses before the second and the third one, when the person's devices had left no keys. The third
+   * comes late in the day, so that a text still goes by itself before it is too old for that.
+   */
+  emptyKeysSeconds: [1_800, 12 * 3_600],
   /** A text older than this is not sent without a question to the server, and then to the person. */
   askAgainAfterSeconds: 24 * 3_600,
   /** The server takes no message id that is a day old. One older than this gets a new one. */
   newIdAfterSeconds: 20 * 3_600,
+  /** An id from further ahead was made by nobody. */
+  clocksDifferSeconds: 600,
   /** After the server put off new keys for a chat, it is asked again so much later. */
   renewalPutOffSeconds: 12 * 3_600,
   /** Chats that get new keys in one round without anybody writing. */
   renewalsPerRound: 3,
+  /** A request without an answer after this counts as lost. What the server did with it is asked then. */
+  answerWithinSeconds: 30,
+  /** The same for a part of a large group, which may weigh much. */
+  downloadWithinSeconds: 180,
+  /** While a code is shown, the server is asked again so often whether it was answered. */
+  linkAskSeconds: 5,
   /** So long the server waits to hear what this device has. Several chats go together. */
   reportAfterSeconds: 5,
 } as const;

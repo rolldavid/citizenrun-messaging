@@ -5,10 +5,11 @@ import type { Db, Tx } from '../store/database.ts';
 import { toDate } from '../store/params.ts';
 import type { PgInstant } from '../store/params.ts';
 import { idArray } from '../store/sql.ts';
+import type { ProtectedHost } from './host.ts';
 import { bytesOfHex, bytesParam, hexOf } from './bytes.ts';
-import { peopleOf } from './queues.ts';
+import { namedRequests, peopleOf } from './queues.ts';
 import type { Queue } from './queues.ts';
-import { readPieces } from './trees.ts';
+import { readPieces, treeBytesMax } from './trees.ts';
 import type { StoredPiece } from './trees.ts';
 
 // What a device takes out of its chats: the list of them, what waits in many at once, its invitation;
@@ -22,11 +23,15 @@ const ENVELOPES_PER_CHAT = 200;
 export const QUEUES_PAGE = 100;
 /** Devices named for one chat that ask to be taken in again. The others follow. */
 const REJOINS_PER_CHAT = 8;
+/** About as much as their packages have in one page. Each chat of it has one named before any has two. */
+const REJOIN_BYTES = 1.5 * 1024 * 1024;
 
 export type QueueOfDevice = Pick<
   Queue,
   'id' | 'kind' | 'conversationId' | 'roomId' | 'period' | 'epoch' | 'head' | 'ended' | 'lists'
 > & {
+  /** The lowest number of the next period, since a restore and until one was begun. Null: the one after. */
+  nextPeriod: number | null;
   /** Up to where this device has said that it read. */
   fetched: number;
   /** False: another device still has to bring this one in, or it begins a new period. */
@@ -35,30 +40,50 @@ export type QueueOfDevice = Pick<
   invitedAt: number | null;
   /** Somebody asks, and this person has not answered. */
   isRequest: boolean;
+  /** In a chat of two: the other one. */
+  person: Uuid | null;
+  /** The newest message this person has read, and the other one, by their ids. */
+  read: Uuid | null;
+  otherRead: Uuid | null;
+  /** This person deleted the chat up to that place. */
+  cleared: number;
+  /** No text came since. */
+  isCleared: boolean;
   /** Devices that ask to be taken in again, for whoever makes the next change. */
   rejoins: (DeviceRef & { package: Uint8Array })[];
 };
 
-type Numbered = 'epoch' | 'head' | 'ended' | 'lists' | 'fetched';
+type Numbered = 'epoch' | 'head' | 'ended' | 'lists' | 'fetched' | 'cleared';
+
+/** SQL: whether somebody sees the account of an expression now; nobody sees a person they blocked. */
+type Sees = ProtectedHost['store']['visibleTo'];
 
 /**
  * The chats of an account as one of its devices finds them, by id. A request that this person declined
- * is not among them, and who sent it is told nothing.
+ * is not among them, and who sent it is told nothing. Nor is one with somebody blocked, for either of
+ * the two, until the block is over. Of the requests that wait for an answer some twenty are named.
  */
 export async function readQueues(
   db: Db | Tx,
-  input: { accountId: string; deviceId: string; after: Uuid | null },
-): Promise<{ queues: QueueOfDevice[]; next: Uuid | null }> {
+  input: { accountId: string; deviceId: string; after: Uuid | null; sees: Sees },
+): Promise<{ queues: QueueOfDevice[]; next: Uuid | null; moreRequests: boolean }> {
   const { after } = input;
-  const found = await readSome(db, input, sql`${after}::uuid is null or q.id > ${after}::uuid`);
+  const { ids, isMore } = await namedRequests(db, input);
+  const found = await readSome(
+    db,
+    input,
+    sql`(${after}::uuid is null or q.id > ${after}::uuid)
+        and (other.is_waiting is not true or q.id = any(${idArray(ids)}))`,
+  );
   const queues = found.slice(0, QUEUES_PAGE);
-  return { queues, next: found.length > QUEUES_PAGE ? (queues.at(-1)?.id ?? null) : null };
+  const next = found.length > QUEUES_PAGE ? (queues.at(-1)?.id ?? null) : null;
+  return { queues, next, moreRequests: isMore };
 }
 
 /** One of them; null when it is not among them. */
 export async function readQueueOfDevice(
   db: Db | Tx,
-  input: { accountId: string; deviceId: string; queueId: string },
+  input: { accountId: string; deviceId: string; queueId: string; sees: Sees },
 ): Promise<QueueOfDevice | null> {
   const [found] = await readSome(db, input, sql`q.id = ${input.queueId}::uuid`);
   return found ?? null;
@@ -66,13 +91,13 @@ export async function readQueueOfDevice(
 
 async function readSome(
   db: Db | Tx,
-  input: { accountId: string; deviceId: string },
+  input: { accountId: string; deviceId: string; sees: Sees },
   which: SQL,
 ): Promise<QueueOfDevice[]> {
   const a = sql`${input.accountId}::uuid`;
   const d = sql`${input.deviceId}::uuid`;
   // index: chat_queues_account, conversations_user_a, conversations_user_b, room_members_user,
-  // chat_cursors_pkey, chat_welcomes_device
+  // chat_cursors_pkey, chat_welcomes_device, conversations_pkey, chat_people_pkey
   const rows = await db.execute<
     Omit<QueueOfDevice, Numbered | 'invitedAt' | 'rejoins'> &
       Record<Numbered, string> & { invitedAt: string | null }
@@ -90,16 +115,26 @@ async function readSome(
           join chat_queues q on q.room_id = m.room_id
           where m.user_id = ${a} and m.status = 'active' and r.state <> 'hidden')
         select q.id, q.kind, q.conversation_id as "conversationId", q.room_id as "roomId", q.period,
-               q.epoch, q.head_place as head, q.ended_place as ended, q.lists,
+               q.next_period as "nextPeriod", q.epoch, q.head_place as head, q.ended_place as ended, q.lists,
                coalesce(k.fetched_place, 0) as fetched,
                coalesce(k.status = 'active', false) as "isInside",
                (select max(w.place) from chat_welcomes w
                 where w.device_id = ${d} and w.queue_id = q.id) as "invitedAt",
-               coalesce((select c.status = 'request' and c.requested_by <> ${a}
-                         from conversations c where c.id = q.conversation_id), false) as "isRequest"
+               coalesce(other.is_waiting, false) as "isRequest",
+               other.id as person, said.read_message as read, coalesce(said.cleared_place, 0) as cleared,
+               coalesce(said.cleared_place, 0) > 0 and q.last_text <= said.cleared_place as "isCleared",
+               case when other.is_active then theirs.read_message end as "otherRead"
         from mine join chat_queues q on q.id = mine.id
         left join chat_cursors k on k.queue_id = q.id and k.device_id = ${d}
-        where ${which}
+        left join lateral (
+          select two.id, two.status = 'active' as is_active, two.is_waiting,
+                 ${input.sees(input.accountId, sql`two.id`)} as is_open
+          from (select case when c.user_a = ${a} then c.user_b else c.user_a end as id, c.status,
+                       c.status = 'request' and c.requested_by <> ${a} as is_waiting
+                from conversations c where c.id = q.conversation_id) two) other on true
+        left join chat_people said on said.queue_id = q.id and said.account_id = ${a}
+        left join chat_people theirs on theirs.queue_id = q.id and theirs.account_id = other.id
+        where (${which}) and other.is_open is distinct from false
         order by q.id limit ${QUEUES_PAGE + 1}`,
     'objects',
   );
@@ -114,6 +149,7 @@ async function readSome(
     ended: Number(row.ended),
     lists: Number(row.lists),
     fetched: Number(row.fetched),
+    cleared: Number(row.cleared),
     invitedAt: row.invitedAt === null ? null : Number(row.invitedAt),
     rejoins: asking.get(row.id) ?? [],
   }));
@@ -125,14 +161,20 @@ async function readRejoins(
 ): Promise<Map<string, QueueOfDevice['rejoins']>> {
   // index: chat_cursors_rejoin, chat_devices_pkey
   const rows = await db.execute<QueueOfDevice['rejoins'][number] & { queueId: string }>(
-    sql`select asked.queue_id as "queueId", asked.account_id as account, asked.device_id as device,
-               asked.rejoin_package as package
-        from unnest(${idArray(queueIds)}) queue (id)
-        cross join lateral (
-          select k.queue_id, k.device_id, k.rejoin_package, d.account_id
-          from chat_cursors k join chat_devices d on d.id = k.device_id and d.status = 'active'
-          where k.queue_id = queue.id and k.rejoin_package is not null and k.status = 'active'
-          order by k.device_id limit ${REJOINS_PER_CHAT}) asked`,
+    sql`select sized.queue_id as "queueId", sized.account_id as account, sized.device_id as device,
+               sized.rejoin_package as package
+        from (
+          select asked.*, sum(octet_length(asked.rejoin_package))
+                            over (order by asked.turn, asked.queue_id)
+                            - octet_length(asked.rejoin_package) as before
+          from unnest(${idArray(queueIds)}) queue (id)
+          cross join lateral (
+            select k.queue_id, k.device_id, k.rejoin_package, d.account_id,
+                   row_number() over (order by k.device_id) as turn
+            from chat_cursors k join chat_devices d on d.id = k.device_id and d.status = 'active'
+            where k.queue_id = queue.id and k.rejoin_package is not null and k.status = 'active'
+            order by k.device_id limit ${REJOINS_PER_CHAT}) asked) sized
+        where sized.before < ${REJOIN_BYTES} order by sized.queue_id, sized.device_id`,
     'objects',
   );
   const byQueue = new Map<string, QueueOfDevice['rejoins']>();
@@ -197,9 +239,14 @@ export async function readEnvelopes(
     endedChange: string;
     /** Texts from the time of a suspension. Their places are named, and nothing else of them. */
     skipped: string;
+    /** The person deleted the chat up to here. Of texts before it, too, the places alone are named. */
+    cleared: string;
   }>(
     sql`select q.id as chat, q.head_place as head, q.ended_place as ended,
-               q.ended_change as "endedChange", k.skipped::text as skipped
+               q.ended_change as "endedChange", k.skipped::text as skipped,
+               coalesce((select said.cleared_place from chat_people said
+                         where said.queue_id = q.id and said.account_id = ${input.accountId}::uuid),
+                        0) as cleared
         from ${readable(input, [...asked.keys()])}`,
     'objects',
   );
@@ -234,7 +281,8 @@ export async function readEnvelopes(
                  case when kept.is_given then e.message_id end as message,
                  case when kept.is_given then e.bytes end as bytes, e.created_at as "createdAt"
           from chat_envelopes e
-          cross join lateral (select e.kind <> 'text' or not e.place <@ ${state.skipped}::int8multirange
+          cross join lateral (select e.kind <> 'text' or (e.place > ${state.cleared}
+                                and not e.place <@ ${state.skipped}::int8multirange)
                                 as is_given) kept
           join sized on sized.place = e.place and sized.before < ${left}
           where e.queue_id = ${chat}::uuid order by e.place`,
@@ -294,24 +342,33 @@ export type StoredInvitation = {
   tree: StoredPiece[];
 };
 
-/** What waits for this device at that place; null when it took it already or was never invited. */
+/**
+ * What waits for this device at that place; null when it took it already or was never invited, and when
+ * its tree is larger than any of such a chat can be.
+ */
 export async function readInvitation(
   db: Db | Tx,
   input: { accountId: string; deviceId: string; queueId: string; place: number },
 ): Promise<StoredInvitation | null> {
   const { queueId, place } = input;
   // index: chat_welcomes_pkey, chat_invitations_pkey
-  const [row] = await db.execute<Omit<StoredInvitation, 'place' | 'tree'> & { tree: Uint8Array[] }>(
-    sql`select i.welcome, own.secrets, i.roster, i.tree
-        from chat_welcomes own
+  const [row] = await db.execute<
+    Omit<StoredInvitation, 'place' | 'tree'> & { tree: Uint8Array[]; kind: Queue['kind'] }
+  >(
+    sql`select i.welcome, own.secrets, i.roster, i.tree, q.kind
+        from chat_welcomes own join chat_queues q on q.id = own.queue_id
         join chat_invitations i on i.queue_id = own.queue_id and i.place = own.place
         where own.queue_id = ${queueId}::uuid and own.place = ${place}
           and own.device_id = ${input.deviceId}::uuid
           and exists (select 1 from ${readable(input, [queueId])})`,
     'objects',
   );
-  const tree = row === undefined ? null : await readPieces(db, row.tree.map(hexOf));
-  return row === undefined || tree === null ? null : { ...row, place, tree };
+  if (row === undefined) {
+    return null;
+  }
+  const { kind, ...own } = row;
+  const tree = await readPieces(db, own.tree.map(hexOf), treeBytesMax(kind));
+  return tree === null ? null : { ...own, place, tree };
 }
 
 /** The device has stored its invitation. With the last device of a change the rest of it goes. */

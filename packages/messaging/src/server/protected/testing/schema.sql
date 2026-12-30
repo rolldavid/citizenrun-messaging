@@ -10,6 +10,8 @@ create table chat_devices (
   last_seen_on date,
   created_at timestamptz not null default now(),
   removed_at timestamptz,
+  constraint chat_devices_id_check check (id::text ~ ('^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+    || '|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$')),
   constraint chat_devices_class_check check (device_class in ('ios', 'android', 'web')),
   constraint chat_devices_status_check check (status in ('active', 'removed')),
   constraint chat_devices_removed_check check ((status = 'removed') = (removed_at is not null)),
@@ -26,6 +28,8 @@ create table chat_identities (
   created_at timestamptz not null default now(),
   list_number integer not null,
   list_hash bytea not null,
+  list_state bytea,
+  has_recovery_key boolean not null default false,
   constraint chat_identities_pkey primary key (account_id, identity),
   constraint chat_identities_state_check check (state in ('current', 'replaced')),
   constraint chat_identities_number_check check (list_number >= 1)
@@ -98,14 +102,18 @@ create table chat_queues (
   room_id uuid references rooms (id) on delete cascade,
   account_id uuid references users (id) on delete cascade,
   period integer not null default 1,
+  -- The lowest number of the next period, where that is not simply one more: after a restore.
+  next_period integer,
   epoch bigint not null default 0,
   head_place bigint not null default 0,
+  -- The place of the newest text; 0 while there is none.
+  last_text bigint not null default 0,
   ended_place bigint not null default 0,
   -- The last change among the places that ended; 0 while there is none.
   ended_change bigint not null default 0,
   lists bigint not null default 1,
   change_due text not null default 'all',
-  -- Changes that only renewed keys: the first ones of a period, then those of a day.
+  -- Changes that only renewed keys: the first ones, in a group those of its period, then those of a day.
   renewals_first integer not null default 0,
   renewals_on date,
   renewals integer not null default 0,
@@ -163,6 +171,15 @@ create table chat_cursors (
   constraint chat_cursors_pkey primary key (queue_id, device_id),
   constraint chat_cursors_status_check check (status in ('active', 'out'))
 ) with (fillfactor = 80);
+create table chat_people (
+  queue_id uuid not null references chat_queues (id) on delete cascade,
+  account_id uuid not null references users (id) on delete cascade,
+  read_message uuid,
+  cleared_place bigint not null default 0,
+  constraint chat_people_pkey primary key (queue_id, account_id),
+  constraint chat_people_cleared_check check (cleared_place >= 0)
+);
+create index chat_people_account on chat_people (account_id);
 create index chat_cursors_device on chat_cursors (device_id, queue_id);
 create index chat_cursors_out on chat_cursors (queue_id, device_id) where status = 'out';
 create index chat_cursors_rejoin on chat_cursors (queue_id) where rejoin_package is not null;

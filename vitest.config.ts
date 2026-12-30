@@ -7,5 +7,7 @@ export default defineConfig({
     exclude: ['**/node_modules/**', '**/*.db.test.ts', '**/*.checks.test.ts'],
     environment: 'node',
     restoreMocks: true,
+    // Some go through every moment at which something can fail, on machines that do more than this.
+    testTimeout: 20_000,
   },
 });

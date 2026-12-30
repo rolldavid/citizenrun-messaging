@@ -8,6 +8,7 @@ import type { HttpPostHost, PostRequest } from '../client/http-post.ts';
 import type {
   ChangeBody,
   ChatKind,
+  DeviceClass,
   DeviceListAnswer,
   DeviceRef,
   EnvelopeAnswer,
@@ -24,6 +25,7 @@ import type {
   Uuid,
 } from '../types.ts';
 import { PROTECTED_LIMITS } from '../types.ts';
+import { Gate } from './gate.ts';
 import { answerOf, kit } from './kit.ts';
 
 // The server of the client's tests, in memory, with the routes of `ProtectedRoutes`. It keeps the order
@@ -63,10 +65,23 @@ type Chat = {
   sendNumbers: Map<Uuid, number>;
   invitations: Map<Uuid, Waiting>;
   fetched: Map<Uuid, number>;
-  /** Of a request: who has not accepted yet. */
+  since: UnixSeconds;
+  /** Of a request: who has not accepted yet, and when that person declined. */
   asked: Uuid | null;
+  declinedAt: UnixSeconds | null;
+  /** How far each person has read, and has deleted. */
+  read: Map<Uuid, Uuid>;
+  cleared: Map<Uuid, number>;
 };
 type Person = { entries: string[]; version: number };
+type Pairing = {
+  account: Uuid;
+  device: Uuid;
+  offer: string;
+  answer: string | null;
+  place: number | null;
+  expiresAt: UnixSeconds;
+};
 /** One device's way to a server, as the server sees it. */
 export type SessionOfTests = {
   account: Uuid;
@@ -76,18 +91,24 @@ export type SessionOfTests = {
 };
 type Session = SessionOfTests;
 
-/** What a test does to a request: it never arrives, its answer never does, or the server says no. */
-export type Fault = 'lost' | 'unanswered' | ServerRefusal | null;
+/**
+ * What a test does to a request: it never arrives, its answer never does, nobody ever says anything, or
+ * the server says no.
+ */
+export type Fault = 'lost' | 'unanswered' | 'silent' | ServerRefusal | null;
 
 /** A server the client's tests run against: the one below in memory, or the real rules on a database. */
+/** So long a request travels, and after it the answer that is ready. */
+export type OnItsWay = (route: string, device: Uuid, isAnswer: boolean) => Promise<void>;
 export interface OfficeOfTests {
   now: UnixSeconds;
   fault: (route: string, device: Uuid) => Fault;
+  onItsWay: OnItsWay;
   /** Whether frames reach anybody. They are hints and may all be lost. */
   hasFrames: boolean;
   /** False while it works on a request. */
   readonly isAtRest: boolean;
-  host: (me: SessionOfTests) => HttpPostHost;
+  host: (me: SessionOfTests) => Omit<HttpPostHost, 'later'>;
   /** What was asked since the last time, of one account or of all. */
   asked: (of?: Uuid | null) => string[];
 }
@@ -120,14 +141,17 @@ export class Office implements OfficeOfTests {
   readonly tied = new Set<Uuid>();
   readonly chats = new Map<Uuid, Chat>();
   readonly pieces = new Map<Hash, string>();
+  readonly pairings = new Map<Uuid, Pairing>();
   readonly #asked: { account: Uuid; route: string }[] = [];
   /** Envelopes in one answer. */
   answerSize = 200;
   fault: (route: string, device: Uuid) => Fault = () => null;
   /** A server that says no to a text and does something with it all the same. */
   onRefused: (text: TextBody) => void = () => undefined;
+  onItsWay: OnItsWay = () => Promise.resolve();
   /** Whether frames reach anybody. They are hints and may all be lost. */
   hasFrames = true;
+  readonly #gate = new Gate();
   readonly #sessions = new Set<Session>();
   #version = 0;
 
@@ -135,7 +159,7 @@ export class Office implements OfficeOfTests {
     this.now = now;
   }
 
-  host(me: SessionOfTests): HttpPostHost {
+  host(me: SessionOfTests): Omit<HttpPostHost, 'later'> {
     const { account, device } = me;
     this.#sessions.add(me);
     return {
@@ -146,18 +170,23 @@ export class Office implements OfficeOfTests {
         const { route, id } = routeOf(sent);
         this.#asked.push({ account, route });
         const fault = this.fault(route, device());
-        await Promise.resolve();
+        await this.onItsWay(route, device(), false);
         if (fault === 'lost') throw new Error('no answer');
+        if (fault === 'silent') return new Promise<never>(() => undefined);
         if (fault instanceof ServerRefusal) {
           if (route.endsWith('/texts')) this.onRefused(sent.body as TextBody);
           throw fault;
         }
         const handler = this.#handlers[route] as
           ((me: Session, input: object) => unknown) | undefined;
-        if (handler === undefined) return refuse(404, 'no_route');
+        this.#gate.take(account, route, sent, this.now);
+        this.#endRequests();
+        if (handler === undefined) return refuse(404, 'not_found');
         const answer: unknown = handler(me, { id, query: sent.query, body: sent.body });
         if (fault === 'unanswered') throw new Error('no answer');
-        return JSON.parse(JSON.stringify(answer)) as unknown;
+        const said = this.#gate.say(route, answer);
+        await this.onItsWay(route, device(), true);
+        return said;
       },
       block: (person, isBlocked) => {
         if (isBlocked) this.blocks.add(`${account} ${person}`);
@@ -190,6 +219,19 @@ export class Office implements OfficeOfTests {
       else if (deviceClass !== 'recovery') devices.push(device);
     }
     return devices;
+  }
+
+  #classOf(account: Uuid, device: Uuid): DeviceClass {
+    const entries = this.#viewsOf(account).filter(({ view }) => view.device === device);
+    return (entries.at(-1)?.view.deviceClass ?? 'web') as DeviceClass;
+  }
+  #hasRecoveryKey(account: Uuid): boolean {
+    let has = false;
+    for (const { view } of this.#viewsOf(account)) {
+      if (view.action === 'recovery_add') has = true;
+      if (view.action === 'recovery_remove' || view.action === 'first') has = false;
+    }
+    return has;
   }
 
   /** Forgets everything up to a place, as after a long time. */
@@ -249,7 +291,8 @@ export class Office implements OfficeOfTests {
     const place = this.#headOf(chat) + 1;
     chat.envelopes.push({ ...one, place, at: this.now });
     if (!this.hasFrames) return place;
-    for (const { device, onFrame } of this.#sessions) {
+    for (const { account, device, onFrame } of this.#sessions) {
+      if (this.#hasDeclined(chat, account)) continue;
       if (chat.members.some((member) => member.device === device())) {
         onFrame({ type: 'chat_queue', chat: chat.chat, head: place });
       }
@@ -297,10 +340,60 @@ export class Office implements OfficeOfTests {
     const { period, epoch, message, envelope: bytes, removeHash } = text;
     return this.#store(chat, { kind: 'text', period, epoch, message, bytes, removeHash });
   }
-  #check(chat: Chat, me: Session, body: TextBody | ChangeBody): void {
+  #change(chat: Chat, me: Session, body: ChangeBody): number {
+    this.#hasTree(body.invitation);
+    const gone = new Set(body.removed.map(({ device }) => device));
+    chat.members = [
+      ...chat.members.filter(({ device }) => !gone.has(device)),
+      ...(body.invitation?.devices ?? []).map(({ account, device }) => ({ account, device })),
+    ];
+    chat.sendNumbers.set(me.device(), body.sendNumber);
+    chat.epoch = body.epoch + 1;
+    const { period, epoch, change: bytes } = body;
+    const envelope = { kind: 'change', period, epoch, message: null, bytes } as const;
+    const place = this.#store(chat, { ...envelope, removeHash: null });
+    this.#invite(chat, body.invitation, place);
+    return place;
+  }
+  /** Those that are over are as if they had never been. */
+  #pairing(me: Session, id: Uuid): Pairing {
+    const found = this.pairings.get(id);
+    return found?.account === me.account && found.expiresAt > this.now
+      ? found
+      : refuse(404, 'not_found');
+  }
+  #mustBeActive(me: Session): void {
     const isActive = this.devicesOf(me.account).includes(me.device()) && this.tied.has(me.device());
     if (!isActive) refuse(403, 'device_not_active');
-    if (chat.asked === me.account) refuse(403, 'request_not_accepted');
+  }
+  /** Whoever declined a request hears nothing of it any more. */
+  #hasDeclined({ asked, declinedAt }: Pick<Chat, 'asked' | 'declinedAt'>, who: Uuid): boolean {
+    return declinedAt !== null && asked === who;
+  }
+  /** A request without a yes ends, whether it was declined or not. Then its author may ask again. */
+  #endRequests(): void {
+    for (const { chat, kind, asked, since } of [...this.chats.values()]) {
+      const isOld = this.now - since > PROTECTED_LIMITS.requestLastsSeconds;
+      if (kind === 'dm' && asked !== null && isOld) this.chats.delete(chat);
+    }
+  }
+  #isInOneChat(one: Uuid, two: Uuid): boolean {
+    return [...this.chats.values()].some(({ people }) => people.has(one) && people.has(two));
+  }
+  /** Whether somebody may ask for what the devices of a person left. */
+  #mayBeAdded(me: Session, chat: Uuid | null, person: Uuid): boolean {
+    if (chat !== null) return this.#mine(me, chat).people.has(person);
+    return person === me.account || !this.#isBlocked(person, me.account);
+  }
+  #check(chat: Chat, me: Session, body: TextBody | ChangeBody): void {
+    this.#mustBeActive(me);
+    // Whoever asked is answered as before: nothing tells them that it was declined.
+    if (chat.declinedAt !== null && chat.asked === me.account) refuse(404, 'not_found');
+    if (chat.kind === 'dm') {
+      const [other] = [...chat.people.keys()].filter((one) => one !== me.account);
+      if (other !== undefined && this.#isBlocked(other, me.account)) refuse(404, 'not_found');
+    }
+    if (chat.asked === me.account) refuse(409, 'request_not_accepted');
     if (!chat.members.some(({ device }) => device === me.device())) refuse(404, 'not_found');
     if (body.period !== chat.period) refuse(409, 'period_over');
     if (body.epoch !== chat.epoch) refuse(409, 'epoch_over');
@@ -309,13 +402,26 @@ export class Office implements OfficeOfTests {
   }
   /** An id is made at the time it is sent, so that one is never taken twice. */
   #checkId(message: Uuid): void {
-    const [, high, low] = /^(\w{8})-(\w{4})-7/.exec(message) ?? refuse(400, 'validation_failed');
+    const [, high, low] = /^(\w{8})-(\w{4})-7/.exec(message) ?? refuse(400, 'invalid_request');
     const age = this.now - parseInt(`${high ?? ''}${low ?? ''}`, 16) / 1_000;
     if (age > MESSAGE_ID_MAX_AGE_HOURS * 3_600 || age < -MESSAGE_ID_MAX_FUTURE_MINUTES * 60) {
-      refuse(409, 'id_out_of_window');
+      refuse(422, 'id_out_of_window');
     }
   }
+  #tell(person: Uuid, frame: ProtectedFrame): void {
+    if (!this.hasFrames) return;
+    for (const { account, onFrame } of this.#sessions) if (account === person) onFrame(frame);
+  }
+  #isBlocked(one: Uuid, two: Uuid): boolean {
+    return this.blocks.has(`${one} ${two}`) || this.blocks.has(`${two} ${one}`);
+  }
   #queue(chat: Chat, me: Session): QueueAnswer {
+    const person =
+      chat.kind === 'dm'
+        ? ([...chat.people.keys()].find((one) => one !== me.account) ?? null)
+        : null;
+    const isOpen = person !== null && chat.asked === null && !this.#isBlocked(person, me.account);
+    const cleared = chat.cleared.get(me.account) ?? 0;
     return {
       chat: chat.chat,
       kind: chat.kind,
@@ -328,17 +434,35 @@ export class Office implements OfficeOfTests {
       fetched: chat.fetched.get(me.device()) ?? 0,
       invitedAt: chat.invitations.get(me.device())?.place ?? null,
       isRequest: chat.asked === me.account,
+      person,
+      read: chat.read.get(me.account) ?? null,
+      otherRead: isOpen ? (chat.read.get(person) ?? null) : null,
+      cleared,
+      isCleared:
+        cleared > 0 &&
+        !chat.envelopes.some(({ kind, place }) => kind === 'text' && place > cleared),
       lists: this.#versionOf(chat),
       rejoins: [],
     };
   }
 
+  /** The real check says no to an entry from more than a day ahead. */
+  #mustBeOfNow(account: Uuid, entry: string): void {
+    const before = this.people.get(account)?.entries ?? [];
+    const view = kit()
+      .read(account, [...before, entry].map(bytesOf))
+      .at(-1);
+    if ((view?.time ?? 0) > this.now + 86_400) refuse(409, 'list_ahead');
+  }
+
   readonly #handlers: Handlers = {
     'GET /chat-devices': (me) => ({
+      ...(this.people.has(me.account) ? {} : refuse(404, 'not_found')),
       ...this.#lists(me.account, 0, null),
+      hasRecoveryKey: this.#hasRecoveryKey(me.account),
       devices: this.devicesOf(me.account).map((device) => ({
         device,
-        deviceClass: 'ios',
+        deviceClass: this.#classOf(me.account, device),
         lastSeenOn: null,
         isThis: device === me.device() && this.tied.has(device),
       })),
@@ -347,11 +471,60 @@ export class Office implements OfficeOfTests {
     'POST /chat-devices/entries': (me, { body }) => {
       const person = this.people.get(me.account) ?? { entries: [], version: 0 };
       if (person.entries.length !== body.expected) refuse(409, 'list_changed');
+      this.#mustBeOfNow(me.account, body.entry);
       this.#version += 1;
       const entries = [...person.entries, body.entry];
       this.people.set(me.account, { ...person, entries, version: this.#version });
       this.tied.add(me.device());
+      this.#tell(me.account, { type: 'chat_devices' });
       return { number: entries.length };
+    },
+    'POST /chat-devices/reset': (me, { body }) => {
+      const person = this.people.get(me.account) ?? refuse(404, 'not_found');
+      this.#mustBeOfNow(me.account, body.entry);
+      for (const device of this.devicesOf(me.account)) this.tied.delete(device);
+      this.#version += 1;
+      const entries = [...person.entries, body.entry];
+      this.people.set(me.account, { ...person, entries, version: this.#version });
+      for (const { people } of this.chats.values()) {
+        if (people.has(me.account)) people.set(me.account, this.#version);
+      }
+      // The device the new list names. The real core has made another one for it, and says so afterwards.
+      for (const device of this.devicesOf(me.account)) this.tied.add(device);
+      this.#tell(me.account, { type: 'chat_devices' });
+      return null;
+    },
+    'POST /chat-devices/pairings': (me, { body }) => {
+      const expiresAt = this.now + PROTECTED_LIMITS.linkSeconds;
+      const of = { account: me.account, device: me.device(), offer: body.offer };
+      this.pairings.set(body.request, { ...of, answer: null, place: null, expiresAt });
+      this.#tell(me.account, { type: 'chat_devices' });
+      return { expiresAt: new Date(expiresAt * 1_000).toISOString() };
+    },
+    'GET /chat-devices/pairings/{id}': (me, { id }) => {
+      const { offer, answer, place } = this.#pairing(me, id);
+      const entries = answer === null ? [] : this.#lists(me.account, 0, null).entries;
+      return { offer, entries, answer, place };
+    },
+    'POST /chat-devices/pairings/{id}': (me, { id, body }) => {
+      const pairing = this.#pairing(me, id);
+      if (pairing.answer !== null) refuse(404, 'not_found');
+      const person = this.people.get(me.account) ?? { entries: [], version: 0 };
+      if (person.entries.length !== body.expected) refuse(409, 'list_changed');
+      const own = [...this.chats.values()].find(
+        ({ kind, people }) => kind === 'own' && people.has(me.account),
+      );
+      if (own === undefined) return refuse(404, 'not_found');
+      this.#check(own, me, body.ownChange);
+      const place = this.#change(own, me, body.ownChange);
+      this.#version += 1;
+      const entries = [...person.entries, body.entry];
+      this.people.set(me.account, { entries, version: this.#version });
+      this.tied.add(pairing.device);
+      const expiresAt = this.now + PROTECTED_LIMITS.linkSeconds;
+      this.pairings.set(id, { ...pairing, answer: body.answer, place, expiresAt });
+      this.#tell(me.account, { type: 'chat_devices' });
+      return { place };
     },
     'POST /chat-devices/proofs': (me) => {
       const value = toBase64Url(Uint8Array.from({ length: 32 }, (_, at) => at));
@@ -363,39 +536,52 @@ export class Office implements OfficeOfTests {
       return null;
     },
     'POST /chat-devices/packages': (me, { body }) => {
+      this.#mustBeActive(me);
       this.packages.set(me.device(), [
         ...body.packages,
         ...(this.packages.get(me.device()) ?? []).filter(({ lastResort }) => !lastResort),
       ]);
       return { left: body.packages.length };
     },
-    'POST /chat-identities': (_me, { body }) => ({
+    'POST /chat-identities': (me, { body }) => ({
       lists: body.people
         .filter(({ account }) => this.people.has(account))
+        .filter(
+          ({ account }) =>
+            !this.#isBlocked(account, me.account) || this.#isInOneChat(account, me.account),
+        )
         .map(({ account, known, identity }) => this.#lists(account, known, identity)),
     }),
-    'POST /chat-packages': (_me, { body }) => ({
-      packages: body.devices.flatMap(({ account, device }) => {
+    'POST /chat-packages': (me, { body }) => {
+      this.#mustBeActive(me);
+      if (!body.devices.every(({ account }) => this.#mayBeAdded(me, body.chat, account))) {
+        return refuse(404, 'not_found');
+      }
+      const packages = body.devices.flatMap(({ account, device }) => {
         const left = this.packages.get(device) ?? [];
         const taken = left.find(({ lastResort }) => !lastResort) ?? left[0];
         if (taken === undefined) return [];
         if (!taken.lastResort) left.splice(left.indexOf(taken), 1);
         return [{ account, device, package: taken.package }];
-      }),
-    }),
-    'POST /chat-trees': (_me, { body }) => {
-      this.#keepPieces(body.pieces);
-      return null;
+      });
+      return { packages };
     },
     'POST /protected-chats': (me, { body }) => {
+      this.#mustBeActive(me);
       const { chat: id, kind, person, room, start } = body;
+      if (person !== null && this.#isBlocked(person, me.account)) refuse(404, 'not_found');
       const known =
         this.chats.get(id) ??
         [...this.chats.values()].find(
           ({ kind: one, people }) =>
             one === 'dm' && kind === 'dm' && people.has(me.account) && people.has(person ?? ''),
         );
-      if (known !== undefined) return this.#queue(known, me);
+      if (known?.declinedAt != null && known.chat !== id && known.asked === me.account) {
+        this.chats.delete(known.chat);
+      } else if (known !== undefined) {
+        if (known.chat !== id && known.asked === me.account) refuse(409, 'request_not_accepted');
+        return this.#queue(known, me);
+      }
       if (start.text !== null) this.#checkId(start.text.message);
       this.#version += 1;
       const people = person === null ? [me.account] : [me.account, person];
@@ -413,7 +599,11 @@ export class Office implements OfficeOfTests {
         sendNumbers: new Map(),
         invitations: new Map(),
         fetched: new Map(),
+        since: this.now,
         asked: person,
+        declinedAt: null,
+        read: new Map(),
+        cleared: new Map(),
       };
       this.#hasTree(start.invitation);
       this.chats.set(id, chat);
@@ -422,7 +612,13 @@ export class Office implements OfficeOfTests {
     },
     'GET /chat-queues': (me) => ({
       queues: [...this.chats.values()]
-        .filter(({ people }) => people.has(me.account))
+        .filter(
+          ({ people, asked, declinedAt }) =>
+            people.has(me.account) &&
+            !this.#hasDeclined({ asked, declinedAt }, me.account) &&
+            // A chat with somebody blocked is hidden from both, and comes back afterwards.
+            ![...people.keys()].some((one) => this.#isBlocked(one, me.account)),
+        )
         .map((chat) => this.#queue(chat, me)),
       nextCursor: null,
     }),
@@ -435,6 +631,7 @@ export class Office implements OfficeOfTests {
         people: [...chat.people.keys()].map((account) => ({
           account,
           role: 'member',
+          identity: this.#lists(account, 0, null).identity || null,
           listNumber: this.people.get(account)?.entries.length ?? null,
           devices: chat.members.filter((one) => one.account === account).map((one) => one.device),
           absent: this.devicesOf(account).filter((device) => !this.packages.has(device)),
@@ -443,12 +640,11 @@ export class Office implements OfficeOfTests {
       };
     },
     'POST /chat-queues/envelopes': (me, { body }) => {
-      if (body.queues.length > PROTECTED_LIMITS.queuesPerRequest) refuse(400, 'validation_failed');
       let left = this.answerSize;
       let more = false;
       const queues = body.queues.flatMap(({ chat: id, after }) => {
         const chat = this.chats.get(id);
-        if (!chat?.people.has(me.account)) return [];
+        if (!chat?.people.has(me.account) || this.#hasDeclined(chat, me.account)) return [];
         const envelopes: EnvelopeAnswer[] = [];
         for (const one of chat.envelopes) {
           if (one.place <= after) continue;
@@ -457,7 +653,9 @@ export class Office implements OfficeOfTests {
             break;
           }
           left -= 1;
-          const { place, period, epoch, kind, message, bytes, at } = one;
+          const { place, period, epoch, kind, at } = one;
+          const isGone = kind === 'text' && place <= (chat.cleared.get(me.account) ?? 0);
+          const [message, bytes] = isGone ? [null, null] : [one.message, one.bytes];
           const createdAt = new Date(at * 1_000).toISOString();
           envelopes.push({ place, period, epoch, kind, message, bytes, createdAt });
         }
@@ -478,21 +676,10 @@ export class Office implements OfficeOfTests {
     'POST /chat-queues/{id}/changes': (me, { id, body }) => {
       const chat = this.#mine(me, id);
       this.#check(chat, me, body);
-      this.#hasTree(body.invitation);
-      const gone = new Set(body.removed.map(({ device }) => device));
-      chat.members = [
-        ...chat.members.filter(({ device }) => !gone.has(device)),
-        ...(body.invitation?.devices ?? []).map(({ account, device }) => ({ account, device })),
-      ];
-      chat.sendNumbers.set(me.device(), body.sendNumber);
-      chat.epoch = body.epoch + 1;
-      const { period, epoch, change: bytes } = body;
-      const envelope = { kind: 'change', period, epoch, message: null, bytes } as const;
-      const place = this.#store(chat, { ...envelope, removeHash: null });
-      this.#invite(chat, body.invitation, place);
-      return { place };
+      return { place: this.#change(chat, me, body) };
     },
     'POST /chat-queues/{id}/periods': (me, { id, body }) => {
+      this.#mustBeActive(me);
       const chat = this.#mine(me, id);
       if (body.period !== chat.period + 1 || body.previousPlace !== this.#headOf(chat)) {
         refuse(409, 'period_over');
@@ -517,10 +704,31 @@ export class Office implements OfficeOfTests {
       return null;
     },
     'POST /chat-queues/fetched': (me, { body }) => {
-      if (body.queues.length > PROTECTED_LIMITS.queuesPerRequest) refuse(400, 'validation_failed');
       for (const { chat, place } of body.queues) {
         this.#mine(me, chat).fetched.set(me.device(), place);
       }
+      return null;
+    },
+    'POST /chat-queues/{id}/read': (me, { id, body }) => {
+      const chat = this.#mine(me, id);
+      const [other] = [...chat.people.keys()].filter((one) => one !== me.account);
+      if (chat.kind !== 'dm' || other === undefined) return refuse(404, 'not_found');
+      if (this.#isBlocked(other, me.account)) return refuse(404, 'not_found');
+      const { message } = body;
+      if (chat.asked !== null || message <= (chat.read.get(me.account) ?? '')) return null;
+      chat.read.set(me.account, message);
+      this.#tell(me.account, { type: 'chat_read', chat: id, message, isOwn: true });
+      this.#tell(other, { type: 'chat_read', chat: id, message, isOwn: false });
+      return null;
+    },
+    'POST /chat-queues/{id}/cleared': (me, { id, body }) => {
+      const chat = this.#mine(me, id);
+      if (chat.kind !== 'dm') return refuse(404, 'not_found');
+      const place = Math.min(body.place, this.#headOf(chat));
+      if (place <= (chat.cleared.get(me.account) ?? 0)) return null;
+      chat.cleared.set(me.account, place);
+      if (chat.asked === me.account) chat.declinedAt = this.now;
+      this.#tell(me.account, { type: 'chat_cleared', chat: id, place });
       return null;
     },
     'POST /chat-queues/{id}/removals': (me, { id, body }) => {
@@ -530,7 +738,9 @@ export class Office implements OfficeOfTests {
       found.bytes = null;
       return null;
     },
-    'POST /protected-reports': (_me, { body }) => {
+    'POST /protected-reports': (me, { body }) => {
+      if (body.person === me.account) refuse(422, 'cannot_report_self');
+      if (!this.#isInOneChat(me.account, body.person)) refuse(404, 'not_found');
       this.reports.set(body.id, body.person);
       return { received: true };
     },

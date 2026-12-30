@@ -4,7 +4,8 @@ import { httpPost } from '../client/http-post.ts';
 import type { Line } from '../client/rows.ts';
 import { memoryStore } from '../client/store-memory.ts';
 import type { DeviceStore } from '../client/store.ts';
-import type { OpenCore, ProtectedContent, Uuid } from '../types.ts';
+import { ProtectedError } from '../types.ts';
+import type { OpenCore, ProtectedContent, ProtectedCore, Uuid } from '../types.ts';
 import { kit } from './kit.ts';
 import { Office, messageIdAt } from './office.ts';
 import type { OfficeOfTests } from './office.ts';
@@ -13,6 +14,47 @@ import type { OfficeOfTests } from './office.ts';
 // system ends an application, and opened again from what it had stored by then.
 
 export const say = (body: string): ProtectedContent => ({ t: 'text', body, files: [] });
+
+/**
+ * A server that lies: every answer goes through `change` before a device sees it. The answers are plain
+ * data of any route, so a test names the route it means.
+ */
+export function lyingServer(
+  world: World,
+  change: (account: Uuid, route: string, answer: never) => unknown,
+): void {
+  const { office } = world;
+  const host = office.host.bind(office);
+  office.host = (session) => {
+    const own = host(session);
+    return {
+      ...own,
+      request: async (request) => {
+        const answer = await own.request(request);
+        return change(session.account, `${request.method} ${request.path}`, answer as never);
+      },
+    };
+  };
+}
+
+/** A core that fails within when `breaks` says so, and answers nothing more after it. */
+function breakable(core: ProtectedCore, breaks: () => boolean): ProtectedCore {
+  const state = { isBroken: false };
+  const guarded = (group: object): object =>
+    new Proxy(group, {
+      get: (_group, name): unknown => {
+        const part: unknown = Reflect.get(group, name);
+        if (typeof part === 'object' && part !== null && name !== 'device') return guarded(part);
+        if (typeof part !== 'function' || name === 'close') return part;
+        return (...input: unknown[]): unknown => {
+          state.isBroken ||= breaks();
+          if (state.isBroken) return Promise.reject(new ProtectedError('internal'));
+          return Reflect.apply(part, group, input) as unknown;
+        };
+      },
+    });
+  return guarded(core) as ProtectedCore;
+}
 
 /** Everything that was begun has ended, but for timers. */
 export const settled = (): Promise<unknown> =>
@@ -82,8 +124,9 @@ export class WorldAt<O extends OfficeOfTests> {
   }
 
   /** A device that is open and has done its first round. */
-  async device(name: string): Promise<Device> {
-    const device = new Device(this, this.account(name));
+  async device(name: string, called?: string, prepare?: (device: Device) => void): Promise<Device> {
+    const device = new Device(this, this.account(name), called);
+    prepare?.(device);
     this.devices.push(device);
     await device.open();
     await device.engine.sync();
@@ -99,22 +142,36 @@ export class World extends WorldAt<Office> {
   }
 }
 
+/** Far more than any round of these tests takes. */
+const IN_A_ROW_MAX = 50_000;
+
 export class Device {
   readonly world: WorldAt<OfficeOfTests>;
   /** Of the sign-in. Another one after the person has signed in again. */
   session: Uuid;
   readonly account: Uuid;
+  /** What the person's other devices call it. */
+  readonly name: string;
   /** What is on the disk. */
   disk: DeviceStore = memoryStore();
   readonly news: EngineNews[] = [];
   /** The moments at which an application can end: before and after every write and request. */
   moments = 0;
   diesAt = Infinity;
+  /** Seconds by which this device's clock is wrong. */
+  clockOff = 0;
+  /** Asked before each call of the core: true breaks it. */
+  coreBreaks = (): boolean => false;
+  /** How often a core was opened. */
+  cores = 0;
   #life = { isOver: false };
+  /** What was read and written since the system had its last turn. */
+  #inARow = 0;
   #engine: Engine | null = null;
 
-  constructor(world: WorldAt<OfficeOfTests>, account: Uuid) {
+  constructor(world: WorldAt<OfficeOfTests>, account: Uuid, name = 'iPhone') {
     this.world = world;
+    this.name = name;
     this.session = world.newId();
     this.account = account;
   }
@@ -128,6 +185,22 @@ export class Device {
   }
   get isOver(): boolean {
     return this.#life.isOver;
+  }
+
+  /**
+   * A device that goes on and on without waiting for anything would hold up the whole run, and no limit of
+   * time could end it. It is ended here, and the test it happens in fails by its name.
+   */
+  #turn(): void {
+    if (this.#inARow === 0) {
+      setTimeout(() => {
+        this.#inARow = 0;
+      }, 0);
+    }
+    this.#inARow += 1;
+    if (this.#inARow < IN_A_ROW_MAX || this.isOver) return;
+    this.world.unforeseen.push(new Error('This device goes in circles.'));
+    this.kill();
   }
 
   /** The system ends the application: nothing that is under way comes back to it. */
@@ -155,11 +228,21 @@ export class Device {
       return moment() ? never() : answer;
     };
     const { world, account, disk } = this;
+    const later = (seconds: number, work: () => void): (() => void) =>
+      world.later(seconds, () => {
+        if (!life.isOver) work();
+      });
     const store: DeviceStore = {
       lasts: true,
       isSealed: false,
-      get: (table, key) => (life.isOver ? never() : disk.get(table, key)),
-      list: (table, group, part) => (life.isOver ? never() : disk.list(table, group, part)),
+      get: (table, key) => {
+        this.#turn();
+        return life.isOver ? never() : disk.get(table, key);
+      },
+      list: (table, group, part) => {
+        this.#turn();
+        return life.isOver ? never() : disk.list(table, group, part);
+      },
       write: (changes) => mortal(() => disk.write(changes)),
       erase: async () => {
         await disk.erase();
@@ -172,30 +255,35 @@ export class Device {
       session: this.session,
       device: () => this.#engine?.core.device.device ?? '',
       onFrame: (frame) => {
-        if (!life.isOver && frame.type === 'chat_queue') {
-          this.#engine?.heard(frame.chat, frame.head);
+        const engine = life.isOver ? null : this.#engine;
+        if (engine === null) return;
+        if (frame.type === 'chat_queue') engine.heard(frame.chat, frame.head);
+        if (frame.type === 'chat_devices') void engine.heardDevices();
+        if (frame.type === 'chat_read') {
+          void engine.heardRead(frame.chat, frame.message, frame.isOwn);
         }
       },
     });
     const engine = await Engine.open(
       {
-        openCore: world.openCore,
+        openCore: async (input) => {
+          this.cores += 1;
+          return breakable(await world.openCore(input), () => this.coreBreaks());
+        },
         store,
         openPost: (device) =>
           httpPost(
-            { ...office, request: (request) => mortal(() => office.request(request)) },
+            { ...office, later, request: (request) => mortal(() => office.request(request)) },
             device,
           ),
-        now: () => world.office.now,
-        later: (seconds, work) =>
-          world.later(seconds, () => {
-            if (!life.isOver) work();
-          }),
+        now: () => world.office.now + this.clockOff,
+        later,
         newId: () => world.newId(),
         newMessageId: () => world.newMessage(),
         onUnforeseen: (error) => world.unforeseen.push(error),
+        deviceName: this.name,
       },
-      { account, deviceClass: 'ios', keep: 'trusted', onNews: (news) => this.news.push(news) },
+      { account, deviceClass: 'ios', onNews: (news) => this.news.push(news) },
     );
     this.#engine = engine;
     return engine;
@@ -210,7 +298,8 @@ export class Device {
   }
 
   async lines(chat: Uuid): Promise<Line[]> {
-    return (await this.engine.kept.lines(chat)).map(({ line }) => line);
+    const { kept } = this.engine;
+    return (await kept.lines(kept.chatOf(chat))).map(({ line }) => line);
   }
   /** What a person reads: the words, by whom they are, and what the lines between them say. */
   async reads(chat: Uuid): Promise<string[]> {
@@ -230,7 +319,7 @@ export class Device {
     return message;
   }
   chat(chat: Uuid) {
-    const row = this.engine.kept.chats.get(chat);
+    const row = this.engine.kept.chats.get(this.engine.kept.chatOf(chat));
     if (row === undefined) throw new Error('This device does not know the chat.');
     return row;
   }

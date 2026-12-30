@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import type { Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
 import { idArray } from '../store/sql.ts';
+import type { ProtectedHost } from './host.ts';
 import { peopleOf } from './queues.ts';
 
 // Whom to wake, and who may see what. A job that wakes names a person and never a chat, so that a table
@@ -37,7 +38,8 @@ export async function peopleToWake(
  */
 export async function sessionsToWake(db: Db | Tx, accountId: string): Promise<Uuid[]> {
   const a = sql`${accountId}::uuid`;
-  // index: chat_devices_account, chat_cursors_device, chat_queues_pkey, chat_envelopes_pkey
+  // index: chat_devices_account, chat_cursors_device, chat_queues_pkey, chat_envelopes_pkey,
+  // chat_people_pkey
   const rows = await db.execute<{ id: string }>(
     sql`select d.session_id as id from chat_devices d
         where d.account_id = ${a} and d.status = 'active' and d.session_id is not null
@@ -49,7 +51,9 @@ export async function sessionsToWake(db: Db | Tx, accountId: string): Promise<Uu
               and exists (select 1 from ${peopleOf(sql`q`)} p where p.account_id = ${a})
               and not ${mutedBy(a)}
               and exists (select 1 from chat_envelopes e
-                          where e.queue_id = q.id and e.place > k.fetched_place
+                          where e.queue_id = q.id and e.place > greatest(k.fetched_place,
+                                  (select mine.cleared_place from chat_people mine
+                                   where mine.queue_id = q.id and mine.account_id = ${a}))
                             and e.kind = 'text' and e.bytes is not null
                             and not e.place <@ k.skipped))
         order by d.created_at, d.id`,
@@ -58,21 +62,29 @@ export async function sessionsToWake(db: Db | Tx, accountId: string): Promise<Uu
   return rows.map(({ id }) => id);
 }
 
-/** Of these accounts those who are in a chat with this one now. */
+/**
+ * Of these accounts those who are in a chat with this one now. A chat of two with a block between them
+ * does not count; in a group everybody needs the lists of all.
+ */
 export async function peopleShared(
   db: Db | Tx,
-  input: { accountId: string; people: readonly string[] },
+  input: {
+    accountId: string;
+    people: readonly string[];
+    sees: ProtectedHost['store']['visibleTo'];
+  },
 ): Promise<Set<Uuid>> {
-  const a = sql`${input.accountId}::uuid`;
+  const { accountId, sees } = input;
+  const a = sql`${accountId}::uuid`;
   // index: chat_queues_account, conversations_user_a, conversations_user_b, chat_queues_conversation,
   // room_members_user, chat_queues_room
   const rows = await db.execute<{ id: string }>(
     sql`with chats as (
           select q.* from conversations c join chat_queues q on q.conversation_id = c.id
-          where c.user_a = ${a}
+          where c.user_a = ${a} and ${sees(accountId, sql`c.user_b`)}
           union all
           select q.* from conversations c join chat_queues q on q.conversation_id = c.id
-          where c.user_b = ${a}
+          where c.user_b = ${a} and ${sees(accountId, sql`c.user_a`)}
           union all
           select q.* from room_members m join chat_queues q on q.room_id = m.room_id
           where m.user_id = ${a} and m.status = 'active')

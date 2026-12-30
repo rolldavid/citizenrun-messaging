@@ -1,7 +1,6 @@
 import { ProtectedError } from '../types.ts';
 import type {
   ChatBrief,
-  ChatKind,
   Opened,
   OpenedChange,
   OpenedText,
@@ -9,47 +8,21 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
-import { readContent } from './content.ts';
+import { isShown, readContent } from './content.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
 import { putErrand } from './errands.ts';
 import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
-import type { ChatRow, NoteRow, TextRow } from './rows.ts';
+import { CHANGE_IS_IN, isAsked, keyOfMissing, keyOfNote } from './rows.ts';
+import type { ChatRow, Line, NoteRow, TextRow } from './rows.ts';
 
 // What came is opened in the order of its places, and stored with the state of the keys in one
 // transaction. A place is passed once and for all: either its text is stored, or a line says what is
 // missing there.
 
-export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
-  return {
-    chat,
-    kind,
-    conversation: null,
-    room: null,
-    people: [],
-    isRequest: false,
-    isNew: false,
-    status: null,
-    outside: null,
-    reported: 0,
-    takenAt: null,
-    pending: null,
-    trouble: null,
-    lists: 0,
-    newestLists: 0,
-    wantsRenewal: false,
-    wantsChange: false,
-    passed: 0,
-    heardSince: [],
-    name: null,
-    last: null,
-    hasOutgoing: false,
-    unread: 0,
-    readPlace: 0,
-  };
-}
+const keyOfDropped = (message: Uuid): string => `dropped/${message}`;
 
 /** Why reading stands still before a place. */
 export type Halt =
@@ -96,6 +69,11 @@ export class Reader {
 
   /** One place, within a move. */
   async place(move: Move, chat: Uuid, item: Arrived): Promise<Halt | null> {
+    const halt = await this.#onePlace(move, chat, item);
+    await this.clearDue(move, chat);
+    return halt;
+  }
+  async #onePlace(move: Move, chat: Uuid, item: Arrived): Promise<Halt | null> {
     const row = move.chat(chat);
     if (row?.status == null || item.place <= row.status.place) return null;
     const { place, at } = item;
@@ -108,6 +86,7 @@ export class Reader {
         at,
         texts: null,
         since: row.last?.time ?? null,
+        message: null,
       });
       return null;
     }
@@ -122,20 +101,25 @@ export class Reader {
         at,
         texts: null,
         since: row.last?.time ?? null,
+        message: null,
       });
     }
     if (item.type === 'gone') {
-      await this.#skip(move, row, place, false);
+      await this.#skip(move, row, place, item.kind === 'change');
+      await this.#gone(move, chat, item);
       return null;
     }
     if (item.period > row.status.period) return { step: 'join', place, period: item.period };
-    if (item.type === 'start') {
+    const isBefore = item.period < row.status.period;
+    if (item.type === 'start' || isBefore || row.status.state === 'broken') {
       await this.#skip(move, row, place, false);
-      return null;
-    }
-    if (item.period < row.status.period || row.status.state === 'broken') {
-      await this.#skip(move, row, place, false);
-      if (item.kind === 'text') this.#note(move, { type: 'unreadable', chat, place, at });
+      if (item.type === 'envelope' && item.kind === 'text') {
+        this.#note(move, { type: 'unreadable', chat, place, at });
+      } else if (item.type === 'start' || isBefore) {
+        // An honest server hands out nothing of this kind here. A text may have stood there.
+        const since = row.last?.time ?? null;
+        this.#note(move, { type: 'missing', chat, place, at, texts: 1, since, message: null });
+      }
       return null;
     }
     let opened: Opened;
@@ -181,10 +165,46 @@ export class Reader {
     move.changeChat(row.chat, { status, passed, heardSince: [] });
   }
 
+  /**
+   * That a text was taken away is for its author to say, not for the server. Until that word comes a line
+   * says that something is missing.
+   */
+  async #gone(
+    move: Move,
+    chat: Uuid,
+    { place, at, message }: Extract<Arrived, { type: 'gone' }>,
+  ): Promise<void> {
+    const since = move.chat(chat)?.last?.time ?? null;
+    const lines = await move.lines(chat, { after: place - 0.1, before: place + 0.1 });
+    // An own text whose place the server's answer has told already.
+    const isOwn = ({ line }: { line: Line }): boolean =>
+      line.type === 'text' && line.place === place && line.message === message;
+    if (lines.some(isOwn)) return;
+    let named = message;
+    if (message !== null) {
+      if ((await move.get('notes', keyOfDropped(message))) !== null) {
+        this.forgetDropped(move, message);
+        return;
+      }
+      // The word about one text explains one place. The server may name the same id for two.
+      const isTaken =
+        (await move.get('texts', message)) !== null ||
+        (await move.get('texts', keyOfMissing(chat, message))) !== null;
+      if (isTaken) named = null;
+    }
+    this.#note(move, { type: 'missing', chat, place, at, texts: 1, since, message: named });
+  }
+
+  /**
+   * Lines that warn: something is missing, cannot be read, or goes by other keys. Nothing a server can
+   * cause ever takes one away. Only its author's own word explains a text that is missing, and only the
+   * person's own "Delete conversation" removes the rest.
+   */
   #note(move: Move, note: NoteRow): void {
+    if (note.place <= (move.chat(note.chat)?.cleared ?? 0)) return;
     // What is missing stands above the text that tells of it. No two lines have the same order.
     const order = note.type === 'missing' ? note.place - 0.5 : note.place;
-    move.put('texts', `${note.chat}/${note.place}/${note.type}`, note.chat, order, note);
+    move.put('texts', keyOfNote(note), note.chat, order, note);
   }
 
   async #take(move: Move, chat: Uuid, at: UnixSeconds, { item }: Opened): Promise<void> {
@@ -203,6 +223,10 @@ export class Reader {
           wantsRenewal: true,
           ...(isOver ? { passed: 0, heardSince: [] } : {}),
           ...(!isOver && isFirst ? { heardSince: [...heard, device] } : {}),
+          // Its author goes by a newer list than this device knows. It is asked for.
+          ...(item.newerLists && row !== null
+            ? { newestLists: Math.max(row.newestLists, row.lists + 1), wantsChange: true }
+            : {}),
         });
         if (missing > 0) {
           this.#note(move, {
@@ -212,8 +236,10 @@ export class Reader {
             at,
             texts: missing,
             since: row?.last?.time ?? null,
+            message: null,
           });
         }
+        await this.#compareOrder(move, chat, item);
         if (row?.kind === 'own') await this.#ownNote(move, item);
         else await this.#text(move, chat, at, item);
         return;
@@ -247,7 +273,7 @@ export class Reader {
       .map(({ account }) => account)
       .filter((account) => row.people.includes(account));
     const people = [...row.people.filter((account) => !left.includes(account)), ...came];
-    move.changeChat(chat, { people, ...(isOwn ? { pending: null, wantsRenewal: false } : {}) });
+    move.changeChat(chat, { people, ...(isOwn ? { ...CHANGE_IS_IN, wantsRenewal: false } : {}) });
     if (row.kind === 'group' && came.length + left.length > 0) {
       this.#note(move, { type: 'people', chat, place, at, by: by.account, came, left });
     }
@@ -273,6 +299,7 @@ export class Reader {
       this.#note(move, { type: 'left', chat, place, at, by: from.account });
       return;
     }
+    if (place <= (move.chat(chat)?.cleared ?? 0)) return;
     const { key, row: known } = await move.textOf(chat, from.account, message);
     const { contentHash } = text;
     if (known?.place === place) {
@@ -288,7 +315,13 @@ export class Reader {
       }
       return;
     }
-    const isOwn = from.account === this.#core.device.account;
+    const self = this.#core.device;
+    const isOwn = from.account === self.account;
+    if (known === null && isOwn && (await move.get('notes', keyOfDropped(message))) !== null) {
+      // Its chat was deleted here while the text was on its way.
+      this.forgetDropped(move, message);
+      return;
+    }
     const row: TextRow =
       known !== null
         ? { ...known, contentHash }
@@ -308,9 +341,125 @@ export class Reader {
             contentHash,
             removeToken: null,
           };
+    const before = move.chat(chat);
     this.placed(move, row, place);
-    if (isOwn) return;
-    move.changeChat(chat, { unread: (move.chat(chat)?.unread ?? 0) + 1 });
+    const now = move.chat(chat);
+    if (isOwn || now === null) return;
+    if (now.kind === 'dm' && before?.last === null && before.newestOther === null) {
+      // Later ones are held against the lists the chat goes by. For the first there is nothing before it.
+      const { list } = await this.#core.lists.contact(from.account, this.#now());
+      const isListed = list?.devices.some(({ device }) => device === from.device) !== false;
+      const note = {
+        type: 'former_device',
+        chat,
+        place: place + 0.2,
+        at,
+        by: from.account,
+      } as const;
+      if (!isListed) this.#note(move, note);
+    }
+    // Another device of this person may have shown it already. Ids are in the order of their times.
+    const isRead = now.kind === 'dm' && now.read !== null && message <= now.read;
+    move.changeChat(chat, {
+      newestOther: { message, place },
+      ...(isRead ? { readPlace: place, unread: 0 } : { unread: now.unread + 1 }),
+    });
+  }
+
+  /**
+   * The person has read what stands up to the newest text of the other one. The server hears of it, but for
+   * a request: whoever asks does not learn that it was looked at.
+   */
+  hasRead(move: Move, chat: Uuid, message: Uuid): void {
+    const row = move.chat(chat);
+    if (row?.kind !== 'dm' || (row.read !== null && message <= row.read)) return;
+    if (row.isRequest || row.status?.state === 'request') return;
+    if (row.people.some((one) => this.#kept.blocked.has(one))) return;
+    move.changeChat(chat, { read: message });
+    putErrand(move, { do: 'read', chat, message });
+  }
+
+  /**
+   * The server gives each device the order of the texts. A text says which one its author had read last,
+   * and where it stood there. When another one stands at that place here, or that one stands elsewhere,
+   * two people were given two orders. Texts that merely crossed say the same places. What this device
+   * does not hold, it does not judge.
+   */
+  async #compareOrder(move: Move, chat: Uuid, { authorRead, place }: OpenedText): Promise<void> {
+    const row = move.chat(chat);
+    if (authorRead === null || row === null || row.orderDiffersAt !== null) return;
+    const { place: at, message } = authorRead;
+    if (at <= row.cleared) return;
+    const near = await move.lines(chat, { after: at - 0.1, before: at + 0.1 });
+    const here = near.find(({ line }) => line.type === 'text' && line.place === at)?.line;
+    const isOther = here?.type === 'text' && here.message !== message;
+    const known = isOther ? null : ((await move.get('texts', message)) as Line | null);
+    const isElsewhere =
+      known?.type === 'text' && known.chat === chat && known.place !== null && known.place !== at;
+    if (isOther || isElsewhere || at >= place) move.changeChat(chat, { orderDiffersAt: place });
+  }
+
+  /** Nothing of a dropped text comes any more. */
+  forgetDropped(move: Move, message: Uuid): void {
+    move.put('notes', keyOfDropped(message), 'dropped', 0, null);
+  }
+
+  /**
+   * Takes away what stands in a chat up to a place, by the word of this person alone. `here`: it was
+   * asked for on this device, and what was not sent yet goes as well. The keys stay, so the next text can
+   * be read. A request is declined by it.
+   */
+  async clear(move: Move, chat: Uuid, place: number, here: boolean): Promise<void> {
+    const row = move.chat(chat);
+    if (row === null) return;
+    let unread = 0;
+    for (const { key, order, line } of await move.lines(chat)) {
+      const isText = line.type === 'text';
+      // A line that belongs to a text stands a little below it, and goes with it.
+      const stands = Math.floor(line.place ?? order);
+      if (stands <= place || (here && isText && line.place === null)) {
+        move.put('texts', key, chat, order, null);
+      } else if (isText && line.from.account !== this.#core.device.account) {
+        unread += order > row.readPlace ? 1 : 0;
+      }
+    }
+    if (here) {
+      for (const waiting of await this.#kept.outgoing(chat)) {
+        // A text that was taken back before is still taken back for everybody.
+        if (!isShown(waiting.content)) continue;
+        if (waiting.sealed === null) move.dropOutgoing(waiting.message);
+        else {
+          // It may have arrived. The server is asked before it is forgotten.
+          move.putOutgoing({ ...waiting, isDropped: true });
+          move.put('notes', keyOfDropped(waiting.message), 'dropped', 0, true);
+        }
+      }
+    }
+    const last = row.last !== null && row.last.place > place ? row.last : null;
+    const newestOther = (row.newestOther?.place ?? 0) > place ? row.newestOther : null;
+    move.changeChat(chat, {
+      cleared: Math.max(row.cleared, place),
+      orderDiffersAt: (row.orderDiffersAt ?? 0) > place ? row.orderDiffersAt : null,
+      isCleared: last === null,
+      readPlace: Math.max(row.readPlace, place),
+      last,
+      newestOther,
+      unread,
+      isOver: row.isOver || isAsked(row),
+    });
+  }
+  /**
+   * Another device of this person has deleted the chat up to a place. What this one has not read yet is
+   * read first, and deleted then: no text is kept back because of a number. A chat that is over brings
+   * nothing any more.
+   */
+  async clearDue(move: Move, chat: Uuid): Promise<void> {
+    const row = move.chat(chat);
+    if (row === null || row.clearTo === null) return;
+    const { clearTo, status, isOver } = row;
+    if (!isOver && (status === null || status.place < clearTo)) return;
+    move.changeChat(chat, { clearTo: null });
+    await this.clear(move, chat, Math.min(clearTo, status?.place ?? 0), false);
   }
 
   /** A text has its place now: it is the newest of its chat, and an own one is on its way no more. */
@@ -325,15 +474,22 @@ export class Reader {
     move.putChat({
       ...row,
       last: { message, from: from.account, time, place, content },
+      isCleared: false,
       // Whoever writes has read what stands above it.
       ...(isOwn ? { readPlace: place, unread: 0 } : {}),
     });
+    if (isOwn && row.newestOther !== null) this.hasRead(move, chat, row.newestOther.message);
   }
 
   /** Only its author takes a text away. */
   async remove(move: Move, chat: Uuid, message: Uuid, by: Uuid): Promise<void> {
     const { row: text } = await move.textOf(chat, by, message);
-    if (text === null) return;
+    if (text === null) {
+      // Taken away before this device had it: now its place is explained.
+      const key = keyOfMissing(chat, message);
+      if ((await move.get('texts', key)) !== null) move.put('texts', key, chat, 0, null);
+      return;
+    }
     if (text.removeToken !== null) {
       putErrand(move, { do: 'clear', chat, message, token: text.removeToken });
     }
@@ -366,9 +522,10 @@ export class Reader {
       people,
       isNew: false,
       outside: null,
+      notJoined: null,
       takenAt: status.place,
       trouble: null,
-      pending: null,
+      ...CHANGE_IS_IN,
       wantsRenewal: true,
     });
     this.#kept.isOpen(row.chat, true);

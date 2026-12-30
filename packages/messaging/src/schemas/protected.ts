@@ -26,11 +26,10 @@ const hash = z
   .length(HASH_HEX);
 const count = z.number().int().min(0);
 const place = z.number().int().min(1);
-const period = z
-  .number()
-  .int()
-  .min(1)
-  .max(2 ** 31 - 1);
+const MOST = PROTECTED_LIMITS.turnMax;
+const period = z.number().int().min(1).max(MOST);
+/** Of a group, as a request names it: it goes up by one, so that a table and an answer can hold the next. */
+const epoch = count.max(MOST);
 const seconds = z.number().int().min(0).max(8_640_000_000_000);
 
 const deviceRef = { account: id, device: id };
@@ -60,7 +59,7 @@ export const ProtectedChangeBodySchema = named(
   'ProtectedChangeBody',
   z.strictObject({
     period,
-    epoch: count,
+    epoch,
     change: some(PROTECTED_BYTES_MAX.change),
     invitation: InvitationBodySchema.nullable(),
     removed: z.array(DeviceRefSchema).max(PROTECTED_LIMITS.groupDevices),
@@ -75,12 +74,13 @@ export const ProtectedTextBodySchema = named(
   z.strictObject({
     message: id,
     period,
-    epoch: count,
+    epoch,
     envelope: some(PROTECTED_BYTES_MAX.text),
     sendNumber: count,
     lists: count,
     removeHash: hash,
-    files: z.array(id).max(10),
+    // Each file may have a small picture of its own.
+    files: z.array(id).max(2 * PROTECTED_LIMITS.filesPerText),
   }),
 );
 
@@ -88,7 +88,7 @@ export const ProtectedStartBodySchema = named(
   'ProtectedStartBody',
   z.strictObject({
     period,
-    epoch: count,
+    epoch,
     previousPlace: count.nullable(),
     invitation: InvitationBodySchema.nullable(),
     text: ProtectedTextBodySchema.nullable(),
@@ -131,6 +131,7 @@ export const ProtectedDevicesSchema = named(
       }),
     ),
     packagesLeft: count,
+    hasRecoveryKey: z.boolean().optional(),
   }),
 );
 
@@ -269,19 +270,31 @@ export const ProtectedQueueSchema = named(
     conversationId: id.nullable(),
     roomId: id.nullable(),
     period,
+    /** The lowest number the next period may have, after a restore. Null or missing: the one after. */
+    nextPeriod: period.nullable().optional(),
     epoch: count,
     head: count,
     ended: count,
     fetched: count,
     invitedAt: place.nullable(),
     isRequest: z.boolean(),
+    person: id.nullable(),
+    read: id.nullable(),
+    otherRead: id.nullable(),
+    cleared: count,
+    isCleared: z.boolean(),
     lists: count,
     rejoins: z.array(z.object({ ...deviceRef, package: answered })),
   }),
 );
 export const ProtectedQueuePageSchema = named(
   'ProtectedQueuePage',
-  z.object({ queues: z.array(ProtectedQueueSchema), nextCursor: z.string().nullable() }),
+  z.object({
+    queues: z.array(ProtectedQueueSchema),
+    nextCursor: z.string().nullable(),
+    /** Requests wait beside the twenty that are named. They follow when one of those is answered. */
+    moreRequests: z.boolean().optional(),
+  }),
 );
 export const ProtectedQueuesQuerySchema = named(
   'ProtectedQueuesQuery',
@@ -304,6 +317,7 @@ export const ProtectedPeopleSchema = named(
         z.object({
           account: id,
           role: z.enum(['owner', 'admin', 'member', 'invited']),
+          identity: hash.nullable(),
           listNumber: count.nullable(),
           devices: z.array(id),
           absent: z.array(id),
@@ -383,6 +397,7 @@ export const ProtectedInvitationSchema = named(
   }),
 );
 export const ProtectedPlaceBodySchema = named('ProtectedPlaceBody', z.strictObject({ place }));
+export const ProtectedReadBodySchema = named('ProtectedReadBody', z.strictObject({ message: id }));
 export const ProtectedRejoinBodySchema = named(
   'ProtectedRejoinBody',
   z.strictObject({ package: some(PROTECTED_BYTES_MAX.package) }),
@@ -393,11 +408,28 @@ export const ProtectedMessageStateSchema = named(
 );
 
 /** Tells an open app that something changed. */
+/** Who is reported, and an id by chance: the same report sent again is the same one. */
+export const ProtectedReportBodySchema = named(
+  'ProtectedReportBody',
+  z.strictObject({ id, person: id }),
+);
+export const ProtectedReportTakenSchema = named(
+  'ProtectedReportTaken',
+  z.object({ received: z.literal(true) }),
+);
+
 export const ProtectedFrameSchema = named(
   'ProtectedFrame',
   z.discriminatedUnion('type', [
     z.object({ type: z.literal('chat_queue'), chat: id, head: count }),
     z.object({ type: z.literal('chat_devices') }),
     z.object({ type: z.literal('chat_out'), chat: id }),
+    z.object({
+      type: z.literal('chat_read'),
+      chat: id,
+      message: id,
+      isOwn: z.boolean(),
+    }),
+    z.object({ type: z.literal('chat_cleared'), chat: id, place: count }),
   ]),
 );

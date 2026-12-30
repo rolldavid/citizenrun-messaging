@@ -1231,7 +1231,10 @@ export const PROTECTED_SWITCHES = [
   'protected_only',
   'protected_devices_open',
   'protected_start_open',
+  /** Texts alone. */
   'protected_send_open',
+  /** Changes of a group: a device that has to leave leaves while nobody may write. */
+  'protected_changes_open',
   'protected_files_open',
   'protected_groups_open',
   'protected_recovery_open',
@@ -1482,6 +1485,12 @@ export type QueueAnswer = {
   conversationId: Uuid | null;
   roomId: Uuid | null;
   period: number;
+  /**
+   * The lowest number the next period may have, after a restore of the server's database and until one was
+   * begun: above every number that was ever given, so that no device takes a new period for one it knows.
+   * Null or missing: one more than this period.
+   */
+  nextPeriod?: number | null | undefined;
   epoch: number;
   head: number;
   ended: number;
@@ -1489,6 +1498,16 @@ export type QueueAnswer = {
   /** A welcome waits for this device at that place. */
   invitedAt: number | null;
   isRequest: boolean;
+  /** In a chat of two: the other one, also while this device is not in it yet. */
+  person: Uuid | null;
+  /** In a chat of two: the newest message this person has read, by its id. */
+  read: Uuid | null;
+  /** That of the other one. Null in a request, and while one of them has blocked the other. */
+  otherRead: Uuid | null;
+  /** This person deleted the chat up to that place: the devices erase what they hold of it. 0: never. */
+  cleared: number;
+  /** No text came since, so it stands in no list. */
+  isCleared: boolean;
   /** A hint when to ask for the people and their lists. What binds is the core's own check. */
   lists: number;
   /** Devices that ask to be taken in again, for whoever makes the next change. */
@@ -1505,6 +1524,11 @@ export type ProtectedRoutes = {
         isThis: boolean;
       }[];
       packagesLeft: number;
+      /**
+       * The list has a recovery key. Like the classes above it is the server's word, and only decides
+       * which page a new device shows: nothing may be sent, opened or trusted because of it.
+       */
+      hasRecoveryKey?: boolean | undefined;
     };
   };
   /** Ties a new session to a device that still has its keys: `proveDevice`. */
@@ -1578,7 +1602,12 @@ export type ProtectedRoutes = {
   };
   'GET /chat-queues': {
     query: { cursor?: string };
-    answer: { queues: readonly QueueAnswer[]; nextCursor: string | null };
+    /** `moreRequests`: others wait beside the twenty requests that are named. Missing: none. */
+    answer: {
+      queues: readonly QueueAnswer[];
+      nextCursor: string | null;
+      moreRequests?: boolean | undefined;
+    };
   };
   /** Null when `known` is still the number. */
   'GET /chat-queues/{id}/people': {
@@ -1588,6 +1617,8 @@ export type ProtectedRoutes = {
       people: readonly {
         account: Uuid;
         role: Role;
+        /** Whose list it is: with another one it began anew. Null while there is none. */
+        identity: Hash | null;
         listNumber: number | null;
         /** In the group by the server's book. */
         devices: readonly Uuid[];
@@ -1641,6 +1672,13 @@ export type ProtectedRoutes = {
     body: { queues: readonly { chat: Uuid; place: number }[] };
     answer: null;
   };
+  /** A chat of two. The id of a message of the other one; it only ever moves on. */
+  'POST /chat-queues/{id}/read': { body: { message: Uuid }; answer: null };
+  /**
+   * Deletes a chat of two for this person: `place` is the last one that was on the screen. A request
+   * that waits for this person is declined with it.
+   */
+  'POST /chat-queues/{id}/cleared': { body: { place: number }; answer: null };
   'POST /chat-queues/{id}/periods': {
     body: StartBody;
     answer: QueueAnswer;
@@ -1703,4 +1741,8 @@ export type ProtectedFrame =
   | { type: 'chat_queue'; chat: Uuid; head: number }
   /** The own list, a pairing or a new identity changed. */
   | { type: 'chat_devices' }
-  | { type: 'chat_out'; chat: Uuid };
+  | { type: 'chat_out'; chat: Uuid }
+  /** Somebody has read up to a message: this person on another device, or the other one. */
+  | { type: 'chat_read'; chat: Uuid; message: Uuid; isOwn: boolean }
+  /** This person deleted the chat up to that place, on another device. */
+  | { type: 'chat_cleared'; chat: Uuid; place: number };

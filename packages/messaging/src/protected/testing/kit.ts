@@ -13,6 +13,7 @@ export type EntryView = {
   deviceClass: string;
   by: Uuid;
   gone: Uuid | null;
+  time: UnixSeconds;
 };
 export type Kit = {
   /** The real core compares some times with the clock of the computer. */

@@ -17,7 +17,7 @@ const PAIRING_KEPT_SECONDS = 3_600;
 /**
  * Ends what is over in the next chats after `after`, in the order of their ids. Null as `next`: these
  * were the last. While somebody has not answered a request its texts only go by their age, for they are
- * counted.
+ * counted; and the same after a decline, which who asked is not to notice.
  */
 export async function endEnvelopes(
   tx: Tx,
@@ -31,7 +31,8 @@ export async function endEnvelopes(
                (select max(e.place) from chat_envelopes e
                 where e.queue_id = q.id and e.created_at < ${old}),
                case when not exists (select 1 from conversations c
-                                     where c.id = q.conversation_id and c.status = 'request')
+                                     where c.id = q.conversation_id
+                                       and c.status in ('request', 'declined'))
                     then coalesce(
                       (select min(k.fetched_place) from chat_cursors k
                        join chat_devices d on d.id = k.device_id and d.status = 'active'
@@ -113,14 +114,37 @@ export async function dropExpired(tx: Tx, input: { now: Date; limit: number }): 
           order by created_at limit ${limit} for update skip locked) old
         where i.queue_id = old.queue_id and i.place = old.place`,
   );
-  // index: chat_queues_age, conversations_pkey
-  const requests = await count(
-    sql`delete from chat_queues where id in (
-          select q.id from chat_queues q join conversations c on c.id = q.conversation_id
-          where q.created_at < ${at(after(now, -requestLastsSeconds))} and c.status = 'request'
-          order by q.created_at limit ${limit} for update of q skip locked)`,
-  );
+  const requests = await dropRequests(tx, input);
   return { proofs, pairings, packages, invitations, requests };
+}
+
+/**
+ * Ends the requests of two people that got no yes in their time, those that were declined with the
+ * others. The conversation goes too, unless it holds readable messages of before: a request that is over
+ * is in nobody's list, and whoever asks again is counted like the first time.
+ */
+async function dropRequests(tx: Tx, input: { now: Date; limit: number }): Promise<number> {
+  const { now, limit } = input;
+  // A conversation is held before its chat, everywhere. index: chat_queues_age, conversations_pkey
+  const old = await tx.execute<{ id: string }>(
+    sql`select c.id from chat_queues q join conversations c on c.id = q.conversation_id
+        where q.created_at < ${at(after(now, -requestLastsSeconds))}
+          and c.status in ('request', 'declined')
+        order by q.created_at limit ${limit} for update of c skip locked`,
+    'objects',
+  );
+  if (old.length === 0) {
+    return 0;
+  }
+  const ids = idArray(old.map(({ id }) => id));
+  // index: chat_queues_conversation
+  await tx.execute<never>(sql`delete from chat_queues where conversation_id = any(${ids})`);
+  // index: conversations_pkey, messages_thread
+  await tx.execute<never>(
+    sql`delete from conversations c where c.id = any(${ids})
+          and not exists (select 1 from messages m where m.conversation_id = c.id)`,
+  );
+  return old.length;
 }
 
 /** Takes away the places in groups of devices that are no more, once the group has none of their keys. */

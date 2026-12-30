@@ -21,7 +21,16 @@ export type PairingRefusal =
   /** It cannot be opened: too large, too many, or from a device that is on the list already. */
   | 'pairing_invalid';
 
-export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessions'>) {
+async function ownGroup(tx: Tx, accountId: string): Promise<{ id: Uuid; lists: number } | null> {
+  // index: chat_queues_account
+  const [own] = await tx.execute<{ id: Uuid; lists: string }>(
+    sql`select id, lists from chat_queues where account_id = ${accountId}::uuid`,
+    'objects',
+  );
+  return own === undefined ? null : { id: own.id, lists: Number(own.lists) };
+}
+
+export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessions' | 'isOpen'>) {
   const { addEntry } = deviceLists(host);
 
   /** The new device asks. One session has one pairing: a new one takes the place of the last. */
@@ -81,7 +90,8 @@ export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessi
   /**
    * The old device lets the new one in: the entry, the answer and whatever `alongside` stores count
    * together or not at all. `alongside` brings the new device into the own group and gives the place of
-   * that change; it throws to refuse.
+   * that change; it throws to refuse. The entry moves the number of the lists in that group, which the
+   * old device cannot know yet: it says the one from before, and `alongside` gets the one of now.
    */
   async function approvePairing(
     tx: Tx,
@@ -92,13 +102,16 @@ export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessi
       entry: Uint8Array;
       expected: number;
       answer: Uint8Array;
-      alongside: () => Promise<number>;
+      /** The number of the lists in the own group, as the old device knows it. */
+      lists: number;
+      /** `own`: the group of the own devices; null when there is none. */
+      alongside: (own: { id: Uuid; lists: number } | null) => Promise<number>;
       now: Date;
     },
   ): Promise<
     { ok: true; number: number; place: number } | { ok: false; code: PairingRefusal | EntryRefusal }
   > {
-    const { accountId, sessionId, request, entry, expected, answer, alongside, now } = input;
+    const { accountId, sessionId, request, entry, expected, answer, lists, alongside, now } = input;
     // Before the pairing, as everything that changes a list.
     await holdIdentity(tx, accountId);
     // index: chat_pairings_pkey
@@ -115,17 +128,22 @@ export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessi
     if (answer.length > PROTECTED_BYTES_MAX.linkAnswer) {
       return { ok: false, code: 'pairing_invalid' };
     }
+    const before = await ownGroup(tx, accountId);
+    if (before !== null && before.lists !== lists) {
+      return { ok: false, code: 'list_changed' };
+    }
     const letIn = { request, sessionId: pairing.sessionId };
     const added = await addEntry(tx, { accountId, sessionId, entry, expected, letIn, now });
     if (!added.ok) {
       return added;
     }
-    // The new device has as long again to fetch the answer.
-    const place = await alongside();
+    // The new device has as long again to fetch the answer, from the end it knows of: twenty minutes from
+    // the code on, however late in the first ten the old one answered.
+    const place = await alongside(await ownGroup(tx, accountId));
     await tx.execute<never>(
       sql`update chat_pairings
           set answer = ${bytesParam(answer)}, place = ${place}, used_at = ${at(now)},
-              expires_at = ${at(after(now, PROTECTED_LIMITS.linkSeconds))}
+              expires_at = expires_at + make_interval(secs => ${PROTECTED_LIMITS.linkSeconds})
           where id = ${request}::uuid`,
     );
     return { ...added, place };

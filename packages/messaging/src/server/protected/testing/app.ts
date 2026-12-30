@@ -278,7 +278,11 @@ export class App {
   async sync(): Promise<Opened['item'][]> {
     const { core } = this.me;
     const items: Opened['item'][] = [];
-    const { queues } = await readQueues(this.db, { ...this.at(), after: null });
+    const { queues } = await readQueues(this.db, {
+      ...this.at(),
+      after: null,
+      sees: host.store.visibleTo,
+    });
     for (const { id: chat, invitedAt, isRequest } of queues) {
       if (invitedAt !== null) {
         const join = await this.join(chat, invitedAt);
@@ -339,10 +343,10 @@ export class App {
         entry,
         answer,
         expected,
-        alongside: async () => {
-          // The list went on in this transaction, so the number moved with it.
-          const lists = (await readQueue(tx, ownChange.chat))?.lists ?? 0;
-          const input = { queueId: ownChange.chat, device, change: { ...change, lists }, now: NOW };
+        lists: change.lists,
+        alongside: async (own) => {
+          const { id: queueId = '', lists = 0 } = own ?? {};
+          const input = { queueId, device, change: { ...change, lists }, now: NOW };
           const stored = await writes.storeChange(tx, input);
           if (!stored.ok) {
             throw new Error(`The own change was refused: ${stored.code}`);

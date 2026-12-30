@@ -1,12 +1,16 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
-import type { DeviceState, ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
+import type { DeviceState, LogProof, ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
 import type { Kept } from './kept.ts';
 import { PostError } from './post.ts';
 import type { Post } from './post.ts';
-import { newChat } from './reading.ts';
+import { newChat } from './rows.ts';
 
 const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
   one.length === two.length && one.every((byte, at) => byte === two[at]);
+
+const isFromAhead = (error: unknown): boolean =>
+  (error instanceof ProtectedError && error.code === 'list_ahead') ||
+  (error instanceof PostError && error.reason === 'list_ahead');
 
 const OUT: readonly DeviceState[] = ['removed', 'replaced', 'state_old'];
 
@@ -23,6 +27,25 @@ export class DeviceSetup {
   state: DeviceState = 'new';
   /** The account has devices, and this one is none of them. */
   hasOthers = false;
+  /** By the server's word alone, and for the choice of a page alone. */
+  hasReader = false;
+  hasPasskey: boolean | null = null;
+  /** Another device of this account let this one in: what was written before is there. */
+  isLinked = false;
+  /** Until when a code of this device can be answered; null when it shows none. */
+  codeUntil: UnixSeconds | null = null;
+  /** The answer to the last code did not fit it: nothing was connected. */
+  hasCodeFailed = false;
+  /** A list says something of days ahead: the clock of this device may be wrong. */
+  get isClockWrong(): boolean {
+    return this.#kept.fromAhead.size > 0;
+  }
+  get listEntries(): number {
+    return this.entries.length;
+  }
+  /** Of the last look at the server: entries of the own list, and when each device was there. */
+  entries: readonly Uint8Array[] = [];
+  lastSeen: readonly { device: Uuid; on: string | null }[] = [];
   constructor(input: {
     core: ProtectedCore;
     kept: Kept;
@@ -53,13 +76,29 @@ export class DeviceSetup {
       move.took(await this.#core.begin(this.#now())),
     );
     this.state = begun.state;
-    const { entries, packagesLeft, isTied } = await this.#post.ownDevices();
-    if (begun.state === 'new') {
+    const said = await this.#post.ownDevices();
+    const { entries, proof, packagesLeft, isTied, lastSeen } = said;
+    this.hasReader = said.hasReader;
+    this.hasPasskey = said.hasPasskey;
+    this.entries = entries;
+    this.lastSeen = lastSeen;
+    const isFresh = (await this.#kept.get('notes', 'fresh')) !== null;
+    if (begun.state === 'linking' && !isFresh) {
+      this.hasOthers = entries.length > 0;
+      const isLate = (await this.#kept.get('notes', 'late')) !== null;
+      if (isLate || !(await this.#finishLink(isTied))) {
+        if ((await this.#kept.get('notes', 'late')) !== null) this.state = 'removed';
+        return false;
+      }
+      this.state = 'waiting';
+    } else if (begun.state === 'new' || begun.state === 'linking') {
       const isFirst = await this.#first(entries);
       this.hasOthers = !isFirst;
       if (!isFirst) return false;
       this.state = 'active';
-    } else if (begun.state !== 'active') {
+    } else if (begun.state !== 'active' && begun.state !== 'waiting') {
+      return false;
+    } else if (!(await this.#learnOwn(entries, proof))) {
       return false;
     } else if (!isTied) {
       // Signed in again, with the keys still here.
@@ -70,9 +109,138 @@ export class DeviceSetup {
         throw error;
       }
     }
+    const { device: self } = this.#core.device;
+    const own = await this.#core.lists.own(this.#now());
+    const listed = own?.devices.find(({ device }) => device === self);
+    this.isLinked = listed !== undefined && listed.addedBy !== self;
     if (packagesLeft < PROTECTED_LIMITS.packagesPerDevice / 2) await this.#givePackages();
     this.#isReady = true;
     return true;
+  }
+
+  /** Notes whether an entry counts as one from days ahead. */
+  async #ofNow(account: Uuid, work: () => Promise<void>): Promise<void> {
+    try {
+      await work();
+      this.#kept.fromAhead.delete(account);
+    } catch (error) {
+      if (isFromAhead(error)) this.#kept.fromAhead.add(account);
+      throw error;
+    }
+  }
+  /**
+   * Sends the entry this device begins a list with. One that was signed while the clock stood days ahead
+   * would be refused until those days have come: another one is signed the next time.
+   */
+  async #sendFirst(name: 'entry' | 'fresh', send: () => Promise<void>): Promise<void> {
+    try {
+      await this.#ofNow(this.#core.device.account, send);
+    } catch (error) {
+      if (isFromAhead(error)) {
+        await this.#kept.move((move) => {
+          move.put('notes', name, '', 0, null);
+          return Promise.resolve();
+        });
+      }
+      throw error;
+    }
+  }
+
+  /** What the other devices of this person did to the list. False: this one is on it no more. */
+  async #learnOwn(entries: readonly Uint8Array[], proof: LogProof | null): Promise<boolean> {
+    const { account, device: self } = this.#core.device;
+    const before = await this.#core.lists.own(this.#now());
+    await this.#ofNow(account, () =>
+      this.#kept.move(async (move) => {
+        const input = { account, entries, proof, handle: null, now: this.#now() };
+        move.took(await this.#core.lists.learn(input));
+      }),
+    );
+    const own = await this.#core.lists.own(this.#now());
+    if (own?.identity !== before?.identity) this.state = 'replaced';
+    else if (own?.devices.some(({ device }) => device === self) !== true) this.state = 'removed';
+    else return true;
+    return false;
+  }
+
+  /**
+   * The code this new device shows to one the person uses already. A second one ends the first. What it
+   * holds goes from screen to camera, and into no request.
+   */
+  async showCode(): Promise<{ text: string; expiresAt: UnixSeconds }> {
+    if (await this.ready()) throw new ProtectedError('device_not_active');
+    if (this.state !== 'new' && this.state !== 'linking') {
+      throw new ProtectedError('device_not_active');
+    }
+    const { request, text, offer, expiresAt } = await this.#kept.move(async (move) => {
+      const code = move.took(await this.#core.link.show(this.#now()));
+      move.put('notes', 'code', '', 0, code.request);
+      return code;
+    });
+    this.state = 'linking';
+    this.hasCodeFailed = false;
+    await this.#post.offer(request, offer);
+    this.codeUntil = expiresAt;
+    return { text, expiresAt };
+  }
+
+  /** Whether the code of this device was answered, and the answer is one to it. */
+  async #finishLink(isListed: boolean): Promise<boolean> {
+    const request = (await this.#kept.get('notes', 'code')) as Uuid | null;
+    if (request === null) return false;
+    const found = await this.#post.pairing(request);
+    if (found === null) {
+      await this.#endCode(isListed);
+      return false;
+    }
+    const { entries, answer, place } = found;
+    if (answer === null || place === null) return false;
+    const own = (await this.#post.chats()).chats.find(({ kind }) => kind === 'own');
+    if (own === undefined) return false;
+    const invitation = await this.#post.invitation(own.chat, place);
+    const { account } = this.#core.device;
+    const { chat, period, conversation, room, lists } = own;
+    try {
+      await this.#kept.move(async (move) => {
+        const expected = { chat, kind: 'own' as const, period, people: [account] };
+        const join = { ...invitation, place, expected };
+        const { own: status } = move.took(
+          await this.#core.link.finish({ entries, answer, join }, this.#now()),
+        );
+        move.putChat({
+          ...newChat(chat, 'own'),
+          conversation,
+          room,
+          status,
+          people: [account],
+          takenAt: place,
+          lists,
+          newestLists: lists,
+        });
+        move.put('notes', 'code', '', 0, null);
+        this.#kept.isOpen(chat, true);
+      });
+    } catch (error) {
+      if (!(error instanceof ProtectedError)) throw error;
+      // Whoever answered did not see this code, or the server changed something. Another code is needed.
+      this.hasCodeFailed = error.code !== 'link_expired';
+      await this.#endCode(isListed);
+      return false;
+    }
+    this.codeUntil = null;
+    return true;
+  }
+  /**
+   * `isListed`: somebody let this device in, and the answer was not taken in time. No list takes a device
+   * twice, so it needs new keys: from here on it counts as removed.
+   */
+  async #endCode(isListed: boolean): Promise<void> {
+    this.codeUntil = null;
+    await this.#kept.move((move) => {
+      move.put('notes', 'code', '', 0, null);
+      if (isListed) move.put('notes', 'late', '', 0, true);
+      return Promise.resolve();
+    });
   }
 
   /**
@@ -83,7 +251,9 @@ export class DeviceSetup {
     // The keys of a device that was taken off cannot come back: they are erased first.
     if (OUT.includes(this.state)) throw new ProtectedError('device_not_active');
     if (await this.ready()) return;
-    if (this.state !== 'new') throw new ProtectedError('device_not_active');
+    if (this.state !== 'new' && this.state !== 'linking') {
+      throw new ProtectedError('device_not_active');
+    }
     for (const isLast of [false, true]) {
       let entry = (await this.#kept.get('notes', 'fresh')) as Uint8Array | null;
       entry ??= await this.#kept.move(async (move) => {
@@ -92,7 +262,8 @@ export class DeviceSetup {
         return signed.entry;
       });
       try {
-        await this.#post.reset(entry);
+        const signed = entry;
+        await this.#sendFirst('fresh', () => this.#post.reset(signed));
         break;
       } catch (error) {
         if (!(error instanceof PostError) || error.code !== 'read_first' || isLast) throw error;
@@ -104,6 +275,11 @@ export class DeviceSetup {
       }
     }
     await this.ready();
+  }
+
+  /** Whether this device was taken off the list, or its keys are too old to go on with. */
+  get isOut(): boolean {
+    return OUT.includes(this.state);
   }
 
   /** The server does not take this session for the device any more: the next round looks again. */
@@ -127,16 +303,18 @@ export class DeviceSetup {
       });
     }
     const [first] = entries;
-    if (first === undefined) await this.#post.entry(entry, 0);
-    else if (!isSame(first, entry)) return false;
     const accepted = entry;
+    if (first === undefined) await this.#sendFirst('entry', () => this.#post.entry(accepted, 0));
+    else if (!isSame(first, entry)) return false;
     await this.#kept.move(async (move) => {
       move.took(await this.#core.lists.accepted(accepted));
       const { account } = this.#core.device;
       move.putChat({ ...newChat(this.#newId(), 'own'), isNew: true, people: [account] });
       move.put('notes', 'entry', '', 0, null);
       move.put('notes', 'fresh', '', 0, null);
+      move.put('notes', 'code', '', 0, null);
     });
+    this.codeUntil = null;
     return true;
   }
 
