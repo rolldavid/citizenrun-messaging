@@ -438,6 +438,76 @@ describe('the core of tests', () => {
     expect(await ann.read(CHAT)).toMatchObject([{ type: 'text', missingBefore: 0 }]);
   });
 
+  it('a text says which one its author had read last', async () => {
+    const { ann, ben, server } = await pair();
+    await ben.core.chats.acceptRequest(CHAT, NOW);
+    const first = await ann.send(CHAT, say('Shall I keep the house?'));
+    await ben.read(CHAT);
+    // Ann goes on before the answer is there. The server gives both their places.
+    const second = await ben.core.chats.seal({
+      chat: CHAT,
+      message: newId(),
+      time: NOW,
+      replyTo: null,
+      content: say('Yes'),
+      files: [],
+    });
+    await ann.send(CHAT, say('Or shall I sell it?'));
+    server.add(CHAT, 'text', second.envelope, second.message);
+    expect(await ann.read(CHAT)).toMatchObject([
+      { message: first.message, authorRead: null },
+      { authorRead: null },
+      { message: second.message, authorRead: { place: 2, message: first.message } },
+    ]);
+  });
+
+  it('a period follows the one before and never goes back to an older list', async () => {
+    const { ann, ben } = await pair();
+    const start = (period: number, people = TWO as readonly { account: Uuid; role: 'member' }[]) =>
+      ann.core.chats.start({
+        chat: CHAT,
+        kind: 'dm',
+        period,
+        roster: people,
+        packages: [],
+        previousPlace: 1,
+        now: NOW,
+      });
+    await expect(start(1)).rejects.toMatchObject({ code: 'wrong_period' });
+    await expect(start(3)).rejects.toMatchObject({ code: 'wrong_period' });
+    const other = [TWO[0], { account: CAT, role: 'member' as const }];
+    await expect(start(2, other)).rejects.toMatchObject({ code: 'binding_mismatch' });
+
+    // A period of an older list of Ann's: what a lost device of hers could begin.
+    const begin = async (by: Device, period: number) => {
+      const made = await ben.core.packages.make(1, false, NOW);
+      const { prepared } = await by.core.chats.start({
+        chat: CHAT,
+        kind: 'dm',
+        period,
+        roster: TWO,
+        packages: [{ ...ben.core.device, package: made.packages[0]?.package ?? new Uint8Array() }],
+        previousPlace: period - 1,
+        now: NOW,
+      });
+      return {
+        ...cutFor(prepared.invitation, ben),
+        place: period,
+        expected: { chat: CHAT, kind: 'dm' as const, period, people: [ANN, BEN] },
+        now: NOW,
+      };
+    };
+    const late = await begin(ann, 2);
+    await ann.publish((await ann.core.recovery.create(PASSKEY, NOW)).entry);
+    await ben.learn(ANN);
+    const newer = await begin(ann, 3);
+    await expect(ben.core.chats.join(newer)).rejects.toMatchObject({ code: 'wrong_period' });
+    // It was true when it was begun, and nothing in this chat goes back by it.
+    await ben.core.chats.join(late);
+    await ben.core.chats.join(newer);
+    expect((await ben.core.chats.status(CHAT, NOW)).period).toBe(3);
+  });
+
   it('in a group a text of somebody whose list is not here yet waits for that list', async () => {
     const { ann, ben, server } = await pair();
     const cat = await first(server, CAT);
@@ -532,7 +602,8 @@ describe('the core of tests', () => {
 
   it('a new identity counts once the log names it, and holds nothing back', async () => {
     const { ann, server } = await pair();
-    await ann.core.numbers.confirm(BEN, NOW);
+    const { code } = await ann.core.numbers.make(BEN, NOW);
+    await ann.core.numbers.confirm(BEN, code, NOW);
     const other = await device(server, BEN);
     const reset = await other.core.lists.reset(NOW + 5);
     const given = {
@@ -551,6 +622,12 @@ describe('the core of tests', () => {
       identityChangedAt: NOW,
       list: { identity: reset.view.identity },
       compared: { stillTrue: false },
+    });
+    // The digits of the former identity confirm nothing, although they stood on the screen.
+    expect(await ann.core.numbers.confirm(BEN, code, NOW)).toMatchObject({
+      matches: false,
+      writes: [],
+      contact: { compared: { stillTrue: false } },
     });
     // The chat waits for no person, only for the change that brings the new device in.
     expect(await ann.core.chats.status(CHAT, NOW)).toMatchObject({

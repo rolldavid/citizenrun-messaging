@@ -21,7 +21,7 @@ use crate::limits::*;
 use crate::lists::{Class, List};
 use crate::names::{Name, SUITE};
 use crate::state::{DeviceState, NamedState, Saved};
-use crate::text::{open_part, read_content, LogState, Meaning, Text};
+use crate::text::{open_part, read_content, LogState, Meaning, Seen, Text, TextAt};
 use crate::tree::{cut_tree, cut_welcome, whole_tree, whole_welcome};
 use crate::wire::{id_text, Id, Writer, SUITE_NUMBER};
 
@@ -94,6 +94,8 @@ struct Meta {
     /// Own texts without the refused ones.
     total: u32,
     heard: Vec<Heard>,
+    /// The last text that was read here, own ones included.
+    last_text: Option<TextAt>,
     outbox: Vec<Sent>,
     pending: Option<Pending>,
     leaving: Vec<Uid>,
@@ -361,6 +363,8 @@ pub enum Item {
         files: Vec<Raw>,
         content_hash: Hex<48>,
         missing_before: u32,
+        /// The last text its author had read, own ones included. The author's word, which nothing here judges.
+        author_read: Option<TextAt>,
         log_state: Option<LogState>,
         newer_lists: bool,
     },
@@ -938,12 +942,19 @@ impl Core {
     pub fn chat_start(&mut self, input: StartInput) -> Result<(PreparedStart, ChatBrief)> {
         self.must_be_active()?;
         let id = input.chat.0;
-        if self
-            .chats
-            .get(&id)
-            .is_some_and(|c| input.period <= c.binding.period)
-        {
-            return Err(Error::WrongPeriod);
+        if let Some(chat) = self.chats.get(&id) {
+            let known = chat.binding.period;
+            let is_lost = matches!(chat.meta.state, ChatState::Broken | ChatState::Out);
+            let follows = known.checked_add(1) == Some(input.period);
+            if input.period <= known || !(follows || is_lost) {
+                return Err(Error::WrongPeriod);
+            }
+            // The kind of a chat never changes, nor do the people of a chat of two.
+            let stays = |one: &RoleOf| chat.roster.0.contains_key(&one.account.0);
+            let is_same = input.kind == Kind::Group || input.roster.iter().all(stays);
+            if input.kind != chat.binding.kind || !is_same {
+                return Err(Error::BindingMismatch);
+            }
         }
         // Who has led longest stays known through a new period.
         let before = self.chats.get(&id).map(|chat| &chat.roster);
@@ -1078,6 +1089,7 @@ impl Core {
             running: 0,
             total: 0,
             heard: Vec::new(),
+            last_text: None,
             outbox: Vec::new(),
             pending: None,
             leaving: Vec::new(),
@@ -1093,6 +1105,7 @@ impl Core {
                 running: old.running,
                 total: old.total,
                 heard: old.heard,
+                last_text: old.last_text,
                 outbox: old.outbox,
                 absent: old.absent,
                 stopped: old.stopped,
@@ -1127,9 +1140,10 @@ impl Core {
         let id = expected.chat.0;
         // The same period again only for a device that was lost in it.
         let old = self.chats.get(&id);
+        let is_lost = |c: &Chat| matches!(c.meta.state, ChatState::Broken | ChatState::Out);
         if old.is_some_and(|c| {
-            let may = matches!(c.meta.state, ChatState::Broken | ChatState::Out);
-            expected.period < c.binding.period || (expected.period == c.binding.period && !may)
+            expected.period < c.binding.period
+                || (expected.period == c.binding.period && !is_lost(c))
         }) {
             return Err(Error::WrongPeriod);
         }
@@ -1185,6 +1199,13 @@ impl Core {
         let all: Vec<Leaf> = members.iter().map(|(_, leaf)| leaf.clone()).collect();
         let unchecked = check_members(&self.known, &roster, &all)?;
         self.check_new_period(&binding, &roster, &by.name.account, input.place)?;
+        // Whoever is in the chat hears of every period. Only a device that lost its place may have missed some.
+        if self.chats.get(&id).is_some_and(|c| {
+            let next = u64::from(c.binding.period) + 1;
+            !is_lost(c) && u64::from(binding.period) != next
+        }) {
+            return Err(Error::WrongPeriod);
+        }
         // In a group the lists of strangers may come later, but not that of whoever invites.
         let mut may_wait = unchecked
             .iter()
@@ -1505,7 +1526,7 @@ impl Core {
             running: chat.meta.running,
             before: chat.meta.total,
             own_list,
-            place: chat.meta.place,
+            seen: Seen::Text(chat.meta.last_text),
             log,
             files,
             body,
@@ -1598,7 +1619,11 @@ impl Core {
                 }
             }
         };
-        self.chat_mut(&id)?.meta.place = place;
+        let meta = &mut self.chat_mut(&id)?.meta;
+        meta.place = place;
+        if let Item::Text { message, .. } = item {
+            meta.last_text = Some(TextAt { place, message });
+        }
         self.save_chat(&id)?;
         self.save_device()?;
         Ok((item, self.brief(&id, now)?))
@@ -1777,6 +1802,10 @@ impl Core {
             files,
             content_hash,
             missing_before,
+            author_read: match text.seen {
+                Seen::Text(text) => text,
+                Seen::Place(_) => None,
+            },
             log_state: text.log,
             newer_lists: text.own_list.0 > known,
         })
@@ -1931,8 +1960,22 @@ impl Core {
             return Ok(());
         };
         let meta = &chat.meta;
+        if new.period <= chat.binding.period {
+            return Ok(());
+        }
+        // The lists a chat goes by never go back. Not measured by the newest list there is: a start that
+        // was true when it was made is often read after its author's list has moved on.
+        let goes_back = roster.0.iter().any(|(account, person)| {
+            let before = chat.roster.0.get(account).and_then(|p| p.list);
+            let ranks = before.zip(person.list);
+            ranks.is_some_and(|(before, after)| self.known.is_older(account, after, before))
+        });
+        if goes_back {
+            chat.refused = Some(at);
+            return Err(Error::ChangeRefused);
+        }
         let is_known = !meta.is_behind && meta.state != ChatState::Out;
-        if new.kind != Kind::Group || new.period <= chat.binding.period || !is_known {
+        if new.kind != Kind::Group || !is_known {
             return Ok(());
         }
         let leaving: Vec<Id> = meta.leaving.iter().map(|a| a.0).collect();

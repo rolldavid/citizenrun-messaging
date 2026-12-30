@@ -42,6 +42,7 @@ const rust = constants(units + source);
 const SAME: Record<string, number> = {
   CONTRACT_VERSION: LIMITS.contractVersion,
   DEVICES_PER_ACCOUNT: LIMITS.devicesPerAccount,
+  COUNT_MAX: Number.MAX_SAFE_INTEGER,
   GROUP_PEOPLE: LIMITS.groupPeople,
   GROUP_DEVICES: LIMITS.groupDevices,
   ADD_PER_CHANGE: LIMITS.addPerChange,
@@ -114,6 +115,10 @@ describe('the limits of the core', () => {
     expect(numbers.length).toBeGreaterThan(10);
     for (const [name, number] of numbers)
       expect([name, known[String(name)]]).toEqual([name, number]);
+
+    expect(read('core/src/text.rs')).toContain(
+      `const NEWEST: u16 = ${String(PROTECTED_FORMATS.text.version)};`,
+    );
 
     expect(read('expo/ios/PasskeyRequest.swift')).toContain(`"${PASSKEY_PRF_SALT}"`);
     const salt = Buffer.from(PASSKEY_PRF_SALT).toString('base64url');

@@ -9,6 +9,7 @@ use crate::chats::{ChangeInput, DeviceRef, Envelope, JoinInput, SealInput, Start
 use crate::core::{Core, LearnInput, Record};
 use crate::error::{Error, Result};
 use crate::json::{Raw, Uid};
+use crate::limits::COUNT_MAX;
 use crate::lists::claims;
 use crate::log::{LogName, LogProof, SignedState};
 use crate::recovery::PasskeySecret;
@@ -35,7 +36,7 @@ struct OfAccount {
     now: u64,
 }
 #[derive(Deserialize)]
-struct Scan {
+struct Compare {
     account: Uid,
     code: String,
     now: u64,
@@ -128,12 +129,10 @@ struct Records {
     records: Vec<Record>,
 }
 
-/// The largest whole number JavaScript counts exactly. None of ours comes near it, so that no sum of a
-/// time or a place can run over.
-const NUMBER_MAX: u64 = (1 << 53) - 1;
+/// No sum of a time or a place can run over.
 fn has_sane_numbers(value: &Value) -> bool {
     match value {
-        Value::Number(number) => number.as_u64().is_some_and(|n| n <= NUMBER_MAX),
+        Value::Number(number) => number.as_u64().is_some_and(|n| n <= COUNT_MAX),
         Value::Array(all) => all.iter().all(has_sane_numbers),
         Value::Object(all) => all.values().all(has_sane_numbers),
         _ => true,
@@ -307,13 +306,10 @@ impl Core {
                 let of: OfAccount = read(input)?;
                 Ok(json!({ "value": answer(self.number(&of.account.0, of.now)?)? }))
             }
-            "numbers.scan" => {
-                let scan: Scan = read(input)?;
-                compared(self.compare(&scan.account.0, Some(&scan.code), scan.now)?)
-            }
-            "numbers.confirm" => {
-                let of: OfAccount = read(input)?;
-                compared(self.compare(&of.account.0, None, of.now)?)
+            // By the camera, or by the person's word.
+            "numbers.scan" | "numbers.confirm" => {
+                let shown: Compare = read(input)?;
+                compared(self.compare(&shown.account.0, &shown.code, shown.now)?)
             }
             "files.seal" => {
                 let (stream, bytes) = self.file_seal(read::<FileSize>(input)?.plain_bytes)?;

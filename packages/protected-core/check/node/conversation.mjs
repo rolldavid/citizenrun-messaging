@@ -347,6 +347,13 @@ const besideOf = (message) =>
     message ? join(u8(1), unhex(message)) : u8(0),
   );
 
+/** Ann has read all her texts back before she writes the next one. The start stands at place 1. */
+let lastText = null;
+const isLastText = (seen) =>
+  lastText === null
+    ? seen === null
+    : seen?.place === lastText.place && seen.message.equals(unhex(lastText.message));
+
 const readText = ({ bytes, body, message }) => {
   const letter = read(unhex(bytes), 0);
   holds('a text', letter.type === TEXT && letter.beside.equals(besideOf(message)));
@@ -354,10 +361,13 @@ const readText = ({ bytes, body, message }) => {
   letter.check(vec(content));
   letter.padding();
   const r = new Reader(content);
-  holds('of format 6', r.num(2) === 6 && r.num(2) === 1 && r.num(2) === SUITE);
+  holds('of format 6', r.num(2) === 6 && r.num(2) === 2 && r.num(2) === SUITE);
   r.take(8);
   assert.equal(r.num(1), 0, 'no reply');
-  r.take(4 + 4 + 4 + NH + 8);
+  r.take(4 + 4 + 4 + NH);
+  const seen =
+    r.num(1) === 1 ? { place: Number(r.take(8).readBigUInt64BE()), message: r.take(16) } : null;
+  holds('it names the text before it', isLastText(seen));
   assert.equal(r.num(1), 0, 'no state of a log');
   assert.equal(r.vec().length, 0, 'no file');
   holds('the words', JSON.parse(r.vec().toString()).body === body && r.done);
@@ -400,7 +410,11 @@ const readChange = ({ bytes }) => {
 };
 
 state.tag = firstTag;
-for (const message of v.messages) (message.kind === 'text' ? readText : readChange)(message);
+for (const [i, one] of v.messages.entries()) {
+  if (one.kind === 'text') readText(one);
+  else readChange(one);
+  if (one.kind === 'text') lastText = { place: i + 2, message: one.message };
+}
 
 const texts = v.messages.filter((message) => message.kind === 'text').length;
 console.log(

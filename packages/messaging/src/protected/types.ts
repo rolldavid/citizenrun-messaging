@@ -95,7 +95,8 @@ export const PROTECTED_FORMATS = {
   listEntry: { number: 2, version: 1 },
   roster: { number: 4, version: 1 },
   binding: { number: 5, version: 1 },
-  text: { number: 6, version: 1 },
+  /** Version 1 is read as well. The part beside the encryption stays at version 1. */
+  text: { number: 6, version: 2 },
   linkCode: { number: 7, version: 1 },
   linkAnswer: { number: 9, version: 1 },
   compareCode: { number: 10, version: 1 },
@@ -612,6 +613,14 @@ export type OpenedText = {
   contentHash: Hash;
   /** Running numbers of this sender that never came. */
   missingBefore: number;
+  /**
+   * The last text its author had read when this one was sealed, in the order of the author's device. Its
+   * own texts count once the server has given them back; places without a text, changes and what could not
+   * be read do not. It goes on through a new period. Null when there was none, and in a text of a device
+   * that did not say it yet. The author's word: the core does not judge it, whoever shows the texts
+   * compares.
+   */
+  authorRead: { place: number; message: Uuid } | null;
   /** The newest log state the sender has seen; compared already when this device knew that epoch. */
   logState: LogState | null;
   /** The sender's own list is newer than the one known here: it is fetched before anything is sent. */
@@ -686,6 +695,11 @@ export type ProtectedContent =
   | { t: 'own_device'; device: Uuid; name: string }
   /** What this person has read, sent together after a pause. */
   | { t: 'own_read'; chats: readonly { chat: Uuid; place: number }[] }
+  /**
+   * "Delete conversation": up to the place this device had read itself. Another device does it once it has
+   * read that far, never before: the place is no reason to keep back what comes.
+   */
+  | { t: 'own_cleared'; chat: Uuid; place: number }
   | { t: 'own_draft'; chat: Uuid; body: string | null; time: UnixSeconds }
   /** History for a new device, the newest first: a file of `HistoryLine`s, one JSON object a line. */
   | { t: 'own_history'; request: Uuid; part: number; parts: number }
@@ -977,8 +991,11 @@ export interface ProtectedCore {
     make(account: Uuid, now: UnixSeconds): Promise<SafetyNumber>;
     /** A scanned code. A match is remembered with the list it holds for. */
     scan(account: Uuid, code: string, now: UnixSeconds): Promise<Comparison>;
-    /** The person says that the digits are the same. */
-    confirm(account: Uuid, now: UnixSeconds): Promise<Comparison>;
+    /**
+     * The person says that the digits are the same: `code` is the one `make` gave with those on the screen.
+     * When it is not the code of now, `matches` is false and nothing is remembered.
+     */
+    confirm(account: Uuid, code: string, now: UnixSeconds): Promise<Comparison>;
   };
 
   readonly files: {

@@ -172,6 +172,7 @@ type Text = {
   content: ProtectedContent;
   files: string[];
   ownList: number;
+  read: OpenedText['authorRead'];
   logState: LogState | null;
 };
 type Handle = { is: 'handle'; bytes: number; hash: string };
@@ -204,6 +205,8 @@ type StoredChat = {
   /** Numbers of texts the server said no to. Every text names them until one of those was read back. */
   void: number[];
   heard: Record<string, number>;
+  /** The last text that was read, own ones included. */
+  lastText: OpenedText['authorRead'];
   pending: { change: Change; id: Uuid } | null;
   /** People who said that they leave. */
   leaving: Uuid[];
@@ -215,6 +218,8 @@ type StoredChat = {
 type StoredContact = {
   entries: Entry[];
   identity: string | null;
+  /** The ones before, the oldest first. */
+  former: string[];
   changedAt: number | null;
   firstSeen: number;
   compared: { at: number; identity: string; own: string } | null;
@@ -987,6 +992,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       missingBefore: isMine(text.from)
         ? 0
         : text.running - heard - 1 - text.void.filter(isVoid).length,
+      authorRead: text.read,
       logState: text.logState,
       newerLists: text.ownList > (listFor(text.from.account, now)?.number ?? 0),
     };
@@ -1113,6 +1119,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         before ?? {
           entries: [],
           identity: first?.identity ?? null,
+          former: [],
           changedAt: null,
           firstSeen: learnt.now,
           compared: null,
@@ -1125,6 +1132,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         if (!isNamed(other.identity)) {
           return refuse('log_proof_invalid');
         }
+        if (contact.identity !== null) contact.former.push(contact.identity);
         contact.identity = other.identity;
         contact.entries = [];
         contact.changedAt = learnt.now;
@@ -1197,7 +1205,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       const { identity } = own.entries.at(-1) ?? refuse('device_not_active');
       contact.compared = { at: now, identity: list.identity, own: identity };
     }
-    return { writes: [contactRecord(of)], matches, contact: viewContact(of, now) };
+    return { writes: matches ? [contactRecord(of)] : [], matches, contact: viewContact(of, now) };
   };
 
   const recoveryState = (now: number) => {
@@ -1424,6 +1432,17 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           }
           const place = (start.previousPlace ?? 0) + 1;
           const old = chats.get(start.chat);
+          if (old !== undefined) {
+            mustFollow(old, start.period);
+            const stays = ({ account: of }: { account: Uuid }): boolean =>
+              old.binding.roster.some((person) => person.account === of);
+            if (
+              start.kind !== old.binding.kind ||
+              (start.kind !== 'group' && !start.roster.every(stays))
+            ) {
+              return refuse('binding_mismatch');
+            }
+          }
           const begun: StoredChat = {
             binding: {
               contractVersion: PROTECTED_LIMITS.contractVersion,
@@ -1443,6 +1462,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             onTheirWay: [],
             void: old?.void ?? [],
             heard: old?.heard ?? {},
+            lastText: old?.lastText ?? null,
             pending: null,
             leaving: [],
             absent: [],
@@ -1588,6 +1608,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             content: plain(seal.content),
             files: seal.files.map((handle) => JSON.stringify(fromBytes<Handle>(handle, 'handle'))),
             ownList: own.entries.length,
+            read: chat.lastText,
             logState: own.log.at(-1) ?? null,
           };
           return {
@@ -1639,7 +1660,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               chat.state = 'broken';
             }
           }
-          chatOf(envelope.chat).place = envelope.place;
+          const read = chatOf(envelope.chat);
+          read.place = envelope.place;
+          if (item.type === 'text') read.lastText = { place: item.place, message: item.message };
           if (item.type === 'text' && item.content.t === 'own_summary' && own.state === 'waiting') {
             own.state = 'active';
           }
@@ -1675,7 +1698,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     numbers: {
       make: (of, now) => call(() => numberOf(of, now)),
       scan: (of, code, now) => call(() => compare(of, now, code === numberOf(of, now).code)),
-      confirm: (of, now) => call(() => compare(of, now, true)),
+      confirm: (of, code, now) => call(() => compare(of, now, code === numberOf(of, now).code)),
     },
 
     files: {
@@ -1886,6 +1909,24 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return key.startsWith('app/') ? key : refuse('malformed');
   }
 
+  function isLost({ state }: StoredChat): boolean {
+    return state === 'broken' || state === 'out';
+  }
+  /** A period follows the one before. Only a device that lost its place may have missed some. */
+  function mustFollow(old: StoredChat, period: number): void {
+    const known = old.binding.period;
+    if (period <= known || (period !== known + 1 && !isLost(old))) refuse('wrong_period');
+  }
+  /** The lists a chat goes by never go back: to a former identity, or to a smaller number. */
+  function goesBack(old: StoredChat, { account: of, identity, listNumber }: RosterMember): boolean {
+    const before = old.binding.roster.find((person) => person.account === of);
+    if (before?.identity == null || identity === null) return false;
+    if (before.identity === identity) return (listNumber ?? 0) < (before.listNumber ?? 0);
+    const contact = contacts.get(of);
+    const all = [...(contact?.former ?? []), contact?.identity];
+    return all.includes(identity) && all.indexOf(identity) < all.indexOf(before.identity);
+  }
+
   function joinChat(join: JoinInput): void {
     const welcome = fromBytes<Welcome>(join.welcome, 'welcome');
     const secrets = fromBytes<Secrets>(join.secrets, 'secrets');
@@ -1917,6 +1958,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     }
     // What this device sent and heard in the chat goes on, also when it is taken in again.
     const old = chats.get(binding.chat);
+    if (old !== undefined && expected.period !== old.binding.period) {
+      if (roster.some((person) => goesBack(old, person))) refuse('change_refused');
+      mustFollow(old, expected.period);
+    } else if (old !== undefined && !isLost(old)) {
+      refuse('wrong_period');
+    }
     const isRequest = old === undefined && binding.kind === 'dm' && tree.by.account !== account;
     const at = tree.members.findIndex(isMine);
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
@@ -1931,6 +1978,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       onTheirWay: [],
       void: old?.void ?? [],
       heard: old?.heard ?? {},
+      lastText: old?.lastText ?? null,
       pending: null,
       leaving: [],
       absent: [],

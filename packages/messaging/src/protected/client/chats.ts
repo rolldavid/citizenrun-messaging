@@ -44,8 +44,8 @@ export interface ProtectedChats {
   setBlocked: (ask: { people: readonly Uuid[] }) => Promise<null>;
 
   numbers: (ask: { person: Uuid }) => Promise<NumbersView>;
-  /** "They match". */
-  match: (ask: { person: Uuid }) => Promise<PersonView>;
+  /** "They match", with the `code` of the digits that were shown. */
+  match: (ask: { person: Uuid; code: string }) => Promise<PersonView>;
   scan: (ask: { person: Uuid; code: string }) => Promise<{ matches: boolean; person: PersonView }>;
 
   /**
@@ -118,7 +118,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
       const { digits, code } = await core.numbers.make(person, engine.now());
       return { digits, code, person: await personOf(person) };
     },
-    match: async ({ person }) => personView((await engine.compare(person, null)).contact),
+    match: async ({ person, code }) => personView((await engine.compare(person, code)).contact),
     async scan({ person, code }) {
       const { matches, contact } = await engine.compare(person, code);
       return { matches, person: personView(contact) };

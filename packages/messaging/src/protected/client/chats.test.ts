@@ -279,7 +279,7 @@ describe('Compare', () => {
     expect(one.digits).toEqual(two.digits);
     expect(one.person.compared).toBeNull();
     const at = world.office.now;
-    expect(await anns.match({ person: ben.account })).toMatchObject({
+    expect(await anns.match({ person: ben.account, code: one.code })).toMatchObject({
       compared: { at, stillTrue: true },
     });
     const thread = await anns.thread({ chat, ...page });

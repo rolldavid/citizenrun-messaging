@@ -132,7 +132,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
       numbers: {
         make: (of, now) => value('numbers.make', { account: of, now }),
         scan: (of, code, now) => ask('numbers.scan', { account: of, code, now }),
-        confirm: (of, now) => ask('numbers.confirm', { account: of, now }),
+        confirm: (of, code, now) => ask('numbers.confirm', { account: of, code, now }),
       },
       files: {
         async seal(plainBytes) {

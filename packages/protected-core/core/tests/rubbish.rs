@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use protected_core::binding::{Binding, Kind, Person, Role, Roster};
 use protected_core::core::{Core, Record};
 use protected_core::json::{Hex, Raw, Uid};
+use protected_core::limits::COUNT_MAX;
 use protected_core::lists::Class;
-use protected_core::text::{read_content, LogState, Text};
+use protected_core::text::{read_content, LogState, Seen, Text, TextAt};
 use protected_core::tree::{cut_tree, cut_welcome, whole_tree};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -473,13 +474,16 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         roster: [6; 48],
         previous_place: Some(u64::MAX),
     };
-    let text = Text {
+    let mut text = Text {
         time: u64::MAX,
         reply_to: Some([1; 16]),
         running: u32::MAX,
         before: u32::MAX - 1,
         own_list: (u32::MAX, [2; 48]),
-        place: u64::MAX,
+        seen: Seen::Text(Some(TextAt {
+            place: COUNT_MAX,
+            message: Uid([4; 16]),
+        })),
         log: Some(LogState {
             epoch: u64::MAX,
             root: Hex([3; 32]),
@@ -488,6 +492,10 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         body: text("words").to_string().into_bytes(),
     };
     let good = [text.bytes(), roster.bytes(), binding.bytes(), change];
+    // A text of the version before, which stays as it is.
+    text.seen = Seen::Place(u64::MAX);
+    let good = [good.as_slice(), &[text.bytes()]].concat();
+    assert!(Text::read(&good[4]).is_ok());
     assert!(Text::read(&good[0]).is_ok() && Roster::read(&good[1]).is_ok());
     assert!(Binding::read(&good[2]).is_ok());
     for bytes in &good {
@@ -513,6 +521,7 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         text_with_files(),
         json!({ "t": "own_packages", "device": ANN, "count": 1 }),
         json!({ "t": "own_blocked", "people": [ANN, BEN] }),
+        json!({ "t": "own_cleared", "chat": CHAT, "place": COUNT_MAX }),
         json!({ "t": "shared", "kind": "post", "id": ANN }),
         json!({ "t": "remove", "message": ANN }),
     ];

@@ -3,6 +3,8 @@
 
 pub const CONTRACT_VERSION: u16 = 1;
 pub const DEVICES_PER_ACCOUNT: usize = 5;
+/// The largest time or place: the largest whole number JavaScript counts exactly.
+pub const COUNT_MAX: u64 = 9_007_199_254_740_991;
 pub const GROUP_PEOPLE: usize = 1_000;
 pub const GROUP_DEVICES: usize = 3_000;
 pub const ADD_PER_CHANGE: usize = 100;

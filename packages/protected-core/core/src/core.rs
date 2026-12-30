@@ -150,6 +150,23 @@ pub struct Known {
     pub own: Option<List>,
     pub contacts: HashMap<Id, Contact>,
 }
+impl Known {
+    /// Whether one state of a person's list came before another: a former identity, or a smaller number.
+    pub fn is_older(&self, account: &Id, one: (Hash, u32), other: (Hash, u32)) -> bool {
+        if one.0 == other.0 {
+            return one.1 < other.1;
+        }
+        let place = |identity: &Hash| {
+            let contact = self.contacts.get(account)?;
+            let former = contact.former.iter().map(|(list, _)| list);
+            former
+                .chain([&contact.list])
+                .position(|list| list.identity == *identity)
+        };
+        let places = place(&one.0).zip(place(&other.0));
+        places.is_some_and(|(one, other)| one < other)
+    }
+}
 impl Lists for Known {
     fn list(&self, account: &Id) -> Option<&List> {
         if *account == self.account {

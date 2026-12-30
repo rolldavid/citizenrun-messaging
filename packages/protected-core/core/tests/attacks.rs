@@ -10,6 +10,7 @@ use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
 use protected_core::lists::Class;
 use protected_core::recovery::PasskeySecret;
+use serde_json::{json, Value};
 
 const DAY: u64 = 86_400;
 
@@ -171,18 +172,213 @@ fn whoever_missed_a_change_comes_back_only_with_a_new_period() {
     }
 }
 
+/// Under the number that follows, and by a device that lost its place, under any later one.
 #[test]
-fn a_period_can_have_any_number_and_the_last_one_ends_nothing_by_an_overflow() {
+fn a_period_follows_the_one_before_and_the_last_one_ends_nothing_by_an_overflow() {
     let (mut ann, mut ben, _) = accepted();
-    for (period, place) in [(4_000_000_000, 2), (u32::MAX, 3)] {
-        let prepared = begin_again(&mut ann, &mut ben, period, place - 1).unwrap();
-        let brief = join_again(&mut ben, &prepared, period, place).unwrap();
-        assert_eq!(brief.period, period);
-        // A start that says another number than the server does not count.
-        assert!(join_again(&mut ben, &prepared, period.wrapping_add(1), place).is_err());
+    let mut last = ann.again();
+    last.core.chat_skip(&CHAT.0, 2, true, now()).unwrap();
+    last.keep();
+    for period in [3, 4_000, 4_000_000_000, u32::MAX] {
+        assert_eq!(
+            begin_again(&mut ann, &mut ben, period, 1).err(),
+            Some(Error::WrongPeriod)
+        );
+        let prepared = begin_again(&mut last.again(), &mut ben, period, 2).unwrap();
+        let refused = join_again(&mut ben, &prepared, period, 3).err();
+        assert_eq!(refused, Some(Error::WrongPeriod));
     }
-    assert!(ann.seal(1, "still here").is_ok());
-    assert!(begin_again(&mut ann, &mut ben, u32::MAX, 4).is_err());
+    let prepared = begin_again(&mut ann, &mut ben, 2, 1).unwrap();
+    // A start that says another number than the server does not count.
+    assert!(join_again(&mut ben, &prepared, 3, 2).is_err());
+    let brief = join_again(&mut ben, &prepared, 2, 2).unwrap();
+    assert_eq!(brief.period, 2);
+
+    let prepared = begin_again(&mut last, &mut ben, u32::MAX, 2).unwrap();
+    ben.core.chat_skip(&CHAT.0, 3, true, now()).unwrap();
+    let brief = join_again(&mut ben, &prepared, u32::MAX, 4).unwrap();
+    assert_eq!(brief.period, u32::MAX);
+    assert!(last.seal(1, "still here").is_ok());
+    assert!(begin_again(&mut last, &mut ben, u32::MAX, 4).is_err());
+}
+
+/// Ben's phone gets another entry on his list: a recovery key.
+fn longer_list(ben: &mut Phone, output: u8) {
+    let passkey = PasskeySecret::Prf {
+        credential: "Y3JlZGVudGlhbA".into(),
+        output: Raw(vec![output; 32]),
+    };
+    let made = ben.core.recovery_create(&passkey, now()).unwrap();
+    ben.core.list_accepted(&made.entry, now()).unwrap();
+    ben.entries.push(made.entry);
+    ben.keep();
+}
+
+/// A lost laptop and a server that helps it: the keys are true, but the chat has long gone on without them.
+#[test]
+fn a_device_of_a_former_identity_or_of_an_older_list_begins_no_new_period() {
+    // Another identity.
+    let (mut ann, ben, _) = accepted();
+    let mut lost = ben.again();
+    lost.core.chat_skip(&CHAT.0, 2, true, now()).unwrap();
+    let mut fresh = Phone::new(BEN);
+    fresh.learn(&ann);
+    ann.learn(&fresh);
+    let prepared = begin_again(&mut fresh, &mut ann, 2, 1).unwrap();
+    join_again(&mut ann, &prepared, 2, 2).unwrap();
+    let theirs = begin_again(&mut lost, &mut ann, 3, 2).unwrap();
+    let refused = join_again(&mut ann, &theirs, 3, 3).err();
+    assert_eq!(refused, Some(Error::ChangeRefused));
+    assert_eq!(ann.core.brief(&CHAT.0, now()).unwrap().period, 2);
+
+    // The same identity with an older number.
+    let (mut ann, mut ben, _) = accepted();
+    let mut lost = ben.again();
+    lost.core.chat_skip(&CHAT.0, 2, true, now()).unwrap();
+    longer_list(&mut ben, 1);
+    ann.learn(&ben);
+    let prepared = begin_again(&mut ben, &mut ann, 2, 1).unwrap();
+    join_again(&mut ann, &prepared, 2, 2).unwrap();
+    let theirs = begin_again(&mut lost, &mut ann, 3, 2).unwrap();
+    let refused = join_again(&mut ann, &theirs, 3, 3).err();
+    assert_eq!(refused, Some(Error::ChangeRefused));
+}
+
+/// Whoever opens the app late knows newer lists than those that stood when the period was begun. Its texts
+/// were true when they were written, and nothing in the chat goes back.
+#[test]
+fn a_period_is_entered_although_its_author_has_another_phone_by_now() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    let prepared = begin_again(&mut ben, &mut ann, 2, 1).unwrap();
+    queue.0.push(None);
+    queue.text(&ben.seal(1, "written before I lost my phone").unwrap());
+    let fresh = Phone::new(BEN);
+    ann.learn(&fresh);
+    join_again(&mut ann, &prepared, 2, 2).unwrap();
+    let mut late = queue.at(3);
+    late.period = 2;
+    assert_eq!(open(&mut ann, late), "written before I lost my phone");
+    // Nothing is written to the lost phone.
+    assert_eq!(ann.seal(2, "sorry to hear").err(), Some(Error::Held));
+}
+
+#[test]
+fn a_new_period_changes_neither_the_kind_nor_the_people_of_a_chat_of_two() {
+    let (ann, _, _) = accepted();
+    let mut eve = Phone::new(Uid([0xee; 16]));
+    let mut ann = ann.again();
+    ann.learn(&eve);
+    let role = |account, role| RoleOf { account, role };
+    let start = |kind, roster: Vec<RoleOf>, package| StartInput {
+        chat: CHAT,
+        kind,
+        period: 2,
+        roster,
+        packages: vec![package],
+        previous_place: Some(1),
+        now: now(),
+    };
+    let eves = Uid(eve.core.account());
+    for (kind, roles) in [
+        (
+            Kind::Dm,
+            vec![role(ANN, Role::Member), role(eves, Role::Member)],
+        ),
+        (
+            Kind::Group,
+            vec![role(ANN, Role::Owner), role(eves, Role::Member)],
+        ),
+    ] {
+        let package = eve.package();
+        let refused = ann
+            .again()
+            .core
+            .chat_start(start(kind, roles, package))
+            .err();
+        assert_eq!(refused, Some(Error::BindingMismatch));
+    }
+}
+
+/// What a text says its author had read last.
+fn author_read(phone: &mut Phone, envelope: Envelope) -> Value {
+    let input = json!({
+        "envelope": {
+            "chat": envelope.chat, "period": envelope.period, "place": envelope.place, "kind": "text",
+            "message": envelope.message, "bytes": envelope.bytes,
+        },
+        "now": now(),
+    });
+    let answer = phone.core.call("chats.open", input).unwrap();
+    assert_eq!(answer["item"]["type"], "text");
+    answer["item"]["authorRead"].clone()
+}
+
+/// Two devices are shown one chat in two orders, by the server's places alone.
+#[test]
+fn a_text_says_which_text_its_author_had_read_last() {
+    let (mut ann, mut ben, queue) = accepted();
+    let keep = ann.seal(1, "Shall I keep the house?").unwrap();
+    let mut bens = Queue(queue.0.clone());
+    bens.text(&keep);
+    assert_eq!(author_read(&mut ben, bens.at(2)), Value::Null);
+    let yes = ben.seal(2, "Yes").unwrap();
+    let sell = ann.seal(3, "Or shall I sell it?").unwrap();
+    bens.text(&yes);
+    bens.text(&sell);
+
+    let mut anns = Queue(queue.0.clone());
+    for text in [&keep, &sell, &yes] {
+        anns.text(text);
+    }
+    let first = json!({ "place": 2, "message": keep.message });
+    assert_eq!(author_read(&mut ann, anns.at(2)), Value::Null);
+    assert_eq!(author_read(&mut ann, anns.at(3)), Value::Null);
+    // The question about selling stands above the answer, and Ben had not read it.
+    assert_eq!(author_read(&mut ann, anns.at(4)), first);
+    // To Ben, Ann's own texts count for her as soon as the server has given them back to her.
+    assert_eq!(author_read(&mut ben, bens.at(3)), first);
+    assert_eq!(author_read(&mut ben, bens.at(4)), Value::Null);
+
+    // A change of keys is no text, and a new period forgets nothing.
+    let change = ann.renew();
+    anns.change(&change);
+    ann.read(&anns);
+    let mut ann = ann.again();
+    let prepared = begin_again(&mut ann, &mut ben, 2, 5).unwrap();
+    ben.core.chat_skip(&CHAT.0, 5, true, now()).unwrap();
+    join_again(&mut ben, &prepared, 2, 6).unwrap();
+    let mut on = Queue(anns.0.clone());
+    on.0.push(None);
+    on.text(&ann.seal(4, "So I keep it").unwrap());
+    let mut next = on.at(7);
+    next.period = 2;
+    let last = json!({ "place": 4, "message": yes.message });
+    assert_eq!(author_read(&mut ben, next), last);
+}
+
+#[test]
+fn only_the_digits_on_the_screen_are_confirmed_and_not_those_of_a_later_identity() {
+    let (mut ann, mut ben, _) = accepted();
+    ben.learn(&ann);
+    let of = |now| json!({ "account": BEN, "now": now });
+    let shown = ann.core.call("numbers.make", of(now())).unwrap()["value"].clone();
+    let code = shown["code"].as_str().unwrap().to_owned();
+    // While the two read them to each other, the server names another identity for Ben.
+    ann.learn(&Phone::new(BEN));
+    let mut confirm = |input: Value| ann.core.call("numbers.confirm", input);
+    let with = |code: &str| json!({ "account": BEN, "code": code, "now": now() });
+    let answer = confirm(with(&code)).unwrap();
+    assert_eq!(answer["matches"], json!(false));
+    assert_eq!(answer["contact"]["compared"], Value::Null);
+    assert!(answer["writes"].as_array().unwrap().is_empty());
+    // Without the digits that were shown nothing is confirmed at all.
+    assert_eq!(confirm(of(now())).err(), Some(Error::Malformed));
+    let now_shown = confirm(with("")).unwrap();
+    assert_eq!(now_shown["matches"], json!(false));
+    let code = ann.core.number(&BEN.0, now()).unwrap().code;
+    let answer = ann.core.call("numbers.confirm", with(&code)).unwrap();
+    assert_eq!(answer["matches"], json!(true));
+    assert_eq!(answer["contact"]["compared"]["stillTrue"], json!(true));
 }
 
 #[test]
@@ -387,7 +583,7 @@ fn two_true_entries_under_one_number_end_the_trust_in_a_list() {
         if was_compared {
             ben.learn(&ann);
             let code = ben.core.number(&ANN.0, now()).unwrap().code;
-            let (matches, _) = ann.core.compare(&BEN.0, Some(&code), now()).unwrap();
+            let (matches, _) = ann.core.compare(&BEN.0, &code, now()).unwrap();
             assert!(matches);
         }
         for (phone, output) in [(&mut ben, 1), (&mut thief, 2)] {

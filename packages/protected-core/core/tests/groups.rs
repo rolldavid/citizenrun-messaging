@@ -514,7 +514,11 @@ fn a_new_period_gives_nobody_a_role_even_if_the_server_lets_it_through() {
     let brief = world.phones[CAT].chat_skip(&CHAT.0, 3, true, now());
     assert_eq!(brief.unwrap().state, ChatState::Broken);
     assert!(world.join_period(CAT, &invitation, 3, 2).is_err());
-    // One with the true roles is taken.
+    // One with the true roles is taken. Ann has refused the wrong one as well, and passed its place.
+    assert!(world.join_period(ANN, &invitation, 3, 2).is_err());
+    world.phones[ANN]
+        .chat_skip(&CHAT.0, 3, true, now())
+        .unwrap();
     let right = world.begin(ANN, &GROUP, 3, 3);
     world.join_period(CAT, &right, 4, 3).unwrap();
     world.join_period(DAN, &right, 4, 3).unwrap();
