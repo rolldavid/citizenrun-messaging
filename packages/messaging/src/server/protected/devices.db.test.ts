@@ -9,6 +9,7 @@ import { DeviceIdTakenError, deviceLists, readDeviceList, readDevices } from './
 import { claimPackages, countPackages, keyPackages } from './packages.ts';
 import { pairings, readPairing } from './pairings.ts';
 import { PROTECTED_STORE_TABLES } from './tables.ts';
+import { person, start } from './testing/chats.ts';
 import { makeFake, readFake } from './testing/fake-checks.ts';
 import { SECONDS, deviceOf, firstPhone, host, phone, protectedDatabase } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
@@ -68,7 +69,12 @@ async function ask(two: Phone, now = NOW) {
 }
 
 /** Lets `two` in with a code, as `one`. */
-async function link(one: Phone, two: Phone, alongside = () => Promise.resolve(7)) {
+async function link(
+  one: Phone,
+  two: Phone,
+  alongside: Parameters<typeof approvePairing>[1]['alongside'] = () => Promise.resolve(7),
+  lists = 0,
+) {
   const { code } = await ask(two);
   await one.core.link.read(code.text, code.offer, SECONDS);
   const approval = await one.core.link.approve(code.request, SECONDS);
@@ -81,6 +87,7 @@ async function link(one: Phone, two: Phone, alongside = () => Promise.resolve(7)
       entry: approval.entry,
       expected: list?.number ?? 0,
       answer: approval.answer,
+      lists,
       alongside,
       now: NOW,
     }),
@@ -450,6 +457,22 @@ describe('a pairing', () => {
     expect(await devicesOf(one)).toEqual([one.core.device.device]);
   });
 
+  it('is let in by who knows the own group as it is, and moves its number itself', async () => {
+    const one = await person(db());
+    const begun = await start(db(), one, { kind: 'own' }, []);
+    if (!begun.ok) throw new Error(begun.code);
+    await withOwnGroup(one);
+    const { id, lists } = begun.queue;
+    const late = await link(one, await phone(one.account), undefined, lists - 1);
+    expect(late.approved).toEqual({ ok: false, code: 'list_changed' });
+    expect(await devicesOf(one)).toEqual([one.core.device.device]);
+    const seen: unknown[] = [];
+    const place = (own: unknown) => Promise.resolve(seen.push(own));
+    const { approved } = await link(one, await phone(one.account), place, lists);
+    expect(approved).toMatchObject({ ok: true });
+    expect(seen).toEqual([{ id, lists: lists + 1 }]);
+  });
+
   it('is used once, and is over after ten minutes', async () => {
     const one = await firstPhone(db());
     await withOwnGroup(one);
@@ -464,6 +487,7 @@ describe('a pairing', () => {
           entry: approval.entry,
           expected: 2,
           answer: SEALED,
+          lists: 0,
           alongside: () => Promise.resolve(7),
           now,
         }),
@@ -493,6 +517,7 @@ describe('a pairing', () => {
           entry: approval.entry,
           expected: 1,
           answer: SEALED,
+          lists: 0,
           alongside: () => Promise.resolve(7),
           now: NOW,
         }),

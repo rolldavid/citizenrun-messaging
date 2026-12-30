@@ -398,6 +398,16 @@ export const ProtectedMessageStateSchema = named(
 );
 
 /** Tells an open app that something changed. */
+/** Who is reported, and an id by chance: the same report sent again is the same one. */
+export const ProtectedReportBodySchema = named(
+  'ProtectedReportBody',
+  z.strictObject({ id, person: id }),
+);
+export const ProtectedReportTakenSchema = named(
+  'ProtectedReportTaken',
+  z.object({ received: z.literal(true) }),
+);
+
 export const ProtectedFrameSchema = named(
   'ProtectedFrame',
   z.discriminatedUnion('type', [
