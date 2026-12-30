@@ -67,8 +67,12 @@ export type EngineState =
   | 'locked'
   /** This device's keys lost their place, or it is on no list any more. */
   | 'device'
-  /** Something nobody has thought of. It is tried again by itself. */
+  /** Something nobody has thought of, or a no of the server to it all. It is tried again by itself. */
   | 'failed';
+/** A definite no of the server: what was asked, without any id of it, and the server's own code. */
+export type Refusal = { chat: Uuid | null; route: string | null; reason: string | null };
+
+type Done = 'went' | 'read_first' | 'nothing_left';
 
 /** Ends the work on a chat for now, with the reason its texts wait for. */
 class Waits extends Error {
@@ -106,6 +110,10 @@ export class Engine {
   #cancelAsk: (() => void) | null = null;
   #isClosed = false;
   #state: EngineState = 'ready';
+  /** For tests and for whoever looks for a fault. No screen shows it: a text has its own word. */
+  lastRefusal: Refusal | null = null;
+  /** Chats whose change or new period was refused, and was made once more since. */
+  readonly #refusedOnce = new Set<Uuid>();
 
   static async open(
     host: EngineHost,
@@ -271,7 +279,20 @@ export class Engine {
       return;
     }
     await this.#settleOwnStep();
-    const news = await this.#post.chats();
+    // A no to one question does not keep the texts of the others waiting.
+    const refusals: PostError[] = [];
+    const unlessRefused = async (work: () => Promise<void>): Promise<void> => {
+      try {
+        await work();
+      } catch (error) {
+        if (!(error instanceof PostError) || error.code !== 'refused') throw error;
+        refusals.push(error);
+      }
+    };
+    let news: readonly ChatNews[] = [];
+    await unlessRefused(async () => {
+      news = await this.#post.chats();
+    });
     await this.#kept.move(async (move) => {
       for (const one of news) await this.#hear(move, one);
     });
@@ -282,14 +303,16 @@ export class Engine {
         one.invitedAt !== null &&
         (status == null || (one.invitedAt > status.place && one.period > status.period));
       if (isInvited && status == null) {
-        await this.#inTurn(one.chat, async () => {
-          await this.#lists.read(one.chat);
-          await this.#join(one.chat, one.invitedAt ?? 0, one.period);
-        });
+        await unlessRefused(() =>
+          this.#inTurn(one.chat, async () => {
+            await this.#lists.read(one.chat);
+            await this.#join(one.chat, one.invitedAt ?? 0, one.period);
+          }),
+        );
       }
     }
     await this.#gather();
-    await this.#fetch(news.map(({ chat }) => chat));
+    await unlessRefused(() => this.#fetch(news.map(({ chat }) => chat)));
     let renewals = 0;
     const work = [...this.#kept.chats.values()].map((row) => {
       const isDue = this.#isRenewalDue(row);
@@ -301,6 +324,8 @@ export class Engine {
     );
     await this.#errands.run();
     this.#reportLater();
+    const [refusal] = refusals;
+    if (refusal !== undefined) throw refusal;
   }
 
   /** A chat was begun here with somebody who has begun one as well: what was written goes there. */
@@ -826,10 +851,18 @@ export class Engine {
 
   /** Everything a chat has to tell the server, one step after the other. */
   async #work(chat: Uuid, mayRenew: boolean): Promise<void> {
+    const step = async (): Promise<Done> => {
+      try {
+        if (!(await this.#devices.ready())) throw new Waits('not_in');
+        return await this.#step(chat, mayRenew);
+      } catch (error) {
+        if (!(error instanceof PostError) || error.code !== 'refused') throw error;
+        return this.#afterRefusal(chat, error, mayRenew);
+      }
+    };
     try {
-      if (!(await this.#devices.ready())) throw new Waits('not_in');
       for (let tries = 0; tries < CLIENT_PACE.triesInARow;) {
-        const done = await this.#step(chat, mayRenew);
+        const done = await step();
         if (done === 'nothing_left') return;
         // Others were faster, and what this device goes by is over.
         if (done === 'read_first') tries += 1;
@@ -848,7 +881,35 @@ export class Engine {
     }
   }
 
-  async #step(chat: Uuid, mayRenew: boolean): Promise<'went' | 'read_first' | 'nothing_left'> {
+  /**
+   * The server said no to something a text needed before it, or to what the chat itself wanted. The same
+   * question would get the same answer: the text is "not sent", and the person may try it again.
+   */
+  async #afterRefusal(chat: Uuid, { route, reason }: PostError, mayRenew: boolean): Promise<Done> {
+    this.lastRefusal = { chat, route, reason };
+    const row = this.#kept.chats.get(chat);
+    if (row === undefined) return 'nothing_left';
+    if (row.takenAt !== null || row.wantsChange) {
+      await this.#kept.move((move) => {
+        move.changeChat(chat, { takenAt: null, wantsChange: false });
+        return Promise.resolve();
+      });
+      return 'read_first';
+    }
+    if (mayRenew && this.#isRenewalDue(row)) {
+      const { renewalPutOffSeconds } = CLIENT_PACE;
+      this.#noRenewalBefore.set(chat, this.#host.now() + renewalPutOffSeconds);
+      return 'read_first';
+    }
+    const next = (await this.#kept.outgoing(chat)).find(({ state }) => !isStuck(state));
+    if (next === undefined) return 'nothing_left';
+    // One that may have arrived is not called "not sent".
+    if (next.sealed !== null) throw new Waits('later');
+    await this.#notStored(next, { state: 'refused', refusal: reason });
+    return 'went';
+  }
+
+  async #step(chat: Uuid, mayRenew: boolean): Promise<Done> {
     const row = this.#kept.chats.get(chat);
     if (row === undefined) return 'nothing_left';
     if (row.takenAt !== null) {
@@ -1047,7 +1108,8 @@ export class Engine {
         return 'read_first';
       }
       if (error.code === 'refused') {
-        const { reason } = error;
+        const { reason, route } = error;
+        this.lastRefusal = { chat, route, reason };
         const age = this.#host.now() - next.time;
         if (reason === 'id_out_of_window' && age > CLIENT_PACE.newIdAfterSeconds) {
           // Its time ran out on the way. With an id of today it is another try.
@@ -1400,10 +1462,13 @@ export class Engine {
     { prepared, lists }: Extract<OutgoingChange, { way: 'change' }>,
   ): Promise<'went' | 'read_first'> {
     let place: number | null = null;
+    let refusal: PostError | null = null;
     try {
       ({ place } = await this.#post.change(chat, prepared, lists));
+      this.#refusedOnce.delete(chat);
     } catch (error) {
       if (!(error instanceof PostError)) throw error;
+      if (this.#isRefusedAgain(chat, error)) refusal = error;
       if (prepared.isRenewal && error.code === 'later') {
         // Enough others had their turn today. Nobody has to know, and no text waits for it.
         const { renewalPutOffSeconds } = CLIENT_PACE;
@@ -1426,7 +1491,16 @@ export class Engine {
       move.took(await this.#core.chats.dropped(chat));
       move.changeChat(chat, { pending: null });
     });
+    if (refusal !== null) throw refusal;
     return 'read_first';
+  }
+  /** What was refused is made once more, after the chat was read. Refused again, it will always be. */
+  #isRefusedAgain(chat: Uuid, { code, route, reason }: PostError): boolean {
+    if (code !== 'refused') return false;
+    this.lastRefusal = { chat, route, reason };
+    const isAgain = this.#refusedOnce.delete(chat);
+    if (!isAgain) this.#refusedOnce.add(chat);
+    return isAgain;
   }
 
   async #devicesOf(people: readonly Uuid[]): Promise<DeviceRef[]> {
@@ -1458,7 +1532,9 @@ export class Engine {
       if (learned === 'held') throw new Waits('lists_missing', person);
     }
     const devices = await this.#devicesOf(people);
-    const packages = devices.length === 0 ? [] : await this.#post.packages(chat, devices);
+    // The server knows no chat yet that nobody has begun.
+    const known = before === null ? null : chat;
+    const packages = devices.length === 0 ? [] : await this.#post.packages(known, devices);
     if (person !== null && !packages.some((one) => one.account === person)) {
       throw new Waits('keys_missing', person);
     }
@@ -1522,11 +1598,16 @@ export class Engine {
           await this.#forget(chat, null, null);
           throw new Waits('later');
         }
+        this.lastRefusal = { chat, route: error.route, reason: error.reason };
         await this.#forget(chat, pending.text?.message ?? null, error.reason);
         return 'went';
       }
-      return this.#lostStart(row, pending);
+      const isAgain = this.#isRefusedAgain(chat, error);
+      const done = await this.#lostStart(row, pending);
+      if (isAgain && done === 'read_first') throw error;
+      return done;
     }
+    this.#refusedOnce.delete(chat);
     if (news.chat !== chat) {
       await this.#moveTo(chat, news);
       return 'went';
@@ -1738,7 +1819,9 @@ export class Engine {
     } catch (error) {
       if (error instanceof PostError) {
         const isDevice = error.code === 'state_old' || error.code === 'device_gone';
-        this.#setState(isDevice ? 'device' : 'offline');
+        const isNo = error.code === 'refused';
+        if (isNo) this.lastRefusal = { chat: null, route: error.route, reason: error.reason };
+        this.#setState(isDevice ? 'device' : isNo ? 'failed' : 'offline');
         if (error.code === 'device_gone' && this.#failures === 0) {
           this.#devices.doubt();
           this.#retryLater(null);

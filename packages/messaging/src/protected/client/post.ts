@@ -83,15 +83,19 @@ export class PostError extends Error {
   /** With `refused`, the server's own code for the screen; else null. */
   readonly reason: string | null;
   readonly afterSeconds: number | null;
+  /** What was asked, without any id of it. */
+  readonly route: string | null;
   constructor(
     code: PostErrorCode,
     reason: string | null = null,
     afterSeconds: number | null = null,
+    route: string | null = null,
   ) {
     super(code);
     this.code = code;
     this.reason = reason;
     this.afterSeconds = afterSeconds;
+    this.route = route;
   }
 }
 

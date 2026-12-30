@@ -381,6 +381,51 @@ describe('a text that cannot go', () => {
     expect(await ann.engine.kept.outgoing(chat)).toEqual([]);
   });
 
+  it('is not sent when the server says no to what it needs first, and may be tried again', async () => {
+    const ann = await world.device('ann');
+    const ben = await world.device('ben');
+    const chat = await ann.engine.begin(ben.account);
+    for (const [route, status, reason] of [
+      ['POST /chat-identities', 400, 'invalid_request'],
+      ['POST /chat-packages', 404, 'not_found'],
+      ['POST /protected-chats', 400, 'invalid_request'],
+    ] as const) {
+      world.office.fault = (asked) => (asked === route ? new ServerRefusal(status, reason) : null);
+      const message = await ann.write(chat, `after ${route}`);
+      const refused = { message, state: 'refused', refusal: reason };
+      expect(await ann.engine.kept.outgoing(chat)).toMatchObject([refused]);
+      expect(ann.engine.lastRefusal).toEqual({ chat, route, reason });
+      expect(ann.engine.state).toBe('ready');
+      // Nobody asks the same again until the person does.
+      world.office.asked();
+      await world.pass(3_600);
+      expect(world.office.asked(ann.account)).not.toContain(route);
+      expect(await ann.engine.kept.outgoing(chat)).toMatchObject([refused]);
+      expect(await ann.engine.discard(message)).toBe(true);
+    }
+    world.office.fault = () => new ServerRefusal(404, 'not_found');
+    const message = await ann.write(chat, 'hello');
+    world.office.fault = () => null;
+    await ann.engine.sendAgain(message);
+    await ben.engine.sync();
+    expect(await ben.reads(chat)).toEqual(['other: hello']);
+  });
+
+  it('goes although the server says no to another chat', async () => {
+    const { ann, ben, chat } = await pair();
+    world.office.fault = (route) =>
+      route === 'GET /chat-queues' ? new ServerRefusal(400, 'invalid_request') : null;
+    await ann.engine.sync();
+    expect(ann.engine.state).toBe('failed');
+    expect(ann.engine.lastRefusal).toMatchObject({ route: 'GET /chat-queues' });
+    await ann.write(chat, 'one');
+    expect(await ann.reads(chat)).toEqual(['me: first', 'me: one']);
+    world.office.fault = () => null;
+    await world.pass(600);
+    expect(ann.engine.state).toBe('ready');
+    expect(await ben.reads(chat)).toEqual(['other: first', 'other: one']);
+  });
+
   it('is not sent on another day without a question, but for one the server has', async () => {
     const { ann, ben, chat } = await pair();
     world.office.fault = (route) => (route.endsWith('/texts') ? 'unanswered' : null);
@@ -489,6 +534,9 @@ describe('reading', () => {
     const { ann, ben, chat } = await pair();
     ben.kill();
     for (let at = 0; at < 130; at += 1) await ann.write(chat, `text ${at}`);
+    // The server takes sixty a minute: the rest goes by itself.
+    await world.pass(300);
+    expect(await ann.engine.kept.outgoing(chat)).toEqual([]);
     world.office.answerSize = 40;
     await ben.restart();
     expect(await ben.reads(chat)).toHaveLength(131);

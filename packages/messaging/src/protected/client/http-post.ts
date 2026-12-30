@@ -62,6 +62,8 @@ const CODES: Readonly<Record<string, PostErrorCode>> = {
   list_changed: 'read_first',
   state_old: 'state_old',
   device_not_active: 'device_gone',
+  // In no group of this chat: the queue tells how it left, and another device takes it in.
+  device_not_in_chat: 'read_first',
   // The value it signed ran out, or was another one's. The next try gets a new one.
   proof_invalid: 'later',
   // The person signs in once more, and asks for it again.
@@ -69,14 +71,16 @@ const CODES: Readonly<Record<string, PostErrorCode>> = {
   protected_paused: 'later',
   too_many_changes: 'later',
 };
-function errorOf(error: unknown): PostError {
+function errorOf(error: unknown, route: string): PostError {
   if (error instanceof PostError) return error;
-  if (!(error instanceof ServerRefusal)) return new PostError('no_answer');
+  if (!(error instanceof ServerRefusal)) return new PostError('no_answer', null, null, route);
   const { status, code, afterSeconds } = error;
   // Of an error of its own a server cannot say what it has stored.
-  if (status >= 500 && CODES[code] === undefined) return new PostError('no_answer');
+  if (status >= 500 && CODES[code] === undefined) {
+    return new PostError('no_answer', null, afterSeconds, route);
+  }
   const known = CODES[code] ?? (status === 429 || status === 401 ? 'later' : 'refused');
-  return new PostError(known, known === 'refused' ? code : null, afterSeconds);
+  return new PostError(known, known === 'refused' ? code : null, afterSeconds, route);
 }
 
 /** Bytes of the server. What is no base64url is no answer. */
@@ -135,7 +139,7 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
         body: input.body ?? null,
       })) as Answer<R>;
     } catch (error) {
-      throw errorOf(error);
+      throw errorOf(error, route);
     }
   };
   /** Small trees go with the change, large ones ahead of it. */
@@ -246,7 +250,7 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
     },
     async accept(chat, conversation) {
       await host.accept(conversation, chat).catch((error: unknown) => {
-        throw errorOf(error);
+        throw errorOf(error, 'accept');
       });
     },
     async read(chat, message) {
@@ -258,7 +262,7 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
 
     async block(person, isBlocked) {
       await host.block(person, isBlocked).catch((error: unknown) => {
-        throw errorOf(error);
+        throw errorOf(error, 'block');
       });
     },
     async report(id, person) {

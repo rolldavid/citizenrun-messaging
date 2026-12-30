@@ -400,7 +400,9 @@ describe('"Start fresh", after every device of somebody is lost', () => {
   it('wants a sign-in of the last minutes', async () => {
     const { world, chats } = await lost();
     world.office.signedInAt = world.office.now - 3_600;
-    await expect(chats.startFresh(null)).rejects.toMatchObject({ reason: 'sign_in_again' });
+    await expect(chats.startFresh(null)).rejects.toMatchObject({
+      reason: 'recent_sign_in_required',
+    });
     expect(await chats.device(null)).toMatchObject({ state: 'new', hasOthers: true });
     world.office.signedInAt = null;
     await chats.startFresh(null);
@@ -571,7 +573,8 @@ describe('a second device of the same person', () => {
     const { world, ann, ben, chat, web } = await linked();
     const pad = await world.device('ann', 'iPad');
     await scan(web, pad);
-    await world.pass(120);
+    // Three devices write to one group at once: a name may come with a later try.
+    await world.pass(600);
     for (const who of [ann, web, pad]) {
       const devices = await chatsOf(who.engine).devices(null);
       expect(devices.map(({ name }) => name)).toEqual(['iPhone', 'Browser', 'iPad']);

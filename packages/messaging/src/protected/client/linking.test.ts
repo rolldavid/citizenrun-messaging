@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { ServerRefusal } from './http-post.ts';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import type { Uuid } from '../types.ts';
@@ -228,6 +229,29 @@ describe('linking a second device', () => {
     await ben.write(chat, 'to both');
     await world.pass(60);
     expect(await web.reads(chat)).toEqual(['other: to both']);
+  });
+
+  it('leaves a text "not sent" when the change it waits for is refused each time', async () => {
+    const { ann, ben, chat } = await pair();
+    const web = await world.device('ben', 'Browser');
+    world.office.fault = (route) =>
+      route.endsWith('/changes') ? new ServerRefusal(404, 'not_found') : null;
+    await link(ben, web);
+    await world.pass(60);
+    const message = await ann.write(chat, 'one');
+    await world.pass(60);
+    expect(await ann.engine.kept.outgoing(chat)).toMatchObject([
+      { message, state: 'refused', refusal: 'not_found' },
+    ]);
+    world.office.asked();
+    await world.pass(3_600);
+    const again = world.office.asked().filter((route) => route.endsWith('/changes'));
+    expect(again).toEqual([]);
+    world.office.fault = () => null;
+    await ann.engine.sendAgain(message);
+    await world.pass(60);
+    expect(await ben.reads(chat)).toEqual(['other: before', 'other: one']);
+    expect(await web.reads(chat)).toEqual(['other: one']);
   });
 
   it('is done once, whenever either application ends', async () => {
