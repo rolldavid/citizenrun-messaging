@@ -1,0 +1,60 @@
+import { readFileSync } from 'node:fs';
+import { z } from 'zod';
+import { describe, expect, it } from 'vitest';
+import * as messages from './messages/index.ts';
+import * as rooms from './rooms/index.ts';
+import * as schemas from './schemas/index.ts';
+import * as server from './server/index.ts';
+
+/** The files an entry loads when it runs. A type costs nothing. */
+function loaded(file: string, seen = new Set<string>()): Set<string> {
+  if (seen.has(file)) {
+    return seen;
+  }
+  seen.add(file);
+  const text = readFileSync(new URL(file, import.meta.url), 'utf8');
+  const imports = /^(?:import|export) (?!type )(?:[^;']*? from )?'([^']+)'/gm;
+  for (const [, specifier = ''] of text.matchAll(imports)) {
+    if (specifier.startsWith('.')) {
+      const path = new URL(specifier, new URL(file, 'file:///')).pathname;
+      loaded(`.${path}`, seen);
+    } else {
+      seen.add(specifier);
+    }
+  }
+  return seen;
+}
+
+describe('the entries', () => {
+  it('a page that needs a number or a rule does not load the library of schemas', () => {
+    expect([...loaded('./messages/constants.ts')]).toEqual(['./messages/constants.ts']);
+    expect(loaded('./messages/index.ts')).not.toContain('zod');
+    expect(loaded('./rooms/index.ts')).not.toContain('zod');
+    // The names and the numbers a server alone needs are not in what a chat loads.
+    expect(loaded('./rooms/index.ts')).not.toContain('./rooms/constants.ts');
+    expect(loaded('./rooms/index.ts')).not.toContain('./rooms/file-name.ts');
+  });
+
+  it('the shape an account answer holds loads nothing else of messaging', () => {
+    expect([...loaded('./schemas/dm-policy.ts')]).toEqual(['./schemas/dm-policy.ts', 'zod']);
+  });
+
+  it('no name means two things', () => {
+    const names = [messages, rooms, schemas, server].flatMap((entry) => Object.keys(entry));
+    expect(names.filter((name, at) => names.indexOf(name) !== at)).toEqual([]);
+  });
+
+  it('every shape of a request or an answer has a name of its own', () => {
+    const inner = ['MessageIdSchema', 'SubjectKindSchema'];
+    const ids: string[] = [];
+    for (const [name, schema] of Object.entries(schemas)) {
+      if (schema instanceof z.ZodType && !inner.includes(name)) {
+        const id = z.globalRegistry.get(schema)?.id;
+        expect(`${id ?? 'none'}Schema`, name).toBe(name);
+        ids.push(id ?? '');
+      }
+    }
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toHaveLength(53);
+  });
+});

@@ -10,7 +10,32 @@
   },
   "type": "module",
   "sideEffects": false,
-  "exports": {},
+  "exports": {
+    "./constants": {
+      "types": "./dist/messages/constants.d.ts",
+      "default": "./dist/messages/constants.js"
+    },
+    "./messages": {
+      "types": "./dist/messages/index.d.ts",
+      "default": "./dist/messages/index.js"
+    },
+    "./rooms": {
+      "types": "./dist/rooms/index.d.ts",
+      "default": "./dist/rooms/index.js"
+    },
+    "./schemas": {
+      "types": "./dist/schemas/index.d.ts",
+      "default": "./dist/schemas/index.js"
+    },
+    "./schemas/dm-policy": {
+      "types": "./dist/schemas/dm-policy.d.ts",
+      "default": "./dist/schemas/dm-policy.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "default": "./dist/server/index.js"
+    }
+  },
   "peerDependencies": {
     "zod": "^4.6.7"
   },

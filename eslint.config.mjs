@@ -55,7 +55,7 @@ export default defineConfig([
   {
     // Nothing portable depends on the server part.
     files: ['packages/*/src/**/*.ts'],
-    ignores: ['packages/*/src/server/**'],
+    ignores: ['packages/*/src/server/**', '**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
         'error',
