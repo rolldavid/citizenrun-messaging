@@ -11,6 +11,7 @@ pub mod chats;
 pub mod core;
 pub mod crypto;
 pub mod error;
+pub mod files;
 pub mod json;
 pub mod limits;
 pub mod link;

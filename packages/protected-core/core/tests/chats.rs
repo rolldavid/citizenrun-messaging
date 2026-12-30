@@ -698,3 +698,45 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
     ben.learn(&again);
     assert_eq!(bodies(&ben.read(&queue))[1], "out");
 }
+
+#[test]
+fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    let (stream, _) = ann.core.file_seal(9).unwrap();
+    let sealed = ann.core.file_piece(stream, b"a picture").unwrap();
+    let handle = ann.core.file_sealed(stream).unwrap();
+    let input = |message: u8, files: Vec<Raw>| SealInput {
+        chat: CHAT,
+        message: Uid([message; 16]),
+        time: now(),
+        reply_to: None,
+        content: json!({ "t": "text", "body": null, "files": [{
+            "kind": "photo", "file": 0, "thumb": null, "name": null, "contentType": "image/webp",
+            "bytes": 9, "width": 1, "height": 1, "durationMs": null
+        }] })
+        .to_string(),
+        files,
+    };
+    queue.text(
+        &ann.core
+            .chat_seal(input(1, vec![Raw(handle.clone())]))
+            .unwrap(),
+    );
+    ann.keep();
+    let Item::Text { files, .. } = ben.read(&queue).remove(0) else {
+        panic!("no text")
+    };
+    // Another handle, for this device, of the same file.
+    assert_ne!(files[0].0, handle);
+    let (stream, size) = ben.core.file_open(&files[0].0).unwrap();
+    assert_eq!(
+        (size, ben.core.file_piece(stream, &sealed).unwrap()),
+        (9, b"a picture".to_vec())
+    );
+    ben.core.file_opened(stream).unwrap();
+
+    // Ben's handle is not Ann's, and content that counts another number of files is refused.
+    let refused = |ann: &mut Phone, files| ann.core.chat_seal(input(2, files)).err();
+    assert_eq!(refused(&mut ann, files), Some(Error::FileDamaged));
+    assert_eq!(refused(&mut ann, Vec::new()), Some(Error::Malformed));
+}

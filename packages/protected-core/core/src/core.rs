@@ -166,6 +166,7 @@ pub struct Core {
     pub(crate) log: Option<Box<dyn KeyLog>>,
     pub(crate) writes: BTreeMap<String, Option<Vec<u8>>>,
     pub(crate) requests: crate::link::Requests,
+    pub(crate) files: crate::files::Files,
     fresh: bool,
 }
 
@@ -274,6 +275,7 @@ impl Core {
             log,
             writes: BTreeMap::new(),
             requests: Default::default(),
+            files: Default::default(),
             fresh,
         })
     }

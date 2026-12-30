@@ -73,6 +73,12 @@ export function openBy(connect: () => CoreDoor): OpenCore {
       (await ask<{ value: T }>(name, input)).value;
     const notYet = <T>(): Promise<T> => Promise.reject(new ProtectedError('internal'));
 
+    const piecesOf = (stream: number) => ({
+      piece: (piece: Uint8Array) => value<Uint8Array>('files.piece', { stream, piece }),
+      // Nobody waits for it, and a file that is gone already is no failure.
+      cancel: () => void ask('files.cancel', { stream }).catch(() => undefined),
+    });
+
     const core: ProtectedCore = {
       isFake: false,
       get device() {
@@ -128,7 +134,32 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         scan: (of, code, now) => ask('numbers.scan', { account: of, code, now }),
         confirm: (of, now) => ask('numbers.confirm', { account: of, now }),
       },
-      files: { seal: notYet, open: notYet },
+      files: {
+        async seal(plainBytes) {
+          const { stream, sealedBytes } = await value<{ stream: number; sealedBytes: number }>(
+            'files.seal',
+            { plainBytes },
+          );
+          return {
+            sealedBytes,
+            ...piecesOf(stream),
+            finish: async () => ({ handle: await value<Uint8Array>('files.sealed', { stream }) }),
+          };
+        },
+        async open(handle) {
+          const { stream, plainBytes } = await value<{ stream: number; plainBytes: number }>(
+            'files.open',
+            { handle },
+          );
+          return {
+            plainBytes,
+            ...piecesOf(stream),
+            finish: async () => {
+              await ask('files.opened', { stream });
+            },
+          };
+        },
+      },
       recovery: {
         state: notYet,
         create: notYet,

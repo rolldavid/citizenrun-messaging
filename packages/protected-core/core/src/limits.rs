@@ -19,6 +19,8 @@ pub const ARCHIVE_STALE: u64 = 14 * DAY;
 pub const FILES_PER_TEXT: usize = 10;
 pub const DEVICE_NAME: usize = 60;
 pub const FILE_PIECE: usize = 64 * KB;
+/// How many files one device seals and opens at the same time.
+pub const FILES_AT_ONCE: usize = 16;
 pub const FILE_BYTES: u64 = 250 * 1024 * 1024;
 pub const DAY: u64 = 86_400;
 /// How far ahead the clock of another device may be.

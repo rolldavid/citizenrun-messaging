@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Error, Result};
 use crate::json::{Hex, Uid};
@@ -9,7 +10,7 @@ use crate::limits::{max, DEVICE_NAME, FILES_PER_TEXT, GROUP_PEOPLE};
 use crate::wire::{Format, Hash, Id, Reader, Writer};
 
 /// The key of one encrypted file. It stands only inside a text and in the sealed handle of a device.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct FileKey {
     pub key: [u8; 32],
     pub nonce: [u8; 7],

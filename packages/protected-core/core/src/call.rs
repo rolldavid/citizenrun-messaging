@@ -295,6 +295,30 @@ impl Core {
                 let of: OfAccount = read(input)?;
                 compared(self.compare(&of.account.0, None, of.now)?)
             }
+            "files.seal" => {
+                let (stream, bytes) = self.file_seal(read::<FileSize>(input)?.plain_bytes)?;
+                Ok(json!({ "value": { "stream": stream, "sealedBytes": bytes } }))
+            }
+            "files.open" => {
+                let (stream, bytes) = self.file_open(&read::<FileHandle>(input)?.handle.0)?;
+                Ok(json!({ "value": { "stream": stream, "plainBytes": bytes } }))
+            }
+            "files.piece" => {
+                let of: FilePiece = read(input)?;
+                Ok(json!({ "value": answer(Raw(self.file_piece(of.stream, &of.piece.0)?))? }))
+            }
+            "files.sealed" => {
+                let handle = self.file_sealed(read::<FileStream>(input)?.stream)?;
+                Ok(json!({ "value": answer(Raw(handle))? }))
+            }
+            "files.opened" => {
+                self.file_opened(read::<FileStream>(input)?.stream)?;
+                Ok(Value::Object(Map::new()))
+            }
+            "files.cancel" => {
+                self.file_cancel(read::<FileStream>(input)?.stream);
+                Ok(Value::Object(Map::new()))
+            }
             "log.lookup" => {
                 let of: OfLog = read(input)?;
                 Ok(json!({ "value": answer(self.log_lookup(&of.name, &of.proof)?)? }))
@@ -325,6 +349,25 @@ impl Core {
             _ => Err(Error::Internal),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileSize {
+    plain_bytes: u64,
+}
+#[derive(Deserialize)]
+struct FileHandle {
+    handle: Raw,
+}
+#[derive(Deserialize)]
+struct FilePiece {
+    stream: u32,
+    piece: Raw,
+}
+#[derive(Deserialize)]
+struct FileStream {
+    stream: u32,
 }
 
 fn signed_entry(signed: crate::core::SignedEntry) -> Result<Value> {

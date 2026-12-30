@@ -1465,10 +1465,7 @@ impl Core {
     fn seal_text(&mut self, input: &SealInput) -> Result<(u64, Vec<u8>)> {
         let id = input.chat.0;
         let kind = self.chat(&id)?.binding.kind;
-        // Handles of files are opened here once files are there.
-        if !input.files.is_empty() {
-            return Err(Error::FileDamaged);
-        }
+        let files = self.file_keys(&input.files)?;
         let body = input.content.clone().into_bytes();
         let meaning = read_content(
             &body,
@@ -1508,7 +1505,7 @@ impl Core {
             own_list,
             place: chat.meta.place,
             log,
-            files: Vec::new(),
+            files,
             body,
         }
         .bytes();
@@ -1735,6 +1732,8 @@ impl Core {
             _ => {}
         }
         let content_hash = Hex(self.crypto.hash(&text.content())?);
+        let files = text.files.iter().map(|f| self.file_handle(f).map(Raw));
+        let files = files.collect::<Result<_>>()?;
         let content = String::from_utf8(text.body).map_err(|_| Error::Malformed)?;
         let known = self
             .known
@@ -1747,7 +1746,7 @@ impl Core {
             time: text.time,
             reply_to: text.reply_to.map(Uid),
             content,
-            files: Vec::new(),
+            files,
             content_hash,
             missing_before,
             log_state: text.log,
