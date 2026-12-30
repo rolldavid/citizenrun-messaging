@@ -6,10 +6,11 @@ use protected_core::json::{Raw, Uid};
 use protected_core::lists::Class;
 use protected_core::recovery::{PasskeySecret, RecoverySetup, RecoveryState};
 use protected_core::state::DeviceState;
+use protected_core::wire::id_of;
 use zeroize::Zeroizing;
 
-const ANN: Uid = Uid([1; 16]);
-const BEN: Uid = Uid([2; 16]);
+const ANN: Uid = Uid(id_of([1; 16]));
+const BEN: Uid = Uid(id_of([2; 16]));
 const DAY: u64 = 86_400;
 const NOW: u64 = 1_800_000_000;
 

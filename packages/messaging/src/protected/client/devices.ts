@@ -8,6 +8,10 @@ import { newChat } from './rows.ts';
 const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
   one.length === two.length && one.every((byte, at) => byte === two[at]);
 
+const isFromAhead = (error: unknown): boolean =>
+  (error instanceof ProtectedError && error.code === 'list_ahead') ||
+  (error instanceof PostError && error.reason === 'list_ahead');
+
 const OUT: readonly DeviceState[] = ['removed', 'replaced', 'state_old'];
 
 /** Makes this device one of its account's, and keeps it able to be written to. */
@@ -32,6 +36,10 @@ export class DeviceSetup {
   codeUntil: UnixSeconds | null = null;
   /** The answer to the last code did not fit it: nothing was connected. */
   hasCodeFailed = false;
+  /** A list says something of days ahead: the clock of this device may be wrong. */
+  get isClockWrong(): boolean {
+    return this.#kept.fromAhead.size > 0;
+  }
   get listEntries(): number {
     return this.entries.length;
   }
@@ -110,14 +118,44 @@ export class DeviceSetup {
     return true;
   }
 
+  /** Notes whether an entry counts as one from days ahead. */
+  async #ofNow(account: Uuid, work: () => Promise<void>): Promise<void> {
+    try {
+      await work();
+      this.#kept.fromAhead.delete(account);
+    } catch (error) {
+      if (isFromAhead(error)) this.#kept.fromAhead.add(account);
+      throw error;
+    }
+  }
+  /**
+   * Sends the entry this device begins a list with. One that was signed while the clock stood days ahead
+   * would be refused until those days have come: another one is signed the next time.
+   */
+  async #sendFirst(name: 'entry' | 'fresh', send: () => Promise<void>): Promise<void> {
+    try {
+      await this.#ofNow(this.#core.device.account, send);
+    } catch (error) {
+      if (isFromAhead(error)) {
+        await this.#kept.move((move) => {
+          move.put('notes', name, '', 0, null);
+          return Promise.resolve();
+        });
+      }
+      throw error;
+    }
+  }
+
   /** What the other devices of this person did to the list. False: this one is on it no more. */
   async #learnOwn(entries: readonly Uint8Array[], proof: LogProof | null): Promise<boolean> {
     const { account, device: self } = this.#core.device;
     const before = await this.#core.lists.own(this.#now());
-    await this.#kept.move(async (move) => {
-      const input = { account, entries, proof, handle: null, now: this.#now() };
-      move.took(await this.#core.lists.learn(input));
-    });
+    await this.#ofNow(account, () =>
+      this.#kept.move(async (move) => {
+        const input = { account, entries, proof, handle: null, now: this.#now() };
+        move.took(await this.#core.lists.learn(input));
+      }),
+    );
     const own = await this.#core.lists.own(this.#now());
     if (own?.identity !== before?.identity) this.state = 'replaced';
     else if (own?.devices.some(({ device }) => device === self) !== true) this.state = 'removed';
@@ -185,7 +223,7 @@ export class DeviceSetup {
     } catch (error) {
       if (!(error instanceof ProtectedError)) throw error;
       // Whoever answered did not see this code, or the server changed something. Another code is needed.
-      this.hasCodeFailed = true;
+      this.hasCodeFailed = error.code !== 'link_expired';
       await this.#endCode(isListed);
       return false;
     }
@@ -224,7 +262,8 @@ export class DeviceSetup {
         return signed.entry;
       });
       try {
-        await this.#post.reset(entry);
+        const signed = entry;
+        await this.#sendFirst('fresh', () => this.#post.reset(signed));
         break;
       } catch (error) {
         if (!(error instanceof PostError) || error.code !== 'read_first' || isLast) throw error;
@@ -264,9 +303,9 @@ export class DeviceSetup {
       });
     }
     const [first] = entries;
-    if (first === undefined) await this.#post.entry(entry, 0);
-    else if (!isSame(first, entry)) return false;
     const accepted = entry;
+    if (first === undefined) await this.#sendFirst('entry', () => this.#post.entry(accepted, 0));
+    else if (!isSame(first, entry)) return false;
     await this.#kept.move(async (move) => {
       move.took(await this.#core.lists.accepted(accepted));
       const { account } = this.#core.device;

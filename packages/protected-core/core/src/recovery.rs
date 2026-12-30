@@ -55,6 +55,9 @@ pub struct RecoveryRecord {
     pub credential: String,
     /// Whether the passkey was seen to open it.
     pub is_checked: bool,
+    /// Another own device said it, and this one never saw the passkey.
+    #[serde(default)]
+    pub is_heard: bool,
     pub written_at: u64,
     /// The last piece that was read while a device is restored, and what opens them.
     pub read: u32,
@@ -66,6 +69,15 @@ impl Drop for RecoveryRecord {
             private.0.zeroize();
         }
     }
+}
+
+/// What another own device says the archive is written to: for the one recovery key it names.
+#[derive(Serialize, Deserialize)]
+pub struct Said {
+    device: Uid,
+    key: Raw,
+    credential: String,
+    at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -80,6 +92,8 @@ pub enum RecoveryState {
 
 pub struct RecoverySetup {
     pub entry: Vec<u8>,
+    /// The id of the recovery key on the list.
+    pub device: Id,
     pub key: Vec<u8>,
     pub sealed: Vec<u8>,
     pub credential: String,
@@ -145,7 +159,7 @@ fn seal_key(
 fn open_key(crypto: &Crypto, account: &Id, bytes: &[u8], passkey: &FromPasskey) -> Result<Opened> {
     let damaged = |_| Error::ArchiveDamaged;
     let mut r = Reader::new(Format::RecoveryKey, bytes, max::RECOVERY_KEY)?;
-    let (theirs, device): (Id, Id) = (r.array()?, r.array()?);
+    let (theirs, device) = (r.id()?, r.id()?);
     let sealed = Sealed {
         kem: r.vec()?.to_vec(),
         sealed: r.vec()?.to_vec(),
@@ -259,6 +273,7 @@ impl Core {
             key: Raw(passkey.pair.public.clone()),
             credential: passkey.credential.clone(),
             is_checked: false,
+            is_heard: false,
             written_at: now,
             read: 0,
             private: None,
@@ -266,6 +281,7 @@ impl Core {
         self.save_recovery()?;
         Ok(RecoverySetup {
             entry: entry.entry,
+            device,
             key: passkey.pair.public,
             sealed,
             credential: passkey.credential,
@@ -300,31 +316,51 @@ impl Core {
         Ok(opens)
     }
 
-    /// Another own device set the recovery up and says what the archive is written to.
+    /// Another own device set the recovery up and says what the archive is written to. It counts for the
+    /// recovery key it names alone, and a later word takes the place of an earlier one.
     pub(crate) fn recovery_heard(&mut self, body: &[u8], now: u64) -> Result<()> {
         #[derive(Deserialize)]
-        struct Said {
+        struct Word {
+            device: Uid,
             key: String,
             credential: String,
         }
-        let said: Said = serde_json::from_slice(body).map_err(|_| Error::Malformed)?;
-        let key = Raw(unbase64(&said.key)?);
-        let on_list = self.own()?.devices.iter();
-        let device = on_list
-            .filter(|d| d.class == Class::Recovery)
-            .map(|d| Uid(d.device))
-            .next();
-        // Said again, or after the recovery was taken away: nothing new.
-        let Some(device) = device else { return Ok(()) };
-        if self.recovery.as_ref().is_some_and(|r| r.device == device) {
+        let word: Word = serde_json::from_slice(body).map_err(|_| Error::Malformed)?;
+        self.device.archive = Some(Said {
+            device: word.device,
+            key: Raw(unbase64(&word.key)?),
+            credential: word.credential,
+            at: now,
+        });
+        self.recovery_said()?;
+        self.save_device()
+    }
+
+    /// The newest word counts once its key stands on the own list. Until then it waits.
+    fn recovery_said(&mut self) -> Result<()> {
+        let is_on = |device: &Uid| {
+            let listed = self
+                .known
+                .own
+                .as_ref()
+                .and_then(|own| own.device(&device.0));
+            listed.is_some_and(|d| d.class == Class::Recovery)
+        };
+        let Some(said) = self.device.archive.take_if(|said| is_on(&said.device)) else {
+            return Ok(());
+        };
+        // What this device made or opened with the passkey itself it knows better.
+        let here = self.recovery.as_ref();
+        if here.is_some_and(|r| r.device == said.device && (!r.is_heard || r.key == said.key)) {
             return Ok(());
         }
         self.recovery = Some(RecoveryRecord {
-            device,
-            key,
+            device: said.device,
+            key: said.key,
             credential: said.credential,
             is_checked: true,
-            written_at: now,
+            is_heard: true,
+            written_at: said.at,
             read: 0,
             private: None,
         });
@@ -388,7 +424,22 @@ impl Core {
         let account = self.known.account;
         let passkey = from_passkey(&self.crypto, &account, secret)?;
         let opened = open_key(&self.crypto, &account, sealed, &passkey)?;
-        let mut list = List::read(&self.crypto, account, &entries)?;
+        let mut list = List::new_here(&self.crypto, account, &entries, now)?;
+        // Made a second time: nothing the server showed before is missing now, but for the own entry,
+        // which it had not taken.
+        if let Some(before) = &self.known.own {
+            let of_others = before
+                .entries
+                .iter()
+                .filter(|(e, _)| e.device != self.device.device.0);
+            for (entry, hash) in of_others {
+                match list.entries.get(entry.number as usize - 1) {
+                    None => return Err(Error::ListOlder),
+                    Some((_, now)) if now != hash => return Err(Error::ListFraud),
+                    Some(_) => {}
+                }
+            }
+        }
         if !opened.is_on(&list) {
             return Err(Error::ArchiveDamaged);
         }
@@ -432,15 +483,15 @@ impl Core {
             entries.push(Raw(bytes.clone()));
             bytes
         };
-        self.device.link = None;
         self.device.entries = entries;
         self.device.state = DeviceState::Waiting;
-        self.set_own(list);
+        self.set_own(list)?;
         self.recovery = Some(RecoveryRecord {
             device: Uid(opened.device),
             key: Raw(passkey.pair.public.clone()),
             credential: passkey.credential.clone(),
             is_checked: true,
+            is_heard: false,
             written_at: now,
             read: 0,
             private: Some(Raw(passkey.pair.private.to_vec())),
@@ -458,12 +509,12 @@ impl Core {
         let private = record.private.as_ref().ok_or(Error::ArchiveDamaged)?;
         let damaged = |_| Error::ArchiveDamaged;
         let mut r = Reader::new(Format::ArchivePiece, bytes, max::ARCHIVE_PIECE)?;
-        let account: Id = r.array().map_err(damaged)?;
+        let account = r.id().map_err(damaged)?;
         let identity: Hash = r.array().map_err(damaged)?;
         let list_number = r.u32().map_err(damaged)?;
-        let device: Id = r.array().map_err(damaged)?;
+        let device = r.id().map_err(damaged)?;
         let number = r.u32().map_err(damaged)?;
-        let writer: Id = r.array().map_err(damaged)?;
+        let writer = r.id().map_err(damaged)?;
         let head = &bytes[..bytes.len() - r.rest().len()];
         let sealed = Sealed {
             kem: r.vec().map_err(damaged)?.to_vec(),
@@ -529,11 +580,19 @@ impl Core {
         )
     }
 
-    /// After the own list has changed.
-    pub(crate) fn recovery_follow(&mut self, action: Action) {
-        if matches!(action, Action::First | Action::RecoveryRemove) {
+    /// The own list has moved. A record goes with its key; one that was made and not taken yet stays.
+    pub(crate) fn recovery_follow(&mut self, before: Option<&List>) -> Result<()> {
+        let own = self.own()?;
+        let here = self.recovery.as_ref();
+        let is_gone = here.is_some_and(|record| {
+            let was_on = before.is_some_and(|list| list.device(&record.device.0).is_some());
+            let is_other = before.is_some_and(|list| list.identity != own.identity);
+            (was_on || is_other) && own.device(&record.device.0).is_none()
+        });
+        if is_gone {
             self.recovery = None;
-            self.writes.insert("recovery".to_owned(), None);
+            self.save_recovery()?;
         }
+        self.recovery_said()
     }
 }

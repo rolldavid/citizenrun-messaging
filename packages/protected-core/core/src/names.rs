@@ -37,8 +37,8 @@ impl Name {
         let basic = BasicCredential::try_from(credential.clone()).map_err(|_| Error::Malformed)?;
         let mut r = Reader::new(Format::DeviceName, basic.identity(), 38)?;
         let name = Self {
-            account: r.array()?,
-            device: r.array()?,
+            account: r.id()?,
+            device: r.id()?,
         };
         r.end()?;
         Ok(name)

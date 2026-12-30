@@ -3,7 +3,8 @@
 //! What comes back is the same text, sign for sign.
 
 use crate::error::Result;
-use crate::wire::{Reader, Writer};
+use crate::wire::{add, Reader, Writer};
+use zeroize::Zeroizing;
 
 const SIGNS: u8 = 0;
 const NUMBERS: u8 = 1;
@@ -11,8 +12,8 @@ const NUMBERS: u8 = 1;
 const LEAST: usize = 8;
 
 /// The bytes of a list that begins here, and where it ends. Only what is written back the same counts.
-fn numbers(text: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let mut found = Vec::new();
+fn numbers(text: &[u8]) -> Option<(Zeroizing<Vec<u8>>, usize)> {
+    let mut found = Zeroizing::new(Vec::new());
     let mut at = 0;
     loop {
         let digits = text[at..].iter().take_while(|b| b.is_ascii_digit());
@@ -20,7 +21,10 @@ fn numbers(text: &[u8]) -> Option<(Vec<u8>, usize)> {
         if digits.is_empty() || (digits.len() > 1 && digits[0] == b'0') {
             return None;
         }
-        found.push(std::str::from_utf8(digits).ok()?.parse::<u8>().ok()?);
+        add(
+            &mut found,
+            &[std::str::from_utf8(digits).ok()?.parse::<u8>().ok()?],
+        );
         at += digits.len();
         match text.get(at) {
             Some(b',') => at += 1,
@@ -30,7 +34,7 @@ fn numbers(text: &[u8]) -> Option<(Vec<u8>, usize)> {
     }
 }
 
-pub fn pack(text: &[u8]) -> Vec<u8> {
+pub fn pack(text: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut out = Writer::default();
     let (mut from, mut at) = (0, 0);
     while at < text.len() {
@@ -44,16 +48,17 @@ pub fn pack(text: &[u8]) -> Vec<u8> {
             from = at;
         }
     }
-    out.u8(SIGNS).vec(&text[from..]).done()
+    Zeroizing::new(out.u8(SIGNS).vec(&text[from..]).done())
 }
 
-pub fn unpack(packed: &[u8]) -> Result<Vec<u8>> {
+pub fn unpack(packed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     // JSON begins with neither of the two: it was stored as it is.
     if packed.first().is_none_or(|first| *first > NUMBERS) {
-        return Ok(packed.to_vec());
+        return Ok(Zeroizing::new(packed.to_vec()));
     }
     let mut r = Reader::plain(packed);
-    let mut out = Vec::with_capacity(4 * packed.len());
+    // No byte becomes more than four signs, so this room is enough.
+    let mut out = Zeroizing::new(Vec::with_capacity(4 * packed.len()));
     while !r.is_empty() {
         let is_list = r.u8()? == NUMBERS;
         let part = r.vec()?;
@@ -105,12 +110,12 @@ mod tests {
         ];
         for text in texts {
             let packed = pack(text.as_bytes());
-            assert_eq!(unpack(&packed).unwrap(), text.as_bytes(), "{text}");
+            assert_eq!(*unpack(&packed).unwrap(), text.as_bytes(), "{text}");
         }
         let long = format!("[{}]", vec!["200"; 10_000].join(","));
         assert!(pack(long.as_bytes()).len() < 10_020);
         // A record from before.
-        assert_eq!(unpack(b"{\"a\":1}").unwrap(), b"{\"a\":1}");
+        assert_eq!(*unpack(b"{\"a\":1}").unwrap(), b"{\"a\":1}");
         assert!(unpack(&[1, 9, 0]).is_err());
     }
 }

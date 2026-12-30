@@ -132,7 +132,7 @@ impl Text {
         let (mut r, version) = Reader::up_to(Format::Text, NEWEST, bytes, max::TEXT)?;
         let text = Self {
             time: r.count()?,
-            reply_to: r.opt(Reader::array)?,
+            reply_to: r.opt(Reader::id)?,
             running: r.u32()?,
             before: r.u32()?,
             own_list: (r.u32()?, r.array()?),
@@ -142,7 +142,7 @@ impl Text {
                 Seen::Text(r.opt(|r| {
                     Ok(TextAt {
                         place: r.count()?,
-                        message: Uid(r.array()?),
+                        message: Uid(r.id()?),
                     })
                 })?)
             },
@@ -267,6 +267,7 @@ enum Content {
         count: usize,
     },
     OwnArchive {
+        device: Uid,
         key: String,
         credential: String,
     },
@@ -353,6 +354,7 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::id_of;
 
     /// Byte for byte what a device wrote before texts named the last one their author had read.
     #[test]
@@ -378,12 +380,12 @@ mod tests {
         assert_eq!((read.time, &*read.body), (9, &b"words"[..]));
         assert_eq!(read.bytes(), old);
 
-        let at = [&[1, 0, 0, 0, 0, 0, 0, 0, 8][..], &[4; 16]].concat();
+        let at = [&[1, 0, 0, 0, 0, 0, 0, 0, 8][..], &id_of([4; 16])].concat();
         let new = [head(2), start.clone(), at, end.clone()].concat();
         let read = Text::read(&new).unwrap();
         let last = TextAt {
             place: 8,
-            message: Uid([4; 16]),
+            message: Uid(id_of([4; 16])),
         };
         assert_eq!(read.seen, Seen::Text(Some(last)));
         assert_eq!(read.bytes(), new);
@@ -405,7 +407,7 @@ mod tests {
 
     #[test]
     fn that_a_conversation_was_deleted_is_said_in_the_own_group_alone() {
-        let id = "01010101-0101-0101-0101-010101010101";
+        let id = "01010101-0101-4101-8101-010101010101";
         let word = |place: &str| format!(r#"{{"t":"own_cleared","chat":"{id}","place":{place}}}"#);
         let read = |word: &str, files, own, group| read_content(word.as_bytes(), files, own, group);
         for place in ["0", "7", "9007199254740991"] {

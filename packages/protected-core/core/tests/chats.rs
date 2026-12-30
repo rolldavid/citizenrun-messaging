@@ -8,6 +8,7 @@ use protected_core::binding::Kind;
 use protected_core::chats::*;
 use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
+use protected_core::wire::id_of;
 use serde_json::json;
 
 #[test]
@@ -45,7 +46,7 @@ fn a_package_of_another_device_than_the_one_asked_for_is_refused() {
     let (mut ann, mut ben) = (Phone::new(ANN), Phone::new(BEN));
     ann.learn(&ben);
     let mut package = ben.package();
-    package.device = Uid([9; 16]);
+    package.device = Uid(id_of([9; 16]));
     assert_eq!(
         start(&mut ann, vec![package]).err(),
         Some(Error::ChangeRefused)
@@ -88,8 +89,8 @@ fn a_refused_text_is_not_missing_and_a_lost_one_is() {
     queue.text(&ann.seal(2, "two").unwrap());
     // Refused and given up.
     ann.seal(3, "never").unwrap();
-    ann.core.chat_unsent(&CHAT.0, Uid([3; 16])).unwrap();
-    ann.core.chat_unsent(&CHAT.0, Uid([3; 16])).unwrap();
+    ann.core.chat_unsent(&CHAT.0, Uid(id_of([3; 16]))).unwrap();
+    ann.core.chat_unsent(&CHAT.0, Uid(id_of([3; 16]))).unwrap();
     ann.keep();
     ann = ann.again();
     queue.text(&ann.seal(4, "four").unwrap());
@@ -285,7 +286,7 @@ fn no_byte_and_no_name_of_an_envelope_can_be_changed() {
     }
     // The right bytes under another message id.
     let mut envelope = queue.at(2);
-    envelope.message = Some(Uid([8; 16]));
+    envelope.message = Some(Uid(id_of([8; 16])));
     let (item, _) = ben.again().core.chat_open(envelope, now()).unwrap();
     assert_eq!(bodies(&[item]), ["unreadable: text_mismatch"]);
     assert_eq!(bodies(&ben.read(&queue)), ["exact"]);
@@ -311,10 +312,10 @@ fn an_invitation_holds_only_whole_and_for_the_chat_it_is_for() {
         change(&mut input);
         assert!(ben.core.chat_join(input).is_err());
     };
-    refuses(&|i| i.expected.chat = Uid([7; 16]));
+    refuses(&|i| i.expected.chat = Uid(id_of([7; 16])));
     refuses(&|i| i.expected.kind = Kind::Group);
     refuses(&|i| i.expected.period = 2);
-    refuses(&|i| i.expected.people = Some(vec![BEN, Uid([7; 16])]));
+    refuses(&|i| i.expected.people = Some(vec![BEN, Uid(id_of([7; 16]))]));
     refuses(&|i| i.tree.clear());
     for at in (0..prepared.invitation.as_ref().unwrap().tree[0].bytes.0.len()).step_by(211) {
         refuses(&|i| i.tree[0].0[at] ^= 1);
@@ -355,7 +356,7 @@ fn random_bytes_are_refused_everywhere() {
         } else {
             EnvelopeKind::Text
         };
-        let message = Some(Uid([1; 16]));
+        let message = Some(Uid(id_of([1; 16])));
         let envelope = Envelope {
             chat: CHAT,
             period: 1,
@@ -367,7 +368,7 @@ fn random_bytes_are_refused_everywhere() {
         let (item, _) = ben.core.chat_open(envelope, now()).unwrap();
         assert!(matches!(item, Item::Unreadable { .. }));
         let expected = Expected {
-            chat: Uid([4; 16]),
+            chat: Uid(id_of([4; 16])),
             kind: Kind::Dm,
             period: 1,
             people: None,
@@ -445,7 +446,7 @@ fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
     let handle = ann.core.file_sealed(stream).unwrap();
     let input = |message: u8, files: Vec<Raw>| SealInput {
         chat: CHAT,
-        message: Uid([message; 16]),
+        message: Uid(id_of([message; 16])),
         time: now(),
         reply_to: None,
         content: json!({ "t": "text", "body": null, "files": [{

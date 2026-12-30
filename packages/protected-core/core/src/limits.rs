@@ -19,6 +19,9 @@ pub const RENEWALS_PER_DAY: u64 = 8;
 pub const RENEW_AFTER: u64 = 14 * DAY;
 pub const NEW_DEVICE_NOTICE: u64 = 7 * DAY;
 pub const LINK_SECONDS: u64 = 600;
+/// From the showing of a code on: the old device has the first half to answer, and the answer lies
+/// there for the new one until the end.
+pub const LINK_ANSWER_SECONDS: u64 = 2 * LINK_SECONDS;
 pub const PACKAGE_LASTS: u64 = 84 * DAY;
 pub const PACKAGES_AT_ONCE: usize = 100;
 pub const OWN_ENTRY_IN_LOG: u64 = 2 * DAY;
@@ -61,6 +64,8 @@ pub mod max {
 
 /// Former identities a device remembers of one person.
 pub const FORMER_LISTS: usize = 5;
+/// Of older ones the name alone is kept. Whoever has had so many gets no further one.
+pub const IDENTITIES: usize = 1_000;
 /// Text is padded to a multiple of this, so that its length says less.
 pub const PADDING: usize = 256;
 /// Log states a device remembers.

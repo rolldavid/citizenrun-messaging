@@ -5,15 +5,18 @@ mod pair;
 use pair::*;
 use protected_core::binding::{Kind, Role};
 use protected_core::chats::*;
-use protected_core::core::{ContactState, Core};
+use protected_core::core::{ContactState, ContactView, Core, LearnInput};
 use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
 use protected_core::limits::TURN_MAX;
 use protected_core::lists::Class;
 use protected_core::recovery::PasskeySecret;
+use protected_core::state::DeviceState;
+use protected_core::wire::id_of;
 use serde_json::{json, Value};
 
 const DAY: u64 = 86_400;
+const CAT: Uid = Uid(id_of([0xd4; 16]));
 
 fn open(phone: &mut Phone, envelope: Envelope) -> String {
     let (item, _) = phone.core.chat_open(envelope, now()).unwrap();
@@ -275,7 +278,7 @@ fn a_period_is_entered_although_its_author_has_another_phone_by_now() {
 #[test]
 fn a_new_period_changes_neither_the_kind_nor_the_people_of_a_chat_of_two() {
     let (ann, _, _) = accepted();
-    let mut eve = Phone::new(Uid([0xee; 16]));
+    let mut eve = Phone::new(Uid(id_of([0xee; 16])));
     let mut ann = ann.again();
     ann.learn(&eve);
     let role = |account, role| RoleOf { account, role };
@@ -482,7 +485,7 @@ fn rubbish_as_a_change_ends_the_period_and_nothing_else() {
     let change = ann.renew();
     queue.0.push(Some((
         EnvelopeKind::Text,
-        Some(Uid([4; 16])),
+        Some(Uid(id_of([4; 16]))),
         change.change.0.clone(),
     )));
     assert!(bodies(&ben.read(&queue))[0].starts_with("unreadable"));
@@ -628,4 +631,210 @@ fn two_true_entries_under_one_number_end_the_trust_in_a_list() {
         assert_eq!(ann.core.contact(&BEN.0, now()).state, ContactState::Fraud);
         assert!(ann.seal(51, "to whom?").is_err());
     }
+}
+
+/// What Ann's device answers to a list with these entries, whoever put them together.
+fn told(ann: &mut Phone, entries: &[&Vec<u8>], at: u64) -> Result<ContactView, Error> {
+    let input = LearnInput {
+        account: BEN,
+        entries: entries.iter().map(|bytes| Raw(bytes.to_vec())).collect(),
+        proof: None,
+        handle: None,
+        now: at,
+    };
+    let learned = ann.core.learn(input);
+    match &learned {
+        Ok(_) => ann.keep(),
+        Err(_) => ann.core.drop_writes(),
+    }
+    learned.map(|learned| learned.contact)
+}
+
+/// Ben takes his stolen laptop off. The thief and the server want it back on the list Ann goes by.
+#[test]
+fn nothing_that_comes_in_makes_a_device_forget_what_it_knows_of_a_list() {
+    let (mut ann, mut ben, _) = accepted();
+    let mut thief = ben.again();
+    longer_list(&mut ben, 1);
+    longer_list(&mut thief, 2);
+    let shorter = ben.entries.clone();
+    let gone = ben.core.recovery_remove(now()).unwrap().entry;
+    ben.core.list_accepted(&gone, now()).unwrap();
+    ben.entries.push(gone);
+    ann.learn(&ben);
+    let code = ann.core.number(&BEN.0, now()).unwrap().code;
+    assert!(ann.core.compare(&BEN.0, &code, now()).unwrap().0);
+    ann.keep();
+    let known = ann.core.contact(&BEN.0, now());
+    assert_eq!(known.list.as_ref().unwrap().number, 3);
+    let false_one = &Phone::new(BEN).entries[0];
+    let other = &Phone::new(BEN).entries[0];
+    let (one, theirs) = (&ben.entries[0], &thief.entries[1]);
+
+    // A first entry of the server's own in front of the true list, as it was before or in part.
+    for part in [&shorter[..], &shorter[..1], &ben.entries[..]] {
+        let all: Vec<_> = [false_one].into_iter().chain(part).collect();
+        assert_eq!(told(&mut ann, &all, now()), Err(Error::ListOlder));
+        let all: Vec<_> = [false_one, other].into_iter().chain(part).collect();
+        assert_eq!(told(&mut ann, &all, now()), Err(Error::ListOlder));
+        for phone in [&ann, &ann.again()] {
+            assert_eq!(phone.core.contact(&BEN.0, now()), known);
+        }
+    }
+    // What is known already is nothing new, in whatever parts it comes.
+    for part in [&ben.entries[..], &shorter[..], &shorter[..1], &[]] {
+        let all: Vec<_> = part.iter().collect();
+        assert_eq!(told(&mut ann, &all, now()), Ok(known.clone()));
+    }
+
+    // With another true entry it is found, however it is packed. No later answer takes that away.
+    for front in [
+        &[][..],
+        &[false_one],
+        &[false_one, other],
+        &[one, false_one],
+    ] {
+        let mut ann = ann.again();
+        let all: Vec<_> = front.iter().copied().chain([one, theirs]).collect();
+        assert_eq!(
+            told(&mut ann, &all, now()).unwrap().state,
+            ContactState::Fraud
+        );
+        let again: Vec<_> = [false_one].into_iter().chain(&ben.entries).collect();
+        assert_eq!(told(&mut ann, &again, now()), Err(Error::ListOlder));
+        for phone in [&ann, &ann.again()] {
+            let seen = phone.core.contact(&BEN.0, now());
+            assert_eq!(seen.state, ContactState::Fraud);
+            assert_eq!(seen.identity_changed_at, None);
+            assert!(!seen.compared.unwrap().still_true);
+        }
+        assert!(ann.seal(60, "to whom?").is_err());
+    }
+}
+
+/// Without a log a new identity is the server's word, with a line that says so. There is no way back.
+#[test]
+fn an_identity_that_a_person_left_never_comes_back() {
+    let (mut ann, ben, _) = accepted();
+    let mut thief = ben.again();
+    let mut then = ben.again();
+    longer_list(&mut thief, 2);
+    longer_list(&mut then, 3);
+    ann.learn(&ben);
+    let code = ann.core.number(&BEN.0, now()).unwrap().code;
+    assert!(ann.core.compare(&BEN.0, &code, now()).unwrap().0);
+    // Entries of the old list that come with the new one are kept as well.
+    let first = Phone::new(BEN);
+    let all = [&then.entries[1], &first.entries[0]];
+    let seen = told(&mut ann, &all, now()).unwrap();
+    assert!(seen.identity_changed_at.is_some());
+    assert!(!seen.compared.unwrap().still_true);
+    // More of them than the device keeps the lists of.
+    for turn in 0..8 {
+        let mut ann = ann.again();
+        let mut newest = seen.list.clone().unwrap();
+        for _ in 0..turn {
+            newest = told(&mut ann, &[&Phone::new(BEN).entries[0]], now())
+                .unwrap()
+                .list
+                .unwrap();
+        }
+        let false_one = &Phone::new(BEN).entries[0];
+        for all in [
+            vec![
+                &then.entries[0],
+                &then.entries[1],
+                false_one,
+                &ben.entries[0],
+            ],
+            vec![false_one, &ben.entries[0]],
+            vec![false_one, &first.entries[0]],
+        ] {
+            assert!(told(&mut ann, &all, now()).is_err(), "after {turn}");
+        }
+        // The list of then alone is no news, and another one under its numbers changes nothing now.
+        let _ = told(&mut ann, &[&ben.entries[0], &thief.entries[1]], now());
+        let mut ann = ann.again();
+        let seen = ann.core.contact(&BEN.0, now());
+        assert_eq!(seen.list.unwrap().identity, newest.identity);
+        assert!(!seen.compared.unwrap().still_true);
+        ann.keep();
+    }
+}
+
+/// The own list as well: the server gives a device the list of before, or two of them.
+#[test]
+fn a_device_does_not_forget_its_own_list_either() {
+    let mut ben = Phone::new(BEN);
+    let mut thief = ben.again();
+    longer_list(&mut ben, 1);
+    longer_list(&mut thief, 2);
+    let own = ben.core.own_list(now()).unwrap();
+    let false_one = &Phone::new(BEN).entries[0].clone();
+    let one = ben.entries[0].clone();
+    let refused = told(&mut ben, &[false_one, &one], now());
+    assert_eq!(refused, Err(Error::ListOlder));
+    // The entry it began with, said to be taken once more.
+    ben.core.list_accepted(&one, now()).unwrap();
+    ben.keep();
+    assert_eq!(ben.core.own_list(now()).unwrap(), own);
+    assert!(ben.core.list_accepted(false_one, now()).is_err());
+    assert_eq!(ben.core.own_list(now()).unwrap(), own);
+    // Somebody with its keys signs another entry: this is found and stays.
+    let seen = told(&mut ben, &[&one, &thief.entries[1]], now()).unwrap();
+    assert_eq!(seen.state, ContactState::Fraud);
+    let all = ben.entries.clone();
+    told(&mut ben, &all.iter().collect::<Vec<_>>(), now()).unwrap();
+    for phone in [&ben, &ben.again()] {
+        assert_eq!(phone.core.contact(&BEN.0, now()).state, ContactState::Fraud);
+        assert_eq!(phone.core.own_list(now()).unwrap(), own);
+    }
+    // A new identity begins without it, and the old one never comes back.
+    let reset = ben.core.list_reset(now()).unwrap().entry;
+    ben.core.list_accepted(&reset, now()).unwrap();
+    ben.keep();
+    let mut ben = ben.again();
+    assert_eq!(ben.core.contact(&BEN.0, now()).state, ContactState::Known);
+    assert!(told(&mut ben, &[&one], now()).is_err());
+    assert_eq!(ben.core.state(), DeviceState::Active);
+}
+
+/// A thief signs an entry with a time far ahead, or the clock of this device is far behind. The one is not
+/// taken, the other waits; nobody is accused, and with a right clock the same entry is good.
+#[test]
+fn an_entry_from_days_ahead_waits_and_accuses_nobody() {
+    let (mut ann, mut ben, _) = accepted();
+    let late = now() + 10 * DAY;
+    let passkey = PasskeySecret::Prf {
+        credential: "Y3JlZGVudGlhbA".into(),
+        output: Raw(vec![1; 32]),
+    };
+    let made = ben.core.recovery_create(&passkey, late).unwrap().entry;
+    ben.core.list_accepted(&made, late).unwrap();
+    let one = ben.entries[0].clone();
+    let all = [&one, &made];
+    let known = ann.core.contact(&BEN.0, now());
+    assert_eq!(
+        told(&mut ann, &all, now()).map(|_| ()).unwrap_err().code(),
+        "list_ahead"
+    );
+    assert_eq!(
+        told(&mut ann, &all, late - DAY - 1).unwrap_err().code(),
+        "list_ahead"
+    );
+    assert_eq!(ann.core.contact(&BEN.0, now()), known);
+    let seen = told(&mut ann, &all, late - DAY).unwrap();
+    assert_eq!(seen.list.unwrap().number, 2);
+    // What was taken once is not looked at by the clock again.
+    let seen = told(&mut ann, &all, now()).unwrap();
+    assert_ne!(seen.state, ContactState::Fraud);
+    // Somebody who is met for the first time.
+    let mut cat = Phone::new(CAT);
+    assert_eq!(
+        told(&mut cat, &[&one], now() - 3 * DAY).unwrap_err().code(),
+        "list_ahead"
+    );
+    assert_eq!(cat.core.contact(&BEN.0, now()).state, ContactState::None);
+    // The own list goes on when the own clock is behind again.
+    ben.core.recovery_remove(now()).unwrap();
 }

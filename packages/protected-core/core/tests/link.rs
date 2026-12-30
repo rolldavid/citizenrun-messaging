@@ -10,13 +10,14 @@ use protected_core::error::Error;
 use protected_core::json::{base64, Raw, Uid};
 use protected_core::link::{LinkApproval, LinkCode};
 use protected_core::lists::Class;
-use protected_core::recovery::{PasskeySecret, RecoveryState};
+use protected_core::recovery::{PasskeySecret, RecoverySetup, RecoveryState};
 use protected_core::state::DeviceState;
+use protected_core::wire::id_of;
 use serde_json::json;
 use zeroize::Zeroizing;
 
-const ANN: Uid = Uid([1; 16]);
-const OWN: Uid = Uid([8; 16]);
+const ANN: Uid = Uid(id_of([1; 16]));
+const OWN: Uid = Uid(id_of([8; 16]));
 
 fn now() -> u64 {
     let time = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -83,7 +84,7 @@ fn envelope(place: u64, kind: EnvelopeKind, message: Option<Uid>, bytes: Raw) ->
 fn seal(core: &mut Core, message: u8, content: serde_json::Value) -> Result<SealedText, Error> {
     core.chat_seal(SealInput {
         chat: OWN,
-        message: Uid([message; 16]),
+        message: Uid(id_of([message; 16])),
         time: now(),
         reply_to: None,
         content: content.to_string(),
@@ -165,7 +166,8 @@ fn both_write_to_the_archive(old: &mut Core, new: &mut Core) {
     let state = |core: &Core| core.recovery_state(now()).unwrap();
     assert_eq!(state(new), RecoveryState::UnavailableHere);
     let said = json!({
-        "t": "own_archive", "key": base64(&setup.key), "credential": setup.credential,
+        "t": "own_archive", "device": Uid(setup.device), "key": base64(&setup.key),
+        "credential": setup.credential,
     });
     let sealed = seal(old, 3, said).unwrap();
     let text = envelope(4, EnvelopeKind::Text, Some(sealed.message), sealed.envelope);
@@ -200,7 +202,7 @@ fn a_server_cannot_put_a_device_of_its_own_in_the_place_of_the_new_one() {
         Some(Error::LinkMismatch)
     );
     // A code of somebody else's account, scanned by mistake.
-    let theirs = device(Uid([2; 16])).link_show(now()).unwrap();
+    let theirs = device(Uid(id_of([2; 16]))).link_show(now()).unwrap();
     assert_eq!(read(&mut old, &theirs), Err(Error::LinkMismatch));
     let late = old.link_read(&code.text, &code.offer.0, now() + 700);
     assert_eq!(late.unwrap_err(), Error::LinkExpired);
@@ -240,7 +242,8 @@ fn a_server_cannot_answer_for_the_old_device() {
     let error = refused(&entries, &approval.answer, group);
     assert_eq!(error, Error::LinkMismatch);
     let mut late = join_of(&approval);
-    late.now += 700;
+    // Ten minutes for the old device to answer, and ten more to fetch it.
+    late.now += 1_300;
     let error = refused(&entries, &approval.answer, late);
     assert_eq!(error, Error::LinkExpired);
     // The true one still counts after all of that.
@@ -285,5 +288,144 @@ fn a_refused_entry_is_made_again_and_random_bytes_are_refused() {
         let text = format!("pc-link1:{}", protected_core::json::base64(&bytes));
         assert!(old.link_read(&text, &bytes, now()).is_err());
         assert!(old.link_read(&code.text, &bytes, now()).is_err());
+    }
+}
+
+/// An old device and a new one that was told everything, and the own list.
+fn two_devices() -> (Core, Core, Vec<Raw>) {
+    let (mut old, mut entries) = first(ANN);
+    let mut new = device(ANN);
+    let code = new.link_show(now()).unwrap();
+    read(&mut old, &code).unwrap();
+    let approval = old.link_approve(&code.request.0, now()).unwrap();
+    entries.push(Raw(approval.entry.entry.clone()));
+    old.list_accepted(&entries[1].0, now()).unwrap();
+    let change = approval.own_change.change.clone();
+    let change = envelope(2, EnvelopeKind::Change, None, change);
+    old.chat_open(change, now()).unwrap();
+    new.link_finish(&entries, &approval.answer, join_of(&approval))
+        .unwrap();
+    let summary = json!({ "t": "own_summary", "contacts": 0, "chats": 0 });
+    let sealed = seal(&mut old, 20, summary).unwrap();
+    let text = envelope(3, EnvelopeKind::Text, Some(sealed.message), sealed.envelope);
+    new.chat_open(text, now()).unwrap();
+    assert_eq!(new.state(), DeviceState::Active);
+    (old, new, entries)
+}
+
+/// The answer is good as long as the server keeps it: ten minutes to say yes, and ten more to fetch it.
+#[test]
+fn an_answer_of_the_last_minute_is_still_taken() {
+    let (mut old, mut entries) = first(ANN);
+    let mut new = device(ANN);
+    let code = new.link_show(now()).unwrap();
+    read(&mut old, &code).unwrap();
+    let approval = old.link_approve(&code.request.0, now()).unwrap();
+    entries.push(Raw(approval.entry.entry.clone()));
+    let at = |later| JoinInput {
+        now: code.expires_at - 600 + later,
+        ..join_of(&approval)
+    };
+    let refused = new.link_finish(&entries, &approval.answer, at(1_201));
+    assert_eq!(refused.unwrap_err(), Error::LinkExpired);
+    new.link_finish(&entries, &approval.answer, at(1_200))
+        .unwrap();
+}
+
+/// Recovery is set up, taken away and set up anew with another passkey while another device is off.
+#[test]
+fn a_device_writes_the_archive_for_the_recovery_key_that_stands_and_for_no_other() {
+    let said = |core: &mut Core, setup: &RecoverySetup, message, place| {
+        let words = json!({
+            "t": "own_archive", "device": Uid(setup.device), "key": base64(&setup.key),
+            "credential": setup.credential,
+        });
+        let sealed = seal(core, message, words).unwrap();
+        envelope(
+            place,
+            EnvelopeKind::Text,
+            Some(sealed.message),
+            sealed.envelope,
+        )
+    };
+    let secret = |byte: u8| PasskeySecret::Prf {
+        credential: format!("Y{byte}"),
+        output: Raw(vec![byte; 32]),
+    };
+    // The texts come before the lists, after them, and between them.
+    for order in 0..3 {
+        let (mut old, mut new, list) = two_devices();
+        let one = old.recovery_create(&secret(1), now()).unwrap();
+        old.list_accepted(&one.entry, now()).unwrap();
+        let first = said(&mut old, &one, 21, 4);
+        let away = old.recovery_remove(now()).unwrap().entry;
+        old.list_accepted(&away, now()).unwrap();
+        let two = old.recovery_create(&secret(2), now()).unwrap();
+        old.list_accepted(&two.entry, now()).unwrap();
+        let second = said(&mut old, &two, 22, 5);
+        let entries = [&one.entry, &away, &two.entry];
+        let state = |core: &Core| core.recovery_state(now()).unwrap();
+        let open = |core: &mut Core, text: Envelope| {
+            let (item, _) = core.chat_open(text, now()).unwrap();
+            assert!(matches!(item, Item::Text { .. }), "{item:?}");
+        };
+        let mut texts = [first, second].into_iter();
+        for (at, entry) in entries.into_iter().enumerate() {
+            if order == 0 && at == 0 {
+                texts.by_ref().for_each(|text| open(&mut new, text));
+            }
+            if order == 2 && at > 0 {
+                open(&mut new, texts.next().unwrap());
+            }
+            new.list_accepted(entry, now()).unwrap();
+            if at == 1 {
+                // Nothing is written for the key that was taken away.
+                assert_eq!(new.recovery_add("[]", 1, now()), Err(Error::ArchiveDamaged));
+            }
+        }
+        if order == 1 {
+            assert_eq!(state(&new), RecoveryState::UnavailableHere);
+            open(&mut new, texts.next().unwrap());
+            // The word of the first passkey is not taken for one of the second.
+            assert_eq!(state(&new), RecoveryState::UnavailableHere);
+            assert_eq!(new.recovery_add("[]", 1, now()), Err(Error::ArchiveDamaged));
+            open(&mut new, texts.next().unwrap());
+        }
+        assert_eq!(state(&new), RecoveryState::Ready, "order {order}");
+        let piece = new.recovery_add("[]", 1, now()).unwrap();
+        let kept = new.take_writes().into_iter();
+        let kept = kept.filter_map(|w| w.value.map(|value| Record { key: w.key, value }));
+        let records: Vec<_> = kept.filter(|r| !r.key.starts_with("chat/")).collect();
+        let key = Zeroizing::new([5; 32]);
+        let again = Core::open(ANN.0, Class::Ios, key, records, None).unwrap();
+        assert_eq!(state(&again), RecoveryState::Ready);
+
+        let mut back = device(ANN);
+        let all = list.into_iter().chain(entries.map(|e| Raw(e.clone())));
+        back.recovery_restore(&secret(2), all.collect(), &two.sealed, None, now())
+            .unwrap();
+        assert_eq!(back.recovery_read(&piece).unwrap(), "[]");
+
+        // Two words for the same recovery key: the later one stands. The device that made the key itself
+        // knows better than any word.
+        let other = RecoverySetup {
+            device: two.device,
+            ..one
+        };
+        let pass = |core: &mut Core, place| core.chat_skip(&OWN.0, place, false, now()).unwrap();
+        pass(&mut old, 5);
+        let word = said(&mut new, &other, 23, 6);
+        pass(&mut new, 6);
+        open(&mut old, word);
+        let piece = old.recovery_add("[]", 2, now()).unwrap();
+        assert_eq!(back.recovery_read(&piece).unwrap(), "[]");
+        let word = said(&mut old, &other, 24, 7);
+        open(&mut new, word);
+        let piece = new.recovery_add("[]", 3, now()).unwrap();
+        assert_eq!(back.recovery_read(&piece), Err(Error::ArchiveDamaged));
+        let word = said(&mut old, &two, 25, 8);
+        open(&mut new, word);
+        let piece = new.recovery_add("[]", 4, now()).unwrap();
+        assert_eq!(back.recovery_read(&piece).unwrap(), "[]");
     }
 }

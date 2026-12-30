@@ -13,7 +13,7 @@ const entries = v.entries.map(bytes);
 const refuses = (code, work) =>
   assert.throws(work, (error) => error instanceof checks.CheckError && code.test(error.code));
 
-const two = checks.checkList(v.account, entries.slice(0, 2));
+const two = checks.checkList(v.account, entries.slice(0, 2), v.time);
 assert.equal(two.number, 2);
 assert.deepEqual(
   two.devices.map((device) => device.device),
@@ -22,17 +22,17 @@ assert.deepEqual(
 assert.equal(two.devices[0].signatureKey, v.phoneKey);
 assert.equal(two.hash, checks.entryHash(entries[1]));
 assert.equal(two.newest.request, v.request);
-const three = checks.checkList(v.account, entries);
+const three = checks.checkList(v.account, entries, v.time);
 assert.equal(three.newest.action, 'remove');
 assert.equal(three.devices.length, 1);
-refuses(/^list_invalid$/, () => checks.checkList(v.account, [entries[0], entries[2]]));
-refuses(/^list_invalid$/, () => checks.checkList(v.tablet, entries));
-refuses(/^list_invalid$/, () => checks.checkList(v.account, []));
+refuses(/^list_invalid$/, () => checks.checkList(v.account, [entries[0], entries[2]], v.time));
+refuses(/^list_invalid$/, () => checks.checkList(v.tablet, entries, v.time));
+refuses(/^list_invalid$/, () => checks.checkList(v.account, [], v.time));
 for (const at of [0, 9, 200, 2000, 5000]) {
   const bad = entries[1].slice();
   bad[at] ^= 1;
   refuses(/^(malformed|list_invalid|signature_invalid|too_new|wrong_suite)$/, () =>
-    checks.checkList(v.account, [entries[0], bad]),
+    checks.checkList(v.account, [entries[0], bad], v.time),
   );
 }
 
@@ -46,20 +46,20 @@ const answerOf = (work) => {
   }
 };
 /** At once `few` entries, as when somebody comes back with two of them. */
-const oneByOne = (account, list, few = 1) => {
-  let known = checks.checkList(account, list.slice(0, 1));
+const oneByOne = (account, list, few, now) => {
+  let known = checks.checkList(account, list.slice(0, 1), now);
   for (let at = 1; at < list.length; at += few) {
-    known = checks.checkNext(account, known, known.state, list.slice(at, at + few));
+    known = checks.checkNext(account, known, known.state, list.slice(at, at + few), now);
   }
   return known;
 };
 let same = 0;
 const refused = new Map();
-const bothWays = (account, list) => {
-  const whole = answerOf(() => checks.checkList(account, list));
+const bothWays = (account, list, now = v.time) => {
+  const whole = answerOf(() => checks.checkList(account, list, now));
   for (const few of [1, 2]) {
     assert.deepEqual(
-      answerOf(() => oneByOne(account, list, few)),
+      answerOf(() => oneByOne(account, list, few, now)),
       whole,
     );
   }
@@ -114,8 +114,8 @@ assert.ok(refused.size >= 5, [...refused.keys()].join());
 
 // What was kept counts for this very list, in this version, and undamaged. Else the whole list is read.
 const { state } = two;
-const next = (account, head, kept, list = [entries[2]]) =>
-  checks.checkNext(account, head, kept, list);
+const next = (account, head, kept, list = [entries[2]], now = v.time) =>
+  checks.checkNext(account, head, kept, list, now);
 assert.deepEqual(next(v.account, two, state), three);
 refuses(/^list_invalid$/, () => next(v.account, two, state, []));
 for (const head of [
@@ -133,6 +133,31 @@ refuses(/^state_old$/, () => next(v.account, two, new Uint8Array(40_000)));
 for (let at = 0; at < state.length; at += 1) {
   refuses(/^state_old$/, () => next(v.account, two, state.slice(0, at)));
   refuses(/^state_old$/, () => next(v.account, two, state.with(at, state[at] ^ 1)));
+}
+
+// An id that no answer of a server can say, signed as it should be.
+for (const entry of v.strange.map(bytes)) {
+  refuses(/^list_invalid$/, () => checks.checkList(v.account, [entry], v.time));
+}
+
+// A day ahead and no more, by the clock of the server. Both ways say so, for the same entry.
+const times = [1, 2, 3].map(
+  (count) => checks.checkList(v.account, entries.slice(0, count), v.time).newest.time,
+);
+const newest = Math.max(...times);
+const DAY = 86_400;
+checks.checkList(v.account, entries, newest - DAY);
+for (const time of times) {
+  for (const list of [entries, [entries[0], entries[2]], entries.slice(0, 2)]) {
+    for (const off of [-1, 0, 1]) bothWays(v.account, list, time - DAY + off);
+  }
+}
+next(v.account, two, state, [entries[2]], times[2] - DAY);
+refuses(/^list_ahead$/, () => checks.checkList(v.account, entries, newest - DAY - 1));
+refuses(/^list_ahead$/, () => next(v.account, two, state, [entries[2]], times[2] - DAY - 1));
+for (const now of [undefined, Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY, 2 ** 60]) {
+  refuses(/^malformed$/, () => checks.checkList(v.account, entries, now));
+  refuses(/^malformed$/, () => next(v.account, two, state, [entries[2]], now ?? Number.NaN));
 }
 
 const key = bytes(v.phoneKey);
@@ -153,7 +178,7 @@ refuses(/^malformed$/, () => checks.checkProof(device, v.proof.session, proof, p
 
 const started = performance.now();
 for (let turn = 0; turn < 50; turn += 1) {
-  checks.checkList(v.account, entries);
+  checks.checkList(v.account, entries, v.time);
 }
 const each = (performance.now() - started) / 50;
 const alone = performance.now();

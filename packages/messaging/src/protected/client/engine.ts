@@ -219,10 +219,17 @@ export class Engine {
   }
   get device(): Pick<
     DeviceSetup,
-    'state' | 'hasOthers' | 'hasReader' | 'hasPasskey' | 'hasCodeFailed' | 'listEntries'
+    | 'state'
+    | 'hasOthers'
+    | 'hasReader'
+    | 'hasPasskey'
+    | 'hasCodeFailed'
+    | 'listEntries'
+    | 'isClockWrong'
   > {
-    const { state, hasOthers, hasReader, hasPasskey, hasCodeFailed, listEntries } = this.#devices;
-    return { state, hasOthers, hasReader, hasPasskey, hasCodeFailed, listEntries };
+    const { state, hasOthers, hasReader, hasPasskey, hasCodeFailed } = this.#devices;
+    const { listEntries, isClockWrong } = this.#devices;
+    return { state, hasOthers, hasReader, hasPasskey, hasCodeFailed, listEntries, isClockWrong };
   }
   now(): UnixSeconds {
     return this.#host.now();

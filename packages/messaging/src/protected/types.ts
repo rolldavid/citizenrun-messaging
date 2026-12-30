@@ -42,7 +42,13 @@ export const PROTECTED_LIMITS = {
   renewalsPerDay: 8,
   /** So long a new device counts as new on the own list and cannot remove older ones. */
   newDeviceNoticeSeconds: 7 * DAY,
+  /** So long a code is good for the old device. */
   linkSeconds: 600,
+  /**
+   * So long, from the showing of the code on, the new device takes the answer, and so long the server
+   * keeps it: the time to say yes, and as long again to fetch it.
+   */
+  linkAnswerSeconds: 1_200,
   envelopesKeptSeconds: 60 * DAY,
   /** How long a sender's device keeps an envelope, to send it again after a server went back. */
   sentKeptSeconds: 7 * DAY,
@@ -243,6 +249,11 @@ export const PROTECTED_ERRORS = [
   'list_fraud',
   /** More entries than one identity has. */
   'list_full',
+  /**
+   * A new entry from more than a day ahead. The clock of this device is behind, or that of the one that
+   * signed it was wrong. It says nothing against the person: wait, and ask again later.
+   */
+  'list_ahead',
   'signature_invalid',
   'too_many_devices',
   'too_many_people',
@@ -721,8 +732,11 @@ export type ProtectedContent =
   | { t: 'own_history_wanted'; request: Uuid; device: Uuid; after: number | null }
   /** Packages of a new device, one for each chat, for the device that takes it in: `count` files. */
   | { t: 'own_packages'; device: Uuid; count: number }
-  /** What the other own devices write the archive to. A public key, not a secret. */
-  | { t: 'own_archive'; key: Base64Url; credential: Base64Url };
+  /**
+   * What the other own devices write the archive to. A public key, not a secret. It counts for the
+   * recovery key it names alone, `device`, and a later one takes the place of an earlier one.
+   */
+  | { t: 'own_archive'; device: Uuid; key: Base64Url; credential: Base64Url };
 
 /** A person who was ever protected, and what the screens show before anything is fetched. */
 export type OwnContactNote = {
@@ -810,7 +824,9 @@ export const PASSKEY_PRF_SALT = 'protected-chat recovery v1';
 export type RecoverySetup = Moved & {
   /** The recovery key as an entry of the device list. */
   entry: Uint8Array;
-  /** What the archive is written to: goes to the other own devices as `own_archive`. */
+  /** The id of the recovery key on the list. */
+  device: Uuid;
+  /** What the archive is written to: goes to the other own devices as `own_archive`, with `device`. */
   key: Uint8Array;
   /**
    * The recovery key: random, and sealed for a key that only the passkey gives. The server keeps it
@@ -1141,6 +1157,8 @@ export const PROTECTED_SERVER_ERRORS = {
   list_changed: 409,
   /** The entries of this identity are used up, or all but `listReserve` and this one is not for them. */
   list_full: 409,
+  /** The clock of the device is more than a day ahead. */
+  list_ahead: 409,
   state_old: 409,
   /** A readable private message. The server takes none. */
   chat_protected: 409,

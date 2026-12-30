@@ -33,8 +33,16 @@ export type CheckedList = {
 export declare class CheckError extends Error {
   readonly code: string;
 }
-/** Every entry of one identity, from the first on. Throws `CheckError` for a list that does not hold. */
-export declare function checkList(account: string, entries: readonly Uint8Array[]): CheckedList;
+/**
+ * Every entry of one identity, from the first on. Throws `CheckError` for a list that does not hold.
+ * `now`: whole seconds since 1970 by the clock of the server. An entry from more than a day ahead is
+ * `list_ahead`: the clock of the device that signed it is wrong, or it was meant to stay the newest.
+ */
+export declare function checkList(
+  account: string,
+  entries: readonly Uint8Array[],
+  now: number,
+): CheckedList;
 /**
  * One more entry of a list, or a few, after the one that `state` came with. `head` is what the server has
  * of the list itself: a state that is not of this very head counts as old. The answer, and the code of a
@@ -49,6 +57,7 @@ export declare function checkNext(
   head: { identity: string; number: number; hash: string },
   state: Uint8Array,
   entries: readonly Uint8Array[],
+  now: number,
 ): CheckedList;
 /** `value` and `session` are the server's own, never those of the request. */
 export declare function checkProof(

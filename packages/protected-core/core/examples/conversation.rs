@@ -9,12 +9,13 @@ use protected_core::json::{Raw, Uid};
 use protected_core::lists::Class;
 use protected_core::state::{Saved, Sealer};
 use protected_core::wire::hex;
+use protected_core::wire::id_of;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-const ANN: Uid = Uid([0xa1; 16]);
-const BEN: Uid = Uid([0xb2; 16]);
-const CHAT: Uid = Uid([0xc3; 16]);
+const ANN: Uid = Uid(id_of([0xa1; 16]));
+const BEN: Uid = Uid(id_of([0xb2; 16]));
+const CHAT: Uid = Uid(id_of([0xc3; 16]));
 const RECORDS: [u8; 32] = [5; 32];
 
 fn now() -> u64 {
@@ -118,7 +119,7 @@ fn main() {
             .unwrap();
         }
         let body = format!("checked by somebody else, {turn}");
-        let message = Uid([turn + 1; 16]);
+        let message = Uid(id_of([turn + 1; 16]));
         let sealed = ann
             .chat_seal(SealInput {
                 chat: CHAT,

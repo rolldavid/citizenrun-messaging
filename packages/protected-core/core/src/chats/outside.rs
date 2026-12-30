@@ -6,16 +6,17 @@ use std::time::UNIX_EPOCH;
 use super::*;
 use crate::lists::Class;
 use crate::names::read_package;
+use crate::wire::id_of;
 use zeroize::Zeroizing;
 
-const CHAT: Uid = Uid([3; 16]);
+const CHAT: Uid = Uid(id_of([3; 16]));
 
 fn now() -> u64 {
     UNIX_EPOCH.elapsed().unwrap().as_secs()
 }
 fn device(account: u8) -> (Core, Raw) {
     let key = Zeroizing::new([5; 32]);
-    let mut core = Core::open([account; 16], Class::Ios, key, Vec::new(), None).unwrap();
+    let mut core = Core::open(id_of([account; 16]), Class::Ios, key, Vec::new(), None).unwrap();
     core.begin(now()).unwrap();
     let entry = core.list_first(now()).unwrap().entry;
     core.list_accepted(&entry, now()).unwrap();
@@ -23,7 +24,7 @@ fn device(account: u8) -> (Core, Raw) {
 }
 fn learn(core: &mut Core, account: u8, entry: &Raw) {
     let input = crate::core::LearnInput {
-        account: Uid([account; 16]),
+        account: Uid(id_of([account; 16])),
         entries: vec![entry.clone()],
         proof: None,
         handle: None,
@@ -40,7 +41,7 @@ fn chat() -> (Core, Core, Core) {
     learn(&mut ben, 1, &anns);
     let (package, _, _) = ben.packages(1, false, now()).unwrap().remove(0);
     let role = |account| RoleOf {
-        account: Uid([account; 16]),
+        account: Uid(id_of([account; 16])),
         role: Role::Member,
     };
     let start = StartInput {
@@ -49,7 +50,7 @@ fn chat() -> (Core, Core, Core) {
         period: 1,
         roster: vec![role(1), role(2)],
         packages: vec![DevicePackage {
-            account: Uid([2; 16]),
+            account: Uid(id_of([2; 16])),
             device: Uid(ben.name().device),
             package: Raw(package),
         }],
@@ -185,7 +186,7 @@ fn whoever_comes_in_without_being_asked_is_refused() {
             period: 1,
             place,
             kind,
-            message: (kind == EnvelopeKind::Text).then_some(Uid([7; 16])),
+            message: (kind == EnvelopeKind::Text).then_some(Uid(id_of([7; 16]))),
             bytes: Raw(commit.clone()),
         };
         let (item, _) = ann.chat_open(envelope, now()).unwrap();

@@ -33,6 +33,11 @@ export type ThisDevice = {
   hasPasskey: boolean | null;
   /** Entries of the own list, of which there is an end: `PROTECTED_LIMITS.listEntries`. */
   listEntries: number;
+  /**
+   * Something comes from more than a day ahead by the clock of this device or of the server: "The time on
+   * this device may be wrong." It accuses nobody, and what waits for it goes on once the time is right.
+   */
+  isClockWrong: boolean;
   /** Somebody answered the code of this device, and it did not fit: nothing was connected. */
   hasCodeFailed: boolean;
   /** How the last round with the server ended. */

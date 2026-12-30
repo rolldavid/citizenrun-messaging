@@ -446,6 +446,15 @@ export class Office implements OfficeOfTests {
     };
   }
 
+  /** The real check says no to an entry from more than a day ahead. */
+  #mustBeOfNow(account: Uuid, entry: string): void {
+    const before = this.people.get(account)?.entries ?? [];
+    const view = kit()
+      .read(account, [...before, entry].map(bytesOf))
+      .at(-1);
+    if ((view?.time ?? 0) > this.now + 86_400) refuse(409, 'list_ahead');
+  }
+
   readonly #handlers: Handlers = {
     'GET /chat-devices': (me) => ({
       ...(this.people.has(me.account) ? {} : refuse(404, 'not_found')),
@@ -462,6 +471,7 @@ export class Office implements OfficeOfTests {
     'POST /chat-devices/entries': (me, { body }) => {
       const person = this.people.get(me.account) ?? { entries: [], version: 0 };
       if (person.entries.length !== body.expected) refuse(409, 'list_changed');
+      this.#mustBeOfNow(me.account, body.entry);
       this.#version += 1;
       const entries = [...person.entries, body.entry];
       this.people.set(me.account, { ...person, entries, version: this.#version });
@@ -471,6 +481,7 @@ export class Office implements OfficeOfTests {
     },
     'POST /chat-devices/reset': (me, { body }) => {
       const person = this.people.get(me.account) ?? refuse(404, 'not_found');
+      this.#mustBeOfNow(me.account, body.entry);
       for (const device of this.devicesOf(me.account)) this.tied.delete(device);
       this.#version += 1;
       const entries = [...person.entries, body.entry];

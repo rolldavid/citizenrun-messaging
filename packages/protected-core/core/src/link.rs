@@ -15,7 +15,7 @@ use crate::core::{Core, ListView, SignedEntry};
 use crate::crypto::{Crypto, Key, Sealed};
 use crate::error::{Error, Result};
 use crate::json::{base64, unbase64, Raw, Uid};
-use crate::limits::{max, CONTRACT_VERSION, LINK_SECONDS};
+use crate::limits::{max, CONTRACT_VERSION, LINK_ANSWER_SECONDS, LINK_SECONDS};
 use crate::lists::{comer_content, sign_comer, Action, Class, List, COMER};
 use crate::names::{read_package, Name};
 use crate::state::DeviceState;
@@ -59,10 +59,10 @@ impl Offer {
     pub fn read(crypto: &Crypto, bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(Format::LinkOffer, bytes, max::LINK_OFFER)?;
         let offer = Self {
-            request: r.array()?,
+            request: r.id()?,
             name: Name {
-                account: r.array()?,
-                device: r.array()?,
+                account: r.id()?,
+                device: r.id()?,
             },
             class: Class::read(r.u8()?)?,
             key: r.vec()?.to_vec(),
@@ -109,7 +109,8 @@ impl Code {
             .raw(&self.offer)
             .raw(self.secret.as_slice())
             .done();
-        format!("{PREFIX}{}", base64(&Zeroizing::new(bytes)))
+        let text = Zeroizing::new(base64(&Zeroizing::new(bytes)));
+        format!("{PREFIX}{}", *text)
     }
     fn read(text: &str) -> Result<Self> {
         let bytes = text.strip_prefix(PREFIX).ok_or(Error::Malformed)?;
@@ -119,7 +120,7 @@ impl Code {
         let bytes = Zeroizing::new(unbase64(bytes)?);
         let mut r = Reader::new(Format::LinkCode, &bytes, max::LINK_CODE)?;
         let code = Self {
-            request: r.array()?,
+            request: r.id()?,
             offer: r.array()?,
             secret: Zeroizing::new(r.array()?),
         };
@@ -135,6 +136,12 @@ pub struct Shown {
     secret: Raw,
     answer_key: Raw,
     expires_at: u64,
+}
+impl Shown {
+    /// Whether the time is over in which an answer is taken. It is that of the server.
+    pub fn is_over(&self, now: u64) -> bool {
+        now > self.expires_at + (LINK_ANSWER_SECONDS - LINK_SECONDS)
+    }
 }
 impl Drop for Shown {
     fn drop(&mut self) {
@@ -165,7 +172,7 @@ impl Answer {
     fn read(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::plain(bytes);
         let answer = Self {
-            account: r.array()?,
+            account: r.id()?,
             identity: r.array()?,
             entry: r.array()?,
             invitation: r.array()?,
@@ -279,8 +286,7 @@ impl Core {
             device_class: offer.class,
             expires_at: offer.expires_at,
         };
-        self.requests
-            .retain(|_, (offer, _)| offer.expires_at >= now);
+        self.forget_codes(now);
         self.requests.insert(offer.request, (offer, code.secret));
         Ok(view)
     }
@@ -377,9 +383,11 @@ impl Core {
         let now = join.now;
         let shown = match (&self.device.link, self.device.state) {
             (Some(shown), DeviceState::Linking) => shown,
+            // Its secret is forgotten.
+            (None, DeviceState::Linking) => return Err(Error::LinkExpired),
             _ => return Err(Error::LinkMismatch),
         };
-        if shown.expires_at < now {
+        if shown.is_over(now) {
             return Err(Error::LinkExpired);
         }
         let request = shown.request.0;
@@ -411,7 +419,7 @@ impl Core {
             .ok_or(Error::LinkMismatch)?;
         let answer = Answer::read(&plain)?;
 
-        let list = List::read(&self.crypto, self.known.account, entries)?;
+        let list = List::new_here(&self.crypto, self.known.account, entries, now)?;
         let named = list.entries.iter().find(|(_, hash)| *hash == answer.entry);
         let own = self.name();
         let is_named = named
@@ -445,5 +453,85 @@ impl Core {
         self.device.entries = entries.to_vec();
         self.save_device()?;
         Ok((self.own_list(now).ok_or(Error::Internal)?, brief))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::DeviceRecord;
+
+    /// The library compares the lifetime of a package with the clock of the computer.
+    static NOW: std::sync::LazyLock<u64> =
+        std::sync::LazyLock::new(|| std::time::UNIX_EPOCH.elapsed().unwrap().as_secs());
+    const KEY: [u8; 32] = [5; 32];
+
+    fn device() -> Core {
+        let key = Zeroizing::new(KEY);
+        let mut core = Core::open(
+            crate::wire::id_of([1; 16]),
+            Class::Ios,
+            key,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        core.begin(*NOW).unwrap();
+        core
+    }
+    /// What stands on the disk of the code this device shows.
+    fn on_disk(core: &mut Core) -> bool {
+        let mut writes = core.take_writes().into_iter();
+        let record = writes.rfind(|w| w.key == "device").unwrap();
+        let sealed = record.value.unwrap().0;
+        let sealer = &core.sealer;
+        let record: DeviceRecord = sealer.open_json(&core.crypto, "device", &sealed).unwrap();
+        record.link.is_some()
+    }
+
+    #[test]
+    fn the_secret_of_a_code_that_was_shown_goes_with_its_time_and_with_a_new_beginning() {
+        let mut core = device();
+        core.link_show(*NOW).unwrap();
+        assert!(on_disk(&mut core));
+        core.begin(*NOW + LINK_ANSWER_SECONDS).unwrap();
+        assert!(core.device.link.is_some());
+        core.begin(*NOW + LINK_ANSWER_SECONDS + 1).unwrap();
+        assert!(core.device.link.is_none() && !on_disk(&mut core));
+        assert_eq!(core.state(), DeviceState::Linking);
+
+        core.link_show(*NOW).unwrap();
+        let entry = core.list_reset(*NOW).unwrap().entry;
+        core.list_accepted(&entry, *NOW).unwrap();
+        assert!(core.device.link.is_none() && !on_disk(&mut core));
+    }
+
+    #[test]
+    fn the_secret_of_a_code_that_was_read_goes_with_its_time_and_with_its_use() {
+        let mut old = device();
+        let entry = old.list_first(*NOW).unwrap().entry;
+        old.list_accepted(&entry, *NOW).unwrap();
+        let mut new = device();
+        let code = new.link_show(*NOW).unwrap();
+        let read = |old: &mut Core| {
+            old.link_read(&code.text, &code.offer.0, *NOW).unwrap();
+            assert_eq!(old.requests.len(), 1);
+        };
+        let later = |old: &mut Core, at: u64| {
+            let of = serde_json::json!({ "now": *NOW + at });
+            old.call("lists.own", of).unwrap();
+            old.requests.len()
+        };
+        read(&mut old);
+        assert_eq!(later(&mut old, LINK_SECONDS), 1);
+        assert_eq!(later(&mut old, LINK_SECONDS + 1), 0);
+
+        read(&mut old);
+        let offer = old.requests[&code.request.0].0.clone();
+        let comer = Some((&offer.comer[..], Some(offer.request)));
+        let name = offer.name.device;
+        let entry = old.sign_own(Action::Add, name, offer.class, &offer.key, comer, *NOW);
+        old.list_accepted(&entry.unwrap().entry, *NOW).unwrap();
+        assert!(old.requests.is_empty());
     }
 }

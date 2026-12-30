@@ -34,8 +34,9 @@ const bytes = (hex: string): Uint8Array => Uint8Array.from(Buffer.from(hex, 'hex
 const [first, second, third] = vectors.entries.map(bytes) as [Uint8Array, Uint8Array, Uint8Array];
 
 const checks: SignatureChecks = {
-  checkList: (account, entries) => built.checkList(account, entries),
-  checkNext: (account, head, state, entries) => built.checkNext(account, head, state, entries),
+  checkList: (account, entries, now) => built.checkList(account, entries, now),
+  checkNext: (account, head, state, entries, now) =>
+    built.checkNext(account, head, state, entries, now),
   checkProof: (device, session, value, signature) => {
     built.checkProof(device, session, value, signature);
   },
@@ -44,6 +45,7 @@ const checks: SignatureChecks = {
   },
   hashOf: (given) => createHash('sha384').update(given).digest('hex'),
 };
+const AT = Math.floor(NOW.getTime() / 1_000);
 const host: ProtectedHost = { ...testHost, checks };
 const db = protectedDatabase();
 const { addEntry } = deviceLists(host);
@@ -61,7 +63,7 @@ const hand = (entry: Uint8Array, expected: number, sessionId = phoneSession) =>
 
 /** The tablet as it stands after the second entry, with the key that the real check reads there. */
 async function placeTablet(isStateKept = true): Promise<void> {
-  const { identity, hash, newest, state } = built.checkList(account, [first, second]);
+  const { identity, hash, newest, state } = built.checkList(account, [first, second], AT);
   expect(newest.device).toBe(tablet);
   const hex = (value: string) => sql`${Buffer.from(value, 'hex')}::bytea`;
   await db().transaction(async (tx) => {
@@ -105,7 +107,7 @@ describe('with real signatures', () => {
     expect(await hand(third, 2)).toEqual({ ok: true, number: 3 });
     expect(await names()).toEqual([phone]);
     const list = await readDeviceList(db(), { accountId: account });
-    expect(built.checkList(account, list?.entries ?? []).number).toBe(3);
+    expect(built.checkList(account, list?.entries ?? [], AT).number).toBe(3);
   });
 
   it('one more entry says the same with what the check before has left, and without it', async () => {
@@ -126,7 +128,7 @@ describe('with real signatures', () => {
     const [state] = states;
     expect(states.size).toBe(1);
     expect(state).toBe(
-      Buffer.from(built.checkList(account, [first, second, third]).state).toString('hex'),
+      Buffer.from(built.checkList(account, [first, second, third], AT).state).toString('hex'),
     );
   });
 

@@ -160,6 +160,8 @@ export class Kept {
   onStored: (chats: readonly Uuid[]) => void = () => undefined;
   /** The server fails on this chat again and again, or what it says of it makes no sense. */
   isNotOpened: (chat: Uuid) => boolean = () => false;
+  /** Whose lists hold an entry from days ahead, by this clock or by the server's. Their clock may be right. */
+  readonly fromAhead = new Set<Uuid>();
   /** Opens another core, from what is stored. */
   onBroken: () => Promise<void> = () => Promise.resolve();
   #brokenInARow = 0;

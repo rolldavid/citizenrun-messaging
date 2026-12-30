@@ -25,6 +25,8 @@ export type EntryRefusal =
   | 'list_invalid'
   /** This identity has as many entries as it may have: devices can only be taken off now. */
   | 'list_full'
+  /** It is from more than a day ahead: the clock of the device that signed it is wrong. */
+  | 'list_ahead'
   /** Recovery is closed. */
   | 'protected_paused'
   /** It is signed by a device that this session does not belong to. */
@@ -89,7 +91,7 @@ export function deviceLists(
     accountId: string,
     number: number,
     check: () => CheckedList,
-  ): CheckedList | 'list_invalid' | 'list_full' | 'state_old' {
+  ): CheckedList | 'list_invalid' | 'list_full' | 'list_ahead' | 'state_old' {
     try {
       const list = check();
       const isRight =
@@ -99,7 +101,8 @@ export function deviceLists(
       return isRight ? list : 'list_invalid';
     } catch (error) {
       const code = error instanceof Error && 'code' in error ? error.code : null;
-      return code === 'list_full' || code === 'state_old' ? code : 'list_invalid';
+      const isSaid = code === 'list_full' || code === 'list_ahead' || code === 'state_old';
+      return isSaid ? code : 'list_invalid';
     }
   }
 
@@ -112,16 +115,18 @@ export function deviceLists(
     accountId: string,
     current: Current | null,
     entry: Uint8Array,
-  ): Promise<CheckedList | 'list_invalid' | 'list_full'> {
+    now: Date,
+  ): Promise<CheckedList | 'list_invalid' | 'list_full' | 'list_ahead'> {
     if (entry.length > PROTECTED_BYTES_MAX.listEntry) {
       return 'list_invalid';
     }
     const number = (current?.listNumber ?? 0) + 1;
+    const seconds = Math.floor(now.getTime() / 1_000);
     if (current !== null && current.listState !== null) {
       const { identity, listNumber, listHash, listState } = current;
       const head = { identity: hexOf(identity), number: listNumber, hash: hexOf(listHash) };
       const next = checked(accountId, number, () =>
-        host.checks.checkNext(accountId, head, listState, [entry]),
+        host.checks.checkNext(accountId, head, listState, [entry], seconds),
       );
       if (next !== 'state_old') {
         return next;
@@ -129,7 +134,7 @@ export function deviceLists(
     }
     const before = current === null ? [] : await readEntries(tx, accountId, current.identity);
     const list = checked(accountId, number, () =>
-      host.checks.checkList(accountId, [...before, entry]),
+      host.checks.checkList(accountId, [...before, entry], seconds),
     );
     return list === 'state_old' ? 'list_invalid' : list;
   }
@@ -281,8 +286,8 @@ export function deviceLists(
     if ((current?.listNumber ?? 0) !== expected) {
       return { ok: false, code: 'list_changed' };
     }
-    const list = await checkedWith(tx, accountId, current, entry);
-    if (list === 'list_invalid' || list === 'list_full') {
+    const list = await checkedWith(tx, accountId, current, entry, now);
+    if (typeof list === 'string') {
       return { ok: false, code: list };
     }
     if ((letIn !== undefined) !== (list.newest.request !== null)) {
@@ -374,16 +379,17 @@ export function deviceLists(
       now: Date;
     },
   ): Promise<
-    { ok: true } | { ok: false; code: 'sign_in_again' | 'list_invalid' | 'list_changed' }
+    | { ok: true }
+    | { ok: false; code: 'sign_in_again' | 'list_invalid' | 'list_ahead' | 'list_changed' }
   > {
     const { accountId, sessionId, entry, signedInAt, now } = input;
     if (now.getTime() - signedInAt.getTime() > SIGN_IN_SECONDS * 1000) {
       return { ok: false, code: 'sign_in_again' };
     }
     await holdIdentity(tx, accountId);
-    const list = await checkedWith(tx, accountId, null, entry);
+    const list = await checkedWith(tx, accountId, null, entry, now);
     if (typeof list === 'string') {
-      return { ok: false, code: 'list_invalid' };
+      return { ok: false, code: list === 'list_ahead' ? list : 'list_invalid' };
     }
     // index: chat_identities_pkey
     const [known] = await tx.execute<{ one: number }>(

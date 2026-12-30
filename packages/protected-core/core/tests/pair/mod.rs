@@ -10,12 +10,13 @@ use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
 use protected_core::lists::Class;
 use protected_core::state::DeviceState;
+use protected_core::wire::id_of;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-pub const ANN: Uid = Uid([0xa1; 16]);
-pub const BEN: Uid = Uid([0xb2; 16]);
-pub const CHAT: Uid = Uid([0xc3; 16]);
+pub const ANN: Uid = Uid(id_of([0xa1; 16]));
+pub const BEN: Uid = Uid(id_of([0xb2; 16]));
+pub const CHAT: Uid = Uid(id_of([0xc3; 16]));
 
 /// The library compares the lifetime of a package with the clock of the computer.
 pub fn now() -> u64 {
@@ -141,7 +142,7 @@ impl Phone {
     pub fn seal(&mut self, message: u8, body: &str) -> Result<SealedText, Error> {
         let sealed = self.core.chat_seal(SealInput {
             chat: CHAT,
-            message: Uid([message; 16]),
+            message: Uid(id_of([message; 16])),
             time: now(),
             reply_to: None,
             content: json!({ "t": "text", "body": body, "files": [] }).to_string(),

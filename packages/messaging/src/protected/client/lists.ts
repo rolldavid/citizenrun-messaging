@@ -154,6 +154,7 @@ export class Lists {
         const now = this.#now();
         const before = await this.#core.lists.contact(person.account, now);
         const { contact } = move.took(await this.#core.lists.learn({ ...person, now }));
+        this.#kept.fromAhead.delete(person.account);
         const { identityChangedAt } = contact;
         if (identityChangedAt !== null && contact.list?.identity !== before.list?.identity) {
           this.#noteNewKeys(move, person.account, now);
@@ -161,6 +162,7 @@ export class Lists {
         return contact.state === 'fraud' ? 'stopped' : 'known';
       } catch (error) {
         if (!(error instanceof ProtectedError)) throw error;
+        if (error.code === 'list_ahead') this.#kept.fromAhead.add(person.account);
         const step = stepAfter(error.code);
         if (step === 'locked') throw error;
         return step === 'stop' ? 'stopped' : 'held';

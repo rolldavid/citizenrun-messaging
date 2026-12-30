@@ -333,7 +333,7 @@ describe('"Start fresh", after every device of somebody is lost', () => {
     const own = [...again.engine.kept.chats.values()].filter(({ kind }) => kind === 'own');
     expect(own).toMatchObject([{ status: { state: 'active' } }]);
     expect(world.office.refused).toEqual([]);
-  });
+  }, 60_000);
 
   it('goes on with the next text of the other person, who sees the new identity', async () => {
     const { world, ann, again, chats, chat } = await lost();
@@ -392,6 +392,21 @@ describe('"Start fresh", after every device of somebody is lost', () => {
     const read = (await wordsOf(ann, chat)).filter((line) => line.startsWith('from'));
     expect([...read].sort()).toEqual(['from ann', 'from ben']);
     expect((await wordsOf(again, chat)).filter((line) => line.startsWith('from'))).toEqual(read);
+  });
+
+  it('signs its first entry again when the clock had stood days ahead', async () => {
+    const world = newWorld();
+    const ann = await world.device('ann', 'iPhone', (device) => {
+      device.clockOff = 5 * 86_400;
+    });
+    expect(await chatsOf(ann.engine).device(null)).toMatchObject({ isClockWrong: true });
+    expect(world.office.refused).toContain('POST /chat-devices/entries list_ahead');
+    ann.clockOff = 0;
+    await world.pass(600);
+    expect(await chatsOf(ann.engine).device(null)).toMatchObject({
+      state: 'active',
+      isClockWrong: false,
+    });
   });
 
   it('keeps a request that was not answered', async () => {

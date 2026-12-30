@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::Crypto;
 use crate::error::{Error, Result};
-use crate::limits::{max, CONTRACT_VERSION, DAY, DEVICES_PER_ACCOUNT, LIST_ENTRIES, LIST_RESERVE};
-use crate::wire::{Format, Hash, Id, Reader, Writer};
+use crate::limits::{
+    max, CLOCK_AHEAD, CONTRACT_VERSION, DAY, DEVICES_PER_ACCOUNT, LIST_ENTRIES, LIST_RESERVE,
+};
+use crate::wire::{is_proper, Format, Hash, Id, Reader, Writer};
 use openmls_basic_credential::SignatureKeyPair;
 
 const SIGNER: &str = "ListEntry";
@@ -97,6 +99,15 @@ impl Entry {
             entry.gone = Some(r.array()?);
         }
         r.end()?;
+        // Whoever signs may write anything, and these go on to other people's servers and screens.
+        let ids = [entry.account, entry.device, entry.by].into_iter();
+        if !ids
+            .chain(entry.request)
+            .chain(entry.gone)
+            .all(|id| is_proper(&id))
+        {
+            return Err(Error::ListInvalid);
+        }
         Ok(entry)
     }
 
@@ -415,22 +426,22 @@ impl Head {
     }
     fn read_parts(mut r: Reader<'_>) -> Result<Self> {
         let head = Self {
-            account: r.array()?,
+            account: r.id()?,
             identity: r.array()?,
             number: r.u32()?,
             hash: r.array()?,
             time: r.count()?,
             devices: r.list(DEVICES_PER_ACCOUNT + 1, |r| {
                 Ok(Listed {
-                    device: r.array()?,
+                    device: r.id()?,
                     class: Class::read(r.u8()?)?,
                     key: r.vec()?.to_vec(),
                     since: r.count()?,
-                    by: r.array()?,
+                    by: r.id()?,
                     contract: r.u16()?,
                 })
             })?,
-            came: r.list(LIST_ENTRIES, |r| Ok((r.array()?, r.array()?)))?,
+            came: r.list(LIST_ENTRIES, |r| Ok((r.id()?, r.array()?)))?,
         };
         r.end()?;
         let number = head.number as usize;
@@ -446,6 +457,16 @@ impl Head {
             Err(Error::Malformed)
         }
     }
+}
+
+/// The time of a new entry lies a day ahead at the most: an entry never goes back behind the one before,
+/// so one from far ahead would make every later device a new one for good. Asked only of an entry that
+/// holds and was not known. When the clock of the reader is wrong, waiting is all that follows.
+pub fn not_ahead(time: u64, now: u64) -> Result<()> {
+    if time > now.saturating_add(CLOCK_AHEAD) {
+        return Err(Error::ListAhead);
+    }
+    Ok(())
 }
 
 /// A list with all its entries.
@@ -485,6 +506,20 @@ impl List {
         let mut list = Self::begin(crypto, account, first.as_ref())?;
         for entry in rest {
             list.next(crypto, entry.as_ref())?;
+        }
+        Ok(list)
+    }
+
+    /// As `read`, for a list this device has not seen before.
+    pub fn new_here(
+        crypto: &Crypto,
+        account: Id,
+        entries: &[impl AsRef<[u8]>],
+        now: u64,
+    ) -> Result<Self> {
+        let list = Self::read(crypto, account, entries)?;
+        for (entry, _) in &list.entries {
+            not_ahead(entry.time, now)?;
         }
         Ok(list)
     }

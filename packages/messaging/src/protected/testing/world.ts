@@ -124,8 +124,9 @@ export class WorldAt<O extends OfficeOfTests> {
   }
 
   /** A device that is open and has done its first round. */
-  async device(name: string, called?: string): Promise<Device> {
+  async device(name: string, called?: string, prepare?: (device: Device) => void): Promise<Device> {
     const device = new Device(this, this.account(name), called);
+    prepare?.(device);
     this.devices.push(device);
     await device.open();
     await device.engine.sync();
@@ -157,6 +158,8 @@ export class Device {
   /** The moments at which an application can end: before and after every write and request. */
   moments = 0;
   diesAt = Infinity;
+  /** Seconds by which this device's clock is wrong. */
+  clockOff = 0;
   /** Asked before each call of the core: true breaks it. */
   coreBreaks = (): boolean => false;
   /** How often a core was opened. */
@@ -273,7 +276,7 @@ export class Device {
             { ...office, later, request: (request) => mortal(() => office.request(request)) },
             device,
           ),
-        now: () => world.office.now,
+        now: () => world.office.now + this.clockOff,
         later,
         newId: () => world.newId(),
         newMessageId: () => world.newMessage(),

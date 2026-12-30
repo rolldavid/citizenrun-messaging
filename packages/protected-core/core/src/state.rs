@@ -90,6 +90,15 @@ pub struct DeviceRecord {
     pub own_seen: Option<u64>,
     pub handle_seen: Option<(String, u64)>,
     pub learned_at: Option<u64>,
+    /// Identities of this account that were given up. None of them comes back.
+    #[serde(default)]
+    pub former: Vec<Hex<48>>,
+    /// Two true entries under one number of the own list were seen.
+    #[serde(default)]
+    pub fraud: bool,
+    /// The newest word on the archive, for a recovery key that is not on the list this device knows.
+    #[serde(default)]
+    pub archive: Option<crate::recovery::Said>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -102,6 +111,9 @@ pub struct ContactRecord {
     /// Lists of identities this person had before, the newest last.
     #[serde(default)]
     pub former: Vec<FormerRecord>,
+    /// Identities before those, by name alone: none of them ever comes back.
+    #[serde(default)]
+    pub left: Vec<Hex<48>>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct FormerRecord {
@@ -147,9 +159,10 @@ impl Sealer {
     }
 }
 
-/// Values of the MLS library, and which of them changed since they were stored last.
+/// Values of the MLS library, and which of them changed since they were stored last. Keys are among them:
+/// this second copy is overwritten when it goes. The library's own is not.
 #[derive(Default)]
-pub struct Saved(pub HashMap<Vec<u8>, Vec<u8>>);
+pub struct Saved(pub HashMap<Vec<u8>, Zeroizing<Vec<u8>>>);
 
 impl Saved {
     /// Puts back what was stored last.
@@ -159,7 +172,10 @@ impl Saved {
             .values
             .write()
             .map_err(|_| Error::Internal)?;
-        *values = self.0.clone();
+        let copied = self.0.iter();
+        *values = copied
+            .map(|(key, value)| (key.clone(), value.to_vec()))
+            .collect();
         Ok(())
     }
 
@@ -177,12 +193,12 @@ impl Saved {
             .read()
             .map_err(|_| Error::Internal)?;
         for (key, value) in values.iter() {
-            if self.0.get(key) != Some(value) {
+            if self.0.get(key).is_none_or(|known| **known != *value) {
                 let name = record_name(crypto, prefix, key)?;
-                let packed = Zeroizing::new(pack(value));
+                let packed = pack(value);
                 let plain = Zeroizing::new(Writer::default().vec(key).vec(&packed).done());
                 writes.insert(name.clone(), Some(sealer.seal(crypto, &name, &plain)?));
-                self.0.insert(key.clone(), value.clone());
+                self.0.insert(key.clone(), Zeroizing::new(value.clone()));
             }
         }
         let gone: Vec<Vec<u8>> = self

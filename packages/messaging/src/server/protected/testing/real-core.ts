@@ -76,10 +76,10 @@ export const realKit: Kit = {
       let list;
       try {
         current = [...current, entry];
-        list = builtChecks.checkList(account, current);
+        list = builtChecks.checkList(account, current, Number.MAX_SAFE_INTEGER);
       } catch {
         current = [entry];
-        list = builtChecks.checkList(account, current);
+        list = builtChecks.checkList(account, current, Number.MAX_SAFE_INTEGER);
       }
       return { ...list.newest, identity: list.identity };
     });

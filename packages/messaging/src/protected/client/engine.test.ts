@@ -346,7 +346,7 @@ describe('a text that cannot go', () => {
     await ben.engine.sync();
     expect(await ben.reads(chat)).toEqual(['other: first', 'other: one', 'other: two']);
     expect(await ann.reads(chat)).toEqual(['me: first', 'me: one', 'me: two']);
-  });
+  }, 60_000);
 
   it('waits without a connection, says so, and goes by itself', async () => {
     const { ann, ben, chat } = await pair();

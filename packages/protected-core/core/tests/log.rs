@@ -14,14 +14,15 @@ use protected_core::lists::{hash_of, Class};
 use protected_core::log::*;
 use protected_core::recovery::PasskeySecret;
 use protected_core::text::LogState;
+use protected_core::wire::id_of;
 use protected_core::wire::Hash;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeroize::Zeroizing;
 
-const ANN: Uid = Uid([0xa1; 16]);
-const BEN: Uid = Uid([0xb2; 16]);
-const CHAT: Uid = Uid([0xc3; 16]);
+const ANN: Uid = Uid(id_of([0xa1; 16]));
+const BEN: Uid = Uid(id_of([0xb2; 16]));
+const CHAT: Uid = Uid(id_of([0xc3; 16]));
 
 fn now() -> u64 {
     std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()
@@ -341,7 +342,7 @@ fn an_old_state_is_asked_for_again_and_another_one_is_two_logs() {
     let late = server.lookup(&account(BEN), ben.value(1));
     ann.learn(&ben, Some(late)).unwrap();
     // From before the first state the application knows, and another one in its place.
-    let mut cat = Phone::new(&server, Uid([7; 16]));
+    let mut cat = Phone::new(&server, Uid(id_of([7; 16])));
     server.state = state(2, 2);
     let early = server.lookup(&account(BEN), ben.value(1));
     assert_eq!(cat.learn(&ben, Some(early)), Err(Error::ListOlder));
@@ -538,7 +539,7 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
 fn seal(from: &mut Phone, place: u64) -> Raw {
     let sealed = from.core.chat_seal(SealInput {
         chat: CHAT,
-        message: Uid([place as u8; 16]),
+        message: Uid(id_of([place as u8; 16])),
         time: now(),
         reply_to: None,
         content: json!({ "t": "text", "body": "hello", "files": [] }).to_string(),
@@ -552,7 +553,7 @@ fn open(to: &mut Phone, place: u64, bytes: &Raw) -> Result<(Item, u64)> {
         period: 1,
         place,
         kind: EnvelopeKind::Text,
-        message: Some(Uid([place as u8; 16])),
+        message: Some(Uid(id_of([place as u8; 16]))),
         bytes: bytes.clone(),
     };
     let (item, brief) = to.core.chat_open(envelope, now())?;
