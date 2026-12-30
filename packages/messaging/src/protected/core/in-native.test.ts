@@ -65,8 +65,8 @@ describe('a core in the module of a phone', () => {
   });
 
   it('does nothing more for a device whose keys are to go', async () => {
-    let answerErase = (_: { answer?: string; error?: string }) => {};
-    let answerCall = (_: { answer: string }) => {};
+    let answerErase: (given: { answer?: string; error?: string }) => void = () => undefined;
+    let answerCall: (given: { answer: string }) => void = () => undefined;
     const { core, asked } = native({
       call: () => new Promise((done) => (answerCall = done)),
       erase: () => new Promise((done) => (answerErase = done)),
