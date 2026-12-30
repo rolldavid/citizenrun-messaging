@@ -266,3 +266,30 @@ describe('a text that goes once more by itself', () => {
     expect(three[0]).toMatchObject({ state: 'sent', mayBeUnread: true });
   });
 });
+
+describe('what stands in a chat', () => {
+  it('stays in sight when the server goes on with the one before the last', async () => {
+    const { ann, ben, chat } = await pair();
+    const comesBack = await lose(chat);
+    await ann.write(chat, 'three');
+    await hours(2, ann, ben);
+    const before = await ann.reads(chat);
+    expect(before).toContain('(restarted)');
+    // Ann's request for a third chat is answered with the first one, and no list of the chats comes through.
+    comesBack();
+    const { id } = ann;
+    world.office.fault = (route, device) =>
+      device === id && route === 'GET /chat-queues' ? 'lost' : null;
+    await ann.write(chat, 'four');
+    await world.settled();
+    const read = await ann.reads(chat);
+    // What had no answer is on its way once more.
+    const isThere = (line: string): boolean => read.some((one) => one.startsWith(line));
+    expect(before.filter((line) => !isThere(line))).toEqual([]);
+    expect(await chatsOf(ann.engine).list(null)).toHaveLength(1);
+    world.office.fault = () => null;
+    await hours(3, ann, ben);
+    for (const line of before) expect(await ann.reads(chat)).toContain(line);
+    expect(await ben.reads(chat)).toContain('other: four');
+  });
+});

@@ -19,3 +19,5 @@ await import('../client/own-list.test.ts');
 await import('../client/unread-texts.test.ts');
 await import('../client/new-period.test.ts');
 await import('../client/offline.test.ts');
+await import('../client/set-back.test.ts');
+await import('../client/bad-server.test.ts');

@@ -2998,6 +2998,12 @@ export class Engine {
       else if (isEmpty) move.putChat({ ...(there ?? newChat(news.chat, kind)), people });
       await this.#hear(move, news);
       await this.#moveTexts(move, chat, news.chat);
+      // The server goes on with a chat of before the one this was to follow. What stands in that one goes
+      // along here and now: its lines are never out of sight.
+      const isFollowing = previous !== null && previous !== news.chat && isBack;
+      if (isFollowing && move.chat(news.chat)?.status != null) {
+        await this.#takeOver(move, previous, news.chat);
+      }
       move.changeChat(news.chat, { isOver: false });
       this.#wantRound();
     });
