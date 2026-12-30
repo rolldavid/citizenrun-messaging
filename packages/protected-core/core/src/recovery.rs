@@ -281,8 +281,12 @@ impl Core {
         Ok(())
     }
 
-    /// The record, if it is of the recovery key that stands on the own list.
+    /// The record, if it is of the recovery key that stands on the own list. A foreign list says nothing
+    /// of it.
     fn recovery_now(&self) -> Result<Option<&RecoveryRecord>> {
+        if !self.is_on_own_list() {
+            return Ok(None);
+        }
         let on_list = self.own()?.devices.iter();
         let on_list = on_list.filter(|d| d.class == Class::Recovery);
         let here = self.recovery.as_ref();
@@ -370,10 +374,7 @@ impl Core {
                 && ours.is_some_and(|r| r.device.0 == o.device && r.key.0 == passkey.pair.public)
         });
         if opens {
-            if let Some(record) = &mut self.recovery {
-                record.is_checked = true;
-            }
-            self.save_recovery()?;
+            self.recovery_opened()?;
         }
         Ok(opens)
     }
@@ -400,6 +401,9 @@ impl Core {
 
     /// The newest word counts once its key stands on the own list. Until then it waits.
     fn recovery_said(&mut self) -> Result<()> {
+        if !self.is_on_own_list() {
+            return Ok(());
+        }
         let is_on = |device: &Uid| {
             let listed = self
                 .known
@@ -585,6 +589,9 @@ impl Core {
     /// caller goes on with the next one. `list_older`: the piece was written when the list had an entry
     /// that this device was not shown, so the list the server gave was cut off.
     pub fn recovery_read(&mut self, bytes: &[u8]) -> Result<String> {
+        if !self.is_on_own_list() {
+            return Err(Error::DeviceNotActive);
+        }
         let own = self.own()?;
         let record = self.recovery.as_ref().ok_or(Error::ArchiveDamaged)?;
         let private = record.private.as_ref().ok_or(Error::ArchiveDamaged)?;
@@ -631,19 +638,42 @@ impl Core {
         Ok(signed)
     }
 
-    /// The own list has moved. A record goes with its key; one that was made and not taken yet stays.
-    pub(crate) fn recovery_follow(&mut self, before: Option<&List>) -> Result<()> {
+    /// The own list has moved. A record goes with its key; one that was made and not taken yet stays, and
+    /// all of them do while the server shows a foreign list.
+    pub(crate) fn recovery_follow(&mut self) -> Result<()> {
+        if !self.is_on_own_list() {
+            return Ok(());
+        }
         let own = self.own()?;
-        let here = self.recovery.as_ref();
-        let is_gone = here.is_some_and(|record| {
-            let was_on = before.is_some_and(|list| list.device(&record.device.0).is_some());
-            let is_other = before.is_some_and(|list| list.identity != own.identity);
-            (was_on || is_other) && own.device(&record.device.0).is_none()
-        });
-        if is_gone {
-            self.recovery = None;
-            self.save_recovery()?;
+        if let Some(record) = &self.recovery {
+            let mut entries = own.entries.iter().map(|(entry, _)| entry);
+            let came = entries.any(|e| e.device == record.device.0 && e.action.brings());
+            if came && own.device(&record.device.0).is_none() {
+                self.recovery = None;
+                self.save_recovery()?;
+            } else if !record.is_checked {
+                // Whoever signed for the list with this key had opened it with the passkey.
+                let mut entries = own.entries.iter().map(|(entry, _)| entry);
+                if entries.any(|e| e.by == record.device.0) {
+                    self.recovery_opened()?;
+                }
+            }
         }
         self.recovery_said()
+    }
+
+    fn recovery_opened(&mut self) -> Result<()> {
+        if let Some(record) = &mut self.recovery {
+            record.is_checked = true;
+        }
+        self.save_recovery()
+    }
+
+    /// With a new identity the recovery key of the one before is over.
+    pub(crate) fn recovery_forget(&mut self) -> Result<()> {
+        if self.recovery.take().is_some() {
+            self.save_recovery()?;
+        }
+        Ok(())
     }
 }

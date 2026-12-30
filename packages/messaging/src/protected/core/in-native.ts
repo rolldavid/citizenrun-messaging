@@ -20,6 +20,12 @@ const answerOf = ({ answer, error }: Given): string => {
 
 function doorOf(native: NativeCore): CoreDoor {
   let handle = 0;
+  // From the moment somebody asked for it. The system may erase the keys long after the module gave up
+  // waiting, and what was sealed in between could never be opened.
+  let isErasing = false;
+  const mustHaveKeys = () => {
+    if (isErasing) throw new Error('keys_unavailable');
+  };
   return {
     async open(input, keep) {
       const { account, records } = JSON.parse(input) as { account: string; records: unknown[] };
@@ -28,11 +34,17 @@ function doorOf(native: NativeCore): CoreDoor {
       handle = given.handle ?? 0;
       return device;
     },
-    call: async (name, input) => answerOf(await native.call(handle, name, input)),
+    async call(name, input) {
+      mustHaveKeys();
+      const given = await native.call(handle, name, input);
+      mustHaveKeys();
+      return answerOf(given);
+    },
     async close() {
       answerOf(await native.close(handle));
     },
     async erase() {
+      isErasing = true;
       answerOf(await native.erase(handle));
     },
   };

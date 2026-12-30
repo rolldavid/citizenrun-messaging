@@ -800,3 +800,99 @@ fn a_device_stays_with_the_list_it_came_onto() {
         assert_eq!(told(&mut back, &list), Ok(DeviceState::Waiting));
     }
 }
+
+/// A recovery key belongs to the list this device came onto. What another list says of it counts nothing.
+#[test]
+fn a_false_list_costs_no_recovery_key() {
+    let state = |core: &Core| core.recovery_state(now()).unwrap();
+    let (mut old, _, mut list) = two_devices();
+    let mut store = BTreeMap::new();
+    let false_one = list_around(&list[1].0);
+    let away_and_back = |core: &mut Core, store: &mut BTreeMap<String, Raw>, list: &[Raw]| {
+        told(core, &false_one).unwrap();
+        again(core, store);
+        assert_eq!(core.state(), DeviceState::Replaced);
+        assert_ne!(state(core), RecoveryState::Ready);
+        let back = told(core, list);
+        again(core, store);
+        back.unwrap()
+    };
+
+    // Signed and not taken yet.
+    let setup = old.recovery_create(&with_passkey(1), now()).unwrap();
+    away_and_back(&mut old, &mut store, &list);
+    let second = old.recovery_create(&with_passkey(1), now());
+    assert_eq!(second.err(), Some(Error::EntryPending));
+    old.list_accepted(&setup.entry, now()).unwrap();
+    list.push(Raw(setup.entry.clone()));
+    // Taken, and nobody has opened it yet.
+    away_and_back(&mut old, &mut store, &list);
+    assert_eq!(state(&old), RecoveryState::Unfinished);
+    let opens = old.recovery_check(&with_passkey(1), &setup.sealed);
+    assert_eq!(opens, Ok(true));
+    // Whole.
+    away_and_back(&mut old, &mut store, &list);
+    assert_eq!(state(&old), RecoveryState::Ready);
+    let piece = old.recovery_add("[]", 1, now()).unwrap();
+    assert_eq!(
+        old.recovery_check(&with_passkey(1), &setup.sealed),
+        Ok(true)
+    );
+
+    // In the middle of a restore.
+    let mut back = device(ANN);
+    let sealed = &setup.sealed;
+    let secret = with_passkey(1);
+    let restored = back.recovery_restore(&secret, list.clone(), sealed, None, None, now());
+    let entry = restored.unwrap();
+    list.push(Raw(entry.clone()));
+    let mut store = BTreeMap::new();
+    told(&mut back, &list_around(&entry)).unwrap();
+    assert_eq!(back.recovery_read(&piece), Err(Error::DeviceNotActive));
+    assert_eq!(
+        away_and_back(&mut back, &mut store, &list),
+        DeviceState::Waiting
+    );
+    assert_eq!(back.recovery_read(&piece).unwrap(), "[]");
+    back.recovery_done().unwrap();
+    assert_eq!(state(&back), RecoveryState::Ready);
+
+    // Taken off the true list while the false one is shown: that counts.
+    told(&mut old, &list).unwrap();
+    told(&mut old, &false_one).unwrap();
+    let away = back.recovery_remove(now()).unwrap().entry;
+    list.push(Raw(away));
+    assert_eq!(told(&mut old, &list), Ok(DeviceState::Active));
+    assert_eq!(state(&old), RecoveryState::Off);
+
+    // A new beginning on the false list ends the key with the rest.
+    told(&mut back, &false_one).unwrap();
+    let reset = back.list_reset(now()).unwrap().entry;
+    back.list_accepted(&reset, now()).unwrap();
+    again(&mut back, &mut store);
+    assert_eq!(state(&back), RecoveryState::OnlyThisDevice);
+    assert!(!store.contains_key("recovery"));
+}
+
+/// The server keeps the sealed key back from the device that made it, and gives it to another one. Whoever
+/// has signed for the list with that key has opened it.
+#[test]
+fn a_recovery_key_that_has_brought_a_device_back_is_whole() {
+    let (mut old, _, mut list) = two_devices();
+    let setup = old.recovery_create(&with_passkey(1), now()).unwrap();
+    old.list_accepted(&setup.entry, now()).unwrap();
+    list.push(Raw(setup.entry));
+    let mut back = device(ANN);
+    let secret = with_passkey(1);
+    let entry = back
+        .recovery_restore(&secret, list.clone(), &setup.sealed, None, None, now())
+        .unwrap();
+    list.push(Raw(entry));
+    told(&mut old, &list[..3]).unwrap();
+    assert_eq!(old.recovery_state(now()), Ok(RecoveryState::Unfinished));
+    told(&mut old, &list).unwrap();
+    assert_eq!(old.recovery_state(now()), Ok(RecoveryState::Ready));
+    let mut store = BTreeMap::new();
+    again(&mut old, &mut store);
+    assert_eq!(old.recovery_state(now()), Ok(RecoveryState::Ready));
+}

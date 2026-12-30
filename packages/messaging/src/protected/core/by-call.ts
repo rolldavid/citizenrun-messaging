@@ -70,6 +70,10 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         throw error instanceof ProtectedError ? error : failure(error);
       }
     };
+    const end = (work: () => Promise<void>) =>
+      work().catch((error: unknown) => {
+        throw failure(error);
+      });
     const value = async <T>(name: string, input: object = {}): Promise<T> =>
       (await ask<{ value: T }>(name, input)).value;
 
@@ -85,8 +89,8 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         return { account, device, deviceClass };
       },
       begin: (now) => ask('begin', { now }),
-      close: () => door.close(),
-      erase: () => door.erase(),
+      close: () => end(() => door.close()),
+      erase: () => end(() => door.erase()),
       lists: {
         first: (now) => ask('lists.first', { now }),
         reset: (now) => ask('lists.reset', { now }),

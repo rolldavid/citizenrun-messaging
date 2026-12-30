@@ -779,6 +779,7 @@ impl Core {
             self.device.own_seen = None;
             self.device.fraud = false;
             self.device.is_own_second = false;
+            self.recovery_forget()?;
         }
         if !is_known || first {
             self.device.entries.push(Raw(entry.to_vec()));
@@ -796,8 +797,14 @@ impl Core {
         }
         self.requests
             .retain(|_, (offer, _)| list.device(&offer.name.device).is_none());
-        let before = self.known.own.replace(list);
-        self.recovery_follow(before.as_ref())
+        self.known.own = Some(list);
+        self.recovery_follow()
+    }
+
+    /// Whether the list this device goes by is the one it came onto.
+    pub(crate) fn is_on_own_list(&self) -> bool {
+        let own = self.known.own.as_ref();
+        own.is_some_and(|own| self.device.identity == Some(Hex(own.identity)))
     }
 
     /// A store of an older core does not say whose list this device came onto. It is the one with an entry

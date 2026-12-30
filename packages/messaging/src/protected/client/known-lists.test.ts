@@ -365,6 +365,51 @@ describe('a recovery key whose entry was sent when the application was closed', 
   });
 });
 
+describe('the recovery key of a device', () => {
+  it('is not forgotten while the server shows a foreign list', async () => {
+    const { old, entries } = await both();
+    const setup = await old.recovery.create(passkey(1), now);
+    const { entry: foreign } = await first(ADA);
+    const awayAndBack = async (list: Uint8Array[]) => {
+      await learn(old, ADA, [foreign]);
+      expect((await old.begin(now)).state).toBe('replaced');
+      for (const asked of [
+        old.recovery.add([], 1, now),
+        old.recovery.check(passkey(1), setup.sealed),
+      ]) {
+        await expect(asked).rejects.toMatchObject(refused('device_not_active'));
+      }
+      expect(await old.recovery.state(now)).toBe('only_this_device');
+      await learn(old, ADA, list);
+    };
+    await awayAndBack(entries);
+    await old.lists.accepted(setup.entry);
+    const list = [...entries, setup.entry];
+    await awayAndBack(list);
+    expect(await old.recovery.state(now)).toBe('unfinished');
+    expect((await old.recovery.check(passkey(1), setup.sealed)).opens).toBe(true);
+    await awayAndBack(list);
+    expect(await old.recovery.state(now)).toBe('ready');
+    expect((await old.recovery.add([], 1, now)).number).toBe(1);
+  });
+
+  it('is whole once it has brought another device back', async () => {
+    const { old, entries } = await both();
+    const { entry, sealed } = await old.recovery.create(passkey(1), now);
+    await old.lists.accepted(entry);
+    const list = [...entries, entry];
+    const back = await device(ADA);
+    const own = (
+      await back.recovery.restore(passkey(1), { entries: list, sealed, newest: null }, now)
+    ).entry;
+    // The server keeps the sealed key from the device that made it.
+    await learn(old, ADA, list);
+    expect(await old.recovery.state(now)).toBe('unfinished');
+    await learn(old, ADA, [...list, own]);
+    expect(await old.recovery.state(now)).toBe('ready');
+  });
+});
+
 describe('an entry a device has signed', () => {
   /** With a store of its own, and started again from it whenever the test says so. */
   async function kept() {

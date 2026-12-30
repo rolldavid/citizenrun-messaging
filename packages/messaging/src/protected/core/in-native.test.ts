@@ -63,4 +63,32 @@ describe('a core in the module of a phone', () => {
     });
     await expect(opened).rejects.toEqual(new ProtectedError('keys_unavailable'));
   });
+
+  it('does nothing more for a device whose keys are to go', async () => {
+    let answerErase = (_: { answer?: string; error?: string }) => {};
+    let answerCall = (_: { answer: string }) => {};
+    const { core, asked } = native({
+      call: () => new Promise((done) => (answerCall = done)),
+      erase: () => new Promise((done) => (answerErase = done)),
+    });
+    const input = { account: ANN, deviceClass: 'ios', keep: 'trusted', log: null } as const;
+    const device = await phoneCore(core).open({ ...input, records: [record] });
+    const gone = new ProtectedError('keys_unavailable');
+    // A window for a passkey was open when the person signed out.
+    const open = device.begin(1);
+    const first = device.erase();
+    await expect(device.begin(2)).rejects.toEqual(gone);
+    answerCall({ answer: '{"writes":[],"state":"active","list":null}' });
+    await expect(open).rejects.toEqual(gone);
+    // The system may erase them later, after its time was over.
+    answerErase({ error: 'keys_unavailable' });
+    await expect(first).rejects.toEqual(gone);
+    await expect(device.begin(3)).rejects.toEqual(gone);
+    // Both ways out stay open.
+    const second = device.erase();
+    answerErase({ answer: '' });
+    await second;
+    await device.close();
+    expect(asked.map(([name]) => name)).toEqual(['open', 'close']);
+  });
 });
