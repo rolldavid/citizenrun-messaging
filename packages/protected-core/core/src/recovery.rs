@@ -208,6 +208,64 @@ fn check_lines(lines: &str) -> Result<()> {
     }
 }
 
+/// The lines and the number of a piece that a device of this list wrote for this recovery key.
+fn open_piece(
+    crypto: &Crypto,
+    list: &List,
+    recovery: &Id,
+    private: &[u8],
+    bytes: &[u8],
+) -> Result<(String, u32)> {
+    let damaged = |_| Error::ArchiveDamaged;
+    let mut r = Reader::new(Format::ArchivePiece, bytes, max::ARCHIVE_PIECE)?;
+    let account = r.id().map_err(damaged)?;
+    let identity: Hash = r.array().map_err(damaged)?;
+    let list_number = r.u32().map_err(damaged)?;
+    let list_hash: Hash = r.array().map_err(damaged)?;
+    let device = r.id().map_err(damaged)?;
+    let number = r.u32().map_err(damaged)?;
+    let writer = r.id().map_err(damaged)?;
+    let head = &bytes[..bytes.len() - r.rest().len()];
+    let sealed = Sealed {
+        kem: r.vec().map_err(damaged)?.to_vec(),
+        sealed: r.vec().map_err(damaged)?.to_vec(),
+    };
+    let content = &bytes[..bytes.len() - r.rest().len()];
+    let signature = r.vec().map_err(damaged)?;
+    r.end().map_err(damaged)?;
+    if account != list.account || identity != list.identity || device != *recovery || number == 0 {
+        return Err(Error::ArchiveDamaged);
+    }
+    let plain = crypto.hpke_open(private, PIECE, head, &sealed);
+    let plain = plain.ok_or(Error::ArchiveDamaged)?;
+
+    // Only the own devices know the key it was sealed for, and what it says of the list stands under the
+    // seal. So this is asked before the signature: the writer may stand on the missing part alone.
+    let at = (list_number as usize).checked_sub(1);
+    let at = at.ok_or(Error::ArchiveDamaged)?;
+    if list
+        .entries
+        .get(at)
+        .is_none_or(|(_, hash)| *hash != list_hash)
+    {
+        return Err(Error::ListOlder);
+    }
+    let writers = list.at(list_number).ok_or(Error::ArchiveDamaged)?;
+    let mut writers = writers.iter().filter(|d| d.class != Class::Recovery);
+    let writer = writers.find(|d| d.device == writer);
+    crypto
+        .verify(
+            &writer.ok_or(Error::ArchiveDamaged)?.key,
+            PIECE_SIGNED,
+            content,
+            signature,
+        )
+        .map_err(damaged)?;
+    let lines = String::from_utf8(plain).map_err(|_| Error::ArchiveDamaged)?;
+    check_lines(&lines).map_err(damaged)?;
+    Ok((lines, number))
+}
+
 impl Core {
     fn save_recovery(&mut self) -> Result<()> {
         let record = self.recovery.take();
@@ -253,6 +311,7 @@ impl Core {
 
     pub fn recovery_create(&mut self, secret: &PasskeySecret, now: u64) -> Result<RecoverySetup> {
         self.must_be_active()?;
+        self.must_be_one_list()?;
         let account = self.known.account;
         let passkey = from_passkey(&self.crypto, &account, secret)?;
         let (device, keys) = (self.crypto.id()?, self.crypto.new_keys()?);
@@ -380,6 +439,7 @@ impl Core {
             .raw(&self.known.account)
             .raw(&own.identity)
             .u32(own.number())
+            .raw(&own.hash())
             .raw(&record.device.0)
             .u32(number)
             .raw(&self.device.device.0)
@@ -403,12 +463,14 @@ impl Core {
 
     /// A new device without any other one. `entries` is the whole list as the server has it. Until the
     /// server has taken the entry this is called again, with the list as it is then. `gone` is the device
-    /// the person gives up for this one, and only a full list allows it.
+    /// the person gives up for this one, and only a full list allows it. `newest` is the last piece of the
+    /// archive, if there is one: when it was written on a longer list, nothing is signed.
     pub fn recovery_restore(
         &mut self,
         secret: &PasskeySecret,
         entries: Vec<Raw>,
         sealed: &[u8],
+        newest: Option<&[u8]>,
         gone: Option<Id>,
         now: u64,
     ) -> Result<Vec<u8>> {
@@ -442,6 +504,10 @@ impl Core {
         }
         if !opened.is_on(&list) {
             return Err(Error::ArchiveDamaged);
+        }
+        if let Some(newest) = newest {
+            let private = &passkey.pair.private;
+            open_piece(&self.crypto, &list, &opened.device, private, newest)?;
         }
         let own = self.device.device.0;
         let keys = self.device.keys.pair()?;
@@ -502,47 +568,16 @@ impl Core {
     }
 
     /// The lines of a piece, as they were written. Whatever holds not is `archive_damaged`, and the
-    /// caller goes on with the next one.
+    /// caller goes on with the next one. `list_older`: the piece was written when the list had an entry
+    /// that this device was not shown, so the list the server gave was cut off.
     pub fn recovery_read(&mut self, bytes: &[u8]) -> Result<String> {
         let own = self.own()?;
         let record = self.recovery.as_ref().ok_or(Error::ArchiveDamaged)?;
         let private = record.private.as_ref().ok_or(Error::ArchiveDamaged)?;
-        let damaged = |_| Error::ArchiveDamaged;
-        let mut r = Reader::new(Format::ArchivePiece, bytes, max::ARCHIVE_PIECE)?;
-        let account = r.id().map_err(damaged)?;
-        let identity: Hash = r.array().map_err(damaged)?;
-        let list_number = r.u32().map_err(damaged)?;
-        let device = r.id().map_err(damaged)?;
-        let number = r.u32().map_err(damaged)?;
-        let writer = r.id().map_err(damaged)?;
-        let head = &bytes[..bytes.len() - r.rest().len()];
-        let sealed = Sealed {
-            kem: r.vec().map_err(damaged)?.to_vec(),
-            sealed: r.vec().map_err(damaged)?.to_vec(),
-        };
-        let content = &bytes[..bytes.len() - r.rest().len()];
-        let signature = r.vec().map_err(damaged)?;
-        r.end().map_err(damaged)?;
-
-        let writers = own.at(list_number).ok_or(Error::ArchiveDamaged)?;
-        let writer = writers
-            .iter()
-            .find(|d| d.device == writer && d.class != Class::Recovery)
-            .ok_or(Error::ArchiveDamaged)?;
-        let is_ours = account == self.known.account
-            && identity == own.identity
-            && device == record.device.0
-            && number > record.read;
-        if !is_ours {
+        let (lines, number) = open_piece(&self.crypto, own, &record.device.0, &private.0, bytes)?;
+        if number <= record.read {
             return Err(Error::ArchiveDamaged);
         }
-        self.crypto
-            .verify(&writer.key, PIECE_SIGNED, content, signature)
-            .map_err(damaged)?;
-        let plain = self.crypto.hpke_open(&private.0, PIECE, head, &sealed);
-        let lines = String::from_utf8(plain.ok_or(Error::ArchiveDamaged)?);
-        let lines = lines.map_err(|_| Error::ArchiveDamaged)?;
-        check_lines(&lines).map_err(damaged)?;
         if let Some(record) = &mut self.recovery {
             record.read = number;
         }

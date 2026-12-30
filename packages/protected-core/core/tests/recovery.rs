@@ -42,7 +42,7 @@ fn with_recovery() -> (Core, Vec<Raw>, RecoverySetup) {
     (ann, entries, setup)
 }
 fn restore(core: &mut Core, entries: &[Raw], sealed: &[u8], secret: u8) -> Result<Vec<u8>, Error> {
-    core.recovery_restore(&passkey(secret), entries.to_vec(), sealed, None, NOW)
+    core.recovery_restore(&passkey(secret), entries.to_vec(), sealed, None, None, NOW)
 }
 
 #[test]
@@ -208,7 +208,14 @@ fn comes_back_into_a_full_list_in_the_place_of_one_the_person_picks() {
     let (mut ann, mut entries, setup) = with_recovery();
     let mut others: Vec<Core> = Vec::new();
     let into = |core: &mut Core, entries: &[Raw], gone: Option<[u8; 16]>| {
-        core.recovery_restore(&passkey(9), entries.to_vec(), &setup.sealed, gone, NOW)
+        core.recovery_restore(
+            &passkey(9),
+            entries.to_vec(),
+            &setup.sealed,
+            None,
+            gone,
+            NOW,
+        )
     };
     for _ in 0..4 {
         let mut other = device(ANN);

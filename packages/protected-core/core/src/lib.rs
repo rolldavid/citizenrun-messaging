@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod binding;
+mod books;
 pub mod call;
 pub mod chats;
 pub mod core;

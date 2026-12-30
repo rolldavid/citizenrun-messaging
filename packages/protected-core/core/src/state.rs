@@ -90,9 +90,21 @@ pub struct DeviceRecord {
     pub own_seen: Option<u64>,
     pub handle_seen: Option<(String, u64)>,
     pub learned_at: Option<u64>,
-    /// Identities of this account that were given up. None of them comes back.
+    /// Identities this account had before, the newest last.
     #[serde(default)]
-    pub former: Vec<Hex<48>>,
+    pub past: Vec<Past>,
+    /// How often the own identity has changed. A comparison made before a change is over.
+    #[serde(default)]
+    pub turns: u32,
+    /// What this device was before the server gave its account another identity.
+    #[serde(default)]
+    pub was: Option<DeviceState>,
+    /// When the server gave the account another identity, or its own one back.
+    #[serde(default)]
+    pub changed_at: Option<u64>,
+    /// People whose record could not be read, until their list is learned again: that is a change then.
+    #[serde(default)]
+    pub lost: Vec<Uid>,
     /// Two true entries under one number of the own list were seen.
     #[serde(default)]
     pub fraud: bool,
@@ -111,9 +123,19 @@ pub struct ContactRecord {
     /// Lists of identities this person had before, the newest last.
     #[serde(default)]
     pub former: Vec<FormerRecord>,
-    /// Identities before those, by name alone: none of them ever comes back.
+    /// Identities before those: the end of each list alone.
     #[serde(default)]
-    pub left: Vec<Hex<48>>,
+    pub past: Vec<Past>,
+}
+/// An identity of before, whose entries are not kept. The hash of the newest one covers all of them, so a
+/// list that is shown again can be held against it.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Past {
+    pub identity: Hex<48>,
+    pub number: u32,
+    pub hash: Hex<48>,
+    /// It never comes back: two true lists of it were seen, or this device ended it itself.
+    pub is_out: bool,
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct FormerRecord {
@@ -126,6 +148,11 @@ pub struct Compared {
     pub identity: Hex<48>,
     /// The number is made of both identities: a new one of this account ends it as well.
     pub own: Hex<48>,
+    /// This person had another identity since, even if the one of then is back.
+    #[serde(default)]
+    pub is_over: bool,
+    #[serde(default)]
+    pub turns: u32,
 }
 
 /// Seals the records of one device. Without the key they are waste.

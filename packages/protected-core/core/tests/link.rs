@@ -402,7 +402,7 @@ fn a_device_writes_the_archive_for_the_recovery_key_that_stands_and_for_no_other
 
         let mut back = device(ANN);
         let all = list.into_iter().chain(entries.map(|e| Raw(e.clone())));
-        back.recovery_restore(&secret(2), all.collect(), &two.sealed, None, now())
+        back.recovery_restore(&secret(2), all.collect(), &two.sealed, None, None, now())
             .unwrap();
         assert_eq!(back.recovery_read(&piece).unwrap(), "[]");
 
@@ -428,4 +428,47 @@ fn a_device_writes_the_archive_for_the_recovery_key_that_stands_and_for_no_other
         let piece = new.recovery_add("[]", 4, now()).unwrap();
         assert_eq!(back.recovery_read(&piece).unwrap(), "[]");
     }
+}
+
+/// The server gives a list back that ends before a device was taken off. The archive knows better.
+#[test]
+fn a_restore_notices_that_the_list_was_cut_off() {
+    let (mut old, new, mut list) = two_devices();
+    let secret = PasskeySecret::Prf {
+        credential: "Yw".into(),
+        output: Raw(vec![3; 32]),
+    };
+    let setup = old.recovery_create(&secret, now()).unwrap();
+    old.list_accepted(&setup.entry, now()).unwrap();
+    list.push(Raw(setup.entry.clone()));
+    let cut = list.clone();
+    let early = old.recovery_add("[]", 1, now()).unwrap();
+    let gone = old.list_remove(new.name().device, now()).unwrap().entry;
+    old.list_accepted(&gone, now()).unwrap();
+    list.push(Raw(gone));
+    let late = old.recovery_add("[]", 2, now()).unwrap();
+
+    let restore = |core: &mut Core, list: &[Raw], newest: Option<&[u8]>| {
+        core.recovery_restore(&secret, list.to_vec(), &setup.sealed, newest, None, now())
+    };
+    // With the newest piece nothing is signed over the entry that is missing.
+    let mut back = device(ANN);
+    let refused = restore(&mut back, &cut, Some(&late));
+    assert_eq!(refused.err(), Some(Error::ListOlder));
+    assert_eq!(back.state(), DeviceState::New);
+    // A piece that is none says nothing about the list.
+    let mut spoiled = late.clone();
+    spoiled[90] ^= 1;
+    let refused = restore(&mut back, &cut, Some(&spoiled));
+    assert_eq!(refused.err(), Some(Error::ArchiveDamaged));
+    restore(&mut back, &list, Some(&late)).unwrap();
+    assert_eq!(back.recovery_read(&early).unwrap(), "[]");
+    assert_eq!(back.recovery_read(&late).unwrap(), "[]");
+
+    // When the server keeps the piece back until later, the entry under its number is another one.
+    let mut back = device(ANN);
+    restore(&mut back, &cut, Some(&early)).unwrap();
+    assert_eq!(back.own_list(now()).unwrap().number, 4);
+    assert_eq!(back.recovery_read(&early).unwrap(), "[]");
+    assert_eq!(back.recovery_read(&late), Err(Error::ListOlder));
 }
