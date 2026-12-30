@@ -1012,6 +1012,9 @@ export class Engine {
         } else if (row?.status != null) {
           await this.#kept.open(chat);
           await this.#reader.leftBehind(move, chat, period, place);
+          // The next period goes on from here. A device that was taken out waits for the others.
+          const isBroken = move.chat(chat)?.status?.state === 'broken';
+          if (isBroken) move.changeChat(chat, { trouble: null });
         } else {
           move.changeChat(chat, { trouble, unopened: { period, place } });
         }
@@ -1062,21 +1065,41 @@ export class Engine {
       if (!isBefore || !isPair(other.people, people)) continue;
       await this.#kept.open(other.chat);
       const { binding } = await this.#core.chats.status(other.chat, now);
-      for (const { account, identity, listNumber } of roster) {
-        const before = binding.roster.find((one) => one.account === account);
-        if (before?.identity == null || before.listNumber === null) continue;
-        const isSame = identity === before.identity;
-        // Of two identities the newer one is the one that is known now.
-        const { list } =
-          account === this.#core.device.account
-            ? { list: await this.#core.lists.own(now) }
-            : await this.#core.lists.contact(account, now);
-        const isOlder = isSame
-          ? (listNumber ?? 0) < before.listNumber
-          : list?.identity !== identity;
-        if (isOlder) throw new OlderLists(people);
-      }
+      if (await this.#goesBack(binding.roster, roster)) throw new OlderLists(people);
     }
+  }
+  /** Whether one of two rosters goes by a list from before the ones of the other. */
+  async #goesBack(
+    former: readonly RosterMember[],
+    roster: readonly RosterMember[],
+  ): Promise<boolean> {
+    const now = this.#host.now();
+    for (const { account, identity, listNumber } of roster) {
+      const before = former.find((one) => one.account === account);
+      if (before?.identity == null || before.listNumber === null) continue;
+      const isSame = identity === before.identity;
+      // Of two identities the newer one is the one that is known now.
+      const { list } =
+        account === this.#core.device.account
+          ? { list: await this.#core.lists.own(now) }
+          : await this.#core.lists.contact(account, now);
+      if (isSame ? (listNumber ?? 0) < before.listNumber : list?.identity !== identity) return true;
+    }
+    return false;
+  }
+  /**
+   * A second lock beside the one of the core. A chat this device has read goes on in a period above the one
+   * it knows, whatever the server says and whatever stands in the row. Only a device that was taken out,
+   * by a change it has read, may be brought in again where it was. The answer is who was in it before.
+   */
+  async #comesAfter(
+    { state, period: known }: NonNullable<ChatRow['status']>,
+    chat: Uuid,
+    period: number,
+  ): Promise<readonly RosterMember[]> {
+    if (period < known || (period === known && state !== 'out'))
+      throw new ProtectedError('wrong_period');
+    return (await this.#core.chats.status(chat, this.#host.now())).binding.roster;
   }
   /** Of such a chat nothing is shown. The next text to this person begins its next period. */
   async #stayOut(
@@ -1130,9 +1153,18 @@ export class Engine {
         const expected = { chat, kind: known.kind, period, people };
         // The core compares with the period before, and has it only of a chat that is open.
         if (known.status !== null) await this.#kept.open(chat);
+        const former =
+          known.status === null ? null : await this.#comesAfter(known.status, chat, period);
         let { status } = move.took(await this.#core.chats.join({ ...invitation, expected, now }));
         this.#kept.isOpen(chat, true);
         const { binding } = await this.#core.chats.status(chat, now);
+        if (
+          former !== null &&
+          known.kind === 'dm' &&
+          (await this.#goesBack(former, binding.roster))
+        ) {
+          throw new ProtectedError('change_refused');
+        }
         const inside = binding.roster
           .filter(({ role }) => role !== 'invited')
           .map((person) => person.account);

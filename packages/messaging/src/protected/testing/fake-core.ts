@@ -2010,7 +2010,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         call(() => {
           const found = chatOf(chat);
           found.place = Math.max(found.place, toPlace);
-          if (lostChange) {
+          // One that was taken out has no group that could break.
+          if (lostChange && found.state !== 'out') {
             found.state = 'broken';
           }
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };

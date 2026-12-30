@@ -619,7 +619,10 @@ export class Reader {
     if (row?.status == null) return;
     await this.#skip(move, row, place, true);
     const status = move.chat(chat)?.status ?? row.status;
-    move.changeChat(chat, { status: { ...status, period, place } });
+    // It never goes back, whatever period the server names.
+    move.changeChat(chat, {
+      status: { ...status, period: Math.max(period, status.period), place },
+    });
   }
 
   /** What a chat is after this device joined it. */
