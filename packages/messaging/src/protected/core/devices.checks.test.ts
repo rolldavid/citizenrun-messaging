@@ -1,9 +1,7 @@
 import { useKit } from '../testing/kit.ts';
 import { realKit } from '../../server/protected/testing/real-core.ts';
 
-// More tests of the client with the real core. One file is not among them: `overtaken.test.ts` moves its
-// clock a month ahead and then adds a device, whose keys the real core compares with the clock of the
-// computer.
+// More tests of the client with the real core.
 
 useKit(realKit);
 await import('../client/former-device.test.ts');
@@ -12,6 +10,7 @@ await import('../client/lying-server.test.ts');
 await import('../client/one-bad-chat.test.ts');
 await import('../client/one-of-many.test.ts');
 await import('../client/order.test.ts');
+await import('../client/overtaken.test.ts');
 await import('../client/points.test.ts');
 await import('../client/refused-change.test.ts');
 await import('../client/unaccepted.test.ts');

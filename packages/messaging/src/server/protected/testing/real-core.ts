@@ -67,8 +67,12 @@ function doors(): () => CoreDoor {
   };
 }
 
+const clock = Date.now.bind(Date);
 export const realKit: Kit = {
-  start: () => Math.floor(Date.now() / 1_000),
+  start: () => Math.floor(clock() / 1_000),
+  goesBy: (now) => {
+    Date.now = () => now() * 1_000;
+  },
   cores: () => openBy(doors()),
   hashOf: (bytes) => createHash('sha384').update(bytes).digest('hex'),
   read: (account, entries) => {

@@ -18,6 +18,8 @@ export type EntryView = {
 export type Kit = {
   /** The real core compares some times with the clock of the computer. */
   start: () => UnixSeconds;
+  /** So that clock goes with the one of the test. */
+  goesBy?: (now: () => UnixSeconds) => void;
   /** Another number, another line of ids of the fake core. */
   cores: (number: number) => OpenCore;
   hashOf: (bytes: Uint8Array) => Hash;

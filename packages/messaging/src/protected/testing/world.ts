@@ -144,6 +144,7 @@ export class WorldAt<O extends OfficeOfTests> {
 export class World extends WorldAt<Office> {
   constructor() {
     super(new Office(kit().start()));
+    kit().goesBy?.(() => this.office.now);
   }
 }
 
