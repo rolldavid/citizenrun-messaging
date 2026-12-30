@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
 use crate::limits::*;
 use crate::lists::{self, Action, Class, Entry, List, Listed};
-use crate::log::{KeyLog, LogEntry, LogName, LogProof, LogValue, ProofType};
+use crate::log::{History, Log, LogEntry, LogName, LogProof, LogValue, ProofType, SignedState};
 use crate::names::{read_package, Name, SUITE};
 use crate::proof::DeviceProof;
 use crate::state::*;
@@ -125,6 +125,18 @@ pub enum OwnLog {
     ForeignEntry,
 }
 
+/// Who made an entry of the own name in the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Own,
+    /// Another identity of this account, or another account under this handle. Nothing is wrong with
+    /// one that stands before the first own entry.
+    Former,
+    /// Of this identity, and none of its devices made it.
+    False,
+    Nobodys,
+}
+
 pub struct Contact {
     pub record: ContactRecord,
     pub list: List,
@@ -137,6 +149,23 @@ pub struct Known {
     pub account: Id,
     pub own: Option<List>,
     pub contacts: HashMap<Id, Contact>,
+}
+impl Known {
+    /// Whether one state of a person's list came before another: a former identity, or a smaller number.
+    pub fn is_older(&self, account: &Id, one: (Hash, u32), other: (Hash, u32)) -> bool {
+        if one.0 == other.0 {
+            return one.1 < other.1;
+        }
+        let place = |identity: &Hash| {
+            let contact = self.contacts.get(account)?;
+            let former = contact.former.iter().map(|(list, _)| list);
+            former
+                .chain([&contact.list])
+                .position(|list| list.identity == *identity)
+        };
+        let places = place(&one.0).zip(place(&other.0));
+        places.is_some_and(|(one, other)| one < other)
+    }
 }
 impl Lists for Known {
     fn list(&self, account: &Id) -> Option<&List> {
@@ -165,7 +194,7 @@ pub struct Core {
     /// Private parts of the packages, until somebody has used one.
     pub(crate) packages: OpenMlsRustCrypto,
     pub(crate) packages_saved: Saved,
-    pub(crate) log: Option<Box<dyn KeyLog>>,
+    pub(crate) log: Option<Log>,
     pub(crate) writes: BTreeMap<String, Option<Vec<u8>>>,
     pub(crate) requests: crate::link::Requests,
     pub(crate) files: crate::files::Files,
@@ -196,7 +225,7 @@ impl Core {
         class: Class,
         key: Key,
         records: Vec<Record>,
-        log: Option<Box<dyn KeyLog>>,
+        log: Option<Log>,
     ) -> Result<Self> {
         if class == Class::Recovery {
             return Err(Error::Malformed);
@@ -255,7 +284,6 @@ impl Core {
                 own_seen: None,
                 handle_seen: None,
                 learned_at: None,
-                log_split: false,
                 link: None,
             },
         };
@@ -614,7 +642,6 @@ impl Core {
         }
         if first {
             self.device.entries.clear();
-            self.device.log_split = false;
             self.device.own_seen = None;
         }
         self.recovery_follow(claim.action);
@@ -641,17 +668,34 @@ impl Core {
         self.save_packages()
     }
 
-    fn checker(&self) -> Result<&dyn KeyLog> {
-        self.log.as_deref().ok_or(Error::LogProofInvalid)
+    fn log(&self) -> Result<&Log> {
+        self.log.as_ref().ok_or(Error::LogProofInvalid)
     }
 
-    /// The newest value of a name, out of either kind of proof.
-    fn newest_value(&self, name: &LogName, proof: &LogProof) -> Result<LogValue> {
-        let checker = self.checker()?;
+    /// A state a proof may stand on: signed, no older than the newest one known, and made lately. An
+    /// older one is no lie. It says nothing about now, so the server is asked again.
+    fn fresh(&self, given: &SignedState, now: u64) -> Result<&Log> {
+        let log = self.log()?;
+        log.signed(&self.crypto, given)?;
+        self.not_split(&given.state)?;
+        let newest = self
+            .log_newest()
+            .map_or(0, |s| s.epoch)
+            .max(log.first().epoch);
+        if given.state.epoch < newest || now.saturating_sub(given.time) > LOG_STATE_FRESH {
+            return Err(Error::ListOlder);
+        }
+        Ok(log)
+    }
+
+    /// The newest value of a name, out of either kind of proof. None when the name was given up.
+    fn newest_value(&self, name: &LogName, proof: &LogProof, now: u64) -> Result<Option<LogValue>> {
+        let proofs = self.fresh(&proof.signed, now)?.proofs();
+        let state = &proof.signed.state;
         match proof.kind {
-            ProofType::Lookup => Ok(checker.lookup(&proof.state, name, &proof.bytes.0)?.value),
+            ProofType::Lookup => Ok(proofs.lookup(state, name, &proof.bytes.0)?.value),
             ProofType::History => {
-                let history = checker.history(&proof.state, name, &proof.bytes.0, None)?;
+                let history = proofs.history(state, name, &proof.bytes.0, None)?;
                 Ok(history.entries.first().ok_or(Error::LogProofInvalid)?.value)
             }
         }
@@ -673,32 +717,35 @@ impl Core {
                     handle: handle.clone(),
                 },
                 proof,
+                now,
             )?;
             if value
-                != (LogValue::Handle {
+                != Some(LogValue::Handle {
                     account: Uid(account),
                 })
             {
                 return Err(Error::LogProofInvalid);
             }
-            states.push(proof.state);
+            states.push(proof.signed.state);
         }
         let named = match &proof {
             None => None,
             Some(proof) => {
-                states.push(proof.state);
+                states.push(proof.signed.state);
                 match self.newest_value(
                     &LogName::Account {
                         account: Uid(account),
                     },
                     proof,
+                    now,
                 )? {
-                    LogValue::Account {
+                    Some(LogValue::Account {
                         identity,
                         number,
                         list_hash,
-                    } => Some((identity.0, number, list_hash.0)),
-                    LogValue::Handle { .. } => return Err(Error::LogProofInvalid),
+                    }) => Some((identity.0, number, list_hash.0)),
+                    // Of another name, or of an account that is gone.
+                    _ => return Err(Error::LogProofInvalid),
                 }
             }
         };
@@ -860,22 +907,20 @@ impl Core {
 
     // ----------------------------------------------------------------------------------- the log
 
-    fn split(&mut self) -> Result<()> {
-        self.device.log_split = true;
-        // This one is stored although the call is refused: the caller stores what `take_writes` has.
-        self.writes.clear();
-        self.save_device()?;
-        Err(Error::LogSplit)
+    /// Two roots of one epoch are two logs. Neither is taken back, so that both are found again. Only
+    /// what the log signed counts here: a state that somebody named could be false.
+    fn not_split(&self, state: &LogState) -> Result<()> {
+        let mut known = self.device.states.iter();
+        if known.any(|known| known.epoch == state.epoch && known.root != state.root) {
+            return Err(Error::LogSplit);
+        }
+        Ok(())
     }
 
+    /// A state the log signed. Who named another root of the epoch stays noted until `log_settle` tells.
     fn learn_state(&mut self, state: LogState) -> Result<()> {
-        let other = |known: &&LogState| known.epoch == state.epoch && known.root != state.root;
-        if self.device.states.iter().find(other).is_some()
-            || self.device.unsettled.iter().find(other).is_some()
-        {
-            return self.split();
-        }
-        self.device.unsettled.retain(|s| s.epoch != state.epoch);
+        self.not_split(&state)?;
+        self.device.unsettled.retain(|named| named.state != state);
         if !self.device.states.contains(&state) {
             self.device.states.push(state);
             self.device.states.sort_by_key(|s| s.epoch);
@@ -887,105 +932,179 @@ impl Core {
     }
 
     /// A state that somebody named in a text. Whether it is true is not known yet.
-    pub(crate) fn hear_state(&mut self, state: LogState) -> Result<()> {
-        if let Some(known) = self.device.states.iter().find(|s| s.epoch == state.epoch) {
-            if known.root != state.root {
-                return self.split();
-            }
+    pub(crate) fn hear_state(&mut self, mut named: NamedState) -> Result<()> {
+        self.not_split(&named.state)?;
+        if self.device.states.contains(&named.state) {
             return Ok(());
         }
-        if self
-            .device
-            .unsettled
+        let unsettled = &mut self.device.unsettled;
+        let before = unsettled
             .iter()
-            .any(|s| s.epoch == state.epoch && s.root != state.root)
-        {
-            return self.split();
+            .position(|before| (before.chat, before.account) == (named.chat, named.account));
+        if let Some(at) = before {
+            named.since = unsettled.remove(at).since;
         }
-        let known = self.device.unsettled.contains(&state);
-        if !known && self.device.unsettled.len() < LOG_STATES {
-            self.device.unsettled.push(state);
+        if unsettled.len() >= NAMED_STATES {
+            unsettled.remove(0);
         }
+        unsettled.push(named);
         Ok(())
     }
 
-    pub fn log_lookup(&mut self, name: &LogName, proof: &LogProof) -> Result<LogValue> {
-        let value = self.newest_value(name, proof)?;
-        self.learn_state(proof.state)?;
+    pub fn log_lookup(
+        &mut self,
+        name: &LogName,
+        proof: &LogProof,
+        now: u64,
+    ) -> Result<Option<LogValue>> {
+        let value = self.newest_value(name, proof, now)?;
+        self.learn_state(proof.signed.state)?;
         self.save_device()?;
         Ok(value)
     }
 
+    /// The daily look at the own name. An entry of a list this device has not learned yet is
+    /// `list_older`: the own list is learned first, and then the same proof is checked again.
     pub fn log_own(
         &mut self,
         name: &LogName,
         proof: &LogProof,
         now: u64,
     ) -> Result<(OwnLog, Vec<LogEntry>)> {
-        let is_account =
-            matches!(name, LogName::Account { account } if account.0 == self.known.account);
-        if proof.kind != ProofType::History
-            || (matches!(name, LogName::Account { .. }) && !is_account)
-        {
+        let is_foreign_name =
+            matches!(name, LogName::Account { account } if account.0 != self.known.account);
+        if proof.kind != ProofType::History || is_foreign_name {
             return Err(Error::LogProofInvalid);
         }
-        let seen = if is_account {
-            self.device.own_seen
-        } else {
-            self.device.handle_seen
-        };
-        let history = self
-            .checker()?
-            .history(&proof.state, name, &proof.bytes.0, seen)?;
-        self.learn_state(proof.state)?;
-        let own = self.own()?;
-        // Entries of an identity that was replaced are not foreign: the person did that. They are told
-        // apart by the state of the device, which is `replaced` where it did not.
-        let mine = |value: &LogValue| match value {
-            LogValue::Handle { account } => account.0 == self.known.account,
-            LogValue::Account {
-                identity,
-                number,
-                list_hash,
-            } => {
-                identity.0 != own.identity
-                    || own
-                        .entries
-                        .get((*number as usize).wrapping_sub(1))
-                        .is_some_and(|e| e.1 == list_hash.0)
+        let seen = self.log_checked(name);
+        let state = proof.signed.state;
+        let log = self.fresh(&proof.signed, now)?;
+        let history = log.proofs().history(&state, name, &proof.bytes.0, seen)?;
+        let result = self.judge_own(name, &history, seen, proof.signed.time)?;
+        self.learn_state(state)?;
+        // Until the log has an entry of this device's own identity, everything in it is old.
+        let is_begun = seen.is_some()
+            || history
+                .entries
+                .iter()
+                .any(|entry| matches!(self.whose(name, entry), Ok(Whose::Own)));
+        if is_begun {
+            match name {
+                LogName::Account { .. } => self.device.own_seen = Some(history.newest),
+                LogName::Handle { handle } => {
+                    let handle = handle.to_ascii_lowercase();
+                    self.device.handle_seen = Some((handle, history.newest));
+                }
             }
-        };
-        let newest = history.entries.first().ok_or(Error::LogProofInvalid)?.value;
-        let current =
-            matches!(newest, LogValue::Account { identity, .. } if identity.0 != own.identity);
-        let result = if !history.entries.iter().all(|e| mine(&e.value))
-            || (is_account && current && seen.is_some())
-        {
-            OwnLog::ForeignEntry
-        } else if is_account
-            && now.saturating_sub(own.entries[own.entries.len() - 1].0.time) >= OWN_ENTRY_IN_LOG
-            && !matches!(newest, LogValue::Account { list_hash, .. } if list_hash.0 == own.hash())
-        {
-            OwnLog::NotThereYet
-        } else {
-            OwnLog::Fine
-        };
-        if is_account {
-            self.device.own_seen = Some(history.newest);
-        } else {
-            self.device.handle_seen = Some(history.newest);
         }
         self.device.learned_at = Some(now);
         self.save_device()?;
         Ok((result, history.entries))
     }
 
-    pub fn log_unsettled(&self) -> &[LogState] {
+    fn whose(&self, name: &LogName, entry: &LogEntry) -> Result<Whose> {
+        let own = self.own()?;
+        Ok(match entry.value {
+            None if matches!(name, LogName::Handle { .. }) => Whose::Nobodys,
+            None => Whose::Former,
+            Some(LogValue::Handle { account }) if account.0 == own.account => Whose::Own,
+            Some(LogValue::Handle { .. }) => Whose::Former,
+            Some(LogValue::Account { identity, .. }) if identity.0 != own.identity => Whose::Former,
+            Some(LogValue::Account {
+                number, list_hash, ..
+            }) => {
+                if number > own.number() {
+                    return Err(Error::ListOlder);
+                }
+                let at = (number as usize).checked_sub(1);
+                match at.and_then(|at| own.entries.get(at)) {
+                    Some((_, hash)) if *hash == list_hash.0 => Whose::Own,
+                    _ => Whose::False,
+                }
+            }
+        })
+    }
+
+    fn judge_own(
+        &self,
+        name: &LogName,
+        history: &History,
+        seen: Option<u64>,
+        time: u64,
+    ) -> Result<OwnLog> {
+        // Those that came since, and always the newest.
+        let since = seen.map_or(usize::MAX, |seen| {
+            usize::try_from(history.newest.saturating_sub(seen)).unwrap_or(usize::MAX)
+        });
+        let count = history.entries.len().min(since.max(1));
+        let whose: Vec<Whose> = history.entries[..count]
+            .iter()
+            .map(|entry| self.whose(name, entry))
+            .collect::<Result<_>>()?;
+        let newest = *whose.first().ok_or(Error::LogProofInvalid)?;
+        // What stands before the first own entry is of whoever had the name before, or of the identity
+        // that this one took the place of. After it nobody but this identity may write there.
+        let own_from = if seen.is_some() {
+            count
+        } else {
+            whose
+                .iter()
+                .rposition(|one| *one == Whose::Own)
+                .map_or(0, |at| at + 1)
+        };
+        let is_account = matches!(name, LogName::Account { .. });
+        if whose.contains(&Whose::False)
+            || whose[..own_from].contains(&Whose::Former)
+            || (!is_account && newest == Whose::Former)
+        {
+            return Ok(OwnLog::ForeignEntry);
+        }
+        let own = self.own()?;
+        let is_there = if is_account {
+            let entry = own.entries.last().ok_or(Error::Internal)?;
+            let hash = Hex(own.hash());
+            // By the time of the state and not by this device's clock: a log that stands still says
+            // nothing about the list.
+            matches!(history.entries[0].value, Some(LogValue::Account { list_hash, .. }) if list_hash == hash)
+                || time.saturating_sub(entry.0.time) < OWN_ENTRY_IN_LOG
+        } else {
+            newest == Whose::Own || seen.is_none()
+        };
+        Ok(if is_there {
+            OwnLog::Fine
+        } else {
+            OwnLog::NotThereYet
+        })
+    }
+
+    /// The number of the newest entry that was checked, for the next question. None for a handle
+    /// this device has not asked for before.
+    pub fn log_checked(&self, name: &LogName) -> Option<u64> {
+        match name {
+            LogName::Account { account } if account.0 == self.known.account => self.device.own_seen,
+            LogName::Account { .. } => None,
+            LogName::Handle { handle } => {
+                let (known, number) = self.device.handle_seen.as_ref()?;
+                known.eq_ignore_ascii_case(handle).then_some(*number)
+            }
+        }
+    }
+
+    pub fn log_unsettled(&self) -> &[NamedState] {
         &self.device.unsettled
     }
-    pub fn log_settle(&mut self, state: LogState) -> Result<()> {
-        self.learn_state(state)?;
-        self.save_device()
+    /// The log's own word on an epoch that a text named. It may be of long ago. Gives those who named
+    /// another root, once.
+    pub fn log_settle(&mut self, given: &SignedState) -> Result<Vec<NamedState>> {
+        self.log()?.signed(&self.crypto, given)?;
+        self.learn_state(given.state)?;
+        let unsettled = std::mem::take(&mut self.device.unsettled);
+        let (split, others) = unsettled
+            .into_iter()
+            .partition(|named| named.state.epoch == given.state.epoch);
+        self.device.unsettled = others;
+        self.save_device()?;
+        Ok(split)
     }
     pub fn log_newest(&self) -> Option<LogState> {
         self.device.states.last().copied()

@@ -77,15 +77,11 @@ impl Core {
         })
     }
 
-    /// `code` is what the camera read; without one the person says that the digits are the same.
-    pub fn compare(
-        &mut self,
-        account: &Id,
-        code: Option<&str>,
-        now: u64,
-    ) -> Result<(bool, ContactView)> {
+    /// `code` is what the camera read, or the one that stood on the screen with the digits the person
+    /// says are the same. Another list may have come since then: only the code of now is remembered.
+    pub fn compare(&mut self, account: &Id, code: &str, now: u64) -> Result<(bool, ContactView)> {
         let number = self.number(account, now)?;
-        let matches = code.is_none_or(|code| code == number.code);
+        let matches = code == number.code;
         if matches {
             self.remember_compared(
                 account,

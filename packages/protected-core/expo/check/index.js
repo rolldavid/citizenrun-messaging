@@ -3,7 +3,7 @@ import { createElement, useEffect, useState } from 'react';
 import { Text } from 'react-native';
 
 // Tries the module on a real system: a device opens, is found again with its records, and is erased.
-// The result goes to the log of the system in one line that check.sh looks for.
+// The result goes to the log of the system in one line that run-ios.sh and run-android.sh look for.
 
 const ANN = '00000000-0000-4000-8000-000000000001';
 const NOW = Math.floor(Date.now() / 1000);
@@ -15,6 +15,34 @@ async function answerOf(promise, what) {
   const { answer, error, handle } = await promise;
   expect(`${what}: ${error}`, error === undefined);
   return { answer, handle };
+}
+
+/** A window nobody closes must not be waited for. */
+const within = (seconds, promise) =>
+  Promise.race([
+    promise,
+    new Promise((resolve) =>
+      globalThis.setTimeout(() => resolve({ error: 'no answer' }), seconds * 1_000),
+    ),
+  ]);
+/** No passkey is there: what counts is a code of ours, and that nothing of the system comes with it. */
+async function askPasskey(core, handle) {
+  const ask = (options) =>
+    core.call(
+      handle,
+      'recovery.create',
+      JSON.stringify({ secret: { type: 'ask', options: JSON.stringify(options) }, now: NOW }),
+    );
+  const wrong = await ask({ rpId: 'example.org' });
+  expect(`a question without its parts: ${wrong.error}`, wrong.error === 'malformed');
+  const options = { challenge: 'AQIDBAUGBwgJCgsMDQ4PEA', rpId: 'example.org' };
+  const none = await within(60, ask(options));
+  expect(
+    `no passkey: ${JSON.stringify(none)}`,
+    ['passkey_unsupported', 'passkey_cancelled'].includes(none.error) &&
+      Object.keys(none).length === 1,
+  );
+  return none.error;
 }
 
 async function run() {
@@ -35,6 +63,7 @@ async function run() {
   expect('a new device', state === 'new' && records.length > 0);
   const wrong = await core.call(first.handle, 'begin', '{');
   expect('a code for what is refused', wrong.error === 'malformed' && !('answer' in wrong));
+  const passkey = await askPasskey(core, first.handle);
   await answerOf(core.close(first.handle), 'close');
   expect(
     'nothing after closing',
@@ -53,7 +82,7 @@ async function run() {
   await answerOf(core.close(passing.handle), 'close');
   const { answer: folder } = await answerOf(core.storeDirectory(), 'storeDirectory');
   expect('a folder', folder.startsWith('/') && folder.endsWith('/protected'));
-  return `ok, begin took ${took} ms`;
+  return `ok, begin took ${took} ms, without a passkey: ${passkey}`;
 }
 
 function Check() {

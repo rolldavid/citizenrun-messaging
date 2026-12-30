@@ -26,7 +26,7 @@ import type {
 } from '../types.ts';
 import { PROTECTED_LIMITS } from '../types.ts';
 import { Gate } from './gate.ts';
-import { kit } from './kit.ts';
+import { answerOf, kit } from './kit.ts';
 
 // The server of the client's tests, in memory, with the routes of `ProtectedRoutes`. It keeps the order
 // of a chat, refuses what the real one refuses, and loses any request or any answer a test wants lost.
@@ -254,8 +254,7 @@ export class Office implements OfficeOfTests {
     const prove = kit().proof;
     const views = this.#viewsOf(account).map(({ view }) => view);
     if (prove === null || views.length === 0) return null;
-    const proof = prove(account, views, this.now);
-    return { ...proof, bytes: toBase64Url(proof.bytes) };
+    return answerOf(prove(account, views, this.now));
   }
   #lists(account: Uuid, known: number, identity: Hash | null): DeviceListAnswer {
     const views = this.#viewsOf(account);

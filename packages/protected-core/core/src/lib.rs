@@ -19,6 +19,7 @@ pub mod lists;
 pub mod log;
 pub mod names;
 pub mod numbers;
+mod pack;
 pub mod proof;
 pub mod recovery;
 pub mod state;

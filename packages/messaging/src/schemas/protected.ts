@@ -103,6 +103,8 @@ const LogProofSchema = named(
     type: z.enum(['lookup', 'history']),
     state: z.object({ epoch: count, root: z.string() }),
     time: seconds,
+    signer: hash,
+    signature: answered,
     bytes: answered,
   }),
 );

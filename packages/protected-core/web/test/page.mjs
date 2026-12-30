@@ -140,6 +140,7 @@ async function story() {
   );
   const got = await timed('open text', () => ben.read(first, 2));
   check('Ben reads what Ann wrote', got.content?.body === 'Grüße aus dem Browser 🌍');
+  check('its author had read nothing', got.authorRead === null);
   check('it comes from Ann', got.from.account === ann.account);
   check(
     'the envelope shows no words',
@@ -149,7 +150,9 @@ async function story() {
   await ben.keep(ben.core.chats.acceptRequest(CHAT, now));
   const second = await ben.write('And back');
   check('Ann reads her own', (await ann.read(first, 2)).type === 'text');
-  check('Ann reads the answer', (await ann.read(second, 3)).content?.body === 'And back');
+  const answer = await ann.read(second, 3);
+  check('Ann reads the answer', answer.content?.body === 'And back');
+  check('it says what Ben had read', answer.authorRead?.message === first.message);
 
   // A new page: a new worker, and nothing but what was stored.
   await ben.core.close();
@@ -169,6 +172,10 @@ async function story() {
   check('both see the same number', anns.digits.join() === bens.digits.join());
   const scanned = await ben.keep(ben.core.numbers.scan(ann.account, anns.code, now));
   check('a scanned code matches', scanned.matches && scanned.contact.compared.stillTrue);
+  const other = await ann.keep(ann.core.numbers.confirm(ben.account, `${bens.code}A`, now));
+  check('digits that are not those of now confirm nothing', !other.matches);
+  const said = await ann.keep(ann.core.numbers.confirm(ben.account, bens.code, now));
+  check('the digits on the screen are confirmed', said.matches && said.contact.compared.stillTrue);
 
   const plain = new Uint8Array(4 * 1024 * 1024).map((_, i) => i % 251);
   const { pieces, handle } = await timed('seal a file of 4 MB', () => sealFile(ann.core, plain));

@@ -50,11 +50,11 @@ type OpenedAsText = Omit<Opened, 'item'> & {
 
 /** A core whose calls go through `connect`. Each opening gets a door of its own. */
 export function openBy(connect: () => CoreDoor): OpenCore {
-  return async ({ account, deviceClass, keep, records }) => {
+  return async ({ account, deviceClass, keep, records, log }) => {
     const door = connect();
     let device: Uuid;
     try {
-      device = await door.open(toText({ account, deviceClass, records }), keep);
+      device = await door.open(toText({ account, deviceClass, records, log }), keep);
     } catch (error) {
       throw failure(error);
     }
@@ -132,7 +132,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
       numbers: {
         make: (of, now) => value('numbers.make', { account: of, now }),
         scan: (of, code, now) => ask('numbers.scan', { account: of, code, now }),
-        confirm: (of, now) => ask('numbers.confirm', { account: of, now }),
+        confirm: (of, code, now) => ask('numbers.confirm', { account: of, code, now }),
       },
       files: {
         async seal(plainBytes) {
@@ -178,10 +178,11 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         remove: (now) => ask('recovery.remove', { now }),
       },
       log: {
-        lookup: (name, proof) => ask('log.lookup', { name, proof }),
+        lookup: (name, proof, now) => ask('log.lookup', { name, proof, now }),
         own: (name, proof, now) => ask('log.own', { name, proof, now }),
         unsettled: () => value('log.unsettled'),
-        settle: (state) => ask<Moved>('log.settle', { state }),
+        checked: (name) => value('log.checked', { name }),
+        settle: (given) => ask('log.settle', { given }),
         newest: () => value('log.newest'),
       },
       sealRecord: (kept) => value('sealRecord', { records: kept }),

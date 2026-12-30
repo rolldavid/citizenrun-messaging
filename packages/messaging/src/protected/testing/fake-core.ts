@@ -22,10 +22,13 @@ import {
   type ListEntryView,
   type ListView,
   type ListedDevice,
+  type LogKeys,
   type LogName,
   type LogProof,
   type LogState,
+  type NamedLogState,
   type LogValue,
+  type SignedLogState,
   type Moved,
   type NeededChange,
   type OpenCore,
@@ -171,6 +174,7 @@ type Text = {
   content: ProtectedContent;
   files: string[];
   ownList: number;
+  read: OpenedText['authorRead'];
   logState: LogState | null;
 };
 type Handle = { is: 'handle'; bytes: number; hash: string };
@@ -186,7 +190,8 @@ type Proof = {
   is: 'proof';
   name: LogName;
   state: LogState;
-  values: { value: LogValue; epoch: number }[];
+  /** The oldest first. */
+  values: { value: LogValue | null; epoch: number }[];
 };
 
 type StoredChat = {
@@ -202,6 +207,8 @@ type StoredChat = {
   /** Numbers of texts the server said no to. Every text names them until one of those was read back. */
   void: number[];
   heard: Record<string, number>;
+  /** The last text that was read, own ones included. */
+  lastText: OpenedText['authorRead'];
   pending: { change: Change; id: Uuid } | null;
   /** People who said that they leave. */
   leaving: Uuid[];
@@ -213,6 +220,8 @@ type StoredChat = {
 type StoredContact = {
   entries: Entry[];
   identity: string | null;
+  /** The ones before, the oldest first. */
+  former: string[];
   changedAt: number | null;
   firstSeen: number;
   compared: { at: number; identity: string; own: string } | null;
@@ -224,7 +233,9 @@ type StoredDevice = {
   entries: Entry[];
   packages: number;
   log: LogState[];
-  unsettled: LogState[];
+  unsettled: NamedLogState[];
+  /** How many entries of a name were checked: of the account, and of one handle. */
+  checked: { account: number | null; handle: { handle: string; count: number } | null };
   link: { offer: Offer; secret: string } | null;
 };
 type StoredRecovery = {
@@ -328,15 +339,29 @@ function listOf(entries: readonly Entry[], now: number): ListView | null {
   };
 }
 
-/** A proof as a server of a test hands it out. */
+const SIGNER = fakeHash('the key of the log');
+/** What an app carries of a log of tests. */
+export const fakeLogKeys = (first: LogState): LogKeys => ({
+  vrf: new Uint8Array(32),
+  first,
+  signers: [toBytes({ is: 'signer', key: SIGNER })],
+});
+/** A state as a log of tests signs it. */
+export const fakeLogState = (state: LogState, time: UnixSeconds): SignedLogState => ({
+  state,
+  time,
+  signer: SIGNER,
+  signature: toBytes({ is: 'signed', state, time }),
+});
+/** A proof as a server of a test hands it out. `values` are all of a name, the oldest first. */
 export function fakeLogProof(
   name: LogName,
-  values: { value: LogValue; epoch: number }[],
+  values: { value: LogValue | null; epoch: number }[],
   state: LogState,
   time: UnixSeconds,
 ): LogProof {
   const proof: Proof = { is: 'proof', name, state, values };
-  return { type: 'history', state, time, bytes: toBytes(proof) };
+  return { type: 'history', ...fakeLogState(state, time), bytes: toBytes(proof) };
 }
 
 export type FakeOptions = {
@@ -366,6 +391,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     packages: 0,
     log: [],
     unsettled: [],
+    checked: { account: null, handle: null },
     link: null,
   };
   let isKnown = false;
@@ -791,26 +817,53 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     };
   };
 
-  const hear = (state: LogState): void => {
+  const notSplit = (state: LogState): void => {
     const known = own.log.find((one) => one.epoch === state.epoch);
     if (known !== undefined && known.root !== state.root) {
       refuse('log_split');
     }
-    if (known === undefined && !own.unsettled.some((one) => one.epoch === state.epoch)) {
-      own.unsettled.push(state);
-    }
+  };
+  const hear = (state: LogState, chat: Uuid, account: Uuid, now: UnixSeconds): void => {
+    notSplit(state);
+    if (own.log.some((one) => one.epoch === state.epoch)) return;
+    const isSame = (one: NamedLogState): boolean => one.chat === chat && one.account === account;
+    const since = own.unsettled.find(isSame)?.since ?? now;
+    own.unsettled = [
+      ...own.unsettled.filter((one) => !isSame(one)),
+      { state, chat, account, since },
+    ];
   };
   const learnState = (state: LogState): void => {
-    const known = [...own.log, ...own.unsettled].find((one) => one.epoch === state.epoch);
-    if (known !== undefined && known.root !== state.root) {
-      refuse('log_split');
-    }
-    own.unsettled = own.unsettled.filter((one) => one.epoch !== state.epoch);
+    notSplit(state);
+    own.unsettled = own.unsettled.filter(
+      (one) => one.state.epoch !== state.epoch || one.state.root !== state.root,
+    );
     if (!own.log.some((one) => one.epoch === state.epoch)) {
       own.log = [...own.log, state].sort((one, two) => one.epoch - two.epoch);
     }
   };
-  const checkProof = (name: LogName, proof: LogProof): Proof => {
+  const isSigned = ({ state, time, signer, signature }: SignedLogState): boolean =>
+    signer === SIGNER &&
+    new TextDecoder().decode(signature) ===
+      new TextDecoder().decode(fakeLogState(state, time).signature);
+  const checkSigned = (given: SignedLogState): LogKeys => {
+    if (input.log === null || !isSigned(given)) {
+      return refuse('log_proof_invalid');
+    }
+    const { first } = input.log;
+    if (given.state.epoch === first.epoch && given.state.root !== first.root) {
+      return refuse('log_split');
+    }
+    return input.log;
+  };
+  /** The newest state is learned by whoever goes on to use what it proves. */
+  const checkProof = (name: LogName, proof: LogProof, now: number): Proof => {
+    const { first } = checkSigned(proof);
+    notSplit(proof.state);
+    const newest = Math.max(first.epoch, own.log.at(-1)?.epoch ?? 0);
+    if (proof.state.epoch < newest || now - proof.time > PROTECTED_LIMITS.logStateFreshSeconds) {
+      return refuse('list_older');
+    }
     const found = fromBytes<Proof>(proof.bytes, 'proof');
     if (
       JSON.stringify(found.name) !== JSON.stringify(name) ||
@@ -818,8 +871,78 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     ) {
       return refuse('log_proof_invalid');
     }
-    learnState(proof.state);
     return found;
+  };
+  const checkedOf = (name: LogName): number | null => {
+    if (name.type === 'account') {
+      return name.account === account ? own.checked.account : null;
+    }
+    const { handle } = own.checked;
+    return handle?.handle === name.handle.toLowerCase() ? handle.count : null;
+  };
+  /** Who made an entry of the own name. `false`: of this identity, and none of its devices did. */
+  const whoseOf = (
+    name: LogName,
+    value: LogValue | null,
+  ): 'own' | 'former' | 'false' | 'nobodys' => {
+    if (value === null) {
+      return name.type === 'handle' ? 'nobodys' : 'former';
+    }
+    if (value.type === 'handle') {
+      return value.account === account ? 'own' : 'former';
+    }
+    const last = own.entries.at(-1) ?? refuse('device_not_active');
+    if (value.identity !== last.identity) {
+      return 'former';
+    }
+    if (value.number > last.number) {
+      return refuse('list_older');
+    }
+    const entry = own.entries.find((one) => one.number === value.number);
+    return entry !== undefined && entryHash(entry) === value.listHash ? 'own' : 'false';
+  };
+  const checkOwn = (name: LogName, proof: LogProof, now: number) => {
+    if (proof.type !== 'history' || (name.type === 'account' && name.account !== account)) {
+      return refuse('log_proof_invalid');
+    }
+    const { values } = checkProof(name, proof, now);
+    const checked = checkedOf(name);
+    if (values.length < Math.max(checked ?? 0, 1)) {
+      return refuse('log_proof_invalid');
+    }
+    const since = values.slice(Math.min(checked ?? 0, values.length - 1));
+    const whose = since.map(({ value }) => whoseOf(name, value));
+    const from = checked === null ? whose.indexOf('own') : 0;
+    const newest = whose.at(-1);
+    const isForeign =
+      whose.includes('false') ||
+      (from >= 0 && whose.slice(from).includes('former')) ||
+      (name.type === 'handle' && newest === 'former');
+    const last = own.entries.at(-1);
+    const value = values.at(-1)?.value;
+    const isThere =
+      name.type === 'handle'
+        ? newest === 'own' || checked === null
+        : last === undefined ||
+          (value?.type === 'account' && value.listHash === entryHash(last)) ||
+          proof.time - last.time < PROTECTED_LIMITS.ownEntryInLogSeconds;
+    learnState(proof.state);
+    if (checked !== null || from >= 0) {
+      if (name.type === 'account') {
+        own.checked.account = values.length;
+      } else {
+        own.checked.handle = { handle: name.handle.toLowerCase(), count: values.length };
+      }
+    }
+    return {
+      writes: [ownRecord()],
+      result: isForeign
+        ? ('foreign_entry' as const)
+        : isThere
+          ? ('fine' as const)
+          : ('not_there_yet' as const),
+      values: values.toReversed(),
+    };
   };
 
   const openText = (
@@ -847,7 +970,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       return refuse('repeated');
     }
     if (text.logState !== null) {
-      hear(text.logState);
+      hear(text.logState, chatId, text.from.account, now);
     }
     if (text.from.device === me().device) {
       chat.onTheirWay = chat.onTheirWay.filter(({ message }) => message !== text.message);
@@ -871,6 +994,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       missingBefore: isMine(text.from)
         ? 0
         : text.running - heard - 1 - text.void.filter(isVoid).length,
+      authorRead: text.read,
       logState: text.logState,
       newerLists: text.ownList > (listFor(text.from.account, now)?.number ?? 0),
     };
@@ -953,8 +1077,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     deviceClass: offer.deviceClass,
     expiresAt: offer.expiresAt,
   });
-  const lastOf = (proof: LogProof): LogValue | undefined =>
-    fromBytes<Proof>(proof.bytes, 'proof').values.at(-1)?.value;
   const secretOf = (secret: Parameters<ProtectedCore['recovery']['create']>[0]): string =>
     secret.type === 'prf' ? fakeHash(Array.from(secret.output).join()) : fakeHash(secret.options);
 
@@ -1020,20 +1142,31 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       }
       const before = contacts.get(learnt.account);
       const first = entries[0];
-      if (before === undefined && (first === undefined || learnt.proof === null)) {
-        return refuse(first === undefined ? 'list_invalid' : 'log_proof_invalid');
-      }
+      const newestOf = (name: LogName, proof: LogProof) =>
+        checkProof(name, proof, learnt.now).values.at(-1)?.value;
       if (learnt.handle !== null) {
         const name: LogName = { type: 'handle', handle: learnt.handle.handle };
-        const value = checkProof(name, learnt.handle.proof).values.at(-1)?.value;
+        const value = newestOf(name, learnt.handle.proof);
         if (value?.type !== 'handle' || value.account !== learnt.account) {
           return refuse('log_proof_invalid');
         }
+      }
+      let named: Extract<LogValue, { type: 'account' }> | null = null;
+      if (learnt.proof !== null) {
+        const value = newestOf({ type: 'account', account: learnt.account }, learnt.proof);
+        named = value?.type === 'account' ? value : refuse('log_proof_invalid');
+      }
+      // Before there is a log, the word of the server has to do.
+      const isNamed = (identity: string): boolean =>
+        named === null ? input.log === null : named.identity === identity;
+      if (before === undefined && (first === undefined || !isNamed(first.identity))) {
+        return refuse(first === undefined ? 'list_invalid' : 'log_proof_invalid');
       }
       const contact: StoredContact = plain(
         before ?? {
           entries: [],
           identity: first?.identity ?? null,
+          former: [],
           changedAt: null,
           firstSeen: learnt.now,
           compared: null,
@@ -1043,10 +1176,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       const other = entries.find((entry) => entry.identity !== contact.identity);
       if (other !== undefined && other.action === 'first' && !contact.fraud) {
         // Another identity counts only when the log says so. It takes the place of the known one.
-        const named = learnt.proof === null ? undefined : lastOf(learnt.proof);
-        if (named?.type !== 'account' || named.identity !== other.identity) {
+        if (!isNamed(other.identity)) {
           return refuse('log_proof_invalid');
         }
+        if (contact.identity !== null) contact.former.push(contact.identity);
         contact.identity = other.identity;
         contact.entries = [];
         contact.changedAt = learnt.now;
@@ -1069,17 +1202,22 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         devicesOf(contact.entries);
       }
       const newest = contact.entries.at(-1);
-      if (learnt.proof !== null) {
-        const name: LogName = { type: 'account', account: learnt.account };
-        const value = checkProof(name, learnt.proof).values.at(-1)?.value;
-        if (value?.type !== 'account' || newest === undefined) {
-          return refuse('log_proof_invalid');
+      if (named !== null && newest !== undefined && !contact.fraud) {
+        const { identity, number, listHash } = named;
+        if (identity !== newest.identity) {
+          return refuse('list_invalid');
         }
-        if (value.number > newest.number && value.identity === newest.identity) {
+        if (number > newest.number) {
           return refuse('list_older');
         }
-        if (value.number === newest.number && value.listHash !== entryHash(newest)) {
-          return refuse('log_proof_invalid');
+        const entry = contact.entries.find((one) => one.number === number);
+        if (entry === undefined || entryHash(entry) !== listHash) {
+          return refuse('list_fraud');
+        }
+      }
+      for (const proof of [learnt.handle?.proof, learnt.proof]) {
+        if (proof) {
+          learnState(proof.state);
         }
       }
       contacts.set(learnt.account, contact);
@@ -1114,7 +1252,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       const { identity } = own.entries.at(-1) ?? refuse('device_not_active');
       contact.compared = { at: now, identity: list.identity, own: identity };
     }
-    return { writes: [contactRecord(of)], matches, contact: viewContact(of, now) };
+    return { writes: matches ? [contactRecord(of)] : [], matches, contact: viewContact(of, now) };
   };
 
   const recoveryState = (now: number) => {
@@ -1187,6 +1325,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           own.entries = entries;
           if (entry.action === 'first') {
             own.state = 'active';
+            own.checked.account = null;
           }
           if (entry.action === 'replace' && entry.by === own.device) {
             own.device = entry.device;
@@ -1336,6 +1475,17 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           }
           const place = (start.previousPlace ?? 0) + 1;
           const old = chats.get(start.chat);
+          if (old !== undefined) {
+            mustFollow(old, start.period);
+            const stays = ({ account: of }: { account: Uuid }): boolean =>
+              old.binding.roster.some((person) => person.account === of);
+            if (
+              start.kind !== old.binding.kind ||
+              (start.kind !== 'group' && !start.roster.every(stays))
+            ) {
+              return refuse('binding_mismatch');
+            }
+          }
           const begun: StoredChat = {
             binding: {
               contractVersion: PROTECTED_LIMITS.contractVersion,
@@ -1355,6 +1505,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             onTheirWay: [],
             void: old?.void ?? [],
             heard: old?.heard ?? {},
+            lastText: old?.lastText ?? null,
             pending: null,
             leaving: [],
             absent: [],
@@ -1500,6 +1651,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             content: plain(seal.content),
             files: seal.files.map((handle) => JSON.stringify(fromBytes<Handle>(handle, 'handle'))),
             ownList: own.entries.length,
+            read: chat.lastText,
             logState: own.log.at(-1) ?? null,
           };
           return {
@@ -1531,7 +1683,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
                 ? openText(envelope.chat, chat, envelope, now)
                 : openChange(envelope.chat, chat, envelope, now);
           } catch (error) {
-            if (!(error instanceof ProtectedError)) {
+            // Nothing has moved. In a group a state of another log is passed, and says why.
+            const isAgain = (code: ProtectedErrorCode): boolean =>
+              code === 'list_older' || (code === 'log_split' && chat.binding.kind !== 'group');
+            if (!(error instanceof ProtectedError) || isAgain(error.code)) {
               throw error;
             }
             item = {
@@ -1539,12 +1694,18 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               place: envelope.place,
               kind: envelope.kind,
               error: error.code,
+              from:
+                error.code === 'log_split' || error.code === 'repeated'
+                  ? fromBytes<Text>(envelope.bytes, 'text').from
+                  : null,
             };
             if (envelope.kind === 'change') {
               chat.state = 'broken';
             }
           }
-          chatOf(envelope.chat).place = envelope.place;
+          const read = chatOf(envelope.chat);
+          read.place = envelope.place;
+          if (item.type === 'text') read.lastText = { place: item.place, message: item.message };
           if (item.type === 'text' && item.content.t === 'own_summary' && own.state === 'waiting') {
             own.state = 'active';
           }
@@ -1580,7 +1741,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     numbers: {
       make: (of, now) => call(() => numberOf(of, now)),
       scan: (of, code, now) => call(() => compare(of, now, code === numberOf(of, now).code)),
-      confirm: (of, now) => call(() => compare(of, now, true)),
+      confirm: (of, code, now) => call(() => compare(of, now, code === numberOf(of, now).code)),
     },
 
     files: {
@@ -1724,38 +1885,23 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     },
 
     log: {
-      lookup: (name, proof) =>
-        call(() => ({
-          value: checkProof(name, proof).values.at(-1)?.value ?? refuse('log_proof_invalid'),
-        })),
-      own: (name, proof, now) =>
+      lookup: (name, proof, now) =>
         call(() => {
-          const { values } = checkProof(name, proof);
-          const hashes = new Set(own.entries.map(entryHash));
-          const isForeign = values.some(({ value }) =>
-            value.type === 'account' ? !hashes.has(value.listHash) : value.account !== account,
-          );
-          const last = own.entries.at(-1);
-          const isThere =
-            name.type === 'handle' ||
-            now - (last?.time ?? now) < PROTECTED_LIMITS.ownEntryInLogSeconds ||
-            values.some(
-              ({ value }) =>
-                last !== undefined &&
-                value.type === 'account' &&
-                value.listHash === entryHash(last),
-            );
-          return {
-            writes: [ownRecord()],
-            result: isForeign ? 'foreign_entry' : isThere ? 'fine' : 'not_there_yet',
-            values,
-          };
+          const value = checkProof(name, proof, now).values.at(-1)?.value;
+          learnState(proof.state);
+          return { writes: [ownRecord()], value: value ?? null };
         }),
+      own: (name, proof, now) => call(() => checkOwn(name, proof, now)),
+      checked: (name) => call(() => checkedOf(name)),
       unsettled: () => call(() => plain(own.unsettled)),
-      settle: (state) =>
+      settle: (given) =>
         call(() => {
-          learnState(state);
-          return { writes: [ownRecord()] };
+          checkSigned(given);
+          learnState(given.state);
+          const isOfEpoch = (one: NamedLogState): boolean => one.state.epoch === given.state.epoch;
+          const split = own.unsettled.filter(isOfEpoch);
+          own.unsettled = own.unsettled.filter((one) => !isOfEpoch(one));
+          return { writes: [ownRecord()], split: plain(split) };
         }),
       newest: () => call(() => own.log.at(-1) ?? null),
     },
@@ -1806,6 +1952,24 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return key.startsWith('app/') ? key : refuse('malformed');
   }
 
+  function isLost({ state }: StoredChat): boolean {
+    return state === 'broken' || state === 'out';
+  }
+  /** A period follows the one before. Only a device that lost its place may have missed some. */
+  function mustFollow(old: StoredChat, period: number): void {
+    const known = old.binding.period;
+    if (period <= known || (period !== known + 1 && !isLost(old))) refuse('wrong_period');
+  }
+  /** The lists a chat goes by never go back: to a former identity, or to a smaller number. */
+  function goesBack(old: StoredChat, { account: of, identity, listNumber }: RosterMember): boolean {
+    const before = old.binding.roster.find((person) => person.account === of);
+    if (before?.identity == null || identity === null) return false;
+    if (before.identity === identity) return (listNumber ?? 0) < (before.listNumber ?? 0);
+    const contact = contacts.get(of);
+    const all = [...(contact?.former ?? []), contact?.identity];
+    return all.includes(identity) && all.indexOf(identity) < all.indexOf(before.identity);
+  }
+
   function joinChat(join: JoinInput): void {
     const welcome = fromBytes<Welcome>(join.welcome, 'welcome');
     const secrets = fromBytes<Secrets>(join.secrets, 'secrets');
@@ -1846,6 +2010,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (isUnknown) refuse('list_older');
     // What this device sent and heard in the chat goes on, also when it is taken in again.
     const old = chats.get(binding.chat);
+    if (old !== undefined && expected.period !== old.binding.period) {
+      if (roster.some((person) => goesBack(old, person))) refuse('change_refused');
+      mustFollow(old, expected.period);
+    } else if (old !== undefined && !isLost(old)) {
+      refuse('wrong_period');
+    }
     const isRequest = old === undefined && binding.kind === 'dm' && tree.by.account !== account;
     const at = tree.members.findIndex(isMine);
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
@@ -1860,6 +2030,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       onTheirWay: [],
       void: old?.void ?? [],
       heard: old?.heard ?? {},
+      lastText: old?.lastText ?? null,
       pending: null,
       leaving: [],
       absent: [],

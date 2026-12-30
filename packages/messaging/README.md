@@ -93,3 +93,6 @@ await engine.sync();
 - **What was stored is sent.** `send` is answered once the text is on the device. From then on it goes by itself, once, also after the application was closed.
 - **Frames are hints.** `heard` makes the engine look; what counts is what it reads in the order of the chat.
 - `onUnforeseen` gets errors whose words may hold what a person wrote. They belong in no log.
+
+**Passkeys on Android 13 and older:** an application adds `androidx.credentials:credentials-play-services-auth` 1.6.0 to its own build; the module finds it by itself.
+That package brings libraries of Google Play services, which are not open source, so it is not in the module. Without it the answer there is `passkey_unsupported`.

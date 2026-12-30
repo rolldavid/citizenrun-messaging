@@ -9,10 +9,10 @@ use crate::chats::{ChangeInput, DeviceRef, Envelope, JoinInput, SealInput, Start
 use crate::core::{Core, LearnInput, Record};
 use crate::error::{Error, Result};
 use crate::json::{Raw, Uid};
+use crate::limits::COUNT_MAX;
 use crate::lists::claims;
-use crate::log::{LogName, LogProof};
+use crate::log::{LogName, LogProof, SignedState};
 use crate::recovery::PasskeySecret;
-use crate::text::LogState;
 
 fn read<T: DeserializeOwned>(input: Value) -> Result<T> {
     serde_json::from_value(input).map_err(|_| Error::Malformed)
@@ -36,7 +36,7 @@ struct OfAccount {
     now: u64,
 }
 #[derive(Deserialize)]
-struct Scan {
+struct Compare {
     account: Uid,
     code: String,
     now: u64,
@@ -114,22 +114,40 @@ struct Prove {
 struct OfLog {
     name: LogName,
     proof: LogProof,
-    now: Option<u64>,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct OfName {
+    name: LogName,
 }
 #[derive(Deserialize)]
 struct Settle {
-    state: LogState,
+    given: SignedState,
 }
 #[derive(Deserialize)]
 struct Records {
     records: Vec<Record>,
 }
 
+/// No sum of a time or a place can run over.
+fn has_sane_numbers(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number.as_u64().is_some_and(|n| n <= COUNT_MAX),
+        Value::Array(all) => all.iter().all(has_sane_numbers),
+        Value::Object(all) => all.values().all(has_sane_numbers),
+        _ => true,
+    }
+}
+
 impl Core {
     /// Calls one of them. Of a refused call nothing is stored. An answer that is an object carries what
     /// has to be stored as `writes`.
     pub fn call(&mut self, name: &str, input: Value) -> Result<Value> {
-        let result = self.dispatch(name, input);
+        let result = if has_sane_numbers(&input) {
+            self.dispatch(name, input)
+        } else {
+            Err(Error::Malformed)
+        };
         if result.is_err() {
             self.drop_writes();
         }
@@ -288,13 +306,10 @@ impl Core {
                 let of: OfAccount = read(input)?;
                 Ok(json!({ "value": answer(self.number(&of.account.0, of.now)?)? }))
             }
-            "numbers.scan" => {
-                let scan: Scan = read(input)?;
-                compared(self.compare(&scan.account.0, Some(&scan.code), scan.now)?)
-            }
-            "numbers.confirm" => {
-                let of: OfAccount = read(input)?;
-                compared(self.compare(&of.account.0, None, of.now)?)
+            // By the camera, or by the person's word.
+            "numbers.scan" | "numbers.confirm" => {
+                let shown: Compare = read(input)?;
+                compared(self.compare(&shown.account.0, &shown.code, shown.now)?)
             }
             "files.seal" => {
                 let (stream, bytes) = self.file_seal(read::<FileSize>(input)?.plain_bytes)?;
@@ -366,19 +381,19 @@ impl Core {
             "recovery.remove" => signed_entry(self.recovery_remove(read::<Now>(input)?.now)?),
             "log.lookup" => {
                 let of: OfLog = read(input)?;
-                Ok(json!({ "value": answer(self.log_lookup(&of.name, &of.proof)?)? }))
+                Ok(json!({ "value": answer(self.log_lookup(&of.name, &of.proof, of.now)?)? }))
             }
             "log.own" => {
                 let of: OfLog = read(input)?;
-                let now = of.now.ok_or(Error::Malformed)?;
-                let (result, values) = self.log_own(&of.name, &of.proof, now)?;
+                let (result, values) = self.log_own(&of.name, &of.proof, of.now)?;
                 Ok(json!({ "result": answer(result)?, "values": answer(values)? }))
             }
             "log.unsettled" => Ok(json!({ "value": answer(self.log_unsettled())? })),
             "log.settle" => {
-                self.log_settle(read::<Settle>(input)?.state)?;
-                Ok(Value::Object(Map::new()))
+                let split = self.log_settle(&read::<Settle>(input)?.given)?;
+                Ok(json!({ "split": answer(split)? }))
             }
+            "log.checked" => Ok(json!({ "value": self.log_checked(&read::<OfName>(input)?.name) })),
             "log.newest" => Ok(json!({ "value": answer(self.log_newest())? })),
             "sealRecord" => {
                 Ok(json!({ "value": answer(self.seal_records(read::<Records>(input)?.records)?)? }))

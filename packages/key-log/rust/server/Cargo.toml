@@ -1,0 +1,20 @@
+[package]
+name = "key-log-server"
+description = "The key log of a server as a WebAssembly module that asks its host for every row."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+akd.workspace = true
+akd_core.workspace = true
+key-log-check = { path = "../check" }
+protobuf.workspace = true
+async-trait = "0.1"
+# One thread, no clock and no network: it only drives the check of a step from epoch to epoch.
+tokio = { version = "1", default-features = false, features = ["rt"] }

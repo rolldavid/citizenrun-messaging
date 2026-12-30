@@ -94,7 +94,9 @@ function bytesOf(text: string): Uint8Array {
 }
 const secondsOf = (time: string): UnixSeconds => Math.floor(Date.parse(time) / 1_000);
 const proofOf = (proof: LogProofAnswer | null): LogProof | null =>
-  proof === null ? null : { ...proof, bytes: bytesOf(proof.bytes) };
+  proof === null
+    ? null
+    : { ...proof, bytes: bytesOf(proof.bytes), signature: bytesOf(proof.signature) };
 const newsOf = (queue: QueueAnswer): ChatNews => ({
   chat: queue.chat,
   kind: queue.kind,
