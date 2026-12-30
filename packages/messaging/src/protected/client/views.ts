@@ -161,6 +161,11 @@ export type LineView = {
         content: ProtectedContent | null;
       } | null;
       state: OutgoingState | Extract<IncomingState, 'read' | 'blocked' | 'removed'>;
+      /**
+       * Only with `sent`: "May not have been read", with "Send again" (`sendAgain`). It was written for keys
+       * that were not that person's, or are not any more, or the chat began anew before they answered.
+       */
+      mayBeUnread: boolean;
       waitsFor: WaitReason | null;
       /** The server's code, when it was refused. */
       refusal: string | null;
@@ -357,6 +362,7 @@ export async function threadView(
   );
   const lines: LineView[] = [];
   for (const { order, line } of rows) {
+    if (line.type === 'text' && line.sentAgainAs !== undefined) continue;
     lines.push(
       line.type === 'text'
         ? await textView(kept, order, line, outgoing, page)
@@ -440,6 +446,7 @@ async function textView(
     content: isHidden ? null : content,
     replyTo,
     state,
+    mayBeUnread: state === 'sent' && row.isUnsure != null,
     waitsFor: waiting?.waitsFor?.reason ?? null,
     refusal: waiting?.refusal ?? null,
     removal: removing === undefined ? null : removing.state === 'refused' ? 'refused' : 'waiting',

@@ -34,6 +34,7 @@ import type { Failing, InParts, Rest } from './rests.ts';
 import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './post.ts';
 import { Reader } from './reading.ts';
 import type { Halt } from './reading.ts';
+import { unsureAfterEnd } from './unsure.ts';
 import { UNPLACED, isAsked, isDeclined, isPair, keyOfNote, newChat } from './rows.ts';
 import type { ChatRow, NoteRow, OutgoingRow, TextRow, WaitReason } from './rows.ts';
 import { StoreError } from './store.ts';
@@ -1065,7 +1066,7 @@ export class Engine {
         if (status.state === 'request' && isAccepted) {
           ({ status } = move.took(await this.#core.chats.acceptRequest(chat, now)));
         }
-        this.#reader.joined(move, known, status, inside, now);
+        await this.#reader.joined(move, known, status, inside, now);
         await this.#reader.clearDue(move, chat);
       });
       return null;
@@ -1195,7 +1196,22 @@ export class Engine {
     return chat;
   }
 
-  /** "Try again" or "Send now" under a text that stands still. */
+  /** One that may not have been read goes once more, as a text of now. The one from before gives way. */
+  async #sendAnother(message: Uuid): Promise<void> {
+    const chat = await this.#kept.move(async (move) => {
+      const text = await move.ownText(message);
+      if (text?.isUnsure == null || text.content === null) return null;
+      const { chat, content, files, replyTo } = text;
+      const sentAgainAs = this.#host.newMessageId();
+      move.putText({ ...text, sentAgainAs }, text.place ?? 0);
+      const before = await this.#kept.outgoing(chat);
+      const again = { chat, message: sentAgainAs, content, files, replyTo };
+      await this.#put(move, again, (before.at(-1)?.number ?? 0) + 1);
+      return chat;
+    });
+    if (chat !== null) await this.#guarded(() => this.#workNow(chat));
+  }
+  /** "Try again", "Send now" or "Send again" under a text. */
   async sendAgain(message: Uuid): Promise<void> {
     const chat = await this.#kept.move(async (move) => {
       const row = await move.outgoing(message);
@@ -1208,6 +1224,7 @@ export class Engine {
       return row.chat;
     });
     if (chat !== null) await this.#guarded(() => this.#workNow(chat));
+    else await this.#sendAnother(message);
   }
 
   /** "Discard". One whose answer is not known stays: it may have been sent. */
@@ -1817,7 +1834,11 @@ export class Engine {
     const sealed = { message, period, epoch, envelope, sendNumber, removeHash, lists, uploads };
     move.putOutgoing({ ...row, state: 'sending', waitsFor: null, sealed });
     const shown = await move.ownText(message);
-    if (shown !== null) move.putText({ ...shown, removeToken }, UNPLACED + row.number);
+    if (shown !== null) {
+      const sealedFor = await move.otherIn(row.chat, this.#host.now());
+      const text = { ...shown, removeToken, sealedFor, isUnsure: null };
+      move.putText(text, UNPLACED + row.number);
+    }
     return sealed;
   }
 
@@ -2526,6 +2547,7 @@ export class Engine {
   async #takeOver(move: Move, from: Uuid, to: Uuid): Promise<void> {
     const old = move.chat(from);
     if (old === null) return;
+    await unsureAfterEnd(move, from);
     const lines = await move.lines(from);
     const notes = [...lines, ...(await move.lines(to))].flatMap(({ line }) =>
       line.type === 'text' ? [] : [line],
@@ -2674,7 +2696,7 @@ export class Engine {
       const { status } = move.took(await this.#core.chats.started(chat, now));
       const row = move.chat(chat);
       if (row === null) return;
-      this.#reader.joined(move, row, { ...status, place: prepared.place }, row.people, now);
+      await this.#reader.joined(move, row, { ...status, place: prepared.place }, row.people, now);
       if (row.previous !== null) await this.#takeOver(move, row.previous, chat);
       move.changeChat(chat, {
         takenAt: null,

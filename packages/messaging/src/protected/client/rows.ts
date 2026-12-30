@@ -180,6 +180,12 @@ export type TextRow = {
   contentHash: Hash | null;
   /** Of an own text: takes its bytes away from the server. */
   removeToken: Uint8Array | null;
+  /** Of an own text to one person: the identity whose devices can open it. */
+  sealedFor?: Hash | null;
+  /** Why this person may not have read an own text (`unsure.ts`). */
+  isUnsure?: 'keys' | 'end' | null;
+  /** It was sent again under this id, and is not shown any more. */
+  sentAgainAs?: Uuid;
 };
 /** Lines between the texts. */
 export type NoteRow = { chat: Uuid; place: number; at: UnixSeconds } & (
@@ -195,7 +201,7 @@ export type NoteRow = { chat: Uuid; place: number; at: UnixSeconds } & (
    */
   | { type: 'missing'; texts: number | null; since: UnixSeconds | null; message: Uuid | null }
   /** Somebody has another identity from here on. */
-  | { type: 'new_keys'; by: Uuid }
+  | { type: 'new_keys'; by: Uuid; was?: Hash | null }
   /** The first text of somebody came from a device that was on their list no more. */
   | { type: 'former_device'; by: Uuid }
   /** A chat of the same person is not shown, for it goes by an older list than this one. */

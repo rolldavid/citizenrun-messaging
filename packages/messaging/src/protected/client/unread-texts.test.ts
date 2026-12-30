@@ -1,0 +1,134 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { Uuid } from '../types.ts';
+import { kit } from '../testing/kit.ts';
+import { World } from '../testing/world.ts';
+import type { Device } from '../testing/world.ts';
+import { chatsOf } from './chats.ts';
+
+// "Sent" is a promise: whoever it was written to can open it. When the keys of that person turn out to be
+// others, or a chat begins anew before they have answered, nobody can say so any more.
+
+let world = new World();
+beforeEach(() => {
+  world = new World();
+});
+afterEach(() => {
+  expect(world.unforeseen).toEqual([]);
+});
+const rounds = async (...all: Device[]): Promise<void> => {
+  for (const one of all) {
+    await one.engine.sync();
+    await world.settled();
+  }
+};
+/** The own texts of a chat: those that stand as sent, and those that may not have been read. */
+async function ownOf(who: Device, chat: Uuid): Promise<{ sent: string[]; doubtful: string[] }> {
+  const thread = await chatsOf(who.engine).thread({ chat, before: null, limit: 50 });
+  const own = (thread?.lines ?? []).flatMap((line) =>
+    line.type === 'text' && line.isOwn && line.content?.t === 'text' ? [line] : [],
+  );
+  const bodies = (isDoubtful: boolean): string[] =>
+    own
+      .filter((line) => line.mayBeUnread === isDoubtful)
+      .map((line) => (line.content?.t === 'text' ? (line.content.body ?? '') : ''));
+  return { sent: bodies(false), doubtful: bodies(true) };
+}
+const messageOf = async (who: Device, chat: Uuid, body: string): Promise<Uuid> => {
+  const thread = await chatsOf(who.engine).thread({ chat, before: null, limit: 50 });
+  const line = thread?.lines.find(
+    (one) => one.type === 'text' && one.content?.t === 'text' && one.content.body === body,
+  );
+  if (line?.type !== 'text') throw new Error('no such text');
+  return line.message;
+};
+
+async function two() {
+  const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+  const chat = await ann.engine.begin(ben.account);
+  await ann.write(chat, 'one');
+  await rounds(ben);
+  await ben.engine.accept(chat);
+  await ben.write(chat, 'two');
+  await rounds(ann);
+  let version = 9_000;
+  const say = (entries: readonly string[]): void => {
+    version += 1;
+    world.office.people.set(ben.account, { entries: [...entries], version });
+    for (const one of world.office.chats.values()) {
+      if (one.people.has(ben.account)) one.people.set(ben.account, version);
+    }
+  };
+  const { entries: truth = [] } = world.office.people.get(ben.account) ?? {};
+  const input = { account: ben.account, deviceClass: 'web', keep: 'session' } as const;
+  const stranger = await kit().cores(900)({ ...input, records: [], log: null });
+  await stranger.begin(world.office.now);
+  const first = Buffer.from((await stranger.lists.first(world.office.now)).entry);
+  return { ann, ben, chat, say, truth: [...truth], false1: [first.toString('base64url')] };
+}
+
+describe('a text that may not have been read', () => {
+  it('is one written while the server named a false person, and goes again when asked', async () => {
+    const { ann, ben, chat, say, truth, false1 } = await two();
+    say(false1);
+    await ann.write(chat, 'three');
+    await world.pass(60);
+    expect((await ownOf(ann, chat)).doubtful).toEqual([]);
+    say(truth);
+    await ann.restart();
+    await rounds(ann);
+    await ann.write(chat, 'four');
+    await world.pass(600);
+    await rounds(ann, ben, ann, ben);
+    expect(await ben.reads(chat)).not.toContain('other: three');
+    expect((await ownOf(ann, chat)).doubtful).toContain('three');
+    await chatsOf(ann.engine).sendAgain({ message: await messageOf(ann, chat, 'three') });
+    await world.pass(600);
+    await rounds(ben, ann);
+    expect(await ben.reads(chat)).toContain('other: three');
+    const { sent, doubtful } = await ownOf(ann, chat);
+    expect(sent.filter((body) => body === 'three')).toHaveLength(1);
+    expect(doubtful).not.toContain('three');
+  });
+
+  it('is none that was answered before the person began anew', async () => {
+    const { ann, ben, chat } = await two();
+    await ann.write(chat, 'three');
+    await rounds(ben);
+    const web = await world.device('ben', 'Browser');
+    await chatsOf(web.engine).startFresh(null);
+    await world.pass(60);
+    await ann.write(chat, 'four');
+    await world.pass(600);
+    await rounds(web, ann);
+    expect(await web.reads(chat).catch(() => web.reads(web.engine.kept.chatOf(chat)))).toContain(
+      'other: four',
+    );
+    const { sent, doubtful } = await ownOf(ann, chat);
+    expect(sent).toEqual(['one', 'four']);
+    expect(doubtful).toEqual(['three']);
+  });
+
+  it('is one the server had left out when it ended the chat', async () => {
+    const { ann, ben, chat } = await two();
+    world.office.hasFrames = false;
+    await ann.write(chat, 'three');
+    world.office.chats.delete(chat);
+    await rounds(ben, ann);
+    await ben.write(chat, 'hello?');
+    await world.pass(600);
+    await rounds(ann, ben);
+    expect((await ownOf(ann, chat)).doubtful).toEqual(['three']);
+  });
+
+  it('is none in a chat where nothing went wrong', async () => {
+    const { ann, ben, chat } = await two();
+    for (const body of ['three', 'four']) await ann.write(chat, body);
+    await rounds(ben);
+    await ben.write(chat, 'five');
+    await world.pass(15 * 86_400);
+    await ann.write(chat, 'six');
+    await rounds(ben, ann);
+    expect(await ownOf(ann, chat)).toEqual({ sent: ['one', 'three', 'four', 'six'], doubtful: [] });
+    expect((await ownOf(ben, chat)).doubtful).toEqual([]);
+  });
+});

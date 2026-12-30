@@ -1,5 +1,5 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
-import type { ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
+import type { ProtectedCore, UnixSeconds, Uuid, Hash } from '../types.ts';
 import { stepAfter } from './errors.ts';
 import type { Kept, Move } from './kept.ts';
 import { ServerFault } from './post.ts';
@@ -7,6 +7,7 @@ import type { KnownList, PersonsLists, Post } from './post.ts';
 import { keyOfNote } from './rows.ts';
 import type { NoteRow, WaitReason } from './rows.ts';
 import { inParts } from './rests.ts';
+import { unsureAfterKeys } from './unsure.ts';
 
 /** What came of learning somebody's list. */
 export type Learned = 'known' | 'held' | 'stopped';
@@ -156,12 +157,19 @@ export class Lists {
   }
 
   /** Where it stands is where this device had read to, whatever time a text or the server says. */
-  #noteNewKeys(move: Move, by: Uuid, at: UnixSeconds): void {
-    for (const { chat, people, status } of this.#kept.chats.values()) {
+  async #noteNewKeys(
+    move: Move,
+    by: Uuid,
+    { was, now }: { was: Hash | null; now: Hash | null },
+    at: UnixSeconds,
+  ): Promise<void> {
+    for (const { chat, kind, people, status } of this.#kept.chats.values()) {
       if (status === null || !people.includes(by)) continue;
       // No two lines have the same order, also when several people have new ones at once.
       const place = status.place + 0.25 + people.indexOf(by) / 20_000;
-      const note: NoteRow = { type: 'new_keys', chat, place, at, by };
+      const isPair = kind === 'dm' && by !== this.#core.device.account;
+      if (isPair) await unsureAfterKeys(move, chat, { was, now });
+      const note: NoteRow = { type: 'new_keys', chat, place, at, by, was };
       move.put('texts', keyOfNote(note), chat, note.place, note);
     }
   }
@@ -175,8 +183,10 @@ export class Lists {
         this.#kept.fromAhead.delete(person.account);
         this.#refused.delete(person.account);
         const { identityChangedAt } = contact;
-        if (identityChangedAt !== null && contact.list?.identity !== before.list?.identity) {
-          this.#noteNewKeys(move, person.account, now);
+        const was = before.list?.identity ?? null;
+        const is = contact.list?.identity ?? null;
+        if (identityChangedAt !== null && is !== was) {
+          await this.#noteNewKeys(move, person.account, { was, now: is }, now);
         }
         return contact.state === 'fraud' ? 'stopped' : 'known';
       } catch (error) {

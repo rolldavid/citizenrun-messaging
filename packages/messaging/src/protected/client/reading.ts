@@ -17,6 +17,7 @@ import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
 import { CHANGE_IS_IN, isAsked, keyOfMissing, keyOfNote } from './rows.ts';
 import type { ChatRow, Line, NoteRow, TextRow } from './rows.ts';
+import { unsureAfterEnd } from './unsure.ts';
 
 // What came is opened in the order of its places, and stored with the state of the keys in one
 // transaction. A place is passed once and for all: either its text is stored, or a line says what is
@@ -345,6 +346,7 @@ export class Reader {
             state: isOwn ? 'sent' : 'read',
             contentHash,
             removeToken: null,
+            ...(isOwn ? { sealedFor: await move.otherIn(chat, this.#now()) } : {}),
           };
     const before = move.chat(chat);
     this.placed(move, row, place);
@@ -513,13 +515,13 @@ export class Reader {
   }
 
   /** What a chat is after this device joined it. */
-  joined(
+  async joined(
     move: Move,
     row: ChatRow,
     status: ChatBrief,
     people: readonly Uuid[],
     at: UnixSeconds,
-  ): void {
+  ): Promise<void> {
     const isRestart = row.status !== null || row.outside !== null;
     move.putChat({
       ...row,
@@ -535,6 +537,7 @@ export class Reader {
     });
     this.#kept.isOpen(row.chat, true);
     if (isRestart) {
+      await unsureAfterEnd(move, row.chat);
       this.#note(move, { type: 'restarted', chat: row.chat, place: status.place, at });
     }
   }

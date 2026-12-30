@@ -1,5 +1,13 @@
 import { ProtectedError } from '../types.ts';
-import type { Moved, ProtectedCore, StateWrite, UnixSeconds, Uuid } from '../types.ts';
+import type {
+  DeviceRef,
+  Hash,
+  Moved,
+  ProtectedCore,
+  StateWrite,
+  UnixSeconds,
+  Uuid,
+} from '../types.ts';
 import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from './bytes.ts';
 import { keyOfNote, newChat } from './rows.ts';
 import type { ChatRow, Line, OutgoingRow, TextRow } from './rows.ts';
@@ -45,6 +53,16 @@ export class Move {
     this.#kept = kept;
   }
 
+  get device(): DeviceRef {
+    return this.#kept.core.device;
+  }
+  /** The identity the other one of two people has in the group as it stands. The chat is open. */
+  async otherIn(chat: Uuid, now: UnixSeconds): Promise<Hash | null> {
+    if (this.chat(chat)?.kind !== 'dm') return null;
+    const { binding } = await this.#kept.core.chats.status(chat, now);
+    const other = binding.roster.find(({ account }) => account !== this.device.account);
+    return other?.identity ?? null;
+  }
   /** Takes what a call of the core gave to store, and gives the call's answer on. */
   took<T extends Moved>(moved: T): T {
     for (const write of moved.writes) this.writes.set(write.key, write);

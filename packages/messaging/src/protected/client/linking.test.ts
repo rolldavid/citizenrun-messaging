@@ -305,7 +305,7 @@ describe('linking a second device', () => {
       await world.pass(60);
       // The server drops it, and somebody else begins one under the same id.
       world.office.chats.delete(chat);
-      const { newId } = world;
+      const newId = world.newId.bind(world);
       if (isRead) await web.restart();
       world.newId = () => {
         world.newId = newId;
