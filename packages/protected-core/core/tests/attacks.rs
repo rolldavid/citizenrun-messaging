@@ -8,6 +8,7 @@ use protected_core::chats::*;
 use protected_core::core::{ContactState, Core};
 use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
+use protected_core::limits::TURN_MAX;
 use protected_core::lists::Class;
 use protected_core::recovery::PasskeySecret;
 use serde_json::{json, Value};
@@ -176,10 +177,11 @@ fn whoever_missed_a_change_comes_back_only_with_a_new_period() {
 #[test]
 fn a_period_follows_the_one_before_and_the_last_one_ends_nothing_by_an_overflow() {
     let (mut ann, mut ben, _) = accepted();
+    let largest = u32::try_from(TURN_MAX).unwrap();
     let mut last = ann.again();
     last.core.chat_skip(&CHAT.0, 2, true, now()).unwrap();
     last.keep();
-    for period in [3, 4_000, 4_000_000_000, u32::MAX] {
+    for period in [3, 4_000, largest] {
         assert_eq!(
             begin_again(&mut ann, &mut ben, period, 1).err(),
             Some(Error::WrongPeriod)
@@ -194,12 +196,20 @@ fn a_period_follows_the_one_before_and_the_last_one_ends_nothing_by_an_overflow(
     let brief = join_again(&mut ben, &prepared, 2, 2).unwrap();
     assert_eq!(brief.period, 2);
 
-    let prepared = begin_again(&mut last, &mut ben, u32::MAX, 2).unwrap();
+    let prepared = begin_again(&mut last, &mut ben, largest, 2).unwrap();
     ben.core.chat_skip(&CHAT.0, 3, true, now()).unwrap();
-    let brief = join_again(&mut ben, &prepared, u32::MAX, 4).unwrap();
-    assert_eq!(brief.period, u32::MAX);
+    let brief = join_again(&mut ben, &prepared, largest, 4).unwrap();
+    assert_eq!(brief.period, largest);
+    // What no chat can have is refused before anything is stored.
+    for period in [largest + 1, 4_000_000_000, u32::MAX] {
+        let refused = begin_again(&mut last, &mut ben, period, 4).err();
+        assert_eq!(refused, Some(Error::Malformed));
+        let refused = join_again(&mut ben, &prepared, period, 5).err();
+        assert_eq!(refused, Some(Error::Malformed));
+    }
+    assert_eq!(ben.core.brief(&CHAT.0, now()).unwrap().place, 4);
     assert!(last.seal(1, "still here").is_ok());
-    assert!(begin_again(&mut last, &mut ben, u32::MAX, 4).is_err());
+    assert!(begin_again(&mut last, &mut ben, largest, 4).is_err());
 }
 
 /// Ben's phone gets another entry on his list: a recovery key.

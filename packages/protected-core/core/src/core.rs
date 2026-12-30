@@ -492,7 +492,7 @@ impl Core {
             account: self.known.account,
             identity: list.map(|l| l.identity),
             number: list.map_or(1, |l| l.number() + 1),
-            previous: list.map(List::hash),
+            previous: list.map(|l| l.hash()),
             action,
             device,
             class,
@@ -749,6 +749,12 @@ impl Core {
                 }
             }
         };
+        // Before a single signature is looked at.
+        let is_long = |e: &Raw| Ok(lists::claims(&e.0)?.0.number as usize > LIST_ENTRIES);
+        let is_long = entries.iter().map(is_long).collect::<Result<Vec<_>>>()?;
+        if entries.len() > LIST_ENTRIES || is_long.contains(&true) {
+            return Err(Error::ListFull);
+        }
         let before = self.known_entries(&account);
         let mut list = before.as_ref().map(|(list, _)| list.clone());
         let mut kept: Vec<Raw> = before.as_ref().map(|(_, e)| e.clone()).unwrap_or_default();

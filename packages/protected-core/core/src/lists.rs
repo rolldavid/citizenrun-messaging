@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::Crypto;
 use crate::error::{Error, Result};
-use crate::limits::{max, CONTRACT_VERSION, DEVICES_PER_ACCOUNT};
+use crate::limits::{max, CONTRACT_VERSION, DAY, DEVICES_PER_ACCOUNT, LIST_ENTRIES, LIST_RESERVE};
 use crate::wire::{Format, Hash, Id, Reader, Writer};
 use openmls_basic_credential::SignatureKeyPair;
 
@@ -88,7 +88,7 @@ impl Entry {
             class: Class::read(r.u8()?)?,
             key: r.vec()?.to_vec(),
             by: r.array()?,
-            time: r.u64()?,
+            time: r.count()?,
             request: r.opt(Reader::array)?,
             contract: r.u16()?,
             gone: None,
@@ -207,21 +207,30 @@ pub struct Listed {
     pub contract: u16,
 }
 
-/// A list after some number of its entries.
+/// What the next entry of a list is checked against, and all of it: who is on the list, where it stands,
+/// and who came onto it at any time, for nobody comes twice. It says nothing that the entries do not.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct List {
+pub struct Head {
     pub account: Id,
     pub identity: Hash,
-    pub entries: Vec<(Entry, Hash)>,
+    number: u32,
+    hash: Hash,
+    /// Of the newest entry.
+    time: u64,
     pub devices: Vec<Listed>,
+    /// The id and the hash of the key of each device that ever came.
+    came: Vec<(Id, Hash)>,
 }
 
-impl List {
+/// Goes up with every change of what `Head` holds or of the rules for an entry.
+const HEAD_VERSION: u16 = 1;
+
+impl Head {
     pub fn number(&self) -> u32 {
-        self.entries.len() as u32
+        self.number
     }
     pub fn hash(&self) -> Hash {
-        self.entries[self.entries.len() - 1].1
+        self.hash
     }
     pub fn device(&self, id: &Id) -> Option<&Listed> {
         self.devices.iter().find(|d| &d.device == id)
@@ -236,7 +245,7 @@ impl List {
     }
 
     /// Reads the first entry of an account.
-    pub fn begin(crypto: &Crypto, account: Id, bytes: &[u8]) -> Result<Self> {
+    pub fn begin(crypto: &Crypto, account: Id, bytes: &[u8]) -> Result<(Self, Entry)> {
         let signed = Signed::read(bytes)?;
         let entry = Entry::read_content(signed.content)?;
         let shape = entry.account == account
@@ -257,28 +266,34 @@ impl List {
             return Err(Error::ListInvalid);
         }
         let hash = crypto.hash(signed.content)?;
-        let device = listed(&entry);
-        Ok(Self {
+        let head = Self {
             account,
             identity: hash,
-            entries: vec![(entry, hash)],
-            devices: vec![device],
-        })
+            number: 1,
+            hash,
+            time: entry.time,
+            devices: vec![listed(&entry)],
+            came: vec![(entry.device, crypto.hash(&entry.key)?)],
+        };
+        Ok((head, entry))
     }
 
-    /// Reads one more entry. Nothing changes when it is refused.
-    pub fn next(&mut self, crypto: &Crypto, bytes: &[u8]) -> Result<()> {
+    /// Reads one more entry. Nothing changes when it is refused. Its cost does not depend on how many
+    /// came before.
+    pub fn next(&mut self, crypto: &Crypto, bytes: &[u8]) -> Result<Entry> {
         let signed = Signed::read(bytes)?;
         let entry = Entry::read_content(signed.content)?;
         if entry.contract > CONTRACT_VERSION {
             return Err(Error::TooNew);
         }
-        let last = &self.entries[self.entries.len() - 1];
+        if self.number as usize >= LIST_ENTRIES {
+            return Err(Error::ListFull);
+        }
         let shape = entry.account == self.account
             && entry.identity == Some(self.identity)
-            && entry.previous == Some(last.1)
-            && entry.number == last.0.number + 1
-            && entry.time.saturating_add(crate::limits::DAY) >= last.0.time;
+            && entry.previous == Some(self.hash)
+            && entry.number == self.number + 1
+            && entry.time.saturating_add(DAY) >= self.time;
         let by = self.device(&entry.by).ok_or(Error::ListInvalid)?;
         if !shape {
             return Err(Error::ListInvalid);
@@ -286,11 +301,14 @@ impl List {
         // The recovery key brings a device back and takes itself out. In a full list the one that comes
         // back takes the place of another. It does nothing else.
         let recovery = by.class == Class::Recovery;
+        // The last places are for taking somebody out and for coming back.
+        if self.number as usize >= LIST_ENTRIES - LIST_RESERVE && entry.action.brings() && !recovery
+        {
+            return Err(Error::ListFull);
+        }
         let known = self.device(&entry.device);
-        let used = self
-            .entries
-            .iter()
-            .any(|(e, _)| e.device == entry.device && e.action.brings());
+        let key = crypto.hash(&entry.key)?;
+        let used = self.came.iter().any(|(id, _)| *id == entry.device);
         let allowed = match entry.action {
             Action::First => false,
             Action::Add => !used && entry.class != Class::Recovery,
@@ -316,12 +334,8 @@ impl List {
                 known.is_some_and(|d| d.class == Class::Recovery && d.key == entry.key)
             }
         };
-        if !allowed
-            || self
-                .entries
-                .iter()
-                .any(|(e, _)| entry.action.brings() && e.action.brings() && e.key == entry.key)
-        {
+        let is_known_key = self.came.iter().any(|(_, other)| *other == key);
+        if !allowed || (entry.action.brings() && is_known_key) {
             return Err(Error::ListInvalid);
         }
         crypto.verify(&by.key, SIGNER, signed.content, signed.signer)?;
@@ -338,34 +352,136 @@ impl List {
             return Err(Error::ListInvalid);
         }
         let mut devices = self.devices.clone();
-        match entry.action {
-            Action::Remove | Action::RecoveryRemove => devices.retain(|d| d.device != entry.device),
-            Action::Replace => {
-                devices.retain(|d| d.device != entry.by);
-                devices.push(listed(&entry));
-            }
-            Action::RecoveryReplace => {
-                devices.retain(|d| Some(d.device) != entry.gone);
-                devices.push(listed(&entry));
-            }
-            _ => devices.push(listed(&entry)),
-        }
-        if devices
-            .iter()
-            .filter(|d| d.class != Class::Recovery)
-            .count()
-            > DEVICES_PER_ACCOUNT
-        {
+        moved(&mut devices, &entry);
+        let chatting = devices.iter().filter(|d| d.class != Class::Recovery);
+        if chatting.count() > DEVICES_PER_ACCOUNT {
             return Err(Error::TooManyDevices);
         }
-        let hash = crypto.hash(signed.content)?;
+        self.hash = crypto.hash(signed.content)?;
+        self.number += 1;
+        self.time = entry.time;
         self.devices = devices;
-        self.entries.push((entry, hash));
+        if entry.action.brings() {
+            self.came.push((entry.device, key));
+        }
+        Ok(entry)
+    }
+
+    /// For whoever keeps it beside the newest entry. All of it is public. The hash at the end finds
+    /// damage and nothing else: whoever can write the bytes can write it too.
+    pub fn bytes(&self, crypto: &Crypto) -> Result<Vec<u8>> {
+        let devices = self.devices.iter().fold(Writer::default(), |w, d| {
+            w.raw(&d.device)
+                .u8(d.class as u8)
+                .vec(&d.key)
+                .u64(d.since)
+                .raw(&d.by)
+                .u16(d.contract)
+        });
+        let came = self
+            .came
+            .iter()
+            .fold(Writer::default(), |w, (id, key)| w.raw(id).raw(key));
+        let mut bytes = Writer::new(Format::ListHead)
+            .u16(HEAD_VERSION)
+            .raw(&self.account)
+            .raw(&self.identity)
+            .u32(self.number)
+            .raw(&self.hash)
+            .u64(self.time)
+            .vec(&devices.done())
+            .vec(&came.done())
+            .done();
+        let hash = crypto.hash(&bytes)?;
+        bytes.extend(hash);
+        Ok(bytes)
+    }
+
+    /// Whatever is not one of this version is old: the entries are read again, all of them.
+    pub fn read(crypto: &Crypto, bytes: &[u8]) -> Result<Self> {
+        let old = |_| Error::StateOld;
+        if bytes.len() > max::LIST_HEAD {
+            return Err(Error::StateOld);
+        }
+        let (bytes, hash) = bytes.split_last_chunk::<48>().ok_or(Error::StateOld)?;
+        if crypto.hash(bytes)? != *hash {
+            return Err(Error::StateOld);
+        }
+        let mut r = Reader::new(Format::ListHead, bytes, max::LIST_HEAD).map_err(old)?;
+        if r.u16().map_err(old)? != HEAD_VERSION {
+            return Err(Error::StateOld);
+        }
+        Self::read_parts(r).map_err(old)
+    }
+    fn read_parts(mut r: Reader<'_>) -> Result<Self> {
+        let head = Self {
+            account: r.array()?,
+            identity: r.array()?,
+            number: r.u32()?,
+            hash: r.array()?,
+            time: r.count()?,
+            devices: r.list(DEVICES_PER_ACCOUNT + 1, |r| {
+                Ok(Listed {
+                    device: r.array()?,
+                    class: Class::read(r.u8()?)?,
+                    key: r.vec()?.to_vec(),
+                    since: r.count()?,
+                    by: r.array()?,
+                    contract: r.u16()?,
+                })
+            })?,
+            came: r.list(LIST_ENTRIES, |r| Ok((r.array()?, r.array()?)))?,
+        };
+        r.end()?;
+        let number = head.number as usize;
+        let is_one = (1..=LIST_ENTRIES).contains(&number)
+            && (1..=number).contains(&head.came.len())
+            && head
+                .devices
+                .iter()
+                .all(|d| head.came.iter().any(|(id, _)| *id == d.device));
+        if is_one {
+            Ok(head)
+        } else {
+            Err(Error::Malformed)
+        }
+    }
+}
+
+/// A list with all its entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct List {
+    head: Head,
+    pub entries: Vec<(Entry, Hash)>,
+}
+
+impl std::ops::Deref for List {
+    type Target = Head;
+    fn deref(&self) -> &Head {
+        &self.head
+    }
+}
+
+impl List {
+    pub fn begin(crypto: &Crypto, account: Id, bytes: &[u8]) -> Result<Self> {
+        let (head, entry) = Head::begin(crypto, account, bytes)?;
+        let entries = vec![(entry, head.hash)];
+        Ok(Self { head, entries })
+    }
+
+    /// Reads one more entry. Nothing changes when it is refused.
+    pub fn next(&mut self, crypto: &Crypto, bytes: &[u8]) -> Result<()> {
+        let entry = self.head.next(crypto, bytes)?;
+        self.entries.push((entry, self.head.hash));
         Ok(())
     }
 
     pub fn read(crypto: &Crypto, account: Id, entries: &[impl AsRef<[u8]>]) -> Result<Self> {
         let (first, rest) = entries.split_first().ok_or(Error::ListInvalid)?;
+        // Before a single signature is looked at.
+        if entries.len() > LIST_ENTRIES {
+            return Err(Error::ListFull);
+        }
         let mut list = Self::begin(crypto, account, first.as_ref())?;
         for entry in rest {
             list.next(crypto, entry.as_ref())?;
@@ -377,22 +493,32 @@ impl List {
     /// the key of the records can have changed one, so their signatures are not checked again.
     pub(crate) fn kept(crypto: &Crypto, account: Id, entries: &[impl AsRef<[u8]>]) -> Result<Self> {
         let mut read = Vec::with_capacity(entries.len());
+        let (mut devices, mut came) = (Vec::new(), Vec::new());
         for bytes in entries {
             let signed = Signed::read(bytes.as_ref())?;
-            read.push((
-                Entry::read_content(signed.content)?,
-                crypto.hash(signed.content)?,
-            ));
+            let entry = Entry::read_content(signed.content)?;
+            moved(&mut devices, &entry);
+            if entry.action.brings() {
+                came.push((entry.device, crypto.hash(&entry.key)?));
+            }
+            read.push((entry, crypto.hash(signed.content)?));
         }
-        let identity = read.first().ok_or(Error::ListInvalid)?.1;
-        let mut list = Self {
-            account,
-            identity,
-            entries: read,
-            devices: Vec::new(),
+        let (Some(first), Some(last)) = (read.first(), read.last()) else {
+            return Err(Error::ListInvalid);
         };
-        list.devices = list.at(list.number()).ok_or(Error::ListInvalid)?;
-        Ok(list)
+        let head = Head {
+            account,
+            identity: first.1,
+            number: read.len() as u32,
+            hash: last.1,
+            time: last.0.time,
+            devices,
+            came,
+        };
+        Ok(Self {
+            head,
+            entries: read,
+        })
     }
 
     /// The devices as they were at a number.
@@ -402,22 +528,22 @@ impl List {
         }
         let mut devices: Vec<Listed> = Vec::new();
         for (entry, _) in &self.entries[..number as usize] {
-            match entry.action {
-                Action::Remove | Action::RecoveryRemove => {
-                    devices.retain(|d| d.device != entry.device)
-                }
-                Action::Replace => {
-                    devices.retain(|d| d.device != entry.by);
-                    devices.push(listed(entry));
-                }
-                Action::RecoveryReplace => {
-                    devices.retain(|d| Some(d.device) != entry.gone);
-                    devices.push(listed(entry));
-                }
-                _ => devices.push(listed(entry)),
-            }
+            moved(&mut devices, entry);
         }
         Some(devices)
+    }
+}
+
+/// Who is on the list after an entry that was allowed.
+fn moved(devices: &mut Vec<Listed>, entry: &Entry) {
+    match entry.action {
+        Action::Remove | Action::RecoveryRemove => devices.retain(|d| d.device != entry.device),
+        Action::Replace => devices.retain(|d| d.device != entry.by),
+        Action::RecoveryReplace => devices.retain(|d| Some(d.device) != entry.gone),
+        _ => {}
+    }
+    if entry.action.brings() {
+        devices.push(listed(entry));
     }
 }
 

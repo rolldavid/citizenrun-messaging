@@ -263,6 +263,7 @@ const isFull = (devices: readonly ListedDevice[]): boolean =>
 function devicesOf(entries: readonly Entry[]): ListedDevice[] {
   let devices: ListedDevice[] = [];
   let previous: Entry | null = null;
+  if ((entries.at(-1)?.number ?? 0) > PROTECTED_LIMITS.listEntries) return refuse('list_full');
   for (const entry of entries) {
     const isFirst = previous === null;
     if (
@@ -467,6 +468,13 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   };
   const signed = (entry: Entry) => {
     if (entry.action !== 'first') {
+      const signer = devicesOf(own.entries).find(({ device }) => device === entry.by);
+      const isForAll =
+        entry.action === 'remove' ||
+        entry.action === 'recovery_remove' ||
+        signer?.deviceClass === 'recovery';
+      const { listEntries, listReserve } = PROTECTED_LIMITS;
+      if (entry.number > listEntries - listReserve && !isForAll) return refuse('list_full');
       devicesOf([...own.entries, entry]);
     }
     return { writes: [ownRecord()], entry: toBytes(entry), view: viewOf(entry) };

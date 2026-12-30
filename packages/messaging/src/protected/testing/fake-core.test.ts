@@ -12,6 +12,7 @@ import type {
   StateWrite,
   Uuid,
 } from '../types.ts';
+import { PROTECTED_LIMITS } from '../types.ts';
 import {
   FAKE_MARK,
   fakeCores,
@@ -742,6 +743,29 @@ describe('the core of tests', () => {
     await ben.publish((await ben.core.recovery.create(PASSKEY, NOW)).entry);
     await ann.learn(BEN);
     expect((await ann.core.lists.contact(BEN, NOW)).compared?.stillTrue).toBe(true);
+  });
+
+  it('a list has an end, and its last entries are for taking away', async () => {
+    const { ann, server } = await pair();
+    const { listEntries, listReserve } = PROTECTED_LIMITS;
+    let number = 1;
+    while (number < listEntries - listReserve) {
+      await ann.publish((await ann.core.recovery.create(PASSKEY, NOW)).entry);
+      await ann.publish((await ann.core.recovery.remove(NOW)).entry);
+      number = (await ann.core.lists.own(NOW))?.number ?? 0;
+    }
+    expect(number).toBe(listEntries - listReserve + 1);
+    await expect(ann.core.recovery.create(PASSKEY, NOW)).rejects.toMatchObject({
+      code: 'list_full',
+    });
+    const phone = await device(server, ANN);
+    const code = await phone.core.link.show(NOW);
+    const seen = await ann.core.link.read(code.text, code.offer, NOW);
+    await expect(ann.core.link.approve(seen.request, NOW)).rejects.toMatchObject({
+      code: 'list_full',
+    });
+    // A new identity always works.
+    expect((await ann.core.lists.reset(NOW)).view.number).toBe(1);
   });
 
   it('a file goes in pieces, and a changed one is refused', async () => {

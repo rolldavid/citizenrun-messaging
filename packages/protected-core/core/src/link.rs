@@ -68,7 +68,7 @@ impl Offer {
             key: r.vec()?.to_vec(),
             package: r.vec()?.to_vec(),
             answer_key: r.vec()?.to_vec(),
-            expires_at: r.u64()?,
+            expires_at: r.count()?,
             contract: r.u16()?,
             comer: r.vec()?.to_vec(),
         };

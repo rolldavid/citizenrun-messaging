@@ -6,8 +6,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Error, Result};
 use crate::json::{Hex, Uid};
-use crate::limits::{max, COUNT_MAX, DEVICE_NAME, FILES_PER_TEXT, GROUP_PEOPLE};
-use crate::wire::{Format, Hash, Id, Reader, Writer};
+use crate::limits::{max, COUNT_MAX, DEVICE_NAME, FILES_PER_TEXT, GROUP_PEOPLE, TURN_MAX};
+use crate::wire::{within, Format, Hash, Id, Reader, Writer};
 
 /// The key of one encrypted file. It stands only inside a text and in the sealed handle of a device.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -29,7 +29,7 @@ impl FileKey {
         Ok(Self {
             key: r.array()?,
             nonce: r.array()?,
-            size: r.u64()?,
+            size: r.count()?,
             hash: r.array()?,
         })
     }
@@ -131,13 +131,13 @@ impl Text {
     pub fn read(bytes: &[u8]) -> Result<Self> {
         let (mut r, version) = Reader::up_to(Format::Text, NEWEST, bytes, max::TEXT)?;
         let text = Self {
-            time: r.u64()?,
+            time: r.count()?,
             reply_to: r.opt(Reader::array)?,
             running: r.u32()?,
             before: r.u32()?,
             own_list: (r.u32()?, r.array()?),
             seen: if version == 1 {
-                Seen::Place(r.u64()?)
+                Seen::Place(r.count()?)
             } else {
                 Seen::Text(r.opt(|r| {
                     Ok(TextAt {
@@ -148,7 +148,7 @@ impl Text {
             },
             log: r.opt(|r| {
                 Ok(LogState {
-                    epoch: r.u64()?,
+                    epoch: within(r.u64()?, TURN_MAX)?,
                     root: Hex(r.array()?),
                 })
             })?,

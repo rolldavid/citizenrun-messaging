@@ -42,6 +42,9 @@ const rust = constants(units + source);
 const SAME: Record<string, number> = {
   CONTRACT_VERSION: LIMITS.contractVersion,
   DEVICES_PER_ACCOUNT: LIMITS.devicesPerAccount,
+  LIST_ENTRIES: LIMITS.listEntries,
+  LIST_RESERVE: LIMITS.listReserve,
+  TURN_MAX: LIMITS.turnMax,
   COUNT_MAX: Number.MAX_SAFE_INTEGER,
   GROUP_PEOPLE: LIMITS.groupPeople,
   GROUP_DEVICES: LIMITS.groupDevices,
@@ -60,6 +63,7 @@ const SAME: Record<string, number> = {
   FILE_PIECE: LIMITS.filePieceBytes,
   FILE_BYTES: LIMITS.fileBytes,
   ARCHIVE_LINES: LIMITS.archivePieceBytes,
+  LIST_HEAD: BYTES.listHead,
   LIST_ENTRY: BYTES.listEntry,
   PACKAGE: BYTES.package,
   TEXT: BYTES.text,

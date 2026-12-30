@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use protected_core::binding::{Binding, Kind, Person, Role, Roster};
 use protected_core::core::{Core, Record};
+use protected_core::error::Error;
 use protected_core::json::{Hex, Raw, Uid};
-use protected_core::limits::COUNT_MAX;
+use protected_core::limits::{COUNT_MAX, TURN_MAX};
 use protected_core::lists::Class;
 use protected_core::text::{read_content, LogState, Seen, Text, TextAt};
 use protected_core::tree::{cut_tree, cut_welcome, whole_tree};
@@ -468,14 +469,14 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         contract: 1,
         kind: Kind::Group,
         chat: [5; 16],
-        period: 4_000_000_000,
+        period: TURN_MAX as u32,
         suite: protected_core::wire::SUITE_NUMBER,
         people: 3,
         roster: [6; 48],
-        previous_place: Some(u64::MAX),
+        previous_place: Some(COUNT_MAX),
     };
     let mut text = Text {
-        time: u64::MAX,
+        time: COUNT_MAX,
         reply_to: Some([1; 16]),
         running: u32::MAX,
         before: u32::MAX - 1,
@@ -485,7 +486,7 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
             message: Uid([4; 16]),
         })),
         log: Some(LogState {
-            epoch: u64::MAX,
+            epoch: TURN_MAX,
             root: Hex([3; 32]),
         }),
         files: Vec::new(),
@@ -493,11 +494,37 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
     };
     let good = [text.bytes(), roster.bytes(), binding.bytes(), change];
     // A text of the version before, which stays as it is.
-    text.seen = Seen::Place(u64::MAX);
+    text.seen = Seen::Place(COUNT_MAX);
     let good = [good.as_slice(), &[text.bytes()]].concat();
     assert!(Text::read(&good[4]).is_ok());
     assert!(Text::read(&good[0]).is_ok() && Roster::read(&good[1]).is_ok());
     assert!(Binding::read(&good[2]).is_ok());
+    // What no chat, clock or log can have.
+    for change in [
+        |t: &mut Text| t.time += 1,
+        |t: &mut Text| t.seen = Seen::Place(COUNT_MAX + 1),
+        |t: &mut Text| {
+            t.seen = Seen::Text(Some(TextAt {
+                place: COUNT_MAX + 1,
+                message: Uid([4; 16]),
+            }))
+        },
+        |t: &mut Text| t.log.as_mut().unwrap().epoch += 1,
+        |t: &mut Text| t.log.as_mut().unwrap().epoch = u64::MAX,
+    ] {
+        let mut beyond = Text::read(&good[0]).unwrap();
+        change(&mut beyond);
+        assert_eq!(Text::read(&beyond.bytes()).err(), Some(Error::Malformed));
+    }
+    for change in [
+        |b: &mut Binding| b.period += 1,
+        |b: &mut Binding| b.period = u32::MAX,
+        |b: &mut Binding| b.previous_place = Some(u64::MAX),
+    ] {
+        let mut beyond = binding.clone();
+        change(&mut beyond);
+        assert_eq!(Binding::read(&beyond.bytes()), Err(Error::Malformed));
+    }
     for bytes in &good {
         for len in 0..bytes.len() {
             assert!(Text::read(&bytes[..len]).is_err());

@@ -1,13 +1,65 @@
 use openmls_basic_credential::SignatureKeyPair;
 use protected_core::crypto::Crypto;
 use protected_core::error::Error;
-use protected_core::lists::{sign_comer, Action, Class, Entry, List};
+use protected_core::limits::{DEVICES_PER_ACCOUNT, LIST_ENTRIES, LIST_RESERVE};
+use protected_core::lists::{sign_comer, Action, Class, Entry, Head, List};
 use protected_core::names::Name;
 use protected_core::proof::DeviceProof;
 
 const ANN: [u8; 16] = [1; 16];
 const BEN: [u8; 16] = [2; 16];
 const NOW: u64 = 1_800_000_000;
+
+/// Every list of these tests is read three ways: entry after entry, whole, and from the state after the
+/// newest one, which was written down in between as a server does it. All say the same each time, also
+/// why something is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Both {
+    list: List,
+    entries: Vec<Vec<u8>>,
+}
+impl std::ops::Deref for Both {
+    type Target = List;
+    fn deref(&self) -> &List {
+        &self.list
+    }
+}
+impl Both {
+    fn begin(c: &Crypto, account: [u8; 16], entry: &[u8]) -> Result<Self, Error> {
+        let list = List::begin(c, account, entry);
+        let head = Head::begin(c, account, entry).map(|(head, _)| head.bytes(c).unwrap());
+        assert_eq!(
+            head,
+            list.as_ref().map(|l| l.bytes(c).unwrap()).map_err(|e| *e)
+        );
+        assert_eq!(List::read(c, account, &[entry]), list);
+        let entries = vec![entry.to_vec()];
+        Ok(Self {
+            list: list?,
+            entries,
+        })
+    }
+    fn next(&mut self, c: &Crypto, entry: &[u8]) -> Result<(), Error> {
+        let kept = self.list.bytes(c).unwrap();
+        let mut head = Head::read(c, &kept).unwrap();
+        let from_state = head.next(c, entry).map(|_| ());
+        let mut all = self.entries.clone();
+        all.push(entry.to_vec());
+        let whole = List::read(c, self.list.account, &all);
+        let result = self.list.next(c, entry);
+        assert_eq!(from_state, result);
+        assert_eq!(whole.as_ref().map(|_| ()).map_err(|e| *e), result);
+        assert_eq!(head.bytes(c), self.list.bytes(c));
+        if result.is_ok() {
+            assert_eq!(whole.unwrap(), self.list);
+            assert_eq!(self.list.at(self.list.number()).unwrap(), head.devices);
+            self.entries = all;
+        } else {
+            assert_eq!(head.bytes(c).unwrap(), kept);
+        }
+        result
+    }
+}
 
 struct Dev {
     id: [u8; 16],
@@ -70,7 +122,7 @@ fn a_list_grows_by_signed_entries_alone() {
         dev(&c, Class::Web),
         dev(&c, Class::Android),
     );
-    let mut list = List::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    let mut list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
     let add = with(&c, &list, Action::Add, &tablet, &phone);
     list.next(&c, &add).unwrap();
     assert_eq!((list.number(), list.devices.len()), (2, 2));
@@ -86,7 +138,7 @@ fn a_list_grows_by_signed_entries_alone() {
     let unasked = entry.sign(&c, &phone.keys, None).unwrap();
     assert_eq!(list.next(&c, &unasked), Err(Error::SignatureInvalid));
     // One of another person.
-    let ben = List::begin(&c, BEN, &first(&c, BEN, &other)).unwrap();
+    let ben = Both::begin(&c, BEN, &first(&c, BEN, &other)).unwrap();
     let bens = with(&c, &ben, Action::Add, &tablet, &other);
     assert_eq!(list.next(&c, &bens), Err(Error::ListInvalid));
     // The same once more.
@@ -109,8 +161,8 @@ fn a_list_of_another_account_or_a_second_first_is_refused() {
     let c = Crypto::default();
     let phone = dev(&c, Class::Ios);
     let entry = first(&c, ANN, &phone);
-    assert_eq!(List::begin(&c, BEN, &entry), Err(Error::ListInvalid));
-    let mut list = List::begin(&c, ANN, &entry).unwrap();
+    assert_eq!(Both::begin(&c, BEN, &entry), Err(Error::ListInvalid));
+    let mut list = Both::begin(&c, ANN, &entry).unwrap();
     assert_eq!(
         list.next(&c, &first(&c, ANN, &dev(&c, Class::Ios))),
         Err(Error::ListInvalid)
@@ -121,7 +173,7 @@ fn a_list_of_another_account_or_a_second_first_is_refused() {
 fn five_devices_and_one_recovery_key_that_only_brings_back() {
     let c = Crypto::default();
     let phone = dev(&c, Class::Ios);
-    let mut list = List::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    let mut list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
     let key = dev(&c, Class::Recovery);
     list.next(&c, &with(&c, &list, Action::RecoveryAdd, &key, &phone))
         .unwrap();
@@ -156,7 +208,7 @@ fn five_devices_and_one_recovery_key_that_only_brings_back() {
 }
 
 /// The one device that comes back takes the place of one other, in one entry.
-fn comes_back_into_a_full_list(c: &Crypto, list: &mut List, phone: &Dev, key: &Dev) {
+fn comes_back_into_a_full_list(c: &Crypto, list: &mut Both, phone: &Dev, key: &Dev) {
     let comer = dev(c, Class::Ios);
     let entry = |list: &List, gone: Option<[u8; 16]>, action: Action, by: &Dev| {
         let mut entry = after(list, action, &comer, by);
@@ -164,7 +216,7 @@ fn comes_back_into_a_full_list(c: &Crypto, list: &mut List, phone: &Dev, key: &D
         entry.sign(c, &by.keys, Some(&comer.keys)).unwrap()
     };
     let replace = Action::RecoveryReplace;
-    let refused = |list: &List, entry: &[u8]| list.clone().next(c, entry).unwrap_err();
+    let refused = |list: &Both, entry: &[u8]| list.clone().next(c, entry).unwrap_err();
     for gone in [key.id, [9; 16], comer.id] {
         let entry = entry(list, Some(gone), replace, key);
         assert_eq!(refused(list, &entry), Error::ListInvalid);
@@ -219,7 +271,7 @@ fn comes_back_into_a_full_list(c: &Crypto, list: &mut List, phone: &Dev, key: &D
 fn a_device_takes_new_keys_for_itself_alone() {
     let c = Crypto::default();
     let (phone, tablet) = (dev(&c, Class::Ios), dev(&c, Class::Web));
-    let mut list = List::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    let mut list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
     list.next(&c, &with(&c, &list, Action::Add, &tablet, &phone))
         .unwrap();
     let fresh = dev(&c, Class::Ios);
@@ -255,7 +307,7 @@ fn a_proof_holds_for_one_value_account_device_and_session() {
 fn a_changed_byte_anywhere_and_random_bytes_are_refused() {
     let c = Crypto::default();
     let (phone, tablet) = (dev(&c, Class::Ios), dev(&c, Class::Web));
-    let list = List::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    let list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
     let good = with(&c, &list, Action::Add, &tablet, &phone);
     sign_comer(&c, &tablet.keys, ANN, tablet.id, Class::Web, None).unwrap();
     for at in (0..good.len()).step_by(37).chain(0..60) {
@@ -271,6 +323,121 @@ fn a_changed_byte_anywhere_and_random_bytes_are_refused() {
         for part in noise.chunks_mut(32) {
             part.copy_from_slice(&c.random::<32>().unwrap()[..part.len()]);
         }
-        assert!(List::begin(&c, ANN, &noise).is_err());
+        assert!(Both::begin(&c, ANN, &noise).is_err());
     }
+}
+
+#[test]
+fn a_list_ends_with_places_for_whoever_is_robbed_or_comes_back() {
+    let c = Crypto::default();
+    let phone = dev(&c, Class::Ios);
+    let entry = first(&c, ANN, &phone);
+    let mut list = List::begin(&c, ANN, &entry).unwrap();
+    let mut entries = vec![entry];
+    let mut grow = |list: &mut List, action, d: &Dev, by: &Dev| {
+        let entry = with(&c, list, action, d, by);
+        let mut head = Head::read(&c, &list.bytes(&c).unwrap()).unwrap();
+        let result = list.next(&c, &entry);
+        assert_eq!(head.next(&c, &entry).map(|_| ()), result);
+        assert_eq!(head.bytes(&c), list.bytes(&c));
+        if result.is_ok() {
+            entries.push(entry);
+        }
+        result
+    };
+    // Full of devices, one of them a thief's, and with a recovery key.
+    let key = dev(&c, Class::Recovery);
+    grow(&mut list, Action::RecoveryAdd, &key, &phone).unwrap();
+    let thief = dev(&c, Class::Web);
+    grow(&mut list, Action::Add, &thief, &phone).unwrap();
+    let ordinary = LIST_ENTRIES - LIST_RESERVE;
+    while (list.number() as usize) < ordinary {
+        let guest = dev(&c, Class::Web);
+        grow(&mut list, Action::Add, &guest, &phone).unwrap();
+        if (list.number() as usize) < ordinary {
+            grow(&mut list, Action::Remove, &guest, &phone).unwrap();
+        }
+    }
+    let largest = list.bytes(&c).unwrap().len();
+    println!("the state after {ordinary} entries: {largest} bytes");
+    // Nobody new comes in, not even in the place of an old one, and nobody can use up the rest.
+    for (action, class) in [
+        (Action::Add, Class::Web),
+        (Action::Replace, Class::Ios),
+        (Action::RecoveryAdd, Class::Recovery),
+    ] {
+        let refused = grow(&mut list, action, &dev(&c, class), &phone);
+        assert_eq!(refused, Err(Error::ListFull));
+    }
+    // The thief goes, and the recovery key brings somebody back, as often as there is a place.
+    grow(&mut list, Action::Remove, &thief, &phone).unwrap();
+    let mut turn = 0;
+    while (list.number() as usize) < LIST_ENTRIES {
+        let back = dev(&c, Class::Android);
+        grow(&mut list, Action::Add, &back, &key).unwrap();
+        if (list.number() as usize) < LIST_ENTRIES {
+            grow(&mut list, Action::Remove, &back, &phone).unwrap();
+        }
+        turn += 1;
+    }
+    assert!(turn >= LIST_RESERVE / 2 - 1);
+    let last = grow(&mut list, Action::RecoveryRemove, &key, &key);
+    assert_eq!(last, Err(Error::ListFull));
+    assert_eq!(List::read(&c, ANN, &entries).unwrap(), list);
+    println!(
+        "and after all of them: {} bytes",
+        list.bytes(&c).unwrap().len()
+    );
+
+    // One more, whatever it says, ends the reading before a signature is looked at.
+    entries.push(vec![0; 10]);
+    let before = std::time::Instant::now();
+    assert_eq!(List::read(&c, ANN, &entries), Err(Error::ListFull));
+    assert!(before.elapsed().as_millis() < 5);
+    // Whoever starts anew has a list of one entry again.
+    List::begin(&c, ANN, &first(&c, ANN, &dev(&c, Class::Ios))).unwrap();
+}
+
+#[test]
+fn the_state_after_an_entry_is_read_exactly_or_counts_as_old() {
+    let c = Crypto::default();
+    let phone = dev(&c, Class::Ios);
+    let mut list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    for _ in 1..DEVICES_PER_ACCOUNT {
+        let entry = with(&c, &list, Action::Add, &dev(&c, Class::Web), &phone);
+        list.next(&c, &entry).unwrap();
+    }
+    let good = list.bytes(&c).unwrap();
+    let again = Head::read(&c, &good).unwrap();
+    assert_eq!(again.bytes(&c).unwrap(), good);
+    for len in 0..good.len() {
+        assert_eq!(Head::read(&c, &good[..len]), Err(Error::StateOld));
+    }
+    // Damage is found by the hash at the end.
+    for at in 0..good.len() {
+        let mut other = good.clone();
+        other[at] ^= 0x80;
+        assert_eq!(Head::read(&c, &other), Err(Error::StateOld), "byte {at}");
+    }
+    // With a hash that fits: another format, version, suite or version of the state is old, and
+    // whatever else stands there is read exactly or not at all.
+    let next = with(&c, &list, Action::Add, &dev(&c, Class::Web), &phone);
+    let body = good.len() - 48;
+    for at in (0..8).chain((8..body).step_by(3)) {
+        let mut other = good[..body].to_vec();
+        other[at] ^= 0x80;
+        other.extend(c.hash(&other).unwrap());
+        match Head::read(&c, &other) {
+            Ok(mut head) => {
+                assert!(at >= 8, "byte {at}");
+                assert_eq!(head.bytes(&c).unwrap(), other);
+                let _ = head.next(&c, &next);
+            }
+            Err(error) => assert_eq!(error, Error::StateOld),
+        }
+    }
+    let mut more = good.clone();
+    more.push(0);
+    assert_eq!(Head::read(&c, &more), Err(Error::StateOld));
+    assert_eq!(Head::read(&c, &vec![0; 100_000]), Err(Error::StateOld));
 }
