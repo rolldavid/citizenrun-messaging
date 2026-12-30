@@ -3275,6 +3275,9 @@ export class Engine {
       await work();
       this.#failures = 0;
       this.#setState(this.#devices.isOut ? 'device' : 'ready');
+      // What failed for one chat or one person alone is come back to, also when no round is on.
+      const pause = this.rests.nextAfter(this.#host.now());
+      if (pause !== null) this.#roundIn(pause);
     } catch (error) {
       if (error instanceof PostError) {
         const isDevice = error.code === 'state_old' || error.code === 'device_gone';

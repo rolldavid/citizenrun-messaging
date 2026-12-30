@@ -165,6 +165,9 @@ const textOf = (text: OutgoingText): TextBody => ({
 /** The way over the routes of `ProtectedRoutes`. */
 export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post {
   let silences = 0;
+  let heardAt: UnixSeconds | null = null;
+  const isConnected = (): boolean =>
+    heardAt !== null && Math.abs(given.now() - heardAt) <= CLIENT_PACE.connectedForSeconds;
   const within = <T>(seconds: number, work: Promise<T>, isOfOne = false): Promise<T> =>
     new Promise((resolve, reject) => {
       const cancel = given.later(seconds, () => {
@@ -173,7 +176,9 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
         reject(isAll ? new PostError('no_answer') : new ServerFault());
       });
       const isHeard = (error: unknown): void => {
-        if (error === null || error instanceof ServerRefusal) silences = 0;
+        if (error !== null && !(error instanceof ServerRefusal)) return;
+        silences = 0;
+        heardAt = given.now();
       };
       work
         .then(
@@ -183,7 +188,9 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
           },
           (error: unknown) => {
             isHeard(error);
-            reject(error instanceof Error ? error : new Error('no answer'));
+            const isKnown = error instanceof ServerRefusal || error instanceof AnswerTooLarge;
+            if (isOfOne && !isKnown && isConnected()) reject(new ServerFault());
+            else reject(error instanceof Error ? error : new Error('no answer'));
           },
         )
         .finally(cancel);

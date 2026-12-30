@@ -83,6 +83,11 @@ export const CLIENT_PACE = {
    */
   silencesInARow: 3,
   /**
+   * The same when a connection ends in the middle of a request: with an answer to any other one within these
+   * seconds it is there, and this is about the chat that was asked for.
+   */
+  connectedForSeconds: 10,
+  /**
    * What an answer may weigh, as it travels. Whatever is larger is read no further, and is a fault of the
    * server about that one request.
    */

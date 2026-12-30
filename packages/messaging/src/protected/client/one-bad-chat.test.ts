@@ -39,6 +39,10 @@ const fail = (): never => {
 const refuse = (): never => {
   throw new ServerRefusal(404, 'not_found');
 };
+/** The connection ends, each time this is asked. */
+const drop = (): never => {
+  throw new Error('no connection');
+};
 const texts =
   (say: () => unknown): Way =>
   (route, answer, { chat }) =>
@@ -106,6 +110,10 @@ const WAYS: Record<string, Way> = {
   'a list of devices that fails': devices(fail),
   'a list of devices that is refused': devices(refuse),
   'people who fail': about('people', fail),
+  'people at whom the connection ends': about('people', drop),
+  'texts at which the connection ends': texts(drop),
+  'a list of devices at which the connection ends': devices(drop),
+  'an invitation at which the connection ends': about('invitation', drop),
   'people who are refused': about('people', refuse),
   'people who are none': about('people', () => ({ people: 7 })),
   'an invitation that fails': about('invitation', fail),
@@ -276,7 +284,12 @@ describe('a list of chats with a row that names no chat', () => {
 });
 
 describe('what the person sees of a chat that cannot be opened', () => {
-  const BROKEN = ['people who fail', 'people who are none', 'people who are refused'];
+  const BROKEN = [
+    'people who fail',
+    'people who are none',
+    'people who are refused',
+    'people at whom the connection ends',
+  ];
 
   async function stranger(name: string) {
     const ann = await world.device('ann');

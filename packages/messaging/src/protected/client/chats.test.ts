@@ -282,21 +282,43 @@ describe('Block and Report', () => {
     expect(world.office.blocks.size).toBe(0);
   });
 
-  it('a report that fails holds up no block, and is sent again quietly, once', async () => {
+  it.each(['unanswered', new ServerRefusal(500, 'internal')] as const)(
+    'a report that fails holds up no block, and is sent again quietly, once: %s',
+    async (how) => {
+      const { ann, ben, bens } = await pair();
+      const id = world.newId();
+      world.office.fault = (route) => (route.endsWith('-reports') ? how : null);
+      await bens.report({ id, person: ann.account });
+      await settled();
+      expect(world.office.blocks.size).toBe(1);
+      expect(await bens.list(null)).toEqual([]);
+      world.office.fault = () => null;
+      await world.pass(600);
+      expect([...world.office.reports]).toEqual([[id, ann.account]]);
+      world.office.asked();
+      await ben.restart();
+      await world.pass(600);
+      expect(world.office.asked().filter((route) => route.endsWith('-reports'))).toEqual([]);
+    },
+  );
+
+  it('a block that fails is told again by itself, though nothing else happens', async () => {
+    const answer = { fails: false };
+    const host = world.office.host.bind(world.office);
+    world.office.host = (session) => {
+      const own = host(session);
+      const no = () => Promise.reject(new ServerRefusal(500, 'internal'));
+      return { ...own, block: (...input) => (answer.fails ? no() : own.block(...input)) };
+    };
     const { ann, ben, bens } = await pair();
-    const id = world.newId();
-    world.office.fault = (route) => (route.endsWith('-reports') ? 'unanswered' : null);
-    await bens.report({ id, person: ann.account });
+    world.office.hasFrames = false;
+    answer.fails = true;
+    await bens.block({ person: ann.account, isBlocked: true });
     await settled();
-    expect(world.office.blocks.size).toBe(1);
-    expect(await bens.list(null)).toEqual([]);
-    world.office.fault = () => null;
+    expect(world.office.blocks.size).toBe(0);
+    answer.fails = false;
     await world.pass(600);
-    expect([...world.office.reports]).toEqual([[id, ann.account]]);
-    world.office.asked();
-    await ben.restart();
-    await world.pass(600);
-    expect(world.office.asked().filter((route) => route.endsWith('-reports'))).toEqual([]);
+    expect([...world.office.blocks]).toEqual([`${ben.account} ${ann.account}`]);
   });
 
   it('takes over what the application knows of blocks, but for the last word of this device', async () => {
