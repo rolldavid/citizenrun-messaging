@@ -233,11 +233,12 @@ export class Engine {
     | 'listEntries'
     | 'isClockWrong'
     | 'isListForged'
+    | 'listChangedAt'
   > {
     const { state, hasOthers, hasReader, hasPasskey, hasCodeFailed } = this.#devices;
-    const { listEntries, isClockWrong, isListForged } = this.#devices;
+    const { listEntries, isClockWrong, isListForged, listChangedAt } = this.#devices;
     const link = { state, hasOthers, hasReader, hasPasskey, hasCodeFailed };
-    return { ...link, listEntries, isClockWrong, isListForged };
+    return { ...link, listEntries, isClockWrong, isListForged, listChangedAt };
   }
   now(): UnixSeconds {
     return this.#host.now();
@@ -369,6 +370,8 @@ export class Engine {
   async #oneRound(): Promise<void> {
     if (!(await this.#devices.ready())) {
       this.#askForAnswer();
+      // What a server says once is not the last word: it may name the own list again.
+      if (this.#devices.state === 'replaced') this.#roundIn(CLIENT_PACE.ownListAgainSeconds);
       return;
     }
     const { account } = this.#core.device;
@@ -1959,7 +1962,7 @@ export class Engine {
   /** Nothing is added to a list of which there are two versions. */
   async #mayAddDevice(): Promise<void> {
     await this.#mustBeActive();
-    if (this.#devices.isListForged) throw new ProtectedError('list_fraud');
+    if (this.#devices.isListForged) throw new ProtectedError('own_list_fraud');
   }
 
   /** What this person's devices are, and when each was there. The latter only with a connection. */
@@ -2896,6 +2899,8 @@ export class Engine {
           this.#retryLater(null);
         }
         if (!isDevice) this.#retryLater(error.afterSeconds);
+        // Nor is that the last word of a server.
+        else this.#roundIn(CLIENT_PACE.ownListAgainSeconds);
       } else if (error instanceof StoreError) {
         this.#setState('full');
         this.#retryLater(null);
@@ -2921,8 +2926,8 @@ export class Engine {
   }
   #setState(state: EngineState): void {
     // What this device is told of itself is news as well.
-    const { isClockWrong, isListForged } = this.#devices;
-    const told = `${String(isClockWrong)}/${String(isListForged)}`;
+    const { isClockWrong, isListForged, listChangedAt } = this.#devices;
+    const told = [isClockWrong, isListForged, listChangedAt].join('/');
     if (state === this.#state && told === this.#told) return;
     this.#state = state;
     this.#told = told;

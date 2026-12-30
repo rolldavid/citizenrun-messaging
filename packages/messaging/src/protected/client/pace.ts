@@ -82,6 +82,8 @@ export const CLIENT_PACE = {
   largeAnswerBytes: 36 * 1024 * 1024,
   /** The same for a part of a large group, which may weigh much. */
   downloadWithinSeconds: 180,
+  /** While the server names another list than the one this device is on, it is asked again so often. */
+  ownListAgainSeconds: 1_800,
   /** While a code is shown, the server is asked again so often whether it was answered. */
   linkAskSeconds: 5,
   /** So long the server waits to hear what this device has. Several chats go together. */

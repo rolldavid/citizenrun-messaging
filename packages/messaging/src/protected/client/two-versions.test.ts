@@ -100,10 +100,10 @@ describe('a list of the own devices in two versions', () => {
     const web = await world.device('ann', 'New browser');
     const { text } = await chatsOf(web.engine).showCode(null);
     await expect(chatsOf(ann.engine).readCode({ text })).rejects.toMatchObject({
-      code: 'list_fraud',
+      code: 'own_list_fraud',
     });
     await expect(chatsOf(ann.engine).connect({ request: world.newId() })).rejects.toMatchObject({
-      code: 'list_fraud',
+      code: 'own_list_fraud',
     });
   });
 

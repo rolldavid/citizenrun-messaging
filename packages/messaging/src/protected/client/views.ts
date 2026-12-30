@@ -46,6 +46,12 @@ export type ThisDevice = {
    * this device as well: every other one is disconnected, and people see that the devices have changed.
    */
   isListForged: boolean;
+  /**
+   * When the server named other devices for this account, all under other keys, or took that back. In the
+   * state `active` it says: "For a time other devices were named for your account." Other people saw a
+   * change of keys as well. A fresh start of this device does not set it. Null: it never happened.
+   */
+  listChangedAt: UnixSeconds | null;
   /** Somebody answered the code of this device, and it did not fit: nothing was connected. */
   hasCodeFailed: boolean;
   /** How the last round with the server ended. */

@@ -44,6 +44,7 @@ async function outOf(kept: Kept, move: Move, row: ChatRow): Promise<void> {
   }
 }
 
+const LISTED: readonly DeviceState[] = ['active', 'waiting'];
 const OUT: readonly DeviceState[] = ['removed', 'replaced', 'state_old'];
 
 /** Makes this device one of its account's, and keeps it able to be written to. */
@@ -70,6 +71,8 @@ export class DeviceSetup {
   hasCodeFailed = false;
   /** The core has seen two versions of the own list, both signed. It keeps that until a fresh start. */
   isListForged = false;
+  /** When the server put another list in the place of the own one, or that one back. */
+  listChangedAt: UnixSeconds | null = null;
   get isClockWrong(): boolean {
     return this.#kept.isClockWrong;
   }
@@ -133,7 +136,7 @@ export class DeviceSetup {
       this.hasOthers = !isFirst;
       if (!isFirst) return false;
       this.state = 'active';
-    } else if (begun.state !== 'active' && begun.state !== 'waiting') {
+    } else if (!LISTED.includes(begun.state) && begun.state !== 'replaced') {
       return false;
     } else if (!(await this.#learnOwn(entries, proof))) {
       return false;
@@ -157,8 +160,9 @@ export class DeviceSetup {
 
   async #lookForForgery(): Promise<void> {
     const { account } = this.#core.device;
-    const { state } = await this.#core.lists.contact(account, this.#now());
-    this.isListForged = state === 'fraud';
+    const own = await this.#core.lists.contact(account, this.#now());
+    this.isListForged = own.state === 'fraud';
+    this.listChangedAt = own.identityChangedAt;
   }
 
   /** Notes whether an entry counts as one from days ahead. */
@@ -192,7 +196,6 @@ export class DeviceSetup {
   /** What the other devices of this person did to the list. False: this one is on it no more. */
   async #learnOwn(entries: readonly Uint8Array[], proof: LogProof | null): Promise<boolean> {
     const { account, device: self } = this.#core.device;
-    const before = await this.#core.lists.own(this.#now());
     await this.#ofNow(account, () =>
       this.#kept.move(async (move) => {
         const input = { account, entries, proof, handle: null, now: this.#now() };
@@ -200,11 +203,15 @@ export class DeviceSetup {
       }),
     );
     await this.#lookForForgery();
+    // Only the core knows whether another list stands in the place of the one this device is on. It says
+    // `active` again when the server names that one again.
+    const { state } = await this.#kept.move(async (move) =>
+      move.took(await this.#core.begin(this.#now())),
+    );
     const own = await this.#core.lists.own(this.#now());
-    if (own?.identity !== before?.identity) this.state = 'replaced';
-    else if (own?.devices.some(({ device }) => device === self) !== true) this.state = 'removed';
-    else return true;
-    return false;
+    const isListed = own?.devices.some(({ device }) => device === self) === true;
+    this.state = LISTED.includes(state) && !isListed ? 'removed' : state;
+    return LISTED.includes(this.state);
   }
 
   /**
