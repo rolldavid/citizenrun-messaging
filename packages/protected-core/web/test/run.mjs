@@ -14,12 +14,10 @@ import { fileURLToPath, URL } from 'node:url';
 
 const packages = fileURLToPath(new URL('../../../', import.meta.url));
 const TYPES = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.ts': 'text/javascript' };
-const RULES = [
-  "default-src 'none'",
-  "script-src 'self' 'wasm-unsafe-eval'",
-  "worker-src 'self'",
-  "connect-src 'self'",
-].join('; ');
+// A worker goes by the rules its own file comes with: only there WebAssembly has to be allowed, and the
+// page keeps the stricter ones.
+const PAGE_RULES = "default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'";
+const WORKER_RULES = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'";
 const PAGE =
   '<!doctype html><script type="module" src="/protected-core/web/test/page.mjs"></script>';
 
@@ -42,7 +40,8 @@ const server = createServer((request, response) => {
   };
   answer().then(
     ([type, body]) => {
-      response.writeHead(200, { 'content-type': type, 'content-security-policy': RULES });
+      const rules = request.url?.includes('/web/dist/') ? WORKER_RULES : PAGE_RULES;
+      response.writeHead(200, { 'content-type': type, 'content-security-policy': rules });
       response.end(body);
     },
     () => response.writeHead(404).end(),

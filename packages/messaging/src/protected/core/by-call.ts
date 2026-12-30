@@ -2,7 +2,6 @@ import { fromBase64Url, toBase64Url } from '../client/bytes.ts';
 import { PROTECTED_ERRORS, ProtectedError } from '../types.ts';
 import type {
   Envelope,
-  LinkApproval,
   Moved,
   OpenCore,
   Opened,
@@ -93,10 +92,11 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         own: (now) => value('lists.own', { now }),
       },
       link: {
-        show: notYet,
-        read: notYet,
-        approve: () => notYet<LinkApproval>(),
-        finish: notYet,
+        show: (now) => ask('link.show', { now }),
+        read: (text, offer, now) => value('link.read', { text, offer, now }),
+        approve: (request, now) => ask('link.approve', { request, now }),
+        finish: ({ entries, answer, join }, now) =>
+          ask('link.finish', { entries, answer, join: { ...join, now } }),
       },
       packages: {
         make: (count, withLastResort, now) => ask('packages.make', { count, withLastResort, now }),
@@ -122,7 +122,11 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         askAgain: (chat, now) => ask('chats.askAgain', { chat, now }),
         forget: (chat) => ask('chats.forget', { chat }),
       },
-      numbers: { make: notYet, scan: notYet, confirm: notYet },
+      numbers: {
+        make: (of, now) => value('numbers.make', { account: of, now }),
+        scan: (of, code, now) => ask('numbers.scan', { account: of, code, now }),
+        confirm: (of, now) => ask('numbers.confirm', { account: of, now }),
+      },
       files: { seal: notYet, open: notYet },
       recovery: {
         state: notYet,

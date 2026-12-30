@@ -6,4 +6,4 @@ import { realKit } from '../../server/protected/testing/real-core.ts';
 
 useKit(realKit);
 await import('../client/engine.test.ts');
-// Those of `chats.test.ts` follow when the core can compare safety numbers.
+await import('../client/chats.test.ts');

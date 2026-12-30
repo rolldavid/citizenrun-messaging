@@ -211,7 +211,7 @@ type StoredContact = {
   identity: string | null;
   changedAt: number | null;
   firstSeen: number;
-  compared: { at: number; identity: string } | null;
+  compared: { at: number; identity: string; own: string } | null;
   fraud: boolean;
 };
 type StoredDevice = {
@@ -460,7 +460,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           ? null
           : {
               at: contact.compared.at,
-              stillTrue: !contact.fraud && contact.compared.identity === contact.identity,
+              stillTrue:
+                !contact.fraud &&
+                contact.compared.identity === contact.identity &&
+                contact.compared.own === own.entries.at(-1)?.identity,
             },
     };
   };
@@ -991,7 +994,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const contact = contacts.get(of) ?? refuse('unknown_chat');
     const list = listFor(of, now) ?? refuse('unknown_chat');
     if (matches) {
-      contact.compared = { at: now, identity: list.identity };
+      const { identity } = own.entries.at(-1) ?? refuse('device_not_active');
+      contact.compared = { at: now, identity: list.identity, own: identity };
     }
     return { writes: [contactRecord(of)], matches, contact: viewContact(of, now) };
   };

@@ -106,7 +106,7 @@ pub struct Chat {
     saved: Saved,
     group: Option<MlsGroup>,
     meta: Meta,
-    binding: Binding,
+    pub(crate) binding: Binding,
     roster: Roster,
 }
 

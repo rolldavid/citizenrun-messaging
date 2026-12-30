@@ -9,7 +9,7 @@ use crate::wire::{Format, Hash, Id, Reader, Writer};
 use openmls_basic_credential::SignatureKeyPair;
 
 const SIGNER: &str = "ListEntry";
-const COMER: &str = "ListEntry new device";
+pub const COMER: &str = "ListEntry new device";
 
 macro_rules! coded {
     ($name:ident { $($variant:ident = $code:literal,)* }) => {

@@ -1,7 +1,6 @@
 // Two people, each with a core in a worker of its own, write to each other through a list that knows
 // only bytes. Then one device is closed and opened again from what it stored.
-import { openBy } from '/messaging/src/protected/core/by-call.ts';
-import { connect, startWorker } from '/protected-core/web/dist/index.mjs';
+import { connect, openBy, startWorker } from '/messaging/src/protected/core/index.ts';
 
 const { crypto, fetch, indexedDB, performance, TextDecoder } = globalThis;
 const now = Math.floor(Date.now() / 1_000);
@@ -23,7 +22,7 @@ const codeOf = (work) =>
     () => 'none',
     (error) => error.code,
   );
-const openCore = openBy(() => connect(startWorker()));
+const openCore = openBy(() => connect(startWorker('/protected-core/web/dist/worker.mjs')));
 
 class Phone {
   account = crypto.randomUUID();
@@ -145,6 +144,14 @@ async function story() {
     'Ben reads on after a new start',
     (await ben.read(third, 4)).content?.body === 'Still there?',
   );
+
+  const [anns, bens] = [
+    await timed('number', () => ann.core.numbers.make(ben.account, now)),
+    await ben.core.numbers.make(ann.account, now),
+  ];
+  check('both see the same number', anns.digits.join() === bens.digits.join());
+  const scanned = await ben.keep(ben.core.numbers.scan(ann.account, anns.code, now));
+  check('a scanned code matches', scanned.matches && scanned.contact.compared.stillTrue);
 
   const altered = { ...(await ann.write('altered')) };
   altered.envelope = altered.envelope.with(-1, altered.envelope.at(-1) ^ 1);
