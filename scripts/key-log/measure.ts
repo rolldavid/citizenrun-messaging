@@ -12,6 +12,7 @@ import {
 } from '../../packages/key-log/src/server/testing/world.ts';
 import type { Shelf } from '../../packages/key-log/src/server/testing/world.ts';
 import type { LogStore } from '../../packages/key-log/src/server/journal.ts';
+import type { LogState } from '../../packages/key-log/src/server/names.ts';
 import { runLog } from '../../packages/key-log/src/server/writer.ts';
 
 // Times and sizes of a log with many names, against the server of MESSAGING_TEST_SERVER:
@@ -75,6 +76,8 @@ try {
         taken += logged.length;
         return Promise.resolve();
       },
+      seen: () => at.app.seen(),
+      saw: (state: LogState) => at.app.saw(state),
     },
   };
   delay.enable();

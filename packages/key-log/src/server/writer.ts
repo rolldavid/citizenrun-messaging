@@ -5,9 +5,10 @@ import { bytes, reading, whole, writing } from './database.ts';
 import { LogError } from './error.ts';
 import type { JournalPage, LogStore } from './journal.ts';
 import { epochOfKey, journalKey, openPage, sealPage } from './journal.ts';
-import type { NameSecret, StateSigner } from './keys.ts';
+import { isSigned } from './keys.ts';
+import type { NameSecret, SignedState, StateKey, StateSigner } from './keys.ts';
 import { certain, KeyLogModule } from './module.ts';
-import type { LogName, LogValue } from './names.ts';
+import type { LogName, LogState, LogValue } from './names.ts';
 import { nameBytes, readName, readValue, released, valueBytes } from './names.ts';
 import { answers } from './rows.ts';
 
@@ -49,12 +50,21 @@ export type LogSource = {
     logged: readonly string[],
     refused: readonly { mark: string; why: Refusal }[],
   ): Promise<void>;
+  /**
+   * The newest state that anybody may have been shown, kept beside the lists and not beside the log: so a
+   * log whose database and pages went back together is noticed, and makes no second state under a number.
+   */
+  seen(): Promise<LogState | null>;
+  /** Called before an epoch can be seen. It may take a newer one alone, so that it never goes back. */
+  saw(state: LogState): Promise<void>;
 };
 
 export type LogWriter = {
   pool: LogPool;
   names: NameSecret;
   signer: StateSigner;
+  /** Public keys that signed before this one. A state or a page that no known key signed is a `split`. */
+  olderSigners?: readonly StateKey[];
   store: LogStore;
   source: LogSource;
   /** Seconds since 1970. */
@@ -115,13 +125,14 @@ export const publicKeyOf = (names: NameSecret): Promise<Uint8Array> =>
 
 /** Makes the empty log. On a database that has one it does nothing but check the secret. */
 export async function beginLog(
-  writer: Pick<LogWriter, 'pool' | 'names' | 'signer' | 'store' | 'now'>,
+  writer: Pick<LogWriter, 'pool' | 'names' | 'signer' | 'store' | 'source' | 'now'>,
 ): Promise<void> {
   const module = new KeyLogModule();
-  const { pool, names, signer, store, now } = writer;
+  const { pool, names, signer, store, source, now } = writer;
   const vrf = await publicName(names, module);
   // Looked at first: a new log beside the journal of an older one would be a second truth.
   const newest = await store.first();
+  const seen = await source.seen();
   await writing(pool, async (query) => {
     await query('LOCK TABLE log_head IN EXCLUSIVE MODE');
     const [head] = await query('SELECT vrf FROM log_head');
@@ -134,6 +145,10 @@ export async function beginLog(
     if (newest !== null) {
       const epoch = epochOfKey(newest);
       openPage(names, vrf, epoch, (await store.get(newest)) ?? Buffer.alloc(0));
+    }
+    // Without its pages it cannot be made again, and a new one under its keys would be a second truth.
+    if (newest === null && seen !== null && seen.epoch > 0) {
+      throw new LogError('no_log');
     }
     await query('INSERT INTO log_head (vrf, epoch, nodes) VALUES ($1, 0, 1)', [vrf]);
     const answer = answers(query, names);
@@ -168,7 +183,7 @@ async function publish(
   entries: readonly { name: Buffer; value: Buffer }[],
   again: JournalPage | null,
 ): Promise<Made | null> {
-  const { names, signer, store, now } = writer;
+  const { names, signer, store, source, now } = writer;
   const [last] = await query('SELECT root, signed_at FROM log_epochs WHERE epoch = $1', [
     head.epoch,
   ]);
@@ -229,8 +244,67 @@ async function publish(
     if (put === 'exists') {
       throw new Overtaken();
     }
+    await source.saw(state);
   }
   return { epoch, page };
+}
+
+/** Whether this log's own key, or one before it, signed this state. */
+function isOurs(
+  { signer, olderSigners = [] }: LogWriter,
+  { vrf }: Head,
+  one: { epoch: number; root: string; time: number; signer: Buffer; signature: Uint8Array },
+): boolean {
+  const signed: SignedState = {
+    state: { epoch: one.epoch, root: one.root },
+    ...{ time: one.time, signer: one.signer.toString('hex'), signature: one.signature },
+  };
+  return isSigned(signed, vrf, [signer.publicKey, ...olderSigners]);
+}
+
+/**
+ * The newest state of the database, which everything goes on from. Whoever may write there and has no key
+ * that signs could put another in its place: that one is neither gone on from nor signed again.
+ */
+async function newestState(
+  query: Query,
+  writer: LogWriter,
+  head: Head,
+): Promise<{ state: LogState; time: number }> {
+  const [row] = await query(
+    'SELECT root, signed_at, signer, signature FROM log_epochs WHERE epoch = $1',
+    [head.epoch],
+  );
+  const one = {
+    ...{ epoch: head.epoch, root: bytes(row, 'root').toString('hex') },
+    ...{ time: whole(row, 'signed_at'), signer: bytes(row, 'signer') },
+    signature: bytes(row, 'signature'),
+  };
+  if (!isOurs(writer, head, one)) {
+    throw new Stopped('split');
+  }
+  return { state: { epoch: one.epoch, root: one.root }, time: one.time };
+}
+
+/** Compares a database that has all its pages with what the application says was shown. */
+async function compareSeen(
+  query: Query,
+  source: LogSource,
+  { state }: { state: LogState },
+): Promise<void> {
+  const seen = await source.seen();
+  if (seen !== null && seen.epoch > state.epoch) {
+    throw new Stopped('journal_gap');
+  }
+  if (seen !== null) {
+    const [row] = await query('SELECT root FROM log_epochs WHERE epoch = $1', [seen.epoch]);
+    if (bytes(row, 'root').toString('hex') !== seen.root) {
+      throw new Stopped('split');
+    }
+  }
+  if (seen === null || seen.epoch < state.epoch) {
+    await source.saw(state);
+  }
 }
 
 /**
@@ -250,6 +324,9 @@ async function settle(query: Query, writer: LogWriter, head: Head): Promise<bool
       throw new Stopped('journal_gap');
     }
     const page = openPage(names, head.vrf, next, sealed);
+    if (!isOurs(writer, head, { ...page, root: page.root.toString('hex') })) {
+      throw new Stopped('split');
+    }
     if ((await publish(query, writer, head, page.entries, page)) === null) {
       throw new Stopped('split');
     }
@@ -383,7 +460,11 @@ async function step(writer: LogWriter, module: KeyLogModule): Promise<StepDone> 
     if (head.stopped === 'split') {
       return { did: 'stopped', why: head.stopped };
     }
+    const newest = await newestState(query, writer, head);
     const isCaughtUp = !(await settle(query, writer, head));
+    if (isCaughtUp) {
+      await compareSeen(query, source, newest);
+    }
     if (head.stopped !== null) {
       // The page that was missing is there again.
       await query('UPDATE log_head SET stopped = NULL, stopped_at = NULL');
@@ -400,14 +481,11 @@ async function step(writer: LogWriter, module: KeyLogModule): Promise<StepDone> 
           : await publish(query, writer, head, chosen.entries, null);
       return { did: 'took', made: made !== null, entries: chosen.entries.length, chosen };
     }
-    const [last] = await query('SELECT root, signed_at FROM log_epochs WHERE epoch = $1', [
-      head.epoch,
-    ]);
     const time = now();
-    if (time - whole(last, 'signed_at') < LOG_LIMITS.signAgainSeconds) {
+    const { state, time: signedAt } = newest;
+    if (time - signedAt < LOG_LIMITS.signAgainSeconds) {
       return { did: 'nothing' };
     }
-    const state = { epoch: head.epoch, root: bytes(last, 'root').toString('hex') };
     await query(
       'UPDATE log_epochs SET signed_at = $2, signer = $3, signature = $4 WHERE epoch = $1',
       [head.epoch, time, signer.name, signer.sign(head.vrf, state, time)],

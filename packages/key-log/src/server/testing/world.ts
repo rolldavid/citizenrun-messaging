@@ -106,6 +106,8 @@ export class Application implements LogSource {
   readonly #values = new Map<string, { name: LogName; value: LogValue | null }>();
   #changed: string[] = [];
   refused: { mark: string; why: Refusal }[] = [];
+  /** The newest state anybody may have been shown. */
+  newest: LogState | null = null;
   /** The process ends before it can note what stands in the log. */
   forgets = false;
 
@@ -122,6 +124,13 @@ export class Application implements LogSource {
         return held === undefined ? [] : [{ ...held, mark }];
       }),
     );
+  }
+  seen(): Promise<LogState | null> {
+    return Promise.resolve(this.newest);
+  }
+  saw(state: LogState): Promise<void> {
+    this.newest = state;
+    return Promise.resolve();
   }
   done(
     logged: readonly string[],

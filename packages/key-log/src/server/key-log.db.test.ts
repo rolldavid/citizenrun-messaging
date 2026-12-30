@@ -3,7 +3,8 @@ import { inspect } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
 import { checkFollow, checkHistory, checkLookup } from './check.ts';
 import type { LogPool } from './database.ts';
-import { isSigned, newSecrets } from './keys.ts';
+import { journalKey, openPage, sealPage } from './journal.ts';
+import { isSigned, newSecrets, StateSigner } from './keys.ts';
 import { allowReading, migrateLog } from './schema.ts';
 import {
   accountName,
@@ -533,6 +534,93 @@ describe('a log that was set back', () => {
     const again = { ...back, pool: empty };
     await beginLog(again);
     expect(await runLog(again)).toMatchObject({ end: 'quiet', caughtUp: 5 });
+  });
+
+  it('takes no page that another key has signed', async () => {
+    const { back } = await setBack();
+    const key = journalKey(3);
+    const { state: before } = there(await readerOf(back).state());
+    const { vrf } = await keysOf(back);
+    const page = openPage(back.names, vrf, 3, there(back.shelf.pages.get(key)));
+    const stranger = new StateSigner(newSecrets().signer);
+    const state = { epoch: 3, root: page.root.toString('hex') };
+    const signature = stranger.sign(vrf, state, page.time);
+    const theirs = { ...page, signer: stranger.name, signature };
+    back.shelf.pages.set(key, sealPage(back.names, vrf, theirs));
+    expect(await runLog(back)).toMatchObject({ end: 'split', caughtUp: 0 });
+    expect(await rows(back, 'SELECT epoch::int FROM log_head')).toEqual([{ epoch: before.epoch }]);
+    // A key that was in use before is no stranger.
+    const known = await setBack();
+    const older = await keysOf(known.back);
+    const signer = new StateSigner(newSecrets().signer);
+    expect(await runLog({ ...known.back, signer, olderSigners: older.signers })).toMatchObject({
+      end: 'quiet',
+      caughtUp: 3,
+    });
+  });
+
+  it('neither goes on from a state it did not sign, nor signs it', async () => {
+    const at = await fresh();
+    await log(at, [BEN, listOf('ben', 1)]);
+    const [before] = await rows(at, 'SELECT signed_at, signature FROM log_epochs WHERE epoch = 1');
+    // Somebody who may write there, and has no key that signs.
+    await rows(at, 'ALTER TABLE log_epochs DISABLE TRIGGER USER');
+    await rows(
+      at,
+      `UPDATE log_epochs SET root = decode(repeat('ab', 32), 'hex'), journal_state = 'dropped'
+       WHERE epoch = 1`,
+    );
+    at.shelf.pages.clear();
+    at.clock.now += LOG_LIMITS.signAgainSeconds;
+    expect(await runLog(at)).toMatchObject({ end: 'split' });
+    at.app.set(ADA, listOf('ada', 1));
+    expect(await runLog(at)).toMatchObject({ end: 'split', epochs: 0 });
+    expect(await rows(at, 'SELECT signed_at, signature FROM log_epochs WHERE epoch = 1')).toEqual([
+      before,
+    ]);
+  });
+
+  it('is not begun a second time after its database and its journal were lost', async () => {
+    const at = await fresh();
+    await log(at, [ADA, listOf('ada', 1)]);
+    const { pool } = await databases.make();
+    await migrateLog(pool);
+    at.shelf.pages.clear();
+    await expect(beginLog({ ...at, pool })).rejects.toEqual(fails('no_log'));
+    expect(await rows({ pool }, 'SELECT 1 FROM log_head')).toEqual([]);
+  });
+
+  it('stands still when it is behind what was shown, and its pages are lost', async () => {
+    const { at, back } = await setBack();
+    back.app.newest = there(await readerOf(at).state()).state;
+    // Pages 4 and 5 are gone: what is left ends at 3, and another epoch 4 must not be made.
+    for (const epoch of [4, 5]) {
+      back.shelf.pages.delete(journalKey(epoch));
+    }
+    expect(await runLog(back)).toMatchObject({ end: 'journal_gap', caughtUp: 1 });
+    await acceptLostJournal(back.pool);
+    back.app.set(BEN, listOf('ben', 9));
+    expect(await runLog(back)).toMatchObject({ end: 'journal_gap', epochs: 0 });
+    // Another state than the one that was shown under the number: that is no gap.
+    back.app.newest = { epoch: 3, root: 'ab'.repeat(32) };
+    expect(await runLog(back)).toMatchObject({ end: 'split' });
+  });
+
+  it('notes what it is about to show before anybody can see it', async () => {
+    const at = await fresh();
+    at.app.set(ADA, listOf('ada', 1));
+    const saw = at.app.saw.bind(at.app);
+    at.app.saw = (state) =>
+      state.epoch === 1 ? Promise.reject(new Error('the other database is away')) : saw(state);
+    await expect(runLog(at)).rejects.toThrow('the other database is away');
+    expect(there(await readerOf(at).state()).state.epoch).toBe(0);
+    at.app.saw = saw;
+    expect(await runLog(at)).toMatchObject({ end: 'quiet', caughtUp: 1 });
+    // An application that was set back learns it again.
+    expect(at.app.newest).toEqual(there(await readerOf(at).state()).state);
+    at.app.newest = null;
+    await runLog(at);
+    expect(at.app.newest).toMatchObject({ epoch: 1 });
   });
 
   it('goes on after its journal was lost and a person said so', async () => {
