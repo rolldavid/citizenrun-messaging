@@ -263,6 +263,67 @@ describe('the core of tests', () => {
     expect(bodies(await ann.read(CHAT))).toEqual(['Hello Ben ✓', 'Hi']);
   });
 
+  it('only the yes of the person ends a request, and no period does', async () => {
+    const { ann, ben } = await pair();
+    /** The chat begun anew by one of the two. The other one enters unless told otherwise. */
+    const begin = async (by: Device, to: Device, period: number) => {
+      const made = await to.core.packages.make(1, false, NOW);
+      const { prepared, writes } = await by.core.chats.start({
+        chat: CHAT,
+        kind: 'dm',
+        period,
+        roster: TWO,
+        packages: [{ ...to.core.device, package: made.packages[0]?.package ?? new Uint8Array() }],
+        previousPlace: period - 1,
+        now: NOW,
+      });
+      by.keep(writes);
+      return async () => {
+        const { status } = await to.core.chats.join({
+          ...cutFor(prepared.invitation, to),
+          place: period,
+          expected: { chat: CHAT, kind: 'dm', period, people: [ANN, BEN] },
+          now: NOW,
+        });
+        return status.state;
+      };
+    };
+    const isAsked = async () => {
+      expect((await ben.core.chats.status(CHAT, NOW)).state).toBe('request');
+      await expect(ben.send(CHAT, say('from nobody'))).rejects.toMatchObject({ code: 'held' });
+    };
+    const started = async (one: Device) => (await one.core.chats.started(CHAT, NOW)).status.state;
+    const loses = async (to: number) =>
+      (await ben.core.chats.skip(CHAT, to, true, NOW)).status.state;
+
+    // The other one begins anew, after a loss and without one.
+    expect(await loses(1)).toBe('broken');
+    const second = await begin(ann, ben, 2);
+    expect(await started(ann)).toBe('active');
+    expect(await second()).toBe('request');
+    await isAsked();
+    const third = await begin(ann, ben, 3);
+    await started(ann);
+    expect(await third()).toBe('request');
+    // The own device begins anew: not even a text with the start goes.
+    expect(await loses(3)).toBe('broken');
+    const fourth = await begin(ben, ann, 4);
+    await expect(ben.send(CHAT, say('from nobody'))).rejects.toMatchObject({ code: 'held' });
+    expect(await started(ben)).toBe('request');
+    expect(await fourth()).toBe('active');
+    await isAsked();
+
+    // The yes counts while the chat has to begin anew, and harms nothing when it is said again.
+    expect(await loses(4)).toBe('broken');
+    for (const one of [ben, ben, ann]) await one.core.chats.acceptRequest(CHAT, NOW);
+    expect((await ben.core.chats.status(CHAT, NOW)).state).toBe('broken');
+    const fifth = await begin(ben, ann, 5);
+    await ben.send(CHAT, say('with the start'));
+    expect(await started(ben)).toBe('active');
+    expect(await fifth()).toBe('active');
+    await ben.send(CHAT, say('and after it'));
+  });
+
   it('goes on after a restart from what was stored', async () => {
     const { ann, ben } = await pair();
     await ann.send(CHAT, say('one'));

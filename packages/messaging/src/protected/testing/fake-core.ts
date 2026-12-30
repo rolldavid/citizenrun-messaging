@@ -209,7 +209,9 @@ type StoredChat = {
   place: number;
   sent: number;
   members: Member[];
-  state: 'starting' | 'active' | 'request' | 'broken' | 'out';
+  state: 'starting' | 'active' | 'broken' | 'out';
+  /** Somebody else began this chat of two. Only the person's yes ends it, no state and no period. */
+  waitsForYes: boolean;
   running: number;
   /** Own texts that were not read back yet, with their running numbers. */
   onTheirWay: { message: Uuid; running: number }[];
@@ -761,11 +763,13 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const state: ChatStatus['state'] =
       chat.state !== 'active'
         ? chat.state
-        : waitsFor.length > 0
-          ? 'held'
-          : change !== null
-            ? 'change_needed'
-            : 'active';
+        : chat.waitsForYes
+          ? 'request'
+          : waitsFor.length > 0
+            ? 'held'
+            : change !== null
+              ? 'change_needed'
+              : 'active';
     return plain({
       chat: chatId,
       state,
@@ -1770,6 +1774,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             place,
             members: [{ ...me(), deviceClass }],
             state: 'starting',
+            waitsForYes: old?.waitsForYes ?? false,
             running: old?.running ?? 0,
             onTheirWay: [],
             void: old?.void ?? [],
@@ -1832,17 +1837,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }),
       acceptRequest: (chat, now) =>
         call(() => {
-          const found = chatOf(chat);
-          if (found.state === 'request') {
-            found.state = 'active';
-          }
+          chatOf(chat).waitsForYes = false;
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
         }),
       change: (change) =>
         call(() => {
           mustBeActive();
           const chat = chatOf(change.chat);
-          if (chat.state !== 'active') {
+          if (chat.state !== 'active' || chat.waitsForYes) {
             return refuse('held');
           }
           if (chat.pending !== null) {
@@ -1896,7 +1898,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const status = briefOf(seal.chat, seal.time);
           const canSend = chat.state === 'active' || chat.state === 'starting';
           const isHeld = status.waitsFor.some(({ reason }) => reason !== 'device_waiting');
-          if (!canSend || isHeld || status.isChangeNeeded) {
+          if (!canSend || chat.waitsForYes || isHeld || status.isChangeNeeded) {
             return refuse('held');
           }
           if (chat.pending !== null) {
@@ -2318,7 +2320,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     } else if (old !== undefined && !isLost(old)) {
       refuse('wrong_period');
     }
-    const isRequest = old === undefined && binding.kind === 'dm' && tree.by.account !== account;
+    const isOfSomebodyNew = binding.kind === 'dm' && tree.by.account !== account;
     const at = tree.members.findIndex(isMine);
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
     chats.set(binding.chat, {
@@ -2327,7 +2329,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       sent: old?.sent ?? 0,
       place: join.place,
       members: tree.members,
-      state: isRequest || old?.state === 'request' ? 'request' : 'active',
+      state: 'active',
+      waitsForYes: old?.waitsForYes ?? isOfSomebodyNew,
       running: old?.running ?? 0,
       onTheirWay: [],
       void: old?.void ?? [],
