@@ -10,6 +10,8 @@ create table chat_devices (
   last_seen_on date,
   created_at timestamptz not null default now(),
   removed_at timestamptz,
+  constraint chat_devices_id_check check (id::text ~ ('^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+    || '|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$')),
   constraint chat_devices_class_check check (device_class in ('ios', 'android', 'web')),
   constraint chat_devices_status_check check (status in ('active', 'removed')),
   constraint chat_devices_removed_check check ((status = 'removed') = (removed_at is not null)),

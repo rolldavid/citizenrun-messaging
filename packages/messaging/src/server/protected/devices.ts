@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
+import { z } from 'zod';
 import { PROTECTED_BYTES_MAX } from '../../protected/types.ts';
 import type { DeviceClass, Hash, Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
@@ -36,6 +37,18 @@ type Current = {
   listHash: Uint8Array;
   listState: Uint8Array | null;
 };
+
+/**
+ * What of a list goes into the answers of others. A signature says who made a list, not that it makes
+ * sense: an id that no answer can carry would fail every answer it stands in, for everybody who asks.
+ */
+const SayableListSchema = z.object({
+  identity: z.string().regex(/^[0-9a-f]{96}$/),
+  number: z.int32().min(1),
+  hash: z.string().regex(/^[0-9a-f]{96}$/),
+  newest: z.object({ device: z.uuid(), by: z.uuid(), gone: z.uuid().nullable() }),
+  devices: z.array(z.object({ device: z.uuid() })),
+});
 
 /** Holds the current identity of an account; null when it has none. */
 export async function holdIdentity(tx: Tx, accountId: string): Promise<Current | null> {
@@ -79,7 +92,11 @@ export function deviceLists(
   ): CheckedList | 'list_invalid' | 'list_full' | 'state_old' {
     try {
       const list = check();
-      return list.account === accountId && list.number === number ? list : 'list_invalid';
+      const isRight =
+        list.account === accountId &&
+        list.number === number &&
+        SayableListSchema.safeParse(list).success;
+      return isRight ? list : 'list_invalid';
     } catch (error) {
       const code = error instanceof Error && 'code' in error ? error.code : null;
       return code === 'list_full' || code === 'state_old' ? code : 'list_invalid';
