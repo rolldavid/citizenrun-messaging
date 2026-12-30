@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { env } from 'node:process';
 import { drizzle } from 'drizzle-orm/node-postgres';
@@ -51,10 +52,29 @@ async function dropLeftBehind(client: pg.Client): Promise<void> {
   }
 }
 
+/**
+ * A pool, and how to end it. `end()` of a pool gives back its promise when it has asked its connections
+ * to close and not once they are closed; a database that is dropped then ends them from its side, which
+ * each reports as an error.
+ */
+function poolOf(connectionString: string): { pool: pg.Pool; close: () => Promise<void> } {
+  const pool = new pg.Pool({ connectionString, max: 12 });
+  const open = new Set<pg.PoolClient>();
+  pool.on('connect', (client) => open.add(client));
+  pool.on('remove', (client) => open.delete(client));
+  const close = async (): Promise<void> => {
+    await pool.end();
+    while (open.size > 0) {
+      await once(pool, 'remove');
+    }
+  };
+  return { pool, close };
+}
+
 /** Gives the tests of a file their database. `make: false` leaves it without a table. */
 export function testDatabase({ make = true } = {}): () => Db {
   const name = `${PREFIX}${String(Date.now())}_${randomBytes(4).toString('hex')}`;
-  let pool: pg.Pool | null = null;
+  let close: (() => Promise<void>) | null = null;
   let db: Db | null = null;
 
   beforeAll(async () => {
@@ -62,7 +82,8 @@ export function testDatabase({ make = true } = {}): () => Db {
       await dropLeftBehind(client);
       await client.query(`create database ${name} template template0`);
     });
-    pool = new pg.Pool({ connectionString: urlOf(name), max: 12 });
+    const { pool, close: closePool } = poolOf(urlOf(name));
+    close = closePool;
     if (make) {
       await pool.query(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
     }
@@ -70,9 +91,10 @@ export function testDatabase({ make = true } = {}): () => Db {
   });
 
   afterAll(async () => {
-    await pool?.end();
+    await close?.();
     await onServer(async (client) => {
-      await client.query(`drop database if exists ${name} with (force)`);
+      // Not by force: a connection that a test has left open is a mistake to be seen here.
+      await client.query(`drop database if exists ${name}`);
     });
   });
 
