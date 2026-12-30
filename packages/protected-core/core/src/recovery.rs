@@ -16,7 +16,7 @@ use openmls_traits::types::HpkeKeyPair;
 use crate::core::{Core, SignedEntry};
 use crate::crypto::{Crypto, Key, Sealed};
 use crate::error::{Error, Result};
-use crate::json::{unbase64, Raw, Uid};
+use crate::json::{unbase64, Hex, Raw, Uid};
 use crate::limits::{max, ARCHIVE_STALE, CONTRACT_VERSION};
 use crate::lists::{claims, Action, Class, Entry, List};
 use crate::state::{DeviceState, Keys};
@@ -564,6 +564,7 @@ impl Core {
         };
         self.device.entries = entries;
         self.device.state = DeviceState::Waiting;
+        self.device.identity = Some(Hex(list.identity));
         self.set_own(list)?;
         self.recovery = Some(RecoveryRecord {
             device: Uid(opened.device),

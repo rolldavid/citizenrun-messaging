@@ -14,7 +14,7 @@ use crate::chats::{ChangeInput, ChatBrief, DevicePackage, JoinInput, PreparedCha
 use crate::core::{Core, ListView, SignedEntry};
 use crate::crypto::{Crypto, Key, Sealed};
 use crate::error::{Error, Result};
-use crate::json::{base64, unbase64, Raw, Uid};
+use crate::json::{base64, unbase64, Hex, Raw, Uid};
 use crate::limits::{max, CONTRACT_VERSION, LINK_ANSWER_SECONDS, LINK_SECONDS};
 use crate::lists::{claims, comer_content, sign_comer, Action, Class, List, COMER};
 use crate::names::{read_package, Name};
@@ -463,6 +463,7 @@ impl Core {
         };
         self.device.link = None;
         self.device.entries = entries.to_vec();
+        self.device.identity = Some(Hex(answer.identity));
         self.save_device()?;
         Ok((self.own_list(now).ok_or(Error::Internal)?, brief))
     }

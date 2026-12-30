@@ -145,10 +145,10 @@ describe('what a device knows of a list', () => {
   });
 });
 
-/** Two devices of Ada, the newer one told everything. */
-async function two() {
-  const { core: old, entry } = await first(ADA);
-  await old.chats.start({
+/** A first device of Ada with her own group. */
+async function begun() {
+  const { core, entry } = await first(ADA);
+  await core.chats.start({
     chat: OWN,
     kind: 'own',
     period: 1,
@@ -157,7 +157,12 @@ async function two() {
     previousPlace: null,
     now,
   });
-  await old.chats.started(OWN, now);
+  await core.chats.started(OWN, now);
+  return { core, entry };
+}
+/** Two devices of Ada, the newer one told everything. */
+async function two() {
+  const { core: old, entry } = await begun();
   const fresh = await device(ADA);
   const code = await fresh.link.show(now);
   await old.link.read(code.text, code.offer, now);
@@ -178,7 +183,7 @@ async function two() {
   const envelope = { chat: OWN, period: 1, place: 2, kind: 'change', message: null } as const;
   await old.chats.open({ ...envelope, bytes: change }, now);
   const given = { entries: [entry, added], answer, join };
-  return { old, fresh, given, entries: [entry, added] };
+  return { old, fresh, code, given, entries: [entry, added] };
 }
 const passkey = (byte: number): PasskeySecret => ({
   type: 'prf',
@@ -200,6 +205,38 @@ describe('two devices of one person', () => {
     const { fresh, given } = await two();
     await fresh.begin(now + PROTECTED_LIMITS.linkAnswerSeconds + 1);
     await expect(fresh.link.finish(given, now)).rejects.toMatchObject(refused('link_expired'));
+  });
+
+  it('stay with the list they came onto, wherever else their word is used', async () => {
+    const { old, fresh, code, given, entries } = await two();
+    // Another list of the same account that took the same offer, as a server can make one by itself.
+    const { core: server, entry } = await begun();
+    await server.link.read(code.text, code.offer, now);
+    const added = (await server.link.approve(code.request, now)).entry;
+    await fresh.link.finish(given, now);
+    const message = '00000000-0000-4000-8000-000000000013';
+    const content = { t: 'own_summary', contacts: 0, chats: 0 } as const;
+    const text = { chat: OWN, message, time: now, replyTo: null, content, files: [] };
+    const bytes = (await old.chats.seal(text)).envelope;
+    for (const state of ['waiting', 'active']) {
+      if (state === 'active') {
+        await fresh.chats.open(
+          { chat: OWN, period: 1, place: 3, kind: 'text', message, bytes },
+          now,
+        );
+      }
+      await learn(fresh, ADA, [entry, added]);
+      expect((await fresh.begin(now)).state).toBe('replaced');
+      for (const signing of [
+        fresh.lists.replace(now),
+        fresh.lists.remove((await server.lists.own(now))?.devices[0]?.device ?? OWN, now),
+        fresh.recovery.create(passkey(1), now),
+      ]) {
+        await expect(signing).rejects.toMatchObject(refused('device_not_active'));
+      }
+      await learn(fresh, ADA, entries);
+      expect((await fresh.begin(now)).state).toBe(state);
+    }
   });
 
   it('write the archive for the recovery key that stands on the list, and for no other', async () => {

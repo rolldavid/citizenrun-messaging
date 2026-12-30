@@ -7,13 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use protected_core::binding::{Kind, Role};
 use protected_core::chats::*;
 use protected_core::core::{ContactState, ContactView, Core, LearnInput, Record};
+use protected_core::crypto::Crypto;
 use protected_core::error::Error;
 use protected_core::json::{base64, Raw, Uid};
 use protected_core::link::{LinkApproval, LinkCode};
-use protected_core::lists::Class;
+use protected_core::lists::{claims, hash_of, Action, Class};
 use protected_core::recovery::{PasskeySecret, RecoverySetup, RecoveryState};
 use protected_core::state::DeviceState;
-use protected_core::wire::id_of;
+use protected_core::wire::{id_of, Reader};
 use serde_json::json;
 use zeroize::Zeroizing;
 
@@ -676,4 +677,126 @@ fn no_device_is_approved_on_a_list_in_two_versions() {
     );
     let approved = old.link_approve(&code.request.0, now());
     assert_eq!(approved.err(), Some(Error::OwnListFraud));
+}
+
+/// The word by which a device came onto a list, out of the entry that brought it.
+fn word_of(entry: &[u8]) -> Vec<u8> {
+    let mut r = Reader::plain(entry);
+    let (_content, _signer) = (r.vec().unwrap(), r.vec().unwrap());
+    r.vec().unwrap().to_vec()
+}
+/// What a server can make of that word: a list of its own that has this very device on it.
+fn list_around(entry: &[u8]) -> Vec<Raw> {
+    let crypto = Crypto::default();
+    let (keys, server) = (crypto.new_keys().unwrap(), id_of([0xbd; 16]));
+    let (came, _) = claims(entry).unwrap();
+    let mut first = came.clone();
+    (first.identity, first.previous, first.number) = (None, None, 1);
+    (first.action, first.device, first.class) = (Action::First, server, Class::Web);
+    (first.key, first.by, first.request) = (keys.public().to_vec(), server, None);
+    let first = first.sign(&crypto, &keys, None).unwrap();
+    let hash = hash_of(&crypto, &first).unwrap();
+    let mut second = came;
+    (second.identity, second.previous, second.number) = (Some(hash), Some(hash), 2);
+    (second.action, second.by, second.gone) = (Action::Add, server, None);
+    let second = second.put(&crypto, &keys, Some(&word_of(entry))).unwrap();
+    vec![Raw(first), Raw(second)]
+}
+fn told(core: &mut Core, entries: &[Raw]) -> Result<DeviceState, Error> {
+    let input = LearnInput {
+        account: ANN,
+        entries: entries.to_vec(),
+        proof: None,
+        handle: None,
+        now: now(),
+    };
+    core.learn(input).map(|_| core.state())
+}
+fn again(core: &mut Core, store: &mut BTreeMap<String, Raw>) {
+    for write in core.take_writes() {
+        match write.value {
+            Some(value) => drop(store.insert(write.key, value)),
+            None => drop(store.remove(&write.key)),
+        }
+    }
+    let of = store.iter().filter(|(key, _)| !key.starts_with("chat/"));
+    let records = of.map(|(key, value)| Record {
+        key: key.clone(),
+        value: value.clone(),
+    });
+    let key = Zeroizing::new([5; 32]);
+    *core = Core::open(ANN.0, Class::Ios, key, records.collect(), None).unwrap();
+}
+
+/// What a device signs to come onto a list does not name the list. A list in which the server has used
+/// that word once more is a foreign one: nothing is signed there, and nothing is lost by it.
+#[test]
+fn a_device_stays_with_the_list_it_came_onto() {
+    let secret = PasskeySecret::Prf {
+        credential: "Yw".into(),
+        output: Raw(vec![3; 32]),
+    };
+    let nothing = |core: &mut Core| {
+        let own = core.name().device;
+        assert_eq!(core.state(), DeviceState::Replaced);
+        let signed = [
+            core.list_replace(now()).err(),
+            core.list_remove(id_of([0xbd; 16]), now()).err(),
+            core.list_remove(own, now()).err(),
+            core.recovery_create(&secret, now()).err(),
+        ];
+        assert_eq!(signed, [Some(Error::DeviceNotActive); 4]);
+    };
+
+    // By a code.
+    let mut store = BTreeMap::new();
+    let (mut old, mut new, mut list) = two_devices();
+    let false_one = list_around(&list[1].0);
+    for _ in 0..3 {
+        told(&mut new, &false_one).unwrap();
+        nothing(&mut new);
+        assert_eq!(told(&mut new, &list), Ok(DeviceState::Active));
+    }
+    // Nor is there a second entry under a number that was signed before.
+    let signed = new.recovery_create(&secret, now()).unwrap().entry;
+    told(&mut new, &false_one).unwrap();
+    again(&mut new, &mut store);
+    nothing(&mut new);
+    assert_eq!(told(&mut new, &list), Ok(DeviceState::Active));
+    let second = new.recovery_create(&secret, now());
+    assert_eq!(second.err(), Some(Error::EntryPending));
+    new.list_release(&signed).unwrap();
+
+    // With new keys, which came onto the same list by a word of their own.
+    let entry = new.list_replace(now()).unwrap().entry;
+    let false_one = list_around(&entry);
+    // Shown before the server's answer: it stands for nobody there.
+    told(&mut new, &false_one).unwrap();
+    assert!(new.list_accepted(&false_one[1].0, now()).is_err());
+    assert!(new.list_accepted(&entry, now()).is_err());
+    nothing(&mut new);
+    assert_eq!(told(&mut new, &list), Ok(DeviceState::Active));
+    new.list_accepted(&entry, now()).unwrap();
+    list.push(Raw(entry));
+    assert_eq!(new.state(), DeviceState::Waiting);
+    told(&mut new, &false_one).unwrap();
+    again(&mut new, &mut store);
+    nothing(&mut new);
+    assert_eq!(told(&mut new, &list), Ok(DeviceState::Waiting));
+
+    // By the recovery key.
+    old.list_accepted(&list[2].0, now()).unwrap();
+    let setup = old.recovery_create(&secret, now()).unwrap();
+    list.push(Raw(setup.entry));
+    let mut back = device(ANN);
+    let restored = back.recovery_restore(&secret, list.clone(), &setup.sealed, None, None, now());
+    let entry = restored.unwrap();
+    list.push(Raw(entry.clone()));
+    let mut store = BTreeMap::new();
+    for _ in 0..2 {
+        told(&mut back, &list_around(&entry)).unwrap();
+        again(&mut back, &mut store);
+        nothing(&mut back);
+        assert_eq!(told(&mut back, &list), Ok(DeviceState::Waiting));
+    }
 }
