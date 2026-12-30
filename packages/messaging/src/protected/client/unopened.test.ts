@@ -78,12 +78,39 @@ describe('a chat whose invitation never opens', () => {
   });
 
   it('goes on when no answer came to the period this person began, and the old invitation is still named', async () => {
-    const { ann, ben, chat, lies } = await usedKeys();
-    lies.on = false;
-    world.office.fault = (route, device) =>
-      device === ben.id && route.endsWith('/periods') ? 'unanswered' : null;
+    // The first invitation the server gives to Ben is one that was made for somebody else.
+    const lies = { to: '' };
+    const others: object[] = [];
+    lyingServer(world, (account, route, answer) => {
+      if (!route.endsWith('/invitation')) return answer;
+      if (account === lies.to) return { ...others[0], place: (answer as { place: number }).place };
+      others.push(answer);
+      return answer;
+    });
+    const ann = await world.device('ann');
+    const ben = await world.device('ben');
+    const stranger = await world.device('stranger');
+    await stranger.write(await stranger.engine.begin(ann.account), 'hello');
+    await ann.engine.sync();
+    lies.to = ben.account;
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await ben.engine.sync();
+    expect(ben.chat(chat).status).toBeNull();
+    await ben.engine.accept(chat);
+    // The connection ends with the request, and Ben's device hears nothing for a while.
+    world.office.fault = (route, device) => {
+      if (device !== ben.id) return null;
+      if (world.office.chats.get(chat)?.period === 2) return 'lost';
+      return route.endsWith('/periods') ? 'unanswered' : null;
+    };
     await ben.write(chat, 'from ben');
-    await world.pass(30);
+    for (let hour = 0; hour < 6 && world.office.chats.get(chat)?.period !== 2; hour += 1) {
+      await hours(1, ben);
+    }
+    expect(world.office.chats.get(chat)?.period).toBe(2);
+    expect(ben.chat(chat).status).toBeNull();
+    lies.to = '';
     world.office.fault = () => null;
     await hours(3, ann, ben);
     expect(await ann.reads(chat)).toContain('other: from ben');
