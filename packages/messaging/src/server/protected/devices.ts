@@ -1,0 +1,422 @@
+import { sql } from 'drizzle-orm';
+import type { SQL } from 'drizzle-orm';
+import { PROTECTED_BYTES_MAX } from '../../protected/types.ts';
+import type { DeviceClass, Hash, Uuid } from '../../protected/types.ts';
+import type { Db, Tx } from '../store/database.ts';
+import { timestamptz as at, toDate, toDateOrNull } from '../store/params.ts';
+import type { PgInstant } from '../store/params.ts';
+import { bytesOfHex, bytesParam, hexOf, secondsOf } from './bytes.ts';
+import type { CheckedList, ProtectedHost } from './host.ts';
+
+// The devices of an account and its signed list. The server puts nobody on a list: it stores the next
+// entry when a device of the list, or the recovery key, signed it, and does what the entry says to the
+// devices, their sessions and their packages in the same transaction. Of two entries with one number
+// the first counts. The row of the current identity is held through every change of a list.
+
+/** So fresh has a sign-in to be that begins a new identity. */
+const SIGN_IN_SECONDS = 600;
+
+export type EntryRefusal =
+  /** The list went on, or began, since this entry was made. */
+  | 'list_changed'
+  /** It is not signed as it has to be, or says something it may not. */
+  | 'list_invalid'
+  /** It is signed by a device that this session does not belong to. */
+  | 'device_not_active';
+export type EntryResult = { ok: true; number: number } | { ok: false; code: EntryRefusal };
+
+type Current = { identity: Uint8Array; listNumber: number };
+
+/** Holds the current identity of an account; null when it has none. */
+export async function holdIdentity(tx: Tx, accountId: string): Promise<Current | null> {
+  // index: chat_identities_current
+  const [row] = await tx.execute<Current>(
+    sql`select identity, list_number as "listNumber" from chat_identities
+        where account_id = ${accountId}::uuid and state = 'current'
+        for no key update`,
+    'objects',
+  );
+  return row ?? null;
+}
+
+async function readEntries(
+  db: Db | Tx,
+  accountId: string,
+  identity: Uint8Array,
+  above = 0,
+): Promise<Uint8Array[]> {
+  // index: chat_device_lists_pkey
+  const rows = await db.execute<{ entry: Uint8Array }>(
+    sql`select entry from chat_device_lists
+        where account_id = ${accountId}::uuid and identity = ${bytesParam(identity)}
+          and number > ${above}
+        order by number`,
+    'objects',
+  );
+  return rows.map(({ entry }) => entry);
+}
+
+export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessions'>) {
+  function checked(accountId: string, entries: readonly Uint8Array[]): CheckedList | null {
+    if (entries.some((entry) => entry.length > PROTECTED_BYTES_MAX.listEntry)) {
+      return null;
+    }
+    try {
+      const list = host.checks.checkList(accountId, entries);
+      return list.account === accountId && list.number === entries.length ? list : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Makes the first list of an identity the current one. False when another one was first. */
+  async function insertIdentity(tx: Tx, list: CheckedList, now: Date): Promise<boolean> {
+    // index: chat_identities_pkey, chat_identities_current
+    const made = await tx.execute<never>(
+      sql`insert into chat_identities
+            (account_id, identity, state, created_at, list_number, list_hash)
+          values (${list.account}::uuid, ${hex(list.identity)}, 'current', ${at(now)},
+                  ${list.number}, ${hex(list.hash)})
+          on conflict do nothing`,
+    );
+    return made.rowCount === 1;
+  }
+
+  async function insertEntry(
+    tx: Tx,
+    list: CheckedList,
+    entry: Uint8Array,
+    now: Date,
+  ): Promise<void> {
+    await tx.execute<never>(
+      sql`insert into chat_device_lists (account_id, identity, number, hash, entry, created_at)
+          values (${list.account}::uuid, ${hex(list.identity)}, ${list.number},
+                  ${hex(list.hash)}, ${bytesParam(entry)}, ${at(now)})`,
+    );
+  }
+
+  /** Takes these devices away with everything that is kept for them. `keep`: a session that goes on. */
+  async function removeDevices(
+    tx: Tx,
+    input: { which: SQL; keep: string | null; now: Date },
+  ): Promise<void> {
+    const { which, keep, now } = input;
+    // index: chat_devices_pkey, chat_devices_account
+    const gone = await tx.execute<{ id: string; sessionId: string | null }>(
+      sql`select id, session_id as "sessionId" from chat_devices
+          where status = 'active' and ${which} order by id for no key update`,
+      'objects',
+    );
+    if (gone.length === 0) {
+      return;
+    }
+    const ids = sql`${sql.param(gone.map(({ id }) => id))}::uuid[]`;
+    await tx.execute<never>(
+      sql`update chat_devices
+          set status = 'removed', removed_at = ${at(now)}, session_id = null
+          where id = any(${ids})`,
+    );
+    // index: chat_key_packages_next
+    await tx.execute<never>(sql`delete from chat_key_packages where device_id = any(${ids})`);
+    const sessions = gone.flatMap(({ sessionId }) =>
+      sessionId === null || sessionId === keep ? [] : [sessionId],
+    );
+    if (sessions.length > 0) {
+      // index: chat_challenges_pkey, chat_pairings_session
+      const ended = sql`${sql.param(sessions)}::uuid[]`;
+      await tx.execute<never>(sql`delete from chat_challenges where session_id = any(${ended})`);
+      await tx.execute<never>(sql`delete from chat_pairings where session_id = any(${ended})`);
+      await host.endSessions(tx, sessions);
+    }
+  }
+
+  /** The new device of an entry, with its session. False when its id is somebody's already. */
+  async function insertDevice(
+    tx: Tx,
+    input: { accountId: string; newest: CheckedList['newest']; sessionId: string; now: Date },
+  ): Promise<boolean> {
+    const { accountId, newest, sessionId, now } = input;
+    // index: chat_devices_session
+    await tx.execute<never>(
+      sql`update chat_devices set session_id = null where session_id = ${sessionId}::uuid`,
+    );
+    // index: chat_devices_pkey
+    const made = await tx.execute<never>(
+      sql`insert into chat_devices
+            (id, account_id, device_class, signature_key, session_id, last_seen_on, created_at)
+          values (${newest.device}::uuid, ${accountId}::uuid, ${newest.deviceClass},
+                  ${hex(newest.signatureKey)}, ${sessionId}::uuid,
+                  ${now.toISOString().slice(0, 10)}::date, ${at(now)})
+          on conflict do nothing`,
+    );
+    return made.rowCount === 1;
+  }
+
+  /** Whether the signer of an entry is the device this session belongs to. */
+  async function isSignedHere(
+    tx: Tx,
+    input: { accountId: string; sessionId: string; by: string },
+  ): Promise<boolean> {
+    // index: chat_devices_pkey
+    const [row] = await tx.execute<{ one: number }>(
+      sql`select 1 as one from chat_devices
+          where id = ${input.by}::uuid and account_id = ${input.accountId}::uuid
+            and session_id = ${input.sessionId}::uuid and status = 'active'`,
+      'objects',
+    );
+    return row !== undefined;
+  }
+
+  /**
+   * The next entry of the list. `letIn` is set when it answers a pairing: then, and only then, it
+   * brings another device in, whose session it names.
+   *
+   * Nothing is written before everything was looked at, but for a device id that somebody has already:
+   * then this throws, for the transaction must not go on.
+   */
+  async function addEntry(
+    tx: Tx,
+    input: {
+      accountId: string;
+      sessionId: string;
+      entry: Uint8Array;
+      /** The number of the entry before; 0 for the first list of an account. */
+      expected: number;
+      letIn?: { request: string; sessionId: string };
+      now: Date;
+    },
+  ): Promise<EntryResult> {
+    const { accountId, sessionId, entry, expected, letIn, now } = input;
+    const current = await holdIdentity(tx, accountId);
+    if ((current?.listNumber ?? 0) !== expected) {
+      return { ok: false, code: 'list_changed' };
+    }
+    const before = current === null ? [] : await readEntries(tx, accountId, current.identity);
+    const list = checked(accountId, [...before, entry]);
+    if (list === null || (letIn !== undefined) !== (list.newest.request !== null)) {
+      return { ok: false, code: 'list_invalid' };
+    }
+    const { newest } = list;
+    if (letIn !== undefined && (newest.action !== 'add' || newest.request !== letIn.request)) {
+      return { ok: false, code: 'list_invalid' };
+    }
+    const signer = list.devices.find(({ device }) => device === newest.by);
+    // The recovery key belongs to no device: it brings in the one that this session is.
+    const byRecovery =
+      signer?.deviceClass === 'recovery' ||
+      (newest.action === 'recovery_remove' && newest.by === newest.device);
+    if (newest.action === 'add' && letIn === undefined && !byRecovery) {
+      return { ok: false, code: 'list_invalid' };
+    }
+    if (current !== null && !byRecovery) {
+      if (!(await isSignedHere(tx, { accountId, sessionId, by: newest.by }))) {
+        return { ok: false, code: 'device_not_active' };
+      }
+    }
+    if (current === null) {
+      if (!(await insertIdentity(tx, list, now))) {
+        return { ok: false, code: 'list_changed' };
+      }
+    } else {
+      // index: chat_identities_pkey
+      await tx.execute<never>(
+        sql`update chat_identities set list_number = ${list.number}, list_hash = ${hex(list.hash)}
+            where account_id = ${accountId}::uuid and identity = ${hex(list.identity)}`,
+      );
+    }
+    await insertEntry(tx, list, entry, now);
+    if (newest.action === 'remove') {
+      await removeDevices(tx, { which: sql`id = ${newest.device}::uuid`, keep: null, now });
+    }
+    if (newest.action === 'replace') {
+      await removeDevices(tx, { which: sql`id = ${newest.by}::uuid`, keep: sessionId, now });
+    }
+    if (newest.deviceClass !== 'recovery' && newest.action !== 'remove') {
+      const comer = letIn?.sessionId ?? sessionId;
+      if (!(await insertDevice(tx, { accountId, newest, sessionId: comer, now }))) {
+        throw new DeviceIdTakenError();
+      }
+    }
+    await host.emit(tx, { t: 'chat_devices', u: accountId });
+    return { ok: true, number: list.number };
+  }
+
+  /**
+   * A new identity after all devices were lost. Every device of the account goes, with its session but
+   * for this one. It needs a sign-in of the last minutes, for no device vouches for it.
+   */
+  async function resetIdentity(
+    tx: Tx,
+    input: {
+      accountId: string;
+      sessionId: string;
+      entry: Uint8Array;
+      signedInAt: Date;
+      now: Date;
+    },
+  ): Promise<
+    { ok: true } | { ok: false; code: 'sign_in_again' | 'list_invalid' | 'list_changed' }
+  > {
+    const { accountId, sessionId, entry, signedInAt, now } = input;
+    if (now.getTime() - signedInAt.getTime() > SIGN_IN_SECONDS * 1000) {
+      return { ok: false, code: 'sign_in_again' };
+    }
+    await holdIdentity(tx, accountId);
+    const list = checked(accountId, [entry]);
+    if (list === null) {
+      return { ok: false, code: 'list_invalid' };
+    }
+    // index: chat_identities_pkey
+    const [known] = await tx.execute<{ one: number }>(
+      sql`select 1 as one from chat_identities
+          where account_id = ${accountId}::uuid and identity = ${hex(list.identity)}`,
+      'objects',
+    );
+    if (known !== undefined) {
+      return { ok: false, code: 'list_changed' };
+    }
+    // index: chat_identities_current
+    await tx.execute<never>(
+      sql`update chat_identities set state = 'replaced'
+          where account_id = ${accountId}::uuid and state = 'current'`,
+    );
+    if (!(await insertIdentity(tx, list, now))) {
+      return { ok: false, code: 'list_changed' };
+    }
+    await insertEntry(tx, list, entry, now);
+    await removeDevices(tx, {
+      which: sql`account_id = ${accountId}::uuid`,
+      keep: sessionId,
+      now,
+    });
+    if (!(await insertDevice(tx, { accountId, newest: list.newest, sessionId, now }))) {
+      throw new DeviceIdTakenError();
+    }
+    await host.emit(tx, { t: 'chat_devices', u: accountId });
+    return { ok: true };
+  }
+
+  /** "This list, this date", signed by a device on it. An older one than the last is passed over. */
+  async function confirmList(
+    tx: Tx,
+    input: { accountId: string; confirmation: Uint8Array; now: Date },
+  ): Promise<{ ok: true } | { ok: false; code: 'list_changed' | 'list_invalid' }> {
+    const { accountId, confirmation, now } = input;
+    const current = await holdIdentity(tx, accountId);
+    if (current === null) {
+      return { ok: false, code: 'list_changed' };
+    }
+    if (confirmation.length > PROTECTED_BYTES_MAX.confirmation) {
+      return { ok: false, code: 'list_invalid' };
+    }
+    const entries = await readEntries(tx, accountId, current.identity);
+    let holdsFrom: number | null;
+    try {
+      const { checkConfirmation } = host.checks;
+      holdsFrom = checkConfirmation(accountId, entries, confirmation, secondsOf(now));
+    } catch {
+      return { ok: false, code: 'list_invalid' };
+    }
+    if (holdsFrom === null) {
+      return { ok: false, code: 'list_changed' };
+    }
+    const from = at(new Date(holdsFrom * 1000));
+    // index: chat_identities_pkey
+    await tx.execute<never>(
+      sql`update chat_identities
+          set confirmation = ${bytesParam(confirmation)}, confirmed_at = ${from}
+          where account_id = ${accountId}::uuid and identity = ${bytesParam(current.identity)}
+            and (confirmed_at is null or confirmed_at <= ${from})`,
+    );
+    return { ok: true };
+  }
+
+  return { addEntry, resetIdentity, confirmList };
+}
+
+/** A device id that is taken: random ids never meet, so somebody chose it. */
+export class DeviceIdTakenError extends Error {
+  override readonly name = 'DeviceIdTakenError';
+
+  constructor() {
+    super('The device id is taken.');
+  }
+}
+
+function hex(hash: Hash): SQL {
+  return bytesParam(bytesOfHex(hash));
+}
+
+/** The list of an account as others and its own devices read it. */
+export type StoredList = {
+  account: Uuid;
+  identity: Hash;
+  number: number;
+  /** Those above the number that was asked for, or all when it is of another identity. */
+  entries: Uint8Array[];
+  confirmation: Uint8Array | null;
+  confirmedAt: Date | null;
+};
+
+/**
+ * `known` is the newest entry the reader has, of `identity`. Null: this account has no protected device
+ * and never had one.
+ */
+export async function readDeviceList(
+  db: Db | Tx,
+  input: { accountId: string; known?: { number: number; identity: Hash } | null },
+): Promise<StoredList | null> {
+  const { accountId, known } = input;
+  // index: chat_identities_current
+  const [row] = await db.execute<{
+    identity: Uint8Array;
+    number: number;
+    confirmation: Uint8Array | null;
+    confirmedAt: PgInstant | null;
+  }>(
+    sql`select identity, list_number as number, confirmation, confirmed_at as "confirmedAt"
+        from chat_identities where account_id = ${accountId}::uuid and state = 'current'`,
+    'objects',
+  );
+  if (row === undefined) {
+    return null;
+  }
+  const identity = hexOf(row.identity);
+  const above = known != null && known.identity === identity ? known.number : 0;
+  const entries = await readEntries(db, accountId, row.identity, above);
+  return {
+    account: accountId,
+    identity,
+    // Read after the row: an entry stored in between is in the list already.
+    number: Math.max(row.number, above + entries.length),
+    entries,
+    confirmation: row.confirmation,
+    confirmedAt: toDateOrNull(row.confirmedAt),
+  };
+}
+
+export type StoredDevice = {
+  device: Uuid;
+  deviceClass: DeviceClass;
+  /** A day. */
+  lastSeenOn: string | null;
+  isThis: boolean;
+  createdAt: Date;
+};
+
+/** The active devices of an account, in the order in which they came. */
+export async function readDevices(
+  db: Db | Tx,
+  input: { accountId: string; sessionId: string },
+): Promise<StoredDevice[]> {
+  // index: chat_devices_account
+  const rows = await db.execute<Omit<StoredDevice, 'createdAt'> & { createdAt: PgInstant }>(
+    sql`select id as device, device_class as "deviceClass", last_seen_on::text as "lastSeenOn",
+               session_id is not distinct from ${input.sessionId}::uuid as "isThis",
+               created_at as "createdAt"
+        from chat_devices where account_id = ${input.accountId}::uuid and status = 'active'
+        order by chat_devices.created_at, id`,
+    'objects',
+  );
+  return rows.map((row) => ({ ...row, createdAt: toDate(row.createdAt) }));
+}
