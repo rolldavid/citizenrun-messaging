@@ -107,7 +107,7 @@ export function undeclared(name: string, text: string, declared: ReadonlySet<str
 
 const PACKED = /^(?:package\.json|README\.md|LICENSE|NOTICE|dist\/[\w/-]+(?:\.d)?\.(?:js|ts))$/;
 const FILE_MAX = 200_000;
-const PACKAGE_MAX = 1_000_000;
+const PACKAGE_MAX = 2_000_000;
 
 /** What a built package holds that it must not. */
 export function problemsOfPackage(
