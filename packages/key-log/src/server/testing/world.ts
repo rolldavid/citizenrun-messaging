@@ -99,10 +99,6 @@ export class Shelf implements LogStore {
     await this.#check();
     return [...this.pages.keys()].sort()[0] ?? null;
   }
-  async remove(key: string): Promise<void> {
-    await this.#check();
-    this.pages.delete(key);
-  }
 }
 
 /** The application: what is true of each name now, and which names changed. */

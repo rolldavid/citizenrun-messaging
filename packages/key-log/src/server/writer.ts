@@ -19,8 +19,6 @@ export const LOG_LIMITS = {
    * back can show the state before it no longer than a device accepts an old signature.
    */
   signAgainSeconds: 3600,
-  /** So long the journal is kept outside: as long as the oldest backup that may be put back. */
-  journalSeconds: 35 * 24 * 3600,
   /** What one call of `runLog` does at most. */
   steps: 50,
 } as const;
@@ -273,20 +271,6 @@ async function settle(query: Query, writer: LogWriter, head: Head): Promise<bool
   return false;
 }
 
-/** Ends the journal of old epochs outside. The newest one stays, whatever its age. */
-async function dropOld(query: Query, writer: LogWriter, head: Head): Promise<void> {
-  const old = await query(
-    `SELECT epoch FROM log_epochs
-     WHERE journal_state = 'stored' AND epoch < $1 AND made_at < $2 ORDER BY epoch LIMIT 100`,
-    [head.epoch, writer.now() - LOG_LIMITS.journalSeconds],
-  );
-  for (const row of old) {
-    const epoch = whole(row, 'epoch');
-    await writer.store.remove(journalKey(epoch));
-    await query(`UPDATE log_epochs SET journal_state = 'dropped' WHERE epoch = $1`, [epoch]);
-  }
-}
-
 /** Whether a value may follow those that stand under this name. */
 function refusal(value: LogValue | null, before: readonly LogValue[]): Refusal | null {
   const newest = before.at(-1);
@@ -397,7 +381,6 @@ async function step(writer: LogWriter, module: KeyLogModule): Promise<StepDone> 
           : await publish(query, writer, head, chosen.entries, null);
       return { did: 'took', made: made !== null, entries: chosen.entries.length, chosen };
     }
-    await dropOld(query, writer, head);
     const [last] = await query('SELECT root, signed_at FROM log_epochs WHERE epoch = $1', [
       head.epoch,
     ]);

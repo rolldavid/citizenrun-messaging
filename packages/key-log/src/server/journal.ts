@@ -7,7 +7,11 @@ import type { NameSecret } from './keys.ts';
 // noticed, and how it comes forward again to the very same states: the tree follows from its entries
 // alone. Nobody reads it without the secret of the names.
 
-/** A store outside the database whose objects are written once. */
+/**
+ * A store outside the database whose objects are written once. The log takes none away: whoever makes
+ * the backups of its database knows which pages they no longer need. A page may go when every backup
+ * that is still kept has its epoch, and the newest one never.
+ */
 export type LogStore = {
   /** Writes unless the key is there. `exists` must be certain, not a guess. */
   put(key: string, content: Uint8Array): Promise<'stored' | 'exists'>;
@@ -15,7 +19,6 @@ export type LogStore = {
   get(key: string): Promise<Uint8Array | null>;
   /** The first key in the order of the alphabet, or null. */
   first(): Promise<string | null>;
-  remove(key: string): Promise<void>;
 };
 
 export type Entry = { name: Buffer; value: Buffer };

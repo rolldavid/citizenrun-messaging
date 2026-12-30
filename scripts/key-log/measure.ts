@@ -31,7 +31,6 @@ function newestOf(shelf: Shelf): LogStore {
     },
     get: (key) => shelf.get(key),
     first: () => shelf.first(),
-    remove: (key) => shelf.remove(key),
   };
 }
 

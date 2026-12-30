@@ -75,7 +75,7 @@ Every epoch goes, encrypted, to a store outside the database that writes each ke
 - **Pages are missing** (`journal_gap`): the log stands still and gives out nothing. Put back a newer backup, or call `acceptLostJournal` when this database is the newest there is.
 - **Another root for one epoch** (`split`): it stands still for good. A new log needs a new secret and an app that names it.
 
-The pages are kept for 35 days. A backup may not be older than that.
+The log takes no page away. A page holds names, so it should not stay for ever, and the host drops it: when every backup it still keeps has that epoch, and never the newest page. Whoever checks the log from its first epoch needs no pages. The steps in the database are kept for good, and they name nobody.
 
 **So an honest restore never signs a second root for an epoch.** A witness and a device see at most a state that is older for a while; run the log to its end before the server answers again. Two roots under one epoch are therefore no restore, and nobody has to believe that they are one.
 

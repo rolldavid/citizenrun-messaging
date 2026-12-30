@@ -594,13 +594,14 @@ describe('writing', () => {
     expect(await readerOf(at).lookup(BEN)).not.toBeNull();
   });
 
-  it('ends the journal of old epochs and keeps the newest', async () => {
+  it('takes no page of its journal away, and goes on when all but the newest are', async () => {
     const at = await fresh();
     await log(at, [ADA, listOf('ada', 1)]);
     await log(at, [ADA, listOf('ada', 2)]);
-    at.clock.now += LOG_LIMITS.journalSeconds + 60;
+    at.clock.now += 400 * 24 * 3600;
     await runLog(at);
-    expect(at.shelf.pages.size).toBe(1);
+    expect(at.shelf.pages.size).toBe(2);
+    at.shelf.pages.delete(there([...at.shelf.pages.keys()].sort().at(-1)));
     await log(at, [ADA, listOf('ada', 3)]);
     expect(await runLog(at)).toMatchObject({ end: 'quiet' });
   });
