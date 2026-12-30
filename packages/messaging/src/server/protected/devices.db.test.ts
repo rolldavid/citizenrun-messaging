@@ -6,7 +6,13 @@ import type { SignedEntry } from '../../protected/types.ts';
 import { databaseProblems } from '../store/check.ts';
 import { DAY_MS, MINUTE_MS, NOW, later, toldOf, user, waiting } from '../store/testing/world.ts';
 import { deviceSignIns, holdDeviceOfSession, issueProofValue, noteDeviceSeen } from './sessions.ts';
-import { DeviceIdTakenError, deviceLists, readDeviceList, readDevices } from './devices.ts';
+import {
+  DeviceIdTakenError,
+  deviceLists,
+  hasRecoveryKey,
+  readDeviceList,
+  readDevices,
+} from './devices.ts';
 import { claimPackages, countPackages, keyPackages } from './packages.ts';
 import { pairings, readPairing } from './pairings.ts';
 import { PROTECTED_STORE_TABLES } from './tables.ts';
@@ -268,6 +274,7 @@ describe('the list of an account', () => {
     while (number() < listEntries - listReserve) {
       const action = number() % 2 === 0 ? 'recovery_add' : 'recovery_remove';
       expect(await add(action, recovery)).toMatchObject({ ok: true });
+      expect(await hasRecoveryKey(db(), one.account)).toBe(action === 'recovery_add');
     }
     expect(await add('recovery_add', recovery)).toEqual(full);
     expect(await add('remove', two.core.device.device)).toEqual({
@@ -443,6 +450,30 @@ describe('the recovery key', () => {
     expect(await devicesOf(one)).toContain(lost.core.device.device);
     const mine = await readDevices(db(), { accountId: lost.account, sessionId: lost.session });
     expect(mine.find(({ isThis }) => isThis)?.device).toBe(lost.core.device.device);
+  });
+
+  it('is said to its own account, and a new identity begins without one', async () => {
+    const one = await firstPhone(db());
+    const has = () => hasRecoveryKey(db(), one.account);
+    expect(await has()).toBe(false);
+    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
+    const setup = await one.core.recovery.create(secret, SECONDS);
+    await hand(one, { ...setup, view: undefined as never }, 1);
+    expect(await has()).toBe(true);
+    const list = await readDeviceList(db(), { accountId: one.account });
+    expect(Object.keys(list ?? {}).sort()).toEqual(['account', 'entries', 'identity', 'number']);
+    const again = await phone(one.account);
+    const { entry } = await again.core.lists.reset(SECONDS + 60);
+    await db().transaction((tx) =>
+      resetIdentity(tx, {
+        accountId: one.account,
+        sessionId: again.session,
+        entry,
+        signedInAt: NOW,
+        now: NOW,
+      }),
+    );
+    expect(await has()).toBe(false);
   });
 
   it('comes onto no list while recovery is closed', async () => {

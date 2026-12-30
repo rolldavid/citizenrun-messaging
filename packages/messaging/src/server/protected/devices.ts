@@ -130,9 +130,11 @@ export function deviceLists(
     // index: chat_identities_pkey, chat_identities_current
     const made = await tx.execute<never>(
       sql`insert into chat_identities
-            (account_id, identity, state, created_at, list_number, list_hash, list_state)
+            (account_id, identity, state, created_at, list_number, list_hash, list_state,
+             has_recovery_key)
           values (${list.account}::uuid, ${hex(list.identity)}, 'current', ${at(now)},
-                  ${list.number}, ${hex(list.hash)}, ${bytesParam(list.state)})
+                  ${list.number}, ${hex(list.hash)}, ${bytesParam(list.state)},
+                  ${hasRecoveryKeyOn(list)})
           on conflict do nothing`,
     );
     return made.rowCount === 1;
@@ -300,7 +302,8 @@ export function deviceLists(
       await tx.execute<never>(
         sql`update chat_identities
             set list_number = ${list.number}, list_hash = ${hex(list.hash)},
-                list_state = ${bytesParam(list.state)}
+                list_state = ${bytesParam(list.state)},
+                has_recovery_key = ${hasRecoveryKeyOn(list)}
             where account_id = ${accountId}::uuid and identity = ${hex(list.identity)}`,
       );
     }
@@ -409,6 +412,9 @@ export class DeviceIdTakenError extends Error {
   }
 }
 
+const hasRecoveryKeyOn = (list: CheckedList): boolean =>
+  list.devices.some(({ deviceClass }) => deviceClass === 'recovery');
+
 function hex(hash: Hash): SQL {
   return bytesParam(bytesOfHex(hash));
 }
@@ -460,6 +466,17 @@ export type StoredDevice = {
   isThis: boolean;
   createdAt: Date;
 };
+
+/** Whether a recovery key stands on the list of an account. It is for that account and nobody else. */
+export async function hasRecoveryKey(db: Db | Tx, accountId: string): Promise<boolean> {
+  // index: chat_identities_current
+  const [row] = await db.execute<{ has: boolean }>(
+    sql`select has_recovery_key as has
+        from chat_identities where account_id = ${accountId}::uuid and state = 'current'`,
+    'objects',
+  );
+  return row?.has === true;
+}
 
 /** The active devices of an account, in the order in which they came. */
 export async function readDevices(
