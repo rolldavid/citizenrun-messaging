@@ -254,7 +254,10 @@ export type OutgoingRow = {
   isWanted: boolean;
   /** Its chat was deleted while no answer had come: it is not shown, and not sent again. */
   isDropped: boolean;
-  /** It was sent before, and the server has lost its chat. Whether it is there is asked first. */
+  /**
+   * It was sent before, and the server has lost its chat. True until the server was asked whether it is
+   * there. It keeps its id, by which whoever had it knows it again: with the day it can go no more.
+   */
   goesAgain?: boolean;
   replyTo: Uuid | null;
   content: ProtectedContent;

@@ -63,6 +63,8 @@ export const CLIENT_PACE = {
   emptyKeysSeconds: [1_800, 12 * 3_600],
   /** A text older than this is not sent without a question to the server, and then to the person. */
   askAgainAfterSeconds: 24 * 3_600,
+  /** The same for one that had to wait for the day after, because this day's questions for keys were used up. */
+  heldBackSeconds: 36 * 3_600,
   /** The server takes no message id that is a day old. One older than this gets a new one. */
   newIdAfterSeconds: 20 * 3_600,
   /** An id from further ahead was made by nobody. */

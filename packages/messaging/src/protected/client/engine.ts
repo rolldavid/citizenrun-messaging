@@ -1753,6 +1753,11 @@ export class Engine {
    * the server takes no old one. True when something was done about it.
    */
   async #isNotToday(row: OutgoingRow): Promise<boolean> {
+    const age = this.#host.now() - row.time;
+    if (row.goesAgain !== undefined && row.sealed === null && age > CLIENT_PACE.newIdAfterSeconds) {
+      await this.#kept.move((move) => this.#letStand(move, row));
+      return true;
+    }
     if (row.goesAgain === true && row.sealed === null) {
       // A server that was set back may have it in the chat it goes on with. Encrypted once more it would
       // use up a number there, and the other one would miss a text that never was.
@@ -1766,9 +1771,9 @@ export class Engine {
       });
       return true;
     }
-    const age = this.#host.now() - row.time;
-    const { askAgainAfterSeconds, newIdAfterSeconds } = CLIENT_PACE;
-    if (mayGo(row)) {
+    const { askAgainAfterSeconds, heldBackSeconds, newIdAfterSeconds } = CLIENT_PACE;
+    const isHeldBack = row.waitsFor?.reason === 'keys_later' && age <= heldBackSeconds;
+    if (mayGo(row) || isHeldBack) {
       if (row.sealed !== null || age <= newIdAfterSeconds) return false;
       await this.#renew(row);
       return true;
@@ -2022,8 +2027,18 @@ export class Engine {
       if (now === null || now.isDropped) {
         move.dropOutgoing(row.message);
         this.#reader.forgetDropped(move, row.message);
+      } else if (row.goesAgain !== undefined && outcome.state !== 'sending') {
+        await this.#letStand(move, row);
       } else move.putOutgoing({ ...row, ...outcome, waitsFor, sealed: null });
     });
+  }
+  /** One that was to go once more did not. It was sent before, and may not have been read. */
+  async #letStand(move: Move, { message, number }: OutgoingRow): Promise<void> {
+    move.dropOutgoing(message);
+    const text = await move.ownText(message);
+    if (text === null) return;
+    const order = (move.chat(text.chat)?.status?.place ?? 0) + 0.4 + (number % 1_000) / 10_000;
+    move.putText({ ...text, state: 'sent', isUnsure: 'end' }, order);
   }
 
   /** Notes why the texts of a chat stand still, for the screen. */
@@ -2733,6 +2748,17 @@ export class Engine {
     const outgoing = new Set((await this.#kept.outgoing(from)).map(({ message }) => message));
     const above = Math.floor(Math.max(0, ...lines.map(({ line }) => line.place ?? 0))) + 1;
     for (const { order, line } of lines) {
+      if (line.type === 'text') {
+        // It may have come once more before the two were one. The first one counts, as within a chat.
+        const twin = await move.textOf(to, line.from.account, line.message);
+        if (
+          twin.row !== null &&
+          twin.key !== line.key &&
+          twin.row.contentHash === line.contentHash
+        ) {
+          move.put('texts', twin.key, to, 0, null);
+        }
+      }
       if (line.type !== 'text') {
         const note = { ...line, chat: to, place: line.place - above };
         move.put('texts', keyOfNote(line), from, order, null);
@@ -3034,7 +3060,10 @@ export class Engine {
         continue;
       }
       number += 1;
-      const outcome = refusal === null ? {} : { state: 'refused' as const, refusal };
+      // Refused only because the other one had asked first: here is what they asked with.
+      const isFree = row.state === 'refused' && row.refusal === NOT_ACCEPTED;
+      const again = isFree ? { state: 'not_sent' as const, refusal: null } : {};
+      const outcome = refusal === null ? again : { state: 'refused' as const, refusal };
       move.putOutgoing({ ...row, chat: to, number, sealed: null, waitsFor: null, ...outcome });
       move.changeChat(to, { hasOutgoing: true });
       const text = await move.ownText(row.message);

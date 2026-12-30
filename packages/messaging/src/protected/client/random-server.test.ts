@@ -6,10 +6,15 @@ import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 import type { Line } from './rows.ts';
+import { StoreError } from './store.ts';
 
 // Two people write to each other over a server that lies at random, among strangers, and is honest again in
 // the end. Nobody knows beforehand what goes wrong: the rules below hold after every run. A run is told by
 // its seed alone. More of them: PROTECTED_SEEDS=1000:500 runs five hundred from the thousandth on.
+//
+// Every third seed has a server that never lies and is only bad: answers are lost or late, it is
+// overloaded, it forgets a chat. The devices are bad too: their disk is full, or the page ends in the middle
+// of its work and another one goes on. There nobody has to press anything, and every text arrives once.
 
 type Fetched = ProtectedRoutes['POST /chat-queues/envelopes']['answer'];
 type Queues = ProtectedRoutes['GET /chat-queues']['answer'];
@@ -125,8 +130,19 @@ const REFUSALS = [
 const isText = (line: Line) => line.type === 'text';
 const WARNS = ['missing', 'unreadable', 'restarted', 'set_aside', 'new_keys', 'former_device'];
 
+/** Refusals that say nothing of the request itself. */
+const TROUBLES = [
+  [429, 'rate_limited'],
+  [500, 'internal'],
+  [503, 'protected_paused'],
+] as const;
+
+/** How many runs ended with somebody who had to press "Send again". */
+let pressed = 0;
+
 async function run(seed: number): Promise<void> {
   const random = randomFrom(seed);
+  const isTrue = seed % 3 === 0;
   const world = new World();
   const { office } = world;
   const lies: {
@@ -153,8 +169,8 @@ async function run(seed: number): Promise<void> {
   office.fault = () => {
     if (lies.faults === 0 || random(100) >= lies.faults) return null;
     const kind = random(3);
-    if (kind < 2) return kind === 0 ? 'lost' : 'unanswered';
-    const [status, code] = random.of(REFUSALS);
+    if (kind < 2) return kind === 0 ? 'lost' : isTrue && random(4) === 0 ? 'silent' : 'unanswered';
+    const [status, code] = random.of(isTrue ? TROUBLES : REFUSALS);
     return new ServerRefusal(status, code, status === 429 ? 1 + random(30) : null);
   };
 
@@ -168,12 +184,27 @@ async function run(seed: number): Promise<void> {
     [ben, []],
   ]);
   const chatOf = (who: Device): Promise<Uuid> => who.engine.begin(other(who).account);
+  const maybe = new Set<string>();
   let count = 0;
   const write = async (who: Device, word = 'text'): Promise<string> => {
     count += 1;
     const body = `${word} ${String(count)} of ${who === ann ? 'Ann' : 'Ben'}`;
-    written.get(who)?.push(body);
-    await who.write(await chatOf(who), body);
+    if (!isTrue) {
+      written.get(who)?.push(body);
+      await who.write(await chatOf(who), body);
+      return body;
+    }
+    // Without an answer the field keeps the words, and nobody knows yet whether the text was taken.
+    maybe.add(body);
+    const { engine } = who;
+    void (async () => {
+      const chat = await engine.begin(other(who).account);
+      const message = world.newMessage();
+      await engine.send({ chat, message, content: { t: 'text', body, files: [] } });
+      written.get(who)?.push(body);
+      maybe.delete(body);
+    })().catch(() => undefined);
+    await world.settled();
     return body;
   };
   /** People say yes to each other, and to nobody else. */
@@ -243,6 +274,61 @@ async function run(seed: number): Promise<void> {
     },
     honest,
   ];
+  /** Time goes by while it is done: some of it waits for an answer that never comes. */
+  const meanwhile = async (work: Promise<unknown>): Promise<void> => {
+    const now = { isDone: false };
+    const done = work.finally(() => (now.isDone = true));
+    for (;;) {
+      await world.settled();
+      if (now.isDone) break;
+      await world.pass(5);
+    }
+    await done;
+  };
+  const openAgain = (who: Device): Promise<void> => {
+    who.diesAt = Infinity;
+    return meanwhile(who.restart());
+  };
+  const full = new Set<Device>();
+  for (const who of both) {
+    const { disk } = who;
+    who.disk = {
+      ...disk,
+      write: (changes) =>
+        full.has(who) ? Promise.reject(new StoreError('full')) : disk.write(changes),
+    };
+  }
+  const BAD: (() => void)[] = [
+    () => (lies.faults = random.of([5, 20, 60, 100])),
+    () => (lies.faults = 0),
+    () => {
+      if (random(2) === 0) full.clear();
+      else full.add(random.of(both));
+    },
+    // The page ends anywhere in what it does next.
+    () => {
+      const who = random.of(both);
+      who.diesAt = who.moments + 1 + random(40);
+    },
+    () => {
+      const [entry] = [...office.chats].filter(([, { kind }]) => kind === 'dm');
+      if (entry === undefined || !isKnown()) return;
+      office.chats.delete(entry[0]);
+      forgotten.push(entry);
+    },
+    () => {
+      const again = forgotten.pop();
+      if (again === undefined || office.chats.has(again[0])) return;
+      for (const [chat, { kind, people }] of office.chats) {
+        const isTheirs = both.every(({ account }) => people.has(account));
+        if (kind === 'dm' && isTheirs) office.chats.delete(chat);
+      }
+      office.chats.set(...again);
+    },
+  ];
+  /** A server loses what it has, and nobody loses more than that: both had read all of it. */
+  const isKnown = (): boolean =>
+    both.every((who) => [...who.engine.kept.chats.values()].some((one) => one.isAccepted));
   const DOES: (() => Promise<unknown>)[] = [
     () => write(random.of(both)),
     () => write(random.of(both)),
@@ -254,7 +340,7 @@ async function run(seed: number): Promise<void> {
         await accept(who);
       }
     },
-    () => random.of(both).restart(),
+    () => openAgain(random.of(both)),
     async () => {
       const eve = await world.device(`eve${String(strangers.length)}`);
       strangers.push(eve);
@@ -274,10 +360,23 @@ async function run(seed: number): Promise<void> {
   const warnings = new Map(both.map((who) => [who, 0]));
   const steps = 6 + random(12);
   for (let step = 0; step < steps; step += 1) {
-    if (random(2) === 0) random.of(LIES)();
-    await random.of(DOES)();
-    await world.pass(random.of([1, 5, MINUTE, 600, 3_600, DAY]));
+    if (random(2) === 0) random.of(isTrue ? BAD : LIES)();
+    if (isTrue) {
+      for (const who of both) if (who.isOver) await openAgain(who);
+    }
+    const done = random.of(DOES)();
+    if (isTrue) {
+      // It may wait for an answer that never comes, or end with its page.
+      void done.catch(() => undefined);
+      await world.settled();
+    } else await done;
+    // A text of yesterday goes only when its author says so: in a run without a lie none gets that old.
+    await world.pass(random.of([1, 5, MINUTE, 600, 3_600, isTrue ? 10 : DAY]));
     for (const who of both) {
+      who.diesAt = Infinity;
+      if (who.isOver) await openAgain(who);
+    }
+    for (const who of both.filter((one) => !full.has(one))) {
       // No line that warns is taken away by anything a server does.
       const now = await warned(who);
       expect(now).toBeGreaterThanOrEqual(warnings.get(who) ?? 0);
@@ -287,6 +386,12 @@ async function run(seed: number): Promise<void> {
 
   // Honest from here on. Whoever opens the application sees what is there within a day.
   honest();
+  full.clear();
+  for (const who of both) who.diesAt = Infinity;
+  await world.pass(5 * MINUTE);
+  for (const who of both) {
+    if (who.isOver) await openAgain(who);
+  }
   office.hasFrames = true;
   for (let hour = 0; hour < 8; hour += 1) {
     for (const who of both) {
@@ -306,15 +411,18 @@ async function run(seed: number): Promise<void> {
     await world.pass(3 * 3_600);
   }
   // Whoever reads that a text may not have been read sends it again.
-  for (const who of both) {
+  let hasPressed = false;
+  for (const who of isTrue ? [] : both) {
     const chat = await chatOf(who);
     const thread = await chatsOf(who.engine).thread({ chat, before: null, limit: 500 });
     for (const line of thread?.lines ?? []) {
       const body = line.type === 'text' && line.content?.t === 'text' ? line.content.body : null;
       if (line.type !== 'text' || !line.mayBeUnread || !last.includes(body ?? '')) continue;
       await chatsOf(who.engine).sendAgain({ message: line.message });
+      hasPressed = true;
     }
   }
+  if (hasPressed) pressed += 1;
   for (let hour = 0; hour < 4; hour += 1) {
     for (const who of both) {
       await who.engine.look();
@@ -345,20 +453,29 @@ async function run(seed: number): Promise<void> {
     expect(theirs).toContain(last[from === ann ? 0 : 1]);
     // Nothing twice, and nothing under a false name.
     expect(new Set(theirs).size).toBe(theirs.length);
-    expect(theirs.filter((body) => written.get(from)?.includes(body) !== true)).toEqual([]);
+    const known = (body: string): boolean =>
+      written.get(from)?.includes(body) === true || maybe.has(body);
+    expect(theirs.filter((body) => !known(body))).toEqual([]);
+    if (isTrue) {
+      expect((written.get(from) ?? []).filter((body) => !theirs.includes(body))).toEqual([]);
+    }
     // "Sent" says that the other one can open it. Else a line of theirs, or the text itself, says so.
     const thread = await chatsOf(from.engine).thread({
       chat: await chatOf(from),
       before: null,
       limit: 500,
     });
-    const said = (thread?.lines ?? []).flatMap((line) =>
+    const sent = (thread?.lines ?? []).flatMap((line) =>
       line.type === 'text' && line.isOwn && line.state === 'sent' && !line.mayBeUnread
-        ? [line.content?.t === 'text' ? (line.content.body ?? '') : '']
+        ? [{ body: line.content?.t === 'text' ? (line.content.body ?? '') : '', place: line.place }]
         : [],
     );
+    const said = sent.map(({ body }) => body);
     const silent = said.filter((body, at) => {
       if (theirs.includes(body)) return false;
+      // Where the text itself stands, or between the same neighbours: one that went again has others.
+      const place = sent[at]?.place;
+      if (lines.some((line) => WARNS.includes(line.type) && line.place === place)) return false;
       const isThere = (one: string): boolean => theirs.includes(one);
       const before = said.slice(0, at).findLast(isThere);
       const after = said.slice(at).find(isThere);
@@ -391,4 +508,7 @@ describe('a server that lies at random, and is honest again', () => {
     },
     20_000,
   );
+  it('says how often somebody had to press "Send again"', () => {
+    console.info(`${String(pressed)} of ${String(COUNT)} runs needed "Send again"`);
+  });
 });
