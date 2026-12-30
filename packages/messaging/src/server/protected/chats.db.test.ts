@@ -6,6 +6,7 @@ import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import { directWrites } from '../store/direct-writes.ts';
 import { DAY_MS, NOW, later, toldOf } from '../store/testing/world.ts';
 import { deviceLists } from './devices.ts';
+import { dropExpired } from './ending.ts';
 import { noteAccountMoved, noteRoomMoved, readPeople, readQueue } from './queues.ts';
 import {
   noteFetched,
@@ -419,6 +420,110 @@ describe('a request', () => {
     const { ann, ben, chat } = declined;
     expect((await toldOf(db(), chat)).at(-1)).toMatchObject({ u: [ann.account] });
     expect(await listOf(ben)).toEqual([]);
+  });
+
+  describe('that was declined, when both begin another at the same moment', () => {
+    type Tx = Parameters<Parameters<ReturnType<typeof db>['transaction']>[0]>[0];
+    const begins = async (one: Phone, other: Phone) => {
+      const input = {
+        chat: randomUUID(),
+        of: toPerson(other, 'request'),
+        device: await deviceOf(db(), one),
+        start: {
+          ...{ period: 1, epoch: 1, previousPlace: null, text: firstText() },
+          invitation: await invitationFor(db(), [other]),
+        },
+        now: later(DAY_MS),
+      };
+      return { chat: input.chat, run: (tx: Tx) => writes.startChat(tx, input) };
+    };
+    /** `first` has done its work and is not over. `second` waits for it at a lock; then both go on. */
+    async function inOrder<A, B>(
+      first: (tx: Tx) => Promise<A>,
+      second: (tx: Tx) => Promise<B>,
+    ): Promise<[A, B]> {
+      let end = () => {};
+      const over = new Promise<void>((resolve) => {
+        end = resolve;
+      });
+      let one: Promise<A> | undefined;
+      await new Promise<void>((resolve, reject) => {
+        one = db().transaction(async (tx) => {
+          const answer = await first(tx);
+          resolve();
+          await over;
+          return answer;
+        });
+        one.catch(reject);
+      });
+      if (one === undefined) throw new Error('Nothing was begun.');
+      const other = db().transaction(second);
+      for (let waits = false; !waits;) {
+        const { rows } = await db().execute<{ waits: boolean }>(
+          sql`select count(*) > 0 as waits from pg_stat_activity
+              where datname = current_database() and wait_event_type = 'Lock'`,
+        );
+        waits = rows[0]?.waits === true;
+      }
+      end();
+      return [await one, await other];
+    }
+    const chatsOfBoth = async (...both: Phone[]) =>
+      Promise.all(both.map(async (one) => (await listOf(one)).map(({ id }) => id)));
+    const declined = async () => {
+      const pair = await two(db(), 'request');
+      await act(pair.ben, pair.conversationId, 'decline');
+      return pair;
+    };
+    const month = later(31 * DAY_MS);
+    const dayIsOver = (tx: Tx) => dropExpired(tx, { now: month, limit: 1_000 });
+
+    it.each(['ann', 'ben'] as const)(
+      'is one chat, that of %s, once the old one is gone',
+      async (who) => {
+        const { ann, ben } = await declined();
+        await db().transaction(dayIsOver);
+        const [one, other] = who === 'ann' ? [ann, ben] : [ben, ann];
+        const [first, second] = [await begins(one, other), await begins(other, one)];
+        const [made, found] = await inOrder(first.run, second.run);
+        expect(made).toMatchObject({ ok: true, queue: { id: first.chat } });
+        // It stands in the list of whoever came second, as a request to them.
+        expect(found).toEqual(no('request_not_accepted'));
+        expect(await chatsOfBoth(ann, ben)).toEqual([[first.chat], [first.chat]]);
+      },
+    );
+
+    it('is the one of who declined while the old one stands, whoever comes first', async () => {
+      for (const isAnnFirst of [true, false]) {
+        const { ann, ben, chat } = await declined();
+        const [anns, bens] = [await begins(ann, ben), await begins(ben, ann)];
+        const [first, second] = isAnnFirst ? [anns, bens] : [bens, anns];
+        const answers = await inOrder(first.run, second.run);
+        const [her, his] = isAnnFirst ? answers : answers.toReversed();
+        // Before him she hears what she would of one that waits.
+        if (isAnnFirst) expect(her).toMatchObject({ code: 'exists', queue: { id: chat } });
+        else expect(her).toEqual(no('request_not_accepted'));
+        expect(his).toMatchObject({ ok: true, queue: { id: bens.chat } });
+        expect(await readQueue(db(), chat)).toBeNull();
+        expect(await chatsOfBoth(ann, ben)).toEqual([[bens.chat], [bens.chat]]);
+      }
+    });
+
+    it.each(['ann', 'ben'] as const)(
+      'and the old one goes just then, is that of %s',
+      async (who) => {
+        const { ann, ben, chat } = await declined();
+        const [one, other] = who === 'ann' ? [ann, ben] : [ben, ann];
+        const [first, second] = [await begins(one, other), await begins(other, one)];
+        const [, made] = await inOrder(dayIsOver, first.run);
+        expect(made).toMatchObject({ ok: true, queue: { id: first.chat } });
+        const found = await db().transaction(second.run);
+        // It stands in the list of whoever came second, as a request to them.
+        expect(found).toEqual(no('request_not_accepted'));
+        expect(await readQueue(db(), chat)).toBeNull();
+        expect(await chatsOfBoth(ann, ben)).toEqual([[first.chat], [first.chat]]);
+      },
+    );
   });
 
   it('says to an application who may write into the chat, by the rules of a text', async () => {
