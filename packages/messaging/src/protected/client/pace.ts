@@ -15,6 +15,8 @@ export const CLIENT_PACE = {
   retrySeconds: [2, 5, 15, 60, 300],
   /** A text older than this is not sent without a question to the server, and then to the person. */
   askAgainAfterSeconds: 24 * 3_600,
+  /** The server takes no message id that is a day old. One older than this gets a new one. */
+  newIdAfterSeconds: 20 * 3_600,
   /** After the server put off new keys for a chat, it is asked again so much later. */
   renewalPutOffSeconds: 12 * 3_600,
   /** Chats that get new keys in one round without anybody writing. */

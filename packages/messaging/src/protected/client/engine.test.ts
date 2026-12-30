@@ -196,7 +196,7 @@ describe('no text twice and none lost', () => {
       ann.diesAt = before + diesAt;
       const ids = [];
       for (const word of words) {
-        const message = world.newId();
+        const message = world.newMessage();
         ids.push(message);
         const content = { t: 'text', body: word, files: [] } as const;
         if (!ann.isOver) void ann.engine.send({ chat, message, content });
@@ -228,7 +228,7 @@ describe('no text twice and none lost', () => {
       const chat = await ann.engine.begin(ben.account);
       const before = ann.moments;
       ann.diesAt = before + diesAt;
-      const message = world.newId();
+      const message = world.newMessage();
       const content = { t: 'text', body: 'hello', files: [] } as const;
       void ann.engine.send({ chat, message, content });
       await settled();
@@ -320,7 +320,7 @@ describe('a text that cannot go', () => {
   it('is shown once when a server says no and delivers it all the same', async () => {
     const { ann, ben, chat } = await pair();
     const queue = world.office.chats.get(chat);
-    const message = world.newId();
+    const message = world.newMessage();
     let kept: Uint8Array | null = null;
     world.office.fault = (route) =>
       route.endsWith('/texts') && kept === null ? new ServerRefusal(409, 'epoch_over') : null;
@@ -400,6 +400,60 @@ describe('a text that cannot go', () => {
     await ann.engine.sendAgain(second);
     await world.pass(60);
     expect(await ben.reads(chat)).toEqual(['other: first', 'other: arrived', 'other: did not']);
+  });
+
+  it('goes with an id of today when the person sends it on another day', async () => {
+    const { ann, ben, chat } = await pair();
+    world.office.fault = () => 'lost';
+    const first = await ann.write(chat, 'one');
+    const second = world.newMessage();
+    const content = { t: 'text', body: 'two', files: [] } as const;
+    await ann.engine.send({ chat, message: second, content, replyTo: first });
+    ann.kill();
+    world.office.now += 25 * 3_600;
+    world.office.fault = () => null;
+    await ann.restart();
+    // Nothing of the second had left, so nobody is asked whether it arrived.
+    expect((await ann.engine.kept.outgoing(chat)).map(({ state }) => state)).toEqual([
+      'ask_again',
+      'ask_again',
+    ]);
+    await ann.engine.sendAgain(first);
+    await ann.engine.sendAgain(second);
+    await world.pass(60);
+    expect(await ben.reads(chat)).toEqual(['other: first', 'other: one', 'other: two']);
+    expect(await ann.reads(chat)).toEqual(['me: first', 'me: one', 'me: two']);
+    const [, one, two] = await ben.lines(chat);
+    if (one?.type !== 'text' || two?.type !== 'text') throw new Error('no such line');
+    expect([first, second]).not.toContain(one.message);
+    expect(two.replyTo).toBe(one.message);
+  });
+
+  it('asks before a first text goes on another day', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    world.office.fault = () => 'lost';
+    const message = await ann.write(chat, 'hello');
+    world.office.now += 25 * 3_600;
+    world.office.fault = () => null;
+    await world.pass(600);
+    expect(await ann.engine.kept.outgoing(chat)).toMatchObject([{ message, state: 'ask_again' }]);
+    await ann.engine.sendAgain(message);
+    await ben.engine.sync();
+    expect(await ben.reads(chat)).toEqual(['other: hello']);
+  });
+
+  it('that takes another away goes by itself, however long there was no connection', async () => {
+    const { ann, ben, chat } = await pair();
+    const message = await ann.write(chat, 'one');
+    await world.pass(10);
+    world.office.fault = () => 'lost';
+    await ann.engine.remove(chat, message);
+    await world.settled();
+    world.office.now += 30 * 3_600;
+    world.office.fault = () => null;
+    await world.pass(600);
+    expect(await ben.reads(chat)).toEqual(['other: first', 'other: (removed)']);
   });
 
   it('can be thrown away as long as nothing of it has left the device', async () => {
@@ -512,7 +566,7 @@ describe('reading', () => {
     expect(await ann.reads(chat)).toEqual(['me: first', 'me: mine', 'other: forged']);
     expect(await ben.reads(chat)).toEqual(['other: first', 'other: mine', 'me: forged']);
     // Each takes away his own.
-    await ben.engine.send({ chat, message: world.newId(), content: { t: 'remove', message } });
+    await ben.engine.send({ chat, message: world.newMessage(), content: { t: 'remove', message } });
     await world.pass(60);
     expect(await ann.reads(chat)).toEqual(['me: first', 'me: mine', 'other: (removed)']);
   });

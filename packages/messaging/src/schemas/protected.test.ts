@@ -1,0 +1,162 @@
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import type { z } from 'zod';
+import type { ProtectedFrame, ProtectedRoutes } from '../protected/types.ts';
+import { PROTECTED_BYTES_MAX, PROTECTED_LIMITS } from '../protected/types.ts';
+import * as schemas from './protected.ts';
+
+type Plain<T> = T extends readonly (infer Item)[]
+  ? Plain<Item>[]
+  : T extends object
+    ? { -readonly [Key in keyof T]: Plain<T[Key]> }
+    : T;
+type Body<Route extends keyof ProtectedRoutes> = ProtectedRoutes[Route] extends { body: infer B }
+  ? Plain<B>
+  : never;
+type Answer<Route extends keyof ProtectedRoutes> = Plain<ProtectedRoutes[Route]['answer']>;
+type Of<Schema extends z.ZodType> = z.infer<Schema>;
+
+const id = '11111111-1111-4111-8111-111111111111';
+const text = {
+  message: id,
+  period: 1,
+  epoch: 1,
+  envelope: 'AQID',
+  sendNumber: 1,
+  lists: 1,
+  removeHash: 'a'.repeat(96),
+  files: [],
+};
+const start = { period: 1, epoch: 0, previousPlace: null, invitation: null, text: null };
+
+describe('the shapes of protected chats', () => {
+  it('are those of the routes', () => {
+    expectTypeOf<Of<typeof schemas.ProtectedDevicesSchema>>().toEqualTypeOf<
+      Answer<'GET /chat-devices'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedProofValueSchema>>().toEqualTypeOf<
+      Answer<'POST /chat-devices/proofs'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedProofBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-devices/proofs/answer'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedEntryBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-devices/entries'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedPackagesBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-devices/packages'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedPairingBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-devices/pairings'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedPairingSchema>>().toEqualTypeOf<
+      Answer<'GET /chat-devices/pairings/{id}'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedPairingAnswerBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-devices/pairings/{id}'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedResetBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-devices/reset'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedIdentitiesBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-identities'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedIdentitiesSchema>>().toEqualTypeOf<
+      Answer<'POST /chat-identities'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedClaimBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-packages'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedClaimedSchema>>().toEqualTypeOf<
+      Answer<'POST /chat-packages'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedTreesBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-trees'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedChatBodySchema>>().toEqualTypeOf<
+      Body<'POST /protected-chats'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedQueueSchema>>().toEqualTypeOf<
+      Answer<'POST /protected-chats'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedQueuePageSchema>>().toEqualTypeOf<
+      Answer<'GET /chat-queues'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedPeopleSchema>>().toEqualTypeOf<
+      Answer<'GET /chat-queues/{id}/people'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedFetchBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-queues/envelopes'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedEnvelopesSchema>>().toEqualTypeOf<
+      Answer<'POST /chat-queues/envelopes'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedFetchedBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-queues/fetched'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedTextBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-queues/{id}/texts'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedTextTakenSchema>>().toEqualTypeOf<
+      Answer<'POST /chat-queues/{id}/texts'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedRemovalBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-queues/{id}/removals'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedChangeBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-queues/{id}/changes'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedInvitationSchema>>().toEqualTypeOf<
+      Answer<'GET /chat-queues/{id}/invitation'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedStartBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-queues/{id}/periods'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedRejoinBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-queues/{id}/rejoin'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedMessageStateSchema>>().toEqualTypeOf<
+      Answer<'GET /messages/{id}/state'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedFrameSchema>>().toEqualTypeOf<ProtectedFrame>();
+  });
+
+  it('take a text of the largest size, and none above it', () => {
+    const { ProtectedTextBodySchema: body } = schemas;
+    const most = Buffer.alloc(PROTECTED_BYTES_MAX.text).toString('base64url');
+    expect(body.safeParse({ ...text, envelope: most }).success).toBe(true);
+    expect(body.safeParse({ ...text, envelope: `${most}AA` }).success).toBe(false);
+    expect(body.safeParse({ ...text, envelope: '' }).success).toBe(false);
+    expect(body.safeParse({ ...text, envelope: 'AQ==' }).success).toBe(false);
+    expect(body.safeParse({ ...text, body: 'a readable text' }).success).toBe(false);
+  });
+
+  it('name what a chat is about once', () => {
+    const { ProtectedChatBodySchema: body } = schemas;
+    const chat = { chat: id, start };
+    expect(body.safeParse({ ...chat, kind: 'dm', person: id, room: null }).success).toBe(true);
+    expect(body.safeParse({ ...chat, kind: 'own', person: null, room: null }).success).toBe(true);
+    for (const wrong of [
+      { kind: 'dm', person: null, room: null },
+      { kind: 'dm', person: id, room: id },
+      { kind: 'group', person: id, room: null },
+      { kind: 'own', person: id, room: null },
+    ]) {
+      expect(body.safeParse({ ...chat, ...wrong }).success, wrong.kind).toBe(false);
+    }
+  });
+
+  it('take no more chats, people and devices at once than the limits say', () => {
+    const queues = (n: number) => ({
+      queues: Array.from({ length: n }, () => ({ chat: id, after: 0 })),
+    });
+    const { ProtectedFetchBodySchema: fetch, ProtectedIdentitiesBodySchema: identities } = schemas;
+    expect(fetch.safeParse(queues(PROTECTED_LIMITS.queuesPerRequest)).success).toBe(true);
+    expect(fetch.safeParse(queues(PROTECTED_LIMITS.queuesPerRequest + 1)).success).toBe(false);
+    const people = Array.from({ length: PROTECTED_LIMITS.peoplePerRequest + 1 }, () => ({
+      account: id,
+      known: 0,
+      identity: null,
+    }));
+    expect(identities.safeParse({ people, handles: false }).success).toBe(false);
+  });
+});

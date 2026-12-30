@@ -6,7 +6,8 @@ import { memoryStore } from '../client/store-memory.ts';
 import type { DeviceStore } from '../client/store.ts';
 import type { OpenCore, ProtectedContent, Uuid } from '../types.ts';
 import { kit } from './kit.ts';
-import { Office } from './office.ts';
+import { Office, messageIdAt } from './office.ts';
+import type { OfficeOfTests } from './office.ts';
 
 // Devices, their clock and their server, all in memory. A device can be taken away at any moment, as a
 // system ends an application, and opened again from what it had stored by then.
@@ -19,25 +20,33 @@ export const settled = (): Promise<unknown> =>
     setTimeout(resolve, 0);
   });
 
-export class World {
-  readonly office = new Office(kit().start());
+export class WorldAt<O extends OfficeOfTests> {
+  readonly office: O;
   readonly openCore: OpenCore;
   readonly devices: Device[] = [];
   /** Errors nobody has thought of. A test that ends with one has failed. */
   readonly unforeseen: unknown[] = [];
   #timers: { at: number; work: () => void }[] = [];
   #ids = 0;
+  /** Tells the ids of this world from those of others on the same server. */
+  readonly #number: string;
 
-  constructor() {
-    this.openCore = kit().cores();
+  constructor(office: O, number = 0) {
+    this.office = office;
+    this.#number = number.toString(16).padStart(8, '0');
+    this.openCore = kit().cores(number);
   }
 
   newId(): Uuid {
     this.#ids += 1;
-    return `00000000-0000-4000-9000-${String(this.#ids).padStart(12, '0')}`;
+    return `${this.#number}-0000-4000-9000-${String(this.#ids).padStart(12, '0')}`;
+  }
+  /** As an application makes one for a text. */
+  newMessage(): Uuid {
+    return messageIdAt(this.office.now, this.newId());
   }
   account(name: string): Uuid {
-    return `00000000-0000-4000-8000-${name
+    return `${this.#number}-0000-4000-8000-${name
       .split('')
       .map((sign) => sign.charCodeAt(0).toString(16))
       .join('')
@@ -52,11 +61,16 @@ export class World {
       this.#timers = this.#timers.filter((one) => one !== timer);
     };
   }
+  /** Every request that is under way has its answer, and everything that follows from it is done. */
+  async settled(): Promise<void> {
+    do await settled();
+    while (!this.office.isAtRest);
+  }
   /** Time goes by, and what waited for it is done. */
   async pass(seconds: number): Promise<void> {
     const end = this.office.now + seconds;
     for (;;) {
-      await settled();
+      await this.settled();
       const [next] = this.#timers.filter(({ at }) => at <= end).sort((a, b) => a.at - b.at);
       if (next === undefined) break;
       this.#timers = this.#timers.filter((one) => one !== next);
@@ -64,7 +78,7 @@ export class World {
       next.work();
     }
     this.office.now = end;
-    await settled();
+    await this.settled();
   }
 
   /** A device that is open and has done its first round. */
@@ -73,16 +87,25 @@ export class World {
     this.devices.push(device);
     await device.open();
     await device.engine.sync();
-    await settled();
+    await this.settled();
     return device;
   }
 }
 
+/** With the server in memory. */
+export class World extends WorldAt<Office> {
+  constructor() {
+    super(new Office(kit().start()));
+  }
+}
+
 export class Device {
-  readonly world: World;
+  readonly world: WorldAt<OfficeOfTests>;
+  /** Of the sign-in. Another one after the person has signed in again. */
+  session: Uuid;
   readonly account: Uuid;
   /** What is on the disk. */
-  readonly disk: DeviceStore = memoryStore();
+  disk: DeviceStore = memoryStore();
   readonly news: EngineNews[] = [];
   /** The moments at which an application can end: before and after every write and request. */
   moments = 0;
@@ -90,8 +113,9 @@ export class Device {
   #life = { isOver: false };
   #engine: Engine | null = null;
 
-  constructor(world: World, account: Uuid) {
+  constructor(world: WorldAt<OfficeOfTests>, account: Uuid) {
     this.world = world;
+    this.session = world.newId();
     this.account = account;
   }
 
@@ -137,18 +161,22 @@ export class Device {
       get: (table, key) => (life.isOver ? never() : disk.get(table, key)),
       list: (table, group, part) => (life.isOver ? never() : disk.list(table, group, part)),
       write: (changes) => mortal(() => disk.write(changes)),
-      erase: () => disk.erase(),
+      erase: async () => {
+        await disk.erase();
+        this.disk = memoryStore();
+      },
       close: () => Promise.resolve(),
     };
-    const office = world.office.host(
+    const office = world.office.host({
       account,
-      () => this.#engine?.core.device.device ?? '',
-      (frame) => {
+      session: this.session,
+      device: () => this.#engine?.core.device.device ?? '',
+      onFrame: (frame) => {
         if (!life.isOver && frame.type === 'chat_queue') {
           this.#engine?.heard(frame.chat, frame.head);
         }
       },
-    );
+    });
     const engine = await Engine.open(
       {
         openCore: world.openCore,
@@ -164,6 +192,7 @@ export class Device {
             if (!life.isOver) work();
           }),
         newId: () => world.newId(),
+        newMessageId: () => world.newMessage(),
         onUnforeseen: (error) => world.unforeseen.push(error),
       },
       { account, deviceClass: 'ios', keep: 'trusted', onNews: (news) => this.news.push(news) },
@@ -177,7 +206,7 @@ export class Device {
     this.kill();
     await this.open();
     await this.engine.sync();
-    await settled();
+    await this.world.settled();
   }
 
   async lines(chat: Uuid): Promise<Line[]> {
@@ -195,9 +224,9 @@ export class Device {
   }
   /** Writes a text, and gives its id. */
   async write(chat: Uuid, body: string): Promise<Uuid> {
-    const message = this.world.newId();
+    const message = this.world.newMessage();
     await this.engine.send({ chat, message, content: say(body) });
-    await settled();
+    await this.world.settled();
     return message;
   }
   chat(chat: Uuid) {

@@ -15,7 +15,8 @@ export type EntryView = {
 export type Kit = {
   /** The real core compares some times with the clock of the computer. */
   start: () => UnixSeconds;
-  cores: () => OpenCore;
+  /** Another number, another line of ids of the fake core. */
+  cores: (number: number) => OpenCore;
   hashOf: (bytes: Uint8Array) => Hash;
   /** All entries of an account, those of former identities included. */
   read: (account: Uuid, entries: readonly Uint8Array[]) => EntryView[];
@@ -25,8 +26,8 @@ export type Kit = {
 
 const fakeKit: Kit = {
   start: () => 1_800_000_000,
-  cores: () => {
-    let seed = 7;
+  cores: (number) => {
+    let seed = 7 + number * 1_009;
     const random = () => {
       seed = (seed * 48_271) % 2_147_483_647;
       return seed / 2_147_483_647;

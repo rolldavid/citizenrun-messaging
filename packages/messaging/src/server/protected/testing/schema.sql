@@ -126,6 +126,7 @@ create unique index chat_queues_conversation on chat_queues (conversation_id) wh
 create unique index chat_queues_room on chat_queues (room_id) where room_id is not null;
 create unique index chat_queues_account on chat_queues (account_id) where account_id is not null;
 create index chat_queues_unswept on chat_queues (id) where ended_place < head_place;
+create index chat_queues_age on chat_queues (created_at) where conversation_id is not null;
 
 create table chat_envelopes (
   queue_id uuid not null references chat_queues (id) on delete cascade,
@@ -163,6 +164,7 @@ create table chat_cursors (
   constraint chat_cursors_status_check check (status in ('active', 'out'))
 ) with (fillfactor = 80);
 create index chat_cursors_device on chat_cursors (device_id, queue_id);
+create index chat_cursors_out on chat_cursors (queue_id, device_id) where status = 'out';
 create index chat_cursors_rejoin on chat_cursors (queue_id) where rejoin_package is not null;
 
 create table chat_sealed_files (

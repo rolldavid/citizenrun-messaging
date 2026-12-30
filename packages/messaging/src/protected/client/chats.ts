@@ -48,6 +48,12 @@ export interface ProtectedChats {
   match: (ask: { person: Uuid }) => Promise<PersonView>;
   scan: (ask: { person: Uuid; code: string }) => Promise<{ matches: boolean; person: PersonView }>;
 
+  /**
+   * "Start fresh", when `device` says that this one is new and there are others. The server wants a sign-in
+   * of the last minutes, and refuses with `sign_in_again` otherwise.
+   */
+  startFresh: (ask: null) => Promise<null>;
+
   sync: (ask: null) => Promise<null>;
   /** A frame of the server: a chat has something new. */
   heard: (ask: { chat: Uuid; head: number }) => Promise<null>;
@@ -73,7 +79,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
         round: engine.state,
       }),
     list: () => listView(kept),
-    thread: (ask) => threadView(kept, ask, personOf),
+    thread: (ask) => threadView(kept, { ...ask, chat: kept.chatOf(ask.chat) }, personOf),
     chatWith: ({ person }) => engine.begin(person),
     async send(ask) {
       await engine.send(ask);
@@ -116,6 +122,10 @@ export function chatsOf(engine: Engine): ProtectedChats {
     async scan({ person, code }) {
       const { matches, contact } = await engine.compare(person, code);
       return { matches, person: personView(contact) };
+    },
+    async startFresh() {
+      await engine.startFresh();
+      return null;
     },
     async sync() {
       await engine.sync();
@@ -170,6 +180,7 @@ const QUESTIONS = {
   numbers: true,
   match: true,
   scan: true,
+  startFresh: true,
   sync: true,
   heard: true,
 } as const satisfies Record<Question, true>;

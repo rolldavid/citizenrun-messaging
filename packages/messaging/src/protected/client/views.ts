@@ -114,12 +114,22 @@ export type NumbersView = {
 };
 
 /** What stands still for a reason of its own, in the words of the core. */
-function standingOf({ status, trouble, isNew }: ChatRow): Pick<ChatView, 'state' | 'waitsFor'> {
+function standingOf({
+  status,
+  trouble,
+  isNew,
+  outside,
+  isRequest,
+}: ChatRow): Pick<ChatView, 'state' | 'waitsFor'> {
   if (trouble === 'not_in') return { state: 'out', waitsFor: [] };
   if (trouble === 'stopped') {
     return { state: 'held', waitsFor: [{ reason: 'fraud', account: null }] };
   }
-  if (status === null) return { state: isNew ? 'active' : 'starting', waitsFor: [] };
+  if (status === null) {
+    // Not in it yet, but it can be written to: the first text brings the keys.
+    const isOpen = isNew || outside !== null;
+    return { state: isRequest ? 'request' : isOpen ? 'active' : 'starting', waitsFor: [] };
+  }
   return { state: status.state, waitsFor: status.waitsFor };
 }
 
@@ -174,8 +184,8 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
 /** Newest first. A chat somebody has begun and not written in is not among them. */
 export async function listView(kept: Kept): Promise<ChatView[]> {
   const rows = [...kept.chats.values()].filter(
-    ({ status, trouble, last, hasOutgoing }) =>
-      status !== null || trouble !== null || last !== null || hasOutgoing,
+    ({ status, trouble, last, hasOutgoing, outside }) =>
+      status !== null || outside !== null || trouble !== null || last !== null || hasOutgoing,
   );
   const chats = await Promise.all(rows.map((row) => chatView(kept, row)));
   return chats

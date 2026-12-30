@@ -73,6 +73,7 @@ const engine = await Engine.open(
     now,
     later,
     newId,
+    newMessageId,
     onUnforeseen,
   },
   { account, deviceClass: 'ios', keep: 'trusted', onNews },
@@ -82,6 +83,9 @@ await engine.sync();
 
 - **One engine for an account and a device.** Two of them use a key twice. In a browser `oneOfMany` lets one page run it and the others ask that page.
 - **What a screen asks.** `chatsOf(engine)` answers in plain data: the list, a page of a chat, what waits and what was not sent, a request, blocking, reporting, and the numbers two people compare. `askedEngine` and `chatsThrough` carry the same questions between the pages of a browser.
+- **Ids of messages come from the application**, each a version 7 uuid of the moment (`newMessageId`, and the `message` of `send`); another one is refused with `message_id_invalid`. A server takes none that is a day old. What waited longer and is sent all the same, after a question to the person, goes under a new id: a screen takes the id of a line from the line.
+- **A chat can move.** When two people begin one at the same time, one chat is left, and what was written in the other goes there. Whoever asks with the old id gets the chat that is left, whose own id stands in the answer.
+- **"Start fresh"** (`startFresh`) is for an account whose devices are all lost. It needs a new sign-in, and every other device of the account is none any more. Nothing earlier can be read on the new device, and that holds for texts that came between the loss and the fresh start too: they are not sent again. A chat of two goes on with the next text of either, and the other person sees a new identity. A device that was taken off is erased first (`erase`).
 - **An id is no secret.** Texts are told apart by their sender and their id. A second text of one person under one id is not shown; a line says that there is something.
 - **Where rows lie.** `sqliteStore` for a phone, in a file outside every backup; the core seals each row. `indexedDbStore` for a browser the person trusts, sealed by the browser. `memoryStore` for a session alone. Ids, places and times stay readable; no word of a text does.
 - **What was stored is sent.** `send` is answered once the text is on the device. From then on it goes by itself, once, also after the application was closed.

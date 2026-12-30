@@ -116,8 +116,11 @@ export async function readPieces(
   return pieces;
 }
 
-/** Takes away pieces that no invitation names, a day after they came. The answer: objects to delete. */
-export async function dropPieces(tx: Tx, input: { now: Date; limit: number }): Promise<string[]> {
+/** Takes away pieces that no invitation names, a day after they came, and says which objects are to go. */
+export async function dropPieces(
+  tx: Tx,
+  input: { now: Date; limit: number },
+): Promise<{ dropped: number; objectKeys: string[] }> {
   const before = at(after(input.now, -KEPT_SECONDS));
   // index: chat_tree_pieces_age, chat_invitations_tree
   const gone = await tx.execute<{ objectKey: string | null }>(
@@ -131,5 +134,6 @@ export async function dropPieces(tx: Tx, input: { now: Date; limit: number }): P
         returning p.object_key as "objectKey"`,
     'objects',
   );
-  return gone.flatMap(({ objectKey }) => (objectKey === null ? [] : [objectKey]));
+  const objectKeys = gone.flatMap(({ objectKey }) => (objectKey === null ? [] : [objectKey]));
+  return { dropped: gone.length, objectKeys };
 }

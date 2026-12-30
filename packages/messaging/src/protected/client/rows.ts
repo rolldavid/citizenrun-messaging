@@ -2,6 +2,7 @@ import type {
   ChatBrief,
   ChatKind,
   DeviceRef,
+  Hash,
   HeldReason,
   OutgoingState,
   ProtectedContent,
@@ -35,6 +36,8 @@ export type ChatRow = {
   isNew: boolean;
   /** Null before this device has the keys of the chat. */
   status: ChatBrief | null;
+  /** Where the chat stands on the server while this device is not in it and nobody has invited it. */
+  outside: { period: number; place: number } | null;
   /** The place up to which the server was told that this device has it. */
   reported: number;
   /** An invitation that was taken and not yet reported. */
@@ -85,6 +88,8 @@ export type TextRow = {
   /** Handles of its files, sealed for this device. */
   files: readonly Uint8Array[];
   state: 'read' | 'removed' | 'sending' | 'sent';
+  /** Over the words, the reply and the files; null until it was read from its place. */
+  contentHash: Hash | null;
   /** Of an own text: takes its bytes away from the server. */
   removeToken: Uint8Array | null;
 };

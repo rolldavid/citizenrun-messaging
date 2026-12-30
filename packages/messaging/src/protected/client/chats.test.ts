@@ -34,7 +34,7 @@ async function pair() {
   const [ann, ben] = [await world.device('ann'), await world.device('ben')];
   const [anns, bens] = [from(ann), from(ben)];
   const chat = await anns.chatWith({ person: ben.account });
-  await anns.send({ chat, message: world.newId(), content: say('hello'), replyTo: null });
+  await anns.send({ chat, message: world.newMessage(), content: say('hello'), replyTo: null });
   await settled();
   await bens.sync(null);
   return { ann, ben, anns, bens, chat };
@@ -72,7 +72,7 @@ describe('what a screen draws', () => {
     const chat = await chats.chatWith({ person });
     expect(await chats.list(null)).toEqual([]);
     expect(await chats.thread({ chat, ...page })).toMatchObject({ lines: [], hasBefore: false });
-    await chats.send({ chat, message: world.newId(), content: say('hi'), replyTo: null });
+    await chats.send({ chat, message: world.newMessage(), content: say('hi'), replyTo: null });
     await settled();
     expect(await chats.list(null)).toMatchObject([{ other: person, last: { state: 'waiting' } }]);
     const thread = await chats.thread({ chat, ...page });
@@ -81,7 +81,7 @@ describe('what a screen draws', () => {
 
   it('"Waiting to send", "Not sent" with the reason, and both ways out of it', async () => {
     const { anns, bens, chat } = await friends();
-    const [waits, refused, thrown] = [world.newId(), world.newId(), world.newId()];
+    const [waits, refused, thrown] = [world.newMessage(), world.newMessage(), world.newMessage()];
     const lines = async (chats: ProtectedChats) =>
       (await chats.thread({ chat, ...page }))?.lines ?? [];
     world.office.fault = () => 'lost';
@@ -151,7 +151,7 @@ describe('what a screen draws', () => {
 
   it('an answer shows what it answers, until that is taken away', async () => {
     const { anns, bens, chat } = await friends();
-    const [question, answer] = [world.newId(), world.newId()];
+    const [question, answer] = [world.newMessage(), world.newMessage()];
     await anns.send({ chat, message: question, content: say('when?'), replyTo: null });
     await world.pass(10);
     await bens.send({ chat, message: answer, content: say('at five'), replyTo: question });
@@ -200,7 +200,7 @@ describe('what a screen draws', () => {
     const { ann, ben, bens, chat } = await friends();
     const { period, epoch, envelope } = await ann.engine.core.chats.seal({
       chat,
-      message: world.newId(),
+      message: world.newMessage(),
       time: world.office.now + 90 * 86_400,
       replyTo: null,
       content: say('from the future'),
@@ -212,7 +212,7 @@ describe('what a screen draws', () => {
       kind: 'text',
       period,
       epoch,
-      message: world.newId(),
+      message: world.newMessage(),
       bytes: toBase64Url(envelope),
       removeHash: null,
       at: world.office.now,
@@ -292,10 +292,19 @@ describe('Compare', () => {
 });
 
 describe('a question that fails', () => {
+  it('takes no text whose id was not made for it', async () => {
+    const { anns, chat } = await friends();
+    const text = { chat, content: say('hello'), replyTo: null };
+    await expect(anns.send({ ...text, message: world.newId() })).rejects.toEqual(
+      new AskedError('message_id_invalid'),
+    );
+    expect(await anns.thread({ chat, ...page })).toMatchObject({ lines: [{ type: 'text' }] });
+  });
+
   it('says so with a code and none of the words', async () => {
     const { anns, bens, chat } = await pair();
     world.office.fault = () => 'lost';
-    const unknown = world.newId();
+    const unknown = world.newMessage();
     await expect(
       anns.send({ chat: unknown, message: unknown, content: say('a secret'), replyTo: null }),
     ).rejects.toEqual(new AskedError('unknown_chat'));

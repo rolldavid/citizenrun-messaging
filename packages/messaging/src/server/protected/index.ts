@@ -3,6 +3,7 @@
 export * from './sessions.ts';
 export * from './bytes.ts';
 export * from './devices.ts';
+export * from './ending.ts';
 export * from './host.ts';
 export * from './packages.ts';
 export * from './pairings.ts';
@@ -10,4 +11,5 @@ export * from './queues.ts';
 export * from './read.ts';
 export * from './tables.ts';
 export * from './trees.ts';
+export * from './waking.ts';
 export * from './write.ts';

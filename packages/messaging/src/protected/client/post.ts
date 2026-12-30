@@ -119,6 +119,8 @@ export type PersonOfChat = {
   account: Uuid;
   /** Of the newest list. Null: this person has none. */
   number: number | null;
+  /** Those in the group, by the server's book. */
+  devices: readonly Uuid[];
   /** Listed devices without a package. Texts go on without them. */
   absent: readonly Uuid[];
   /** Suspended or closed: an owner's or admin's device takes the person out. */
@@ -177,6 +179,8 @@ export interface Post {
   ownDevices(): Promise<OwnDevices>;
   /** `expected` is the number of the entry before it. */
   entry(entry: Uint8Array, expected: number): Promise<void>;
+  /** A new identity, after every device was lost. The other devices of the account are none any more. */
+  reset(entry: Uint8Array): Promise<void>;
   /** Ties this session to the device, which signs a value of the server for it. */
   tie(prove: ProtectedCore['proveDevice']): Promise<void>;
   givePackages(
