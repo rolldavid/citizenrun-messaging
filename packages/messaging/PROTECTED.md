@@ -282,28 +282,31 @@ Measured with this suite where the row says so. The rest is **calculated** from 
 | Welcome: part for all, for each device               | about 3 KB, 1.4 KB                  |
 | List entry: first, later device                      | about 4 KB, 6.5 KB                  |
 
-**Groups, measured** in Chrome on a desktop computer with other work on it, one device each. Bytes are those of the routes, where base64 adds a third. The times are the longest to expect on such a computer; a phone is slower and has not been measured.
+**Groups, measured** in Chrome on Linux, one device each. Bytes are those of the core; on the way base64 adds a third. The two times are those of an ordinary computer and of the same one with its processor slowed down four times, in place of a middling phone; no real phone has been measured, and loading comes on top.
 
-| People                                      | 2      | 32        | 160        | 256        | 500        | 1,000        |
-| ------------------------------------------- | ------ | --------- | ---------- | ---------- | ---------- | ------------ |
-| Loading the lists of all                    | 4 KB   | 0.1 MB    | 0.6 MB     | 1.0 MB     | 1.9 MB     | 3.8 MB       |
-| Beginning: fetched (packages)               | 9 KB   | 0.3 MB    | 1.4 MB     | 2.2 MB     | 4.3 MB     | 8.7 MB       |
-| Beginning: sent                             | 14 KB  | 0.2 MB    | 1.0 MB     | 1.6 MB     | 3.2 MB     | 6.4 MB       |
-| The first renewals, for each device         | 10 KB  | 1.1 MB    | 3.6 MB     | 5.3 MB     | 9.6 MB     | 18.7 MB      |
-| The first of them, the last of them         | 10 KB  | 51, 20 KB | 206, 27 KB | 321, 32 KB | 612, 26 KB | 1,207, 32 KB |
-| A renewal after them                        | 10 KB  | 20 KB     | 30 KB      | 30 KB      | 40 KB      | 60 KB        |
-| Adding one person: sent                     | 40 KB  | 0.2 MB    | 1.0 MB     | 1.5 MB     | 2.8 MB     | 5.2 MB       |
-| Entering as that person: fetched            | 30 KB  | 0.2 MB    | 1.0 MB     | 1.5 MB     | 2.8 MB     | 5.1 MB       |
-| Adding fifty at once: sent                  | 0.8 MB | 1.0 MB    | 1.0 MB     | 1.0 MB     | 1.2 MB     | 1.2 MB       |
-| Taking one out                              | 80 KB  | 80 KB     | 90 KB      | 90 KB      | 0.1 MB     | 0.1 MB       |
-| Time to begin                               | 0.03 s | 0.1 s     | 0.3 s      | 0.6 s      | 1.0 s      | 1.9 s        |
-| Time to open the stored group and the lists | 0.06 s | 0.1 s     | 0.2 s      | 0.3 s      | 0.5 s      | 1.1 s        |
-| Time to read 200 waiting texts              | 0.9 s  | 0.9 s     | 1.8 s      | 1.9 s      | 2.5 s      | 6.0 s        |
-| Stored: group and lists                     | 0.6 MB | 1.0 MB    | 2.5 MB     | 3.6 MB     | 6.3 MB     | 11.4 MB      |
-| Memory of the core, group open              | 6 MB   | 9 MB      | 20 MB      | 28 MB      | 47 MB      | 84 MB        |
+| People                                      | 2            | 32         | 160        | 256        | 500        | 1,000        |
+| ------------------------------------------- | ------------ | ---------- | ---------- | ---------- | ---------- | ------------ |
+| Loading the lists of all                    | 4 KB         | 0.1 MB     | 0.6 MB     | 1.0 MB     | 1.9 MB     | 3.8 MB       |
+| Beginning: fetched (packages)               | 9 KB         | 0.3 MB     | 1.4 MB     | 2.2 MB     | 4.3 MB     | 8.7 MB       |
+| Beginning: sent                             | 14 KB        | 0.2 MB     | 1.0 MB     | 1.6 MB     | 3.2 MB     | 6.4 MB       |
+| The first renewals, for each device         | 10 KB        | 1.1 MB     | 3.6 MB     | 5.3 MB     | 9.6 MB     | 18.7 MB      |
+| The first of them, the last of them         | 10 KB        | 51, 20 KB  | 206, 27 KB | 321, 32 KB | 612, 26 KB | 1,207, 32 KB |
+| A renewal after them                        | 10 KB        | 20 KB      | 30 KB      | 30 KB      | 40 KB      | 60 KB        |
+| Adding one person: sent                     | 40 KB        | 0.2 MB     | 1.0 MB     | 1.5 MB     | 2.8 MB     | 5.2 MB       |
+| Entering as that person: fetched            | 30 KB        | 0.2 MB     | 1.0 MB     | 1.5 MB     | 2.8 MB     | 5.1 MB       |
+| Adding fifty at once: sent                  | 0.8 MB       | 1.0 MB     | 1.0 MB     | 1.0 MB     | 1.2 MB     | 1.2 MB       |
+| Taking one out                              | 80 KB        | 80 KB      | 90 KB      | 90 KB      | 0.1 MB     | 0.1 MB       |
+| Time to begin                               | 0.03, 0.1 s  | 0.2, 0.5 s | 0.6, 2.2 s | 0.8, 2.2 s | 1.0, 5.8 s | 2.8, 8.9 s   |
+| Time to read the first renewals             | 0.01, 0.04 s | 1.2, 3.9 s | 4.2, 16 s  | 6.1, 16 s  | 8.6, 45 s  | 22, 68 s     |
+| Time to open the stored group and the lists | 0.1, 0.2 s   | 0.1, 0.4 s | 0.4, 1.1 s | 0.5, 1.1 s | 0.7, 2.6 s | 1.5, 3.7 s   |
+| Time to read 200 waiting texts              | 0.7, 1.9 s   | 1.1, 4.4 s | 1.7, 5.4 s | 2.2, 5.1 s | 2.4, 12 s  | 5.5, 21 s    |
+| Stored: group and lists                     | 0.6 MB       | 1.0 MB     | 2.5 MB     | 3.6 MB     | 6.3 MB     | 11.4 MB      |
+| Memory of the core, group open              | 6 MB         | 9 MB       | 20 MB      | 28 MB      | 47 MB      | 84 MB        |
 
 - **A renewal sends no pieces of the tree.** Whoever adds the first person after the first renewals sends nearly the whole tree once, which is the 5.2 MB above. The next one sends only what is new.
-- **Reading the first renewals of a full group writes 180 MB**, because each writes the tree anew, and takes 20 seconds. It is work for the background.
+- **Reading the first renewals of a full group writes 180 MB**, because each writes the tree anew. It is work for the background.
+- **250 people with four devices each** cost what 1,000 people with one cost, except for taking a person out (0.3 MB), the lists (5.7 MB) and what is stored (16 MB).
+- **At the usual sizes**, with the processor slowed down: with 15, 50 and 150 people, entering and writing the first text takes 0.1, 0.3 and 0.6 seconds and loads 0.1, 0.4 and 0.9 MB. Adding the first person after the renewals takes 0.1, 0.3 and 0.5 seconds and sends 0.1, 0.4 and 0.9 MB.
 - `groupPeople` and `groupDevices` are values, so that they can be lowered when phones have been measured.
 
 ## 9. The core of tests
