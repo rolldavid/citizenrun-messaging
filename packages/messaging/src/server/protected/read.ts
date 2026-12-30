@@ -18,8 +18,6 @@ import type { StoredPiece } from './trees.ts';
 const ANSWER_BYTES = 1024 * 1024;
 /** Envelopes of one chat in one answer, so that small ones do not fill it for ever. */
 const ENVELOPES_PER_CHAT = 200;
-/** Chats in one request. */
-export const QUEUES_PER_REQUEST = 200;
 export const QUEUES_PAGE = 100;
 /** Devices named for one chat that ask to be taken in again. The others follow. */
 const REJOINS_PER_CHAT = 8;
