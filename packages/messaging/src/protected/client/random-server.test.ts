@@ -15,6 +15,11 @@ import { StoreError } from './store.ts';
 // Every third seed has a server that never lies and is only bad: answers are lost or late, it is
 // overloaded, it forgets a chat. The devices are bad too: their disk is full, or the page ends in the middle
 // of its work and another one goes on. There nobody has to press anything, and every text arrives once.
+//
+// No device ever takes a person for accepted whom its owner did not accept under that person's own name, as
+// the group proves it. "Accept" in a chat that has not opened yet, under a name only the server gave, counts
+// for nobody: under the true name the chat is a request again, nothing of the reader goes there, and the
+// server has learned no more than that the chat was accepted, which it could have claimed anyway.
 
 type Fetched = ProtectedRoutes['POST /chat-queues/envelopes']['answer'];
 type Queues = ProtectedRoutes['GET /chat-queues']['answer'];
@@ -226,15 +231,21 @@ async function run(seed: number, story: string[]): Promise<void> {
   /** Said to a chat of which only the server had told whose it is. */
   const unopened = new Set<string>();
   const unasked: string[] = [];
+  /** Who is in a chat of two with this one, whatever the server says of it. */
+  const trulyIn = (chat: Uuid | undefined, account: Uuid): Uuid | undefined => {
+    const [, there] = [...office.chats, ...forgotten].find(([id]) => id === chat) ?? [];
+    return there?.kind === 'dm' && there.people.has(account)
+      ? [...there.people.keys()].find((one) => one !== account)
+      : undefined;
+  };
   const host = office.host.bind(office);
   office.host = (session) => {
     const own = host(session);
     const { account } = session;
     const isTold = (what: string, chat: Uuid | undefined): void => {
-      const [, there] = [...office.chats, ...forgotten].find(([id]) => id === chat) ?? [];
-      const person = [...(there?.people.keys() ?? [])].find((one) => one !== account);
+      const person = trulyIn(chat, account);
       if (what === 'accept' && unopened.has(`${account} in ${String(chat)}`)) return;
-      if (person !== undefined && there?.kind === 'dm' && !yes.has(yesOf(account, person))) {
+      if (person !== undefined && !yes.has(yesOf(account, person))) {
         unasked.push(`${what} for ${yesOf(account, person)}`);
       }
     };
@@ -277,6 +288,14 @@ async function run(seed: number, story: string[]): Promise<void> {
       await world.settled();
     }
     expect(unasked).toEqual([]);
+    // No device ever takes a person for accepted whom its owner did not accept under that person's own name.
+    const taken = [...who.engine.kept.chats.values()].flatMap((row) => {
+      const person = trulyIn(row.chat, who.account);
+      if (row.status === null || person === undefined) return [];
+      const isTaken = row.isAccepted || !row.waitsForYes || row.status.state === 'active';
+      return isTaken && !yes.has(yesOf(who.account, person)) ? [yesOf(who.account, person)] : [];
+    });
+    expect(taken).toEqual([]);
   };
   /** Whoever writes to somebody who does not ask on the screen says yes. */
   const writesTo = async (who: Device): Promise<void> => {
@@ -312,10 +331,11 @@ async function run(seed: number, story: string[]): Promise<void> {
   const accept = async (who: Device): Promise<void> => {
     for (const { chat, other: person, isRequest } of await chatsOf(who.engine).list(null)) {
       if (isRequest && person === other(who).account) {
-        yes.add(yesOf(who.account, person));
-        // Of a chat this device could not open yet only the server has said who asks. The person said yes in
-        // that very chat, and the server hears it. Whom it counts for is for the group to say: under
-        // another name it stands as a request, and nobody there learns what was read.
+        // Of a chat this device could not open yet only the server has said who asks. The yes is said in that
+        // very chat, and the server hears it: it learns nothing it could not have claimed. Under a name that
+        // is not theirs it counts for nobody, neither for the one who was named nor for the one who asks.
+        const truly = trulyIn(chat, who.account);
+        if (truly === undefined || truly === person) yes.add(yesOf(who.account, person));
         const { chats } = who.engine.kept;
         if (chats.get(chat)?.status == null) unopened.add(`${who.account} in ${chat}`);
         await who.engine.accept(chat).catch(() => undefined);
@@ -760,6 +780,17 @@ async function run(seed: number, story: string[]): Promise<void> {
     // Every text is somewhere: nothing was dropped without a word.
     const own = (thread?.lines ?? []).filter((line) => line.type === 'text' && line.isOwn);
     expect(own.length).toBeGreaterThanOrEqual(written.get(from)?.length ?? 0);
+  }
+  // Whoever asks is on the screen, once the server says truly who it is.
+  for (const who of both) {
+    const list = await chatsOf(who.engine).list(null);
+    const hidden = strangers.filter(({ account }) => {
+      const isThere = [...office.chats.keys()].some(
+        (chat) => trulyIn(chat, account) === who.account,
+      );
+      return isThere && !list.some((one) => one.other === account);
+    });
+    expect(hidden.map(({ account }) => account)).toEqual([]);
   }
   for (const eve of strangers) {
     for (const { chat } of eve.engine.kept.chats.values()) {
