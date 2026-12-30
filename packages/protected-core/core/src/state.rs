@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::crypto::{Crypto, Key};
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
+use crate::pack::{pack, unpack};
 use crate::text::LogState;
 use crate::wire::{Format, Id, Writer};
 
@@ -178,7 +179,8 @@ impl Saved {
         for (key, value) in values.iter() {
             if self.0.get(key) != Some(value) {
                 let name = record_name(crypto, prefix, key)?;
-                let plain = Zeroizing::new(Writer::default().vec(key).vec(value).done());
+                let packed = Zeroizing::new(pack(value));
+                let plain = Zeroizing::new(Writer::default().vec(key).vec(&packed).done());
                 writes.insert(name.clone(), Some(sealer.seal(crypto, &name, &plain)?));
                 self.0.insert(key.clone(), value.clone());
             }
@@ -206,7 +208,7 @@ impl Saved {
         let plain = sealer.open(crypto, name, sealed)?;
         let mut r = crate::wire::Reader::plain(&plain);
         let key = r.vec()?.to_vec();
-        let value = r.vec()?.to_vec();
+        let value = unpack(r.vec()?).map_err(|_| Error::StateDamaged)?;
         r.end().map_err(|_| Error::StateDamaged)?;
         self.0.insert(key, value);
         Ok(())

@@ -328,6 +328,8 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
     let mut kept = BTreeMap::new();
     ann.records(&mut kept);
     println!("            records of {}", kb(kept.values().sum()));
+    // The library writes the tree as numbers in JSON; a record holds it as bytes.
+    assert!(kept.values().sum::<usize>() < 16 << 20);
     let mut take = |who: usize, invitation: &Invitation, place| {
         join(watched.remove(&who).unwrap(), invitation, place)
     };

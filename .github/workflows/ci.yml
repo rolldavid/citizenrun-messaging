@@ -83,6 +83,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets --profile quick -- -D warnings
       - run: cargo test --locked -p protected-core --profile quick
+      # Other mathematics and no MLS library, from the text of the standards alone.
+      - name: Read a conversation of the core with OpenSSL
+        run: |
+          cargo run --locked --quiet -p protected-core --profile quick --example conversation \
+            > "$RUNNER_TEMP/conversation.json"
+          node check/node/conversation.mjs "$RUNNER_TEMP/conversation.json"
       - name: Test the check of the log
         if: hashFiles('packages/key-log/rust/Cargo.lock') != ''
         working-directory: packages/key-log/rust
