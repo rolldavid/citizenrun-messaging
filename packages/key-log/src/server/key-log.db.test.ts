@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { inspect } from 'node:util';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { checkFollow, checkHistory, checkLookup } from './check.ts';
 import type { LogPool } from './database.ts';
 import { journalKey, openPage, sealPage } from './journal.ts';
@@ -31,7 +31,8 @@ import {
 } from './writer.ts';
 
 const databases = new Databases();
-afterAll(() => databases.end());
+// After each test and not at the end, where fifty of them would take longer than a hook may.
+afterEach(() => databases.end());
 
 const fails = (code: string): object =>
   expect.objectContaining({ name: 'LogError', code }) as object;

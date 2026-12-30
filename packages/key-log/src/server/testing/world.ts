@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { env } from 'node:process';
+import { cwd, env } from 'node:process';
 import pg from 'pg';
 import type { CheckKeys } from '../check.ts';
 import type { LogStore } from '../journal.ts';
@@ -12,7 +12,7 @@ import { migrateLog } from '../schema.ts';
 import type { LogSource, LogWriter, Pending, Refusal } from '../writer.ts';
 import { beginLog, publicKeyOf } from '../writer.ts';
 
-// Databases of their own on the server named by MESSAGING_TEST_SERVER, dropped at the end.
+// Databases of their own on the server named by MESSAGING_TEST_SERVER, dropped after each test.
 
 function serverUrl(database: string): string {
   const given = env['MESSAGING_TEST_SERVER'];
@@ -36,13 +36,16 @@ async function onServer(...lines: string[]): Promise<void> {
   }
 }
 
+/** Whose run left a database behind, when one was stopped: the last word of the folder it ran in. */
+const FOLDER = (/[a-z0-9]{1,16}$/u.exec(cwd().toLowerCase()) ?? ['tests'])[0];
+
 export class Databases {
   readonly #made: string[] = [];
   readonly #open = new Map<pg.Pool, Set<pg.PoolClient>>();
 
   /** An empty database, or a copy of another one as a backup would hold it. */
   async make(copyOf?: string): Promise<{ name: string; pool: pg.Pool }> {
-    const name = `keylog_test_${String(Date.now())}_${randomBytes(4).toString('hex')}`;
+    const name = `keylog_test_${FOLDER}_${String(Date.now())}_${randomBytes(4).toString('hex')}`;
     await onServer(`CREATE DATABASE ${name}${copyOf === undefined ? '' : ` TEMPLATE ${copyOf}`}`);
     this.#made.push(name);
     return { name, pool: this.connect(name) };
@@ -71,7 +74,8 @@ export class Databases {
     for (const pool of [...this.#open.keys()]) {
       await this.close(pool);
     }
-    await onServer(...this.#made.map((name) => `DROP DATABASE IF EXISTS ${name} WITH (FORCE)`));
+    const made = this.#made.splice(0);
+    await onServer(...made.map((name) => `DROP DATABASE IF EXISTS ${name} WITH (FORCE)`));
   }
 }
 
