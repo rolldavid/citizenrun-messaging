@@ -265,6 +265,27 @@ describe('a text its author took back', () => {
     expect(seen).toContain('other: four');
     expect(await read(ann, ben)).not.toContain('me: three');
   });
+  it('is not discarded while it waits: the other one has read it already', async () => {
+    const { ann, ben, chat } = await pair();
+    const three = await ann.write(chat, 'three');
+    await rounds(ben);
+    lose();
+    await ben.write(chat, 'four');
+    await rounds(ben, ben);
+    world.office.fault = (route, device) =>
+      device === ann.id && /^POST .*\/(texts|changes)$/.test(route)
+        ? new ServerRefusal(500, 'internal', null)
+        : null;
+    await rounds(ann, ann);
+    const waiting = await ann.engine.kept.outgoing(await chatWith(ann, ben));
+    const again = waiting.filter(({ goesAgain }) => goesAgain !== undefined);
+    expect(again.map(({ message }) => message)).toEqual([three]);
+    expect(await ann.engine.discard(three)).toBe(false);
+    world.office.fault = () => null;
+    await hours(3, ann, ben);
+    expect(await read(ann, ben)).toContain('me: three');
+    expect(await read(ben, ann)).toContain('other: three');
+  });
 });
 
 describe('a conversation that was deleted', () => {
