@@ -84,6 +84,7 @@ describe('a built package', () => {
     '// see prototype/notes',
     '//# sourceMappingURL=a.js.map',
     '{"dependencies":{"a":"workspace:*"}}',
+    '{"url":"git+https://github.com/someone/citizenrun-messaging.git"}',
   ])('points nowhere outside: %s', (text) => {
     expect(check('dist/a.js', text)).not.toEqual([]);
   });

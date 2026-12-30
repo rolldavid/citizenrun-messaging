@@ -1,13 +1,8 @@
 {
   "name": "@citizenrun/messaging",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Rules and shapes of direct messages, private groups and moderated discussions",
   "license": "Apache-2.0",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/rolldavid/citizenrun-messaging.git",
-    "directory": "packages/messaging"
-  },
   "type": "module",
   "sideEffects": false,
   "exports": {

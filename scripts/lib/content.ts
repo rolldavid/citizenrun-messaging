@@ -43,6 +43,11 @@ const FOREIGN: readonly Rule[] = [
   { what: 'the prototype', pattern: /\bprototype\// },
   { what: 'an import of the app', pattern: /['"]@\// },
   { what: 'a link to a source map', pattern: /sourceMappingURL=/ },
+  // Until the repository is public, a package names no address of it.
+  {
+    what: 'the address of this repository',
+    pattern: /github\.com[/:][\w-]+\/citizenrun-messaging/,
+  },
   {
     what: 'an unreleased dependency',
     pattern: /"(?:workspace|link|file|portal|git\+ssh|catalog):/,
