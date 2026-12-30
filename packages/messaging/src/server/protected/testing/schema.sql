@@ -114,10 +114,6 @@ create table chat_queues (
   lists bigint not null default 1,
   -- The highest number in the last roster of a group; 0 while none is known.
   roster_top bigint not null default 0,
-  -- Since when two rosters are kept, for a change left out somebody the room still names, and the highest
-  -- number of the one before it.
-  split_at timestamptz,
-  first_top bigint not null default 0,
   change_due text not null default 'all',
   -- Changes that only renewed keys: the first ones, in a group those of its period, then those of a day.
   renewals_first integer not null default 0,
@@ -140,7 +136,6 @@ create unique index chat_queues_conversation on chat_queues (conversation_id) wh
 create unique index chat_queues_room on chat_queues (room_id) where room_id is not null;
 create unique index chat_queues_account on chat_queues (account_id) where account_id is not null;
 create index chat_queues_unswept on chat_queues (id) where ended_place < head_place;
-create index chat_queues_split on chat_queues (split_at) where split_at is not null;
 create index chat_queues_age on chat_queues (created_at) where conversation_id is not null;
 
 create table chat_envelopes (
@@ -189,9 +184,6 @@ create table chat_people (
   -- In a group, as the last roster has it: the role in the keys, and which change gave it.
   role text,
   since bigint,
-  -- The same in the roster before that change, until a new period.
-  first_role text,
-  first_since bigint,
   -- Of what is counted for a whole group, how much was this person's: by the day, and by the hour.
   renewals integer not null default 0,
   renewals_since timestamptz,
@@ -200,8 +192,6 @@ create table chat_people (
   constraint chat_people_pkey primary key (queue_id, account_id),
   constraint chat_people_role_check check (case when role is null then since is null
     else role in ('owner', 'admin', 'member', 'invited') and since is not null end),
-  constraint chat_people_first_check check (case when first_role is null then first_since is null
-    else first_role in ('owner', 'admin', 'member', 'invited') and first_since is not null end),
   constraint chat_people_cleared_check check (cleared_place >= 0)
 );
 create index chat_people_account on chat_people (account_id);
