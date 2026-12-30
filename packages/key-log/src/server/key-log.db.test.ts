@@ -547,9 +547,14 @@ describe('a log that was set back', () => {
     const state = { epoch: 3, root: page.root.toString('hex') };
     const signature = stranger.sign(vrf, state, page.time);
     const theirs = { ...page, signer: stranger.name, signature };
+    const ours = there(back.shelf.pages.get(key));
     back.shelf.pages.set(key, sealPage(back.names, vrf, theirs));
-    expect(await runLog(back)).toMatchObject({ end: 'split', caughtUp: 0 });
+    expect(await runLog(back)).toMatchObject({ end: 'wrong_key', caughtUp: 0 });
     expect(await rows(back, 'SELECT epoch::int FROM log_head')).toEqual([{ epoch: before.epoch }]);
+    await expect(readerOf(back).state()).rejects.toEqual(fails('stopped'));
+    // With the true page in its place it goes on.
+    back.shelf.pages.set(key, ours);
+    expect(await runLog(back)).toMatchObject({ end: 'quiet', caughtUp: 3 });
     // A key that was in use before is no stranger.
     const known = await setBack();
     const older = await keysOf(known.back);
@@ -573,9 +578,10 @@ describe('a log that was set back', () => {
     );
     at.shelf.pages.clear();
     at.clock.now += LOG_LIMITS.signAgainSeconds;
-    expect(await runLog(at)).toMatchObject({ end: 'split' });
+    expect(await runLog(at)).toMatchObject({ end: 'unproven' });
     at.app.set(ADA, listOf('ada', 1));
-    expect(await runLog(at)).toMatchObject({ end: 'split', epochs: 0 });
+    expect(await runLog(at)).toMatchObject({ end: 'unproven', epochs: 0 });
+    await expect(readerOf(at).state()).rejects.toEqual(fails('stopped'));
     expect(await rows(at, 'SELECT signed_at, signature FROM log_epochs WHERE epoch = 1')).toEqual([
       before,
     ]);
@@ -604,7 +610,54 @@ describe('a log that was set back', () => {
     expect(await runLog(back)).toMatchObject({ end: 'journal_gap', epochs: 0 });
     // Another state than the one that was shown under the number: that is no gap.
     back.app.newest = { epoch: 3, root: 'ab'.repeat(32) };
-    expect(await runLog(back)).toMatchObject({ end: 'split' });
+    expect(await runLog(back)).toMatchObject({ end: 'unproven' });
+  });
+
+  it('stands still under another key that signs, and goes on when its own is back', async () => {
+    const at = await fresh();
+    await log(at, [ADA, listOf('ada', 1)]);
+    const before = there(await readerOf(at).state());
+    at.app.set(BEN, listOf('ben', 1));
+    at.clock.now += LOG_LIMITS.signAgainSeconds;
+    const signer = new StateSigner(newSecrets().signer);
+    for (let runs = 0; runs < 2; runs += 1) {
+      expect(await runLog({ ...at, signer })).toMatchObject({ end: 'wrong_key', epochs: 0 });
+      await expect(readerOf(at).state()).rejects.toEqual(fails('stopped'));
+    }
+    // A loss that is none cannot be accepted, and nothing was signed with the other key.
+    await acceptLostJournal(at.pool);
+    await expect(readerOf(at).state()).rejects.toEqual(fails('stopped'));
+    expect(await runLog(at)).toMatchObject({ end: 'quiet', epochs: 1 });
+    const { signer: name, state } = there(await readerOf(at).state());
+    expect({ name, epoch: state.epoch }).toEqual({ name: before.signer, epoch: 2 });
+  });
+
+  it('stands still beside a wrong note of what was shown, and goes on when that is right', async () => {
+    const at = await fresh();
+    await log(at, [ADA, listOf('ada', 1)]);
+    await log(at, [BEN, listOf('ben', 1)]);
+    const right = at.app.newest;
+    for (const epoch of [1, 2]) {
+      at.app.newest = { epoch, root: 'ab'.repeat(32) };
+      expect(await runLog(at)).toMatchObject({ end: 'unproven' });
+      await expect(readerOf(at).state()).rejects.toEqual(fails('stopped'));
+      // The note stays as it is, for a person to look at.
+      expect(at.app.newest).toEqual({ epoch, root: 'ab'.repeat(32) });
+      at.app.newest = epoch === 1 ? right : null;
+      expect(await runLog(at)).toMatchObject({ end: 'quiet' });
+      expect(at.app.newest).toEqual(right);
+      expect(await readerOf(at).lookup(BEN)).not.toBeNull();
+    }
+  });
+
+  it('gives out nothing while it comes forward to what it was stopped for', async () => {
+    const { at, back } = await setBack();
+    const newest = there(await readerOf(at).state()).state;
+    back.app.newest = { ...newest, root: 'ab'.repeat(32) };
+    expect(await runLog(back)).toMatchObject({ end: 'unproven', caughtUp: 3 });
+    await expect(readerOf(back).state()).rejects.toEqual(fails('stopped'));
+    back.app.newest = newest;
+    expect(await runLog(back)).toMatchObject({ end: 'quiet', caughtUp: 0 });
   });
 
   it('notes what it is about to show before anybody can see it', async () => {
