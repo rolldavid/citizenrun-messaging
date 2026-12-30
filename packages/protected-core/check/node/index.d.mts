@@ -1,5 +1,6 @@
 type DeviceClass = 'ios' | 'android' | 'web' | 'recovery';
-type ListAction = 'first' | 'add' | 'remove' | 'replace' | 'recovery_add' | 'recovery_remove';
+type ListAction =
+  'first' | 'add' | 'remove' | 'replace' | 'recovery_add' | 'recovery_remove' | 'recovery_replace';
 
 /** Hashes and keys are lower case hexadecimal, times are seconds since 1970. */
 export type CheckedList = {
@@ -16,6 +17,8 @@ export type CheckedList = {
     device: string;
     deviceClass: DeviceClass;
     by: string;
+    /** Whose place was taken: for `recovery_replace` alone. */
+    gone: string | null;
     time: number;
     /** The pairing it answers. */
     request: string | null;

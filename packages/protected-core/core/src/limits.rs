@@ -19,6 +19,8 @@ pub const ARCHIVE_STALE: u64 = 14 * DAY;
 pub const FILES_PER_TEXT: usize = 10;
 pub const DEVICE_NAME: usize = 60;
 pub const FILE_PIECE: usize = 64 * KB;
+/// How many files one device seals and opens at the same time.
+pub const FILES_AT_ONCE: usize = 16;
 pub const FILE_BYTES: u64 = 250 * 1024 * 1024;
 pub const DAY: u64 = 86_400;
 /// How far ahead the clock of another device may be.
@@ -41,7 +43,10 @@ pub mod max {
     pub const LINK_ANSWER: usize = 4 * KB;
     pub const COMPARE_CODE: usize = 256;
     pub const LOG_PROOF: usize = 256 * KB;
-    pub const ARCHIVE_PIECE: usize = 1024 * KB;
+    pub const RECOVERY_KEY: usize = 8 * KB;
+    /// Plain lines of one piece of the archive, and the whole piece.
+    pub const ARCHIVE_LINES: usize = 1024 * KB;
+    pub const ARCHIVE_PIECE: usize = ARCHIVE_LINES + 16 * KB;
     pub const BODY: usize = 16 * KB;
 }
 

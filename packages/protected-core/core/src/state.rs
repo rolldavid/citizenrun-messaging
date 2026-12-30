@@ -49,6 +49,12 @@ impl Keys {
     pub fn public(&self) -> &[u8] {
         &self.public.0
     }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.pair.0
+    }
+    pub(crate) fn read(bytes: &[u8]) -> Result<SignatureKeyPair> {
+        SignatureKeyPair::tls_deserialize_exact_bytes(bytes).map_err(|_| Error::Malformed)
+    }
 }
 impl Drop for Keys {
     fn drop(&mut self) {

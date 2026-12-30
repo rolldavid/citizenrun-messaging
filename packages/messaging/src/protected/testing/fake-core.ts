@@ -235,11 +235,16 @@ type StoredRecovery = {
 
 const entryHash = (entry: Entry): string => fakeHash(JSON.stringify(entry));
 const viewOf = (entry: Entry): ListEntryView => {
-  const { account, identity, number, previous, action, device, deviceClass, by, time } = entry;
+  const { account, identity, number, previous, action, device, deviceClass, by, gone, time } =
+    entry;
   const hash = entryHash(entry);
-  return { account, identity, number, previous, hash, action, device, deviceClass, by, time };
+  return { account, identity, number, previous, hash, action, device, deviceClass, by, gone, time };
 };
 const keyOf = (ref: DeviceRef): string => `${ref.account}/${ref.device}`;
+
+const isFull = (devices: readonly ListedDevice[]): boolean =>
+  devices.filter(({ deviceClass }) => deviceClass !== 'recovery').length >=
+  PROTECTED_LIMITS.devicesPerAccount;
 
 /** The devices after the last entry. Refuses a list that the real core would refuse. */
 function devicesOf(entries: readonly Entry[]): ListedDevice[] {
@@ -271,6 +276,14 @@ function devicesOf(entries: readonly Entry[]): ListedDevice[] {
       case 'replace':
         devices = [...devices.filter((device) => device.device !== entry.by), added];
         break;
+      case 'recovery_replace': {
+        const goes = devices.find(({ device }) => device === entry.gone);
+        if (goes === undefined || goes.deviceClass === 'recovery' || !isFull(devices)) {
+          return refuse('list_invalid');
+        }
+        devices = [...devices.filter((device) => device !== goes), added];
+        break;
+      }
       case 'remove':
       case 'recovery_remove':
         if (!devices.some((device) => device.device === entry.device)) {
@@ -420,6 +433,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       device,
       deviceClass: kind,
       by: own.device,
+      gone: null,
       time: now,
     };
   };
@@ -1624,10 +1638,18 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (sealed.key !== key || last?.device !== recoveryId(key)) {
             return refuse('archive_damaged');
           }
+          const isTaken = given.gone !== undefined;
+          if (isFull(devicesOf(entries)) !== isTaken) {
+            return refuse(isTaken ? 'list_invalid' : 'too_many_devices');
+          }
           own.entries = entries;
           own.state = 'waiting';
           recovery = { device: last.device, key, read: 0, time: now };
-          const next = signed({ ...sign('add', own.device, deviceClass, now), by: last.device });
+          const next = signed({
+            ...sign(isTaken ? 'recovery_replace' : 'add', own.device, deviceClass, now),
+            by: last.device,
+            gone: given.gone ?? null,
+          });
           return { writes: [...next.writes, keep('recovery', recovery)], entry: next.entry };
         }),
       read: (bytes) =>
