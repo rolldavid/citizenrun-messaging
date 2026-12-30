@@ -18,6 +18,7 @@ const open: WorldAt<Desk>[] = [];
 function newWorld(): WorldAt<Desk> {
   worlds += 1;
   const world = new WorldAt(new Desk(db(), kit().start(), checksOfTests()), worlds);
+  world.office.slowest = () => Math.min(...open.map(({ office }) => office.now));
   open.push(world);
   return world;
 }
@@ -546,6 +547,19 @@ describe('how far somebody has read, and "Delete conversation"', () => {
     await world.pass(60);
     expect((await again.reads(chat)).slice(-1)).toEqual(['other: hello again']);
     expect(await listOf(again)).toHaveLength(1);
+  });
+
+  it('stays as it is when a month goes by in another world on this database', async () => {
+    const [ahead, { world, ann, ben, chat }] = [await two(), await two()];
+    // The request stands, and he has not heard of it yet.
+    ben.kill();
+    await ann.write(chat, 'hello');
+    await ahead.world.pass(31 * 86_400);
+    await ahead.ann.engine.sync();
+    await ben.restart();
+    const message = world.newMessage();
+    await ben.engine.send({ chat, message, content: say('from ben') });
+    expect(await listOf(ben)).toMatchObject([{ chat, isRequest: true }]);
   });
 
   it('declines a request without a word to who asked', async () => {
