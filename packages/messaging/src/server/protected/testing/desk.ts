@@ -183,12 +183,19 @@ export class Desk implements OfficeOfTests {
   #date(): Date {
     return new Date(this.now * 1_000);
   }
+  /**
+   * The daily work goes over the whole database. Where several worlds share one it goes by the clock that
+   * is furthest behind, or it takes away what is of today in another world.
+   */
+  slowest: () => UnixSeconds = () => this.now;
   #swept: UnixSeconds;
   /** What the application's daily work takes away: old requests, proofs, codes and packages. */
   async #dayIsOver(): Promise<void> {
-    if (this.now - this.#swept < 86_400) return;
-    this.#swept = this.now;
-    await this.db.transaction((tx) => dropExpired(tx, { now: this.#date(), limit: 1_000 }));
+    const seconds = this.slowest();
+    if (seconds - this.#swept < 86_400) return;
+    this.#swept = seconds;
+    const now = new Date(seconds * 1_000);
+    await this.db.transaction((tx) => dropExpired(tx, { now, limit: 1_000 }));
   }
 
   host(me: SessionOfTests): Omit<HttpPostHost, 'later'> {
@@ -240,7 +247,12 @@ export class Desk implements OfficeOfTests {
       accept: (conversation) =>
         this.#during(async () => {
           if (this.fault('accept', me.device()) !== null) throw new Error('no answer');
-          const input = { viewerId: me.account, conversationId: conversation ?? '' };
+          // The application's route has the conversation in its path. Without one it cannot be asked.
+          if (conversation === null) {
+            this.broken.push('accept without a conversation');
+            throw new Error('no answer');
+          }
+          const input = { viewerId: me.account, conversationId: conversation };
           const done = await this.db.transaction((tx) => acceptConversation(tx, input));
           if (!done.ok) no(done.code);
           await this.#sendFrames();

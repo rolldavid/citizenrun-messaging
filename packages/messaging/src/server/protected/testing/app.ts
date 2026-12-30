@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { fakeHash, fakeLogProof } from '../../../protected/testing/fake-core.ts';
+import { ProtectedError } from '../../../protected/types.ts';
 import type {
   DeviceClass,
   DeviceRef,
@@ -304,10 +305,16 @@ export class App {
           await core.chats.skip(chat, place, false, SECONDS);
           continue;
         }
-        const { item } = await core.chats.open(
-          { chat, period, place, kind, message, bytes },
-          SECONDS,
-        );
+        const open = () => core.chats.open({ chat, period, place, kind, message, bytes }, SECONDS);
+        const { item } = await open().catch(async (error: unknown) => {
+          if (!(error instanceof ProtectedError) || error.code !== 'list_older') throw error;
+          // It goes by a list that is new here. With that the same place opens.
+          const now = await readPeople(this.db, chat, null);
+          for (const { account } of now?.people ?? []) {
+            if (account !== this.account) await this.learn(account);
+          }
+          return open();
+        });
         items.push(item);
         if (item.type === 'text' && item.content.t === 'text') {
           this.read.set(chat, [...(this.read.get(chat) ?? []), item.content.body ?? '']);
