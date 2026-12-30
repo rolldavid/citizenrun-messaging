@@ -34,6 +34,9 @@ fn trace_lines() -> usize {
     lines.and_then(|n| n.parse().ok()).unwrap_or(60)
 }
 
+/// Why a text is not shown, though it was read.
+const HAS_LEFT: &str = "of somebody who said before it that they leave";
+
 struct Random(u64);
 impl Random {
     fn next(&mut self) -> u64 {
@@ -812,7 +815,9 @@ impl World {
         if !is_silent || !self.status(at).unchecked.is_empty() {
             self.learn_all(at);
         }
-        if self.makes_what_is_due(at) {
+        // What holds up no text may wait: somebody to be taken in, or out who said that they leave.
+        let may_wait = self.status(at).brief.state == ChatState::Active && self.random.is(40);
+        if !may_wait && self.makes_what_is_due(at) {
             return;
         }
         self.texts += 1;
@@ -1219,6 +1224,8 @@ impl World {
             Some("read before")
         } else if heard.is_some_and(|(last, _)| running <= last) {
             Some("after a later one of its author")
+        } else if book.leaving.contains(&author.account) {
+            Some(HAS_LEFT)
         } else {
             None
         };
@@ -1267,6 +1274,15 @@ impl World {
                 } else {
                     "texts read"
                 });
+            }
+            (Some(Item::Unreadable { error, from, .. }), Some(HAS_LEFT)) => {
+                if (error, from) != ("has_left", Some(author)) {
+                    self.fail(&format!("{at} opens {slot} of somebody who left: {error}"));
+                }
+                // It came, so nothing is missing after it.
+                let book = &mut self.devices[at].book;
+                book.heard.insert(author, (running, before + 1));
+                self.count(HAS_LEFT);
             }
             (Some(Item::Unreadable { .. }), Some(why)) => self.count(why),
             // Its author has another identity by now, and this device never knew the former one.

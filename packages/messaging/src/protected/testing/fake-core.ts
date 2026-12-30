@@ -848,9 +848,19 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return JSON.stringify(next) === JSON.stringify(chat.binding.roster) ? null : next;
   };
 
-  /** Whether a change has to come before the next text. In a group only when a device has to go. */
-  const goesFirst = (chat: StoredChat, change: NeededChange | null): boolean =>
-    change !== null && (chat.binding.kind !== 'group' || change.remove.length > 0);
+  /**
+   * Whether a change has to come before the next text. In a group only when a device has to go, and not for
+   * the word of somebody that they leave: whoever says so and stays in the room could never be taken out.
+   */
+  const goesFirst = (chat: StoredChat, change: NeededChange | null, now: number): boolean => {
+    if (change === null || chat.binding.kind !== 'group') return change !== null;
+    const onlyLeaves = ({ account: of, device }: DeviceRef): boolean =>
+      chat.leaving.includes(of) &&
+      !isFraud(of) &&
+      !chat.stopped.some((one) => one.account === of) &&
+      (listFor(of, now)?.devices.some((one) => one.device === device) ?? false);
+    return !change.remove.every(onlyLeaves);
+  };
 
   const wholeOf = (chatId: Uuid, now: number): ChatStatus => {
     const chat = chatOf(chatId);
@@ -863,7 +873,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           ? 'request'
           : waitsFor.length > 0
             ? 'held'
-            : goesFirst(chat, change)
+            : goesFirst(chat, change, now)
               ? 'change_needed'
               : 'active';
     return plain({
@@ -1230,6 +1240,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (!isMine(text.from) && text.running <= heard) {
       return refuse('repeated');
     }
+    // It has arrived, and does not count.
+    if (text.from.device !== me().device && chat.leaving.includes(text.from.account)) {
+      chat.heard[keyOf(text.from)] = Math.max(heard, text.running);
+      return refuse('has_left');
+    }
     if (text.logState !== null) {
       hear(text.logState, chatId, text.from.account, now);
     }
@@ -1242,7 +1257,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (isLater(text.content)) {
       return refuse('too_new');
     }
-    if (text.content.t === 'leave') {
+    if (text.content.t === 'leave' && !chat.leaving.includes(text.from.account)) {
       chat.leaving.push(text.from.account);
     }
     return {
@@ -2067,8 +2082,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const status = briefOf(seal.chat, seal.time);
           const canSend = chat.state === 'active' || chat.state === 'starting';
           const isHeld = status.waitsFor.some(({ reason }) => reason !== 'device_waiting');
-          const isBlocked = goesFirst(chat, needed(chat, seal.time));
-          if (!canSend || chat.waitsForYes || isHeld || isBlocked) {
+          const isBlocked = goesFirst(chat, needed(chat, seal.time), seal.time);
+          // After the own `leave` nobody would be shown it. The word itself may be said again.
+          const hasLeft = chat.leaving.includes(account) && seal.content.t !== 'leave';
+          if (!canSend || chat.waitsForYes || isHeld || isBlocked || hasLeft) {
             return refuse('held');
           }
           if (chat.pending !== null) {
@@ -2451,10 +2468,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         place: envelope.place,
         kind: envelope.kind,
         error: error.code,
-        from:
-          error.code === 'log_split' || error.code === 'repeated' || error.code === 'too_new'
-            ? fromBytes<Text>(envelope.bytes, 'text').from
-            : null,
+        from: ['log_split', 'repeated', 'too_new', 'has_left'].includes(error.code)
+          ? fromBytes<Text>(envelope.bytes, 'text').from
+          : null,
       };
       if (envelope.kind === 'change') {
         chat.state = 'broken';
