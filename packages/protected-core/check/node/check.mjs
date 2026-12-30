@@ -167,6 +167,24 @@ refuses(/^not_a_member$/, () =>
   checks.checkPackage({ ...device, device: v.tablet }, bytes(v.package)),
 );
 
+// Who is in a group and as what, from the roster beside an invitation.
+const r = JSON.parse(readFileSync(new URL('../rosters.json', import.meta.url), 'utf8'));
+assert.deepEqual(checks.readRoster(bytes(r.roster)), { people: r.people });
+assert.deepEqual(
+  r.people.map(({ role }) => role),
+  ['owner', 'admin', 'member', 'invited', 'invited'],
+);
+const everybody = checks.readRoster(bytes(r.full)).people;
+assert.equal(new Set(everybody.map(({ account }) => account)).size, 1_000);
+for (const { what, code, roster } of r.refused) {
+  assert.deepEqual(
+    answerOf(() => checks.readRoster(bytes(roster))),
+    { code },
+    what,
+  );
+}
+refuses(/^malformed$/, () => checks.readRoster(new Uint8Array(2 ** 20)));
+
 const proof = bytes(v.proof.signature);
 const value = bytes(v.proof.value);
 checks.checkProof(device, v.proof.session, value, proof);
