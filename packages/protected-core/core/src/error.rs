@@ -33,6 +33,7 @@ errors! {
     ListFull = "list_full",
     ListAhead = "list_ahead",
     OwnListFraud = "own_list_fraud",
+    EntryPending = "entry_pending",
     SignatureInvalid = "signature_invalid",
     TooManyDevices = "too_many_devices",
     TooManyPeople = "too_many_people",

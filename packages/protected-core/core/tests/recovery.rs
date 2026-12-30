@@ -81,6 +81,10 @@ fn is_ready_only_after_the_passkey_opened_it() {
 fn a_passkey_that_was_asked_before_makes_a_recovery_key_all_the_same() {
     let (mut ann, _) = first(ANN);
     let lost = ann.recovery_create(&passkey(9), NOW).unwrap();
+    // It never left the device. Without that word no other one is signed.
+    let again = ann.recovery_create(&passkey(9), NOW + 1);
+    assert_eq!(again.err(), Some(Error::EntryPending));
+    ann.list_release(&lost.entry).unwrap();
     let setup = ann.recovery_create(&passkey(9), NOW + 1).unwrap();
     assert_ne!(lost.device, setup.device);
     ann.list_accepted(&setup.entry, NOW + 1).unwrap();

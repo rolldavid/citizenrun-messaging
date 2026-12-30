@@ -43,7 +43,10 @@ async function identity(account: Uuid, of: number, length = LENGTH): Promise<Ide
   await core.lists.accepted(one);
   chain.push(await entry(one));
   while (chain.length < length) {
-    twins.push(await entry((await core.lists.replace(start)).entry, true));
+    const twin = (await core.lists.replace(start)).entry;
+    twins.push(await entry(twin, true));
+    // Given up, and kept all the same by whoever it was sent to.
+    await core.lists.release(twin);
     const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
     const next =
       chain.length % 2 === 1

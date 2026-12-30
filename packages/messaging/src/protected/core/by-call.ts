@@ -93,6 +93,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         remove: (of, now) => ask('lists.remove', { device: of, now }),
         replace: (now) => ask('lists.replace', { now }),
         accepted: (entry) => ask('lists.accepted', { entry }),
+        release: (entry) => ask('lists.release', { entry }),
         learn: (input) => ask('lists.learn', input),
         contact: (of, now) => value('lists.contact', { account: of, now }),
         own: (now) => value('lists.own', { now }),

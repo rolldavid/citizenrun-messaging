@@ -192,6 +192,10 @@ impl Core {
                 let list = self.list_accepted(&of.entry.0, time)?;
                 Ok(json!({ "state": answer(self.state())?, "list": answer(list)? }))
             }
+            "lists.release" => {
+                self.list_release(&read::<OfEntry>(input)?.entry.0)?;
+                Ok(json!({}))
+            }
             "lists.learn" => {
                 let learned = self.learn(read::<LearnInput>(input)?)?;
                 Ok(json!({ "contact": answer(learned.contact)?, "news": answer(learned.news)? }))

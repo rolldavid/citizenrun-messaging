@@ -203,10 +203,11 @@ describe('the list of an account', () => {
     const { one, two } = await pair();
     const three = await phone(one.account);
     await link(one, three);
-    const removals = [
-      await one.core.lists.remove(two.core.device.device, SECONDS),
-      await one.core.lists.remove(three.core.device.device, SECONDS),
-    ];
+    const first = await one.core.lists.remove(two.core.device.device, SECONDS);
+    // A device signs a second one only when it has given up the first.
+    await one.core.lists.release(first.entry);
+    const second = await one.core.lists.remove(three.core.device.device, SECONDS);
+    const removals = [first, second];
     const results = await Promise.all(
       removals.map((entry) =>
         db().transaction((tx) =>

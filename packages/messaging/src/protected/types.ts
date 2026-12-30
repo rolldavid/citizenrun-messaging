@@ -275,6 +275,11 @@ export const PROTECTED_ERRORS = [
    * recovery key. Reading and writing go on. `lists.reset` ends it.
    */
   'own_list_fraud',
+  /**
+   * This device has signed an entry for the next number of its list, and signs no other one before the list
+   * has come as far. Send the stored bytes again, or give them up with `lists.release`.
+   */
+  'entry_pending',
   'signature_invalid',
   'too_many_devices',
   'too_many_people',
@@ -389,6 +394,11 @@ export type ContactView = {
   firstSeen: UnixSeconds | null;
   /** True as long as the person has the same identity. A new device does not end it. */
   compared: { at: UnixSeconds; stillTrue: boolean } | null;
+  /**
+   * Of the own account with `fraud`, else false: one of the two entries is one that this device signed and
+   * gave up with `lists.release`. It can explain them and excludes nothing.
+   */
+  isOwnSecond: boolean;
 };
 
 export type LearnInput = {
@@ -975,6 +985,12 @@ export interface ProtectedCore {
     replace(now: UnixSeconds): Promise<SignedEntry>;
     /** The own entry stands: the server took it. */
     accepted(entry: Uint8Array): Promise<Moved & { list: ListView }>;
+    /**
+     * Gives up an entry this device signed, so that another one can be signed under its number. Only when it
+     * never left the device, or when the server has refused it for good and the person has pressed again.
+     * Never by itself: whoever kept the first one then has two.
+     */
+    release(entry: Uint8Array): Promise<Moved>;
     learn(input: LearnInput): Promise<LearnedList>;
     contact(account: Uuid, now: UnixSeconds): Promise<ContactView>;
     own(now: UnixSeconds): Promise<ListView | null>;

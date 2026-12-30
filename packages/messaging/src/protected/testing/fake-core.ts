@@ -264,6 +264,10 @@ type StoredDevice = {
   link: { offer: Offer; secret: string } | null;
   /** The newest word of another own device on the archive, until its key is on the list known here. */
   archive: { device: Uuid; key: string; time: number } | null;
+  /** The entry this device signed last, and the hashes of those it gave up. */
+  signed: Entry | null;
+  released: string[];
+  isOwnSecond: boolean;
 };
 type StoredRecovery = {
   device: Uuid;
@@ -461,6 +465,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     checked: { account: null, handle: null },
     link: null,
     archive: null,
+    signed: null,
+    released: [],
+    isOwnSecond: false,
   };
   let isKnown = false;
   let isClosed = false;
@@ -547,9 +554,19 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       time: now,
     };
   };
+  /** Signed for the next number of this list, and not given up. */
+  const pendingOn = (entries: readonly Entry[]): Entry | null => {
+    const last = entries.at(-1);
+    const { signed: one } = own;
+    if (one === null || last === undefined || one.identity !== last.identity) return null;
+    return one.number > last.number ? one : null;
+  };
   const signed = (entry: Entry) => {
     if (entry.action !== 'first') {
+      const pending = pendingOn(own.entries);
+      if (pending !== null && entryHash(pending) !== entryHash(entry)) refuse('entry_pending');
       devicesOf([...own.entries, entry]);
+      own.signed = entry;
     }
     return { writes: [ownRecord()], entry: toBytes(entry), view: viewOf(entry) };
   };
@@ -565,6 +582,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         identityChangedAt: of === account ? own.changedAt : null,
         firstSeen: null,
         compared: null,
+        isOwnSecond: of === account && own.isOwnSecond,
       };
     }
     const list = listOf(contact.entries, now);
@@ -591,6 +609,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
                 contact.compared.identity === identityOf(contact) &&
                 contact.compared.own === own.entries.at(-1)?.identity,
             },
+      isOwnSecond: false,
     };
   };
 
@@ -1242,6 +1261,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           own.turns += 1;
           own.changedAt = learnt.now;
         }
+        const isGivenUp = [...book.entries, ...entries].some((entry) =>
+          own.released.includes(entryHash(entry)),
+        );
+        own.isOwnSecond = book.fraud && (own.isOwnSecond || isGivenUp);
         const writes = setOwn({ ...book, former });
         const isMine = own.entries.some(({ device }) => device === own.device);
         if (isChanged && !isMine) own.state = 'replaced';
@@ -1504,6 +1527,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }),
       replace: (now) =>
         call(() => {
+          if (own.state !== 'active' && own.state !== 'state_old') refuse('device_not_active');
           const before = own.device;
           const entry = { ...sign('replace', id(), deviceClass, now), by: before };
           return signed(entry);
@@ -1533,6 +1557,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             own.link = null;
             own.was = null;
             own.changedAt = null;
+            own.isOwnSecond = false;
           }
           if (entry.action === 'replace' && entry.by === own.device) {
             own.device = entry.device;
@@ -1540,6 +1565,15 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             chats.clear();
           }
           return answer(setOwn({ entries: next, fraud: !isFirst && own.fraud, former }));
+        }),
+      release: (bytes) =>
+        call(() => {
+          const hash = entryHash(fromBytes<Entry>(bytes, 'entry'));
+          if (own.released.includes(hash)) return { writes: [] };
+          if (own.signed === null || entryHash(own.signed) !== hash) return refuse('list_invalid');
+          own.signed = null;
+          own.released = [...own.released, hash].slice(-32);
+          return { writes: [ownRecord()] };
         }),
       learn,
       contact: (of, now) => call(() => plain(viewContact(of, now))),
@@ -1591,13 +1625,17 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (found.expiresAt < now) {
             return refuse('link_expired');
           }
-          const entry = { ...sign('add', found.device, found.deviceClass, now), request };
-          const next = signed(entry);
+          const pending = pendingOn(own.entries);
+          const isAgain = pending?.request === request;
+          const entry =
+            pending !== null && isAgain
+              ? pending
+              : { ...sign('add', found.device, found.deviceClass, now), request };
+          if (pending !== null && !isAgain) return refuse('entry_pending');
           const group = [...chats.entries()].find(([, chat]) => chat.binding.kind === 'own');
           if (group === undefined) {
             return refuse('chat_not_open');
           }
-          requests.delete(request);
           const member = { account, device: entry.device, deviceClass: entry.deviceClass };
           const { prepared, writes } = prepare(
             group[0],
@@ -1606,6 +1644,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             [],
             refreshed(group[1], now),
           );
+          const next = signed(entry);
           return {
             writes: [...next.writes, ...writes],
             entry: next.entry,
@@ -2017,15 +2056,16 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           mustBeOneList();
           const listed = devicesOf(own.entries);
           if (listed.some((one) => one.deviceClass === 'recovery')) refuse('list_invalid');
+          const made = id();
+          const next = signed(sign('recovery_add', made, 'recovery', now));
           recovery = {
-            device: id(),
+            device: made,
             key: secretOf(secret),
             isHeard: false,
             isChecked: false,
             read: 0,
             time: now,
           };
-          const next = signed(sign('recovery_add', recovery.device, 'recovery', now));
           return {
             writes: [...next.writes, keep('recovery', recovery)],
             entry: next.entry,
@@ -2082,6 +2122,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (isFull(devicesOf(entries)) !== isTaken) {
             return refuse(isTaken ? 'list_invalid' : 'too_many_devices');
           }
+          const pending = pendingOn(entries);
+          const gone = given.gone ?? null;
+          if (pending !== null && pending.gone !== gone) return refuse('entry_pending');
           own.entries = entries;
           own.state = 'waiting';
           recovery = {
@@ -2092,11 +2135,13 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             read: 0,
             time: now,
           };
-          const next = signed({
-            ...sign(isTaken ? 'recovery_replace' : 'add', own.device, deviceClass, now),
-            by: last.device,
-            gone: given.gone ?? null,
-          });
+          const next = signed(
+            pending ?? {
+              ...sign(isTaken ? 'recovery_replace' : 'add', own.device, deviceClass, now),
+              by: last.device,
+              gone,
+            },
+          );
           return { writes: [...next.writes, keep('recovery', recovery)], entry: next.entry };
         }),
       read: (bytes) =>

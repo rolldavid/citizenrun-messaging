@@ -668,6 +668,7 @@ describe('the core of tests', () => {
   it('two entries with one number are fraud, and two roots of one epoch are two logs', async () => {
     const { ann, ben } = await pair();
     const entry = await ann.core.lists.remove(ann.core.device.device, NOW);
+    await ann.core.lists.release(entry.entry);
     const twin = await ann.core.lists.remove(ann.core.device.device, NOW + 1);
     const learned = await ben.core.lists.learn({
       account: ANN,

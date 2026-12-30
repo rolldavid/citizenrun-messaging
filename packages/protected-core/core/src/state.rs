@@ -111,6 +111,23 @@ pub struct DeviceRecord {
     /// The newest word on the archive, for a recovery key that is not on the list this device knows.
     #[serde(default)]
     pub archive: Option<crate::recovery::Said>,
+    /// The entry this device signed last. Until the list has come as far, no other one is signed.
+    #[serde(default)]
+    pub signed: Option<SignedOnce>,
+    /// Entries that were given up, by their hashes, the newest last. The server may have kept them.
+    #[serde(default)]
+    pub released: Vec<Hex<48>>,
+    /// One of them stands in the two versions of the own list. That can explain them, and excludes no thief.
+    #[serde(default)]
+    pub is_own_second: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SignedOnce {
+    pub identity: Hex<48>,
+    pub number: u32,
+    pub hash: Hex<48>,
+    pub entry: Raw,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

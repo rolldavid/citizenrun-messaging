@@ -93,6 +93,8 @@ pub struct ContactView {
     pub identity_changed_at: Option<u64>,
     pub first_seen: Option<u64>,
     pub compared: Option<ComparedView>,
+    /// Of the own account with `fraud`: an entry this device signed and gave up is one of the two.
+    pub is_own_second: bool,
 }
 
 pub struct SignedEntry {
@@ -310,6 +312,9 @@ impl Core {
                 lost: Vec::new(),
                 fraud: false,
                 archive: None,
+                signed: None,
+                released: Vec::new(),
+                is_own_second: false,
             },
         };
         let lost_ids = lost.iter().filter_map(|key| key.strip_prefix("contact/"));
@@ -501,6 +506,7 @@ impl Core {
                     .filter(|_| *account == self.known.account),
                 first_seen: None,
                 compared: None,
+                is_own_second: *account == self.known.account && self.device.is_own_second,
             };
         };
         let record = &contact.record;
@@ -528,6 +534,7 @@ impl Core {
                         .as_ref()
                         .is_some_and(|l| l.identity == c.own.0),
             }),
+            is_own_second: false,
         }
     }
 
@@ -572,6 +579,42 @@ impl Core {
         })
     }
 
+    /// The entry that was signed for the next number of the list, unless it was given up.
+    pub(crate) fn entry_pending(&self, list: &List) -> Option<&SignedOnce> {
+        let signed = self.device.signed.as_ref();
+        signed.filter(|s| s.identity.0 == list.identity && s.number > list.number())
+    }
+
+    /// The last step of every call that signs one, stored with whatever else the call gives out.
+    pub(crate) fn note_signed(&mut self, entry: &[u8]) -> Result<()> {
+        let (claim, _) = lists::claims(entry)?;
+        self.device.signed = Some(SignedOnce {
+            identity: Hex(claim.identity.ok_or(Error::Internal)?),
+            number: claim.number,
+            hash: Hex(lists::hash_of(&self.crypto, entry)?),
+            entry: Raw(entry.to_vec()),
+        });
+        self.save_device()
+    }
+
+    /// The entry never left the device, or the server has refused it for good. The next one gets the same
+    /// number, so whoever holds this one can show two.
+    pub fn list_release(&mut self, entry: &[u8]) -> Result<()> {
+        let hash = Hex(lists::hash_of(&self.crypto, entry)?);
+        if self.device.released.contains(&hash) {
+            return Ok(());
+        }
+        if self.device.signed.as_ref().is_none_or(|s| s.hash != hash) {
+            return Err(Error::ListInvalid);
+        }
+        self.device.signed = None;
+        self.device.released.push(hash);
+        let over = self.device.released.len().saturating_sub(RELEASED);
+        self.device.released.drain(..over);
+        self.save_device()
+    }
+
+    /// Signs the next entry of the own list. The caller ends with `note_signed`.
     pub(crate) fn sign_own(
         &self,
         action: Action,
@@ -581,6 +624,9 @@ impl Core {
         comer: Option<(&[u8], Option<Id>)>,
         now: u64,
     ) -> Result<SignedEntry> {
+        if self.entry_pending(self.own()?).is_some() {
+            return Err(Error::EntryPending);
+        }
         let mut entry = self.entry(action, device, class, key, now);
         entry.request = comer.and_then(|(_, request)| request);
         let signature = comer.map(|(signature, _)| signature);
@@ -622,7 +668,9 @@ impl Core {
             return Err(Error::ChangeRefused);
         }
         let Listed { class, key, .. } = list.devices[other].clone();
-        self.sign_own(Action::Remove, device, class, &key, None, now)
+        let signed = self.sign_own(Action::Remove, device, class, &key, None, now)?;
+        self.note_signed(&signed.entry)?;
+        Ok(signed)
     }
 
     /// Fresh keys for this device, signed by the old ones. Allowed for one whose place is lost.
@@ -651,7 +699,7 @@ impl Core {
             now,
         )?;
         self.device.next = Some((Uid(id), Keys::of(&keys)?));
-        self.save_device()?;
+        self.note_signed(&signed.entry)?;
         Ok(signed)
     }
 
@@ -714,6 +762,7 @@ impl Core {
             self.device.entries.clear();
             self.device.own_seen = None;
             self.device.fraud = false;
+            self.device.is_own_second = false;
         }
         if !is_known || first {
             self.device.entries.push(Raw(entry.to_vec()));
@@ -873,7 +922,13 @@ impl Core {
             self.device.learned_at = Some(now);
         }
         if account == self.known.account {
-            return self.learn_own(told, now);
+            // What is known, and what the server shows now: one of the two was given up here.
+            let mut is_given_up = false;
+            for entry in entries.iter().chain(&told.book.kept) {
+                let hash = Hex(lists::hash_of(&self.crypto, &entry.0)?);
+                is_given_up |= self.device.released.contains(&hash);
+            }
+            return self.learn_own(told, is_given_up, now);
         }
         let Told {
             book,
@@ -968,9 +1023,10 @@ impl Core {
         }
     }
 
-    fn learn_own(&mut self, told: Told, now: u64) -> Result<Learned> {
+    fn learn_own(&mut self, told: Told, is_given_up: bool, now: u64) -> Result<Learned> {
         self.device.entries = told.book.kept;
         self.device.fraud = told.book.fraud;
+        self.device.is_own_second = told.book.fraud && (self.device.is_own_second || is_given_up);
         self.device.past = told.past;
         let before = told.former.iter().map(|book| book.past(false));
         self.device.past.extend(before);

@@ -74,6 +74,8 @@ pub mod max {
 
 /// Former identities a device remembers of one person.
 pub const FORMER_LISTS: usize = 5;
+/// Entries that were signed and given up, remembered by their hashes.
+pub const RELEASED: usize = 32;
 /// Of older ones the end alone is kept, and of more than these the oldest is forgotten.
 pub const IDENTITIES: usize = 1_000;
 /// Text is padded to a multiple of this, so that its length says less.

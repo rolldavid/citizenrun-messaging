@@ -340,6 +340,7 @@ impl Core {
             private: None,
         });
         self.save_recovery()?;
+        self.note_signed(&entry.entry)?;
         Ok(RecoverySetup {
             entry: entry.entry,
             device,
@@ -526,6 +527,13 @@ impl Core {
                 Some(_) if !list.is_full() => return Err(Error::ListInvalid),
                 _ => {}
             }
+            // Signed before, and the server has not taken it yet, or says so.
+            let pending = match self.entry_pending(&list) {
+                Some(signed) if claims(&signed.entry.0)?.0.gone != gone => {
+                    return Err(Error::EntryPending)
+                }
+                signed => signed.map(|signed| signed.entry.0.clone()),
+            };
             let last = &list.entries[list.entries.len() - 1].0;
             let entry = Entry {
                 account,
@@ -546,7 +554,10 @@ impl Core {
                 contract: CONTRACT_VERSION,
                 gone,
             };
-            let bytes = entry.sign(&self.crypto, &opened.keys, Some(&keys))?;
+            let bytes = match pending {
+                Some(signed) => signed,
+                None => entry.sign(&self.crypto, &opened.keys, Some(&keys))?,
+            };
             list.next(&self.crypto, &bytes)?;
             entries.push(Raw(bytes.clone()));
             bytes
@@ -565,7 +576,7 @@ impl Core {
             private: Some(Raw(passkey.pair.private.to_vec())),
         });
         self.save_recovery()?;
-        self.save_device()?;
+        self.note_signed(&entry)?;
         Ok(entry)
     }
 
@@ -607,14 +618,16 @@ impl Core {
         let mut on_list = self.own()?.devices.iter();
         let key = on_list.find(|d| d.class == Class::Recovery).cloned();
         let key = key.ok_or(Error::ListInvalid)?;
-        self.sign_own(
+        let signed = self.sign_own(
             Action::RecoveryRemove,
             key.device,
             key.class,
             &key.key,
             None,
             now,
-        )
+        )?;
+        self.note_signed(&signed.entry)?;
+        Ok(signed)
     }
 
     /// The own list has moved. A record goes with its key; one that was made and not taken yet stays.

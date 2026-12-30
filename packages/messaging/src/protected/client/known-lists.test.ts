@@ -37,6 +37,7 @@ async function told() {
   const { core: ada } = await first(ADA);
   const { core: ben, entry: one } = await first(BEN);
   const two = (await ben.lists.replace(now)).entry;
+  await ben.lists.release(two);
   const other = (await ben.lists.replace(now + 5)).entry;
   await learn(ada, BEN, [one, two]);
   const { code } = await ada.numbers.make(BEN, now);
@@ -114,6 +115,7 @@ describe('what a device knows of a list', () => {
   it('lets nothing new be built on an own list there are two of', async () => {
     const { core: ben, entry: one } = await first(BEN);
     const other = (await ben.lists.replace(now)).entry;
+    await ben.lists.release(other);
     await ben.lists.accepted((await ben.recovery.create(passkey(1), now)).entry);
     expect((await learn(ben, BEN, [one, other])).state).toBe('fraud');
     expect((await ben.begin(now)).state).toBe('active');
@@ -246,6 +248,20 @@ describe('two devices of one person', () => {
   });
 });
 
+/** Two devices of Ada that may both sign. */
+async function both() {
+  const { given, ...devices } = await two();
+  await devices.fresh.link.finish(given, now);
+  const message = '00000000-0000-4000-8000-000000000013';
+  const said = await devices.old.chats.seal({
+    ...{ chat: OWN, message, time: now, replyTo: null, files: [] },
+    content: { t: 'own_summary', contacts: 0, chats: 0 },
+  });
+  const at = { chat: OWN, period: 1, place: 3, kind: 'text', message } as const;
+  await devices.fresh.chats.open({ ...at, bytes: said.envelope }, now);
+  return devices;
+}
+
 describe('a recovery key whose entry was sent when the application was closed', () => {
   it('is unfinished after the start, and goes for a new one of the same passkey', async () => {
     made += 1;
@@ -294,21 +310,7 @@ describe('a recovery key whose entry was sent when the application was closed', 
   });
 
   it('is never confused with a whole one of another own device', async () => {
-    const { old, fresh, given, entries } = await two();
-    await fresh.link.finish(given, now);
-    const said = await old.chats.seal({
-      chat: OWN,
-      message: '00000000-0000-4000-8000-000000000013',
-      time: now,
-      replyTo: null,
-      content: { t: 'own_summary', contacts: 0, chats: 0 },
-      files: [],
-    });
-    const at = { place: 3, message: '00000000-0000-4000-8000-000000000013' };
-    await fresh.chats.open(
-      { chat: OWN, period: 1, kind: 'text', bytes: said.envelope, ...at },
-      now,
-    );
+    const { old, fresh, entries } = await both();
     const half = (await old.recovery.create(passkey(1), now)).entry;
     await old.lists.accepted(half);
     expect(await old.recovery.state(now)).toBe('unfinished');
@@ -323,5 +325,75 @@ describe('a recovery key whose entry was sent when the application was closed', 
     expect(await fresh.recovery.state(now)).toBe('ready');
     await learn(old, ADA, [...entries, half, away, whole.entry]);
     expect(await old.recovery.state(now)).toBe('unavailable_here');
+  });
+});
+
+describe('an entry a device has signed', () => {
+  /** With a store of its own, and started again from it whenever the test says so. */
+  async function kept() {
+    made += 1;
+    const open = kit().cores(500 + made);
+    const store = new Map<string, Uint8Array>();
+    const input = { account: ADA, deviceClass: 'web', keep: 'session', log: null } as const;
+    const start = () =>
+      open({ ...input, records: [...store].map(([key, value]) => ({ key, value })) });
+    const keep = <T extends { writes: readonly StateWrite[] }>(moved: T): T => {
+      for (const { key, value } of moved.writes) {
+        if (value === null) store.delete(key);
+        else store.set(key, value);
+      }
+      return moved;
+    };
+    const core = await start();
+    keep(await core.begin(now));
+    const { entry } = keep(await core.lists.first(now));
+    keep(await core.lists.accepted(entry));
+    return { core, entry, start, keep };
+  }
+
+  it('is the only one for its number, also after the application was closed', async () => {
+    const { core, start, keep } = await kept();
+    const one = keep(await core.recovery.create(passkey(1), now));
+    const again = await start();
+    for (const next of [
+      () => again.recovery.create(passkey(1), now + 9),
+      () => again.lists.replace(now + 9),
+      () => again.lists.remove(again.device.device, now + 9),
+    ]) {
+      await expect(next()).rejects.toMatchObject(refused('entry_pending'));
+    }
+    // What was stored goes out again, and counts.
+    keep(await again.lists.accepted(one.entry));
+    expect(keep(await again.recovery.check(passkey(1), one.sealed)).opens).toBe(true);
+    expect((await again.recovery.remove(now)).view.number).toBe(3);
+  });
+
+  it('is given up by name when the server has refused it and the person asks again', async () => {
+    const { core, entry, start, keep } = await kept();
+    const one = keep(await core.recovery.create(passkey(1), now));
+    await expect(core.lists.release(entry)).rejects.toMatchObject(refused('list_invalid'));
+    keep(await core.lists.release(one.entry));
+    const again = await start();
+    keep(await again.lists.release(one.entry));
+    const two = keep(await again.recovery.create(passkey(1), now + 9));
+    expect(two.entry).not.toEqual(one.entry);
+    keep(await again.lists.accepted(two.entry));
+    expect(await again.lists.contact(ADA, now)).toMatchObject({ isOwnSecond: false });
+
+    // The server had kept it all the same. The device knows it again and can say so.
+    const twice = { state: 'fraud', isOwnSecond: true };
+    const input = { account: ADA, entries: [entry, one.entry], proof: null, handle: null, now };
+    expect(keep(await again.lists.learn(input)).contact).toMatchObject(twice);
+    expect(await (await start()).lists.contact(ADA, now)).toMatchObject(twice);
+  });
+
+  it('is over when another device was faster', async () => {
+    const { old, fresh, entries } = await both();
+    const mine = await old.recovery.create(passkey(1), now);
+    const theirs = (await fresh.lists.replace(now)).entry;
+    await learn(old, ADA, [...entries, theirs]);
+    await expect(old.lists.accepted(mine.entry)).rejects.toThrow();
+    const next = (await old.recovery.create(passkey(1), now)).entry;
+    expect((await old.lists.accepted(next)).list.number).toBe(4);
   });
 });

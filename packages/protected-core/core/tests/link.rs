@@ -1,11 +1,12 @@
 //! A second device: the code from screen to camera, and a server between them that would like to have a
 //! device of its own on the list.
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use protected_core::binding::{Kind, Role};
 use protected_core::chats::*;
-use protected_core::core::{Core, Record};
+use protected_core::core::{ContactState, ContactView, Core, LearnInput, Record};
 use protected_core::error::Error;
 use protected_core::json::{base64, Raw, Uid};
 use protected_core::link::{LinkApproval, LinkCode};
@@ -471,4 +472,208 @@ fn a_restore_notices_that_the_list_was_cut_off() {
     assert_eq!(back.own_list(now()).unwrap().number, 4);
     assert_eq!(back.recovery_read(&early).unwrap(), "[]");
     assert_eq!(back.recovery_read(&late), Err(Error::ListOlder));
+}
+
+fn with_passkey(output: u8) -> PasskeySecret {
+    PasskeySecret::Prf {
+        credential: "Yw".into(),
+        output: Raw(vec![output; 32]),
+    }
+}
+/// The device after a restart, from what was stored before anything was sent.
+fn restarted(core: &mut Core, kept: &mut BTreeMap<String, Raw>) -> Core {
+    for write in core.take_writes() {
+        match write.value {
+            Some(value) => kept.insert(write.key, value),
+            None => kept.remove(&write.key),
+        };
+    }
+    let all = kept.iter().map(|(key, value)| Record {
+        key: key.clone(),
+        value: value.clone(),
+    });
+    let records = all.filter(|r| !r.key.starts_with("chat/")).collect();
+    let mut core = Core::open(ANN.0, Class::Ios, Zeroizing::new([5; 32]), records, None).unwrap();
+    core.begin(now()).unwrap();
+    core
+}
+fn learnt(core: &mut Core, entries: &[Raw]) -> ContactView {
+    let input = LearnInput {
+        account: ANN,
+        entries: entries.to_vec(),
+        proof: None,
+        handle: None,
+        now: now(),
+    };
+    core.learn(input).unwrap().contact
+}
+
+/// Closed between signing and sending, or before the answer: the stored bytes go out again, and no call
+/// puts a second signature under the number.
+#[test]
+fn a_device_signs_one_entry_for_each_number() {
+    let (mut old, new, mut list) = two_devices();
+    let mut kept = BTreeMap::new();
+    let first = old.recovery_create(&with_passkey(1), now()).unwrap();
+    for _ in 0..2 {
+        let second = old.recovery_create(&with_passkey(1), now() + 1);
+        assert_eq!(second.err(), Some(Error::EntryPending));
+        let second = old.list_remove(new.name().device, now());
+        assert_eq!(second.err(), Some(Error::EntryPending));
+        assert_eq!(old.list_replace(now()).err(), Some(Error::EntryPending));
+        old = restarted(&mut old, &mut kept);
+    }
+    // The own keys are still the ones on the list: a refused call has changed nothing.
+    old.list_accepted(&first.entry, now()).unwrap();
+    assert_eq!(old.state(), DeviceState::Active);
+    list.push(Raw(first.entry));
+    // The list has come as far, so the next number is free.
+    let gone = old.list_remove(new.name().device, now()).unwrap().entry;
+    assert_eq!(old.recovery_remove(now()).err(), Some(Error::EntryPending));
+    old = restarted(&mut old, &mut kept);
+    // The server took it, and its answer was lost: it stands on the list that is learned.
+    list.push(Raw(gone));
+    assert_eq!(learnt(&mut old, &list).list.unwrap().number, 4);
+    old.recovery_remove(now()).unwrap();
+}
+
+#[test]
+fn an_entry_that_was_refused_is_given_up_by_name_and_remembered() {
+    let (mut old, _, list) = two_devices();
+    let mut kept = BTreeMap::new();
+    let first = old.recovery_create(&with_passkey(1), now()).unwrap();
+    // Any other bytes give up nothing.
+    for other in [&list[1].0, &first.sealed] {
+        assert!(old.list_release(other).is_err());
+    }
+    assert_eq!(
+        old.recovery_create(&with_passkey(1), now()).err(),
+        Some(Error::EntryPending)
+    );
+    old = restarted(&mut old, &mut kept);
+    old.list_release(&first.entry).unwrap();
+    old = restarted(&mut old, &mut kept);
+    old.list_release(&first.entry).unwrap();
+    let second = old.recovery_create(&with_passkey(1), now()).unwrap();
+    assert_ne!(first.entry, second.entry);
+    old.list_accepted(&second.entry, now()).unwrap();
+    assert_eq!(old.contact(&ANN.0, now()).state, ContactState::Known);
+
+    // The server had kept the one it refused, and shows it now. The device knows both for its own.
+    let mut two = list.clone();
+    two.push(Raw(first.entry));
+    let seen = learnt(&mut old, &two);
+    assert_eq!(
+        (seen.state, seen.is_own_second),
+        (ContactState::Fraud, true)
+    );
+    old = restarted(&mut old, &mut kept);
+    assert!(old.contact(&ANN.0, now()).is_own_second);
+    assert_eq!(
+        old.recovery_remove(now()).err(),
+        None,
+        "taking something off stays possible"
+    );
+    // A new identity begins without it.
+    let reset = old.list_reset(now()).unwrap().entry;
+    old.list_accepted(&reset, now()).unwrap();
+    let seen = old.contact(&ANN.0, now());
+    assert_eq!(
+        (seen.state, seen.is_own_second),
+        (ContactState::Known, false)
+    );
+}
+
+#[test]
+fn an_entry_of_another_device_under_the_number_frees_the_next_one() {
+    let (mut old, mut new, mut list) = two_devices();
+    let mine = old.recovery_create(&with_passkey(1), now()).unwrap();
+    let theirs = new.recovery_create(&with_passkey(2), now()).unwrap().entry;
+    list.push(Raw(theirs));
+    let seen = learnt(&mut old, &list);
+    assert_eq!(
+        (seen.state, seen.list.unwrap().number),
+        (ContactState::Known, 3)
+    );
+    // Its own one can no longer be taken. What comes next has another number.
+    assert!(old.list_accepted(&mine.entry, now()).is_err());
+    let next = old.list_remove(new.name().device, now()).unwrap();
+    assert_eq!(next.view.number, 4);
+}
+
+/// Another change of the own group was faster: the same entry goes out with a new change.
+#[test]
+fn an_approval_made_again_has_the_same_entry() {
+    let (mut old, mut entries) = first(ANN);
+    let (mut new, mut third) = (device(ANN), device(ANN));
+    let (code, other) = (
+        new.link_show(now()).unwrap(),
+        third.link_show(now()).unwrap(),
+    );
+    read(&mut old, &code).unwrap();
+    read(&mut old, &other).unwrap();
+    let one = old.link_approve(&code.request.0, now()).unwrap();
+    old.chat_dropped(&OWN.0).unwrap();
+    let refused = old.link_approve(&other.request.0, now());
+    assert_eq!(refused.err(), Some(Error::EntryPending));
+    let again = old.link_approve(&code.request.0, now() + 5).unwrap();
+    assert_eq!(one.entry.entry, again.entry.entry);
+    assert_ne!(one.own_change.change.0, again.own_change.change.0);
+    entries.push(Raw(again.entry.entry.clone()));
+    old.list_accepted(&entries[1].0, now()).unwrap();
+    new.link_finish(&entries, &again.answer, join_of(&again))
+        .unwrap();
+}
+
+#[test]
+fn a_restore_made_again_signs_nothing_new() {
+    let (mut old, _, mut list) = two_devices();
+    let setup = old.recovery_create(&with_passkey(3), now()).unwrap();
+    old.list_accepted(&setup.entry, now()).unwrap();
+    list.push(Raw(setup.entry.clone()));
+    let mut kept = BTreeMap::new();
+    let mut back = device(ANN);
+    let restore = |core: &mut Core, later| {
+        let list = list.clone();
+        core.recovery_restore(
+            &with_passkey(3),
+            list,
+            &setup.sealed,
+            None,
+            None,
+            now() + later,
+        )
+    };
+    let one = restore(&mut back, 0).unwrap();
+    back = restarted(&mut back, &mut kept);
+    assert_eq!(restore(&mut back, 60).unwrap(), one);
+    back.list_release(&one).unwrap();
+    let two = restore(&mut back, 120).unwrap();
+    assert_ne!(one, two);
+}
+
+/// Connecting a device ends in an entry on one of the two versions alone, whenever they are found.
+#[test]
+fn no_device_is_approved_on_a_list_in_two_versions() {
+    let (mut old, mut entries) = first(ANN);
+    let mut kept = BTreeMap::new();
+    let mut thief = restarted(&mut old, &mut kept);
+    let mine = old.recovery_create(&with_passkey(1), now()).unwrap().entry;
+    old.list_accepted(&mine, now()).unwrap();
+    let theirs = thief
+        .recovery_create(&with_passkey(2), now())
+        .unwrap()
+        .entry;
+    let mut new = device(ANN);
+    let code = new.link_show(now()).unwrap();
+    // The code was read before the server showed the second version.
+    read(&mut old, &code).unwrap();
+    entries.push(Raw(theirs));
+    let seen = learnt(&mut old, &entries);
+    assert_eq!(
+        (seen.state, seen.is_own_second),
+        (ContactState::Fraud, false)
+    );
+    let approved = old.link_approve(&code.request.0, now());
+    assert_eq!(approved.err(), Some(Error::OwnListFraud));
 }

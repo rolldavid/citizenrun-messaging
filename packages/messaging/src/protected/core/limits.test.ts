@@ -101,6 +101,7 @@ const OF_THE_CORE = [
   'NAMED_STATES',
   'OUTBOX',
   'PADDING',
+  'RELEASED',
 ];
 
 describe('the limits of the core', () => {

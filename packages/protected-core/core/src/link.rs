@@ -16,7 +16,7 @@ use crate::crypto::{Crypto, Key, Sealed};
 use crate::error::{Error, Result};
 use crate::json::{base64, unbase64, Raw, Uid};
 use crate::limits::{max, CONTRACT_VERSION, LINK_ANSWER_SECONDS, LINK_SECONDS};
-use crate::lists::{comer_content, sign_comer, Action, Class, List, COMER};
+use crate::lists::{claims, comer_content, sign_comer, Action, Class, List, COMER};
 use crate::names::{read_package, Name};
 use crate::state::DeviceState;
 use crate::wire::{Format, Hash, Id, Reader, Writer};
@@ -292,8 +292,8 @@ impl Core {
         Ok(view)
     }
 
-    /// After the person has unlocked the device and said yes. It may be called again when the server
-    /// has refused what came out of it.
+    /// After the person has unlocked the device and said yes. It may be called again when another change of
+    /// the own group was faster: the entry is the same one then, and only the change is new.
     pub fn link_approve(&mut self, request: &Id, now: u64) -> Result<LinkApproval> {
         self.must_be_active()?;
         self.must_be_one_list()?;
@@ -311,14 +311,23 @@ impl Core {
             .find(|(_, chat)| chat.binding.kind == Kind::Own)
             .map(|(id, _)| Uid(*id))
             .ok_or(Error::ChatNotOpen)?;
-        let entry = self.sign_own(
-            Action::Add,
-            offer.name.device,
-            offer.class,
-            &offer.key,
-            Some((&offer.comer, Some(offer.request))),
-            now,
-        )?;
+        let own_list = self.own()?;
+        let signed = self.entry_pending(own_list).map(|s| s.entry.0.clone());
+        let is_same = |entry: &Vec<u8>| {
+            let claim = claims(entry);
+            claim.is_ok_and(|(entry, _)| entry.request == Some(offer.request))
+        };
+        let entry = match signed.filter(is_same) {
+            Some(entry) => self.signed(entry)?,
+            None => self.sign_own(
+                Action::Add,
+                offer.name.device,
+                offer.class,
+                &offer.key,
+                Some((&offer.comer, Some(offer.request))),
+                now,
+            )?,
+        };
 
         // The change goes by the list with the new device, which counts once the server has taken it.
         let before = self.own()?.clone();
@@ -368,6 +377,7 @@ impl Core {
             .vec(&sealed.kem)
             .vec(&sealed.sealed)
             .done();
+        self.note_signed(&entry.entry)?;
         Ok(LinkApproval {
             entry,
             answer,
