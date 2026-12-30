@@ -914,6 +914,15 @@ export class Engine {
       invitation = await this.#post.invitation(chat, place, kind);
     } catch (error) {
       if (!(error instanceof PostError) || error.code !== 'refused') throw error;
+      const pending = this.#kept.chats.get(chat)?.pending ?? null;
+      if (pending !== null && pending.way !== 'change' && pending.isUnanswered) {
+        const { prepared } = pending;
+        if (prepared.place === place && prepared.period === period) {
+          // It is this device's own period: the answer was lost.
+          await this.#started(chat, pending, null);
+          return;
+        }
+      }
       // Nobody brought this device in.
       await this.#stopFor(chat, 'not_in');
       return;
@@ -1730,7 +1739,11 @@ export class Engine {
       // It stands in the queue, where this device reads its place.
       move.dropOutgoing(message);
       const text = await move.ownText(message);
-      if (text !== null) move.putText({ ...text, state: 'sent' }, UNPLACED + number);
+      if (text === null) return;
+      // It stands where the chat had come to. When the queue goes on and it was not there, nobody can say
+      // that it was read.
+      const order = (move.chat(text.chat)?.status?.place ?? 0) + 0.4 + (number % 1_000) / 10_000;
+      move.putText({ ...text, state: 'sent', isUnsure: 'place' }, order);
     });
   }
   /** A text of a deleted chat that may have arrived. If it has not, its number is free, and nobody misses it. */
@@ -2488,6 +2501,7 @@ export class Engine {
         // The person may have discarded the text the chat was to begin with.
         if (next !== null && (await move.outgoing(next.message)) === null) return;
         if (row.previous !== null) move.putChat(row);
+        const records = status === null ? null : await this.#kept.recordsOf(chat);
         if (status !== null) await this.#kept.open(chat);
         const now = this.#host.now();
         const roster = people.map((one) => ({
@@ -2514,6 +2528,7 @@ export class Engine {
             room,
             text,
             isUnanswered: false,
+            before: records,
           },
         });
       })
@@ -2742,9 +2757,12 @@ export class Engine {
       await this.#started(chat, pending, null);
       return 'went';
     }
-    await this.#kept.move((move) => {
+    const { before } = pending;
+    await this.#kept.move(async (move) => {
+      // The core has given up the period before for this one. It goes back there: from a period that came
+      // to nothing it could not join another one of the same number, nor begin it again.
+      if (before != null) await this.#kept.putBack(move, chat, before);
       move.changeChat(chat, { pending: null });
-      return Promise.resolve();
     });
     if (isBegun) await this.#join(chat, place, period);
     // Else a text came to the old period first. It is passed, and the start goes behind it.

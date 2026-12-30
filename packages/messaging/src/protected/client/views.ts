@@ -446,7 +446,11 @@ async function textView(
     content: isHidden ? null : content,
     replyTo,
     state,
-    mayBeUnread: state === 'sent' && row.isUnsure != null,
+    mayBeUnread:
+      state === 'sent' &&
+      row.isUnsure != null &&
+      // While the queue is still being read, its place may come.
+      (row.isUnsure !== 'place' || (kept.chats.get(chat)?.status?.place ?? 0) > order),
     waitsFor: waiting?.waitsFor?.reason ?? null,
     refusal: waiting?.refusal ?? null,
     removal: removing === undefined ? null : removing.state === 'refused' ? 'refused' : 'waiting',

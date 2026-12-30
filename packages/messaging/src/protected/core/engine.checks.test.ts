@@ -15,3 +15,6 @@ await import('../client/pace.test.ts');
 await import('../client/two-versions.test.ts');
 await import('../client/strangers.test.ts');
 await import('../client/false-identity.test.ts');
+await import('../client/own-list.test.ts');
+await import('../client/unread-texts.test.ts');
+await import('../client/new-period.test.ts');

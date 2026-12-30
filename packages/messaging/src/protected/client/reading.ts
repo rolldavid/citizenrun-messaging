@@ -318,6 +318,22 @@ export class Reader {
       // over in silence, or two people could be shown different texts without a trace.
       if (known.contentHash !== contentHash) {
         this.#note(move, { type: 'unreadable', chat, place, at });
+      } else if (
+        from.device === this.#core.device.device &&
+        known.chat === chat &&
+        // Else it was sealed once more after this device had read it, and is not the same one.
+        text.authorRead?.message !== message
+      ) {
+        // An own text stands in two places: what stood in one of them the server has kept back.
+        const missing = {
+          type: 'missing',
+          chat,
+          at,
+          texts: 1,
+          since: known.time,
+          message: null,
+        } as const;
+        for (const one of [known.place, place]) this.#note(move, { ...missing, place: one });
       }
       return;
     }
@@ -474,7 +490,8 @@ export class Reader {
     const { chat, message, from, time, content } = text;
     const isOwn = from.account === this.#core.device.account;
     const state = isOwn && text.state === 'sending' ? 'sent' : text.state;
-    move.putText({ ...text, place, state }, place);
+    const isUnsure = text.isUnsure === 'place' ? null : (text.isUnsure ?? null);
+    move.putText({ ...text, place, state, isUnsure }, place);
     if (isOwn) move.dropOutgoing(message);
     const row = move.chat(chat);
     if (row === null || (row.last !== null && row.last.place > place)) return;

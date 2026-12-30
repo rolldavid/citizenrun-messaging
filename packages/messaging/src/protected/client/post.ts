@@ -12,6 +12,7 @@ import type {
   SealedText,
   UnixSeconds,
   Uuid,
+  StateRecord,
 } from '../types.ts';
 
 // Where envelopes come from and where they go. The engine knows of no route and no table: what the
@@ -144,6 +145,8 @@ export type OutgoingChange =
       text: OutgoingText | null;
       /** It was posted, and no answer came. */
       isUnanswered: boolean;
+      /** The core's records of the chat as they were. The core gives up the period before for a new one. */
+      before?: readonly StateRecord[] | null;
     };
 /** A sealed text, posted the same each time. */
 export type OutgoingText = Pick<

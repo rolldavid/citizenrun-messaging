@@ -30,10 +30,9 @@ export async function unsureAfterKeys(
   for (const { order, line } of await ownTexts(move, chat)) {
     const { sealedFor, isUnsure } = line;
     if (sealedFor == null) continue;
-    if (sealedFor === now) {
-      if (isUnsure === 'keys') move.putText({ ...line, isUnsure: null }, order);
-      continue;
-    }
+    // One that was not answered stays as it is when the keys come back: that person was out of the chat
+    // meanwhile, and may never have had it.
+    if (sealedFor === now) continue;
     const isFor = left === undefined ? sealedFor === was && order > answered : order > left.order;
     if (isFor && isUnsure == null) move.putText({ ...line, isUnsure: 'keys' }, order);
   }

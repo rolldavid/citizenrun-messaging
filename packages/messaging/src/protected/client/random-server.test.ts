@@ -356,9 +356,7 @@ async function run(seed: number): Promise<void> {
   for (const eve of strangers) {
     for (const { chat } of eve.engine.kept.chats.values()) {
       const read = (await eve.lines(chat)).filter(isText);
-      expect(
-        read.filter((line) => line.type === 'text' && line.from.account !== eve.account),
-      ).toEqual([]);
+      expect(read.filter((line) => line.from.account !== eve.account)).toEqual([]);
     }
   }
 }

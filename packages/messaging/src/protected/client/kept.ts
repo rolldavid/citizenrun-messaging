@@ -7,6 +7,7 @@ import type {
   StateWrite,
   UnixSeconds,
   Uuid,
+  StateRecord,
 } from '../types.ts';
 import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from './bytes.ts';
 import { keyOfNote, newChat } from './rows.ts';
@@ -261,6 +262,22 @@ export class Kept {
       this.#now(),
     );
     this.#open.add(chat);
+  }
+  /** The core's records of a chat as they are stored. Only within a move, before the core is asked. */
+  async recordsOf(chat: Uuid): Promise<StateRecord[]> {
+    const records = await this.#store.list('core', `chat/${chat}`);
+    return records.map(({ key, bytes }) => ({ key, value: bytes }));
+  }
+  /**
+   * Puts a chat back to records it had: a new period came to nothing, and nobody has seen anything of it.
+   * Only within a move, and only when the chat has sealed nothing since but for that period.
+   */
+  async putBack(move: Move, chat: Uuid, records: readonly StateRecord[]): Promise<void> {
+    const stays = new Set(records.map(({ key }) => key));
+    const gone = (await this.recordsOf(chat)).filter(({ key }) => !stays.has(key));
+    move.took({ writes: [...gone.map(({ key }) => ({ key, value: null })), ...records] });
+    this.#open.delete(chat);
+    await this.core.chats.unload(chat);
   }
   /** The core has it now without having loaded it, or has it no longer. */
   isOpen(chat: Uuid, isIt: boolean): void {

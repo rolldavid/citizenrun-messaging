@@ -183,7 +183,7 @@ export type TextRow = {
   /** Of an own text to one person: the identity whose devices can open it. */
   sealedFor?: Hash | null;
   /** Why this person may not have read an own text (`unsure.ts`). */
-  isUnsure?: 'keys' | 'end' | null;
+  isUnsure?: 'keys' | 'end' | 'place' | null;
   /** It was sent again under this id, and is not shown any more. */
   sentAgainAs?: Uuid;
 };
