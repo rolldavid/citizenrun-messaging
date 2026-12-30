@@ -230,6 +230,18 @@ pub struct Envelope {
     pub bytes: Raw,
 }
 
+/// What a page of envelopes came to. `stopped`: why the next one was not opened.
+pub struct OpenedPage {
+    pub items: Vec<Item>,
+    pub stopped: Option<Error>,
+    pub status: ChatBrief,
+}
+struct Point {
+    meta: Meta,
+    binding: Binding,
+    roster: Roster,
+}
+
 #[derive(Serialize)]
 pub struct Secrets {
     pub account: Uid,
@@ -1616,29 +1628,132 @@ impl Core {
 
     pub fn chat_open(&mut self, envelope: Envelope, now: u64) -> Result<(Item, ChatBrief)> {
         let id = envelope.chat.0;
-        let place = envelope.place;
-        let known = self.chat(&id)?.meta.place;
-        if place != known + 1 {
-            return Err(if place <= known {
-                Error::Repeated
-            } else {
-                Error::TextMismatch
-            });
+        let item = self.open_or_pass(&envelope, now)?;
+        self.save_chat(&id)?;
+        self.save_device()?;
+        Ok((item, self.brief(&id, now)?))
+    }
+
+    /// Several envelopes in the order of their places, stored once at the end: each one alone would store
+    /// the whole group. The items are those `chat_open` gives one after the other. It ends early where that
+    /// would fail, and says why; what came before counts.
+    pub fn chat_open_page(&mut self, envelopes: &[Envelope], now: u64) -> Result<OpenedPage> {
+        let id = envelopes.first().ok_or(Error::Malformed)?.chat.0;
+        if envelopes.iter().any(|one| one.chat.0 != id) {
+            return Err(Error::Malformed);
         }
-        let before = self.chat(&id)?.meta.clone();
+        let mut items = Vec::with_capacity(envelopes.len());
+        let mut stopped = None;
+        let (mut from, mut point) = (0, self.point(&id)?);
+        for (at, envelope) in envelopes.iter().enumerate() {
+            if let Ok(item) = self.open_next(envelope, now) {
+                items.push(item);
+                continue;
+            }
+            // Whatever is refused goes back to what was stored last. So the good ones before it are read
+            // once more from there and kept, and only then this one is judged.
+            self.go_back(&id, point)?;
+            for good in &envelopes[from..at] {
+                self.open_next(good, now).map_err(|_| Error::Internal)?;
+            }
+            if from < at {
+                self.save_chat(&id)?;
+            }
+            match self.open_or_pass(envelope, now) {
+                Ok(item) => items.push(item),
+                Err(error) => {
+                    stopped = Some(error);
+                    break;
+                }
+            }
+            (from, point) = (at + 1, self.point(&id)?);
+        }
+        if !items.is_empty() {
+            self.save_chat(&id)?;
+            self.save_device()?;
+        }
+        let status = self.brief(&id, now)?;
+        Ok(OpenedPage {
+            items,
+            stopped,
+            status,
+        })
+    }
+
+    /// Where a chat stands, but for the records of the library: of those the stored ones are kept anyway.
+    fn point(&self, id: &Id) -> Result<Point> {
+        let chat = self.chat(id)?;
+        Ok(Point {
+            meta: chat.meta.clone(),
+            binding: chat.binding.clone(),
+            roster: chat.roster.clone(),
+        })
+    }
+    fn go_back(&mut self, id: &Id, point: Point) -> Result<()> {
+        let chat = self.chat_mut(id)?;
+        let had_group = point.meta.state != ChatState::Out;
+        (chat.meta, chat.binding, chat.roster) = (point.meta, point.binding, point.roster);
+        chat.saved.restore(&chat.provider)?;
+        chat.group = None;
+        if had_group {
+            let name = group_id(id, chat.binding.period);
+            chat.group = MlsGroup::load(chat.provider.storage(), &name).map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    /// Opens the next place. When it fails, the chat is left as it is then: the caller puts it back.
+    fn open_next(&mut self, envelope: &Envelope, now: u64) -> Result<Item> {
         let mut author = None;
-        let opened = if self.chat(&id)?.group.is_none() {
+        let item = self.open_place(envelope, &mut author, now)?;
+        self.passed(envelope, &item)?;
+        Ok(item)
+    }
+    fn open_place(
+        &mut self,
+        envelope: &Envelope,
+        author: &mut Option<DeviceRef>,
+        now: u64,
+    ) -> Result<Item> {
+        let id = envelope.chat.0;
+        let chat = self.chat(&id)?;
+        let known = chat.meta.place;
+        if envelope.place <= known {
+            Err(Error::Repeated)
+        } else if envelope.place != known + 1 {
+            Err(Error::TextMismatch)
+        } else if chat.group.is_none() {
             Err(Error::NotAMember)
-        } else if envelope.period != self.chat(&id)?.binding.period {
+        } else if envelope.period != chat.binding.period {
             Err(Error::WrongPeriod)
         } else {
             match envelope.kind {
-                EnvelopeKind::Text => self.open_text(&id, &envelope, &mut author, now),
-                EnvelopeKind::Change => self.open_change(&id, &envelope, now),
+                EnvelopeKind::Text => self.open_text(&id, envelope, author, now),
+                EnvelopeKind::Change => self.open_change(&id, envelope, now),
             }
-        };
-        let item = match opened {
+        }
+    }
+    fn passed(&mut self, envelope: &Envelope, item: &Item) -> Result<()> {
+        let place = envelope.place;
+        let meta = &mut self.chat_mut(&envelope.chat.0)?.meta;
+        meta.place = place;
+        if let Item::Text { message, .. } = *item {
+            meta.last_text = Some(TextAt { place, message });
+        }
+        Ok(())
+    }
+
+    /// Opens the next place of a chat that stands as it is stored. What cannot be read is passed and says
+    /// so, unless it has to be opened again.
+    fn open_or_pass(&mut self, envelope: &Envelope, now: u64) -> Result<Item> {
+        let id = envelope.chat.0;
+        let place = envelope.place;
+        let before = self.chat(&id)?.meta.clone();
+        let is_next = place == before.place + 1;
+        let mut author = None;
+        let item = match self.open_place(envelope, &mut author, now) {
             Ok(item) => item,
+            Err(error) if !is_next => return Err(error),
             Err(error) => {
                 let chat = self.chat_mut(&id)?;
                 let heard = std::mem::replace(&mut chat.meta, before).heard;
@@ -1668,14 +1783,8 @@ impl Core {
                 }
             }
         };
-        let meta = &mut self.chat_mut(&id)?.meta;
-        meta.place = place;
-        if let Item::Text { message, .. } = item {
-            meta.last_text = Some(TextAt { place, message });
-        }
-        self.save_chat(&id)?;
-        self.save_device()?;
-        Ok((item, self.brief(&id, now)?))
+        self.passed(envelope, &item)?;
+        Ok(item)
     }
 
     fn message(&self, chat: &Chat, bytes: &[u8], kind: EnvelopeKind) -> Result<PrivateMessageIn> {

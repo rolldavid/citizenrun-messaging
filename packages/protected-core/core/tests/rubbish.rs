@@ -221,12 +221,18 @@ impl Phone {
         )
     }
     fn open(&mut self, chat: &str, place: u64, kind: &str, message: Option<u8>, bytes: &Value) {
-        let answer = self.ask(
-            "chats.open",
-            json!({ "envelope": { "chat": chat, "period": 1, "place": place, "kind": kind,
-                "message": message.map(|m| Uid(id_of([m; 16]))), "bytes": bytes }, "now": now() }),
-        );
-        assert_ne!(answer["item"]["type"], "unreadable", "{answer}");
+        let message = message.map(|m| Uid(id_of([m; 16])));
+        let envelope = json!({ "chat": chat, "period": 1, "place": place, "kind": kind,
+            "message": message, "bytes": bytes });
+        // By turns alone and as a page.
+        let item = if place.is_multiple_of(2) {
+            let input = json!({ "envelopes": [envelope], "now": now() });
+            self.ask("chats.openPage", input)["items"][0].clone()
+        } else {
+            let input = json!({ "envelope": envelope, "now": now() });
+            self.ask("chats.open", input)["item"].clone()
+        };
+        assert!(item["type"] != "unreadable" && item.is_object(), "{item}");
     }
 }
 fn open(account: &str, store: &BTreeMap<String, Vec<u8>>) -> Core {

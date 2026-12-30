@@ -1222,3 +1222,109 @@ fn a_yes_counts_in_a_chat_that_has_to_begin_anew_first() {
     assert_eq!(brief.state, ChatState::Active);
     ben.seal(1, "hello").unwrap();
 }
+
+/// Texts of Ann with a change of hers in the middle, as the server gives them.
+fn a_page(ann: &mut Phone, queue: &mut Queue) -> Vec<Envelope> {
+    let from = queue.0.len() as u64;
+    for number in 1..=4 {
+        queue.text(&ann.seal(number, "before the change").unwrap());
+        ann.read(queue);
+    }
+    queue.change(&ann.renew());
+    ann.read(queue);
+    for number in 5..=7 {
+        queue.text(&ann.seal(number, "after the change").unwrap());
+    }
+    (from + 1..=queue.0.len() as u64)
+        .map(|place| queue.at(place))
+        .collect()
+}
+
+#[test]
+fn a_page_is_read_like_its_envelopes_one_by_one_wherever_the_application_ends() {
+    let (mut ann, ben, mut queue) = accepted();
+    let page = a_page(&mut ann, &mut queue);
+    assert_eq!(ben.reads_like_singles(&page), 8);
+}
+
+/// The server spoils one place: the first, one in the middle, that of the change, or the last.
+#[test]
+fn a_refused_envelope_costs_no_other_one_of_its_page() {
+    let (mut ann, ben, mut queue) = accepted();
+    let good = a_page(&mut ann, &mut queue);
+    let spoil: [&dyn Fn(&mut Envelope); 5] = [
+        &|one| one.bytes.0[200] ^= 1,
+        &|one| one.bytes.0.truncate(9),
+        &|one| one.period = 2,
+        &|one| one.message = one.message.map(|_| CHAT),
+        // The text of another place, which comes once more in its own.
+        &|one| (one.bytes, one.message) = (good[6].bytes.clone(), good[6].message),
+    ];
+    for at in 0..good.len() {
+        for spoil in spoil {
+            let (mut ann, mut queue) = (ann.again(), Queue(queue.0.clone()));
+            let mut page: Vec<Envelope> = (2..=9).map(|place| queue.at(place)).collect();
+            spoil(&mut page[at]);
+            let was = &good[at];
+            if (&page[at].bytes, page[at].message, page[at].period) == (&was.bytes, was.message, 1)
+            {
+                continue;
+            }
+            assert_eq!(ben.reads_like_singles(&page), 8, "spoiled at {at}");
+            // The others came through, and the chat goes on with the next one.
+            let mut ben = ben.again();
+            let read = ben.core.chat_open_page(&page, now()).unwrap();
+            ben.keep();
+            ann.read(&queue);
+            let is_text = |item: &&Item| matches!(item, Item::Text { .. });
+            let texts = read.items.iter().filter(is_text).count();
+            if at == 4 {
+                assert_eq!((texts, read.status.state), (4, ChatState::Broken));
+                continue;
+            }
+            assert_eq!(texts, 6);
+            let mut ben = ben.again();
+            queue.text(&ann.seal(9, "and on").unwrap());
+            assert_eq!(bodies(&ben.read(&queue)), ["and on"]);
+        }
+    }
+}
+
+/// A list that is missing stops the page there: what came before counts, and it goes on once it is known.
+#[test]
+fn a_page_stops_where_a_list_is_missing() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    queue.text(&ann.seal(1, "from the first phone").unwrap());
+    ann.read(&queue);
+    longer_list(&mut ann, 1);
+    let change = ann.renew();
+    queue.change(&change);
+    ann.read(&queue);
+    queue.text(&ann.seal(2, "with a longer list").unwrap());
+    let page: Vec<Envelope> = (2..=4).map(|place| queue.at(place)).collect();
+    assert_eq!(ben.reads_like_singles(&page), 1);
+    let read = ben.core.chat_open_page(&page, now()).unwrap();
+    ben.keep();
+    assert_eq!(read.stopped, Some(Error::ListOlder));
+    assert_eq!(bodies(&read.items), ["from the first phone"]);
+    ben.learn(&ann);
+    let rest = ben.core.chat_open_page(&page[1..], now()).unwrap();
+    assert_eq!((rest.items.len(), rest.stopped), (2, None));
+}
+
+#[test]
+fn a_page_holds_one_chat_and_at_least_one_envelope() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    let mut page = a_page(&mut ann, &mut queue);
+    page[3].chat = CAT;
+    let refused = |read: Result<OpenedPage, Error>| read.map(|_| ()).unwrap_err();
+    assert_eq!(
+        refused(ben.core.chat_open_page(&page, now())),
+        Error::Malformed
+    );
+    assert_eq!(
+        refused(ben.core.chat_open_page(&[], now())),
+        Error::Malformed
+    );
+    assert_eq!(bodies(&ben.read(&queue)).len(), 8);
+}

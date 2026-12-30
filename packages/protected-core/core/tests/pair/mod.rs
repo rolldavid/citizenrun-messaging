@@ -1,6 +1,8 @@
 //! Two people with a phone each, and a server that keeps bytes and an order.
 #![allow(dead_code)]
 
+pub mod page;
+
 use std::collections::BTreeMap;
 
 use protected_core::binding::{Kind, Role};
@@ -88,6 +90,22 @@ impl Phone {
                 None => self.store.remove(&write.key),
             };
         }
+    }
+
+    /// Reads these envelopes as a page and one by one, and the application ends at every point.
+    pub fn reads_like_singles(&self, envelopes: &[Envelope]) -> usize {
+        let records = self.store.iter();
+        let records: page::Records = records.map(|(k, v)| (k.clone(), Raw(v.clone()))).collect();
+        let open = |records: &page::Records| {
+            let store = records.iter().map(|(k, v)| (k.clone(), v.0.clone()));
+            let phone = Self {
+                core: Core::open(self.core.account(), Class::Ios, key(), vec![], None).unwrap(),
+                store: store.collect(),
+                entries: Vec::new(),
+            };
+            phone.again().core
+        };
+        page::reads_like_singles(&open, &records, envelopes, now()).unwrap()
     }
 
     /// What a copy of the stored records and their key can do.

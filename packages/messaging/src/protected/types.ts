@@ -719,6 +719,13 @@ export type Opened = Moved & {
       };
   status: ChatBrief;
 };
+/** What a page of envelopes came to: the items in their order, and why the next one was not opened. */
+export type OpenedPage = Moved & {
+  items: readonly Opened['item'][];
+  /** What `open` would throw for the envelope after the last item. Null when all were opened. */
+  stopped: ProtectedErrorCode | null;
+  status: ChatBrief;
+};
 
 // ---------------------------------------------------------------------------------------------------
 // What people write, inside the encryption. JSON in UTF-8, at most `PROTECTED_BYTES_MAX.body`.
@@ -1074,6 +1081,13 @@ export interface ProtectedCore {
     seal(input: SealInput): Promise<SealedText>;
     /** In the order of the places, without a gap but for those the server says have ended. */
     open(envelope: Envelope, now: UnixSeconds): Promise<Opened>;
+    /**
+     * Several envelopes of one chat, in the order of their places: the same items as `open` one after the
+     * other, and stored once, which is many times faster. One that cannot be read costs no other. As with
+     * every call the server hears that they were fetched only after the transaction, and nothing else goes
+     * out before it. `malformed` without an envelope, or with those of two chats.
+     */
+    openPage(envelopes: readonly Envelope[], now: UnixSeconds): Promise<OpenedPage>;
     /** Places the server no longer has. A missing change makes the chat `broken`. */
     skip(chat: Uuid, toPlace: number, lostChange: boolean, now: UnixSeconds): Promise<Joined>;
     /**

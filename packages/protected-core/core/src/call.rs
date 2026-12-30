@@ -303,6 +303,20 @@ impl Core {
                 self.chat_unsent(&of.chat.0, of.message)?;
                 Ok(Value::Object(Map::new()))
             }
+            "chats.openPage" => {
+                #[derive(Deserialize)]
+                struct OpenPage {
+                    envelopes: Vec<Envelope>,
+                    now: u64,
+                }
+                let open: OpenPage = read(input)?;
+                let page = self.chat_open_page(&open.envelopes, open.now)?;
+                Ok(json!({
+                    "items": answer(page.items)?,
+                    "stopped": page.stopped.map(|error| error.code()),
+                    "status": answer(page.status)?,
+                }))
+            }
             "chats.open" => {
                 #[derive(Deserialize)]
                 struct Open {

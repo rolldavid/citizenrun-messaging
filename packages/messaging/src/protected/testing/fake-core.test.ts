@@ -357,6 +357,58 @@ describe('the core of tests', () => {
     await ben.send(CHAT, say('and after it'));
   });
 
+  it('reads a page like its envelopes one by one, and loses nothing when it was not stored', async () => {
+    const { ann, ben } = await pair();
+    for (const body of ['one', 'two', 'three', 'four', 'five']) await ann.send(CHAT, say(body));
+    const good = ben.server.after(CHAT, 1);
+    const { chats } = ben.core;
+    const places = good.map(({ place }) => place);
+    /** The application ends without having stored the page, or its transaction failed. */
+    const again = async () => {
+      await chats.unload(CHAT);
+      const records = [...ben.store].map(([key, value]) => ({ key, value }));
+      await chats.load(
+        CHAT,
+        records.filter(({ key }) => key.startsWith(`chat/${CHAT}/`)),
+        NOW,
+      );
+    };
+    ben.keep((await chats.acceptRequest(CHAT, NOW)).writes);
+    const whole = await chats.openPage(good, NOW);
+    expect(bodies([...whole.items])).toEqual(['one', 'two', 'three', 'four', 'five']);
+    expect(whole).toMatchObject({ stopped: null, status: { place: places.at(-1) } });
+
+    // Spoiled at the first place, in the middle and at the last one.
+    for (const at of [0, 2, 4]) {
+      await again();
+      const page = good.map((one, i) =>
+        i === at ? { ...one, bytes: Uint8Array.from([1, 2, 3]) } : one,
+      );
+      const read = await chats.openPage(page, NOW);
+      expect(read.stopped).toBeNull();
+      expect(read.items.map(({ type }) => type)).toEqual(
+        good.map((_, i) => (i === at ? 'unreadable' : 'text')),
+      );
+      await again();
+      const singles = [];
+      for (const envelope of page) singles.push((await chats.open(envelope, NOW)).item);
+      expect(read.items).toEqual(singles);
+    }
+
+    // A page in two parts, and what is given again after it was stored.
+    await again();
+    ben.keep((await chats.openPage(good.slice(0, 2), NOW)).writes);
+    await again();
+    expect(await chats.openPage(good.slice(0, 2), NOW)).toMatchObject({
+      items: [],
+      stopped: 'repeated',
+      writes: [],
+    });
+    const rest = await chats.openPage(good.slice(2), NOW);
+    expect(bodies([...rest.items])).toEqual(['three', 'four', 'five']);
+    await expect(chats.openPage([], NOW)).rejects.toMatchObject({ code: 'malformed' });
+  });
+
   it('goes on after a restart from what was stored', async () => {
     const { ann, ben } = await pair();
     await ann.send(CHAT, say('one'));

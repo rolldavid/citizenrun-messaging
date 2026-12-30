@@ -32,6 +32,7 @@ import {
   type OpenCore,
   type OpenInput,
   type Opened,
+  type OpenedPage,
   type OpenedChange,
   type OpenedText,
   type PreparedChange,
@@ -1943,64 +1944,26 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             status: briefOf(seal.chat, seal.time),
           };
         }),
-      open: (envelope, now) =>
-        call((): Opened => {
-          const chat = chatOf(envelope.chat);
-          if (envelope.place !== chat.place + 1) {
-            return refuse(envelope.place <= chat.place ? 'repeated' : 'text_mismatch');
-          }
-          const from = envelope.kind === 'text' ? senderOf(envelope.bytes) : null;
-          if (from !== null && unlisted(chat, now).includes(from)) {
-            return refuse('list_older');
-          }
-          let item: Opened['item'];
-          try {
-            item =
-              envelope.kind === 'text'
-                ? openText(envelope.chat, chat, envelope, now)
-                : openChange(envelope.chat, chat, envelope, now);
-          } catch (error) {
-            // Nothing has moved. In a group a state of another log is passed, and says why.
-            const isAgain = (code: ProtectedErrorCode): boolean =>
-              code === 'list_older' || (code === 'log_split' && chat.binding.kind !== 'group');
-            if (!(error instanceof ProtectedError) || isAgain(error.code)) {
-              throw error;
-            }
-            item = {
-              type: 'unreadable',
-              place: envelope.place,
-              kind: envelope.kind,
-              error: error.code,
-              from:
-                error.code === 'log_split' || error.code === 'repeated' || error.code === 'too_new'
-                  ? fromBytes<Text>(envelope.bytes, 'text').from
-                  : null,
-            };
-            if (envelope.kind === 'change') {
-              chat.state = 'broken';
+      open: (envelope, now) => call(() => openNext(envelope, now)),
+      openPage: (envelopes, now) =>
+        call((): OpenedPage => {
+          const chat = envelopes[0]?.chat ?? refuse('malformed');
+          if (envelopes.some((one) => one.chat !== chat)) return refuse('malformed');
+          const items: Opened['item'][] = [];
+          const writes = new Map<string, StateWrite>();
+          let stopped: ProtectedErrorCode | null = null;
+          for (const envelope of envelopes) {
+            try {
+              const read = openNext(envelope, now);
+              items.push(read.item);
+              for (const write of read.writes) writes.set(write.key, write);
+            } catch (error) {
+              if (!(error instanceof ProtectedError)) throw error;
+              stopped = error.code;
+              break;
             }
           }
-          const read = chatOf(envelope.chat);
-          read.place = envelope.place;
-          if (item.type === 'text') read.lastText = { place: item.place, message: item.message };
-          if (item.type === 'text' && item.content.t === 'own_summary' && own.state === 'waiting') {
-            own.state = 'active';
-          }
-          const heard: StateWrite[] = [];
-          if (item.type === 'text' && item.content.t === 'own_archive' && !isMine(item.from)) {
-            const { device, key: said } = item.content;
-            const { key } = fromBytes<{ is: 'key'; key: string }>(
-              fromBase64Url(said) ?? refuse('malformed'),
-              'key',
-            );
-            own.archive = { device, key, time: item.time };
-            if (hearArchive()) heard.push(keptRecovery());
-          }
-          return {
-            writes: [...heard, ownRecord(), chatRecord(envelope.chat)],
-            item: plainItem(item),
-            status: briefOf(envelope.chat, now),
-          };
+          return { writes: [...writes.values()], items, stopped, status: briefOf(chat, now) };
         }),
       skip: (chat, toPlace, lostChange, now) =>
         call(() => {
@@ -2289,6 +2252,66 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const contact = contacts.get(of);
     const all = [...(contact?.former ?? []), contact].map(identityOf);
     return all.includes(identity) && all.indexOf(identity) < all.indexOf(before.identity);
+  }
+
+  /** Opens the next place of a chat. */
+  function openNext(envelope: Envelope, now: UnixSeconds): Opened {
+    const chat = chatOf(envelope.chat);
+    if (envelope.place !== chat.place + 1) {
+      return refuse(envelope.place <= chat.place ? 'repeated' : 'text_mismatch');
+    }
+    const from = envelope.kind === 'text' ? senderOf(envelope.bytes) : null;
+    if (from !== null && unlisted(chat, now).includes(from)) {
+      return refuse('list_older');
+    }
+    let item: Opened['item'];
+    try {
+      item =
+        envelope.kind === 'text'
+          ? openText(envelope.chat, chat, envelope, now)
+          : openChange(envelope.chat, chat, envelope, now);
+    } catch (error) {
+      // Nothing has moved. In a group a state of another log is passed, and says why.
+      const isAgain = (code: ProtectedErrorCode): boolean =>
+        code === 'list_older' || (code === 'log_split' && chat.binding.kind !== 'group');
+      if (!(error instanceof ProtectedError) || isAgain(error.code)) {
+        throw error;
+      }
+      item = {
+        type: 'unreadable',
+        place: envelope.place,
+        kind: envelope.kind,
+        error: error.code,
+        from:
+          error.code === 'log_split' || error.code === 'repeated' || error.code === 'too_new'
+            ? fromBytes<Text>(envelope.bytes, 'text').from
+            : null,
+      };
+      if (envelope.kind === 'change') {
+        chat.state = 'broken';
+      }
+    }
+    const read = chatOf(envelope.chat);
+    read.place = envelope.place;
+    if (item.type === 'text') read.lastText = { place: item.place, message: item.message };
+    if (item.type === 'text' && item.content.t === 'own_summary' && own.state === 'waiting') {
+      own.state = 'active';
+    }
+    const heard: StateWrite[] = [];
+    if (item.type === 'text' && item.content.t === 'own_archive' && !isMine(item.from)) {
+      const { device, key: said } = item.content;
+      const { key } = fromBytes<{ is: 'key'; key: string }>(
+        fromBase64Url(said) ?? refuse('malformed'),
+        'key',
+      );
+      own.archive = { device, key, time: item.time };
+      if (hearArchive()) heard.push(keptRecovery());
+    }
+    return {
+      writes: [...heard, ownRecord(), chatRecord(envelope.chat)],
+      item: plainItem(item),
+      status: briefOf(envelope.chat, now),
+    };
   }
 
   function joinChat(join: JoinInput): void {
