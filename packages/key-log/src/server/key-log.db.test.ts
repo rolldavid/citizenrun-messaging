@@ -612,6 +612,9 @@ describe('writing', () => {
     await log(at, [ADA, listOf('ada', 1)]);
     const other = await fresh();
     await expect(runLog({ ...at, names: other.names })).rejects.toEqual(fails('wrong_key'));
+    const stranger = readerOf({ ...at, names: other.names });
+    await expect(stranger.lookup(ADA)).rejects.toEqual(fails('wrong_key'));
+    await expect(stranger.history(ADA)).rejects.toEqual(fails('wrong_key'));
     const role = `${made.name}_reader`;
     await rows(at, `CREATE ROLE ${role}`);
     try {
