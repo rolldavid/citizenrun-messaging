@@ -637,9 +637,15 @@ describe('how far somebody has read, and "Delete conversation"', () => {
   });
 
   it('is one chat when both begin another at the same moment', async () => {
-    await sideBySide(12, async (at) => {
-      const { world, ann, ben, chat } = await declined();
-      await world.pass(31 * 86_400);
+    const all: Awaited<ReturnType<typeof declined>>[] = [];
+    await sideBySide(12, async () => all.push(await declined()));
+    for (const { world } of all) await world.pass(31 * 86_400);
+    // The day is over in every world, so the declined ones go now, and not while somebody writes. What
+    // the server does when they still stand has a test of its own, on its rules.
+    for (const { ann } of all) await ann.engine.sync();
+    expect(await db().$count(sql`conversations`, sql`status = 'declined'`)).toBe(0);
+    await sideBySide(all.length, async (at) => {
+      const { world, ann, ben, chat } = all[at - 1] ?? (await declined());
       world.office.asked();
       const texts = [
         [ann, 'from ann'],

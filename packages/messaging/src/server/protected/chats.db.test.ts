@@ -509,6 +509,28 @@ describe('a request', () => {
       }
     });
 
+    it('takes a text of who asked along with the old one, and never says that it is stored', async () => {
+      for (const isTextFirst of [true, false]) {
+        const { ann, ben, chat } = await declined();
+        const [text, device] = [await textOf(db(), chat, ann), await deviceOf(db(), ann)];
+        const write = (tx: Tx) => writes.storeText(tx, { queueId: chat, device, text, now: NOW });
+        const bens = await begins(ben, ann);
+        const [said, made] = isTextFirst
+          ? await inOrder(write, bens.run)
+          : (await inOrder(bens.run, write)).toReversed();
+        // Hers is in a chat that he has declined: he was never to read it. After him she hears that he
+        // is the one who asks now.
+        expect(said).toMatchObject(
+          isTextFirst ? { ok: true, place: 3 } : no('request_not_accepted'),
+        );
+        expect(made).toMatchObject({ ok: true, queue: { id: bens.chat } });
+        expect(
+          await readMessagePlace(db(), { accountId: ann.account, message: text.message }),
+        ).toBeNull();
+        expect(await waitingFor(ben, bens.chat)).toEqual(['1 start', '2 text bytes']);
+      }
+    });
+
     it.each(['ann', 'ben'] as const)(
       'and the old one goes just then, is that of %s',
       async (who) => {
