@@ -137,12 +137,13 @@ export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessi
     if (!added.ok) {
       return added;
     }
-    // The new device has as long again to fetch the answer.
+    // The new device has as long again to fetch the answer, from the end it knows of: twenty minutes from
+    // the code on, however late in the first ten the old one answered.
     const place = await alongside(await ownGroup(tx, accountId));
     await tx.execute<never>(
       sql`update chat_pairings
           set answer = ${bytesParam(answer)}, place = ${place}, used_at = ${at(now)},
-              expires_at = ${at(after(now, PROTECTED_LIMITS.linkSeconds))}
+              expires_at = expires_at + make_interval(secs => ${PROTECTED_LIMITS.linkSeconds})
           where id = ${request}::uuid`,
     );
     return { ...added, place };

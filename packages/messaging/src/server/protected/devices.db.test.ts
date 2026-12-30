@@ -294,6 +294,57 @@ describe('the list of an account', () => {
     expect(await add('recovery_add', randomUUID())).toMatchObject({ ok: true });
   });
 
+  it('is held to what an answer can carry whatever the check of signatures lets through', async () => {
+    const strange = 'deadbeef-dead-beef-dead-beefdeadbeef';
+    const lax = deviceLists({
+      ...host,
+      checks: {
+        ...host.checks,
+        checkList: (...of) => {
+          const list = host.checks.checkList(...of);
+          return { ...list, newest: { ...list.newest, device: strange } };
+        },
+      },
+    });
+    const eve = await phone(await user(db()));
+    const { entry } = await eve.core.lists.first(SECONDS);
+    const input = { accountId: eve.account, sessionId: eve.session, entry, expected: 0, now: NOW };
+    expect(await db().transaction((tx) => lax.addEntry(tx, input))).toEqual({
+      ok: false,
+      code: 'list_invalid',
+    });
+  });
+
+  it('takes no entry from more than a day ahead, and says that the clock is wrong', async () => {
+    const ahead = { ok: false, code: 'list_ahead' };
+    const DAY = 86_400;
+    const eve = await phone(await user(db()));
+    expect(await hand(eve, await eve.core.lists.first(SECONDS + DAY + 1), 0)).toEqual(ahead);
+    expect(await readDeviceList(db(), { accountId: eve.account })).toBeNull();
+    // The same with what the check of the entry before has left, and without it.
+    for (const isKept of [true, false]) {
+      const one = await firstPhone(db());
+      if (!isKept) {
+        await db().execute(
+          sql`update chat_identities set list_state = null where account_id = ${one.account}::uuid`,
+        );
+      }
+      const late = await one.core.lists.replace(SECONDS + DAY + 1);
+      expect(await hand(one, late, 1)).toEqual(ahead);
+      const reset = await one.core.lists.reset(SECONDS + DAY + 1);
+      const again = await db().transaction((tx) =>
+        resetIdentity(tx, {
+          accountId: one.account,
+          sessionId: one.session,
+          entry: reset.entry,
+          signedInAt: NOW,
+          now: NOW,
+        }),
+      );
+      expect(again).toEqual(ahead);
+    }
+  });
+
   it('has an end, and its last entries only take devices off', async () => {
     const { one, two } = await pair();
     const { listEntries, listReserve } = PROTECTED_LIMITS;
@@ -648,6 +699,22 @@ describe('a pairing', () => {
     expect(read?.entries).toHaveLength(2);
     expect([...(read?.answer ?? [])]).toEqual([...approval.answer]);
     expect(read?.place).toBe(7);
+  });
+
+  it('gives its answer until twenty minutes after the code was shown, whenever it was approved', async () => {
+    const one = await firstPhone(db());
+    await withOwnGroup(one);
+    const two = await phone(one.account, 'web');
+    const { request } = await link(one, two);
+    const read = (minutes: number) =>
+      readPairing(db(), {
+        accountId: two.account,
+        sessionId: two.session,
+        request,
+        now: later(minutes * MINUTE_MS),
+      });
+    expect((await read(19))?.answer).toBeInstanceOf(Uint8Array);
+    expect(await read(20)).toBeNull();
   });
 
   it('stores nothing at all when what goes with it is refused', async () => {

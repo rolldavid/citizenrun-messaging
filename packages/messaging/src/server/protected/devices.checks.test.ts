@@ -26,6 +26,8 @@ type Vectors = {
   tablet: Uuid;
   /** First the phone, then the tablet, then the tablet is taken off. */
   entries: [string, string, string];
+  /** First entries of others' devices, whose ids are no uuids. */
+  strange: string[];
   package: string;
   proof: { session: Uuid; value: string; signature: string };
 };
@@ -154,6 +156,17 @@ describe('with real signatures', () => {
     expect(taken).toEqual(no('list_invalid'));
     expect(await names()).toHaveLength(2);
     expect(await hand(third, 2)).toEqual({ ok: true, number: 3 });
+  });
+
+  it('no entry is taken that is signed rightly and names what no answer can carry', async () => {
+    expect(vectors.strange).toHaveLength(2);
+    await db().execute(sql`delete from chat_identities where account_id = ${account}::uuid`);
+    await db().execute(sql`delete from chat_devices where account_id = ${account}::uuid`);
+    for (const entry of vectors.strange.map(bytes)) {
+      expect(await hand(entry, 0)).toEqual(no('list_invalid'));
+    }
+    expect(await readDeviceList(db(), { accountId: account })).toBeNull();
+    expect(await hand(first, 0)).toEqual({ ok: true, number: 1 });
   });
 
   it('a package is taken from the device that made it alone', async () => {
