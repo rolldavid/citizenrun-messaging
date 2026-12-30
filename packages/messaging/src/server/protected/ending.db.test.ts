@@ -28,7 +28,7 @@ import type { Phone } from './testing/world.ts';
 import { peopleAmong, peopleShared, peopleToWake, sessionsToWake } from './waking.ts';
 
 const db = protectedDatabase();
-const { acceptConversation } = directWrites(host.store);
+const { acceptConversation, declineConversation } = directWrites(host.store);
 
 const fetched = (one: Phone, chat: string, place: number) =>
   db().transaction((tx) =>
@@ -184,6 +184,50 @@ describe('what has run out', () => {
     expect(again).toMatchObject({ ok: true });
   });
 
+  it('goes with its conversation at the same time whether it was declined or not', async () => {
+    const [waits, declined] = [await two(db(), 'request'), await two(db(), 'request')];
+    await db().transaction((tx) =>
+      declineConversation(tx, {
+        viewerId: declined.ben.account,
+        conversationId: declined.conversationId,
+      }),
+    );
+    const left = async () => {
+      const rows = await db().execute<{ id: string }>(
+        sql`select c.id from conversations c where c.id in (${waits.conversationId}::uuid,
+                                                           ${declined.conversationId}::uuid)`,
+        'objects',
+      );
+      const queues = [await readQueue(db(), waits.chat), await readQueue(db(), declined.chat)];
+      return { conversations: rows.length, ended: queues.map((queue) => queue?.ended) };
+    };
+    for (const { ann, ben, chat } of [waits, declined]) {
+      const { head } = (await readQueue(db(), chat)) ?? { head: 0 };
+      await fetched(ann, chat, head);
+      await fetched(ben, chat, head);
+    }
+    await sweep();
+    await drop(later(29 * DAY_MS));
+    expect(await left()).toEqual({ conversations: 2, ended: [0, 0] });
+    await drop(later(31 * DAY_MS));
+    expect(await left()).toEqual({ conversations: 0, ended: [undefined, undefined] });
+  });
+
+  it('leaves the conversation of a request that holds a readable message of before', async () => {
+    const { ann, chat, conversationId } = await two(db(), 'request');
+    await db().execute(
+      sql`insert into messages (id, conversation_id, sender_id, body, status)
+          values (${randomUUID()}::uuid, ${conversationId}::uuid, ${ann.account}::uuid, 'Hi', 'sent')`,
+    );
+    await drop(later(31 * DAY_MS));
+    expect(await readQueue(db(), chat)).toBeNull();
+    const rows = await db().execute(
+      sql`select 1 from messages where conversation_id = ${conversationId}::uuid`,
+      'objects',
+    );
+    expect(rows).toHaveLength(1);
+  });
+
   it('goes: the place of a device that is no more, once its keys are out', async () => {
     const [ann, ben, cat] = [await person(db()), await person(db()), await person(db())];
     const { chat } = await group(db(), [ann, ben, cat]);
@@ -253,15 +297,23 @@ describe('waking', () => {
   });
 
   it('knows who shares a chat with whom', async () => {
+    const sees = host.store.visibleTo;
     const { ann, ben, chat } = await two(db());
     const { account: stranger } = await person(db());
     const people = [ann.account, ben.account, stranger];
-    expect(await peopleShared(db(), { accountId: ann.account, people })).toEqual(
+    expect(await peopleShared(db(), { accountId: ann.account, people, sees })).toEqual(
       new Set([ann.account, ben.account]),
     );
     expect((await peopleAmong(db(), { queueId: chat, people })).sort()).toEqual(
       [ann.account, ben.account].sort(),
     );
-    expect(await peopleShared(db(), { accountId: stranger, people })).toEqual(new Set());
+    expect(await peopleShared(db(), { accountId: stranger, people, sees })).toEqual(new Set());
+    await db().execute(
+      sql`insert into blocks (blocker_id, blocked_id)
+          values (${ben.account}::uuid, ${ann.account}::uuid)`,
+    );
+    for (const { account } of [ann, ben]) {
+      expect(await peopleShared(db(), { accountId: account, people, sees })).toEqual(new Set());
+    }
   });
 });

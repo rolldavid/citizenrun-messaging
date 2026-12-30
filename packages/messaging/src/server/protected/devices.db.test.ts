@@ -336,6 +336,31 @@ describe('a device that goes', () => {
     expect(await removed).toEqual({ ok: true, number: 3 });
   });
 
+  it('and somebody who writes into its chat at that moment never wait for each other', async () => {
+    const { one, two } = await pair();
+    const chat = randomUUID();
+    const gone = two.core.device.device;
+    await db().execute(
+      sql`insert into chat_queues (id, kind, account_id)
+          values (${chat}::uuid, 'own', ${one.account}::uuid)`,
+    );
+    await db().execute(
+      sql`insert into chat_cursors (queue_id, device_id, status)
+          values (${chat}::uuid, ${gone}::uuid, 'out')`,
+    );
+    const removal = await one.core.lists.remove(gone, SECONDS);
+    let removed: ReturnType<typeof hand> | undefined;
+    // As a new period does it: first the chat is held, then every place in it changes.
+    await db().transaction(async (tx) => {
+      await tx.execute(sql`select 1 from chat_queues where id = ${chat}::uuid for no key update`);
+      removed = hand(one, removal, 2);
+      removed.catch(() => undefined);
+      await waiting(db());
+      await tx.execute(sql`update chat_cursors set status = 'out' where queue_id = ${chat}::uuid`);
+    });
+    expect(await removed).toEqual({ ok: true, number: 3 });
+  });
+
   it('gives its place to new keys, and the session goes on with them', async () => {
     const one = await firstPhone(db());
     const before = one.core.device.device;

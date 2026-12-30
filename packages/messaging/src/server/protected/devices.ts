@@ -7,7 +7,7 @@ import { timestamptz as at, toDate } from '../store/params.ts';
 import type { PgInstant } from '../store/params.ts';
 import { bytesOfHex, bytesParam, hexOf } from './bytes.ts';
 import type { CheckedList, ProtectedHost } from './host.ts';
-import { noteAccountMoved } from './queues.ts';
+import { holdQueuesOf, noteAccountMoved } from './queues.ts';
 
 // The devices of an account and its signed list. The server puts nobody on a list: it stores the next
 // entry when a device of the list, or the recovery key, signed it, and does what the entry says to the
@@ -113,9 +113,9 @@ export function deviceLists(
   /** Takes these devices away with everything that is kept for them. `keep`: a session that goes on. */
   async function removeDevices(
     tx: Tx,
-    input: { which: SQL; keep: string | null; now: Date },
+    input: { accountId: string; which: SQL; keep: string | null; now: Date },
   ): Promise<void> {
-    const { which, keep, now } = input;
+    const { accountId, which, keep, now } = input;
     // index: chat_devices_pkey, chat_devices_account
     const gone = await tx.execute<{ id: string; sessionId: string | null }>(
       sql`select id, session_id as "sessionId" from chat_devices
@@ -125,6 +125,8 @@ export function deviceLists(
     if (gone.length === 0) {
       return;
     }
+    // Whoever writes into a chat holds it before the places of devices in it.
+    await holdQueuesOf(tx, accountId);
     const ids = sql`${sql.param(gone.map(({ id }) => id))}::uuid[]`;
     await tx.execute<never>(
       sql`update chat_devices
@@ -267,13 +269,28 @@ export function deviceLists(
     }
     await insertEntry(tx, list, entry, now);
     if (newest.action === 'remove') {
-      await removeDevices(tx, { which: sql`id = ${newest.device}::uuid`, keep: null, now });
+      await removeDevices(tx, {
+        accountId,
+        which: sql`id = ${newest.device}::uuid`,
+        keep: null,
+        now,
+      });
     }
     if (newest.action === 'replace') {
-      await removeDevices(tx, { which: sql`id = ${newest.by}::uuid`, keep: sessionId, now });
+      await removeDevices(tx, {
+        accountId,
+        which: sql`id = ${newest.by}::uuid`,
+        keep: sessionId,
+        now,
+      });
     }
     if (newest.action === 'recovery_replace') {
-      await removeDevices(tx, { which: sql`id = ${newest.gone}::uuid`, keep: null, now });
+      await removeDevices(tx, {
+        accountId,
+        which: sql`id = ${newest.gone}::uuid`,
+        keep: null,
+        now,
+      });
     }
     if (newest.deviceClass !== 'recovery' && newest.action !== 'remove') {
       const comer = letIn?.sessionId ?? sessionId;
@@ -330,6 +347,7 @@ export function deviceLists(
     }
     await insertEntry(tx, list, entry, now);
     await removeDevices(tx, {
+      accountId,
       which: sql`account_id = ${accountId}::uuid`,
       keep: sessionId,
       now,

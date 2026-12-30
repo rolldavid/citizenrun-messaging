@@ -1043,7 +1043,10 @@ export const PROTECTED_SWITCHES = [
   'protected_only',
   'protected_devices_open',
   'protected_start_open',
+  /** Texts alone. */
   'protected_send_open',
+  /** Changes of a group: a device that has to leave leaves while nobody may write. */
+  'protected_changes_open',
   'protected_files_open',
   'protected_groups_open',
   'protected_recovery_open',

@@ -28,6 +28,7 @@ import {
   settleChangeDue,
 } from './queues.ts';
 import type { ChangeDue, Queue } from './queues.ts';
+import { noteFetched } from './read.ts';
 import { holdPieces } from './trees.ts';
 
 // What a device puts into a chat: a text, a change of the group's keys, the start of a chat or period.
@@ -192,6 +193,8 @@ export function protectedWrites(
       }
       const { other } = row;
       const isActive = row.status === 'active';
+      // Who asked is answered after a decline as before it, and nobody hears of what they still write.
+      const isDeclined = row.status === 'declined' && row.requestedBy === accountId;
       const helpGate =
         isText &&
         isActive &&
@@ -203,9 +206,9 @@ export function protectedWrites(
       const decided = decideExisting({
         dmsOpen: true,
         visible: true,
-        status: row.status,
+        status: isDeclined ? 'request' : row.status,
         viewerIsRequester: row.requestedBy === accountId,
-        declinedAt: row.declinedAt,
+        declinedAt: null,
         now,
         requesterMessagesSinceStart: isText && !isActive ? await countTexts(tx, queue.id) : 0,
         startModeForViewer: startMode(other.dmPolicy, other.followsViewer),
@@ -215,7 +218,7 @@ export function protectedWrites(
       if (!decided.ok) {
         return no(decided.code);
       }
-      // A request that was declined is over: who may ask again begins a new chat.
+      // For whoever declined it is over: they begin a new chat, or none.
       return decided.effect === 'append_active' || decided.effect === 'append_request'
         ? { ok: true, isRequest: !isActive, role: null }
         : no('not_found');
@@ -583,7 +586,7 @@ export function protectedWrites(
     if (seen === null) {
       return no('not_found');
     }
-    if (!(await isOpen(tx, 'protected_send_open'))) {
+    if (!(await isOpen(tx, 'protected_changes_open'))) {
       return no('protected_paused');
     }
     const { accountId } = device;
@@ -770,6 +773,11 @@ export function protectedWrites(
     if (!begun.ok) {
       throw new ChatRefusedError(begun);
     }
+    // Whoever begins anew has read up to here, so nothing of before is kept for this device.
+    await noteFetched(tx, {
+      deviceId: device.id,
+      queues: [{ chat: queueId, place: start.previousPlace }],
+    });
     await emitQueue(tx, host, queue, begun.head);
     if (start.text !== null && !may.isRequest) {
       const { id, kind } = queue;
@@ -831,6 +839,12 @@ export function protectedWrites(
       return no('epoch_over');
     }
     await holdDevices(tx, start.invitation);
+    const waiting = of.kind === 'dm' ? await holdDeclined(tx, accountId, of.person) : null;
+    if (waiting !== null && of.kind === 'dm') {
+      return of.mode === 'not_allowed'
+        ? no('awaiting_reply')
+        : { ok: false, code: 'exists', queue: await settled(tx, waiting) };
+    }
     const behind = await holdSubject(tx, { of, accountId, chat, now });
     if (!behind.ok) {
       return behind;
@@ -848,8 +862,11 @@ export function protectedWrites(
       if (plan === null || plan.stateChange === null) {
         return { ok: false, code: 'exists', queue: await settled(tx, there.id) };
       }
-      // A request that was declined is over, and a new one begins.
+      // Whoever declined a request begins a chat after all: a new one.
       await tx.execute<never>(sql`delete from chat_queues where id = ${there.id}::uuid`);
+    } else if (of.kind === 'dm' && plan?.created === false && plan.resulting === 'request') {
+      // There was a conversation without a chat: a request in it counts like one to somebody new.
+      await of.mayStart();
     }
     // index: chat_queues_pkey
     const made = await tx.execute<never>(
@@ -888,6 +905,37 @@ export function protectedWrites(
       await host.wake(tx, { queueId: chat, kind: of.kind, place: begun.head, from: accountId });
     }
     return { ok: true, queue: await settled(tx, chat) };
+  }
+
+  /**
+   * The chat this person asked for and the other one declined, with its conversation held. It is answered
+   * like one that still waits, for as long as that would be there.
+   */
+  async function holdDeclined(tx: Tx, accountId: string, person: string): Promise<string | null> {
+    // index: conversations_pair_key, chat_queues_conversation
+    const [row] = await tx.execute<{ id: string }>(
+      sql`select q.id from conversations c join chat_queues q on q.conversation_id = c.id
+          where c.user_a = least(${accountId}::uuid, ${person}::uuid)
+            and c.user_b = greatest(${accountId}::uuid, ${person}::uuid)
+            and c.status = 'declined' and c.requested_by = ${accountId}::uuid
+          for no key update of c`,
+      'objects',
+    );
+    return row?.id ?? null;
+  }
+
+  /** Whether this person may write into a chat now: for what they may ask about the others in it. */
+  async function mayWriteInto(
+    tx: Tx,
+    input: { queueId: string; accountId: string; now: Date },
+  ): Promise<{ ok: true } | WriteRefusal> {
+    const { queueId, accountId, now } = input;
+    const queue = await readQueue(tx, queueId);
+    if (queue === null) {
+      return no('not_found');
+    }
+    const may = await mayWrite(tx, { queue, accountId, isText: false, now });
+    return may.ok ? { ok: true } : may;
   }
 
   /** Holds what a new chat is about, and looks whether this person may begin it. */
@@ -940,9 +988,9 @@ export function protectedWrites(
    */
   async function askAgain(
     tx: Tx,
-    input: { queueId: string; device: ActiveDevice; package: Uint8Array },
-  ): Promise<{ ok: true } | { ok: false; code: 'package_invalid' | 'device_not_active' }> {
-    const { queueId, device, package: bytes } = input;
+    input: { queueId: string; device: ActiveDevice; package: Uint8Array; now: Date },
+  ): Promise<{ ok: true } | { ok: false; code: 'package_invalid' } | WriteRefusal> {
+    const { queueId, device, package: bytes, now } = input;
     const { id, accountId: account, signatureKey } = device;
     try {
       host.checks.checkPackage({ account, device: id, signatureKey }, bytes);
@@ -951,6 +999,14 @@ export function protectedWrites(
     }
     if (bytes.length > PROTECTED_BYTES_MAX.package) {
       return { ok: false, code: 'package_invalid' };
+    }
+    // Between two people only who may write there may stir the other one's devices.
+    const seen = await readQueue(tx, queueId);
+    if (seen?.kind === 'dm') {
+      const may = await mayWrite(tx, { queue: seen, accountId: account, isText: false, now });
+      if (!may.ok) {
+        return may;
+      }
     }
     const queue = await holdQueue(tx, queueId);
     // index: chat_cursors_pkey
@@ -968,7 +1024,7 @@ export function protectedWrites(
     return { ok: true };
   }
 
-  return { storeText, storeChange, startPeriod, startChat, askAgain };
+  return { storeText, storeChange, startPeriod, startChat, mayWriteInto, askAgain };
 }
 
 /** What a chat is made of: the other person, a group that is there, or the own devices. */

@@ -196,6 +196,13 @@ function queuesOf(accountId: string): SQL {
           where d.account_id = ${a})`;
 }
 
+/** Holds every chat of an account, before anything of its devices in them is touched. */
+export async function holdQueuesOf(tx: Tx, accountId: string): Promise<void> {
+  await tx.execute<never>(
+    sql`select 1 from chat_queues where id in ${queuesOf(accountId)} order by id for no key update`,
+  );
+}
+
 async function move(tx: Tx, which: SQL): Promise<string[]> {
   const held = await tx.execute<{ id: string }>(
     sql`select id from chat_queues where id in ${which} order by id for no key update`,
@@ -248,7 +255,7 @@ export async function noteRoomMoved(tx: Tx, roomId: string): Promise<void> {
   await move(tx, sql`(select q.id from chat_queues q where q.room_id = ${roomId}::uuid)`);
 }
 
-/** Tells the servers that a chat has something new. */
+/** Tells the servers that a chat has something new. Whoever declined it hears nothing of it any more. */
 export async function emitQueue(
   tx: Tx,
   host: Pick<ProtectedHost, 'emit'>,
@@ -260,7 +267,11 @@ export async function emitQueue(
       ? null
       : await tx.execute<{ id: string }>(
           sql`select p.account_id as id from chat_queues q cross join lateral ${peopleOf(sql`q`)} p
-              where q.id = ${queue.id}::uuid order by 1`,
+              where q.id = ${queue.id}::uuid
+                and not exists (select 1 from conversations c
+                                where c.id = q.conversation_id and c.status = 'declined'
+                                  and c.requested_by <> p.account_id)
+              order by 1`,
           'objects',
         );
   await host.emit(tx, {

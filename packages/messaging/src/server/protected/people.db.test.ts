@@ -87,7 +87,10 @@ describe('how far somebody has read', () => {
       const { ann, ben, chat } = await two(db());
       await reads(ben, chat, messageId(later(-1_000)));
       await (who === 'who has read' ? block(ben, ann) : block(ann, ben));
-      expect(await chatOf(ann, chat)).toMatchObject({ otherRead: null, person: ben.account });
+      // The whole chat is hidden from both, and comes back without a word about it.
+      for (const one of [ann, ben]) {
+        expect(await chatOf(one, chat)).toBeNull();
+      }
       expect(await reads(ben, chat, messageId())).toEqual(NOT_FOUND);
     },
   );
@@ -167,6 +170,8 @@ describe('a chat that somebody deleted', () => {
     await say(db(), chat, ann);
     await block(ben, ann);
     expect(await clears(ben, chat, 2)).toEqual(DONE);
+    expect(await chatOf(ben, chat)).toBeNull();
+    await db().execute(sql`delete from blocks where blocker_id = ${ben.account}::uuid`);
     expect(await chatOf(ben, chat)).toMatchObject({ isCleared: true });
   });
 });
