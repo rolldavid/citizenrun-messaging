@@ -58,6 +58,28 @@ async function usedKeys(isLost = true): Promise<{
   await world.pass(HOUR);
   return { ann, ben, chat, lies };
 }
+/** The first invitation the server gives to Ben is one that was made for somebody else. */
+async function foreign(): Promise<{ ann: Device; ben: Device; chat: Uuid; lies: { to: string } }> {
+  const lies = { to: '' };
+  const others: object[] = [];
+  lyingServer(world, (account, route, answer) => {
+    if (!route.endsWith('/invitation')) return answer;
+    if (account === lies.to) return { ...others[0], place: (answer as { place: number }).place };
+    others.push(answer);
+    return answer;
+  });
+  const ann = await world.device('ann');
+  const ben = await world.device('ben');
+  const stranger = await world.device('stranger');
+  await stranger.write(await stranger.engine.begin(ann.account), 'hello');
+  await ann.engine.sync();
+  lies.to = ben.account;
+  const chat = await ann.engine.begin(ben.account);
+  await ann.write(chat, 'one');
+  await ben.engine.sync();
+  expect(ben.chat(chat).status).toBeNull();
+  return { ann, ben, chat, lies };
+}
 const hours = async (count: number, ...all: Device[]): Promise<void> => {
   for (let hour = 0; hour < count; hour += 1) {
     for (const one of all) await one.engine.look();
@@ -78,25 +100,7 @@ describe('a chat whose invitation never opens', () => {
   });
 
   it('goes on when no answer came to the period this person began, and the old invitation is still named', async () => {
-    // The first invitation the server gives to Ben is one that was made for somebody else.
-    const lies = { to: '' };
-    const others: object[] = [];
-    lyingServer(world, (account, route, answer) => {
-      if (!route.endsWith('/invitation')) return answer;
-      if (account === lies.to) return { ...others[0], place: (answer as { place: number }).place };
-      others.push(answer);
-      return answer;
-    });
-    const ann = await world.device('ann');
-    const ben = await world.device('ben');
-    const stranger = await world.device('stranger');
-    await stranger.write(await stranger.engine.begin(ann.account), 'hello');
-    await ann.engine.sync();
-    lies.to = ben.account;
-    const chat = await ann.engine.begin(ben.account);
-    await ann.write(chat, 'one');
-    await ben.engine.sync();
-    expect(ben.chat(chat).status).toBeNull();
+    const { ann, ben, chat, lies } = await foreign();
     await ben.engine.accept(chat);
     // The connection ends with the request, and Ben's device hears nothing for a while.
     world.office.fault = (route, device) => {
@@ -117,6 +121,51 @@ describe('a chat whose invitation never opens', () => {
     await ann.write(chat, 'from ann');
     await hours(1, ann, ben);
     expect(await ben.reads(chat)).toContain('other: from ann');
+  });
+
+  it.each([false, true])(
+    'goes on in another chat when the server has lost that one, opened anew: %s',
+    async (isAnew) => {
+      const { ann, ben, lies } = await usedKeys();
+      lies.on = false;
+      const list = await chatsOf(ben.engine).list(null);
+      const [asks] = list.filter(({ isRequest }) => isRequest);
+      // The server hears the yes, and nothing after it before the chat is lost.
+      world.office.fault = (_route, device) => (device === ben.id ? 'lost' : null);
+      if (asks !== undefined) await ben.engine.accept(asks.chat);
+      await world.settled();
+      for (const [id, { kind }] of [...world.office.chats]) {
+        if (kind === 'dm') world.office.chats.delete(id);
+      }
+      world.office.fault = () => null;
+      const theirs = await ben.engine.begin(ann.account);
+      await ben.write(theirs, 'from ben');
+      if (isAnew) await ben.restart();
+      await hours(3, ann, ben);
+      const now = await ann.engine.begin(ben.account);
+      expect(await ann.reads(now)).toContain('other: from ben');
+      // Two chats were lost one after the other, and in the second one Ben had not written: he asks again.
+      await ann.engine.accept(now);
+      await ann.write(now, 'from ann');
+      await hours(1, ann, ben);
+      expect(await ben.reads(await ben.engine.begin(ann.account))).toContain('other: from ann');
+    },
+  );
+
+  it('goes on in another chat when that one is lost before it was ever open', async () => {
+    const { ann, ben, chat, lies } = await foreign();
+    // He is about to begin the next period when the server loses the chat.
+    await ben.engine.accept(chat);
+    world.office.fault = (route, device) =>
+      device === ben.id && route.endsWith('/people') ? 'lost' : null;
+    await hours(2, ben);
+    world.office.chats.delete(chat);
+    lies.to = '';
+    world.office.fault = () => null;
+    await hours(2, ben);
+    await ben.write(await ben.engine.begin(ann.account), 'from ben');
+    await hours(3, ann, ben);
+    expect(await ann.reads(await ann.engine.begin(ben.account))).toContain('other: from ben');
   });
 
   it('goes on once this person has said yes, though nobody writes here', async () => {

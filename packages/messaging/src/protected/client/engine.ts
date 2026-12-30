@@ -2852,9 +2852,13 @@ export class Engine {
   async #beginAnew({ chat: previous, people }: ChatRow, next: OutgoingRow): Promise<'went'> {
     // The server hears of a decline first. Else it would name the old chat, and is asked again.
     await this.#errands.run();
-    // One this device has stayed out of is the one the server knows for these two. It goes on there.
+    // One this device has stayed out of is the one the server knows for these two. It goes on there, unless
+    // that one is this very chat, or is gone as well.
     const known = [...this.#kept.chats.values()].find(
       (one) =>
+        one.chat !== previous &&
+        !one.isOver &&
+        !this.#unnamed.has(one.chat) &&
         (one.notJoined !== null || this.#isShutOut(one)) &&
         one.status === null &&
         isPair(one.people, people),
@@ -2874,9 +2878,17 @@ export class Engine {
       previous,
       hasOutgoing: true,
     };
-    await this.#inTurn(chat, async () => {
-      await this.#begin(row, next);
-    });
+    try {
+      await this.#inTurn(chat, async () => {
+        await this.#begin(row, next);
+      });
+    } catch (error) {
+      const isNo = error instanceof PostError && error.reason === 'not_found';
+      if (aside === undefined || !isNo) throw error;
+      // The server does not have that one any more either. The next step begins one that nobody knows yet.
+      await this.#isOver(chat);
+      return 'went';
+    }
     // It was discarded meanwhile, or does not go once more: the next one begins the chat.
     const isLeft = (await this.#kept.get('outgoing', next.message)) !== null;
     if (!isLeft && !this.#kept.chats.has(chat)) return 'went';
