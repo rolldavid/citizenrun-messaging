@@ -919,7 +919,9 @@ export class Engine {
     for (;;) {
       const step = await this.#tryToJoin(chat, { ...invitation, place }, period);
       if (step === null) return;
-      if (step === 'learn') {
+      // Another period may go by lists this device has not heard of yet: by an identity that has come back.
+      const isUnheard = step === 'pass' && !isSecond && this.#kept.chats.get(chat)?.status != null;
+      if (step === 'learn' || isUnheard) {
         // The lists the server gives do not fit to the chat it gives. It is asked again after a rest.
         if (isSecond) throw new ServerFault();
         isSecond = true;
