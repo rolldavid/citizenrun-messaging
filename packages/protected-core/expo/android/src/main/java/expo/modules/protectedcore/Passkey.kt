@@ -10,13 +10,9 @@ import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.GetCredentialInterruptedException
 import androidx.lifecycle.LifecycleOwner
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 
 /**
@@ -50,22 +46,12 @@ internal object Passkey {
   private suspend fun answered(
     activity: Activity,
     request: GetCredentialRequest,
-  ): GetCredentialResponse = coroutineScope {
-    val answer = async(start = CoroutineStart.UNDISPATCHED) {
-      runCatching { CredentialManager.create(activity).getCredential(activity, request) }
+  ): GetCredentialResponse {
+    val states = (activity as? LifecycleOwner)?.states() ?: flow { awaitCancellation() }
+    val answer = states.whileThere(MILLIS) {
+      CredentialManager.create(activity).getCredential(activity, request)
     }
-    val alone = launch {
-      (activity as? LifecycleOwner)?.states()?.untilAlone(MILLIS) ?: awaitCancellation()
-    }
-    try {
-      select<Result<GetCredentialResponse>> {
-        answer.onAwait { it }
-        alone.onJoin { throw CodeException("passkey_cancelled") }
-      }.getOrThrow()
-    } finally {
-      answer.cancel()
-      alone.cancel()
-    }
+    return answer ?: throw CodeException("passkey_cancelled")
   }
 
   /** The system itself gives those that keep passkeys three seconds before it shows what it has. */

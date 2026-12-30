@@ -114,7 +114,9 @@ keystore() {
 # 1: the person closes it.
 # 2: it is taken away together with the application's own, which is what an update of its owner does, and
 #    the person comes back.
-# 3: the person closes it, and the Keystore answers nobody until the application has said so.
+# 3: the person closes it, and after the last one the Keystore answers nobody until the application has
+#    said so.
+# 4: what shows it ends by a fault.
 tend() {
   if [ -n "$halted" ] && "$adb" logcat -d | grep -q 'protected-core-step: no keys'; then
     keystore CONT ''
@@ -125,13 +127,21 @@ tend() {
     *[Cc]redential*Activity)
       echo "round $1, a window waits: $top"
       sleep 2
-      case $(($1 % 3)) in
+      asked=$("$adb" logcat -d | grep -c 'protected-core-step: a passkey, asked' || true)
+      case $(($1 % 4)) in
         1) "$adb" shell input keyevent KEYCODE_BACK ;;
         2) "$adb" shell am force-stop "${top%%/*}" ;;
-        *)
-          keystore STOP yes
-          echo "round $1, the Keystore is halted"
+        3)
+          if [ "$asked" -eq 2 ]; then
+            keystore STOP yes
+            echo "round $1, the Keystore is halted"
+          fi
           "$adb" shell input keyevent KEYCODE_BACK
+          ;;
+        *)
+          shown_by=$("$adb" shell ps -A -o PID,NAME | awk 'tolower($2) ~ /credential/ { print $1 }')
+          # Without quotes: one number for each process.
+          "$adb" shell kill -9 $shown_by
           ;;
       esac
       sleep 2
@@ -150,7 +160,7 @@ sleep 3
 failed=0
 halted=
 round=1
-while [ "$round" -le "${ROUNDS:-3}" ]; do
+while [ "$round" -le "${ROUNDS:-4}" ]; do
   "$adb" shell am force-stop $app
   "$adb" shell pm clear $app > /dev/null
   "$adb" logcat -c
@@ -162,8 +172,8 @@ while [ "$round" -le "${ROUNDS:-3}" ]; do
     sleep 1
     result=$("$adb" logcat -d | grep -o 'protected-core-check: .*' | head -1 || true)
     [ -n "$result" ] || tend "$round"
-    if [ -z "$result" ] && [ -z "$looked" ] && [ $(($(date +%s) - started)) -ge 40 ]; then
-      look "$round" 40
+    if [ -z "$result" ] && [ -z "$looked" ] && [ $(($(date +%s) - started)) -ge 100 ]; then
+      look "$round" 100
       looked=yes
     fi
   done

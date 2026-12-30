@@ -46,15 +46,24 @@ async function askPasskey(core, handle) {
   // On a fast start the code runs before its screen is in front.
   for (let waited = 0; AppState.currentState !== 'active' && waited < 20; waited += 1)
     await pause(1);
-  step('a passkey, asked');
-  const none = await within(60, ask(options));
-  step('a passkey, answered');
-  expect(
-    `no passkey: ${JSON.stringify(none)}`,
-    ['passkey_unsupported', 'passkey_cancelled'].includes(none.error) &&
-      Object.keys(none).length === 1,
-  );
-  return none.error;
+  const recovery = async () =>
+    JSON.stringify(await core.call(handle, 'recovery.state', JSON.stringify({ now: NOW })));
+  const before = await recovery();
+  const errors = [];
+  // Whatever ended the first question, the next one is asked and answered as well.
+  for (let asked = 0; asked < 2; asked += 1) {
+    step('a passkey, asked');
+    const none = await within(60, ask(options));
+    step('a passkey, answered');
+    expect(
+      `no passkey: ${JSON.stringify(none)}`,
+      ['passkey_unsupported', 'passkey_cancelled'].includes(none.error) &&
+        Object.keys(none).length === 1,
+    );
+    expect('nothing of a recovery key', (await recovery()) === before);
+    errors.push(none.error);
+  }
+  return errors.join(', ');
 }
 
 /** Keys that cannot be reached hold nobody for long, stop nothing else, and are there later. */
@@ -107,6 +116,8 @@ async function run() {
   // The key is found again, and only this one opens the records.
   const again = await openAt(core, () => open(records), 'open again');
   expect('the same device', again.answer === first.answer);
+  // Also when keys that came too late were asked for before: they open nothing beside it.
+  expect('one core for each opening', again.handle === first.handle + 1);
   expect('no kept key', (await open(records, false)).error === 'keys_unavailable');
   await answerOf(core.erase(again.handle), 'erase');
   expect('no key after erasing', (await open(records)).error === 'state_damaged');

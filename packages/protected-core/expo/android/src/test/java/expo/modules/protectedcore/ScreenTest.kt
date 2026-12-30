@@ -1,11 +1,17 @@
 package expo.modules.protectedcore
 
 import androidx.lifecycle.Lifecycle.State
+import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -35,6 +41,36 @@ class ScreenTest {
 
   @Test
   fun `the window went without a word`() = follow(State.STARTED, State.RESUMED, isAlone = true)
+
+  @Test
+  fun `an answer after that reaches nobody, and the next question works`() = runBlocking {
+    val screen = MutableStateFlow(State.STARTED)
+    lateinit var system: CancellableContinuation<String>
+    var given = 0
+    suspend fun ask() = screen.whileThere(200) {
+      suspendCancellableCoroutine<String> { system = it }.also { given += 1 }
+    }
+    val first = async { ask() }
+    delay(50)
+    screen.value = State.RESUMED
+    assertNull(first.await())
+    system.resume("late")
+    delay(50)
+    assertEquals(0, given)
+
+    val second = async { ask() }
+    delay(50)
+    system.resume("in time")
+    assertEquals("in time", second.await())
+    assertEquals(1, given)
+  }
+
+  @Test
+  fun `a failure of the system comes on`() = runBlocking {
+    val screen = MutableStateFlow(State.STARTED)
+    val failed = runCatching { screen.whileThere<String>(200) { throw IllegalStateException("no") } }
+    assertTrue(failed.exceptionOrNull() is IllegalStateException)
+  }
 
   @Test
   fun `the screen went with the window`() = follow(State.STARTED, State.DESTROYED, isAlone = true)

@@ -3,13 +3,18 @@ package expo.modules.protectedcore
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 
 /** The states of a screen, the present one first. For the main thread. */
 internal fun LifecycleOwner.states(): Flow<Lifecycle.State> = callbackFlow {
@@ -38,3 +43,19 @@ internal suspend fun Flow<Lifecycle.State>.untilAlone(millis: Long) {
     }
   }.first()
 }
+
+/** The answer to [ask], or null when none comes any more. One that comes later still reaches nobody. */
+internal suspend fun <T : Any> Flow<Lifecycle.State>.whileThere(millis: Long, ask: suspend () -> T): T? =
+  coroutineScope {
+    val answer = async(start = CoroutineStart.UNDISPATCHED) { runCatching { ask() } }
+    val alone = launch { untilAlone(millis) }
+    try {
+      select<Result<T>?> {
+        answer.onAwait { it }
+        alone.onJoin { null }
+      }?.getOrThrow()
+    } finally {
+      answer.cancel()
+      alone.cancel()
+    }
+  }

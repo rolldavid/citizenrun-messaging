@@ -69,6 +69,26 @@ class LimitedTest {
   }
 
   @Test(timeout = 5_000)
+  fun `a late answer reaches nobody`() {
+    var opened = 0
+    fun open(work: () -> Int) = runCatching {
+      runBlocking {
+        limited.run(work)
+        opened += 1
+      }
+    }
+    assertTrue(
+      open {
+        end.await()
+        1
+      }.isFailure,
+    )
+    end.countDown()
+    assertTrue(open { 2 }.isSuccess)
+    assertEquals(1, opened)
+  }
+
+  @Test(timeout = 5_000)
   fun `whoever waits holds nobody else`() = runBlocking {
     val started = CountDownLatch(1)
     val waiting = async {
