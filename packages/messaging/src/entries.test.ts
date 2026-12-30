@@ -7,6 +7,7 @@ import * as schemas from './schemas/index.ts';
 import * as ids from './server/ids.ts';
 import * as server from './server/index.ts';
 import * as rules from './server/rules.ts';
+import * as store from './server/store/index.ts';
 
 /** The files an entry loads when it runs. A type costs nothing. */
 function loaded(file: string, seen = new Set<string>()): Set<string> {
@@ -47,8 +48,18 @@ describe('the entries', () => {
     expect(packages('./server/ids.ts')).toEqual(['node:crypto']);
   });
 
+  it('only the store loads the library of the database, and no driver', () => {
+    for (const file of ['./messages', './rooms', './schemas', './server']) {
+      expect(loaded(`${file}/index.ts`)).not.toContain('drizzle-orm');
+    }
+    const packages = [...loaded('./server/store/index.ts')].filter((name) => !name.startsWith('.'));
+    expect(packages).toContain('drizzle-orm');
+    expect(packages).not.toContain('pg');
+    expect(packages).not.toContain('drizzle-orm/node-postgres');
+  });
+
   it('no name means two things', () => {
-    const names = [messages, rooms, schemas, server, rules, ids].flatMap((entry) =>
+    const names = [messages, rooms, schemas, server, rules, ids, store].flatMap((entry) =>
       Object.keys(entry),
     );
     expect(names.filter((name, at) => names.indexOf(name) !== at)).toEqual([]);

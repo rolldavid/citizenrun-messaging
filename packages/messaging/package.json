@@ -34,15 +34,28 @@
       "types": "./dist/server/ids.d.ts",
       "default": "./dist/server/ids.js"
     },
+    "./server/store": {
+      "types": "./dist/server/store/index.d.ts",
+      "default": "./dist/server/store/index.js"
+    },
     "./server/rules": {
       "types": "./dist/server/rules.d.ts",
       "default": "./dist/server/rules.js"
     }
   },
   "peerDependencies": {
+    "drizzle-orm": "1.0.0-rc.5",
     "zod": "^4.6.7"
   },
+  "peerDependenciesMeta": {
+    "drizzle-orm": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@types/pg": "catalog:",
+    "drizzle-orm": "catalog:",
+    "pg": "catalog:",
     "zod": "catalog:"
   }
 }

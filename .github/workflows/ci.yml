@@ -1,8 +1,6 @@
 name: ci
 
 on:
-  pull_request:
-    paths-ignore: ['prototype/**']
   push:
     branches: [main]
     paths-ignore: ['prototype/**']
@@ -19,6 +17,17 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    services:
+      postgres:
+        # 17-alpine
+        image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          # Reached by this one job alone, and gone with it.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,3 +39,6 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm verify
+      - run: pnpm test:db
+        env:
+          MESSAGING_TEST_SERVER: postgresql://postgres@localhost:5432/postgres

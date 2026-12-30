@@ -22,6 +22,7 @@ export const ChatAttachmentSchema = z
   .meta({ id: 'ChatAttachment' });
 
 export type ChatAttachment = z.infer<typeof ChatAttachmentSchema>;
+export type AttachmentKind = ChatAttachment['kind'];
 
 /** Which object of an attachment is asked for. A file has only `full`, and `poster` is a video's. */
 const AttachmentVariantSchema = z.enum(['full', 'thumb', 'poster']);

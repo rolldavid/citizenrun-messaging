@@ -87,13 +87,20 @@ export function packageOf(specifier: string): string {
     .join('/');
 }
 
-/** Imports that are neither a file beside it nor a dependency the package declares. */
+/** Dependencies that only the server's part may use, beside what the runtime of a server brings. */
+const OF_THE_SERVER: ReadonlySet<string> = new Set(['drizzle-orm']);
+
+/** Imports that are neither a file beside it nor a dependency the package declares for this part. */
 export function undeclared(name: string, text: string, declared: ReadonlySet<string>): string[] {
+  const server = /(?:^|\/)server\//.test(name);
   return importsOf(text)
     .filter((specifier) => !/^\.{1,2}\//.test(specifier))
     .filter((specifier) => {
-      const node = specifier.startsWith('node:');
-      return !(node ? /(?:^|\/)server\//.test(name) : declared.has(packageOf(specifier)));
+      if (specifier.startsWith('node:')) {
+        return !server;
+      }
+      const from = packageOf(specifier);
+      return !declared.has(from) || (OF_THE_SERVER.has(from) && !server);
     })
     .map((specifier) => `${name} imports ${specifier}, which the package does not declare`);
 }

@@ -4,7 +4,12 @@ The first code of this repository was taken from the public CitizenRun repositor
 
 Code written here for the first time is licensed under the Apache License 2.0 as well.
 
-No third-party source code is included. The package's dependencies are installed from the npm registry, and `pnpm check:licenses` checks their licences.
+No third-party source code is included. The package's dependencies are installed from the npm registry, and `pnpm check:licenses` checks their licences. The two it asks an application for:
+
+| Package       | Licence    | Used by        |
+| ------------- | ---------- | -------------- |
+| `zod`         | MIT        | the schemas    |
+| `drizzle-orm` | Apache-2.0 | `server/store` |
 
 ## Files taken over
 
@@ -25,7 +30,7 @@ Everywhere, comments that pointed to documents outside of this repository were r
 | `rooms/group-name.ts`, with its test      | the same path               | what counts as a link is passed in                                           |
 | `schemas/instant.ts`                      | `schemas/common.ts`         | that one shape                                                               |
 | `schemas/dm-policy.ts`                    | the same path               | comments                                                                     |
-| `schemas/attachments.ts`                  | the same path               | imports                                                                      |
+| `schemas/attachments.ts`                  | the same path               | imports, a name for the kinds                                                |
 | `schemas/discussions.ts`                  | the same path               | without what a follow is told                                                |
 | `schemas/messages.ts`, with its test      | the same path               | without the answers that hold a person, a public record, a post or a picture |
 | `schemas/rooms.ts`                        | the same path               | the same                                                                     |
@@ -50,5 +55,13 @@ The rules of a server come from commit `f40760144303397f9fdcf78c44dcfaff3ce11160
 | `server/standing.ts`                | `apps/api/src/services/rooms/{member,reads}.ts`, `packages/db/src/rooms/state.ts`                    | the decisions alone, on facts that are passed in                |
 | `server/direct.ts`, with its test   | `apps/api/src/services/messages/{send,queries}.ts`, `apps/api/src/services/limits/first-contacts.ts` | the decisions alone; a refused id is an answer and not an error |
 | `server/ids.ts`                     | `packages/shared/src/rooms/ids.ts`                                                                   | made with Node instead of a library; the ids are the same       |
+
+The store comes from the same commit. What a table is relied on for is written here; making it stays in the application. Paths in the middle are under `packages/db/` of the application.
+
+| File here                         | Taken from                                                       | Changed                                          |
+| --------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------ |
+| `server/store/tables.ts`          | `src/schema/rooms.ts`                                            | the columns and the unique keys alone            |
+| `server/store/sql.ts`             | `src/room-body.ts`                                               | two parts of statements alone                    |
+| `server/store/testing/schema.sql` | `migrations/`, those that add rooms, messages of rooms and files | with stand-ins for the tables of the application |
 
 Everything else in this repository was written here.

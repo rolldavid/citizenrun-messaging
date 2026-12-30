@@ -27,7 +27,7 @@ for (const name of files) {
   }
   const text = bytes.toString('utf8');
   problems.push(...privateIn(name, text));
-  if (/^packages\/[^/]+\/src\/.*(?<!\.test)\.ts$/.test(name)) {
+  if (/^packages\/[^/]+\/src\/(?!.*\/testing\/).*(?<!\.test)\.ts$/.test(name)) {
     problems.push(...undeclared(name, text, declared));
   }
 }

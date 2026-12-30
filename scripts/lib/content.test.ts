@@ -64,6 +64,14 @@ type E = import('./e.js').E;`;
     expect(undeclared('dist/a.js', "import x from 'node:fs';", declared)).toHaveLength(1);
     expect(undeclared('dist/server/a.js', "import x from 'node:fs';", declared)).toEqual([]);
   });
+
+  it('the library of the database is for the server alone', () => {
+    const declared = new Set(['drizzle-orm']);
+    const text = "import { sql } from 'drizzle-orm';\nimport { alias } from 'drizzle-orm/pg-core';";
+    expect(undeclared('dist/server/store/a.js', text, declared)).toEqual([]);
+    expect(undeclared('dist/rooms/a.js', text, declared)).toHaveLength(2);
+    expect(undeclared('dist/server/store/a.js', text, new Set())).toHaveLength(2);
+  });
 });
 
 describe('a built package', () => {

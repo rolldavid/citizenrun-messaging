@@ -24,6 +24,14 @@ pnpm verify
 
 `pnpm verify` runs the formatter, the linter, the types, the tests, the licence check, the content check and the release check.
 
+The tests of the store need a Postgres server, as the application's version 17, and an account that may create databases:
+
+```sh
+MESSAGING_TEST_SERVER=postgresql://localhost/postgres pnpm test:db
+```
+
+Each file of them makes a database of its own and drops it. Beside the server's own `postgres`, where databases are made and dropped, no other one is opened.
+
 ## Releases
 
 `pnpm pack:release` writes the package to `out/` as a tarball with its checksums. The same source gives the same bytes on every computer. The checksums of a release are committed under `releases/`, and `pnpm check:release` builds the package twice and compares it with them. A released version never changes: any change of the package needs a new version.
