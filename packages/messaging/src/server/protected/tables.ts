@@ -125,7 +125,7 @@ export const chatDeviceProofs = pgTable('chat_device_proofs', {
 
 /**
  * One for each chat. `lists` is one higher whenever somebody comes or goes or the devices of somebody in
- * it change, and `change_due` says that the group inside and the people outside are not the same.
+ * it change, and `change_due` says who, if anybody, has to make a change before the next text.
  *
  * Both only save a sender a useless text. What decides who can read is inside the encryption: every
  * device compares the lists itself. Nothing that has to be safe may lean on these two.
@@ -144,7 +144,7 @@ export const chatQueues = pgTable(
     endedPlace: bigint('ended_place', { mode: 'number' }).notNull().default(0),
     endedChange: bigint('ended_change', { mode: 'number' }).notNull().default(0),
     lists: bigint('lists', { mode: 'number' }).notNull().default(1),
-    changeDue: boolean('change_due').notNull().default(true),
+    changeDue: text('change_due').notNull().default('all'),
     renewalsFirst: integer('renewals_first').notNull().default(0),
     renewalsOn: date('renewals_on', { mode: 'string' }),
     renewals: integer('renewals').notNull().default(0),

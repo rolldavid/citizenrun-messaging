@@ -9,6 +9,12 @@ import type { ProtectedHost } from './host.ts';
 // written here again; it follows from the conversation, the group or the account behind it. Locks are
 // taken in this order: identity, devices by id, challenge, conversation or room, queues by id, cursors.
 
+/**
+ * Whether a change has to go before the next text, and who would have to make it: anybody in the group,
+ * or only those who lead it, because it adds or takes out a person. Who cannot make it writes on.
+ */
+export type ChangeDue = 'no' | 'led' | 'all';
+
 export type Queue = {
   id: Uuid;
   kind: ChatKind;
@@ -21,7 +27,7 @@ export type Queue = {
   ended: number;
   /** See the table: a hint that saves a useless text, and no protection. */
   lists: number;
-  changeDue: boolean;
+  changeDue: ChangeDue;
 };
 
 type QueueRow = Omit<Queue, 'epoch' | 'head' | 'ended' | 'lists'> & {
@@ -94,33 +100,41 @@ function hasPackage(deviceId: SQL): SQL {
 }
 
 /**
- * SQL: whether the devices in the group of `q` are not those that belong into it. One without a package
- * holds nobody up: nobody could bring it in. It counts when it has left one here. Nor does a device of
- * an account that is suspended, closing or gone: nothing is given to it any more, and whoever may take
- * it out does so when they are there.
+ * SQL: compares the devices in the group of `q` with those that belong into it. Anybody can bring the
+ * devices of a person in the group up to date, and take out those that came off a list. A person who
+ * comes or goes, is suspended or has no account any more is for those who lead the group; nothing is
+ * given to such a device meanwhile. One without a package holds nobody up, for nobody could bring it in.
  */
-function isChangeDue(q: SQL): SQL {
-  // index: chat_cursors_pkey
-  return sql`exists (
-    select 1 from ${wantedIn(q)} w
-    full join (select k.device_id, u.id is not null as is_held from chat_cursors k
-               left join chat_devices d on d.id = k.device_id
-               left join users u on u.id = d.account_id and u.status = 'active'
-               where k.queue_id = ${q}.id and k.status = 'active') inside
-      on inside.device_id = w.device_id
-    where (w.device_id is null and inside.is_held)
-       or (inside.device_id is null and ${hasPackage(sql`w.device_id`)}))`;
+function changeDueIn(q: SQL): SQL {
+  // index: chat_cursors_pkey, chat_devices_pkey, chat_cursors_device
+  return sql`(
+    select case when bool_or(is_known) then 'all' when count(*) > 0 then 'led' else 'no' end from (
+      select ${q}.kind <> 'group'
+             or exists (select 1 from ${peopleOf(q)} p where p.account_id = d.account_id) as is_known
+      from chat_cursors k left join chat_devices d on d.id = k.device_id
+      where k.queue_id = ${q}.id and k.status = 'active'
+        and not exists (select 1 from ${wantedIn(q)} w where w.device_id = k.device_id)
+      union all
+      select ${q}.kind <> 'group'
+             or exists (select 1 from chat_devices other
+                        join chat_cursors k on k.device_id = other.id and k.status = 'active'
+                        where other.account_id = w.account_id and k.queue_id = ${q}.id)
+      from ${wantedIn(q)} w
+      where ${hasPackage(sql`w.device_id`)}
+        and not exists (select 1 from chat_cursors k
+                        where k.queue_id = ${q}.id and k.device_id = w.device_id
+                          and k.status = 'active')) wrong)`;
 }
 
 /** Works out again, for a held queue, whether a change is due. */
-export async function settleChangeDue(tx: Tx, queueId: string): Promise<boolean> {
+export async function settleChangeDue(tx: Tx, queueId: string): Promise<ChangeDue> {
   // index: chat_queues_pkey
-  const [row] = await tx.execute<{ isDue: boolean }>(
-    sql`update chat_queues q set change_due = ${isChangeDue(sql`q`)}
-        where q.id = ${queueId}::uuid returning change_due as "isDue"`,
+  const [row] = await tx.execute<{ due: ChangeDue }>(
+    sql`update chat_queues q set change_due = ${changeDueIn(sql`q`)}
+        where q.id = ${queueId}::uuid returning change_due as due`,
     'objects',
   );
-  return row?.isDue === true;
+  return row?.due ?? 'no';
 }
 
 export type DevicePlace = {
@@ -193,7 +207,7 @@ async function move(tx: Tx, which: SQL): Promise<string[]> {
   const ids = held.map(({ id }) => id);
   // Looked at after all are held: whoever changed one of them before is seen.
   await tx.execute<never>(
-    sql`update chat_queues q set lists = lists + 1, change_due = ${isChangeDue(sql`q`)}
+    sql`update chat_queues q set lists = lists + 1, change_due = ${changeDueIn(sql`q`)}
         where q.id = any(${idArray(ids)})`,
   );
   return ids;

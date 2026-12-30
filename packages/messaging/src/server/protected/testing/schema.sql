@@ -104,7 +104,7 @@ create table chat_queues (
   -- The last change among the places that ended; 0 while there is none.
   ended_change bigint not null default 0,
   lists bigint not null default 1,
-  change_due boolean not null default true,
+  change_due text not null default 'all',
   -- Changes that only renewed keys: the first ones of a period, then those of a day.
   renewals_first integer not null default 0,
   renewals_on date,
@@ -114,6 +114,7 @@ create table chat_queues (
   changes integer not null default 0,
   created_at timestamptz not null default now(),
   constraint chat_queues_kind_check check (kind in ('dm', 'group', 'own')),
+  constraint chat_queues_due_check check (change_due in ('no', 'led', 'all')),
   constraint chat_queues_of_check check (case kind
     when 'dm' then conversation_id is not null and room_id is null and account_id is null
     when 'group' then conversation_id is null and room_id is not null and account_id is null

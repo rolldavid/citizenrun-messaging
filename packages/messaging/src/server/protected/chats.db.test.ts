@@ -604,15 +604,37 @@ describe('a group', () => {
     expect(await change(db(), chat, ben, { remove: [ref(cat)] })).toEqual(no('members_changed'));
   });
 
-  it('waits for the change that takes out somebody who left, and gives them nothing more', async () => {
-    const [ann, ben, cat] = [await person(db()), await person(db()), await person(db())];
-    const { room, chat } = await group(db(), [ann, ben, cat]);
+  it('goes on when somebody left and only ordinary members are there, until its owner is back', async () => {
+    const [ann, ben, cat, dan] = [
+      await person(db()),
+      await person(db()),
+      await person(db()),
+      await person(db()),
+    ];
+    const { room, chat } = await group(db(), [ann, ben, cat, dan]);
     await leaveRoom(room, cat);
-    expect(await say(db(), chat, ben)).toEqual(no('members_changed'));
+    expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
+    expect(await say(db(), chat, dan)).toMatchObject({ ok: true });
     expect(await listOf(cat)).toEqual([]);
     expect(await waitingFor(cat, chat)).toEqual([]);
     expect(await say(db(), chat, cat)).toEqual(no('not_found'));
-    expect(await change(db(), chat, ben, { remove: [ref(cat)] })).toMatchObject({ ok: true });
+    // Ann can make the change, so she makes it before she writes.
+    expect(await say(db(), chat, ann)).toEqual(no('members_changed'));
+    expect(await change(db(), chat, ann, { remove: [ref(cat)] })).toMatchObject({ ok: true });
+    expect(await say(db(), chat, ann)).toMatchObject({ ok: true });
+  });
+
+  it('waits for a change that every member can make', async () => {
+    const [ann, ben, cat] = [await person(db()), await person(db()), await person(db())];
+    const { chat } = await group(db(), [ann, ben, cat]);
+    const tablet = await secondPhone(cat);
+    await leavePackages(db(), tablet);
+    expect(await say(db(), chat, ben)).toEqual(no('members_changed'));
+    expect(await change(db(), chat, ben, { add: [tablet] })).toMatchObject({ ok: true });
+    expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
+    await takeOff(cat, tablet, 2);
+    expect(await say(db(), chat, ben)).toEqual(no('members_changed'));
+    expect(await change(db(), chat, ben, { remove: [ref(tablet)] })).toMatchObject({ ok: true });
     expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
   });
 
@@ -623,6 +645,7 @@ describe('a group', () => {
     expect(await readPeople(db(), chat, lists)).toBeNull();
     await joinRoom(db(), room, cat.account);
     expect(await say(db(), chat, ann)).toEqual(no('members_changed'));
+    expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
     const news = await readPeople(db(), chat, lists);
     expect(news?.people.find(({ account }) => account === cat.account)).toEqual({
       account: cat.account,
@@ -680,7 +703,7 @@ describe('a new period', () => {
     expect(await begin(ben, ann, chat, 1)).toEqual(no('epoch_over'));
     expect(await begin(ben, ann, chat)).toMatchObject({
       ok: true,
-      queue: { period: 2, epoch: 1, head: 4, changeDue: false },
+      queue: { period: 2, epoch: 1, head: 4, changeDue: 'no' },
     });
     expect(await waitingFor(ann, chat, 1)).toEqual(['2 text bytes', '3 start', '4 text bytes']);
     expect(await listOf(ann)).toMatchObject([{ fetched: 1, invitedAt: 3, isInside: true }]);

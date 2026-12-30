@@ -27,7 +27,7 @@ import {
   readQueue,
   settleChangeDue,
 } from './queues.ts';
-import type { Queue } from './queues.ts';
+import type { ChangeDue, Queue } from './queues.ts';
 import { holdPieces } from './trees.ts';
 
 // What a device puts into a chat: a text, a change of the group's keys, the start of a chat or period.
@@ -312,16 +312,18 @@ export function protectedWrites(
   /** Writes a text into a held queue, after everything that may refuse it. */
   async function writeText(
     tx: Tx,
-    input: { queue: Queue; device: ActiveDevice; text: TextIn; now: Date },
+    input: { queue: Queue; device: ActiveDevice; role: May['role']; text: TextIn; now: Date },
   ): Promise<Stored | WriteRefusal> {
-    const { queue, device, text, now } = input;
+    const { queue, device, role, text, now } = input;
     const cursor = await readCursor(tx, queue.id, device.id);
     const refused = missed(queue, cursor, text);
     if (refused !== null) {
       return refused;
     }
+    const holdsUp = (due: ChangeDue): boolean =>
+      due === 'all' || (due === 'led' && (role === 'owner' || role === 'admin'));
     // What was due may be so no more: a device that could be brought in then cannot be now.
-    if (queue.changeDue && (await settleChangeDue(tx, queue.id))) {
+    if (holdsUp(queue.changeDue) && holdsUp(await settleChangeDue(tx, queue.id))) {
       return no('members_changed');
     }
     const files = { ids: text.files, queueId: queue.id, message: text.message };
@@ -388,7 +390,7 @@ export function protectedWrites(
     if (queue === null) {
       return no('not_found');
     }
-    const stored = await writeText(tx, { queue, device, text, now });
+    const stored = await writeText(tx, { queue, device, role: may.role, text, now });
     if (stored.ok) {
       await emitQueue(tx, host, queue, stored.place);
       if (!may.isRequest) {
@@ -658,6 +660,8 @@ export function protectedWrites(
     const { queue, device, start, person, now } = input;
     const { invitation, text } = start;
     const queueId = queue.id;
+    // Only its owner begins a group.
+    const role = queue.kind === 'group' ? 'owner' : null;
     const added = invitation?.devices ?? [];
     // A chat with somebody who could not read it is none.
     if (
@@ -703,7 +707,7 @@ export function protectedWrites(
     // Nobody could know the number before: the text goes with the lists the start was made from.
     const fresh = await settled(tx, queueId);
     const own = { ...text, lists: fresh.lists };
-    const stored = await writeText(tx, { queue: fresh, device, text: own, now });
+    const stored = await writeText(tx, { queue: fresh, device, role, text: own, now });
     return stored.ok ? { ok: true, head: stored.place } : stored;
   }
 
