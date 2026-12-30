@@ -299,6 +299,41 @@ describe('who a chat is with', () => {
     expect([...ann.engine.setAside]).toEqual([[hers, 'conversation_taken']]);
   });
 
+  it('is not settled by an "Accept" under a name that only the server gave', async () => {
+    const { ann, ben, eve } = await people();
+    // The server says that it is Ben who asks, and keeps back what would show that it is not.
+    lieTo(ann, { queue: (queue) => ({ ...queue, person: ben.account }) });
+    world.office.fault = (route, device) =>
+      device === ann.id && route.endsWith('/invitation')
+        ? new ServerRefusal(404, 'not_found', null)
+        : null;
+    const hers = await eve.engine.begin(ann.account);
+    await eve.write(hers, 'let me in');
+    await ann.engine.sync();
+    expect(await listOf(ann)).toMatchObject([{ chat: hers, other: ben.account, isRequest: true }]);
+    await ann.engine.accept(hers);
+    await world.settled();
+    const seen: string[] = [];
+    lyingServer(world, (_account, route, answer) => {
+      if (route.endsWith('/read')) seen.push(route);
+      return answer;
+    });
+    world.office.fault = () => null;
+    lies = null;
+    for (let round = 0; round < 3; round += 1) {
+      await world.pass(1_800);
+      await ann.engine.look();
+      await world.settled();
+    }
+    // The group says who it is, and that person nobody has said yes to.
+    expect(await ann.reads(hers)).toContain('other: let me in');
+    expect(await listOf(ann)).toMatchObject([{ chat: hers, other: eve.account, isRequest: true }]);
+    await ann.engine.markRead(hers, 10_000);
+    await world.pass(60);
+    expect(seen).toEqual([]);
+    expect(ann.engine.kept.chats.get(hers)).toMatchObject({ isAccepted: false, waitsForYes: true });
+  });
+
   it('keeps the conversation it was first under', async () => {
     const { ann, ben } = await people();
     lieTo(ann, { queue: (queue) => ({ ...queue, conversationId: CONVERSATION }) });
