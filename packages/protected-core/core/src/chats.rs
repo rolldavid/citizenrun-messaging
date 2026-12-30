@@ -103,10 +103,20 @@ struct Meta {
     stopped: Vec<Stopped>,
     /// A change was lost on the way here: the roster may be older than the group's.
     is_behind: bool,
+    /// Somebody else began this chat of two, and the person has not said yes. Only their yes ends it: no
+    /// state of the chat and no period does.
+    waits_for_yes: bool,
     renew_at: u64,
 }
 
 impl Meta {
+    /// The state without what somebody has to do first.
+    fn state(&self) -> ChatState {
+        match self.state {
+            ChatState::Active if self.waits_for_yes => ChatState::Request,
+            state => state,
+        }
+    }
     /// Accounts that are closed for good.
     fn closed(&self) -> Vec<Id> {
         let closed = self.stopped.iter().filter(|one| one.is_closed);
@@ -821,7 +831,7 @@ impl Core {
             None
         };
         let waits_for = self.waits_for(chat, needed.as_ref())?;
-        let state = match chat.meta.state {
+        let state = match chat.meta.state() {
             ChatState::Active if !waits_for.is_empty() => ChatState::Held,
             ChatState::Active if needed.is_some() => ChatState::ChangeNeeded,
             state => state,
@@ -1113,6 +1123,7 @@ impl Core {
             absent: Vec::new(),
             stopped: Vec::new(),
             is_behind: false,
+            waits_for_yes: false,
             renew_at: 0,
         };
         match old {
@@ -1126,6 +1137,7 @@ impl Core {
                 outbox: old.outbox,
                 absent: old.absent,
                 stopped: old.stopped,
+                waits_for_yes: old.waits_for_yes,
                 ..fresh
             },
         }
@@ -1238,15 +1250,14 @@ impl Core {
         self.split_packages(&provider)?;
 
         let old = self.chats.get(&id).map(|chat| chat.meta.clone());
-        // Somebody new asks first. A chat that stands goes on, and so do the own devices.
-        let was_open = old.as_ref().is_some_and(|m| m.state != ChatState::Request);
-        let is_request = binding.kind == Kind::Dm && by.name.account != own.account && !was_open;
+        // Somebody new asks first. A chat that is known goes on as it was, and so do the own devices.
+        let waits_for_yes = old.as_ref().map_or(
+            binding.kind == Kind::Dm && by.name.account != own.account,
+            |old| old.waits_for_yes,
+        );
         let meta = Meta {
-            state: if is_request {
-                ChatState::Request
-            } else {
-                ChatState::Active
-            },
+            state: ChatState::Active,
+            waits_for_yes,
             place: input.place,
             renew_at,
             ..Self::meta(old, &binding, &roster)
@@ -1278,11 +1289,9 @@ impl Core {
         Ok(())
     }
 
+    /// The person said yes. It counts in every state, also when the chat has to begin anew first.
     pub fn chat_accept(&mut self, id: &Id, now: u64) -> Result<ChatBrief> {
-        let chat = self.chat_mut(id)?;
-        if chat.meta.state == ChatState::Request {
-            chat.meta.state = ChatState::Active;
-        }
+        self.chat_mut(id)?.meta.waits_for_yes = false;
         self.save_chat(id)?;
         self.brief(id, now)
     }
@@ -1324,7 +1333,7 @@ impl Core {
     fn prepare_change(&mut self, input: &ChangeInput) -> Result<PreparedChange> {
         let id = input.chat.0;
         let chat = self.chat(&id)?;
-        if chat.meta.state != ChatState::Active {
+        if chat.meta.state() != ChatState::Active {
             return Err(Error::Held);
         }
         if chat.meta.pending.is_some() {
@@ -1537,7 +1546,8 @@ impl Core {
         let log = self.log_newest();
         let keys = self.device.keys.pair()?;
         let chat = self.chats.get_mut(&id).ok_or(Error::ChatNotOpen)?;
-        let can_send = matches!(chat.meta.state, ChatState::Active | ChatState::Starting);
+        let is_there = matches!(chat.meta.state, ChatState::Active | ChatState::Starting);
+        let can_send = is_there && !chat.meta.waits_for_yes;
         let is_held = brief
             .waits_for
             .iter()
