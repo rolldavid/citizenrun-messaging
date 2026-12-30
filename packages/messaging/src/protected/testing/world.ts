@@ -247,7 +247,8 @@ export class Device {
   }
 
   async lines(chat: Uuid): Promise<Line[]> {
-    return (await this.engine.kept.lines(chat)).map(({ line }) => line);
+    const { kept } = this.engine;
+    return (await kept.lines(kept.chatOf(chat))).map(({ line }) => line);
   }
   /** What a person reads: the words, by whom they are, and what the lines between them say. */
   async reads(chat: Uuid): Promise<string[]> {
@@ -267,7 +268,7 @@ export class Device {
     return message;
   }
   chat(chat: Uuid) {
-    const row = this.engine.kept.chats.get(chat);
+    const row = this.engine.kept.chats.get(this.engine.kept.chatOf(chat));
     if (row === undefined) throw new Error('This device does not know the chat.');
     return row;
   }

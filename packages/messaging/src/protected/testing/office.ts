@@ -1,4 +1,5 @@
 import {
+  DECLINE_WAIT_HOURS,
   MESSAGE_ID_MAX_AGE_HOURS,
   MESSAGE_ID_MAX_FUTURE_MINUTES,
 } from '../../messages/constants.ts';
@@ -64,8 +65,9 @@ type Chat = {
   sendNumbers: Map<Uuid, number>;
   invitations: Map<Uuid, Waiting>;
   fetched: Map<Uuid, number>;
-  /** Of a request: who has not accepted yet. */
+  /** Of a request: who has not accepted yet, and when that person declined. */
   asked: Uuid | null;
+  declinedAt: UnixSeconds | null;
   /** How far each person has read, and has deleted. */
   read: Map<Uuid, Uuid>;
   cleared: Map<Uuid, number>;
@@ -346,6 +348,10 @@ export class Office implements OfficeOfTests {
     const isActive = this.devicesOf(me.account).includes(me.device()) && this.tied.has(me.device());
     if (!isActive) refuse(403, 'device_not_active');
   }
+  /** Whoever was declined may ask again after this time. */
+  #hasWaited({ declinedAt }: Chat): boolean {
+    return declinedAt !== null && this.now - declinedAt >= DECLINE_WAIT_HOURS * 3_600;
+  }
   #isInOneChat(one: Uuid, two: Uuid): boolean {
     return [...this.chats.values()].some(({ people }) => people.has(one) && people.has(two));
   }
@@ -356,6 +362,14 @@ export class Office implements OfficeOfTests {
   }
   #check(chat: Chat, me: Session, body: TextBody | ChangeBody): void {
     this.#mustBeActive(me);
+    if (chat.declinedAt !== null) {
+      if (chat.asked === me.account || this.#hasWaited(chat)) refuse(404, 'not_found');
+      refuse(422, 'awaiting_reply');
+    }
+    if (chat.kind === 'dm') {
+      const [other] = [...chat.people.keys()].filter((one) => one !== me.account);
+      if (other !== undefined && this.#isBlocked(other, me.account)) refuse(404, 'not_found');
+    }
     if (chat.asked === me.account) refuse(409, 'request_not_accepted');
     if (!chat.members.some(({ device }) => device === me.device())) refuse(404, 'not_found');
     if (body.period !== chat.period) refuse(409, 'period_over');
@@ -513,7 +527,13 @@ export class Office implements OfficeOfTests {
           ({ kind: one, people }) =>
             one === 'dm' && kind === 'dm' && people.has(me.account) && people.has(person ?? ''),
         );
-      if (known !== undefined) return this.#queue(known, me);
+      if (known?.declinedAt != null && known.chat !== id) {
+        if (known.asked !== me.account && !this.#hasWaited(known)) refuse(422, 'awaiting_reply');
+        this.chats.delete(known.chat);
+      } else if (known !== undefined) {
+        if (known.chat !== id && known.asked === me.account) refuse(409, 'request_not_accepted');
+        return this.#queue(known, me);
+      }
       if (start.text !== null) this.#checkId(start.text.message);
       this.#version += 1;
       const people = person === null ? [me.account] : [me.account, person];
@@ -532,6 +552,7 @@ export class Office implements OfficeOfTests {
         invitations: new Map(),
         fetched: new Map(),
         asked: person,
+        declinedAt: null,
         read: new Map(),
         cleared: new Map(),
       };
@@ -542,10 +563,10 @@ export class Office implements OfficeOfTests {
     },
     'GET /chat-queues': (me) => ({
       queues: [...this.chats.values()]
-        .filter(({ people, asked, cleared }) => {
-          const isDeclined = asked === me.account && cleared.has(me.account);
-          return people.has(me.account) && !isDeclined;
-        })
+        .filter(
+          ({ people, asked, declinedAt }) =>
+            people.has(me.account) && (declinedAt === null || asked !== me.account),
+        )
         .map((chat) => this.#queue(chat, me)),
       nextCursor: null,
     }),
@@ -654,6 +675,7 @@ export class Office implements OfficeOfTests {
       const place = Math.min(body.place, this.#headOf(chat));
       if (place <= (chat.cleared.get(me.account) ?? 0)) return null;
       chat.cleared.set(me.account, place);
+      if (chat.asked === me.account) chat.declinedAt = this.now;
       this.#tell(me.account, { type: 'chat_cleared', chat: id, place });
       return null;
     },

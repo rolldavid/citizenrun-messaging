@@ -173,7 +173,15 @@ export class Kept {
 
   /** The chat behind an id that a screen still holds. */
   chatOf(chat: Uuid): Uuid {
-    return this.moved.get(chat) ?? chat;
+    let now = chat;
+    for (let to = this.moved.get(now); to !== undefined; to = this.moved.get(now)) now = to;
+    return now;
+  }
+  /** What waits in a chat, the text included with which another one begins that is to follow it. */
+  async waiting(chat: Uuid): Promise<OutgoingRow[]> {
+    const next = [...this.chats.values()].find(({ previous }) => previous === chat);
+    const first = next === undefined ? [] : await this.outgoing(next.chat);
+    return [...first, ...(await this.outgoing(chat))];
   }
 
   /** Loads a chat into the core if it is not there. Only within a move. */

@@ -537,6 +537,92 @@ describe('how far somebody has read, and "Delete conversation"', () => {
     await ann.engine.sync();
     expect(await listOf(ann)).toMatchObject([{ chat, state: 'active', otherReadPlace: null }]);
   });
+
+  /** Ann has asked, and Ben has declined. */
+  async function declined() {
+    const all = await two();
+    await all.ann.write(all.chat, 'hello');
+    await all.ben.engine.sync();
+    await all.ben.engine.deleteChat(all.chat);
+    await all.world.pass(60);
+    return all;
+  }
+
+  it('begins another chat when the one who declined writes', async () => {
+    const { world, ann, ben } = await declined();
+    const chat = await ben.engine.begin(ann.account);
+    await ben.write(chat, 'I am back');
+    await ben.write(chat, 'and here');
+    await world.pass(60);
+    // Hers has another id now, and the old one still leads there.
+    const [there] = await listOf(ann);
+    expect(there?.chat).not.toBe(chat);
+    expect(await ann.reads(chat)).toEqual(await ann.reads(there?.chat ?? ''));
+    expect(await ann.reads(there?.chat ?? '')).toEqual([
+      'me: hello',
+      'other: I am back',
+      'other: and here',
+    ]);
+    for (const who of [ann, ben]) expect(await listOf(who)).toHaveLength(1);
+    await ann.engine.accept(there?.chat ?? '');
+    await ann.write(there?.chat ?? '', 'fine');
+    await world.pass(60);
+    expect(await ben.reads(chat)).toEqual(['me: I am back', 'me: and here', 'other: fine']);
+  });
+
+  it('tells the one who asked nothing, and lets them ask again after the wait', async () => {
+    const { world, ann, ben, chat } = await declined();
+    const message = await ann.write(chat, 'are you there');
+    expect(await ann.engine.kept.outgoing(chat)).toMatchObject([
+      { message, state: 'refused', refusal: 'awaiting_reply' },
+    ]);
+    const [before] = await listOf(ann);
+    expect(before).toMatchObject({ chat, state: 'active' });
+    expect(await ann.engine.discard(message)).toBe(true);
+    await world.pass(31 * 86_400);
+    await ann.write(chat, 'once more');
+    await world.pass(60);
+    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: once more']);
+    expect(await listOf(ann)).toHaveLength(1);
+    const [asked] = await listOf(ben);
+    expect(asked).toMatchObject({ isRequest: true });
+    expect(await ben.reads(asked?.chat ?? '')).toEqual(['other: once more']);
+    await ben.engine.accept(asked?.chat ?? '');
+    await ben.write(asked?.chat ?? '', 'yes');
+    await world.pass(60);
+    expect(await ann.reads(chat)).toEqual(['me: hello', 'me: once more', 'other: yes']);
+  });
+
+  it('is one chat when both begin another at the same moment', async () => {
+    await sideBySide(12, async (at) => {
+      const { world, ann, ben, chat } = await declined();
+      await world.pass(31 * 86_400);
+      world.office.asked();
+      const texts = [
+        [ann, 'from ann'],
+        [ben, 'from ben'],
+      ] as const;
+      await Promise.all(
+        (at % 2 === 0 ? texts : texts.toReversed()).map(([who, text]) =>
+          who.engine.send({ chat, message: world.newMessage(), content: say(text) }),
+        ),
+      );
+      await world.pass(120);
+      // Each begins once, and once more at most after the other was faster: it takes keys each time.
+      const begun = world.office.asked().filter((route) => route === 'POST /protected-chats');
+      expect(begun.length).toBeLessThanOrEqual(4);
+      for (const who of [ann, ben]) {
+        const [one, ...others] = await listOf(who);
+        expect(others).toEqual([]);
+        if (one?.isRequest === true) await who.engine.accept(one.chat);
+      }
+      await world.pass(120);
+      const [anns, bens] = [await listOf(ann), await listOf(ben)];
+      expect(anns[0]?.chat).toBe(bens[0]?.chat);
+      expect((await wordsOf(ben, chat)).sort()).toEqual(['from ann', 'from ben']);
+      expect(await wordsOf(ann, chat)).toEqual(['hello', ...(await wordsOf(ben, chat))]);
+    });
+  });
 });
 
 describe('a second device of the same person', () => {

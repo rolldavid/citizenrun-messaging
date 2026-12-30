@@ -73,6 +73,10 @@ export type ChatRow = {
   cleared: number;
   /** Nothing was written since: it is in no list. */
   isCleared: boolean;
+  /** Declined here, or gone on the server: the next text of a chat of two begins another one. */
+  isOver: boolean;
+  /** The chat this one is to follow, as long as the server has not taken it. Nobody sees it before. */
+  previous: Uuid | null;
 };
 export type LastLine = {
   message: Uuid;

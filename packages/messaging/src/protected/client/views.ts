@@ -143,7 +143,10 @@ function standingOf({
   isNew,
   outside,
   isRequest,
+  isOver,
 }: ChatRow): Pick<ChatView, 'state' | 'waitsFor'> {
+  // It can be written to: the next text begins another one.
+  if (isOver) return { state: 'active', waitsFor: [] };
   if (trouble === 'not_in') return { state: 'out', waitsFor: [] };
   if (trouble === 'stopped') {
     return { state: 'held', waitsFor: [{ reason: 'fraud', account: null }] };
@@ -169,7 +172,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
   if (kind === 'own') return null;
   const other = kind === 'dm' ? (people.find((one) => one !== account) ?? null) : null;
   if (other !== null && kept.blocked.has(other)) return null;
-  const waiting = row.hasOutgoing ? (await kept.outgoing(chat)).findLast(isBubble) : undefined;
+  const waiting = row.hasOutgoing ? (await kept.waiting(chat)).findLast(isBubble) : undefined;
   let last: ChatView['last'] = null;
   if (waiting !== undefined) {
     const { message, time, content } = waiting;
@@ -186,7 +189,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
       state: isOwn ? 'sent' : null,
     };
   }
-  const asks = isRequest || row.status?.state === 'request';
+  const asks = !row.isOver && (isRequest || row.status?.state === 'request');
   const read =
     row.otherRead === null || asks
       ? null
@@ -212,8 +215,9 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
 /** Newest first. A chat somebody has begun and not written in is not among them, nor a deleted one. */
 export async function listView(kept: Kept): Promise<ChatView[]> {
   const rows = [...kept.chats.values()].filter(
-    ({ status, trouble, last, hasOutgoing, outside, isCleared }) =>
+    ({ status, trouble, last, hasOutgoing, outside, isCleared, previous }) =>
       !isCleared &&
+      previous === null &&
       (status !== null || outside !== null || trouble !== null || last !== null || hasOutgoing),
   );
   const chats = await Promise.all(rows.map((row) => chatView(kept, row)));
@@ -237,7 +241,7 @@ export async function threadView(
   });
   const hasBefore = read.length > limit;
   const rows = read.slice(0, limit).reverse();
-  const outgoing = row?.hasOutgoing === true ? await kept.outgoing(chat) : [];
+  const outgoing = row?.hasOutgoing === true ? await kept.waiting(chat) : [];
   const page = new Map(
     rows.flatMap(({ line }) =>
       line.type === 'text' ? [[line.message, line] as [Uuid, TextRow]] : [],

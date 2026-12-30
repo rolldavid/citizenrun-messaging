@@ -53,10 +53,13 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
     otherRead: null,
     cleared: 0,
     isCleared: false,
+    isOver: false,
+    previous: null,
   };
 }
 
-const keyOfNote = ({ chat, place, type }: NoteRow): string => `${chat}/${String(place)}/${type}`;
+export const keyOfNote = ({ chat, place, type }: NoteRow): string =>
+  `${chat}/${String(place)}/${type}`;
 
 const keyOfDropped = (message: Uuid): string => `dropped/${message}`;
 

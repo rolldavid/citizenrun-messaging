@@ -292,6 +292,24 @@ describe('linking a second device', () => {
     for (let at = 1; at <= requests; at += 1) await run(at);
   }, 60_000);
 
+  it('declines a request on each device, on one that was away as well', async () => {
+    const { ann, web } = await linked();
+    const cleo = await world.device('cleo');
+    const chat = await cleo.engine.begin(ann.account);
+    await cleo.write(chat, 'hello');
+    for (const who of [ann, web]) await who.engine.sync();
+    world.office.hasFrames = false;
+    await ann.engine.deleteChat(chat);
+    await world.pass(60);
+    await web.engine.sync();
+    expect(web.engine.kept.chats.get(chat)).toMatchObject({ isOver: true });
+    expect((await chatsOf(web.engine).list(null)).map((one) => one.chat)).not.toContain(chat);
+    await web.write(chat, 'from the browser');
+    for (const who of [cleo, ann]) await who.engine.sync();
+    expect(await cleo.reads(chat)).toEqual(['me: hello', 'other: from the browser']);
+    expect(await ann.reads(chat)).toEqual(['me: from the browser']);
+  });
+
   it('is done once, whenever either application ends', async () => {
     for (const which of ['old', 'fresh'] as const) {
       const run = async (diesAt: number): Promise<number> => {
