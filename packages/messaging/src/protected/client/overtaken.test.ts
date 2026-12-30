@@ -101,11 +101,11 @@ async function declined(isUnheard = false) {
   await ann.write(chat, 'hello');
   await ben.engine.sync();
   await ben.engine.deleteChat(chat);
-  await world.pass(31 * DAY);
   if (isUnheard) {
     world.office.chats.delete(chat);
     world.office.fault = () => null;
   }
+  await world.pass(31 * DAY);
   // A device that came after the old chat had ended knows nothing of it: there a screen begins with the
   // person.
   const chatOf = (who: Device): Promise<Uuid> =>
