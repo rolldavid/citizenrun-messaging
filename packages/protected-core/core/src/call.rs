@@ -10,9 +10,8 @@ use crate::core::{Core, LearnInput, Record};
 use crate::error::{Error, Result};
 use crate::json::{Raw, Uid};
 use crate::lists::claims;
-use crate::log::{LogName, LogProof};
+use crate::log::{LogName, LogProof, SignedState};
 use crate::recovery::PasskeySecret;
-use crate::text::LogState;
 
 fn read<T: DeserializeOwned>(input: Value) -> Result<T> {
     serde_json::from_value(input).map_err(|_| Error::Malformed)
@@ -114,11 +113,15 @@ struct Prove {
 struct OfLog {
     name: LogName,
     proof: LogProof,
-    now: Option<u64>,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct OfName {
+    name: LogName,
 }
 #[derive(Deserialize)]
 struct Settle {
-    state: LogState,
+    given: SignedState,
 }
 #[derive(Deserialize)]
 struct Records {
@@ -366,19 +369,19 @@ impl Core {
             "recovery.remove" => signed_entry(self.recovery_remove(read::<Now>(input)?.now)?),
             "log.lookup" => {
                 let of: OfLog = read(input)?;
-                Ok(json!({ "value": answer(self.log_lookup(&of.name, &of.proof)?)? }))
+                Ok(json!({ "value": answer(self.log_lookup(&of.name, &of.proof, of.now)?)? }))
             }
             "log.own" => {
                 let of: OfLog = read(input)?;
-                let now = of.now.ok_or(Error::Malformed)?;
-                let (result, values) = self.log_own(&of.name, &of.proof, now)?;
+                let (result, values) = self.log_own(&of.name, &of.proof, of.now)?;
                 Ok(json!({ "result": answer(result)?, "values": answer(values)? }))
             }
             "log.unsettled" => Ok(json!({ "value": answer(self.log_unsettled())? })),
             "log.settle" => {
-                self.log_settle(read::<Settle>(input)?.state)?;
+                self.log_settle(&read::<Settle>(input)?.given)?;
                 Ok(Value::Object(Map::new()))
             }
+            "log.checked" => Ok(json!({ "value": self.log_checked(&read::<OfName>(input)?.name) })),
             "log.newest" => Ok(json!({ "value": answer(self.log_newest())? })),
             "sealRecord" => {
                 Ok(json!({ "value": answer(self.seal_records(read::<Records>(input)?.records)?)? }))

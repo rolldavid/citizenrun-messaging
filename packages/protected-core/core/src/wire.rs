@@ -24,9 +24,9 @@ pub enum Format {
     RecoveryKey = 13,
     ArchivePiece = 14,
     Record = 15,
-    LogValue = 16,
     LinkOffer = 17,
     RosterChange = 19,
+    LogState = 20,
 }
 const VERSION: u16 = 1;
 

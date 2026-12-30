@@ -1573,8 +1573,13 @@ impl Core {
                 let chat = self.chat_mut(&id)?;
                 chat.meta = before;
                 chat.reset()?;
-                // Nothing has moved: the caller learns the list and opens the same place again.
-                if matches!(error, Error::ListOlder | Error::LogSplit | Error::Internal) {
+                // Nothing has moved: the caller learns the list and opens the same place again. A text
+                // that names another log stops a chat of two. In a group it is passed and says why: one
+                // member alone can write a false state, and must not stop everybody by that.
+                let is_group = chat.binding.kind == Kind::Group;
+                if matches!(error, Error::ListOlder | Error::Internal)
+                    || (error == Error::LogSplit && !is_group)
+                {
                     chat.refused = Some(place);
                     return Err(error);
                 }

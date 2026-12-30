@@ -74,12 +74,10 @@ pub struct DeviceRecord {
     pub entries: Vec<Raw>,
     pub states: Vec<LogState>,
     pub unsettled: Vec<LogState>,
-    /// The newest entry of the own name and handle seen in the log.
+    /// The number of the newest entry in the log that was checked, of the account and of one handle.
     pub own_seen: Option<u64>,
-    pub handle_seen: Option<u64>,
+    pub handle_seen: Option<(String, u64)>,
     pub learned_at: Option<u64>,
-    /// Two logs were shown. It stays until the person has a new identity.
-    pub log_split: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

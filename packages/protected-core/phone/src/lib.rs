@@ -8,6 +8,7 @@ use protected_core::core::{Core, Record};
 use protected_core::error::Error;
 use protected_core::json::Uid;
 use protected_core::lists::Class;
+use protected_core::log::{Log, LogKeys};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -21,6 +22,7 @@ struct Open {
     account: Uid,
     device_class: Class,
     records: Vec<Record>,
+    log: Option<LogKeys>,
 }
 
 /// One device. After a failure inside the core it answers nothing more: its memory cannot be trusted.
@@ -42,7 +44,13 @@ impl Device {
             let key: [u8; 32] = key.try_into().map_err(|_| Error::KeysUnavailable.code())?;
             let key = Zeroizing::new(key);
             let open: Open = serde_json::from_str(input).map_err(|_| Error::Malformed.code())?;
-            let core = Core::open(open.account.0, open.device_class, key, open.records, None);
+            let log = open
+                .log
+                .as_ref()
+                .map(Log::new)
+                .transpose()
+                .map_err(|e| e.code())?;
+            let core = Core::open(open.account.0, open.device_class, key, open.records, log);
             Ok(Self(Mutex::new(Some(core.map_err(|e| e.code())?))))
         })
     }
