@@ -64,7 +64,8 @@ export type LogWriter = {
 export type LogRun = {
   /**
    * `quiet`: everything is in. `more`: there is more to do, call again. `busy`: another process is
-   * at it. `split`, `journal_gap`: the log stands still, and only a person may go on.
+   * at it. `journal_gap`: the log stands still until the missing page is there again, or a person says
+   * that it is lost. `split`: it stands still for good.
    */
   end: 'quiet' | 'more' | 'busy' | 'split' | 'journal_gap';
   epochs: number;
@@ -214,8 +215,11 @@ async function publish(
     [released('account'), released('handle')].some((empty) => empty.equals(value)),
   );
   if (gone.length > 0) {
+    // The newest stays, whatever its epoch: a name that was given up before is not written again, and a
+    // check takes an empty value only when it finds after it that the name was given up.
     await query(
-      `UPDATE log_values SET value = '' WHERE name = ANY($1) AND epoch < $2 AND value <> ''`,
+      `UPDATE log_values SET value = '' WHERE name = ANY($1) AND epoch < $2 AND value <> ''
+         AND epoch < (SELECT max(newer.epoch) FROM log_values newer WHERE newer.name = log_values.name)`,
       [gone.map(({ name }) => names.row(name)), epoch],
     );
   }
@@ -252,21 +256,20 @@ async function settle(query: Query, writer: LogWriter, head: Head): Promise<bool
     return true;
   }
 
-  if (outside > 0) {
-    const sealed = await store.get(journalKey(outside));
-    const [row] = await query('SELECT root FROM log_epochs WHERE epoch = $1', [outside]);
-    if (
-      sealed === null ||
-      !openPage(names, head.vrf, outside, sealed).root.equals(bytes(row, 'root'))
-    ) {
-      throw new Stopped('split');
-    }
-  }
+  // A listing may come late or lack a page. What counts is what the store gives under its name.
   const [stored] = await query(
     `SELECT coalesce(max(epoch), 0) AS epoch FROM log_epochs WHERE journal_state = 'stored'`,
   );
-  if (whole(stored, 'epoch') > outside) {
-    throw new Stopped('journal_gap');
+  const newest = Math.max(outside, whole(stored, 'epoch'));
+  if (newest > 0) {
+    const sealed = await store.get(journalKey(newest));
+    if (sealed === null) {
+      throw new Stopped('journal_gap');
+    }
+    const [row] = await query('SELECT root FROM log_epochs WHERE epoch = $1', [newest]);
+    if (!openPage(names, head.vrf, newest, sealed).root.equals(bytes(row, 'root'))) {
+      throw new Stopped('split');
+    }
   }
   return false;
 }
@@ -347,6 +350,17 @@ async function choose(
       chosen.refused.push({ mark, why });
       continue;
     }
+    const newest = before.at(-1);
+    const empty = released(type);
+    if (type === 'handle' && value !== null && newest !== undefined) {
+      const isFree = newest.length === 0 || newest.equals(empty);
+      if (!isFree && !newest.equals(next)) {
+        // It went on from one account to another. That it was given up comes first, so that the next
+        // holder is not shown who had it before. The wish stays, and the next step takes it.
+        entries.set(row, { name: bytesOfName, value: empty });
+        continue;
+      }
+    }
     chosen.logged.push(mark);
     // A name that never stood in the log needs no line that it is given up.
     if (value !== null || before.length > 0) {
@@ -366,10 +380,15 @@ async function step(writer: LogWriter, module: KeyLogModule): Promise<StepDone> 
   const { pool, names, signer, source, now } = writer;
   return writing(pool, async (query): Promise<StepDone> => {
     const head = await lock(query, names, module);
-    if (head.stopped !== null) {
+    if (head.stopped === 'split') {
       return { did: 'stopped', why: head.stopped };
     }
-    if (await settle(query, writer, head)) {
+    const isCaughtUp = !(await settle(query, writer, head));
+    if (head.stopped !== null) {
+      // The page that was missing is there again.
+      await query('UPDATE log_head SET stopped = NULL, stopped_at = NULL');
+    }
+    if (!isCaughtUp) {
       return { did: 'caught_up' };
     }
     const pending = await source.pending(LOG_LIMITS.namesPerEpoch);
@@ -420,7 +439,11 @@ export async function runLog(writer: LogWriter): Promise<LogRun> {
       }
       const { why } = error;
       await writing(writer.pool, (query) =>
-        query('UPDATE log_head SET stopped = $1, stopped_at = now() WHERE stopped IS NULL', [why]),
+        query(
+          `UPDATE log_head SET stopped = $1, stopped_at = now()
+           WHERE stopped IS NULL OR (stopped = 'journal_gap' AND $1 = 'split')`,
+          [why],
+        ),
       );
       return { ...run, end: why };
     }

@@ -29,6 +29,8 @@ const fails = (code: string): object =>
   expect.objectContaining({ name: 'LogError', code }) as object;
 const ADA = accountName(1);
 const BEN = accountName(2);
+/** What a proof says of a handle that was given up. */
+const NOBODY = { type: 'handle', account: '00000000-0000-0000-0000-000000000000' };
 // Secrets with which the leaf of ADA stands beside those of BEN, or on the other side of the root.
 const NEAR = 1;
 const FAR = 5;
@@ -187,6 +189,54 @@ describe('an honest log', () => {
     expect(
       await rows(at, `SELECT epoch FROM log_values WHERE value = '' ORDER BY epoch`),
     ).toHaveLength(2);
+  });
+
+  it('proves a name at every step that was given up twice and taken again', async () => {
+    const at = await fresh();
+    const name = handleName('mayor');
+    const keys = await keysOf(at);
+    const reader = readerOf(at);
+    const proven = async (): Promise<unknown[]> => {
+      const { value } = await checkLookup(keys, name, there(await reader.lookup(name)));
+      const { entries } = await checkHistory(keys, name, there(await reader.history(name)));
+      expect(entries[0]?.value).toEqual(value);
+      return entries.map((one) => one.value);
+    };
+
+    await log(at, [name, holds(1)]);
+    expect(await proven()).toEqual([holds(1)]);
+    await log(at, [name, null], [BEN, listOf('ben', 1)]);
+    expect(await proven()).toEqual([NOBODY]);
+    // The same again beside another change, as after a process that ended or after a restore.
+    await log(at, [name, null], [BEN, listOf('ben', 2)]);
+    expect(await proven()).toEqual([NOBODY]);
+    await log(at, [name, null], [ADA, null], [BEN, listOf('ben', 3)]);
+    expect(await proven()).toEqual([NOBODY]);
+    await log(at, [name, holds(2)]);
+    expect(await proven()).toEqual([holds(2), NOBODY]);
+    await log(at, [name, null], [BEN, listOf('ben', 4)]);
+    await log(at, [name, null], [BEN, listOf('ben', 5)]);
+    await log(at, [name, holds(1)]);
+    expect((await proven()).slice(0, 2)).toEqual([holds(1), NOBODY]);
+  });
+
+  it('logs that a handle was given up, also when it hears of the next holder alone', async () => {
+    const at = await fresh();
+    const name = handleName('mayor');
+    await log(at, [name, holds(1)], [BEN, listOf('ben', 1)]);
+    // The log was off while the handle became free and went on.
+    await log(at, [name, holds(2)], [BEN, listOf('ben', 2)]);
+    const { entries } = await checkHistory(
+      await keysOf(at),
+      name,
+      there(await readerOf(at).history(name)),
+    );
+    expect(entries.map((one) => one.value)).toEqual([holds(2), NOBODY]);
+    expect(await rows(at, `SELECT 1 FROM log_values WHERE value = ''`)).toHaveLength(1);
+    // The same holder again is no change.
+    const before = there(await readerOf(at).state());
+    await log(at, [name, holds(2)]);
+    expect(await readerOf(at).state()).toEqual(before);
   });
 
   it('holds no name in its rows and says none in an error', async () => {
@@ -399,6 +449,51 @@ describe('a log that was set back', () => {
     expect(await runLog(back)).toMatchObject({ end: 'journal_gap' });
     await expect(readerOf(back).lookup(ADA)).rejects.toEqual(fails('stopped'));
     expect(await runLog(back)).toMatchObject({ end: 'journal_gap', epochs: 0 });
+  });
+
+  it('goes on when a listing comes late, and never stands still for it', async () => {
+    const at = await fresh();
+    const first = at.shelf.first.bind(at.shelf);
+    await log(at, [ADA, listOf('ada', 1)]);
+    const old = await first();
+    await log(at, [ADA, listOf('ada', 2)]);
+    // The page is there, and the list of the store does not have it yet, or none at all.
+    for (const late of [old, null]) {
+      at.shelf.first = () => Promise.resolve(late);
+      expect(await runLog(at)).toMatchObject({ end: 'quiet', epochs: 0 });
+      expect(await readerOf(at).lookup(ADA)).not.toBeNull();
+    }
+    // Something new does not wait for the listing either.
+    at.shelf.first = () => Promise.resolve(old);
+    await log(at, [ADA, listOf('ada', 3)]);
+    at.shelf.first = first;
+    expect(await runLog(at)).toMatchObject({ end: 'quiet', caughtUp: 0 });
+    expect(there(await readerOf(at).state()).state.epoch).toBe(3);
+  });
+
+  it('goes on by itself once a page that was missing is there again', async () => {
+    const at = await fresh();
+    await log(at, [ADA, listOf('ada', 1)]);
+    await log(at, [ADA, listOf('ada', 2)]);
+    const [key, page] = there([...at.shelf.pages].sort()[0]);
+    at.shelf.pages.delete(key);
+    expect(await runLog(at)).toMatchObject({ end: 'journal_gap' });
+    at.app.set(BEN, listOf('ben', 1));
+    expect(await runLog(at)).toMatchObject({ end: 'journal_gap', epochs: 0 });
+    await expect(readerOf(at).lookup(ADA)).rejects.toEqual(fails('stopped'));
+    at.shelf.pages.set(key, page);
+    expect(await runLog(at)).toMatchObject({ end: 'quiet', epochs: 1 });
+    expect(await readerOf(at).lookup(ADA)).not.toBeNull();
+  });
+
+  it('says that a page is missing when the store lists one it cannot give', async () => {
+    const at = await fresh();
+    await log(at, [ADA, listOf('ada', 1)]);
+    const get = at.shelf.get.bind(at.shelf);
+    at.shelf.get = () => Promise.resolve(null);
+    expect(await runLog(at)).toMatchObject({ end: 'journal_gap' });
+    at.shelf.get = get;
+    expect(await runLog(at)).toMatchObject({ end: 'quiet' });
   });
 
   it('that went on without its journal is a split, and gives out nothing more', async () => {
