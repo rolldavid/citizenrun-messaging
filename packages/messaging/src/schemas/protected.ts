@@ -131,6 +131,7 @@ export const ProtectedDevicesSchema = named(
       }),
     ),
     packagesLeft: count,
+    hasRecoveryKey: z.boolean().optional(),
   }),
 );
 

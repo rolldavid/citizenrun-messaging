@@ -23,12 +23,18 @@ export class DeviceSetup {
   state: DeviceState = 'new';
   /** The account has devices, and this one is none of them. */
   hasOthers = false;
+  /** By the server's word alone, and for the choice of a page alone. */
+  hasReader = false;
+  hasPasskey: boolean | null = null;
   /** Another device of this account let this one in: what was written before is there. */
   isLinked = false;
   /** Until when a code of this device can be answered; null when it shows none. */
   codeUntil: UnixSeconds | null = null;
   /** The answer to the last code did not fit it: nothing was connected. */
   hasCodeFailed = false;
+  get listEntries(): number {
+    return this.entries.length;
+  }
   /** Of the last look at the server: entries of the own list, and when each device was there. */
   entries: readonly Uint8Array[] = [];
   lastSeen: readonly { device: Uuid; on: string | null }[] = [];
@@ -62,7 +68,10 @@ export class DeviceSetup {
       move.took(await this.#core.begin(this.#now())),
     );
     this.state = begun.state;
-    const { entries, proof, packagesLeft, isTied, lastSeen } = await this.#post.ownDevices();
+    const said = await this.#post.ownDevices();
+    const { entries, proof, packagesLeft, isTied, lastSeen } = said;
+    this.hasReader = said.hasReader;
+    this.hasPasskey = said.hasPasskey;
     this.entries = entries;
     this.lastSeen = lastSeen;
     const isFresh = (await this.#kept.get('notes', 'fresh')) !== null;

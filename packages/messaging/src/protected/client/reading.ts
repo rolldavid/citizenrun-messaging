@@ -15,8 +15,8 @@ import { putErrand } from './errands.ts';
 import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
-import { isAsked, keyOfMissing, keyOfNote } from './rows.ts';
-import type { ChatRow, NoteRow, TextRow } from './rows.ts';
+import { CHANGE_IS_IN, isAsked, keyOfMissing, keyOfNote } from './rows.ts';
+import type { ChatRow, Line, NoteRow, TextRow } from './rows.ts';
 
 // What came is opened in the order of its places, and stored with the state of the keys in one
 // transaction. A place is passed once and for all: either its text is stored, or a line says what is
@@ -229,6 +229,7 @@ export class Reader {
             message: null,
           });
         }
+        await this.#compareOrder(move, chat, item);
         if (row?.kind === 'own') await this.#ownNote(move, item);
         else await this.#text(move, chat, at, item);
         return;
@@ -262,7 +263,7 @@ export class Reader {
       .map(({ account }) => account)
       .filter((account) => row.people.includes(account));
     const people = [...row.people.filter((account) => !left.includes(account)), ...came];
-    move.changeChat(chat, { people, ...(isOwn ? { pending: null, wantsRenewal: false } : {}) });
+    move.changeChat(chat, { people, ...(isOwn ? { ...CHANGE_IS_IN, wantsRenewal: false } : {}) });
     if (row.kind === 'group' && came.length + left.length > 0) {
       this.#note(move, { type: 'people', chat, place, at, by: by.account, came, left });
     }
@@ -354,6 +355,26 @@ export class Reader {
     putErrand(move, { do: 'read', chat, message });
   }
 
+  /**
+   * The server gives each device the order of the texts. A text says which one its author had read last,
+   * and where it stood there. When another one stands at that place here, or that one stands elsewhere,
+   * two people were given two orders. Texts that merely crossed say the same places. What this device
+   * does not hold, it does not judge.
+   */
+  async #compareOrder(move: Move, chat: Uuid, { authorRead, place }: OpenedText): Promise<void> {
+    const row = move.chat(chat);
+    if (authorRead === null || row === null || row.orderDiffersAt !== null) return;
+    const { place: at, message } = authorRead;
+    if (at <= row.cleared) return;
+    const near = await move.lines(chat, { after: at - 0.1, before: at + 0.1 });
+    const here = near.find(({ line }) => line.type === 'text' && line.place === at)?.line;
+    const isOther = here?.type === 'text' && here.message !== message;
+    const known = isOther ? null : ((await move.get('texts', message)) as Line | null);
+    const isElsewhere =
+      known?.type === 'text' && known.chat === chat && known.place !== null && known.place !== at;
+    if (isOther || isElsewhere || at >= place) move.changeChat(chat, { orderDiffersAt: place });
+  }
+
   /** Nothing of a dropped text comes any more. */
   forgetDropped(move: Move, message: Uuid): void {
     move.put('notes', keyOfDropped(message), 'dropped', 0, null);
@@ -392,6 +413,7 @@ export class Reader {
     const newestOther = (row.newestOther?.place ?? 0) > place ? row.newestOther : null;
     move.changeChat(chat, {
       cleared: Math.max(row.cleared, place),
+      orderDiffersAt: (row.orderDiffersAt ?? 0) > place ? row.orderDiffersAt : null,
       isCleared: last === null,
       readPlace: Math.max(row.readPlace, place),
       last,
@@ -476,7 +498,7 @@ export class Reader {
       outside: null,
       takenAt: status.place,
       trouble: null,
-      pending: null,
+      ...CHANGE_IS_IN,
       wantsRenewal: true,
     });
     this.#kept.isOpen(row.chat, true);

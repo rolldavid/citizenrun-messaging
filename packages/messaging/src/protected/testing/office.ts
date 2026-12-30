@@ -9,6 +9,7 @@ import type { HttpPostHost, PostRequest } from '../client/http-post.ts';
 import type {
   ChangeBody,
   ChatKind,
+  DeviceClass,
   DeviceListAnswer,
   DeviceRef,
   EnvelopeAnswer,
@@ -217,6 +218,19 @@ export class Office implements OfficeOfTests {
       else if (deviceClass !== 'recovery') devices.push(device);
     }
     return devices;
+  }
+
+  #classOf(account: Uuid, device: Uuid): DeviceClass {
+    const entries = this.#viewsOf(account).filter(({ view }) => view.device === device);
+    return (entries.at(-1)?.view.deviceClass ?? 'web') as DeviceClass;
+  }
+  #hasRecoveryKey(account: Uuid): boolean {
+    let has = false;
+    for (const { view } of this.#viewsOf(account)) {
+      if (view.action === 'recovery_add') has = true;
+      if (view.action === 'recovery_remove' || view.action === 'first') has = false;
+    }
+    return has;
   }
 
   /** Forgets everything up to a place, as after a long time. */
@@ -429,9 +443,10 @@ export class Office implements OfficeOfTests {
     'GET /chat-devices': (me) => ({
       ...(this.people.has(me.account) ? {} : refuse(404, 'not_found')),
       ...this.#lists(me.account, 0, null),
+      hasRecoveryKey: this.#hasRecoveryKey(me.account),
       devices: this.devicesOf(me.account).map((device) => ({
         device,
-        deviceClass: 'ios',
+        deviceClass: this.#classOf(me.account, device),
         lastSeenOn: null,
         isThis: device === me.device() && this.tied.has(device),
       })),

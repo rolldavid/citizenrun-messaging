@@ -1383,6 +1383,11 @@ export type ProtectedRoutes = {
         isThis: boolean;
       }[];
       packagesLeft: number;
+      /**
+       * The list has a recovery key. Like the classes above it is the server's word, and only decides
+       * which page a new device shows: nothing may be sent, opened or trusted because of it.
+       */
+      hasRecoveryKey?: boolean | undefined;
     };
   };
   /** Ties a new session to a device that still has its keys: `proveDevice`. */

@@ -23,6 +23,16 @@ export type ThisDevice = {
   state: DeviceState;
   /** The account has devices, and this one is none of them: it can be added. */
   hasOthers: boolean;
+  /**
+   * One of the account's devices is a phone, which can read the code of this one. The server says so and
+   * nobody has checked it: it only decides which page is shown. Nothing is sent, opened or trusted
+   * because of it.
+   */
+  hasReader: boolean;
+  /** The account has a passkey for recovery. The same holds for it. Null: the server did not say. */
+  hasPasskey: boolean | null;
+  /** Entries of the own list, of which there is an end: `PROTECTED_LIMITS.listEntries`. */
+  listEntries: number;
   /** Somebody answered the code of this device, and it did not fit: nothing was connected. */
   hasCodeFailed: boolean;
   /** How the last round with the server ended. */
@@ -79,6 +89,11 @@ export type ChatView = {
    * request, and when nothing was read or it is not known.
    */
   otherReadPlace: number | null;
+  /**
+   * Somebody had read these texts in another order than they stand here: the server gave two people two
+   * orders. One line for the whole chat. Texts that were only on their way at the same time do not do it.
+   */
+  orderDiffers: boolean;
 };
 
 export type LineView = {
@@ -220,6 +235,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     unread,
     readPlace,
     otherReadPlace: read?.chat === chat ? read.place : null,
+    orderDiffers: row.orderDiffersAt !== null,
   };
 }
 

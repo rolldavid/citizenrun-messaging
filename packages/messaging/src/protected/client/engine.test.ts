@@ -545,6 +545,17 @@ describe('reading', () => {
     expect(ben.chat(chat).unread).toBe(131);
   });
 
+  it('sends many texts as fast as the server takes them, whatever the minute began with', async () => {
+    for (let second = 0; second < 60; second += 7) {
+      world = new World();
+      const { ann, chat } = await pair();
+      await world.pass(second);
+      for (let at = 0; at < 130; at += 1) await ann.write(chat, `text ${String(at)}`);
+      await world.pass(150);
+      expect([second, (await ann.engine.kept.outgoing(chat)).length]).toEqual([second, 0]);
+    }
+  }, 60_000);
+
   it('hears of a text that comes while the answer to a question is on its way', async () => {
     const { ann, ben, chat } = await pair();
     let isFirst = true;

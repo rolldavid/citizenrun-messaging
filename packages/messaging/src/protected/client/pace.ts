@@ -11,6 +11,15 @@ export const CLIENT_PACE = {
   chatsAtOnce: 4,
   /** Tries of one text or change in a row while others are faster. Then it waits its turn. */
   triesInARow: 6,
+  /**
+   * Changes of a chat in a row that the server refused, or took and gave to nobody. Then the text that
+   * waits for one is "not sent". Between them pass the waits of `retrySeconds`.
+   */
+  refusalsInARow: 3,
+  /** After so long without another one they are forgotten. */
+  refusalsLastSeconds: 24 * 3_600,
+  /** Packages of a change that came to nothing go with the next try, but no longer than this. */
+  sparePackagesSeconds: 7 * 24 * 3_600,
   /** Steps of one chat in a row, far more than a server takes in a minute. Then others have their turn. */
   stepsInARow: 500,
   /** Cores that are opened anew without one move that went well between them. */

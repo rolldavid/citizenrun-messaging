@@ -359,7 +359,15 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
         throw error;
       });
       if (answer === null) {
-        return { entries: [], proof: null, packagesLeft: 0, isTied: false, lastSeen: [] };
+        return {
+          entries: [],
+          proof: null,
+          packagesLeft: 0,
+          isTied: false,
+          hasReader: false,
+          hasPasskey: false,
+          lastSeen: [],
+        };
       }
       const { entries, proof, packagesLeft, devices } = answer;
       const isTied = devices.some(({ isThis }) => isThis);
@@ -369,6 +377,8 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
         proof: proofOf(proof),
         packagesLeft,
         isTied,
+        hasReader: devices.some(({ deviceClass: is }) => is === 'ios' || is === 'android'),
+        hasPasskey: answer.hasRecoveryKey ?? null,
         lastSeen,
       };
     },

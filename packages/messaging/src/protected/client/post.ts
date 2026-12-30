@@ -104,7 +104,13 @@ export class PostError extends Error {
 
 /** A change or a start as it waits on this device and is posted, the same each time. */
 export type OutgoingChange =
-  | { way: 'change'; prepared: PreparedChange; lists: number }
+  | {
+      way: 'change';
+      prepared: PreparedChange;
+      lists: number;
+      /** The last place read when it was made. */
+      behind: number;
+    }
   | {
       way: 'start' | 'period';
       prepared: PreparedStart;
@@ -132,6 +138,9 @@ export type OwnDevices = {
   packagesLeft: number;
   /** The server knows that this session belongs to this device. */
   isTied: boolean;
+  /** Whether one of them is a phone, and whether a passkey opens the account. Null: it was not said. */
+  hasReader: boolean;
+  hasPasskey: boolean | null;
   /** When each was last there, by the day. */
   lastSeen: readonly { device: Uuid; on: string | null }[];
 };

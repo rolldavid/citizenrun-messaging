@@ -1,6 +1,7 @@
 import type {
   ChatBrief,
   ChatKind,
+  DevicePackage,
   DeviceRef,
   Hash,
   HeldReason,
@@ -44,6 +45,13 @@ export type ChatRow = {
   takenAt: number | null;
   /** A change on its way. The core holds one as well: both are stored together. */
   pending: OutgoingChange | null;
+  /** Changes and beginnings in a row that came to nothing, and when the next one may be tried. */
+  refusals: { count: number; notBefore: UnixSeconds } | null;
+  /**
+   * Packages that were asked for such a change. The next try goes with the same ones: a device has few,
+   * and a server at fault must not use them up.
+   */
+  spare: { packages: readonly DevicePackage[]; since: UnixSeconds } | null;
   trouble: ChatTrouble | null;
   /** The version of its people's lists this device has read, and the newest it heard of. */
   lists: number;
@@ -69,6 +77,8 @@ export type ChatRow = {
   read: Uuid | null;
   /** The same of the other one. */
   otherRead: Uuid | null;
+  /** Place of the first text whose author had read these texts in another order than they came here. */
+  orderDiffersAt: number | null;
   /** Deleted up to that place: nothing from before it is kept or shown again. */
   cleared: number;
   /** Deleted up to there on another device of this person. It is done once this one has read so far. */
@@ -94,6 +104,8 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
     reported: 0,
     takenAt: null,
     pending: null,
+    refusals: null,
+    spare: null,
     trouble: null,
     lists: 0,
     newestLists: 0,
@@ -109,6 +121,7 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
     newestOther: null,
     read: null,
     otherRead: null,
+    orderDiffersAt: null,
     cleared: 0,
     clearTo: null,
     isCleared: false,
@@ -117,6 +130,8 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
   };
 }
 
+/** Nothing is left of a change once it is in the chat. */
+export const CHANGE_IS_IN = { pending: null, refusals: null, spare: null } as const;
 /** Somebody unknown asks here, and nobody has answered. */
 export const isAsked = ({ isRequest, status }: ChatRow): boolean =>
   isRequest || status?.state === 'request';
