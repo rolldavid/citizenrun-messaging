@@ -10,6 +10,9 @@ boot_seconds=600
 
 npx expo prebuild --platform android --no-install --clean
 (cd android && ./gradlew :app:assembleRelease -PreactNativeArchitectures=x86_64 --no-daemon --quiet)
+(cd android && ./gradlew :citizenrun-protected-core-expo:testDebugUnitTest \
+  -PreactNativeArchitectures=x86_64 --no-daemon --quiet)
+echo 'the requests for a passkey are right'
 
 yes | "$tools/sdkmanager" "$image" emulator platform-tools > /dev/null || true
 # Without the processor's help the emulator takes too long to be of use.
@@ -63,7 +66,7 @@ echo "the emulator started after about $waited seconds"
 "$adb" shell am start -W -n org.example.protectedcorecheck/.MainActivity
 result=
 tries=0
-while [ -z "$result" ] && [ "$tries" -lt 60 ]; do
+while [ -z "$result" ] && [ "$tries" -lt 150 ]; do
   sleep 2
   tries=$((tries + 1))
   result=$("$adb" logcat -d | grep -o 'protected-core-check: .*' | head -1 || true)

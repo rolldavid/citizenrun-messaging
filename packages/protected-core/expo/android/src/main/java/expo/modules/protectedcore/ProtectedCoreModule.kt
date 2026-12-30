@@ -1,9 +1,11 @@
 package expo.modules.protectedcore
 
 import expo.modules.kotlin.exception.Exceptions
+import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
+import kotlinx.coroutines.CancellationException
 
 /**
  * Gives calls and answers on, and no key. Every answer is an object: a rejected promise would carry
@@ -31,6 +33,24 @@ class ProtectedCoreModule : Module() {
 
   private fun find(handle: Int) = devices[handle] ?: throw CodeException("internal")
 
+  /** A call that names a passkey asks the system first. Other calls go on while its window is open. */
+  private suspend fun call(handle: Int, name: String, input: String): Map<String, Any> {
+    var request: PasskeyRequest? = null
+    val answered = answer {
+      val device = find(handle).device
+      request = PasskeyRequest.of(name, input)
+      if (request == null) mapOf("answer" to device.call(name, input)) else emptyMap()
+    }
+    val filled = try {
+      Passkey.ask(request ?: return answered, appContext.throwingActivity)
+    } catch (error: CancellationException) {
+      throw error
+    } catch (error: Throwable) {
+      return answer { throw error }
+    }
+    return answer { mapOf("answer" to find(handle).device.call(name, filled)) }
+  }
+
   override fun definition() = ModuleDefinition {
     Name("ProtectedCore")
 
@@ -53,8 +73,8 @@ class ProtectedCoreModule : Module() {
       }
     }
 
-    AsyncFunction("call") { handle: Int, name: String, input: String ->
-      answer { mapOf("answer" to find(handle).device.call(name, input)) }
+    AsyncFunction("call") Coroutine { handle: Int, name: String, input: String ->
+      call(handle, name, input)
     }
 
     AsyncFunction("close") { handle: Int ->

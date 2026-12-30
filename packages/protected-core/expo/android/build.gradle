@@ -15,3 +15,13 @@ android {
     consumerProguardFiles 'proguard-rules.pro'
   }
 }
+
+dependencies {
+  // Apache-2.0. Android 13 and older need `credentials-play-services-auth` beside it. That one brings
+  // libraries under the terms of the Android SDK, which are no open licence: an application that accepts
+  // them adds it by itself, in the same version.
+  implementation 'androidx.credentials:credentials:1.6.0'
+  testImplementation 'junit:junit:4.13.2'
+  // Android's own is empty in tests.
+  testImplementation 'org.json:json:20250517'
+}
