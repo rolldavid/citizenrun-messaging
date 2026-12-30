@@ -265,6 +265,35 @@ describe('the list of an account', () => {
     return { add, number: () => last.number };
   };
 
+  it('names no device and no recovery key by an id that no answer can carry', async () => {
+    const invalid = { ok: false, code: 'list_invalid' };
+    const one = await firstPhone(db());
+    const { add } = await listOf(one);
+    for (const id of [
+      'deadbeef-dead-beef-dead-beefdeadbeef',
+      '00000000-0000-0000-0000-0000000000ee',
+      'ffffffff-ffff-ffff-ffff-fffffffffffe',
+      '018f4e6a-7b1c-9c3d-8a4b-0123456789ab',
+      '018f4e6a-7b1c-7c3d-ca4b-0123456789ab',
+    ]) {
+      expect(await add('recovery_add', id), id).toEqual(invalid);
+      expect(await add('replace', id), id).toEqual(invalid);
+      // As the first device of somebody, which needs nobody who lets it in.
+      const eve = await phone(await user(db()));
+      const first = await eve.core.lists.first(SECONDS);
+      const made = readFake<Entry>(first.entry, 'entry');
+      const entry = makeFake({ ...made, device: id, by: id } as Entry);
+      expect(await hand(eve, { ...first, entry }, 0), id).toEqual(invalid);
+      expect(await readDeviceList(db(), { accountId: eve.account })).toBeNull();
+      const stored = db().execute(
+        sql`insert into chat_devices (id, account_id, device_class, signature_key)
+            values (${id}::uuid, ${eve.account}::uuid, 'ios', '\\x00')`,
+      );
+      await expect(stored, id).rejects.toThrow();
+    }
+    expect(await add('recovery_add', randomUUID())).toMatchObject({ ok: true });
+  });
+
   it('has an end, and its last entries only take devices off', async () => {
     const { one, two } = await pair();
     const { listEntries, listReserve } = PROTECTED_LIMITS;
