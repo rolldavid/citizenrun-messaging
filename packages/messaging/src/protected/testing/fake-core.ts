@@ -219,6 +219,12 @@ export function heirIn(
     );
   return first?.account ?? null;
 }
+/** Who leads: the owner who is not gone, else the one who follows. */
+const leaderIn = (people: People, gone: readonly Uuid[]): Uuid | null => {
+  const owners = people.filter(({ account, role }) => role === 'owner' && !gone.includes(account));
+  const [first] = owners.toSorted((a, b) => a.since - b.since || (a.account < b.account ? -1 : 1));
+  return first?.account ?? heirIn(people, gone);
+};
 const roleOf = (people: People, of: Uuid): Role | null =>
   people.find((person) => person.account === of)?.role ?? null;
 /** What a person is shown of a group and says yes to. */
@@ -299,6 +305,8 @@ type StoredChat = {
   isBehind: boolean;
   /** People and roles that the person was shown and takes, although they do not follow. */
   takes: string | null;
+  /** While an own start waits for the server: the chat as it counts until then. */
+  before: StoredChat | null;
 };
 /** A list of one identity, and whether two true entries were seen under one number of it. */
 type Book = { entries: Entry[]; fraud: boolean };
@@ -767,21 +775,23 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     chat.stopped.filter((one) => one.isClosed).map((one) => one.account);
 
   /** What this device changes before it writes, and who waits for an owner or admin. */
-  const due = (chat: StoredChat, now: number) => {
+  const due = (chat: StoredChat, now: number, room: readonly Uuid[] | null = null) => {
+    // Whoever wants to leave and is still in the room stays: the server would refuse the whole change.
+    const leaving = chat.leaving.filter((of) => room?.includes(of) !== true);
     const wanted = new Set<string>();
     const missing: DeviceRef[] = [];
     const roster: { account: Uuid; role: Role | null }[] = [];
     const waitsForLead: Uuid[] = [];
-    const gone = [...chat.leaving, ...closedIn(chat)];
+    const gone = [...leaving, ...closedIn(chat)];
     const ownRole = roleOf(chat.binding.roster, account);
     const follows = heirOf(chat, gone) === account;
-    const named = heirOf(chat, chat.leaving);
+    const named = heirOf(chat, leaving);
     const heir = named ?? (follows ? account : null);
     // Whoever is only named by this change leads from the next one on.
     const takesOver = follows && named === null;
     if (heir !== null) roster.push({ account: heir, role: 'owner' });
     for (const person of chat.binding.roster) {
-      const isLeaving = chat.leaving.includes(person.account);
+      const isLeaving = leaving.includes(person.account);
       // Two lists of one person: whoever leads takes them out, like somebody whose account is stopped.
       const isStopped =
         isFraud(person.account) || chat.stopped.some((one) => one.account === person.account);
@@ -862,10 +872,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return !change.remove.every(onlyLeaves);
   };
 
-  const wholeOf = (chatId: Uuid, now: number): ChatStatus => {
+  const wholeOf = (chatId: Uuid, now: number, room: readonly Uuid[] | null = null): ChatStatus => {
     const chat = chatOf(chatId);
     const waitsFor = waits(chat, now);
-    const { needed: change, waitsForLead } = due(chat, now);
+    const change = needed(chat, now);
+    const { needed: possible, waitsForLead } = due(chat, now, room);
     const state: ChatStatus['state'] =
       chat.state !== 'active'
         ? chat.state
@@ -886,9 +897,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       isChangeNeeded: change !== null,
       binding: chat.binding,
       devices: chat.members,
-      needed: change,
+      needed: possible,
       absent: chat.absent.map(refOf),
       waitsForLead,
+      wantToLeave: chat.leaving,
       // Further away than one whole interval: it was set by a clock that stood ahead.
       renewAt: chat.renewAt > now + renewEvery(chat.members.length) ? now : chat.renewAt,
       unchecked:
@@ -1243,7 +1255,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     // It has arrived, and does not count.
     if (text.from.device !== me().device && chat.leaving.includes(text.from.account)) {
       chat.heard[keyOf(text.from)] = Math.max(heard, text.running);
-      return refuse('has_left');
+      return refuse('wants_to_leave');
     }
     if (text.logState !== null) {
       hear(text.logState, chatId, text.from.account, now);
@@ -1902,7 +1914,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         call(() => {
           chats.delete(chat);
         }),
-      status: (chat, now) => call(() => wholeOf(chat, now)),
+      status: (chat, now, room = null) => call(() => wholeOf(chat, now, room)),
       start: (start) =>
         call(() => {
           mustBeActive();
@@ -1910,7 +1922,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             return refuse('binding_mismatch');
           }
           const place = (start.previousPlace ?? 0) + 1;
-          const old = chats.get(start.chat);
+          const old = settledOf(chats.get(start.chat));
           if (old !== undefined) {
             // An invitation of the own account opens a chat on the other own devices: it takes a yes.
             if (old.waitsForYes) return refuse('held');
@@ -1933,9 +1945,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               chat: start.chat,
               period: start.period,
               suite: PROTECTED_LIMITS.suite,
+              // The numbers of the server count only where there is no roster. First everybody has the same.
               roster: start.roster.map(({ account: of, role, since }) => {
                 const person = withList(of, role, start.now, old?.binding.roster ?? []);
-                return { ...person, since: since ?? person.since };
+                const isTold = old === undefined && start.period > 1;
+                return { ...person, since: (isTold ? since : null) ?? person.since };
               }),
               previousPlace: start.previousPlace,
             },
@@ -1957,7 +1971,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             renewAt: start.now + PROTECTED_LIMITS.renewAfterSeconds,
             isBehind: false,
             takes: null,
+            before: old ?? null,
           };
+          if (old !== undefined) mustFollowInPeople(old, begun.binding, account, true);
           const { good: added, unusable } = readPackages(start.packages, start.now);
           const [bad] = start.kind === 'group' ? [] : unusable;
           if (bad !== undefined) return refuse(bad.error);
@@ -2003,6 +2019,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const found = chatOf(chat);
           if (found.state === 'starting') {
             found.state = 'active';
+            found.before = null;
           }
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
         }),
@@ -2058,7 +2075,16 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         }),
       dropped: (chat) =>
         call(() => {
-          chatOf(chat).pending = null;
+          const found = chatOf(chat);
+          if (found.state !== 'starting') {
+            found.pending = null;
+          } else if (found.before === null) {
+            chats.delete(chat);
+            return { writes: [{ key: `chat/${chat}/group`, value: null }] };
+          } else {
+            const { sent, absent, stopped } = found;
+            chats.set(chat, { ...found.before, sent, absent, stopped });
+          }
           return { writes: [chatRecord(chat)] };
         }),
       unsent: (id, message) =>
@@ -2084,8 +2110,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const isHeld = status.waitsFor.some(({ reason }) => reason !== 'device_waiting');
           const isBlocked = goesFirst(chat, needed(chat, seal.time), seal.time);
           // After the own `leave` nobody would be shown it. The word itself may be said again.
-          const hasLeft = chat.leaving.includes(account) && seal.content.t !== 'leave';
-          if (!canSend || chat.waitsForYes || isHeld || isBlocked || hasLeft) {
+          const wantsToLeave = chat.leaving.includes(account) && seal.content.t !== 'leave';
+          if (!canSend || chat.waitsForYes || isHeld || isBlocked || wantsToLeave) {
             return refuse('held');
           }
           if (chat.pending !== null) {
@@ -2160,7 +2186,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           mustBeActive();
           const found = chatOf(chat);
           if (asItIs !== null) {
-            if (!isLost(found)) return refuse('held');
+            const isShown = offered.get(chat)?.hash === asItIs;
+            if (!isShown && !isLost(found)) return refuse('held');
             found.takes = asItIs;
           }
           const [one] = newPackages(1, false, now);
@@ -2422,6 +2449,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return key.startsWith('app/') ? key : refuse('malformed');
   }
 
+  /** A chat as it counts: an own start changes nothing in it before the server has taken that. */
+  function settledOf(chat: StoredChat | undefined): StoredChat | undefined {
+    return chat?.before ?? chat;
+  }
   function isLost({ state }: StoredChat): boolean {
     return state === 'broken' || state === 'out';
   }
@@ -2468,7 +2499,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         place: envelope.place,
         kind: envelope.kind,
         error: error.code,
-        from: ['log_split', 'repeated', 'too_new', 'has_left'].includes(error.code)
+        from: ['log_split', 'repeated', 'too_new', 'wants_to_leave'].includes(error.code)
           ? fromBytes<Text>(envelope.bytes, 'text').from
           : null,
       };
@@ -2529,7 +2560,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       refuse('too_new');
     }
     // What this device sent and heard in the chat goes on, also when it is taken in again.
-    const old = chats.get(binding.chat);
+    const old = settledOf(chats.get(binding.chat));
     // Of whom a list is known here, it has to be the one the roster names.
     const isOther = ({ account: of, identity, listNumber }: RosterMember): boolean => {
       const contact = of === account ? own : contacts.get(of);
@@ -2542,6 +2573,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (old !== undefined && roster.some((person) => goesBack(old, person))) {
       refuse('change_refused');
     }
+    // Nobody has been in a group longer than another when it begins.
+    const isBegun = binding.kind === 'group' && binding.period === 1 && join.place === 1;
+    if (isBegun && roster.some(({ since }) => since !== 1)) refuse('change_refused');
     if (old !== undefined) mustFollowInPeople(old, binding, tree.by.account);
     if (old !== undefined && expected.period !== old.binding.period) {
       mustFollow(old, expected.period);
@@ -2578,6 +2612,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       renewAt: join.now + (isFirst ? 0 : Math.floor(random() * renewEvery(tree.members.length))),
       isBehind: false,
       takes: null,
+      before: null,
     });
     offered.delete(binding.chat);
   }
@@ -2590,8 +2625,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const isSame = before.role === now.role || old.leaving.includes(account);
     return before.since !== now.since && isSame;
   }
-  /** A period gives nobody a role: its people follow from those known here, or the person says yes. */
-  function mustFollowInPeople(old: StoredChat, next: ChatBinding, by: Uuid): void {
+  /**
+   * A period gives nobody a role: its people follow from those known here, or the person says yes. In an own
+   * start nobody comes or gets another role at all, but for what is due: they are the server's word.
+   */
+  function mustFollowInPeople(old: StoredChat, next: ChatBinding, by: Uuid, isOwn = false): void {
     if (next.kind === 'own') return;
     const changes = changesOf(old.binding.roster, next.roster);
     if (next.kind === 'dm') {
@@ -2603,9 +2641,26 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (old.takes === hash) return;
     const stopped = old.stopped.map((one) => one.account);
     const why = whyNotPeople(old, next.roster, by, stopped);
-    if (why === null) return;
+    const gone = [...old.leaving, ...closedIn(old)];
+    const isDue = ({ account: of, role }: { account: Uuid; role: Role | null }): boolean =>
+      role === null ||
+      (role === 'member' && roleOf(old.binding.roster, of) === 'invited') ||
+      (role === 'owner' && heirOf(old, gone) === of);
+    if (why === null && (!isOwn || changes.every(isDue))) return;
     const { period } = next;
-    offered.set(next.chat, { period, by, hash, roster, changes, isBehind: old.isBehind });
+    const { isBehind } = old;
+    const leadsAsOffered = leaderIn(next.roster, []);
+    const leadsByKeys = leaderIn(old.binding.roster, gone);
+    offered.set(next.chat, {
+      period,
+      by,
+      hash,
+      roster,
+      leadsAsOffered,
+      leadsByKeys,
+      changes,
+      isBehind,
+    });
     refuse(why === 'list_older' ? why : 'roster_differs');
   }
 

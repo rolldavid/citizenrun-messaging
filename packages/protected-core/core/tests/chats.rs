@@ -209,7 +209,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
     assert_eq!(ann.seal(1, "held").err(), Some(Error::Held));
     let needed = ann
         .core
-        .chat_status(&CHAT.0, now())
+        .chat_status(&CHAT.0, None, now())
         .unwrap()
         .needed
         .unwrap();
@@ -418,7 +418,7 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
     assert_eq!(bodies(&ann.read(&queue)), ["on the train"]);
 
     // Ann writes nothing before the lost phone is out and the new one in.
-    let status = ann.core.chat_status(&CHAT.0, now()).unwrap();
+    let status = ann.core.chat_status(&CHAT.0, None, now()).unwrap();
     let needed = status.needed.unwrap();
     assert_eq!(needed.remove[0].device.0, ben.core.name().device);
     assert_eq!(needed.add[0].device.0, again.core.name().device);
@@ -471,7 +471,7 @@ fn a_lost_phone_goes_from_a_chat_of_two_before_the_new_one_can_come() {
     let change = ann.renew();
     queue.change(&change);
     ann.read(&queue);
-    let needed = ann.core.chat_status(&CHAT.0, now()).unwrap().needed;
+    let needed = ann.core.chat_status(&CHAT.0, None, now()).unwrap().needed;
     let needed = needed.unwrap();
     assert_eq!(needed.remove[0].device.0, ben.core.name().device);
     assert!(needed.add.is_empty() && needed.roster.is_empty());
@@ -486,7 +486,7 @@ fn a_lost_phone_goes_from_a_chat_of_two_before_the_new_one_can_come() {
     ann.keep();
     queue.change(&change);
     ann.read(&queue);
-    let status = ann.core.chat_status(&CHAT.0, now()).unwrap();
+    let status = ann.core.chat_status(&CHAT.0, None, now()).unwrap();
     assert!(status.needed.is_none());
     assert_eq!(status.binding.roster.len(), 2);
 }

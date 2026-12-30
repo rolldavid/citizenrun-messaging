@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use protected_core::binding::{Person, Role, Roster};
+use protected_core::binding::{check_people, Gone, Kind, Person, Role, Roster};
 use protected_core::json::Uid;
 use serde::Deserialize;
 
@@ -85,5 +85,59 @@ fn the_one_who_follows_is_the_one_a_server_names() {
         let gone: BTreeSet<_> = case.gone.iter().map(|a| a.0).collect();
         let heir = roster(&case.roster).heir(&gone).map(Uid);
         assert_eq!(heir, case.heir, "{}", case.title);
+    }
+}
+
+#[derive(Deserialize)]
+struct Histories {
+    histories: Vec<History>,
+}
+#[derive(Deserialize)]
+struct History {
+    title: String,
+    steps: Vec<Step>,
+    gone: Vec<Uid>,
+    heir: Option<Uid>,
+}
+#[derive(Deserialize)]
+struct Step {
+    by: Uid,
+    left: Vec<Uid>,
+    people: Vec<Placed>,
+}
+
+#[test]
+fn a_history_of_rosters_gives_everybody_the_same_numbers() {
+    let read = include_str!("../../check/histories.json");
+    let all: Histories = serde_json::from_str(read).unwrap();
+    for History {
+        title,
+        steps,
+        gone,
+        heir,
+    } in all.histories
+    {
+        let mut before = Roster::default();
+        for Step { by, left, people } in steps {
+            let after = roster(&people);
+            for (account, person) in &after.0 {
+                let counted = before.since_with(account, person.role);
+                assert_eq!(counted, person.since, "{title}");
+            }
+            // And each step is one its author may take.
+            if !before.0.is_empty() {
+                let leaving: Vec<_> = left.iter().map(|one| one.0).collect();
+                let gone = Gone {
+                    leaving: &leaving,
+                    closed: &[],
+                    stopped: &[],
+                };
+                let checked = check_people(Kind::Group, &before, &after, &by.0, &gone);
+                assert!(checked.is_ok(), "{title}");
+            }
+            before = after;
+        }
+        let gone: BTreeSet<_> = gone.iter().map(|one| one.0).collect();
+        assert_eq!(before.heir(&gone).map(Uid), heir, "{title}");
     }
 }

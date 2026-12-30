@@ -110,6 +110,22 @@ struct Meta {
     /// yes. Only their yes ends it: no state of the chat and no period does.
     waits_for_yes: bool,
     renew_at: u64,
+    /// While an own start waits for the server: the chat as it counts until then.
+    #[serde(default)]
+    before: Option<Before>,
+}
+/// The chat that a start is to take the place of, and the names of its records of the library.
+#[derive(Clone, Serialize, Deserialize)]
+struct Before {
+    meta: Box<Meta>,
+    records: Vec<Raw>,
+}
+/// A chat as it counts. An own start the server has not taken yet changes nothing in it.
+struct Settled {
+    meta: Meta,
+    binding: Binding,
+    roster: Roster,
+    records: BTreeSet<Vec<u8>>,
 }
 
 impl Meta {
@@ -154,8 +170,8 @@ pub struct DevicePackage {
 pub struct RoleOf {
     pub account: Uid,
     pub role: Role,
-    /// Which change of roles gave it, as the server has copied it from the rosters. Without it the device
-    /// goes by what it knows itself.
+    /// Which change of roles gave it, as the server has copied it from the rosters. It counts only where the
+    /// device has no roster of the group itself.
     pub since: Option<u32>,
 }
 /// A period of a group that was refused, since its people or roles do not follow from those known here.
@@ -167,6 +183,9 @@ pub struct Offered {
     pub by: Uid,
     pub hash: Hex<48>,
     pub roster: Vec<RoleOf>,
+    /// Who leads by this period, and who does by the roster this device knows.
+    pub leads_as_offered: Option<Uid>,
+    pub leads_by_keys: Option<Uid>,
     /// Who comes, goes or gets another role, against what this device knows.
     pub changes: Vec<RoleView>,
     /// This device missed changes, so all of it may have come about in the ordinary way.
@@ -401,6 +420,8 @@ pub struct ChatStatus {
     pub needed: Option<NeededChange>,
     pub absent: Vec<DeviceRef>,
     pub waits_for_lead: Vec<Uid>,
+    /// Who said so. They are in the group until a change has taken them out.
+    pub want_to_leave: Vec<Uid>,
     pub unchecked: Vec<Uid>,
     pub offered: Option<Offered>,
     pub has_web_device: bool,
@@ -604,6 +625,24 @@ impl Chat {
         Ok(())
     }
 
+    fn settled(&self) -> Result<Settled> {
+        let Some(before) = &self.meta.before else {
+            return Ok(Settled {
+                meta: self.meta.clone(),
+                binding: self.binding.clone(),
+                roster: self.roster.clone(),
+                records: self.saved.0.keys().cloned().collect(),
+            });
+        };
+        let damaged = |_| Error::StateDamaged;
+        Ok(Settled {
+            binding: Binding::read(&before.meta.binding.0).map_err(damaged)?,
+            roster: Roster::read(&before.meta.roster.0).map_err(damaged)?,
+            meta: (*before.meta).clone(),
+            records: before.records.iter().map(|name| name.0.clone()).collect(),
+        })
+    }
+
     fn set(&mut self, binding: Binding, roster: Roster) {
         self.meta.binding = Raw(binding.bytes());
         self.meta.roster = Raw(roster.bytes());
@@ -778,8 +817,8 @@ impl Core {
             .collect()
     }
 
-    fn needed(&self, chat: &Chat) -> Result<Option<NeededChange>> {
-        let due = self.due(chat)?;
+    fn needed(&self, chat: &Chat, room: Option<&BTreeSet<Uid>>) -> Result<Option<NeededChange>> {
+        let due = self.due(chat, room)?;
         let is_any = due.add.len() + due.remove.len() + due.roster.len() > 0;
         Ok(is_any.then_some(NeededChange {
             add: due.add,
@@ -789,11 +828,14 @@ impl Core {
     }
 
     /// What has to change. A device does what it may do itself before it writes; the rest waits for an
-    /// owner or admin, and texts go on.
-    fn due(&self, chat: &Chat) -> Result<Due> {
+    /// owner or admin, and texts go on. Whoever wants to leave and is still in the room, if that is given,
+    /// stays: the server would refuse the whole change.
+    fn due(&self, chat: &Chat, room: Option<&BTreeSet<Uid>>) -> Result<Due> {
         let members: Vec<Leaf> = chat.members()?.into_iter().map(|(_, l)| l).collect();
         let own = self.known.account;
-        let left: BTreeSet<Id> = chat.meta.leaving.iter().map(|a| a.0).collect();
+        let is_out = |one: &&Uid| room.is_none_or(|room| !room.contains(one));
+        let left = chat.meta.leaving.iter().filter(is_out);
+        let left: BTreeSet<Id> = left.map(|a| a.0).collect();
         let gone: BTreeSet<Id> = left.iter().copied().chain(chat.meta.closed()).collect();
         let roster = &chat.roster;
         let mut due = Due::default();
@@ -937,7 +979,7 @@ impl Core {
     fn brief_and_needed(&self, id: &Id, now: u64) -> Result<(ChatBrief, Option<NeededChange>)> {
         let chat = self.chat(id)?;
         let needed = if chat.group.is_some() {
-            self.needed(chat)?
+            self.needed(chat, None)?
         } else {
             None
         };
@@ -977,9 +1019,18 @@ impl Core {
         })
     }
 
-    pub fn chat_status(&self, id: &Id, now: u64) -> Result<ChatStatus> {
-        let (brief, needed) = self.brief_and_needed(id, now)?;
+    /// `room`: whom the room still names, so that `needed` holds only what the server takes.
+    pub fn chat_status(
+        &self,
+        id: &Id,
+        room: Option<&BTreeSet<Uid>>,
+        now: u64,
+    ) -> Result<ChatStatus> {
+        let (brief, mut needed) = self.brief_and_needed(id, now)?;
         let chat = self.chat(id)?;
+        if room.is_some() && needed.is_some() {
+            needed = self.needed(chat, room)?;
+        }
         let class = |name: &Name| Some(self.known.list(&name.account)?.device(&name.device)?.class);
         let devices: Vec<MemberView> = chat
             .members()?
@@ -1017,7 +1068,8 @@ impl Core {
             devices,
             needed,
             absent: chat.meta.absent.clone(),
-            waits_for_lead: self.due(chat)?.waits_for_lead,
+            waits_for_lead: self.due(chat, room)?.waits_for_lead,
+            want_to_leave: chat.meta.leaving.clone(),
             unchecked: self.unlisted(chat),
             offered: chat.offered.clone(),
         })
@@ -1090,7 +1142,7 @@ impl Core {
     /// The first reason, when nothing is left to do.
     fn why_unusable(&self, packages: &[DevicePackage], now: u64) -> Error {
         let mut read = packages.iter().map(|one| self.read_package_of(one, now));
-        read.find_map(Result::err).unwrap_or(Error::Internal)
+        read.find_map(Result::err).unwrap_or(Error::ChangeRefused)
     }
     /// Those that bring their device in, and the others with the reason. One bad package is its device's
     /// own matter and keeps nobody else out.
@@ -1115,11 +1167,72 @@ impl Core {
         Ok((good, unusable))
     }
 
+    /// Takes out the packages with a key that somebody else has as well, in the group or in another package
+    /// of the same step. Each of them is good alone, and the library refuses the whole step for it. Whose a
+    /// key is that two packages name nobody can say, so neither brings its device in.
+    fn without_shared_keys(
+        group: &MlsGroup,
+        remove: &[DeviceRef],
+        (packages, mut unusable): (Vec<Newcomer>, Vec<Unusable>),
+    ) -> Result<(Vec<Newcomer>, Vec<Unusable>)> {
+        fn as_written(key: &impl tls_codec::Serialize) -> Result<Vec<u8>> {
+            key.tls_serialize_detached().map_err(failed)
+        }
+        if packages.is_empty() {
+            return Ok((packages, unusable));
+        }
+        let mut seen: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        for (_, leaf) in group.treesync().full_leaves() {
+            *seen.entry(as_written(leaf.encryption_key())?).or_default() += 1;
+            // A device that is taken in again has the key it had.
+            let name = Name::read(leaf.credential())?;
+            if !remove.contains(&name.into()) {
+                *seen.entry(as_written(leaf.signature_key())?).or_default() += 1;
+            }
+        }
+        // Whoever comes in compares the keys of the branches as well. Each stands first in its node.
+        let length = as_written(packages[0].0.leaf_node().encryption_key())?.len();
+        for (_, node) in group.treesync().full_parents() {
+            let node = as_written(node)?;
+            let key = node.get(..length).ok_or(Error::Internal)?;
+            *seen.entry(key.to_vec()).or_default() += 1;
+        }
+        let mut keys = Vec::with_capacity(packages.len());
+        for (package, _) in &packages {
+            let leaf = package.leaf_node();
+            let three = [
+                as_written(leaf.signature_key())?,
+                as_written(leaf.encryption_key())?,
+                as_written(package.hpke_init_key())?,
+            ];
+            for key in &three {
+                *seen.entry(key.clone()).or_default() += 1;
+            }
+            keys.push(three);
+        }
+        let mut good = Vec::with_capacity(packages.len());
+        for (one, three) in packages.into_iter().zip(keys) {
+            if three.iter().all(|key| seen[key] == 1) {
+                good.push(one);
+            } else {
+                let DeviceRef { account, device } = one.1.into();
+                let error = Error::ChangeRefused.code();
+                unusable.push(Unusable {
+                    account,
+                    device,
+                    error,
+                });
+            }
+        }
+        Ok((good, unusable))
+    }
+
     pub fn chat_start(&mut self, input: StartInput) -> Result<(PreparedStart, ChatBrief)> {
         self.must_be_active()?;
         within(input.period.into(), TURN_MAX)?;
         let id = input.chat.0;
-        if let Some(chat) = self.chats.get(&id) {
+        let settled = self.chats.get(&id).map(Chat::settled).transpose()?;
+        if let Some(chat) = &settled {
             // An invitation of the own account opens a chat on the other own devices: it takes a yes.
             if chat.meta.waits_for_yes {
                 return Err(Error::Held);
@@ -1140,12 +1253,17 @@ impl Core {
             // After a restore for example. That the person was in it is the server's word alone.
             return Err(Error::Held);
         }
-        // Who has led longest stays known through a new period.
-        let before = self.chats.get(&id).map(|chat| &chat.roster);
+        // Who has led longest stays known through a new period. The server's numbers count only where there
+        // is no roster, and in a first period everybody has the same.
+        let before = settled.as_ref().map(|chat| &chat.roster);
+        let is_told = before.is_none() && input.period > 1;
         let mut roster = Roster::default();
         for one in &input.roster {
-            let mut person = self.person(before, &one.account.0, one.role)?;
-            person.since = one.since.unwrap_or(person.since);
+            let account = &one.account.0;
+            let mut person = self.person(before, account, one.role)?;
+            if let Some(since) = one.since.filter(|_| is_told) {
+                person.since = since;
+            }
             if roster.0.insert(one.account.0, person).is_some() {
                 return Err(Error::Malformed);
             }
@@ -1165,19 +1283,19 @@ impl Core {
             return Err(Error::BindingMismatch);
         }
         let binding = unbound.with(&self.crypto, &roster)?;
-        let (added, unusable) = self.read_packages(&input.packages, input.now)?;
-        if input.kind != Kind::Group && !unusable.is_empty() {
-            return Err(self.why_unusable(&input.packages, input.now));
+        if input.kind == Kind::Group {
+            // The people and roles of an own start are the server's word as well.
+            self.check_new_period(&binding, &roster, &own.account, None)?;
         }
-        let is_reached = added.iter().any(|(_, name)| name.account != own.account);
-        if input.kind == Kind::Dm && !is_reached {
-            return Err(Error::Held);
-        }
-        if added.len() >= GROUP_DEVICES {
-            return Err(Error::TooManyDevices);
-        }
+        let packages = self.read_packages(&input.packages, input.now)?;
 
+        // The chat as it was stays beside the new one until the server has taken that.
         let provider = OpenMlsRustCrypto::default();
+        let saved = self.saved_of(&id);
+        if let Some(settled) = &settled {
+            saved.restore(&provider)?;
+            only(&provider, |name| settled.records.contains(name))?;
+        }
         let keys = self.device.keys.pair()?;
         let signer = keys.signer(provider.crypto());
         let config = MlsGroupCreateConfig::builder()
@@ -1199,6 +1317,18 @@ impl Core {
             self.credential(),
         )
         .map_err(failed)?;
+        let (added, unusable) = Self::without_shared_keys(&group, &[], packages)?;
+        if input.kind != Kind::Group && !unusable.is_empty() {
+            return Err(self.why_unusable(&input.packages, input.now));
+        }
+        let is_reached = added.iter().any(|(_, name)| name.account != own.account);
+        if input.kind == Kind::Dm && !is_reached {
+            return Err(Error::Held);
+        }
+        if added.len() >= GROUP_DEVICES {
+            return Err(Error::TooManyDevices);
+        }
+
         let mut invitation = None;
         if !added.is_empty() {
             let bundle = group
@@ -1225,14 +1355,18 @@ impl Core {
         }
 
         let place = input.previous_place.unwrap_or(0) + 1;
-        let old = self.chats.get(&id).map(|chat| chat.meta.clone());
+        let old = settled.as_ref().map(|chat| chat.meta.clone());
+        let before = settled.map(|chat| Before {
+            meta: Box::new(chat.meta),
+            records: chat.records.into_iter().map(Raw).collect(),
+        });
         let meta = Meta {
             state: ChatState::Starting,
             place,
             renew_at: input.now + Self::renew_every(members.len()),
+            before,
             ..Self::meta(old, &binding, &roster)?
         };
-        let saved = self.saved_of(&id);
         let epoch = group.epoch().as_u64();
         self.chats.insert(
             id,
@@ -1249,7 +1383,7 @@ impl Core {
         );
         // Whoever is on a list and was not given has no package.
         let missing = self
-            .needed(self.chat(&id)?)?
+            .needed(self.chat(&id)?, None)?
             .map(|n| n.add)
             .unwrap_or_default();
         self.chat_mut(&id)?.meta.absent = missing;
@@ -1289,6 +1423,7 @@ impl Core {
             takes: None,
             waits_for_yes: false,
             renew_at: 0,
+            before: None,
         };
         let Some(old) = old else {
             return Ok(fresh);
@@ -1330,6 +1465,10 @@ impl Core {
         let chat = self.chat_mut(id)?;
         if chat.meta.state == ChatState::Starting {
             chat.meta.state = ChatState::Active;
+            if let Some(before) = chat.meta.before.take() {
+                let gone: BTreeSet<Vec<u8>> = before.records.into_iter().map(|n| n.0).collect();
+                only(&chat.provider, |name| !gone.contains(name))?;
+            }
         }
         self.save_chat(id)?;
         self.brief(id, now)
@@ -1343,8 +1482,9 @@ impl Core {
         within(expected.period.into(), TURN_MAX)?;
         let id = expected.chat.0;
         // The same period again only for a device that was lost in it.
-        let old = self.chats.get(&id);
-        let is_lost = |c: &Chat| matches!(c.meta.state, ChatState::Broken | ChatState::Out);
+        let old = self.chats.get(&id).map(Chat::settled).transpose()?;
+        let old = old.as_ref();
+        let is_lost = |c: &Settled| matches!(c.meta.state, ChatState::Broken | ChatState::Out);
         if old.is_some_and(|c| {
             expected.period < c.binding.period
                 || (expected.period == c.binding.period && !is_lost(c))
@@ -1407,9 +1547,14 @@ impl Core {
             chat.offered = None;
         }
         let unchecked = check_members(&self.known, &roster, &all)?;
-        self.check_new_period(&binding, &roster, &by.name.account, input.place)?;
+        // Nobody has been in a group longer than another when it begins. Whoever comes in later cannot tell.
+        let is_first = binding.kind == Kind::Group && binding.period == 1 && input.place == 1;
+        if is_first && roster.0.values().any(|person| person.since != 1) {
+            return Err(Error::ChangeRefused);
+        }
+        self.check_new_period(&binding, &roster, &by.name.account, Some(input.place))?;
         // Whoever is in the chat hears of every period. Only a device that lost its place may have missed some.
-        if self.chats.get(&id).is_some_and(|c| {
+        if old.is_some_and(|c| {
             let next = u64::from(c.binding.period) + 1;
             !is_lost(c) && u64::from(binding.period) != next
         }) {
@@ -1427,7 +1572,7 @@ impl Core {
         let group = staged.into_group(&provider).map_err(failed)?;
         self.split_packages(&provider)?;
 
-        let old = self.chats.get(&id).map(|chat| chat.meta.clone());
+        let old = old.map(|chat| chat.meta.clone());
         // Somebody new asks first. A chat that is known goes on as it was, and so do the own devices. Whoever
         // was out of a group as a person is asked anew.
         let is_by_others = binding.kind != Kind::Own && by.name.account != own.account;
@@ -1467,6 +1612,7 @@ impl Core {
         let Some(chat) = self.chats.get(&binding.chat) else {
             return Ok(false);
         };
+        let chat = chat.settled()?;
         let has_said_so = chat.meta.takes == Some(Hex(roster.people_hash(&self.crypto)?));
         if binding.kind != Kind::Group || has_said_so {
             return Ok(false);
@@ -1542,7 +1688,9 @@ impl Core {
         if input.add.len() > ADD_PER_CHANGE {
             return Err(Error::TooManyDevices);
         }
-        let (added, unusable) = self.read_packages(&input.add, input.now)?;
+        let packages = self.read_packages(&input.add, input.now)?;
+        let group = chat.group.as_ref().ok_or(Error::NotAMember)?;
+        let (added, unusable) = Self::without_shared_keys(group, &input.remove, packages)?;
         // Somebody who was to be taken in again by a bad package stays as they are.
         let is_unusable = |one: &DeviceRef| {
             let named = |bad: &Unusable| (bad.account, bad.device) == (one.account, one.device);
@@ -1706,8 +1854,32 @@ impl Core {
     }
 
     /// The server took another change first, or refused this one.
+    /// The server took another change or start first, or refused this one. After a start the chat is again
+    /// what it was, and a chat that nobody had begun is none.
     pub fn chat_dropped(&mut self, id: &Id) -> Result<()> {
         let chat = self.chat_mut(id)?;
+        if chat.meta.state == ChatState::Starting {
+            let settled = chat.settled()?;
+            let Some(before) = chat.meta.before.take() else {
+                return self.chat_forget(id);
+            };
+            only(&chat.provider, |name| settled.records.contains(name))?;
+            chat.group = None;
+            if before.meta.state != ChatState::Out {
+                let name = group_id(id, settled.binding.period);
+                let group = MlsGroup::load(chat.provider.storage(), &name).map_err(failed)?;
+                chat.group = Some(group.ok_or(Error::Internal)?);
+            }
+            (chat.binding, chat.roster) = (settled.binding, settled.roster);
+            chat.meta = Meta {
+                // What was learned meanwhile stays, and no number is used twice.
+                sent: chat.meta.sent,
+                absent: std::mem::take(&mut chat.meta.absent),
+                stopped: std::mem::take(&mut chat.meta.stopped),
+                ..*before.meta
+            };
+            return self.save_chat(id);
+        }
         if chat.meta.pending.take().is_some() {
             let group = chat.group.as_mut().ok_or(Error::NotAMember)?;
             group
@@ -1767,9 +1939,9 @@ impl Core {
         let chat = self.chats.get_mut(&id).ok_or(Error::ChatNotOpen)?;
         let is_there = matches!(chat.meta.state, ChatState::Active | ChatState::Starting);
         // After the own `leave` nobody would be shown it. The word itself may be said again.
-        let has_left = chat.meta.leaving.contains(&Uid(own_account));
+        let wants_to_leave = chat.meta.leaving.contains(&Uid(own_account));
         let can_send =
-            is_there && !chat.meta.waits_for_yes && (!has_left || meaning == Meaning::Leave);
+            is_there && !chat.meta.waits_for_yes && (!wants_to_leave || meaning == Meaning::Leave);
         let is_held = brief
             .waits_for
             .iter()
@@ -2119,7 +2291,7 @@ impl Core {
         };
         // It has arrived, and does not count. What they wrote before that word does.
         if chat.meta.leaving.contains(&from.account) {
-            return Err(Error::HasLeft);
+            return Err(Error::WantsToLeave);
         }
         if let Some(state) = text.log {
             self.hear_state(NamedState {
@@ -2346,10 +2518,19 @@ impl Core {
     /// Asked at every join of a chat that is known here, also when a lost device comes into the same period
     /// again. Whoever knows the roster of the period before holds the new one against it: a new period gives
     /// nobody a role, but for the changes that are due. The server's word is not enough for that.
-    fn check_new_period(&mut self, new: &Binding, roster: &Roster, by: &Id, at: u64) -> Result<()> {
-        let Some(chat) = self.chats.get_mut(&new.chat) else {
+    /// The same for an own start, which has no place yet: who is in the group and as what is the server's
+    /// word there as well.
+    fn check_new_period(
+        &mut self,
+        new: &Binding,
+        roster: &Roster,
+        by: &Id,
+        at: Option<u64>,
+    ) -> Result<()> {
+        let Some(here) = self.chats.get_mut(&new.chat) else {
             return Ok(());
         };
+        let chat = here.settled()?;
         let meta = &chat.meta;
         // The lists a chat goes by never go back. Not measured by the newest list there is: a start that
         // was true when it was made is often read after its author's list has moved on.
@@ -2363,7 +2544,7 @@ impl Core {
             ranks.is_some_and(|(before, after)| self.known.is_older(account, after, before))
         });
         if goes_back {
-            chat.refused = Some(at);
+            here.refused = at.or(here.refused);
             return Err(Error::ChangeRefused);
         }
         if new.kind != Kind::Group {
@@ -2390,13 +2571,15 @@ impl Core {
             closed: &meta.closed(),
             stopped: &stopped,
         };
+        let left: BTreeSet<Id> = leaving.iter().chain(gone.closed).copied().collect();
+        let is_quiet = at.is_some() || chat.roster.gives_nothing(roster, &left);
         let checked = match check_people(new.kind, &chat.roster, roster, by, &gone) {
-            Ok(()) if chat.roster.numbers_follow(roster) => return Ok(()),
+            Ok(()) if is_quiet && chat.roster.numbers_follow(roster) => return Ok(()),
             Err(Error::ListOlder) => Error::ListOlder,
             Ok(()) | Err(_) => Error::RosterDiffers,
         };
-        chat.refused = Some(at);
-        chat.offered = Some(Offered {
+        here.refused = at.or(here.refused);
+        here.offered = Some(Offered {
             period: new.period,
             by: Uid(*by),
             hash,
@@ -2409,6 +2592,8 @@ impl Core {
                     since: Some(person.since),
                 })
                 .collect(),
+            leads_as_offered: roster.leader(&BTreeSet::new()).map(Uid),
+            leads_by_keys: chat.roster.leader(&left).map(Uid),
             changes: roster_views(&chat.roster, roster),
             is_behind: meta.is_behind,
         });
@@ -2440,7 +2625,8 @@ impl Core {
         self.must_be_active()?;
         let chat = self.chat_mut(id)?;
         if takes.is_some() {
-            if !matches!(chat.meta.state, ChatState::Broken | ChatState::Out) {
+            let is_shown = chat.offered.as_ref().map(|offered| offered.hash) == takes;
+            if !(is_shown || matches!(chat.meta.state, ChatState::Broken | ChatState::Out)) {
                 return Err(Error::Held);
             }
             chat.meta.takes = takes;
@@ -2490,6 +2676,13 @@ fn unread<E>(error: &ProcessMessageError<E>) -> Error {
         )) => Error::Repeated,
         _ => Error::SignatureInvalid,
     }
+}
+
+/// Leaves only these records of the library in the store.
+fn only(provider: &OpenMlsRustCrypto, stays: impl Fn(&Vec<u8>) -> bool) -> Result<()> {
+    let mut values = provider.storage().values.write().map_err(failed)?;
+    values.retain(|name, _| stays(name));
+    Ok(())
 }
 
 #[cfg(test)]

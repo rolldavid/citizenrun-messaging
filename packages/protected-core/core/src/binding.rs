@@ -177,6 +177,26 @@ impl Roster {
         same.map_or(next, |old| old.since)
     }
 
+    /// Who leads: the owner who is not gone, else the one who follows.
+    pub fn leader(&self, gone: &BTreeSet<Id>) -> Option<Id> {
+        let owners = self.0.iter();
+        let owners = owners.filter(|(one, p)| p.role == Role::Owner && !gone.contains(*one));
+        let first = owners.min_by_key(|(one, person)| (person.since, **one));
+        first.map(|(one, _)| *one).or_else(|| self.heir(gone))
+    }
+
+    /// Whether everybody in `after` was here, and in no higher role than they have here or are due: what a
+    /// device takes into its own start on the word of the server alone. For more it asks its person.
+    pub fn gives_nothing(&self, after: &Self, gone: &BTreeSet<Id>) -> bool {
+        let heir = self.heir(gone);
+        after.0.iter().all(|(account, person)| {
+            let before = self.0.get(account).map(|old| old.role);
+            let joins = before == Some(Role::Invited) && person.role == Role::Member;
+            let follows = person.role == Role::Owner && heir == Some(*account);
+            before == Some(person.role) || joins || follows
+        })
+    }
+
     /// The number a change gives to everybody whose role it changes.
     pub fn next_since(&self) -> u32 {
         let last = self.0.values().map(|p| p.since).max();

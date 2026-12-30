@@ -260,8 +260,8 @@ export const PROTECTED_ERRORS = [
   'change_refused',
   // A period of a group with people or roles that do not follow from those known here.
   'roster_differs',
-  /** A text of somebody who had said before it that they leave the group. Nothing is shown in its place. */
-  'has_left',
+  /** A text of somebody who had said before it that they want to leave the group. Nothing is shown for it. */
+  'wants_to_leave',
   /** The binding does not fit the chat, its people or its lists. */
   'binding_mismatch',
   /** The header inside a text does not fit where it was found. */
@@ -566,8 +566,8 @@ export type StartInput = {
   /** 1 for the first group of a chat, one more for each new start. Places and send numbers go on. */
   period: number;
   /**
-   * The core fills in identities and list numbers. `since` as the server keeps it: a device that missed
-   * changes would go by old numbers, and all others would refuse the start.
+   * The core fills in identities and list numbers. `since` as the server keeps it counts only where this
+   * device has no roster of the group itself, and never in a first period, where everybody has 1.
    */
   roster: readonly { account: Uuid; role: Role; since?: number | null }[];
   /** Listed devices that are missing here count as `absent`. */
@@ -652,6 +652,11 @@ export type ChatStatus = ChatBrief & {
    */
   waitsForLead: readonly Uuid[];
   /**
+   * People who said `leave`. They want to leave and have not left: they are in the group until a change has
+   * taken them out, and that comes after they left the room.
+   */
+  wantToLeave: readonly Uuid[];
+  /**
    * In a group: people whose list is not known here yet. A text of theirs is opened once their list is
    * here, and never shown before. No own text goes out before either (`held`, `lists_missing`): whoever
    * invited could have put a device of their own under that name.
@@ -673,6 +678,12 @@ export type OfferedPeriod = {
   by: Uuid;
   hash: Hash;
   roster: readonly { account: Uuid; role: Role; since: number }[];
+  /**
+   * Who leads by this period, and who by the roster of this device: its owner, or whoever follows one who
+   * wants to leave. They may be two people. In an own start the first is whom the room names.
+   */
+  leadsAsOffered: Uuid | null;
+  leadsByKeys: Uuid | null;
   /** Against what this device knows. `role` null: somebody who is not in it any more. */
   changes: readonly { account: Uuid; role: Role | null }[];
   isBehind: boolean;
@@ -1106,9 +1117,18 @@ export interface ProtectedCore {
     /** The records of one chat, `chat/<chat>/…`. */
     load(chat: Uuid, records: readonly StateRecord[], now: UnixSeconds): Promise<ChatBrief>;
     unload(chat: Uuid): Promise<void>;
-    status(chat: Uuid, now: UnixSeconds): Promise<ChatStatus>;
+    /**
+     * `room`: everybody the room still names, given before a change is made. Whoever wants to leave and is
+     * still among them is then not in `needed`: the server would refuse the whole change.
+     */
+    status(chat: Uuid, now: UnixSeconds, room?: readonly Uuid[] | null): Promise<ChatStatus>;
+    /**
+     * People and roles of a group this device knows are held against its own roster, as `join` does it, for
+     * they are the server's word. `roster_differs` and `list_older` mean the same as there; a yes with
+     * `askAgain` lets the same start through.
+     */
     start(input: StartInput): Promise<Started>;
-    /** The server took the start. */
+    /** The server took the start. Until then the chat is what it was, whatever comes. */
     started(chat: Uuid, now: UnixSeconds): Promise<Joined>;
     /**
      * `roster_differs`: `status` says in `offered` how. `list_older`: a list is missing. Said again after
@@ -1135,7 +1155,10 @@ export interface ProtectedCore {
       /** All stopped accounts among them. Without it they stay as they were. */
       stopped?: readonly StoppedAccount[],
     ): Promise<Joined>;
-    /** The server took another change first, or refused this one. */
+    /**
+     * The server took another change or start first, or refused this one. After a start the chat is again
+     * what it was before; one that nobody had begun is gone.
+     */
     dropped(chat: Uuid): Promise<Moved>;
     /**
      * The server said no to this text. Its running number is void: it is never used again, and the next
@@ -1158,8 +1181,9 @@ export interface ProtectedCore {
     /**
      * A package with which any device of the chat takes this one in again: `POST …/rejoin`. `asItIs`, the
      * `hash` of what was `offered`, only after the person was shown that and said so: these people and
-     * roles are taken, and no others. The invitation that was refused can be tried once more then. `held`
-     * unless the chat is `broken` or `out`.
+     * roles are taken, and no others. The invitation or the own start that was refused can be tried once
+     * more then. In a chat that is neither `broken` nor `out` it takes the hash that is `offered` now, and
+     * is `held` with any other; the package is not needed there.
      */
     askAgain(
       chat: Uuid,

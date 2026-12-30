@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type {
   ChangeInput,
+  StartInput,
   DevicePackage,
   Envelope,
   Invitation,
@@ -310,6 +311,30 @@ it('names the one who follows an owner as the core and the server do', () => {
       const isNamed = change.some((one) => one.account === account);
       expect(same !== undefined || isNamed, title).toBe(true);
     }
+  }
+});
+
+it('counts the numbers of a whole history as the real core and a server do', () => {
+  type Placed = { account: Uuid; role: Role; since: number };
+  type History = {
+    title: string;
+    steps: { people: Placed[] }[];
+    gone: Uuid[];
+    heir: Uuid | null;
+  };
+  const at = new URL('../../../../protected-core/check/histories.json', import.meta.url);
+  const { histories } = JSON.parse(readFileSync(at, 'utf8')) as { histories: History[] };
+  for (const { title, steps, gone, heir } of histories) {
+    let before: Placed[] = [];
+    for (const { people } of steps) {
+      const next = nextSince(before);
+      for (const { account, role, since } of people) {
+        const same = before.find((one) => one.account === account && one.role === role);
+        expect(same?.since ?? next, title).toBe(since);
+      }
+      before = people;
+    }
+    expect(heirIn(before, gone), title).toBe(heir);
   }
 });
 
@@ -743,6 +768,7 @@ describe('the core of tests', () => {
         previousPlace: period - 1,
         now: NOW,
       });
+      await by.core.chats.started(CHAT, NOW);
       return {
         ...cutFor(prepared.invitation, ben),
         place: period,
@@ -810,10 +836,13 @@ describe('the core of tests', () => {
       by: ANN,
       changes: [{ account: BEN, role: 'admin' }],
       isBehind: false,
+      leadsAsOffered: ANN,
+      leadsByKeys: ANN,
     });
     const hash = offered?.hash ?? '';
-    await expect(ben.core.chats.askAgain(group, NOW, hash)).rejects.toMatchObject({ code: 'held' });
-    ben.keep((await ben.core.chats.skip(group, 3, true, NOW)).writes);
+    // The group itself was never broken. The yes counts all the same, for what is shown and nothing else.
+    const wrong = ben.core.chats.askAgain(group, NOW, hash.split('').toReversed().join(''));
+    await expect(wrong).rejects.toMatchObject({ code: 'held' });
     ben.keep((await ben.core.chats.askAgain(group, NOW, hash)).writes);
     // Another one comes instead: the yes was not for that.
     const other = await begin(['member', 'owner', 'member'], 3);
@@ -821,6 +850,85 @@ describe('the core of tests', () => {
     const { status } = await taken();
     expect(status.period).toBe(2);
     expect((await ben.core.chats.status(group, NOW)).offered).toBeNull();
+  });
+
+  it('holds an own start against the roster it knows, and forgets one the server refused', async () => {
+    const { ann, ben, cat, group } = await three();
+    ann.keep((await ann.core.chats.started(group, NOW)).writes);
+    await ben.learn(CAT);
+    const start = (one: Device, roster: StartInput['roster'], period = 2) =>
+      one.core.chats.start({
+        chat: group,
+        kind: 'group',
+        period,
+        roster,
+        packages: [],
+        previousPlace: period - 1,
+        isAccepted: true,
+        now: NOW,
+      });
+    // The server says that Ben is the owner and Ann is gone.
+    const taken = start(ben, [
+      { account: BEN, role: 'owner', since: 2 },
+      { account: CAT, role: 'member', since: 1 },
+    ]);
+    await expect(taken).rejects.toMatchObject({ code: 'list_older' });
+    const bens = await ben.core.chats.status(group, NOW);
+    expect(bens.offered).toMatchObject({ by: BEN, leadsAsOffered: BEN, leadsByKeys: ANN });
+    expect(bens).toMatchObject({ state: 'active', period: 1 });
+    // An owner may give a role, and her device gives none by itself. Wrong numbers are not read at all.
+    await ann.learn(CAT);
+    const roster = (cats: Role) => [
+      { account: ANN, role: 'owner' as const, since: 7 },
+      { account: BEN, role: 'member' as const, since: 9 },
+      { account: CAT, role: cats, since: 3 },
+    ];
+    await expect(start(ann, roster('admin'))).rejects.toMatchObject({ code: 'roster_differs' });
+    const { offered } = await ann.core.chats.status(group, NOW);
+    expect(offered?.changes).toEqual([{ account: CAT, role: 'admin' }]);
+    await start(ann, roster('member'));
+    const begun = await ann.core.chats.status(group, NOW);
+    expect(begun.state).toBe('starting');
+    expect(begun.binding.roster.map(({ since }) => since)).toEqual([1, 1, 1]);
+    ann.keep((await ann.core.chats.dropped(group)).writes);
+    expect(await ann.core.chats.status(group, NOW)).toMatchObject({ state: 'active', period: 1 });
+    await ann.send(group, say('as before'));
+    expect(bodies(await ben.read(group))).toEqual(['as before']);
+    // What nobody had begun is gone with its first start.
+    const other = newId();
+    await cat.core.chats.start({
+      chat: other,
+      kind: 'group',
+      period: 1,
+      roster: [{ account: CAT, role: 'owner', since: 4_294_967_295 }],
+      packages: [],
+      previousPlace: null,
+      now: NOW,
+    });
+    const [first] = (await cat.core.chats.status(other, NOW)).binding.roster;
+    expect(first?.since).toBe(1);
+    await cat.core.chats.dropped(other);
+    await expect(cat.core.chats.status(other, NOW)).rejects.toMatchObject({
+      code: 'chat_not_open',
+    });
+  });
+
+  it('leaves whoever only wants to leave and is in the room out of what is due', async () => {
+    const { ann, ben, group } = await three();
+    ann.keep((await ann.core.chats.started(group, NOW)).writes);
+    await ben.learn(CAT);
+    await ann.send(group, { t: 'leave' });
+    await ben.read(group);
+    const status = (room?: Uuid[]) => ben.core.chats.status(group, NOW, room);
+    expect(await status([ANN, BEN, CAT])).toMatchObject({ needed: null, wantToLeave: [ANN] });
+    expect((await status([BEN, CAT])).needed).toMatchObject({
+      remove: [{ account: ANN }],
+      roster: [
+        { account: BEN, role: 'owner' },
+        { account: ANN, role: null },
+      ],
+    });
+    expect((await status()).needed).toEqual((await status([BEN, CAT])).needed);
   });
 
   it('nobody is in a group before their own yes, and no word of others is one', async () => {
@@ -965,7 +1073,7 @@ describe('the core of tests', () => {
     expect(bodies(items)).toEqual(['leave']);
     expect(items.at(-1)).toMatchObject({
       type: 'unreadable',
-      error: 'has_left',
+      error: 'wants_to_leave',
       from: phone,
     });
     await cat.read(group);

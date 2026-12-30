@@ -26,8 +26,8 @@ errors! {
     ChangeRefused = "change_refused",
     // A period of a group with people or roles that do not follow from those known here.
     RosterDiffers = "roster_differs",
-    // A text of somebody who had said before it that they leave the group.
-    HasLeft = "has_left",
+    // A text of somebody who had said before it that they want to leave the group.
+    WantsToLeave = "wants_to_leave",
     BindingMismatch = "binding_mismatch",
     TextMismatch = "text_mismatch",
     Repeated = "repeated",

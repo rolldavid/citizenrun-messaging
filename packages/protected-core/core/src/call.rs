@@ -1,6 +1,8 @@
 //! One door for WebAssembly and for phones: the name of a call and its input as JSON, and its answer as
 //! JSON. The names and shapes are those of `ProtectedCore` in the messaging package.
 
+use std::collections::BTreeSet;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -28,6 +30,12 @@ struct Now {
 #[derive(Deserialize)]
 struct OfChat {
     chat: Uid,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct StatusOf {
+    chat: Uid,
+    room: Option<BTreeSet<Uid>>,
     now: u64,
 }
 #[derive(Deserialize)]
@@ -268,8 +276,9 @@ impl Core {
                 Ok(Value::Object(Map::new()))
             }
             "chats.status" => {
-                let of: OfChat = read(input)?;
-                Ok(json!({ "value": answer(self.chat_status(&of.chat.0, of.now)?)? }))
+                let of: StatusOf = read(input)?;
+                let status = self.chat_status(&of.chat.0, of.room.as_ref(), of.now)?;
+                Ok(json!({ "value": answer(status)? }))
             }
             "chats.start" => {
                 let (prepared, status) = self.chat_start(read::<StartInput>(input)?)?;
