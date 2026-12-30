@@ -47,8 +47,6 @@ export const PROTECTED_LIMITS = {
   /** The largest file before it is encrypted. The application may allow less for a kind. */
   fileBytes: 250 * MB,
   archivePieceBytes: 1 * MB,
-  /** The newest texts received that go with a report on a person or a group. */
-  reportMessages: 5,
 } as const;
 
 /** The most bytes of each thing that travels. Whatever is larger is refused before it is read. */
@@ -259,7 +257,8 @@ export class ProtectedError extends Error {
 
 /**
  * A sealed record of the core. Its value is encrypted under a key that only the core reaches; the key
- * names what it belongs to: `device`, `contact/<account>`, `chat/<chat>/<part>`, `recovery`.
+ * names what it belongs to: `device`, `contact/<account>`, `package/<part>`, `recovery` and
+ * `chat/<chat>/<part>`. The core's own names are given back as they are.
  */
 export type StateRecord = { key: string; value: Uint8Array };
 /** `null` takes the record away. */
@@ -391,6 +390,8 @@ export type RosterMember = {
    * and roles are changed by an owner or an admin alone.
    */
   identity: Hash | null;
+  /** The number of that person's list the group goes by. Every device judges a change by it. */
+  listNumber: number | null;
 };
 
 /** What the group itself carries about the chat. Every device checks it before it joins. */
@@ -419,6 +420,8 @@ export type PreparedChange = {
   change: Uint8Array;
   /** For the devices that come in: one welcome and one tree for all of them. */
   invitation: { welcome: Uint8Array; tree: Uint8Array; devices: readonly DeviceRef[] } | null;
+  /** One higher with each text or change of this device in this chat. */
+  sendNumber: number;
   lists: ListsMark;
 };
 export type Prepared = Moved & { prepared: PreparedChange };
@@ -436,7 +439,8 @@ export type StartInput = {
   kind: ChatKind;
   /** 1 for the first group of a chat, one more for each new start. */
   period: number;
-  roster: readonly RosterMember[];
+  /** The core fills in identities and list numbers. */
+  roster: readonly { account: Uuid; role: Role }[];
   packages: readonly DevicePackage[];
   previousPlace: number | null;
   now: UnixSeconds;
@@ -475,6 +479,8 @@ export type ChatStatus = {
   devices: readonly (DeviceRef & { deviceClass: DeviceClass })[];
   waitsFor: readonly { reason: HeldReason; account: Uuid | null }[];
   needed: NeededChange | null;
+  /** In a group: people without a fresh confirmation. They hold nobody back. */
+  unconfirmed: readonly Uuid[];
   renewAt: UnixSeconds;
   hasWebDevice: boolean;
 };
@@ -496,6 +502,9 @@ export type SealedText = Moved & {
   envelope: Uint8Array;
   /** One higher with each envelope of this device; the server refuses a step back. */
   sendNumber: number;
+  /** Kept with the text by this device alone; the server gets `removeHash`. */
+  removeToken: Uint8Array;
+  removeHash: Hash;
   lists: ListsMark;
 };
 
@@ -579,6 +588,8 @@ export type ProtectedContent =
   /** Closes a summary: a new device is `active` only after it. */
   | { t: 'own_summary'; contacts: number; chats: number }
   | { t: 'own_device_name'; device: Uuid; name: string }
+  /** What this person has read, sent together after a pause. */
+  | { t: 'own_read'; chats: readonly { chat: Uuid; place: number }[] }
   | { t: 'own_draft'; chat: Uuid; body: string | null; time: UnixSeconds }
   /** History for a new device: a file of `HistoryLine`s, one JSON object a line. */
   | { t: 'own_history'; request: Uuid; part: number; parts: number }
@@ -726,7 +737,7 @@ export type OpenInput = {
    * after the tab or the app is closed the records are waste.
    */
   keep: 'trusted' | 'session';
-  /** `device`, `recovery` and every `contact/` record. Chats are opened one by one. */
+  /** Every record of the core but those of the chats, which are opened one by one. */
   records: readonly StateRecord[];
   log: LogKeys | null;
 };
@@ -864,11 +875,29 @@ export interface ProtectedCore {
     newest(): Promise<LogState | null>;
   };
 
+  /**
+   * Seals what the client itself keeps, texts above all, with the key of the records. A name starts
+   * with `app/`; the core's own records are not opened here. The names stay readable: nothing of a
+   * text belongs in one.
+   */
+  sealRecord(records: readonly StateRecord[]): Promise<readonly StateRecord[]>;
+  openRecord(records: readonly StateRecord[]): Promise<readonly StateRecord[]>;
+
   /** Signs what a device does at the server beside sending texts. */
   signAct(act: DeviceAct): Promise<{ signature: Uint8Array }>;
 }
 
 export type OpenCore = (input: OpenInput) => Promise<ProtectedCore>;
+
+/** What the module of the phones offers beside `open`. */
+export type PhoneCore = {
+  open: OpenCore;
+  /**
+   * The folder for the client's store. The module makes it, keeps it out of every backup and sets the
+   * system's file protection on it: open after the first unlock.
+   */
+  storeDirectory(): Promise<string>;
+};
 
 // ---------------------------------------------------------------------------------------------------
 // The server
@@ -885,16 +914,16 @@ export const DEVICE_ACTS = [
 export type DeviceActName = (typeof DEVICE_ACTS)[number];
 export type DeviceAct = {
   act: DeviceActName;
-  /** The chat, or null for the account. */
+  /** The chat, or null for the account and for `fetched`, which names many. */
   chat: Uuid | null;
   /** From `GET /chat-devices/challenge`. */
   challenge: Base64Url;
   /** One higher with each act under one challenge. */
   count: number;
-  /** SHA-384 of `body` of the signed request, in UTF-8. */
-  bodyHash: Hash;
+  /** `body` of the signed request, letter for letter. The core hashes it. */
+  body: string;
 };
-/** What a signed route is sent: `body` is the JSON of the request as text, and `bodyHash` is over it. */
+/** What a signed route is sent: `body` is the JSON of the request as text, and SHA-384 of its UTF-8 is what is signed. */
 export type SignedRequest = {
   act: { device: Uuid; challenge: Base64Url; count: number; signature: Base64Url };
   body: string;
@@ -996,7 +1025,10 @@ export type ProtectedTables = {
     ended_place: number;
     created_at: Date;
   };
-  /** Key: queue, place. Unique: queue and message; queue, device and send number. */
+  /**
+   * Key: queue, place. Unique: queue and message. Who sent it is checked while it is taken and is not
+   * kept: neither here, nor beside its files, nor in a log.
+   */
   chat_envelopes: {
     queue_id: Uuid;
     place: number;
@@ -1004,9 +1036,11 @@ export type ProtectedTables = {
     epoch: number;
     kind: EnvelopeKind;
     message_id: Uuid | null;
-    device_id: Uuid;
-    send_number: number;
-    bytes: Uint8Array;
+    /** SHA-384 of the token its author's device keeps to take it away. Null for a change. */
+    remove_hash: Uint8Array | null;
+    /** Null once it was removed or hidden; the place stays. */
+    bytes: Uint8Array | null;
+    hidden: boolean;
     created_at: Date;
   };
   /** One for each change that brings devices in; who has not taken it stands in the second table. */
@@ -1017,6 +1051,7 @@ export type ProtectedTables = {
     device_id: Uuid;
     status: 'active' | 'out';
     fetched_place: number;
+    /** The last one taken. A lower or equal one is refused with `state_old`. */
     send_number: number;
   };
   /** Encrypted objects. The store of objects holds the bytes; nothing says what they are. */
@@ -1024,7 +1059,8 @@ export type ProtectedTables = {
     id: Uuid;
     queue_id: Uuid | null;
     message_id: Uuid | null;
-    account_id: Uuid;
+    /** Who uploads. Null as soon as a text names the file. */
+    account_id: Uuid | null;
     object_key: string;
     sealed_bytes: number;
     state: 'uploading' | 'ready' | 'gone';
@@ -1041,15 +1077,14 @@ export type ProtectedTables = {
   };
   chat_archive_pieces: { account_id: Uuid; number: number; object_key: string; bytes: number };
   chat_challenges: { session_id: Uuid; challenge: Uint8Array; count: number; expires_at: Date };
-  /** What a person chose to show. Restricted like every copy for a report. */
-  chat_report_copies: {
-    report_id: Uuid;
-    position: number;
-    message_id: Uuid | null;
-    author_id: Uuid | null;
-    sent_at: Date;
-    body: string | null;
-    object_keys: string[];
+  /** A report holds nothing of a chat but its name. */
+  chat_reports: {
+    /** Random, made by the app: the same report sent twice is one. */
+    id: Uuid;
+    /** Null when the group itself is reported. */
+    account_id: Uuid | null;
+    queue_id: Uuid;
+    created_at: Date;
   };
 };
 
@@ -1090,6 +1125,7 @@ export type TextBody = {
   envelope: Base64Url;
   sendNumber: number;
   numbers: ListsMark['numbers'];
+  removeHash: Hash;
   files: readonly Uuid[];
 };
 export type EnvelopeAnswer = {
@@ -1196,23 +1232,39 @@ export type ProtectedRoutes = {
     query: { cursor?: string };
     answer: { queues: readonly QueueAnswer[]; nextCursor: string | null };
   };
-  'GET /chat-queues/{id}/envelopes': {
-    query: { after: number };
+  /**
+   * Many chats at once, about 1 MB an answer. With `more` the client asks again from where it is.
+   * A chat this device is not in is left out.
+   */
+  'POST /chat-queues/envelopes': {
+    body: { queues: readonly { chat: Uuid; after: number }[] };
     answer: {
-      envelopes: readonly EnvelopeAnswer[];
-      head: number;
-      ended: number;
-      lostChange: boolean;
+      queues: readonly {
+        chat: Uuid;
+        envelopes: readonly EnvelopeAnswer[];
+        head: number;
+        ended: number;
+        lostChange: boolean;
+      }[];
+      more: boolean;
     };
   };
   'POST /chat-queues/{id}/texts': { body: TextBody; answer: { place: number; createdAt: string } };
+  /** Clears the bytes for whoever has not fetched them. `token` is the author's device's alone. */
+  'POST /chat-queues/{id}/removals': {
+    body: { message: Uuid; token: Base64Url };
+    answer: null;
+  };
   'POST /chat-queues/{id}/changes': { body: ChangeBody; answer: { place: number } };
   'GET /chat-queues/{id}/invitation': {
     query: { place: number };
     answer: { welcome: Base64Url; tree: Base64Url; place: number };
   };
   'POST /chat-queues/{id}/invitation/taken': { body: { place: number }; answer: null };
-  'POST /chat-queues/{id}/fetched': { body: { place: number }; answer: null };
+  'POST /chat-queues/fetched': {
+    body: { queues: readonly { chat: Uuid; place: number }[] };
+    answer: null;
+  };
   'POST /chat-queues/{id}/periods': {
     body: { previousPlace: number; start: ChangeBody };
     answer: QueueAnswer;
@@ -1250,24 +1302,9 @@ export type ProtectedRoutes = {
     answer: { pieces: readonly { number: number; url: string }[] };
   };
   'POST /chat-archive/remove': { body: null; answer: null };
-  /** The words as the person who reports has them. The server cannot check them and says so. */
+  /** Never a text, a file or a part of one: nobody but the people in a chat ever sees any. */
   'POST /protected-reports': {
-    body: {
-      /** One message that was chosen, or the newest ones received, `reportMessages` at most. */
-      about: 'message' | 'person' | 'group';
-      chat: Uuid;
-      person: Uuid | null;
-      reason: string;
-      note: string | null;
-      messages: readonly {
-        message: Uuid;
-        author: Uuid;
-        time: UnixSeconds;
-        body: string | null;
-        /** Uploads made for this report, readable. */
-        uploads: readonly Uuid[];
-      }[];
-    };
+    body: { id: Uuid; chat: Uuid; person: Uuid | null };
     answer: { received: true };
   };
   'GET /chat-log/state': {
@@ -1285,7 +1322,7 @@ export const SIGNED_ROUTES = {
   'POST /chat-devices/packages': 'packages',
   'POST /chat-queues/{id}/changes': 'change',
   'POST /chat-queues/{id}/periods': 'period',
-  'POST /chat-queues/{id}/fetched': 'fetched',
+  'POST /chat-queues/fetched': 'fetched',
   'POST /chat-queues/{id}/invitation/taken': 'invitation_taken',
   'POST /chat-archive': 'archive_write',
   'POST /chat-archive/pieces': 'archive_write',

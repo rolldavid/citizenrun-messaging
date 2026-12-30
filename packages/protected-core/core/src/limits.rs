@@ -1,0 +1,50 @@
+//! The values of `PROTECTED_LIMITS` and `PROTECTED_BYTES_MAX` that the core itself goes by. A test
+//! of the package compares them with the interface.
+
+pub const CONTRACT_VERSION: u16 = 1;
+pub const DEVICES_PER_ACCOUNT: usize = 5;
+pub const GROUP_PEOPLE: usize = 32;
+pub const GROUP_DEVICES: usize = 160;
+pub const ADD_PER_CHANGE: usize = 40;
+pub const CONFIRMATION_LASTS: u64 = 35 * DAY;
+pub const RENEW_AFTER: u64 = 14 * DAY;
+pub const NEW_DEVICE_NOTICE: u64 = 7 * DAY;
+pub const LINK_SECONDS: u64 = 600;
+pub const PACKAGE_LASTS: u64 = 84 * DAY;
+pub const PACKAGES_AT_ONCE: usize = 100;
+pub const LOG_STATE_FRESH: u64 = 3 * DAY;
+pub const ARCHIVE_STALE: u64 = 14 * DAY;
+pub const FILES_PER_TEXT: usize = 20;
+pub const FILE_PIECE: usize = 64 * KB;
+pub const FILE_BYTES: u64 = 250 * 1024 * 1024;
+pub const DAY: u64 = 86_400;
+/// How far ahead the clock of another device may be.
+pub const CLOCK_AHEAD: u64 = DAY;
+
+const KB: usize = 1024;
+pub mod max {
+    use super::KB;
+    pub const LIST_ENTRY: usize = 16 * KB;
+    pub const CONFIRMATION: usize = 6 * KB;
+    pub const PACKAGE: usize = 20 * KB;
+    pub const TEXT: usize = 32 * KB;
+    pub const CHANGE: usize = 1024 * KB;
+    pub const WELCOME: usize = 512 * KB;
+    pub const TREE: usize = 3 * 1024 * KB;
+    pub const LINK_CODE: usize = 256;
+    pub const LINK_OFFER: usize = 32 * KB;
+    pub const LINK_ANSWER: usize = 16 * KB;
+    pub const COMPARE_CODE: usize = 256;
+    pub const LOG_PROOF: usize = 256 * KB;
+    pub const ARCHIVE_HEAD: usize = 8 * KB;
+    pub const ARCHIVE_INDEX: usize = KB;
+    pub const ARCHIVE_PIECE: usize = 1024 * KB;
+    pub const BODY: usize = 16 * KB;
+}
+
+/// Text is padded to a multiple of this, so that its length says less.
+pub const PADDING: usize = 256;
+/// Log states a device remembers, and those of others it has not checked yet.
+pub const LOG_STATES: usize = 200;
+/// Message ids a chat remembers, to know a repeated one.
+pub const SEEN: usize = 2_000;
