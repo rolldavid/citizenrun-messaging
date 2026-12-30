@@ -9,7 +9,8 @@ import { checksOfTests } from './testing/checks.ts';
 import { Desk } from './testing/desk.ts';
 import { protectedDatabase } from './testing/world.ts';
 
-// The client's engine against the rules of the server, on a database: two people, text only.
+// The client's engine against the rules of the server, on a database: two people and their devices, text
+// only.
 
 const db = protectedDatabase();
 let worlds = 0;
@@ -523,4 +524,126 @@ describe('how far somebody has read, and "Delete conversation"', () => {
     await ann.engine.sync();
     expect(await listOf(ann)).toMatchObject([{ chat, state: 'active', otherReadPlace: null }]);
   });
+});
+
+describe('a second device of the same person', () => {
+  const stateOf = (who: Device) => chatsOf(who.engine).device(null);
+  const devicesOf = async (who: Device) =>
+    (await chatsOf(who.engine).devices(null)).map(({ device }) => device);
+  /** The code of one is read by the other. */
+  async function scan(old: Device, fresh: Device): Promise<void> {
+    const { text } = await chatsOf(fresh.engine).showCode(null);
+    const { request } = await chatsOf(old.engine).readCode({ text });
+    await chatsOf(old.engine).connect({ request });
+  }
+  async function linked() {
+    const all = await pair();
+    const web = await all.world.device('ann', 'Browser');
+    await scan(all.ann, web);
+    await all.world.pass(60);
+    return { ...all, web };
+  }
+
+  it('is let in by a code, and both read and write from then on', async () => {
+    const { world, ann, ben, chat, web } = await linked();
+    expect(await stateOf(web)).toMatchObject({ state: 'active', hasCodeFailed: false });
+    await ben.write(chat, 'to both');
+    await web.write(chat, 'from the browser');
+    await ann.write(chat, 'from the phone');
+    await world.pass(60);
+    const words = ['to both', 'from the browser', 'from the phone'];
+    expect(await wordsOf(web, chat)).toEqual(words);
+    expect(await wordsOf(ann, chat)).toEqual(['first', ...words]);
+    expect(await wordsOf(ben, chat)).toEqual(['first', ...words]);
+    expect(world.office.refused).toEqual([]);
+  });
+
+  it('lets in a third one, and all know each other by name', async () => {
+    const { world, ann, ben, chat, web } = await linked();
+    const pad = await world.device('ann', 'iPad');
+    await scan(web, pad);
+    await world.pass(120);
+    for (const who of [ann, web, pad]) {
+      const devices = await chatsOf(who.engine).devices(null);
+      expect(devices.map(({ name }) => name)).toEqual(['iPhone', 'Browser', 'iPad']);
+    }
+    await pad.write(chat, 'from the third');
+    await world.pass(60);
+    for (const who of [ann, ben, web]) expect(await wordsOf(who, chat)).toContain('from the third');
+  });
+
+  it('is told what the other one has read and deleted', async () => {
+    const { world, ann, ben, chat, web } = await linked();
+    await ben.write(chat, 'news');
+    await world.pass(30);
+    await web.engine.markRead(chat, web.chat(chat).last?.place ?? 0);
+    await world.pass(30);
+    expect(ann.chat(chat).unread).toBe(0);
+    await chatsOf(ann.engine).deleteChat({ chat });
+    await world.pass(30);
+    expect(await web.reads(chat)).toEqual([]);
+  });
+
+  it('is taken out by the other one, and reads nothing more', async () => {
+    const { world, ann, ben, chat, web } = await linked();
+    await chatsOf(ann.engine).removeDevice({ device: web.id });
+    await world.pass(60);
+    expect(await devicesOf(ann)).toEqual([ann.id]);
+    expect(await stateOf(web)).toMatchObject({ state: 'removed' });
+    await ben.write(chat, 'to one');
+    await world.pass(60);
+    expect(await wordsOf(ann, chat)).toEqual(['first', 'to one']);
+    expect(await wordsOf(web, chat)).toEqual([]);
+  });
+
+  it('comes in later when it was away too long to fetch the answer', async () => {
+    const { world, ann, ben, chat } = await pair();
+    const web = await world.device('ann', 'Browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ann.engine).readCode({ text });
+    web.kill();
+    await chatsOf(ann.engine).connect({ request });
+    await world.pass(1_200);
+    await web.open();
+    await web.engine.sync();
+    await world.settled();
+    expect(await stateOf(web)).toMatchObject({ state: 'linking' });
+    await chatsOf(ann.engine).removeDevice({ device: web.id });
+    await world.pass(60);
+    await scan(ann, web);
+    await world.pass(60);
+    expect(await stateOf(web)).toMatchObject({ state: 'active' });
+    await ben.write(chat, 'to both');
+    await world.pass(60);
+    expect(await wordsOf(web, chat)).toEqual(['to both']);
+  });
+
+  it('is let in once, whatever is lost on the way', async () => {
+    for (const fault of ['lost', 'unanswered'] as const) {
+      const run = async (failsAt: number): Promise<number> => {
+        const { world, ann, ben, chat } = await pair();
+        const web = await world.device('ann', 'Browser');
+        let requests = 0;
+        world.office.fault = () => {
+          requests += 1;
+          return requests === failsAt ? fault : null;
+        };
+        for (let tries = 0; tries < 3; tries += 1) {
+          await scan(ann, web).catch(() => undefined);
+          await world.pass(60);
+          if ((await stateOf(web)).state === 'active') break;
+        }
+        const count = requests;
+        await world.pass(600);
+        expect(await devicesOf(ann)).toEqual([ann.id, web.id]);
+        await ben.write(chat, 'to both');
+        await world.pass(60);
+        expect(await wordsOf(web, chat)).toEqual(['to both']);
+        return count;
+      };
+      const requests = await run(Infinity);
+      expect(requests).toBeGreaterThan(8);
+      for (let at = 1; at <= requests; at += 1) await run(at);
+    }
+  }, 240_000);
 });
