@@ -271,6 +271,11 @@ type ContextDbRow = {
   created_at: PgInstant;
 };
 
+/** What a report names went while the report waited for it. */
+export class ReportTargetGoneError extends Error {
+  override readonly name = 'ReportTargetGoneError';
+}
+
 /**
  * The copy for a report on a message between two people, or on their conversation. The anchor must be a
  * sent or hidden message from after the reporter cleared the chat; otherwise it throws.
@@ -297,7 +302,7 @@ export async function copyConversationForReport(
   );
   const member = members[0];
   if (member === undefined) {
-    throw new Error('reporter is not a member');
+    throw new ReportTargetGoneError('reporter is not a member');
   }
   // A removed message is copied with its text as long as that is stored.
   const eligible = sql`m.conversation_id = ${args.conversationId}::uuid
@@ -312,7 +317,7 @@ export async function copyConversationForReport(
   );
   const anchor = anchors[0];
   if (anchor === undefined) {
-    throw new Error('report anchor is not eligible');
+    throw new ReportTargetGoneError('report anchor is not eligible');
   }
   const beforeLimit = args.kind === 'message' ? REPORT_CONTEXT_BEFORE : CONVERSATION_REPORT_CONTEXT;
   // index: messages_thread

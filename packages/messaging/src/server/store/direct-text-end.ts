@@ -19,16 +19,29 @@ async function countOf(db: Db | Tx, statement: SQL): Promise<number> {
   return rows[0]?.n ?? 0;
 }
 
-/** After the objects of refused photos are deleted: nothing names them any more. */
-export async function clearBlockedMessageMedia(tx: Tx, ids: readonly string[]): Promise<number> {
-  if (ids.length === 0) {
-    return 0;
-  }
-  return countOf(
-    tx,
-    sql`update messages set media_key = null, media = null
-        where id = any(${idList(ids)}) and status = 'blocked'
-        returning 1`,
+/**
+ * Holds the conversations of these messages, in id order. Who stores a report or asks for a legal hold
+ * takes the same lock first, so what is asked in a statement after this one is still true when it writes.
+ */
+async function lockConversationsOf(tx: Tx, messageIds: readonly string[]): Promise<void> {
+  // index: messages_pkey, conversations_pkey
+  await tx.execute<never>(
+    sql`select 1 from conversations
+        where id in (select conversation_id from messages where id = any(${idList(messageIds)}))
+        order by id for no key update`,
+  );
+}
+
+/**
+ * With an account that goes, before the application asks for the last time what is still needed: holds
+ * every conversation the person is in, so that a report on one is stored by then or finds it gone.
+ */
+export async function lockConversationsWith(tx: Tx, userId: string): Promise<void> {
+  // index: conversations_user_a, conversations_user_b, conversations_pkey
+  await tx.execute<never>(
+    sql`select 1 from conversations
+        where user_a = ${userId}::uuid or user_b = ${userId}::uuid
+        order by id for no key update`,
   );
 }
 
@@ -122,11 +135,16 @@ export async function reassignConversations(
 }
 
 export function directEndings({ keeps }: Pick<Host, 'keeps'>) {
-  /**
-   * SQL: message `m` is removed and no report in its conversation needs it. Asked under the row of the
-   * conversation, which a report holds from its copy on.
-   */
-  const purgeable = sql`m.deleted_at is not null and not ${keeps.reportOnDirect(sql`m`)}`;
+  const noHold = sql`not ${keeps.holdOnDirect(sql`m`)}`;
+
+  /** SQL: message `m` was removed before `removedBefore`, and no report or court needs its content. */
+  function purgeable(removedBefore: Date): SQL {
+    // The first test must imply the predicate of the index messages_purge.
+    return sql`m.deleted_at is not null
+      and m.deleted_at < ${instantParam(removedBefore)}
+      and not ${keeps.reportOnDirect(sql`m`)}
+      and ${noHold}`;
+  }
 
   /** Removed messages whose content may now be cleared, with their object keys. */
   async function selectPurgeableRemovedMessages(
@@ -139,10 +157,8 @@ export function directEndings({ keeps }: Pick<Host, 'keeps'>) {
     const rows = await db.execute<{ id: string; keys: string[] }>(
       sql`select m.id, ${OBJECT_KEYS} as keys
           from messages m left join chat_attachments a on a.message_id = m.id
-          where m.deleted_at is not null
-            and m.deleted_at < ${instantParam(args.removedBefore)}
-            and (m.body is not null or m.media_key is not null)
-            and not ${keeps.reportOnDirect(sql`m`)}
+          where (m.body is not null or m.media_key is not null)
+            and ${purgeable(args.removedBefore)}
           order by m.deleted_at
           limit ${args.limit}`,
       'objects',
@@ -151,10 +167,14 @@ export function directEndings({ keeps }: Pick<Host, 'keeps'>) {
   }
 
   /** Of these messages those whose content may still go, asked right before their objects do. */
-  async function selectStillPurgeableRemoved(db: Db, ids: readonly string[]): Promise<Set<string>> {
+  async function selectStillPurgeableRemoved(
+    db: Db,
+    args: { removedBefore: Date; ids: readonly string[] },
+  ): Promise<Set<string>> {
     // index: messages_pkey
     const rows = await db.execute<{ id: string }>(
-      sql`select m.id from messages m where m.id = any(${idList(ids)}) and ${purgeable}`,
+      sql`select m.id from messages m
+          where m.id = any(${idList(args.ids)}) and ${purgeable(args.removedBefore)}`,
       'objects',
     );
     return new Set(rows.map(({ id }) => id));
@@ -162,22 +182,20 @@ export function directEndings({ keeps }: Pick<Host, 'keeps'>) {
 
   /**
    * After the objects of removed messages are deleted: their text goes, and what they carried, but of
-   * one that a report has come to keep since they were read. Returns how many were cleared.
+   * one that a report or a court has come to keep since they were read. Returns how many were cleared.
    */
-  async function clearRemovedMessageContent(tx: Tx, ids: readonly string[]): Promise<number> {
-    if (ids.length === 0) {
+  async function clearRemovedMessageContent(
+    tx: Tx,
+    args: { removedBefore: Date; ids: readonly string[] },
+  ): Promise<number> {
+    if (args.ids.length === 0) {
       return 0;
     }
-    // A report makes its copy under the same locks. index: messages_pkey, conversations_pkey
-    await tx.execute<never>(
-      sql`select 1 from conversations
-          where id in (select conversation_id from messages where id = any(${idList(ids)}))
-          order by id for no key update`,
-    );
+    await lockConversationsOf(tx, args.ids);
     // index: messages_pkey
     const cleared = await tx.execute<{ id: string }>(
       sql`update messages m set body = null, media_key = null, media = null
-          where m.id = any(${idList(ids)}) and ${purgeable}
+          where m.id = any(${idList(args.ids)}) and ${purgeable(args.removedBefore)}
           returning m.id`,
       'objects',
     );
@@ -190,24 +208,52 @@ export function directEndings({ keeps }: Pick<Host, 'keeps'>) {
   }
 
   /**
+   * After the objects of refused photos are deleted: nothing names them any more, but of one that a
+   * court has come to keep since they were read.
+   */
+  async function clearBlockedMessageMedia(tx: Tx, ids: readonly string[]): Promise<number> {
+    if (ids.length === 0) {
+      return 0;
+    }
+    await lockConversationsOf(tx, ids);
+    return countOf(
+      tx,
+      sql`update messages m set media_key = null, media = null
+          where m.id = any(${idList(ids)}) and m.status = 'blocked' and ${noHold}
+          returning 1`,
+    );
+  }
+
+  /**
    * Drops the rows, with the name of a file, of refused attachments whose message was removed before
-   * `removedBefore` and holds nothing any more, so that nothing else finds them.
+   * `removedBefore` and holds nothing any more, so that nothing else finds them. A court keeps one;
+   * nobody but its sender saw it, so no report does.
    */
   async function clearRefusedAttachments(
     tx: Tx,
-    args: { removedBefore: Date; held: readonly string[]; limit: number },
+    args: { removedBefore: Date; limit: number },
   ): Promise<number> {
+    const due = sql`a.state = 'blocked' and a.object_deleted_at is not null
+      and m.deleted_at < ${instantParam(args.removedBefore)}
+      and m.body is null and m.media_key is null
+      and ${noHold}`;
     // Read once a night over what was refused. index: messages_pkey
+    const rows = await tx.execute<{ id: string }>(
+      sql`select m.id from chat_attachments a join messages m on m.id = a.message_id
+          where ${due}
+          limit ${args.limit}`,
+      'objects',
+    );
+    const ids = rows.map(({ id }) => id);
+    if (ids.length === 0) {
+      return 0;
+    }
+    await lockConversationsOf(tx, ids);
+    // index: chat_attachments_message_id_key, messages_pkey
     return countOf(
       tx,
-      sql`delete from chat_attachments where id in (
-            select a.id from chat_attachments a join messages m on m.id = a.message_id
-            where a.state = 'blocked' and a.object_deleted_at is not null
-              and m.deleted_at < ${instantParam(args.removedBefore)}
-              and m.body is null and m.media_key is null
-              and m.id <> all(${idList(args.held)})
-              and not ${keeps.holdOnDirect(sql`m`)}
-            limit ${args.limit})
+      sql`delete from chat_attachments a using messages m
+          where m.id = a.message_id and m.id = any(${idList(ids)}) and ${due}
           returning 1`,
     );
   }
@@ -216,6 +262,7 @@ export function directEndings({ keeps }: Pick<Host, 'keeps'>) {
     selectPurgeableRemovedMessages,
     selectStillPurgeableRemoved,
     clearRemovedMessageContent,
+    clearBlockedMessageMedia,
     clearRefusedAttachments,
   };
 }

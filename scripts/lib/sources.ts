@@ -2,7 +2,7 @@
 // their tests. As long as the application has them too, a change there belongs here as well.
 
 /** Up to this commit of the application every change to them has been taken over or needs nothing here. */
-export const COMPARED = '0b9ab84088de9184c053757ff004c27fe38d72c7';
+export const COMPARED = '8fb12062030960dfa78d453dbe385cefe814888f';
 
 const at = (folder: string, names: string): string[] =>
   names.split(' ').map((name) => `${folder}/${name}.ts`);

@@ -11,12 +11,12 @@ import {
   sumAttachmentBytes,
 } from './attachment-end.ts';
 import { markAttachmentBlocked, markAttachmentReady } from './attachments.ts';
-import { copyConversationForReport } from './copies.ts';
+import { ReportTargetGoneError, copyConversationForReport } from './copies.ts';
 import type { Tx } from './database.ts';
 import {
-  clearBlockedMessageMedia,
   clearSharedUserMessages,
   directEndings,
+  lockConversationsWith,
   reassignConversations,
   trimHeldConversations,
 } from './direct-text-end.ts';
@@ -478,9 +478,14 @@ const directOf = async (conversationId: string): Promise<Stored[]> => [
 ];
 
 const inTx = <T>(work: (tx: Tx) => Promise<T>): Promise<T> => db().transaction(work);
+const removedBefore = daysAgo(14);
+const lockConversation = (tx: Tx, id: string) =>
+  tx.execute(sql`select 1 from conversations where id = ${id}::uuid for no key update`);
+const clearRemoved = (tx: Tx, ids: string[]) =>
+  direct.clearRemovedMessageContent(tx, { removedBefore, ids });
 
 describe('a message between two people that was removed', () => {
-  it('is cleared after its days, unless a report in its conversation is open', async () => {
+  it('is cleared after its days, unless a report in its conversation or a court needs it', async () => {
     const { ann, conversationId } = await pairOf(db());
     const old = await writeDirect(db(), conversationId, ann, {
       mediaKey: 'messages/a.jpg',
@@ -492,7 +497,7 @@ describe('a message between two people that was removed', () => {
     const other = await attach(db(), ann, { messageId: standing });
     const found = async () => {
       const all = await direct.selectPurgeableRemovedMessages(db(), {
-        removedBefore: daysAgo(14),
+        removedBefore,
         limit: 1000,
       });
       return all.filter(({ id }) => [old, recent, standing].includes(id));
@@ -504,8 +509,12 @@ describe('a message between two people that was removed', () => {
     await keep(db(), 'report', standing);
     expect(await found()).toEqual([]);
     await decide(db(), standing);
-    expect(await inTx((tx) => direct.clearRemovedMessageContent(tx, [old, standing]))).toBe(1);
-    expect(await inTx((tx) => direct.clearRemovedMessageContent(tx, []))).toBe(0);
+    await keep(db(), 'hold', old);
+    expect(await found()).toEqual([]);
+    await decide(db(), old);
+    // One that was put back and removed again waits its days anew.
+    expect(await inTx((tx) => clearRemoved(tx, [old, recent, standing]))).toBe(1);
+    expect(await inTx((tx) => clearRemoved(tx, []))).toBe(0);
     expect(await directOf(conversationId)).toMatchObject([
       { id: old, body: null, media: null },
       { id: recent, body: 'Words' },
@@ -525,7 +534,7 @@ describe('a message between two people that was removed', () => {
     });
     const { keys } = await attach(db(), ann, { messageId: id });
     const anchor = await writeDirect(db(), conversationId, ann);
-    const clear = () => inTx((tx) => direct.clearRemovedMessageContent(tx, [id]));
+    const clear = () => inTx((tx) => clearRemoved(tx, [id]));
     const report = (tx: Tx) =>
       copyConversationForReport(tx, {
         reporterId: ben,
@@ -538,18 +547,22 @@ describe('a message between two people that was removed', () => {
       expect(message).toMatchObject({ id, body: 'Removed', media: 'messages/c.jpg' });
       expect(await selectOrphanedChatKeys(db(), keys)).toEqual([]);
     };
-    return { id, anchor, clear, report, stays };
+    return { id, anchor, conversationId, clear, report, stays };
   }
 
-  it('stays when a report comes after it was selected', async () => {
+  it('stays when a report or the order of a court comes after it was selected', async () => {
     const { id, anchor, clear, stays } = await removed();
-    const still = async () => [...(await direct.selectStillPurgeableRemoved(db(), [id, anchor]))];
+    const still = async () => [
+      ...(await direct.selectStillPurgeableRemoved(db(), { removedBefore, ids: [id, anchor] })),
+    ];
     expect(await still()).toEqual([id]);
-    await keep(db(), 'report', anchor);
-    expect(await still()).toEqual([]);
-    expect(await clear()).toBe(0);
-    await stays();
-    await decide(db(), anchor);
+    for (const [what, target] of [['report', anchor] as const, ['hold', id] as const]) {
+      await keep(db(), what, target);
+      expect(await still()).toEqual([]);
+      expect(await clear()).toBe(0);
+      await stays();
+      await decide(db(), target);
+    }
     expect(await still()).toEqual([id]);
     expect(await clear()).toBe(1);
   });
@@ -569,11 +582,36 @@ describe('a message between two people that was removed', () => {
     await stays();
   });
 
+  it('stays when a court asks for it while it is cleared', async () => {
+    const { id, conversationId, clear, stays } = await removed();
+    let cleared: Promise<number> | undefined;
+    await inTx(async (tx) => {
+      // As the application does: the conversation is held, then the order is noted.
+      await lockConversation(tx, conversationId);
+      await keep(tx, 'hold', id);
+      cleared = clear();
+      await waiting(db());
+    });
+    expect(await cleared).toBe(0);
+    await stays();
+  });
+
+  it('a report on a conversation that goes meanwhile says so', async () => {
+    const { conversationId, report } = await removed();
+    let copy: Promise<unknown> | undefined;
+    await inTx(async (tx) => {
+      await tx.execute(sql`delete from conversations where id = ${conversationId}::uuid`);
+      copy = inTx(report).catch((error: unknown) => error);
+      await waiting(db());
+    });
+    expect(await copy).toBeInstanceOf(ReportTargetGoneError);
+  });
+
   it('is gone from the copy of a report that comes while it goes', async () => {
     const { id, report } = await removed();
     let copy: ReturnType<typeof report> | undefined;
     await inTx(async (tx) => {
-      expect(await direct.clearRemovedMessageContent(tx, [id])).toBe(1);
+      expect(await clearRemoved(tx, [id])).toBe(1);
       copy = inTx(report);
       await waiting(db());
     });
@@ -599,13 +637,19 @@ describe('a message between two people that was removed', () => {
     await make(daysAgo(13));
     await make(null);
     await make(daysAgo(15), false);
-    const clear = (held: string[] = []) =>
-      inTx((tx) =>
-        direct.clearRefusedAttachments(tx, { removedBefore: daysAgo(14), held, limit: 10 }),
-      );
-    expect(await clear([old.id])).toBe(0);
+    const clear = () =>
+      inTx((tx) => direct.clearRefusedAttachments(tx, { removedBefore, limit: 10 }));
     await keep(db(), 'hold', old.id);
     expect(await clear()).toBe(0);
+    await decide(db(), old.id);
+    let cleared: Promise<number> | undefined;
+    await inTx(async (tx) => {
+      await lockConversation(tx, conversationId);
+      await keep(tx, 'hold', old.id);
+      cleared = clear();
+      await waiting(db());
+    });
+    expect(await cleared).toBe(0);
     await decide(db(), old.id);
     expect(await clear()).toBe(1);
     expect(await clear()).toBe(0);
@@ -616,8 +660,18 @@ describe('a message between two people that was removed', () => {
     const photo = { body: null, mediaKey: 'messages/b.jpg' };
     const blocked = await writeDirect(db(), conversationId, ann, { ...photo, status: 'blocked' });
     const sent = await writeDirect(db(), conversationId, ann, photo);
-    expect(await inTx((tx) => clearBlockedMessageMedia(tx, [blocked, sent]))).toBe(1);
-    expect(await inTx((tx) => clearBlockedMessageMedia(tx, []))).toBe(0);
+    const clear = (ids: string[]) => inTx((tx) => direct.clearBlockedMessageMedia(tx, ids));
+    let cleared: Promise<number> | undefined;
+    await inTx(async (tx) => {
+      await lockConversation(tx, conversationId);
+      await keep(tx, 'hold', blocked);
+      cleared = clear([blocked, sent]);
+      await waiting(db());
+    });
+    expect(await cleared).toBe(0);
+    await decide(db(), blocked);
+    expect(await clear([blocked, sent])).toBe(1);
+    expect(await clear([])).toBe(0);
     expect((await directOf(conversationId)).map(({ media }) => media)).toEqual([
       null,
       'messages/b.jpg',
@@ -626,6 +680,21 @@ describe('a message between two people that was removed', () => {
 });
 
 describe('the conversations of an account that goes', () => {
+  it('are held for whoever asks a last time what is needed, and no other one is', async () => {
+    const { ann, ben, conversationId } = await pairOf(db());
+    const other = await pairOf(db());
+    for (const person of [ann, ben]) {
+      let reported: Promise<unknown> | undefined;
+      await inTx(async (tx) => {
+        await lockConversationsWith(tx, person);
+        await inTx((free) => lockConversation(free, other.conversationId));
+        reported = inTx((late) => lockConversation(late, conversationId));
+        await waiting(db());
+      });
+      await reported;
+    }
+  });
+
   const lastOf = async (conversationId: string) => {
     const [row] = await db().execute<{ last: string | null; preview: string | null }>(
       sql`select last_message_id as last, last_preview as preview from conversations
