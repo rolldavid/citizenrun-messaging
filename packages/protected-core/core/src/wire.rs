@@ -32,6 +32,20 @@ pub enum Format {
 }
 const VERSION: u16 = 1;
 
+/// Adds bytes. When the room is too small, what stood there is overwritten before it is given back: a
+/// key may be among it.
+pub fn add(all: &mut Vec<u8>, bytes: &[u8]) {
+    let len = all.len() + bytes.len();
+    if len > all.capacity() {
+        let mut larger = Vec::with_capacity(len.max(2 * all.capacity()));
+        larger.extend_from_slice(all);
+        zeroize::Zeroize::zeroize(all);
+        *all = larger;
+    }
+    all.extend_from_slice(bytes);
+}
+
+/// Whoever writes a secret with it overwrites what `done` gives out.
 #[derive(Default)]
 pub struct Writer(Vec<u8>);
 
@@ -46,7 +60,7 @@ impl Writer {
             .u16(SUITE_NUMBER)
     }
     pub fn raw(mut self, bytes: &[u8]) -> Self {
-        self.0.extend_from_slice(bytes);
+        add(&mut self.0, bytes);
         self
     }
     pub fn u8(self, value: u8) -> Self {
@@ -134,6 +148,11 @@ impl<'a> Reader<'a> {
     }
     pub fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         self.take(N)?.try_into().map_err(|_| Error::Malformed)
+    }
+    /// Whoever signs may write anything, and an id goes on to other people's servers and screens.
+    pub fn id(&mut self) -> Result<Id> {
+        let id = self.array()?;
+        is_proper(&id).then_some(id).ok_or(Error::Malformed)
     }
     pub fn u8(&mut self) -> Result<u8> {
         Ok(self.array::<1>()?[0])
@@ -235,9 +254,21 @@ pub fn id_text(id: &Id) -> String {
     )
 }
 
+/// Random bytes, or any others, as an id that everybody can read: version 4 of RFC 9562.
+pub const fn id_of(mut bytes: Id) -> Id {
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    bytes
+}
+
+/// An id of a version there is, 1 to 8, with the variant of RFC 9562: what the interface takes for one.
+pub fn is_proper(id: &Id) -> bool {
+    matches!(id[6] >> 4, 1..=8) && id[8] >> 6 == 0b10
+}
+
 pub fn id_from(text: &str) -> Result<Id> {
     let id = unhex::<16>(&text.replace('-', ""))?;
-    if id_text(&id) == text {
+    if id_text(&id) == text && is_proper(&id) {
         Ok(id)
     } else {
         Err(Error::Malformed)

@@ -19,6 +19,7 @@ import {
   fakeLogKeys,
   fakeLogProof,
   fakeLogState,
+  readFake,
 } from './fake-core.ts';
 
 const ANN = '00000000-0000-4000-8000-00000000000a';
@@ -654,6 +655,30 @@ describe('the core of tests', () => {
     await expect(
       ben.core.log.settle(fakeLogState({ epoch: 1, root: fakeHash('another') }, NOW)),
     ).rejects.toMatchObject({ code: 'log_split' });
+  });
+
+  it('takes no entry with an id that no answer of a server can say', async () => {
+    const { ann, ben } = await pair();
+    const { entry } = await ann.core.lists.replace(NOW);
+    const known = await ben.core.lists.contact(ANN, NOW);
+    const own = String(readFake(entry)['device']);
+    const text = decodeURIComponent(new TextDecoder().decode(entry));
+    for (const id of [
+      'deadbeef-dead-beef-dead-beefdeadbeef',
+      '00000000-0000-0000-0000-0000000000ee',
+    ]) {
+      const learn = (bytes: Uint8Array) =>
+        ben.core.lists.learn({
+          account: ANN,
+          entries: [bytes],
+          proof: null,
+          handle: null,
+          now: NOW,
+        });
+      const strange = new TextEncoder().encode(text.replaceAll(own, id));
+      await expect(learn(strange)).rejects.toMatchObject({ code: 'list_invalid' });
+    }
+    expect(await ben.core.lists.contact(ANN, NOW)).toEqual(known);
   });
 
   it('takes a state only when it is signed, new and lately made', async () => {

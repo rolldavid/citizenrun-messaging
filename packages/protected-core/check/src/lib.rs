@@ -3,7 +3,8 @@
 
 use protected_core::crypto::Crypto;
 use protected_core::error::{Error, Result};
-use protected_core::lists::{hash_of, Entry, Head, List};
+use protected_core::limits::{COUNT_MAX, LIST_ENTRIES};
+use protected_core::lists::{hash_of, not_ahead, Entry, Head};
 use protected_core::names::{read_package, Name};
 use protected_core::proof::DeviceProof;
 use protected_core::wire::{hex, id_from, id_text};
@@ -84,14 +85,37 @@ fn view(crypto: &Crypto, head: &Head, newest: &Entry) -> Result<String> {
     })
 }
 
+/// The seconds of the server's clock. Anything else is no time.
+fn seconds(now: f64) -> Result<u64> {
+    if now >= 0.0 && now <= COUNT_MAX as f64 && now.fract() == 0.0 {
+        Ok(now as u64)
+    } else {
+        Err(Error::Malformed)
+    }
+}
+
 /// Reads a whole list from entry 1 on and answers what it says now, as JSON. The error's message is one
 /// of the codes of the interface.
 #[wasm_bindgen(js_name = checkList)]
-pub fn check_list(account: &str, entries: Entries) -> std::result::Result<String, JsError> {
+pub fn check_list(
+    account: &str,
+    entries: Entries,
+    now: f64,
+) -> std::result::Result<String, JsError> {
     js((|| {
-        let crypto = Crypto::default();
-        let list = List::read(&crypto, id_from(account)?, &entries.0)?;
-        view(&crypto, &list, &list.entries[list.entries.len() - 1].0)
+        let (crypto, account, now) = (Crypto::default(), id_from(account)?, seconds(now)?);
+        let (first, rest) = entries.0.split_first().ok_or(Error::ListInvalid)?;
+        // Before a single signature is looked at.
+        if entries.0.len() > LIST_ENTRIES {
+            return Err(Error::ListFull);
+        }
+        let (mut head, mut newest) = Head::begin(&crypto, account, first)?;
+        not_ahead(newest.time, now)?;
+        for entry in rest {
+            newest = head.next(&crypto, entry)?;
+            not_ahead(newest.time, now)?;
+        }
+        view(&crypto, &head, &newest)
     })())
 }
 
@@ -106,9 +130,10 @@ pub fn check_next(
     hash: &str,
     state: &[u8],
     entries: Entries,
+    now: f64,
 ) -> std::result::Result<String, JsError> {
     js((|| {
-        let crypto = Crypto::default();
+        let (crypto, now) = (Crypto::default(), seconds(now)?);
         let mut head = Head::read(&crypto, state)?;
         let is_of_this_list = head.account == id_from(account)?
             && hex(&head.identity) == identity
@@ -119,7 +144,9 @@ pub fn check_next(
         }
         let mut newest = None;
         for entry in &entries.0 {
-            newest = Some(head.next(&crypto, entry)?);
+            let entry = head.next(&crypto, entry)?;
+            not_ahead(entry.time, now)?;
+            newest = Some(entry);
         }
         view(&crypto, &head, &newest.ok_or(Error::ListInvalid)?)
     })())

@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::names::SUITE;
-use crate::wire::{Hash, Writer};
+use crate::wire::{id_of, Hash, Writer};
 
 const AEAD: AeadType = AeadType::Aes256Gcm;
 const LABEL: &str = "ProtectedChat v1 ";
@@ -33,10 +33,7 @@ impl Crypto {
 
     /// A uuid of version 4.
     pub fn id(&self) -> Result<[u8; 16]> {
-        let mut id = self.random::<16>()?;
-        id[6] = id[6] & 0x0f | 0x40;
-        id[8] = id[8] & 0x3f | 0x80;
-        Ok(id)
+        self.random().map(id_of)
     }
 
     pub fn hash(&self, bytes: &[u8]) -> Result<Hash> {

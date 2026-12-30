@@ -5,9 +5,10 @@ use protected_core::limits::{DEVICES_PER_ACCOUNT, LIST_ENTRIES, LIST_RESERVE};
 use protected_core::lists::{sign_comer, Action, Class, Entry, Head, List};
 use protected_core::names::Name;
 use protected_core::proof::DeviceProof;
+use protected_core::wire::{id_of, unhex};
 
-const ANN: [u8; 16] = [1; 16];
-const BEN: [u8; 16] = [2; 16];
+const ANN: [u8; 16] = id_of([1; 16]);
+const BEN: [u8; 16] = id_of([2; 16]);
 const NOW: u64 = 1_800_000_000;
 
 /// Every list of these tests is read three ways: entry after entry, whole, and from the state after the
@@ -217,7 +218,7 @@ fn comes_back_into_a_full_list(c: &Crypto, list: &mut Both, phone: &Dev, key: &D
     };
     let replace = Action::RecoveryReplace;
     let refused = |list: &Both, entry: &[u8]| list.clone().next(c, entry).unwrap_err();
-    for gone in [key.id, [9; 16], comer.id] {
+    for gone in [key.id, id_of([9; 16]), comer.id] {
         let entry = entry(list, Some(gone), replace, key);
         assert_eq!(refused(list, &entry), Error::ListInvalid);
     }
@@ -440,4 +441,43 @@ fn the_state_after_an_entry_is_read_exactly_or_counts_as_old() {
     more.push(0);
     assert_eq!(Head::read(&c, &more), Err(Error::StateOld));
     assert_eq!(Head::read(&c, &vec![0; 100_000]), Err(Error::StateOld));
+}
+
+/// A server's answers can say an id of a known version alone. One that they cannot say would stop the
+/// application of everybody who is told of that device.
+#[test]
+fn an_entry_with_an_id_that_no_answer_can_say_is_refused() {
+    let c = Crypto::default();
+    let strange = [
+        "deadbeefdeadbeefdeadbeefdeadbeef",
+        "000000000000000000000000000000ee",
+        "00000000000000000000000000000000",
+        "ffffffffffffffffffffffffffffffff",
+        "00000000000090008000000000000001",
+        "0000000000004000c000000000000001",
+    ];
+    for id in strange.map(|id| unhex::<16>(id).unwrap()) {
+        let (phone, mut other) = (dev(&c, Class::Ios), dev(&c, Class::Web));
+        let mut list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+        let mut asks = after(&list, Action::Add, &other, &phone);
+        asks.request = Some(id);
+        let asks = asks.sign(&c, &phone.keys, Some(&other.keys)).unwrap();
+        assert_eq!(list.next(&c, &asks), Err(Error::ListInvalid));
+        other.id = id;
+        let add = with(&c, &list, Action::Add, &other, &phone);
+        assert_eq!(list.next(&c, &add), Err(Error::ListInvalid));
+        let of_nobody = first(&c, id, &phone);
+        assert_eq!(Both::begin(&c, id, &of_nobody), Err(Error::ListInvalid));
+        let begins = first(&c, ANN, &other);
+        assert_eq!(Both::begin(&c, ANN, &begins), Err(Error::ListInvalid));
+    }
+    // Every version there is, and what the library makes.
+    for id in [
+        "00000000000010008000000000000001",
+        "ffffffffffff8fffbfffffffffffffff",
+    ] {
+        let mut phone = dev(&c, Class::Ios);
+        phone.id = unhex(id).unwrap();
+        Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    }
 }

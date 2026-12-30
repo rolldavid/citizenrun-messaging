@@ -6,10 +6,11 @@ use protected_core::core::{Core, LearnInput};
 use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
 use protected_core::lists::Class;
+use protected_core::wire::id_of;
 use serde_json::json;
 use zeroize::Zeroizing;
 
-const CHAT: Uid = Uid([0xc3; 16]);
+const CHAT: Uid = Uid(id_of([0xc3; 16]));
 const ANN: usize = 0;
 const BEN: usize = 1;
 const CAT: usize = 2;
@@ -19,7 +20,7 @@ fn now() -> u64 {
     std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()
 }
 fn id(who: usize) -> Uid {
-    Uid([who as u8 + 1; 16])
+    Uid(id_of([who as u8 + 1; 16]))
 }
 /// A device with a list of its own.
 fn phone(account: Uid) -> (Core, Raw) {
@@ -145,7 +146,7 @@ impl World {
         self.phones[who].chat_join(input).map(|_| ())
     }
     fn say(&mut self, who: usize, content: serde_json::Value) -> Result<(), Error> {
-        let message = Uid([self.queue.len() as u8 + 100; 16]);
+        let message = Uid(id_of([self.queue.len() as u8 + 100; 16]));
         let sealed = self.phones[who].chat_seal(SealInput {
             chat: CHAT,
             message,

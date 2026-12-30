@@ -43,8 +43,8 @@ export type CheckedList = {
 export type SignatureChecks = {
   /** SHA-384, as the core names a piece of a tree. */
   hashOf: (bytes: Uint8Array) => Hash;
-  /** Every entry of one identity, from the first on. */
-  checkList: (account: Uuid, entries: readonly Uint8Array[]) => CheckedList;
+  /** Every entry of one identity, from the first on. `now` in seconds: none is from days ahead. */
+  checkList: (account: Uuid, entries: readonly Uint8Array[], now: number) => CheckedList;
   /** That this device signed the value for this session. Both are the server's own, never the request's. */
   checkProof: (
     device: { account: Uuid; device: Uuid; signatureKey: Uint8Array },

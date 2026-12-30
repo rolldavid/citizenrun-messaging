@@ -12,6 +12,7 @@ use protected_core::limits::{COUNT_MAX, TURN_MAX};
 use protected_core::lists::Class;
 use protected_core::text::{read_content, LogState, Seen, Text, TextAt};
 use protected_core::tree::{cut_tree, cut_welcome, whole_tree};
+use protected_core::wire::id_of;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
@@ -215,7 +216,7 @@ impl Phone {
     fn seal(&mut self, chat: &str, message: u8, content: Value) -> Value {
         self.ask(
             "chats.seal",
-            json!({ "chat": chat, "message": Uid([message; 16]), "time": now(), "replyTo": null,
+            json!({ "chat": chat, "message": Uid(id_of([message; 16])), "time": now(), "replyTo": null,
                 "content": content.to_string(), "files": [] }),
         )
     }
@@ -223,7 +224,7 @@ impl Phone {
         let answer = self.ask(
             "chats.open",
             json!({ "envelope": { "chat": chat, "period": 1, "place": place, "kind": kind,
-                "message": message.map(|m| Uid([m; 16])), "bytes": bytes }, "now": now() }),
+                "message": message.map(|m| Uid(id_of([m; 16]))), "bytes": bytes }, "now": now() }),
         );
         assert_ne!(answer["item"]["type"], "unreadable", "{answer}");
     }
@@ -393,7 +394,7 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
         json!({ "secret": secret, "sealed": sealed }),
     );
     assert_eq!(check["opens"], true);
-    let lines = json!([{ "chat": CHAT, "message": Uid([1; 16]), "from": { "account": ANN, "device": ANN },
+    let lines = json!([{ "chat": CHAT, "message": Uid(id_of([1; 16])), "from": { "account": ANN, "device": ANN },
         "time": now(), "replyTo": null, "content": text("hello"), "files": [] }]);
     let piece = ben.ask(
         "recovery.add",
@@ -421,7 +422,7 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
     );
     ann.ask(
         "chats.unsent",
-        json!({ "chat": CHAT, "message": Uid([9; 16]) }),
+        json!({ "chat": CHAT, "message": Uid(id_of([9; 16])) }),
     );
     ann.ask(
         "chats.skip",
@@ -456,19 +457,24 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
     let mut noise = Noise(11);
     let person = |role, since, list| Person { role, since, list };
     let roster = Roster(BTreeMap::from([
-        ([1; 16], person(Role::Owner, 0, Some(([7; 48], 3)))),
-        ([2; 16], person(Role::Member, u32::MAX, Some(([8; 48], 1)))),
-        ([3; 16], person(Role::Invited, 9, None)),
+        (id_of([1; 16]), person(Role::Owner, 0, Some(([7; 48], 3)))),
+        (
+            id_of([2; 16]),
+            person(Role::Member, u32::MAX, Some(([8; 48], 1))),
+        ),
+        (id_of([3; 16]), person(Role::Invited, 9, None)),
     ]));
     let mut after = roster.clone();
-    after.0.insert([4; 16], person(Role::Member, 4, None));
-    after.0.remove(&[3; 16]);
+    after
+        .0
+        .insert(id_of([4; 16]), person(Role::Member, 4, None));
+    after.0.remove(&id_of([3; 16]));
     let change = roster.change_to(&after);
     assert_eq!(roster.changed(&change), Ok(after));
     let binding = Binding {
         contract: 1,
         kind: Kind::Group,
-        chat: [5; 16],
+        chat: id_of([5; 16]),
         period: TURN_MAX as u32,
         suite: protected_core::wire::SUITE_NUMBER,
         people: 3,
@@ -477,13 +483,13 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
     };
     let mut text = Text {
         time: COUNT_MAX,
-        reply_to: Some([1; 16]),
+        reply_to: Some(id_of([1; 16])),
         running: u32::MAX,
         before: u32::MAX - 1,
         own_list: (u32::MAX, [2; 48]),
         seen: Seen::Text(Some(TextAt {
             place: COUNT_MAX,
-            message: Uid([4; 16]),
+            message: Uid(id_of([4; 16])),
         })),
         log: Some(LogState {
             epoch: TURN_MAX,
@@ -506,7 +512,7 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         |t: &mut Text| {
             t.seen = Seen::Text(Some(TextAt {
                 place: COUNT_MAX + 1,
-                message: Uid([4; 16]),
+                message: Uid(id_of([4; 16])),
             }))
         },
         |t: &mut Text| t.log.as_mut().unwrap().epoch += 1,

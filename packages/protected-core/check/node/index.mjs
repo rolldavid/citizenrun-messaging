@@ -38,12 +38,12 @@ const listOf = (answer) => {
   return { ...list, state: Uint8Array.from(Buffer.from(state, 'hex')) };
 };
 
-export const checkList = (account, entries) =>
-  run(() => listOf(built.checkList(account, all(entries))));
-export const checkNext = (account, head, state, entries) =>
+export const checkList = (account, entries, now) =>
+  run(() => listOf(built.checkList(account, all(entries), now)));
+export const checkNext = (account, head, state, entries, now) =>
   run(() => {
     const { identity, number, hash } = head;
-    return listOf(built.checkNext(account, identity, number, hash, state, all(entries)));
+    return listOf(built.checkNext(account, identity, number, hash, state, all(entries), now));
   });
 export const checkProof = (device, session, value, signature) =>
   run(() => {

@@ -8,7 +8,14 @@ use zeroize::Zeroizing;
 
 fn device(key: u8) -> Core {
     let key = Zeroizing::new([key; 32]);
-    Core::open([0xa1; 16], Class::Ios, key, Vec::new(), None).unwrap()
+    Core::open(
+        protected_core::wire::id_of([0xa1; 16]),
+        Class::Ios,
+        key,
+        Vec::new(),
+        None,
+    )
+    .unwrap()
 }
 fn plain(size: usize) -> Vec<u8> {
     (0..size).map(|i| (i % 251) as u8).collect()

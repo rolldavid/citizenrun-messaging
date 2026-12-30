@@ -143,6 +143,7 @@ impl Core {
     /// Calls one of them. Of a refused call nothing is stored. An answer that is an object carries what
     /// has to be stored as `writes`.
     pub fn call(&mut self, name: &str, input: Value) -> Result<Value> {
+        let now = input.get("now").and_then(Value::as_u64);
         let result = if has_sane_numbers(&input) {
             self.dispatch(name, input)
         } else {
@@ -150,6 +151,8 @@ impl Core {
         };
         if result.is_err() {
             self.drop_writes();
+        } else if let Some(now) = now {
+            self.forget_codes(now);
         }
         let mut value = result?;
         let writes = self.take_writes();
@@ -343,6 +346,7 @@ impl Core {
                 let made = self.recovery_create(&of.secret, of.now.ok_or(Error::Malformed)?)?;
                 Ok(json!({
                     "entry": answer(Raw(made.entry))?,
+                    "device": answer(Uid(made.device))?,
                     "key": answer(Raw(made.key))?,
                     "sealed": answer(Raw(made.sealed))?,
                     "credential": made.credential,

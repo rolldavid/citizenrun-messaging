@@ -66,7 +66,7 @@ impl Roster {
 
     pub fn read(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(Format::Roster, bytes, max::ROSTER)?;
-        let people = r.list(GROUP_PEOPLE, |r| Ok((r.array::<16>()?, Person::read(r)?)))?;
+        let people = r.list(GROUP_PEOPLE, |r| Ok((r.id()?, Person::read(r)?)))?;
         r.end()?;
         if !people.windows(2).all(|two| two[0].0 < two[1].0) {
             return Err(Error::Malformed);
@@ -191,7 +191,7 @@ impl Binding {
         let binding = Self {
             contract: r.u16()?,
             kind: Kind::read(r.u8()?)?,
-            chat: r.array()?,
+            chat: r.id()?,
             period: r.u32()?,
             suite: r.u16()?,
             people: r.u16()?,

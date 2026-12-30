@@ -11,11 +11,12 @@ use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
 use protected_core::limits::{max, ADD_PER_CHANGE, GROUP_DEVICES, GROUP_PEOPLE};
 use protected_core::lists::Class;
+use protected_core::wire::id_of;
 use serde_json::json;
 use zeroize::Zeroizing;
 
-const CHAT: Uid = Uid([0xc3; 16]);
-const OWN: Uid = Uid([0xc4; 16]);
+const CHAT: Uid = Uid(id_of([0xc3; 16]));
+const OWN: Uid = Uid(id_of([0xc4; 16]));
 const DEVICES: usize = GROUP_DEVICES / GROUP_PEOPLE;
 /// So many people come in at first; the devices of the others with a change.
 const AT_FIRST: usize = GROUP_PEOPLE - LATER;
@@ -33,7 +34,7 @@ fn now() -> u64 {
 fn id(who: usize) -> Uid {
     let mut id = [7; 16];
     id[..4].copy_from_slice(&(who as u32).to_be_bytes());
-    Uid(id)
+    Uid(id_of(id))
 }
 fn device(account: Uid) -> Core {
     let key = Zeroizing::new([5; 32]);
@@ -188,7 +189,7 @@ impl Reader {
     fn say(&mut self, message: u8, body: &str) -> Raw {
         let sealed = self.core.chat_seal(SealInput {
             chat: CHAT,
-            message: Uid([message; 16]),
+            message: Uid(id_of([message; 16])),
             time: now(),
             reply_to: None,
             content: json!({ "t": "text", "body": body, "files": [] }).to_string(),
@@ -197,7 +198,7 @@ impl Reader {
         sealed.unwrap().envelope
     }
     fn reads(&mut self, message: u8, bytes: &Raw, body: &str) {
-        let item = self.open(EnvelopeKind::Text, Some(Uid([message; 16])), bytes);
+        let item = self.open(EnvelopeKind::Text, Some(Uid(id_of([message; 16]))), bytes);
         let Item::Text { content, .. } = item else {
             panic!("{item:?}")
         };
@@ -420,7 +421,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
     ann.reads(1, &text, "from the last");
     clock.lap("and read");
     for one in [&mut ben, &mut gone, &mut eve, &mut fay] {
-        one.open(EnvelopeKind::Text, Some(Uid([1; 16])), &text);
+        one.open(EnvelopeKind::Text, Some(Uid(id_of([1; 16]))), &text);
     }
     let mut kept = BTreeMap::new();
     eve.records(&mut kept);
@@ -429,7 +430,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
     let bytes = eve.records(&mut kept);
     println!("            one text changes records of {}", kb(bytes));
     for one in [&mut ann, &mut ben, &mut gone, &mut fay] {
-        one.open(EnvelopeKind::Text, Some(Uid([2; 16])), &text);
+        one.open(EnvelopeKind::Text, Some(Uid(id_of([2; 16]))), &text);
     }
     clock.lap("another text");
 

@@ -8,9 +8,13 @@ use protected_core::crypto::Crypto;
 use protected_core::lists::{Action, Class, Entry, List};
 use protected_core::names::{Name, SUITE};
 use protected_core::proof::DeviceProof;
-use protected_core::wire::{hex, id_text};
+use protected_core::wire::{hex, id_text, unhex};
 
 const TIME: u64 = 1_800_000_000;
+const STRANGE: [&str; 2] = [
+    "deadbeefdeadbeefdeadbeefdeadbeef",
+    "000000000000000000000000000000ee",
+];
 
 fn main() {
     let c = Crypto::default();
@@ -45,6 +49,16 @@ fn main() {
     let remove = entry(Some(&list), Action::Remove, tablet, Class::Web, &other)
         .sign(&c, &keys, None)
         .unwrap();
+    // Signed as they should be, and with an id that no answer of a server can say.
+    let strange = STRANGE.map(|id| {
+        let id = unhex(id).unwrap();
+        Entry {
+            by: id,
+            ..entry(None, Action::First, id, Class::Web, &other)
+        }
+        .sign(&c, &other, None)
+        .unwrap()
+    });
     let proof = DeviceProof {
         value: c.random().unwrap(),
         name: Name {
@@ -82,7 +96,8 @@ fn main() {
             "tablet": id_text(&tablet),
             "phoneKey": hex(keys.public()),
             "request": id_text(&request),
-        "time": TIME,
+            "time": TIME,
+            "strange": strange.map(|entry| hex(&entry)),
             "entries": [hex(&first), hex(&add), hex(&remove)],
             "proof": {
                 "value": hex(&proof.value),

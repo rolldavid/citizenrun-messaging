@@ -58,12 +58,16 @@ async function readEntries(
 }
 
 export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessions'>) {
-  function checked(accountId: string, entries: readonly Uint8Array[]): CheckedList | null {
+  function checked(
+    accountId: string,
+    entries: readonly Uint8Array[],
+    now: Date,
+  ): CheckedList | null {
     if (entries.some((entry) => entry.length > PROTECTED_BYTES_MAX.listEntry)) {
       return null;
     }
     try {
-      const list = host.checks.checkList(accountId, entries);
+      const list = host.checks.checkList(accountId, entries, Math.floor(now.getTime() / 1_000));
       return list.account === accountId && list.number === entries.length ? list : null;
     } catch {
       return null;
@@ -206,7 +210,7 @@ export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSe
       return { ok: false, code: 'list_changed' };
     }
     const before = current === null ? [] : await readEntries(tx, accountId, current.identity);
-    const list = checked(accountId, [...before, entry]);
+    const list = checked(accountId, [...before, entry], now);
     if (list === null || (letIn !== undefined) !== (list.newest.request !== null)) {
       return { ok: false, code: 'list_invalid' };
     }
@@ -281,7 +285,7 @@ export function deviceLists(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSe
       return { ok: false, code: 'sign_in_again' };
     }
     await holdIdentity(tx, accountId);
-    const list = checked(accountId, [entry]);
+    const list = checked(accountId, [entry], now);
     if (list === null) {
       return { ok: false, code: 'list_invalid' };
     }

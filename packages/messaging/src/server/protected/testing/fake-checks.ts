@@ -46,11 +46,16 @@ const refuse = (): never => {
 export const fakeKey = (device: Uuid): Hash => fakeHash(`key ${device}`);
 const entryHash = (entry: Entry): Hash => fakeHash(JSON.stringify(entry));
 
-const checkList: SignatureChecks['checkList'] = (account, entries) => {
+const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const checkList: SignatureChecks['checkList'] = (account, entries, now) => {
   let devices: CheckedList['devices'] = [];
   let last: Entry | null = null;
   for (const bytes of entries) {
     const entry = readFake<Entry>(bytes, 'entry');
+    const ids = [entry.account, entry.device, entry.by, entry.gone, entry.request ?? null];
+    if (ids.some((id) => id !== null && !ID.test(id))) {
+      return refuse();
+    }
     const isFirst = last === null;
     if (
       entry.account !== account ||
@@ -70,6 +75,7 @@ const checkList: SignatureChecks['checkList'] = (account, entries) => {
     if (action !== 'remove' && action !== 'recovery_remove') {
       devices = [...devices, { device, deviceClass, signatureKey: fakeKey(device) }];
     }
+    if (entry.time > now + 86_400) throw new ProtectedError('list_ahead');
     last = entry;
   }
   if (last === null) {
