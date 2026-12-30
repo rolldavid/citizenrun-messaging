@@ -45,9 +45,10 @@ export async function unsureAfterKeys(
 export async function unsureAfterEnd(move: Move, chat: Uuid): Promise<void> {
   const row = move.chat(chat);
   if (row?.kind !== 'dm') return;
-  const answered = row.newestOther?.place ?? -Infinity;
+  // Those of a chat before this one lie below its first place, and were judged when that one ended.
+  const answered = row.newestOther?.place ?? 0;
   for (const { order, line } of await ownTexts(move, chat)) {
-    const isSent = line.place !== null && order > answered;
+    const isSent = line.state === 'sent' && order > answered;
     if (isSent && line.isUnsure == null) move.putText({ ...line, isUnsure: 'end' }, order);
   }
 }

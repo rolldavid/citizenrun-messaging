@@ -18,6 +18,13 @@ export const CLIENT_PACE = {
   refusalsInARow: 3,
   /** After so long without another one they are forgotten. */
   refusalsLastSeconds: 24 * 3_600,
+  /**
+   * Pauses before this device begins another period of the same chat: a server at fault, or one that lies to
+   * two devices in turn, makes no chat begin anew without an end. The last one is repeated.
+   */
+  periodSeconds: [0, 300, 3_600, 8 * 3_600],
+  /** After so long without another one they are forgotten. */
+  periodsLastSeconds: 7 * 24 * 3_600,
   /** Packages of a change that came to nothing go with the next try, but no longer than this. */
   sparePackagesSeconds: 7 * 24 * 3_600,
   /** Steps of one chat in a row, far more than a server takes in a minute. Then others have their turn. */

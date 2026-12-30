@@ -117,6 +117,20 @@ describe('a text that may not have been read', () => {
     await ben.write(chat, 'hello?');
     await world.pass(600);
     await rounds(ann, ben);
+    // It went once more by itself.
+    expect((await ownOf(ann, chat)).doubtful).toEqual([]);
+    expect((await ben.reads(chat)).filter((line) => line === 'other: three')).toHaveLength(1);
+  });
+  it('is one of another day the server had left out when it ended the chat', async () => {
+    const { ann, ben, chat } = await two();
+    world.office.hasFrames = false;
+    await ann.write(chat, 'three');
+    world.office.now += 21 * 3_600;
+    world.office.chats.delete(chat);
+    await rounds(ben, ann);
+    await ben.write(chat, 'hello?');
+    await world.pass(600);
+    await rounds(ann, ben);
     expect((await ownOf(ann, chat)).doubtful).toEqual(['three']);
   });
 

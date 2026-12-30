@@ -47,6 +47,8 @@ export type ChatRow = {
   pending: OutgoingChange | null;
   /** Changes and beginnings in a row that came to nothing, and when the next one may be tried. */
   refusals: { count: number; notBefore: UnixSeconds } | null;
+  /** Periods this device has begun of late, and when it may begin the next one. */
+  periods?: { count: number; notBefore: UnixSeconds } | null;
   /**
    * Packages that were asked for such a change. The next try goes with the same ones: a device has few,
    * and a server at fault must not use them up.
@@ -182,6 +184,8 @@ export type TextRow = {
   removeToken: Uint8Array | null;
   /** Of an own text to one person: the identity whose devices can open it. */
   sealedFor?: Hash | null;
+  /** The chats this device has read it in before it went again. */
+  stoodIn?: readonly Uuid[];
   /** Why this person may not have read an own text (`unsure.ts`). */
   isUnsure?: 'keys' | 'end' | 'place' | null;
   /** It was sent again under this id, and is not shown any more. */
@@ -250,6 +254,8 @@ export type OutgoingRow = {
   isWanted: boolean;
   /** Its chat was deleted while no answer had come: it is not shown, and not sent again. */
   isDropped: boolean;
+  /** It was sent before, and the server has lost its chat. Whether it is there is asked first. */
+  goesAgain?: boolean;
   replyTo: Uuid | null;
   content: ProtectedContent;
   files: readonly Uint8Array[];

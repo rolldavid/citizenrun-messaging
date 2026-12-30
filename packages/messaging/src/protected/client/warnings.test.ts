@@ -289,7 +289,10 @@ describe('a chat the server says it does not know any more', () => {
     await world.pass(30);
     await rounds(ben, ann, ben);
     // Where the old one ended a line says so: what was withheld last has a trace.
-    expect(await ben.reads(chat)).toEqual([...before, '(restarted)', 'me: ok']);
+    // Ann's texts without an answer went once more by themselves, and the server withholds that one again.
+    const late = '(missing)';
+
+    expect(await ben.reads(chat)).toEqual([...before, '(restarted)', 'me: ok', late]);
     const { chat: now } = ben.chat(chat);
     expect(now).not.toBe(chat);
     expect((await thread(ben, chat))?.chat.orderDiffers).toBe(true);
@@ -411,7 +414,11 @@ describe('a former device that begins another chat', () => {
       await ann.write(chat, 'Which account?');
       await world.pass(60);
       await rounds(ann, old, fresh, ann);
-      expect((await fresh.reads(second.chat)).at(-1)).toBe('other: Which account?');
+      // The phone's own text had no answer in the chat that was lost: it went once more, behind the others.
+      expect((await fresh.reads(second.chat)).slice(-2)).toEqual([
+        'other: Which account?',
+        'me: this is my new phone',
+      ]);
       expect(await old.reads(second.chat)).not.toContain('other: Which account?');
       const lines = await ann.reads(chat);
       expect(lines.slice(0, seen.length)).toEqual(seen);

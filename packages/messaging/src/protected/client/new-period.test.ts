@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Uuid } from '../types.ts';
 import { lyingServer, World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
+import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 
 // A chat that lost a change goes on in a new period. Whatever becomes of the request for it, this device
@@ -176,16 +177,23 @@ describe('a server that was set back', () => {
     for (const who of [ann, ben]) await who.engine.sync();
     const words = async (who: Device): Promise<string[]> =>
       (await who.reads(chat)).map((line) => line.replace(/^\w+: /, ''));
-    for (const who of [ann, ben]) {
+    // Everything is there once, for both, and nothing is in doubt. Ben's text without an answer went once
+    // more when its chat was lost: with him it stands where that was found out.
+    const inOrder = [
+      [ann, ['one', 'two', 'three', 'four', 'five']],
+      [ben, ['one', 'three', 'four', 'two', 'five']],
+    ] as const;
+    for (const [who, order] of inOrder) {
       const read = await words(who);
-      expect(read.filter((line) => !line.startsWith('('))).toEqual([
-        'one',
-        'two',
-        'three',
-        'four',
-        'five',
-      ]);
+      expect(read.filter((line) => !line.startsWith('('))).toEqual(order);
       expect(read).toContain('(restarted)');
+      expect(read).not.toContain('(missing)');
+      const thread = await chatsOf(who.engine).thread({ chat, before: null, limit: 100 });
+      const doubts = (thread?.lines ?? []).filter(
+        (line) => line.type === 'text' && line.isOwn && line.mayBeUnread,
+      );
+
+      expect(doubts).toEqual([]);
     }
   });
 });
