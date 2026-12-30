@@ -152,7 +152,7 @@ Every call that returns `writes` is followed by **one transaction** that stores 
 | Lowest version        | iOS 18.0, as Apple's SDK marks these types. Passkeys alone need 15.0                                                                                                                                               | Passkeys need Android 9. **No lowest version for `prf` is known to us**: it depends on the application that keeps the passkeys, so the module finds out by asking |
 | The application needs | the entitlement for associated domains with `webcredentials:` and the domain's file                                                                                                                                | the domain's `assetlinks.json` with the application's certificate                                                                                                 |
 
-No answer to `prf`, or a system that is too old, is `passkey_unsupported`; closing the system's window is `passkey_cancelled`. In both cases nothing has changed.
+No answer to `prf`, or a system that is too old, is `passkey_unsupported`; closing the system's window is `passkey_cancelled`. In both cases nothing has changed. After `passkey_unsupported` the screens say that this phone cannot use a passkey for this, and offer a second device.
 
 Open, and only a real phone can show it:
 
