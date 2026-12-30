@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["check", "server"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.94"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Both move together, and only by hand: another version may write another tree.
+akd = { version = "=0.13.1", default-features = false, features = ["public_auditing", "whatsapp_v1"] }
+akd_core = { version = "=0.13.1", default-features = false, features = ["vrf", "whatsapp_v1", "protobuf"] }
+protobuf = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,13 @@
+[package]
+name = "key-log-check"
+description = "Checks what a key log proves: the newest value of a name, or its history."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+akd_core.workspace = true
+# The reader `akd_core` itself uses for its proofs.
+protobuf.workspace = true
