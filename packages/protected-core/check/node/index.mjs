@@ -1,4 +1,5 @@
 // The checks of a server, for Node. One copy of the module for a process; every call stands alone.
+import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import { URL } from 'node:url';
 import * as built from './protected_core_check.js';
@@ -32,8 +33,18 @@ const all = (entries) => {
   return list;
 };
 
+const listOf = (answer) => {
+  const { state, ...list } = JSON.parse(answer);
+  return { ...list, state: Uint8Array.from(Buffer.from(state, 'hex')) };
+};
+
 export const checkList = (account, entries) =>
-  run(() => JSON.parse(built.checkList(account, all(entries))));
+  run(() => listOf(built.checkList(account, all(entries))));
+export const checkNext = (account, head, state, entries) =>
+  run(() => {
+    const { identity, number, hash } = head;
+    return listOf(built.checkNext(account, identity, number, hash, state, all(entries)));
+  });
 export const checkProof = (device, session, value, signature) =>
   run(() => {
     const { account, device: id, signatureKey } = device;

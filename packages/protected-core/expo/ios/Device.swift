@@ -1,12 +1,6 @@
 import Foundation
 import ProtectedCoreRust
 
-/// Carries one of the codes of the interface and nothing else.
-struct CodeError: Error, Equatable {
-  let code: String
-  static let internalError = CodeError(code: "internal")
-}
-
 /// The core of one device. It is closed when the last reference goes.
 final class Device {
   let id: String

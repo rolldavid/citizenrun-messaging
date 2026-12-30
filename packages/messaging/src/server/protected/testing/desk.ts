@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm';
 import { fromBase64Url, toBase64Url } from '../../../protected/client/bytes.ts';
 import { ServerRefusal } from '../../../protected/client/http-post.ts';
 import type { HttpPostHost, PostRequest } from '../../../protected/client/http-post.ts';
-import { kit } from '../../../protected/testing/kit.ts';
+import { answerOf, kit } from '../../../protected/testing/kit.ts';
 import { routeOf } from '../../../protected/testing/office.ts';
 import type { Fault, OfficeOfTests, SessionOfTests } from '../../../protected/testing/office.ts';
 import type {
@@ -262,7 +262,7 @@ export class Desk implements OfficeOfTests {
       account,
       identity: all.identity,
       entries: news.entries.map(toBase64Url),
-      proof: proof === null ? null : { ...proof, bytes: toBase64Url(proof.bytes) },
+      proof: proof === null ? null : answerOf(proof),
       handleProof: null,
     };
   }

@@ -2,6 +2,7 @@
 //! nothing may be left over, and there is one way to write each value.
 
 use crate::error::{Error, Result};
+use crate::limits::COUNT_MAX;
 
 pub const SUITE_NUMBER: u16 = crate::names::SUITE as u16;
 
@@ -24,9 +25,10 @@ pub enum Format {
     RecoveryKey = 13,
     ArchivePiece = 14,
     Record = 15,
-    LogValue = 16,
     LinkOffer = 17,
     RosterChange = 19,
+    LogState = 20,
+    ListHead = 21,
 }
 const VERSION: u16 = 1;
 
@@ -35,9 +37,12 @@ pub struct Writer(Vec<u8>);
 
 impl Writer {
     pub fn new(format: Format) -> Self {
+        Self::of_version(format, VERSION)
+    }
+    pub fn of_version(format: Format, version: u16) -> Self {
         Self::default()
             .u16(format as u16)
-            .u16(VERSION)
+            .u16(version)
             .u16(SUITE_NUMBER)
     }
     pub fn raw(mut self, bytes: &[u8]) -> Self {
@@ -82,12 +87,24 @@ impl Writer {
 
 pub struct Reader<'a>(&'a [u8]);
 
+/// A number from outside that no true one can be is refused before it is stored.
+pub fn within(number: u64, most: u64) -> Result<u64> {
+    if number > most {
+        return Err(Error::Malformed);
+    }
+    Ok(number)
+}
+
 impl<'a> Reader<'a> {
     pub fn plain(bytes: &'a [u8]) -> Self {
         Self(bytes)
     }
     /// Refuses what is too large before it looks at anything else.
     pub fn new(format: Format, bytes: &'a [u8], max: usize) -> Result<Self> {
+        Self::up_to(format, VERSION, bytes, max).map(|(reader, _)| reader)
+    }
+    /// A format that has more than one version. The answer names the one these bytes have.
+    pub fn up_to(format: Format, newest: u16, bytes: &'a [u8], max: usize) -> Result<(Self, u16)> {
         if bytes.len() > max {
             return Err(Error::Malformed);
         }
@@ -95,15 +112,17 @@ impl<'a> Reader<'a> {
         if reader.u16()? != format as u16 {
             return Err(Error::Malformed);
         }
-        match reader.u16()? {
-            VERSION => {}
-            0 => return Err(Error::Malformed),
-            _ => return Err(Error::TooNew),
+        let version = reader.u16()?;
+        if version == 0 {
+            return Err(Error::Malformed);
+        }
+        if version > newest {
+            return Err(Error::TooNew);
         }
         if reader.u16()? != SUITE_NUMBER {
             return Err(Error::WrongSuite);
         }
-        Ok(reader)
+        Ok((reader, version))
     }
     pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         if self.0.len() < len {
@@ -127,6 +146,10 @@ impl<'a> Reader<'a> {
     }
     pub fn u64(&mut self) -> Result<u64> {
         self.array().map(u64::from_be_bytes)
+    }
+    /// A time, a place or a size.
+    pub fn count(&mut self) -> Result<u64> {
+        within(self.u64()?, COUNT_MAX)
     }
     pub fn opt<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
         match self.u8()? {

@@ -18,8 +18,15 @@ export const PROTECTED_LIMITS = {
    */
   suite: 0x0020,
   devicesPerAccount: 5,
-  /** Entries of one identity. After them devices only go; whoever wants another begins a new identity. */
+  /**
+   * Entries of one identity. A longer list is `list_full` for every device, before a signature is
+   * looked at. Whoever wants another device then begins a new identity: `lists.reset` always works.
+   */
   listEntries: 256,
+  /** So many of them, the last ones, are only for taking devices off and for the recovery key. */
+  listReserve: 16,
+  /** The largest period of a chat and the largest epoch of a group or of the log. */
+  turnMax: 2_147_483_647,
   groupPeople: 1_000,
   groupDevices: 3_000,
   /** Devices added to a running group with one change. A start may bring in all at once. */
@@ -50,8 +57,10 @@ export const PROTECTED_LIMITS = {
   contactLogCheckSeconds: 3 * DAY,
   /** So long the log may lack the newest own entry before the person is warned. */
   ownEntryInLogSeconds: 2 * DAY,
-  /** A log state older than this starts no new chat. */
-  logStateFreshSeconds: 3 * DAY,
+  /** An older log state says nothing about now: the server is asked again. An honest log signs each hour. */
+  logStateFreshSeconds: 6 * HOUR,
+  /** So long the server may take to settle a state that somebody named. Then it counts as another log. */
+  namedStateSeconds: 1 * DAY,
   deviceProofSeconds: 600,
   requestTexts: 3,
   requestLastsSeconds: 30 * DAY,
@@ -69,6 +78,8 @@ export const PROTECTED_LIMITS = {
 /** The most bytes of each thing that travels. Whatever is larger is refused before it is read. */
 export const PROTECTED_BYTES_MAX = {
   listEntry: 16 * KB,
+  /** What a server keeps beside the newest entry. No device gets it. */
+  listHead: 32 * KB,
   package: 12 * KB,
   text: 32 * KB,
   /** The first change after a start in the largest group, with a hundred devices added. */
@@ -95,7 +106,8 @@ export const PROTECTED_FORMATS = {
   listEntry: { number: 2, version: 1 },
   roster: { number: 4, version: 1 },
   binding: { number: 5, version: 1 },
-  text: { number: 6, version: 1 },
+  /** Version 1 is read as well. The part beside the encryption stays at version 1. */
+  text: { number: 6, version: 2 },
   linkCode: { number: 7, version: 1 },
   linkAnswer: { number: 9, version: 1 },
   compareCode: { number: 10, version: 1 },
@@ -107,6 +119,8 @@ export const PROTECTED_FORMATS = {
   logValue: { number: 16, version: 1 },
   linkOffer: { number: 17, version: 1 },
   rosterChange: { number: 19, version: 1 },
+  logState: { number: 20, version: 1 },
+  listHead: { number: 21, version: 1 },
 } as const;
 
 // ---------------------------------------------------------------------------------------------------
@@ -227,6 +241,8 @@ export const PROTECTED_ERRORS = [
   'list_invalid',
   'list_older',
   'list_fraud',
+  /** More entries than one identity has. */
+  'list_full',
   'signature_invalid',
   'too_many_devices',
   'too_many_people',
@@ -611,6 +627,14 @@ export type OpenedText = {
   contentHash: Hash;
   /** Running numbers of this sender that never came. */
   missingBefore: number;
+  /**
+   * The last text its author had read when this one was sealed, in the order of the author's device. Its
+   * own texts count once the server has given them back; places without a text, changes and what could not
+   * be read do not. It goes on through a new period. Null when there was none, and in a text of a device
+   * that did not say it yet. The author's word: the core does not judge it, whoever shows the texts
+   * compares.
+   */
+  authorRead: { place: number; message: Uuid } | null;
   /** The newest log state the sender has seen; compared already when this device knew that epoch. */
   logState: LogState | null;
   /** The sender's own list is newer than the one known here: it is fetched before anything is sent. */
@@ -634,7 +658,14 @@ export type Opened = Moved & {
     /** This device was taken out; its keys for the chat are gone. */
     | { type: 'out'; place: number; by: DeviceRef }
     /** Could not be read. The place is passed; a change of this kind makes the chat `broken`. */
-    | { type: 'unreadable'; place: number; kind: Envelope['kind']; error: ProtectedErrorCode };
+    | {
+        type: 'unreadable';
+        place: number;
+        kind: Envelope['kind'];
+        error: ProtectedErrorCode;
+        /** Who wrote the text, where that much was certain: always with `log_split`. */
+        from: DeviceRef | null;
+      };
   status: ChatBrief;
 };
 
@@ -678,6 +709,11 @@ export type ProtectedContent =
   | { t: 'own_device'; device: Uuid; name: string }
   /** What this person has read, sent together after a pause. */
   | { t: 'own_read'; chats: readonly { chat: Uuid; place: number }[] }
+  /**
+   * "Delete conversation": up to the place this device had read itself. Another device does it once it has
+   * read that far, never before: the place is no reason to keep back what comes.
+   */
+  | { t: 'own_cleared'; chat: Uuid; place: number }
   | { t: 'own_draft'; chat: Uuid; body: string | null; time: UnixSeconds }
   /** History for a new device, the newest first: a file of `HistoryLine`s, one JSON object a line. */
   | { t: 'own_history'; request: Uuid; part: number; parts: number }
@@ -762,7 +798,8 @@ export interface FileOpener {
 
 /**
  * Where the secret of a passkey comes from. On the web a page asks for it and hands it over; on a phone
- * the module asks by itself, so that no secret passes through JavaScript.
+ * the module asks by itself, so that no secret passes through JavaScript. `options` is the request of
+ * WebAuthn as JSON without `extensions`: the module adds the salt.
  */
 export type PasskeySecret =
   { type: 'prf'; credential: Base64Url; output: Uint8Array } | { type: 'ask'; options: string };
@@ -796,13 +833,27 @@ export type RecoveredDevice = Moved & {
 // ---------------------------------------------------------------------------------------------------
 // The log
 
-/** What `akd` proves, as bytes of its own format. */
-export type LogProof = {
-  /** `lookup`: the newest value of a name. `history`: every value of a name. */
-  type: 'lookup' | 'history';
+/** A state as the log signed it. The core checks the signature and nobody else has to. */
+/** What somebody named in a text. It is that person's word: the log has not confirmed it. */
+export type NamedLogState = {
   state: LogState;
-  /** When the server made the state. */
+  chat: Uuid;
+  account: Uuid;
+  /** Since when a word of this person waits for the log. */
+  since: UnixSeconds;
+};
+export type SignedLogState = {
+  state: LogState;
+  /** When this was the newest state, by the log's word. */
   time: UnixSeconds;
+  /** Which key signed: SHA-384 of the public one. */
+  signer: Hash;
+  signature: Uint8Array;
+};
+/** What `akd` proves, as bytes of its own format. */
+export type LogProof = SignedLogState & {
+  /** `lookup`: the newest value of a name. `history`: its values since the one checked last. */
+  type: 'lookup' | 'history';
   bytes: Uint8Array;
 };
 export type LogName = { type: 'account'; account: Uuid } | { type: 'handle'; handle: string };
@@ -814,16 +865,23 @@ export type LogKeys = {
   vrf: Uint8Array;
   /** The first state this app accepts. */
   first: LogState;
+  /** Public keys of ML-DSA-44 that sign the states: the one in use, and the one kept in reserve. */
+  signers: readonly Uint8Array[];
 };
 
 export type OwnLogCheck = Moved & {
   result:
     | 'fine'
-    /** After `ownEntryInLogSeconds` the log still lacks the newest own entry: the person is warned. */
+    /**
+     * The log still lacks the newest own entry, `ownEntryInLogSeconds` after it was made, or nobody
+     * holds the own handle there any more: the person is warned. By the time of the state, so that a log
+     * that stands still warns nobody.
+     */
     | 'not_there_yet'
     /** An entry under this name that none of the own devices made. */
     | 'foreign_entry';
-  values: readonly { value: LogValue; epoch: number }[];
+  /** The newest first. Null: the name was given up there. */
+  values: readonly { value: LogValue | null; epoch: number }[];
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -947,8 +1005,11 @@ export interface ProtectedCore {
     make(account: Uuid, now: UnixSeconds): Promise<SafetyNumber>;
     /** A scanned code. A match is remembered with the list it holds for. */
     scan(account: Uuid, code: string, now: UnixSeconds): Promise<Comparison>;
-    /** The person says that the digits are the same. */
-    confirm(account: Uuid, now: UnixSeconds): Promise<Comparison>;
+    /**
+     * The person says that the digits are the same: `code` is the one `make` gave with those on the screen.
+     * When it is not the code of now, `matches` is false and nothing is remembered.
+     */
+    confirm(account: Uuid, code: string, now: UnixSeconds): Promise<Comparison>;
   };
 
   readonly files: {
@@ -995,12 +1056,30 @@ export interface ProtectedCore {
   };
 
   readonly log: {
-    lookup(name: LogName, proof: LogProof): Promise<{ value: LogValue }>;
+    /** Null: the name was given up. */
+    lookup(
+      name: LogName,
+      proof: LogProof,
+      now: UnixSeconds,
+    ): Promise<Moved & { value: LogValue | null }>;
+    /**
+     * The daily look at the own account and handle, with a proof of type `history`. `list_older`: the
+     * log has an entry of the own list that this device has not learned. It learns the own list and asks
+     * again; is it `list_older` once more, nobody can show that entry, and it is shown as a foreign one.
+     */
     own(name: LogName, proof: LogProof, now: UnixSeconds): Promise<OwnLogCheck>;
-    /** States that texts named and this device never saw. The server is asked for each. */
-    unsettled(): Promise<readonly LogState[]>;
-    /** The server's state of that epoch. Throws `log_split` when a text named another root. */
-    settle(state: LogState): Promise<Moved>;
+    /** The number of the newest entry checked, for the query of `GET /chat-log/own`. */
+    checked(name: LogName): Promise<number | null>;
+    /**
+     * States that texts named and this device never saw: the newest word of each person in each chat.
+     * The server is asked for each epoch.
+     */
+    unsettled(): Promise<readonly NamedLogState[]>;
+    /**
+     * The server's state of that epoch. `split`: who named another root of it, told once. Throws
+     * `log_split` when the log itself signed two roots of one epoch.
+     */
+    settle(given: SignedLogState): Promise<Moved & { split: readonly NamedLogState[] }>;
     newest(): Promise<LogState | null>;
   };
 
@@ -1060,14 +1139,14 @@ export const PROTECTED_SERVER_ERRORS = {
   period_over: 409,
   members_changed: 409,
   list_changed: 409,
+  /** The entries of this identity are used up, or all but `listReserve` and this one is not for them. */
+  list_full: 409,
   state_old: 409,
   /** A readable private message. The server takes none. */
   chat_protected: 409,
   /** Names the pieces the server does not have. */
   tree_missing: 409,
   archive_moved: 409,
-  /** `listEntries` are used up. */
-  list_full: 409,
   proof_invalid: 403,
   device_not_active: 403,
   too_many_changes: 429,
@@ -1108,6 +1187,11 @@ export type ProtectedTables = {
     created_at: Date;
     list_number: number;
     list_hash: Uint8Array;
+    /**
+     * What the check of the list gave out at that number, written with it. Null, or `state_old` from
+     * `checkNext`: all entries are read once, and what that gives out is kept.
+     */
+    list_state: Uint8Array | null;
   };
   chat_key_packages: {
     id: Uuid;
@@ -1234,12 +1318,8 @@ export type DeviceListAnswer = {
   proof: LogProofAnswer | null;
   handleProof: LogProofAnswer | null;
 };
-export type LogProofAnswer = {
-  type: LogProof['type'];
-  state: LogState;
-  time: UnixSeconds;
-  bytes: Base64Url;
-};
+export type SignedLogStateAnswer = Omit<SignedLogState, 'signature'> & { signature: Base64Url };
+export type LogProofAnswer = SignedLogStateAnswer & { type: LogProof['type']; bytes: Base64Url };
 export type InvitationBody = {
   welcome: Base64Url;
   devices: readonly (DeviceRef & { secrets: Base64Url })[];
@@ -1338,7 +1418,7 @@ export type ProtectedRoutes = {
     body: { device: Uuid; value: Base64Url; signature: Base64Url };
     answer: null;
   };
-  /** `expected` is the number of the entry before. 409 `list_changed`. */
+  /** `expected` is the number of the entry before. 409 `list_changed`, `list_full`. */
   'POST /chat-devices/entries': {
     body: { entry: Base64Url; expected: number; device: { signatureKey: Base64Url } | null };
     answer: { number: number };
@@ -1517,9 +1597,13 @@ export type ProtectedRoutes = {
   };
   'GET /chat-log/state': {
     query: { epoch?: number };
-    answer: { state: LogState; time: UnixSeconds };
+    answer: SignedLogStateAnswer;
   };
-  'GET /chat-log/own': { answer: { account: LogProofAnswer; handle: LogProofAnswer | null } };
+  /** `account` and `handle` are what `log.checked` gives, left out where it is null. */
+  'GET /chat-log/own': {
+    query: { account?: number; handle?: number };
+    answer: { account: LogProofAnswer; handle: LogProofAnswer | null };
+  };
   /** For a watcher outside: that nothing was taken away between two states. No device asks for it. */
   'GET /chat-log/follow': { query: { from: number; to: number }; answer: { proof: Base64Url } };
 };

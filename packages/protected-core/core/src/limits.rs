@@ -3,6 +3,14 @@
 
 pub const CONTRACT_VERSION: u16 = 1;
 pub const DEVICES_PER_ACCOUNT: usize = 5;
+/// Entries of one identity. The last ones are for taking devices out and for the recovery key.
+pub const LIST_ENTRIES: usize = 256;
+pub const LIST_RESERVE: usize = 16;
+/// The largest period of a chat and the largest epoch of a group or a log. At a change a minute one
+/// would come there after 4,000 years.
+pub const TURN_MAX: u64 = 2_147_483_647;
+/// The largest time or place: the largest whole number JavaScript counts exactly.
+pub const COUNT_MAX: u64 = 9_007_199_254_740_991;
 pub const GROUP_PEOPLE: usize = 1_000;
 pub const GROUP_DEVICES: usize = 3_000;
 pub const ADD_PER_CHANGE: usize = 100;
@@ -14,7 +22,7 @@ pub const LINK_SECONDS: u64 = 600;
 pub const PACKAGE_LASTS: u64 = 84 * DAY;
 pub const PACKAGES_AT_ONCE: usize = 100;
 pub const OWN_ENTRY_IN_LOG: u64 = 2 * DAY;
-pub const LOG_STATE_FRESH: u64 = 3 * DAY;
+pub const LOG_STATE_FRESH: u64 = 6 * 3_600;
 pub const ARCHIVE_STALE: u64 = 14 * DAY;
 pub const FILES_PER_TEXT: usize = 10;
 pub const DEVICE_NAME: usize = 60;
@@ -30,6 +38,7 @@ const KB: usize = 1024;
 pub mod max {
     use super::KB;
     pub const LIST_ENTRY: usize = 16 * KB;
+    pub const LIST_HEAD: usize = 32 * KB;
     pub const PACKAGE: usize = 12 * KB;
     pub const TEXT: usize = 32 * KB;
     pub const CHANGE: usize = 8 * 1024 * KB;
@@ -54,7 +63,9 @@ pub mod max {
 pub const FORMER_LISTS: usize = 5;
 /// Text is padded to a multiple of this, so that its length says less.
 pub const PADDING: usize = 256;
-/// Log states a device remembers, and those of others it has not checked yet.
+/// Log states a device remembers.
 pub const LOG_STATES: usize = 200;
+/// Words of others on the log that wait for its answer. The oldest goes first.
+pub const NAMED_STATES: usize = 100;
 /// Own texts whose place has not been read yet, and refused ones that might still arrive.
 pub const OUTBOX: usize = 200;

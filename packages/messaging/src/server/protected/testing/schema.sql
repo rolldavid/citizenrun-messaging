@@ -26,6 +26,7 @@ create table chat_identities (
   created_at timestamptz not null default now(),
   list_number integer not null,
   list_hash bytea not null,
+  list_state bytea,
   constraint chat_identities_pkey primary key (account_id, identity),
   constraint chat_identities_state_check check (state in ('current', 'replaced')),
   constraint chat_identities_number_check check (list_number >= 1)

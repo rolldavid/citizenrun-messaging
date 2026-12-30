@@ -43,6 +43,7 @@ const STEPS: Record<ProtectedErrorCode, Step> = {
   too_new: 'update',
   wrong_suite: 'update',
   list_fraud: 'stop',
+  list_full: 'learn',
   log_split: 'stop',
   unknown_chat: 'reload',
   chat_not_open: 'reload',

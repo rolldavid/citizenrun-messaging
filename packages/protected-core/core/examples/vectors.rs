@@ -21,7 +21,7 @@ fn main() {
         account,
         identity: list.map(|l| l.identity),
         number: list.map_or(1, |l| l.number() + 1),
-        previous: list.map(List::hash),
+        previous: list.map(|list| list.hash()),
         action,
         device,
         class,

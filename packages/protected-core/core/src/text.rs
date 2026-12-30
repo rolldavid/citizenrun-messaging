@@ -6,8 +6,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Error, Result};
 use crate::json::{Hex, Uid};
-use crate::limits::{max, DEVICE_NAME, FILES_PER_TEXT, GROUP_PEOPLE};
-use crate::wire::{Format, Hash, Id, Reader, Writer};
+use crate::limits::{max, COUNT_MAX, DEVICE_NAME, FILES_PER_TEXT, GROUP_PEOPLE, TURN_MAX};
+use crate::wire::{within, Format, Hash, Id, Reader, Writer};
 
 /// The key of one encrypted file. It stands only inside a text and in the sealed handle of a device.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -29,7 +29,7 @@ impl FileKey {
         Ok(Self {
             key: r.array()?,
             nonce: r.array()?,
-            size: r.u64()?,
+            size: r.count()?,
             hash: r.array()?,
         })
     }
@@ -41,6 +41,23 @@ pub struct LogState {
     pub root: Hex<32>,
 }
 
+/// The place and the id of a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextAt {
+    pub place: u64,
+    pub message: Uid,
+}
+
+/// What the author had read when the text was sealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// Version 1 of the format: the last place of any kind, which says nothing about the texts.
+    Place(u64),
+    /// Version 2: the last text in the order of its device, its own ones included.
+    Text(Option<TextAt>),
+}
+const NEWEST: u16 = 2;
+
 pub struct Text {
     pub time: u64,
     pub reply_to: Option<Id>,
@@ -50,7 +67,7 @@ pub struct Text {
     /// two such counts is what is missing between two texts.
     pub before: u32,
     pub own_list: (u32, Hash),
-    pub place: u64,
+    pub seen: Seen,
     pub log: Option<LogState>,
     pub files: Vec<FileKey>,
     pub body: Vec<u8>,
@@ -76,14 +93,21 @@ impl Text {
         let log = self
             .log
             .map(|log| Writer::default().u64(log.epoch).raw(&log.root.0).done());
-        Writer::new(Format::Text)
+        let seen = match self.seen {
+            Seen::Place(place) => (1, Writer::default().u64(place)),
+            Seen::Text(text) => {
+                let text = text.map(|t| Writer::default().u64(t.place).raw(&t.message.0).done());
+                (NEWEST, Writer::default().opt(text.as_deref()))
+            }
+        };
+        Writer::of_version(Format::Text, seen.0)
             .u64(self.time)
             .opt(self.reply_to.as_ref().map(|r| r.as_slice()))
             .u32(self.running)
             .u32(self.before)
             .u32(self.own_list.0)
             .raw(&self.own_list.1)
-            .u64(self.place)
+            .raw(&seen.1.done())
             .opt(log.as_deref())
             .vec(&files.done())
             .vec(&self.body)
@@ -105,17 +129,26 @@ impl Text {
     }
 
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(Format::Text, bytes, max::TEXT)?;
+        let (mut r, version) = Reader::up_to(Format::Text, NEWEST, bytes, max::TEXT)?;
         let text = Self {
-            time: r.u64()?,
+            time: r.count()?,
             reply_to: r.opt(Reader::array)?,
             running: r.u32()?,
             before: r.u32()?,
             own_list: (r.u32()?, r.array()?),
-            place: r.u64()?,
+            seen: if version == 1 {
+                Seen::Place(r.count()?)
+            } else {
+                Seen::Text(r.opt(|r| {
+                    Ok(TextAt {
+                        place: r.count()?,
+                        message: Uid(r.array()?),
+                    })
+                })?)
+            },
             log: r.opt(|r| {
                 Ok(LogState {
-                    epoch: r.u64()?,
+                    epoch: within(r.u64()?, TURN_MAX)?,
                     root: Hex(r.array()?),
                 })
             })?,
@@ -209,6 +242,11 @@ enum Content {
     OwnRead {
         chats: Vec<ReadPlace>,
     },
+    /// A conversation deleted by the person, up to a place. Whoever hears it judges the place itself.
+    OwnCleared {
+        chat: Uid,
+        place: u64,
+    },
     OwnDraft {
         chat: Uid,
         body: Option<String>,
@@ -234,7 +272,7 @@ enum Content {
     },
 }
 
-const KINDS: [&str; 17] = [
+const KINDS: [&str; 18] = [
     "text",
     "shared",
     "remove",
@@ -248,6 +286,7 @@ const KINDS: [&str; 17] = [
     "own_blocked",
     "own_packages",
     "own_read",
+    "own_cleared",
     "own_draft",
     "own_history",
     "own_history_wanted",
@@ -295,6 +334,9 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
         Content::Leave => Meaning::Leave,
         Content::OwnSummary { .. } => Meaning::Summary,
         Content::OwnArchive { .. } => Meaning::Archive,
+        Content::OwnCleared { place, .. } if *place > COUNT_MAX || files > 0 => {
+            return Err(Error::Malformed)
+        }
         Content::OwnPackages { count, .. } if *count != files => return Err(Error::Malformed),
         Content::OwnPackages { .. } | Content::OwnHistoryWanted { .. } => Meaning::Newcomer,
         Content::OwnDevice { name, .. } if name.chars().count() > DEVICE_NAME => {
@@ -306,4 +348,79 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
         _ => Meaning::Plain,
     };
     Ok(meaning)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Byte for byte what a device wrote before texts named the last one their author had read.
+    #[test]
+    fn a_text_of_the_version_before_is_still_read_and_says_nothing_of_what_was_read() {
+        let head = |version: u8| vec![0, 6, 0, version, 0, 0x20];
+        let start = [
+            &[0, 0, 0, 0, 0, 0, 0, 9, 0][..], // time, no reply
+            &[0, 0, 0, 2, 0, 0, 0, 1],        // running number, texts before
+            &[0, 0, 0, 3],
+            &[7; 48],
+        ]
+        .concat();
+        let end = [&[0, 0][..], &[5], b"words"].concat(); // no log state, no files, the words
+        let old = [
+            head(1),
+            start.clone(),
+            vec![0, 0, 0, 0, 0, 0, 0, 8],
+            end.clone(),
+        ]
+        .concat();
+        let read = Text::read(&old).unwrap();
+        assert_eq!(read.seen, Seen::Place(8));
+        assert_eq!((read.time, &*read.body), (9, &b"words"[..]));
+        assert_eq!(read.bytes(), old);
+
+        let at = [&[1, 0, 0, 0, 0, 0, 0, 0, 8][..], &[4; 16]].concat();
+        let new = [head(2), start.clone(), at, end.clone()].concat();
+        let read = Text::read(&new).unwrap();
+        let last = TextAt {
+            place: 8,
+            message: Uid([4; 16]),
+        };
+        assert_eq!(read.seen, Seen::Text(Some(last)));
+        assert_eq!(read.bytes(), new);
+        let none = [head(2), start.clone(), vec![0], end.clone()].concat();
+        assert_eq!(Text::read(&none).unwrap().seen, Seen::Text(None));
+
+        // The parts of one version under the number of the other, and a version that is still to come.
+        let mut mixed = old.clone();
+        mixed[3] = 2;
+        assert!(Text::read(&mixed).is_err());
+        let mut mixed = new.clone();
+        mixed[3] = 1;
+        assert!(Text::read(&mixed).is_err());
+        assert_eq!(
+            Text::read(&[head(3), start, end].concat()).err(),
+            Some(Error::TooNew)
+        );
+    }
+
+    #[test]
+    fn that_a_conversation_was_deleted_is_said_in_the_own_group_alone() {
+        let id = "01010101-0101-0101-0101-010101010101";
+        let word = |place: &str| format!(r#"{{"t":"own_cleared","chat":"{id}","place":{place}}}"#);
+        let read = |word: &str, files, own, group| read_content(word.as_bytes(), files, own, group);
+        for place in ["0", "7", "9007199254740991"] {
+            assert_eq!(read(&word(place), 0, true, false), Ok(Meaning::Plain));
+            for group in [false, true] {
+                assert_eq!(read(&word(place), 0, false, group), Err(Error::Malformed));
+            }
+            assert_eq!(read(&word(place), 1, true, false), Err(Error::Malformed));
+        }
+        for place in ["9007199254740992", "-1", "1.5", "null", "\"7\""] {
+            assert_eq!(
+                read(&word(place), 0, true, false),
+                Err(Error::Malformed),
+                "{place}"
+            );
+        }
+    }
 }

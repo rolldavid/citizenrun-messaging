@@ -3,6 +3,8 @@ import type {
   DevicePackage,
   Envelope,
   Invitation,
+  LogName,
+  LogProof,
   LogState,
   OpenedText,
   ProtectedContent,
@@ -10,7 +12,14 @@ import type {
   StateWrite,
   Uuid,
 } from '../types.ts';
-import { FAKE_MARK, fakeCores, fakeHash, fakeLogProof } from './fake-core.ts';
+import {
+  FAKE_MARK,
+  fakeCores,
+  fakeHash,
+  fakeLogKeys,
+  fakeLogProof,
+  fakeLogState,
+} from './fake-core.ts';
 
 const ANN = '00000000-0000-4000-8000-00000000000a';
 const BEN = '00000000-0000-4000-8000-00000000000b';
@@ -28,6 +37,9 @@ const newId = (): Uuid => {
   count += 1;
   return `00000000-0000-4000-9000-${String(count).padStart(12, '0')}`;
 };
+
+/** What the app of these tests carries of the log. */
+const LOG = fakeLogKeys({ epoch: 0, root: fakeHash('root 0') });
 
 /** The server of these tests: lists, log and one queue for each chat. */
 class Server {
@@ -186,7 +198,7 @@ const bodies = (items: Awaited<ReturnType<Device['read']>>): (string | null)[] =
 
 async function device(server: Server, account: Uuid): Promise<Device> {
   const open = fakeCores();
-  const core = await open({ account, deviceClass: 'ios', keep: 'trusted', records: [], log: null });
+  const core = await open({ account, deviceClass: 'ios', keep: 'trusted', records: [], log: LOG });
   const made = new Device(core, server);
   made.keep((await core.begin(NOW)).writes);
   return made;
@@ -259,7 +271,7 @@ describe('the core of tests', () => {
       deviceClass: 'ios',
       keep: 'trusted',
       records: records.filter(({ key }) => !key.startsWith('chat/')),
-      log: null,
+      log: LOG,
     });
     expect((await core.begin(NOW)).state).toBe('active');
     expect(core.device.device).toBe(ben.core.device.device);
@@ -426,6 +438,76 @@ describe('the core of tests', () => {
     expect(await ann.read(CHAT)).toMatchObject([{ type: 'text', missingBefore: 0 }]);
   });
 
+  it('a text says which one its author had read last', async () => {
+    const { ann, ben, server } = await pair();
+    await ben.core.chats.acceptRequest(CHAT, NOW);
+    const first = await ann.send(CHAT, say('Shall I keep the house?'));
+    await ben.read(CHAT);
+    // Ann goes on before the answer is there. The server gives both their places.
+    const second = await ben.core.chats.seal({
+      chat: CHAT,
+      message: newId(),
+      time: NOW,
+      replyTo: null,
+      content: say('Yes'),
+      files: [],
+    });
+    await ann.send(CHAT, say('Or shall I sell it?'));
+    server.add(CHAT, 'text', second.envelope, second.message);
+    expect(await ann.read(CHAT)).toMatchObject([
+      { message: first.message, authorRead: null },
+      { authorRead: null },
+      { message: second.message, authorRead: { place: 2, message: first.message } },
+    ]);
+  });
+
+  it('a period follows the one before and never goes back to an older list', async () => {
+    const { ann, ben } = await pair();
+    const start = (period: number, people = TWO as readonly { account: Uuid; role: 'member' }[]) =>
+      ann.core.chats.start({
+        chat: CHAT,
+        kind: 'dm',
+        period,
+        roster: people,
+        packages: [],
+        previousPlace: 1,
+        now: NOW,
+      });
+    await expect(start(1)).rejects.toMatchObject({ code: 'wrong_period' });
+    await expect(start(3)).rejects.toMatchObject({ code: 'wrong_period' });
+    const other = [TWO[0], { account: CAT, role: 'member' as const }];
+    await expect(start(2, other)).rejects.toMatchObject({ code: 'binding_mismatch' });
+
+    // A period of an older list of Ann's: what a lost device of hers could begin.
+    const begin = async (by: Device, period: number) => {
+      const made = await ben.core.packages.make(1, false, NOW);
+      const { prepared } = await by.core.chats.start({
+        chat: CHAT,
+        kind: 'dm',
+        period,
+        roster: TWO,
+        packages: [{ ...ben.core.device, package: made.packages[0]?.package ?? new Uint8Array() }],
+        previousPlace: period - 1,
+        now: NOW,
+      });
+      return {
+        ...cutFor(prepared.invitation, ben),
+        place: period,
+        expected: { chat: CHAT, kind: 'dm' as const, period, people: [ANN, BEN] },
+        now: NOW,
+      };
+    };
+    const late = await begin(ann, 2);
+    await ann.publish((await ann.core.recovery.create(PASSKEY, NOW)).entry);
+    await ben.learn(ANN);
+    const newer = await begin(ann, 3);
+    await expect(ben.core.chats.join(newer)).rejects.toMatchObject({ code: 'wrong_period' });
+    // It was true when it was begun, and nothing in this chat goes back by it.
+    await ben.core.chats.join(late);
+    await ben.core.chats.join(newer);
+    expect((await ben.core.chats.status(CHAT, NOW)).period).toBe(3);
+  });
+
   it('in a group a text of somebody whose list is not here yet waits for that list', async () => {
     const { ann, ben, server } = await pair();
     const cat = await first(server, CAT);
@@ -520,7 +602,8 @@ describe('the core of tests', () => {
 
   it('a new identity counts once the log names it, and holds nothing back', async () => {
     const { ann, server } = await pair();
-    await ann.core.numbers.confirm(BEN, NOW);
+    const { code } = await ann.core.numbers.make(BEN, NOW);
+    await ann.core.numbers.confirm(BEN, code, NOW);
     const other = await device(server, BEN);
     const reset = await other.core.lists.reset(NOW + 5);
     const given = {
@@ -539,6 +622,12 @@ describe('the core of tests', () => {
       identityChangedAt: NOW,
       list: { identity: reset.view.identity },
       compared: { stillTrue: false },
+    });
+    // The digits of the former identity confirm nothing, although they stood on the screen.
+    expect(await ann.core.numbers.confirm(BEN, code, NOW)).toMatchObject({
+      matches: false,
+      writes: [],
+      contact: { compared: { stillTrue: false } },
     });
     // The chat waits for no person, only for the change that brings the new device in.
     expect(await ann.core.chats.status(CHAT, NOW)).toMatchObject({
@@ -563,8 +652,82 @@ describe('the core of tests', () => {
     });
     expect(learned.contact.state).toBe('fraud');
     await expect(
-      ben.core.log.settle({ epoch: 1, root: fakeHash('another') }),
+      ben.core.log.settle(fakeLogState({ epoch: 1, root: fakeHash('another') }, NOW)),
     ).rejects.toMatchObject({ code: 'log_split' });
+  });
+
+  it('takes a state only when it is signed, new and lately made', async () => {
+    const { ann, server } = await pair();
+    const name: LogName = { type: 'account', account: ANN };
+    const old = ann.proof(ANN);
+    expect(await ann.core.log.checked(name)).toBeNull();
+    expect(await ann.core.log.own(name, old, NOW)).toMatchObject({ result: 'fine' });
+    expect(await ann.core.log.checked(name)).toBe(1);
+    const look = (proof: LogProof, now = NOW) => ann.core.log.lookup(name, proof, now);
+    await expect(look({ ...old, time: NOW + 1 })).rejects.toMatchObject({
+      code: 'log_proof_invalid',
+    });
+    await expect(look(old, NOW + 7 * 3_600)).rejects.toMatchObject({ code: 'list_older' });
+    server.epoch = 2;
+    await look(ann.proof(ANN));
+    await expect(look(old)).rejects.toMatchObject({ code: 'list_older' });
+  });
+
+  it('tells who named another root once the log has answered', async () => {
+    const { ann, ben, server } = await pair();
+    server.epoch = 2;
+    await ann.learn(BEN);
+    const { state } = ann.proof(ANN);
+    await ann.send(CHAT, say('one'));
+    await ann.send(CHAT, say('two'));
+    expect(bodies(await ben.read(CHAT))).toEqual(['one', 'two']);
+    const named = [{ state, chat: CHAT, account: ANN, since: NOW }];
+    expect(await ben.core.log.unsettled()).toEqual(named);
+    // What a person says does not stand against the log.
+    const other = fakeLogState({ epoch: 2, root: fakeHash('another') }, NOW);
+    expect((await ben.core.log.settle(other)).split).toEqual(named);
+    expect((await ben.core.log.settle(other)).split).toEqual([]);
+    expect(await ben.core.log.unsettled()).toEqual([]);
+    await ann.send(CHAT, say('three'));
+    await expect(ben.read(CHAT)).rejects.toMatchObject({ code: 'log_split' });
+  });
+
+  it('finds what somebody else wrote under the own name', async () => {
+    const { ann, server } = await pair();
+    const name: LogName = { type: 'account', account: ANN };
+    const values = (account: Uuid) =>
+      (server.entries.get(account) ?? []).map(entryOf).map(({ identity, number, hash }) => ({
+        value: { type: 'account' as const, identity, number, listHash: hash },
+        epoch: 1,
+      }));
+    const own = (of: Parameters<typeof fakeLogProof>[1]) =>
+      ann.core.log.own(name, fakeLogProof(name, of, server.state, NOW), NOW);
+    expect((await own([...values(BEN), ...values(ANN)])).result).toBe('fine');
+    const foreign = [...values(BEN), ...values(ANN), ...values(BEN)];
+    expect((await own(foreign)).result).toBe('foreign_entry');
+    expect((await own([...foreign, ...values(ANN)])).result).toBe('fine');
+  });
+
+  it('without a log it takes the word of the server and no proof', async () => {
+    const { ben } = await pair();
+    const open = fakeCores();
+    const core = await open({
+      account: ANN,
+      deviceClass: 'ios',
+      keep: 'trusted',
+      records: [],
+      log: null,
+    });
+    const input = {
+      account: BEN,
+      entries: ben.server.entries.get(BEN) ?? [],
+      handle: null,
+      now: NOW,
+    };
+    await expect(core.lists.learn({ ...input, proof: ben.proof(BEN) })).rejects.toMatchObject({
+      code: 'log_proof_invalid',
+    });
+    expect((await core.lists.learn({ ...input, proof: null })).contact.list?.number).toBe(1);
   });
 
   it('safety numbers are the same on both sides and outlast a new device', async () => {

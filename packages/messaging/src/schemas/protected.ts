@@ -26,7 +26,7 @@ const hash = z
   .length(HASH_HEX);
 const count = z.number().int().min(0);
 const place = z.number().int().min(1);
-const MOST = 2 ** 31 - 1;
+const MOST = PROTECTED_LIMITS.turnMax;
 const period = z.number().int().min(1).max(MOST);
 /** Of a group, as a request names it: it goes up by one, so that a table and an answer can hold the next. */
 const epoch = count.max(MOST);
@@ -103,6 +103,8 @@ const LogProofSchema = named(
     type: z.enum(['lookup', 'history']),
     state: z.object({ epoch: count, root: z.string() }),
     time: seconds,
+    signer: hash,
+    signature: answered,
     bytes: answered,
   }),
 );

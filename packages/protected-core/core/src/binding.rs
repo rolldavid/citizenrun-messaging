@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::crypto::Crypto;
 use crate::error::{Error, Result};
-use crate::limits::{max, CONTRACT_VERSION, GROUP_DEVICES, GROUP_PEOPLE};
+use crate::limits::{max, CONTRACT_VERSION, GROUP_DEVICES, GROUP_PEOPLE, TURN_MAX};
 use crate::lists::{coded, Class, List};
 use crate::names::Name;
 use crate::wire::{Format, Hash, Id, Reader, Writer, SUITE_NUMBER};
@@ -196,7 +196,7 @@ impl Binding {
             suite: r.u16()?,
             people: r.u16()?,
             roster: r.array()?,
-            previous_place: r.opt(Reader::u64)?,
+            previous_place: r.opt(Reader::count)?,
         };
         r.end()?;
         if binding.contract > CONTRACT_VERSION {
@@ -205,7 +205,7 @@ impl Binding {
         if binding.suite != SUITE_NUMBER {
             return Err(Error::WrongSuite);
         }
-        if binding.period == 0 {
+        if binding.period == 0 || u64::from(binding.period) > TURN_MAX {
             return Err(Error::Malformed);
         }
         Ok(binding)

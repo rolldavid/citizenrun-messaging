@@ -3,7 +3,7 @@
 
 use protected_core::crypto::Crypto;
 use protected_core::error::{Error, Result};
-use protected_core::lists::{hash_of, List};
+use protected_core::lists::{hash_of, Entry, Head, List};
 use protected_core::names::{read_package, Name};
 use protected_core::proof::DeviceProof;
 use protected_core::wire::{hex, id_from, id_text};
@@ -42,6 +42,7 @@ struct ListView {
     hash: String,
     devices: Vec<DeviceView>,
     newest: EntryView,
+    state: String,
 }
 
 fn js<T>(result: Result<T>) -> std::result::Result<T, JsError> {
@@ -52,8 +53,35 @@ fn json(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|_| Error::Internal)
 }
 
-fn read_list(crypto: &Crypto, account: &str, entries: Vec<Vec<u8>>) -> Result<List> {
-    List::read(crypto, id_from(account)?, &entries)
+fn view(crypto: &Crypto, head: &Head, newest: &Entry) -> Result<String> {
+    json(&ListView {
+        account: id_text(&head.account),
+        identity: hex(&head.identity),
+        number: head.number(),
+        hash: hex(&head.hash()),
+        devices: head
+            .devices
+            .iter()
+            .map(|d| DeviceView {
+                device: id_text(&d.device),
+                device_class: d.class,
+                signature_key: hex(&d.key),
+            })
+            .collect(),
+        newest: EntryView {
+            number: newest.number,
+            hash: hex(&head.hash()),
+            action: newest.action,
+            device: id_text(&newest.device),
+            device_class: newest.class,
+            by: id_text(&newest.by),
+            gone: newest.gone.as_ref().map(id_text),
+            time: newest.time,
+            request: newest.request.as_ref().map(id_text),
+            signature_key: hex(&newest.key),
+        },
+        state: hex(&head.bytes(crypto)?),
+    })
 }
 
 /// Reads a whole list from entry 1 on and answers what it says now, as JSON. The error's message is one
@@ -62,35 +90,38 @@ fn read_list(crypto: &Crypto, account: &str, entries: Vec<Vec<u8>>) -> Result<Li
 pub fn check_list(account: &str, entries: Entries) -> std::result::Result<String, JsError> {
     js((|| {
         let crypto = Crypto::default();
-        let list = read_list(&crypto, account, entries.0)?;
-        let (entry, hash) = &list.entries[list.entries.len() - 1];
-        json(&ListView {
-            account: id_text(&list.account),
-            identity: hex(&list.identity),
-            number: list.number(),
-            hash: hex(&list.hash()),
-            devices: list
-                .devices
-                .iter()
-                .map(|d| DeviceView {
-                    device: id_text(&d.device),
-                    device_class: d.class,
-                    signature_key: hex(&d.key),
-                })
-                .collect(),
-            newest: EntryView {
-                number: entry.number,
-                hash: hex(hash),
-                action: entry.action,
-                device: id_text(&entry.device),
-                device_class: entry.class,
-                by: id_text(&entry.by),
-                gone: entry.gone.as_ref().map(id_text),
-                time: entry.time,
-                request: entry.request.as_ref().map(id_text),
-                signature_key: hex(&entry.key),
-            },
-        })
+        let list = List::read(&crypto, id_from(account)?, &entries.0)?;
+        view(&crypto, &list, &list.entries[list.entries.len() - 1].0)
+    })())
+}
+
+/// Reads what follows the entry that `state` was given out with, and answers as if the whole list had
+/// been read. The rules are those of the whole list, and the cost is that of the new entries alone.
+/// `state_old` when the state is not one of this version, or not that of this list.
+#[wasm_bindgen(js_name = checkNext)]
+pub fn check_next(
+    account: &str,
+    identity: &str,
+    number: f64,
+    hash: &str,
+    state: &[u8],
+    entries: Entries,
+) -> std::result::Result<String, JsError> {
+    js((|| {
+        let crypto = Crypto::default();
+        let mut head = Head::read(&crypto, state)?;
+        let is_of_this_list = head.account == id_from(account)?
+            && hex(&head.identity) == identity
+            && f64::from(head.number()) == number
+            && hex(&head.hash()) == hash;
+        if !is_of_this_list {
+            return Err(Error::StateOld);
+        }
+        let mut newest = None;
+        for entry in &entries.0 {
+            newest = Some(head.next(&crypto, entry)?);
+        }
+        view(&crypto, &head, &newest.ok_or(Error::ListInvalid)?)
     })())
 }
 

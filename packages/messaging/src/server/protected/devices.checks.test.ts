@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import type * as Built from '../../../../protected-core/check/node/index.mjs';
 import type { Uuid } from '../../protected/types.ts';
 import { NOW, later } from '../store/testing/world.ts';
+import { bytesParam } from './bytes.ts';
 import { deviceLists, readDeviceList, readDevices } from './devices.ts';
 import type { ProtectedHost, SignatureChecks } from './host.ts';
 import { keyPackages } from './packages.ts';
@@ -34,6 +35,7 @@ const [first, second, third] = vectors.entries.map(bytes) as [Uint8Array, Uint8A
 
 const checks: SignatureChecks = {
   checkList: (account, entries) => built.checkList(account, entries),
+  checkNext: (account, head, state, entries) => built.checkNext(account, head, state, entries),
   checkProof: (device, session, value, signature) => {
     built.checkProof(device, session, value, signature);
   },
@@ -58,8 +60,8 @@ const hand = (entry: Uint8Array, expected: number, sessionId = phoneSession) =>
   );
 
 /** The tablet as it stands after the second entry, with the key that the real check reads there. */
-async function placeTablet(): Promise<void> {
-  const { identity, hash, newest } = built.checkList(account, [first, second]);
+async function placeTablet(isStateKept = true): Promise<void> {
+  const { identity, hash, newest, state } = built.checkList(account, [first, second]);
   expect(newest.device).toBe(tablet);
   const hex = (value: string) => sql`${Buffer.from(value, 'hex')}::bytea`;
   await db().transaction(async (tx) => {
@@ -68,7 +70,9 @@ async function placeTablet(): Promise<void> {
           values (${account}::uuid, ${hex(identity)}, 2, ${hex(hash)}, ${Buffer.from(second)}::bytea)`,
     );
     await tx.execute(
-      sql`update chat_identities set list_number = 2, list_hash = ${hex(hash)}
+      sql`update chat_identities
+          set list_number = 2, list_hash = ${hex(hash)},
+              list_state = ${isStateKept ? bytesParam(state) : null}
           where account_id = ${account}::uuid`,
     );
     await tx.execute(
@@ -104,9 +108,31 @@ describe('with real signatures', () => {
     expect(built.checkList(account, list?.entries ?? []).number).toBe(3);
   });
 
-  it('no entry is taken that was changed, left out one before it or is of another account', async () => {
+  it('one more entry says the same with what the check before has left, and without it', async () => {
+    const states = new Set<string>();
+    for (const isStateKept of [true, false]) {
+      await db().execute(sql`delete from users where id = ${account}::uuid`);
+      await db().execute(sql`insert into users (id) values (${account}::uuid)`);
+      await hand(first, 0);
+      await placeTablet(isStateKept);
+      expect(await hand(third, 2)).toEqual({ ok: true, number: 3 });
+      const [row] = await db().execute<{ state: string }>(
+        sql`select encode(list_state, 'hex') as state from chat_identities
+            where account_id = ${account}::uuid`,
+        'objects',
+      );
+      states.add(row?.state ?? '');
+    }
+    const [state] = states;
+    expect(states.size).toBe(1);
+    expect(state).toBe(
+      Buffer.from(built.checkList(account, [first, second, third]).state).toString('hex'),
+    );
+  });
+
+  it.each([true, false])('no entry is taken that was changed (state kept: %s)', async (isKept) => {
     expect(await hand(third, 1)).toEqual(no('list_invalid'));
-    await placeTablet();
+    await placeTablet(isKept);
     for (const place of [0, 9, 200, 2000, third.length - 1]) {
       const changed = third.slice();
       changed[place] = (changed[place] ?? 0) ^ 1;

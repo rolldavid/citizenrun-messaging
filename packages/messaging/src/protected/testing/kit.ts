@@ -1,5 +1,6 @@
-import type { Hash, LogProof, OpenCore, UnixSeconds, Uuid } from '../types.ts';
-import { fakeCores, fakeHash, fakeLogProof, readFake } from './fake-core.ts';
+import { toBase64Url } from '../client/bytes.ts';
+import type { Hash, LogProof, LogProofAnswer, OpenCore, UnixSeconds, Uuid } from '../types.ts';
+import { fakeCores, fakeHash, readFake } from './fake-core.ts';
 
 // What the tests of the client take for granted: a core, and a server that can read its lists. It is the
 // fake one unless a run puts the real one in its place.
@@ -37,20 +38,15 @@ const fakeKit: Kit = {
   },
   hashOf: (bytes) => fakeHash(bytes.join()),
   read: (_account, entries) => entries.map((entry) => readFake(entry) as EntryView),
-  proof: (account, views, now) => {
-    const values = views.map((view) => ({
-      value: {
-        type: 'account' as const,
-        identity: view.identity,
-        number: view.number,
-        listHash: fakeHash(JSON.stringify(view)),
-      },
-      epoch: 1,
-    }));
-    const state = { epoch: 1, root: fakeHash('root 1') };
-    return fakeLogProof({ type: 'account', account }, values, state, now);
-  },
+  proof: null,
 };
+
+/** A proof as a server sends it. */
+export const answerOf = (proof: LogProof): LogProofAnswer => ({
+  ...proof,
+  bytes: toBase64Url(proof.bytes),
+  signature: toBase64Url(proof.signature),
+});
 
 let used = fakeKit;
 export const kit = (): Kit => used;

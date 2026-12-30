@@ -528,15 +528,11 @@ export class Engine {
     }
   }
 
-  /** Compares by a scanned code, or by the person's word that the digits are the same. */
-  compare(person: Uuid, code: string | null): Promise<Comparison> {
-    return this.#kept.move(async (move) => {
-      const now = this.now();
-      const { numbers } = this.#core;
-      return move.took(
-        await (code === null ? numbers.confirm(person, now) : numbers.scan(person, code, now)),
-      );
-    });
+  /** Compares by a code: the scanned one, or the one of the digits the person says are the same. */
+  compare(person: Uuid, code: string): Promise<Comparison> {
+    return this.#kept.move(async (move) =>
+      move.took(await this.#core.numbers.scan(person, code, this.now())),
+    );
   }
 
   // Writing

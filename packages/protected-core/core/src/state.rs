@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::crypto::{Crypto, Key};
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
+use crate::pack::{pack, unpack};
 use crate::text::LogState;
 use crate::wire::{Format, Id, Writer};
 
@@ -62,6 +63,16 @@ impl Drop for Keys {
     }
 }
 
+/// A state somebody named in a text. It is that person's word and nothing more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedState {
+    pub state: LogState,
+    pub chat: Uid,
+    pub account: Uid,
+    /// Since when a word of this person waits for the log.
+    pub since: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct DeviceRecord {
     pub device: Uid,
@@ -73,13 +84,12 @@ pub struct DeviceRecord {
     pub link: Option<crate::link::Shown>,
     pub entries: Vec<Raw>,
     pub states: Vec<LogState>,
-    pub unsettled: Vec<LogState>,
-    /// The newest entry of the own name and handle seen in the log.
+    /// What others named and this device never saw: one word for each person in each chat.
+    pub unsettled: Vec<NamedState>,
+    /// The number of the newest entry in the log that was checked, of the account and of one handle.
     pub own_seen: Option<u64>,
-    pub handle_seen: Option<u64>,
+    pub handle_seen: Option<(String, u64)>,
     pub learned_at: Option<u64>,
-    /// Two logs were shown. It stays until the person has a new identity.
-    pub log_split: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -169,7 +179,8 @@ impl Saved {
         for (key, value) in values.iter() {
             if self.0.get(key) != Some(value) {
                 let name = record_name(crypto, prefix, key)?;
-                let plain = Zeroizing::new(Writer::default().vec(key).vec(value).done());
+                let packed = Zeroizing::new(pack(value));
+                let plain = Zeroizing::new(Writer::default().vec(key).vec(&packed).done());
                 writes.insert(name.clone(), Some(sealer.seal(crypto, &name, &plain)?));
                 self.0.insert(key.clone(), value.clone());
             }
@@ -197,7 +208,7 @@ impl Saved {
         let plain = sealer.open(crypto, name, sealed)?;
         let mut r = crate::wire::Reader::plain(&plain);
         let key = r.vec()?.to_vec();
-        let value = r.vec()?.to_vec();
+        let value = unpack(r.vec()?).map_err(|_| Error::StateDamaged)?;
         r.end().map_err(|_| Error::StateDamaged)?;
         self.0.insert(key, value);
         Ok(())

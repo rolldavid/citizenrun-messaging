@@ -22,6 +22,42 @@ public final class ProtectedCoreModule: Module {
     return found
   }
 
+  /// A call that names a passkey asks the system first. The queue is free while its window is open.
+  private func call(
+    _ handle: Int, _ name: String, _ input: String, _ done: @escaping ([String: Any]) -> Void
+  ) {
+    var request: PasskeyRequest?
+    let answered = answer {
+      let device = try find(handle).device
+      request = try PasskeyRequest(call: name, input: input)
+      return request == nil ? ["answer": try device.call(name, input)] : [:]
+    }
+    guard let request else { return done(answered) }
+    ask(request) { filled in
+      self.queue.async {
+        done(self.answer { ["answer": try self.find(handle).device.call(name, filled.get())] })
+      }
+    }
+  }
+
+  private func ask(_ request: PasskeyRequest, _ done: @escaping (Result<String, Error>) -> Void) {
+    guard #available(iOS 18.0, *) else {
+      return done(.failure(CodeError(code: "passkey_unsupported")))
+    }
+    Task { @MainActor in
+      do {
+        guard let window = self.appContext?.utilities?.currentViewController()?.view.window else {
+          throw CodeError.internalError
+        }
+        var (credential, output) = try await Passkey.ask(request, in: window)
+        defer { output.resetBytes(in: 0..<output.count) }
+        done(.success(try request.filled(credential: credential, output: output)))
+      } catch {
+        done(.failure(error))
+      }
+    }
+  }
+
   public func definition() -> ModuleDefinition {
     Name("ProtectedCore")
 
@@ -43,8 +79,8 @@ public final class ProtectedCoreModule: Module {
       }
     }.runOnQueue(queue)
 
-    AsyncFunction("call") { (handle: Int, name: String, input: String) -> [String: Any] in
-      self.answer { ["answer": try self.find(handle).device.call(name, input)] }
+    AsyncFunction("call") { (handle: Int, name: String, input: String, promise: Promise) -> Void in
+      self.call(handle, name, input) { promise.resolve($0) }
     }.runOnQueue(queue)
 
     AsyncFunction("close") { (handle: Int) -> [String: Any] in

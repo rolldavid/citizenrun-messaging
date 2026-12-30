@@ -24,12 +24,32 @@ export type CheckedList = {
     request: string | null;
     signatureKey: string;
   };
+  /**
+   * What the next entry is checked against, 32 KB at most: kept beside the number and the hash, in the same
+   * transaction. All of it is public. Nobody but this module reads or makes it, and no device ever gets it.
+   */
+  state: Uint8Array;
 };
 export declare class CheckError extends Error {
   readonly code: string;
 }
 /** Every entry of one identity, from the first on. Throws `CheckError` for a list that does not hold. */
 export declare function checkList(account: string, entries: readonly Uint8Array[]): CheckedList;
+/**
+ * One more entry of a list, or a few, after the one that `state` came with. `head` is what the server has
+ * of the list itself: a state that is not of this very head counts as old. The answer, and the code of a
+ * refusal, are those of `checkList` over the whole list, at the cost of the new entries alone.
+ *
+ * Throws `state_old` when the state is missing (give an empty one), damaged, of another version of this
+ * module or of another list. That says nothing about the entry: read all entries with `checkList` once and
+ * keep the state it answers with.
+ */
+export declare function checkNext(
+  account: string,
+  head: { identity: string; number: number; hash: string },
+  state: Uint8Array,
+  entries: readonly Uint8Array[],
+): CheckedList;
 /** `value` and `session` are the server's own, never those of the request. */
 export declare function checkProof(
   device: { account: string; device: string; signatureKey: Uint8Array },

@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
-import { PROTECTED_BYTES_MAX, PROTECTED_LIMITS } from '../../protected/types.ts';
+import { PROTECTED_BYTES_MAX } from '../../protected/types.ts';
 import type { DeviceClass, Hash, Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
 import { timestamptz as at, toDate } from '../store/params.ts';
@@ -30,13 +30,20 @@ export type EntryRefusal =
   | 'device_not_active';
 export type EntryResult = { ok: true; number: number } | { ok: false; code: EntryRefusal };
 
-type Current = { identity: Uint8Array; listNumber: number };
+type Current = {
+  identity: Uint8Array;
+  listNumber: number;
+  listHash: Uint8Array;
+  listState: Uint8Array | null;
+};
 
 /** Holds the current identity of an account; null when it has none. */
 export async function holdIdentity(tx: Tx, accountId: string): Promise<Current | null> {
   // index: chat_identities_current
   const [row] = await tx.execute<Current>(
-    sql`select identity, list_number as "listNumber" from chat_identities
+    sql`select identity, list_number as "listNumber", list_hash as "listHash",
+               list_state as "listState"
+        from chat_identities
         where account_id = ${accountId}::uuid and state = 'current'
         for no key update`,
     'objects',
@@ -64,16 +71,50 @@ async function readEntries(
 export function deviceLists(
   host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessions' | 'isOpen'>,
 ) {
-  function checked(accountId: string, entries: readonly Uint8Array[]): CheckedList | null {
-    if (entries.some((entry) => entry.length > PROTECTED_BYTES_MAX.listEntry)) {
-      return null;
-    }
+  /** What the checks say of this list, which has `number` entries. */
+  function checked(
+    accountId: string,
+    number: number,
+    check: () => CheckedList,
+  ): CheckedList | 'list_invalid' | 'list_full' | 'state_old' {
     try {
-      const list = host.checks.checkList(accountId, entries);
-      return list.account === accountId && list.number === entries.length ? list : null;
-    } catch {
-      return null;
+      const list = check();
+      return list.account === accountId && list.number === number ? list : 'list_invalid';
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error ? error.code : null;
+      return code === 'list_full' || code === 'state_old' ? code : 'list_invalid';
     }
+  }
+
+  /**
+   * The list with one more entry. Only that one is checked where the check of the one before has left what
+   * it needs; else all are read, once.
+   */
+  async function checkedWith(
+    tx: Tx,
+    accountId: string,
+    current: Current | null,
+    entry: Uint8Array,
+  ): Promise<CheckedList | 'list_invalid' | 'list_full'> {
+    if (entry.length > PROTECTED_BYTES_MAX.listEntry) {
+      return 'list_invalid';
+    }
+    const number = (current?.listNumber ?? 0) + 1;
+    if (current !== null && current.listState !== null) {
+      const { identity, listNumber, listHash, listState } = current;
+      const head = { identity: hexOf(identity), number: listNumber, hash: hexOf(listHash) };
+      const next = checked(accountId, number, () =>
+        host.checks.checkNext(accountId, head, listState, [entry]),
+      );
+      if (next !== 'state_old') {
+        return next;
+      }
+    }
+    const before = current === null ? [] : await readEntries(tx, accountId, current.identity);
+    const list = checked(accountId, number, () =>
+      host.checks.checkList(accountId, [...before, entry]),
+    );
+    return list === 'state_old' ? 'list_invalid' : list;
   }
 
   async function isRecoveryOpen(tx: Tx): Promise<boolean> {
@@ -89,9 +130,9 @@ export function deviceLists(
     // index: chat_identities_pkey, chat_identities_current
     const made = await tx.execute<never>(
       sql`insert into chat_identities
-            (account_id, identity, state, created_at, list_number, list_hash)
+            (account_id, identity, state, created_at, list_number, list_hash, list_state)
           values (${list.account}::uuid, ${hex(list.identity)}, 'current', ${at(now)},
-                  ${list.number}, ${hex(list.hash)})
+                  ${list.number}, ${hex(list.hash)}, ${bytesParam(list.state)})
           on conflict do nothing`,
     );
     return made.rowCount === 1;
@@ -221,20 +262,14 @@ export function deviceLists(
     if ((current?.listNumber ?? 0) !== expected) {
       return { ok: false, code: 'list_changed' };
     }
-    // Every device can still be taken off a full list, and no more is looked at than that.
-    if (expected > PROTECTED_LIMITS.listEntries + PROTECTED_LIMITS.devicesPerAccount) {
-      return { ok: false, code: 'list_full' };
+    const list = await checkedWith(tx, accountId, current, entry);
+    if (list === 'list_invalid' || list === 'list_full') {
+      return { ok: false, code: list };
     }
-    const before = current === null ? [] : await readEntries(tx, accountId, current.identity);
-    const list = checked(accountId, [...before, entry]);
-    if (list === null || (letIn !== undefined) !== (list.newest.request !== null)) {
+    if ((letIn !== undefined) !== (list.newest.request !== null)) {
       return { ok: false, code: 'list_invalid' };
     }
     const { newest } = list;
-    const takesOff = newest.action === 'remove' || newest.action === 'recovery_remove';
-    if (expected >= PROTECTED_LIMITS.listEntries && !takesOff) {
-      return { ok: false, code: 'list_full' };
-    }
     if (letIn !== undefined && (newest.action !== 'add' || newest.request !== letIn.request)) {
       return { ok: false, code: 'list_invalid' };
     }
@@ -263,7 +298,9 @@ export function deviceLists(
     } else {
       // index: chat_identities_pkey
       await tx.execute<never>(
-        sql`update chat_identities set list_number = ${list.number}, list_hash = ${hex(list.hash)}
+        sql`update chat_identities
+            set list_number = ${list.number}, list_hash = ${hex(list.hash)},
+                list_state = ${bytesParam(list.state)}
             where account_id = ${accountId}::uuid and identity = ${hex(list.identity)}`,
       );
     }
@@ -324,8 +361,8 @@ export function deviceLists(
       return { ok: false, code: 'sign_in_again' };
     }
     await holdIdentity(tx, accountId);
-    const list = checked(accountId, [entry]);
-    if (list === null) {
+    const list = await checkedWith(tx, accountId, null, entry);
+    if (typeof list === 'string') {
       return { ok: false, code: 'list_invalid' };
     }
     // index: chat_identities_pkey

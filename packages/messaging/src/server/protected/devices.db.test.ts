@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { SignedEntry } from '../../protected/types.ts';
 import { databaseProblems } from '../store/check.ts';
@@ -234,44 +234,76 @@ describe('the list of an account', () => {
     expect(await devicesOf(one)).toHaveLength(2);
   });
 
-  it('has an end: after its last entry devices are only taken off', async () => {
-    const { one, two } = await pair();
-    const { listEntries } = PROTECTED_LIMITS;
+  /** Signs what comes next on somebody's list, as the core of tests would, and hands it in. */
+  const listOf = async (one: Phone) => {
     const list = await readDeviceList(db(), { accountId: one.account });
-    const second = list?.entries.at(-1) ?? new Uint8Array();
-    let last = readFake<Entry>(second, 'entry');
-    const recovery = randomUUID();
-    const next = (action: Entry['action'], device: string): Entry => ({
-      ...last,
-      number: last.number + 1,
-      previous: entryHash(last),
-      action,
-      device,
-      deviceClass: action.startsWith('recovery_') ? 'recovery' : 'ios',
-      by: one.core.device.device,
-      request: undefined as never,
-    });
-    const add = (entry: Entry) =>
-      db().transaction((tx) =>
-        addEntry(tx, {
-          accountId: one.account,
-          sessionId: one.session,
-          entry: makeFake(entry),
-          expected: entry.number - 1,
-          now: NOW,
-        }),
+    let last = readFake<Entry>(list?.entries.at(-1) ?? new Uint8Array(), 'entry');
+    const add = async (action: Entry['action'], device: string) => {
+      const entry = makeFake({
+        ...last,
+        number: last.number + 1,
+        previous: entryHash(last),
+        action,
+        device,
+        deviceClass: action.startsWith('recovery_') ? 'recovery' : 'ios',
+        by: one.core.device.device,
+        request: undefined as never,
+      } as Entry);
+      const { accountId, sessionId } = { accountId: one.account, sessionId: one.session };
+      const added = await db().transaction((tx) =>
+        addEntry(tx, { accountId, sessionId, entry, expected: last.number, now: NOW }),
       );
-    while (last.number < listEntries) {
-      const entry = next(last.number % 2 === 0 ? 'recovery_add' : 'recovery_remove', recovery);
-      expect(await add(entry)).toEqual({ ok: true, number: entry.number });
-      last = readFake<Entry>(makeFake(entry), 'entry');
+      last = added.ok ? readFake<Entry>(entry, 'entry') : last;
+      return added;
+    };
+    return { add, number: () => last.number };
+  };
+
+  it('has an end, and its last entries only take devices off', async () => {
+    const { one, two } = await pair();
+    const { listEntries, listReserve } = PROTECTED_LIMITS;
+    const { add, number } = await listOf(one);
+    const recovery = randomUUID();
+    const full = { ok: false, code: 'list_full' };
+    while (number() < listEntries - listReserve) {
+      const action = number() % 2 === 0 ? 'recovery_add' : 'recovery_remove';
+      expect(await add(action, recovery)).toMatchObject({ ok: true });
     }
-    expect(await add(next('recovery_add', recovery))).toEqual({ ok: false, code: 'list_full' });
-    expect(await add(next('remove', two.core.device.device))).toEqual({
+    expect(await add('recovery_add', recovery)).toEqual(full);
+    expect(await add('remove', two.core.device.device)).toEqual({
       ok: true,
-      number: listEntries + 1,
+      number: listEntries - listReserve + 1,
     });
     expect(await devicesOf(one)).toEqual([one.core.device.device]);
+    while (number() < listEntries) {
+      expect(await add('recovery_remove', recovery)).toMatchObject({ ok: true });
+    }
+    expect(await add('recovery_remove', recovery)).toEqual(full);
+    expect(await add('recovery_remove', recovery)).toEqual(full);
+  });
+
+  it('is read whole only when nothing is known of its last entry', async () => {
+    const { one } = await pair();
+    const { add } = await listOf(one);
+    const whole = vi.spyOn(host.checks, 'checkList');
+    try {
+      expect(await add('recovery_add', randomUUID())).toMatchObject({ ok: true });
+      expect(whole).not.toHaveBeenCalled();
+      // From a server before, and from another version of the checks.
+      for (const state of [null, 'another version', null]) {
+        await db().execute(
+          sql`update chat_identities set list_state = ${state}::text::bytea
+              where account_id = ${one.account}::uuid`,
+        );
+        expect(await add('recovery_remove', randomUUID())).toMatchObject({ ok: true });
+        expect(whole).toHaveBeenCalledTimes(1);
+        expect(await add('recovery_remove', randomUUID())).toMatchObject({ ok: true });
+        expect(whole).toHaveBeenCalledTimes(1);
+        whole.mockClear();
+      }
+    } finally {
+      whole.mockRestore();
+    }
   });
 });
 

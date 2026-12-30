@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
-import { fakeCores } from '../../../protected/testing/fake-core.ts';
+import { fakeCores, fakeHash, fakeLogKeys } from '../../../protected/testing/fake-core.ts';
 import type { DeviceClass, ProtectedCore, UnixSeconds, Uuid } from '../../../protected/types.ts';
 import type { Db } from '../../store/database.ts';
 import { testDatabase } from '../../store/testing/database.ts';
@@ -52,7 +52,8 @@ export async function phone(
   account: Uuid,
   deviceClass: Exclude<DeviceClass, 'recovery'> = 'ios',
 ): Promise<Phone> {
-  const core = await open({ account, deviceClass, keep: 'trusted', records: [], log: null });
+  const log = fakeLogKeys({ epoch: 0, root: fakeHash('root 0') });
+  const core = await open({ account, deviceClass, keep: 'trusted', records: [], log });
   return { account, session: randomUUID(), core };
 }
 
