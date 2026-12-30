@@ -39,13 +39,16 @@ export async function unsureAfterKeys(
   }
 }
 
-/** The chat goes on in another one, or in a new period: what was not answered may have been left out. */
+/**
+ * The chat goes on in another one, or in a new period: what was not answered may have been left out. The
+ * same holds for a request without an answer. It says nothing of a no, which nobody is told of.
+ */
 export async function unsureAfterEnd(move: Move, chat: Uuid): Promise<void> {
-  const answered = move.chat(chat)?.newestOther ?? null;
-  // Whoever only asked hears nothing of an end: it may have been a no.
-  if (answered === null || move.chat(chat)?.kind !== 'dm') return;
+  const row = move.chat(chat);
+  if (row?.kind !== 'dm') return;
+  const answered = row.newestOther?.place ?? -Infinity;
   for (const { order, line } of await ownTexts(move, chat)) {
-    const isSent = line.place !== null && order > answered.place;
+    const isSent = line.place !== null && order > answered;
     if (isSent && line.isUnsure == null) move.putText({ ...line, isUnsure: 'end' }, order);
   }
 }

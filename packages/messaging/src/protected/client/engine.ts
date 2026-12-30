@@ -424,7 +424,7 @@ export class Engine {
     const invited = news.filter((one) => {
       const row = this.#kept.chats.get(one.chat);
       const isNews = one.invitedAt !== null && one.period > (row?.notJoined ?? -1);
-      return isNews && row?.isOver !== true && !isInside(row, one.invitedAt ?? 0);
+      return isNews && row?.isOver !== true && !isInside(row);
     });
     const unknown = invited.filter((one) => this.#isUnknown(one.chat));
     for (const one of invited) {
@@ -503,7 +503,7 @@ export class Engine {
     return this.#byItself('reading', chat, () =>
       this.#inTurn(chat, async () => {
         // It may have been done while this one waited for its turn.
-        if (isInside(this.#kept.chats.get(chat), invitedAt ?? 0)) return;
+        if (isInside(this.#kept.chats.get(chat))) return;
         await this.#lists.read(chat);
         await this.#join(chat, invitedAt ?? 0, period);
         const { status = null, trouble = null } = this.#kept.chats.get(chat) ?? {};
@@ -1819,6 +1819,15 @@ export class Engine {
           // The other one was faster and asks now. Nobody has refused this text: the next round finds the
           // request, and it goes when the person accepts that.
           await this.#sentBack(sent);
+          // Unless this person has said yes already, and the server has not heard of it.
+          const row = this.#kept.chats.get(chat);
+          if (row?.status != null && !isAsked(row)) {
+            await this.#kept.move((move) => {
+              putErrand(move, { do: 'accept', chat, conversation: row.conversation });
+              return Promise.resolve();
+            });
+            this.#wantRound();
+          }
           throw new Waits('later');
         } else {
           this.#stands.delete(chat);
@@ -3069,9 +3078,9 @@ const asUnusable = (error: unknown): never => {
 };
 /** What only a chat that is there can bring. */
 const IN_THE_CHAT: readonly WaitReason[] = ['not_in', 'no_protected_device', 'lists_missing'];
-/** In its group, or was after the place of an invitation. Whoever was taken out can be brought in again. */
-const isInside = (row: ChatRow | undefined, invitedAt: number): boolean =>
-  row?.status != null && !(row.trouble === 'not_in' && invitedAt > row.status.place);
+/** In its group. Whoever was taken out can be brought in again, also at a place that was passed since. */
+const isInside = (row: ChatRow | undefined): boolean =>
+  row?.status != null && row.trouble !== 'not_in';
 /** The newest version of its people's lists this device has read or heard of. */
 const knownLists = ({ lists, newestLists }: ChatRow): number => Math.max(lists, newestLists);
 /** It was stopped for what a list says, and there is a newer one. */
