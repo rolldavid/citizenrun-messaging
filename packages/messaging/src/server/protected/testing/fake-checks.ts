@@ -17,6 +17,7 @@ type Entry = {
   device: Uuid;
   deviceClass: DeviceClass;
   by: Uuid;
+  gone: Uuid | null;
   time: number;
   request?: Uuid;
 };
@@ -61,8 +62,9 @@ const checkList: SignatureChecks['checkList'] = (account, entries) => {
       return refuse();
     }
     const { device, deviceClass, action } = entry;
-    if (action === 'remove' || action === 'recovery_remove' || action === 'replace') {
-      const goes = action === 'replace' ? entry.by : device;
+    const isTaken = action === 'recovery_replace';
+    if (action === 'remove' || action === 'recovery_remove' || action === 'replace' || isTaken) {
+      const goes = isTaken ? entry.gone : action === 'replace' ? entry.by : device;
       devices = devices.filter((one) => one.device !== goes);
     }
     if (action !== 'remove' && action !== 'recovery_remove') {
@@ -73,7 +75,7 @@ const checkList: SignatureChecks['checkList'] = (account, entries) => {
   if (last === null) {
     return refuse();
   }
-  const { identity, number, action, device, deviceClass, by, time } = last;
+  const { identity, number, action, device, deviceClass, by, gone, time } = last;
   const newest = {
     number,
     hash: entryHash(last),
@@ -81,6 +83,7 @@ const checkList: SignatureChecks['checkList'] = (account, entries) => {
     device,
     deviceClass,
     by,
+    gone,
     time,
     request: last.request ?? null,
     signatureKey: fakeKey(device),

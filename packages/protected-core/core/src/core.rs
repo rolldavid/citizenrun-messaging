@@ -65,6 +65,8 @@ pub struct EntryView {
     pub device: Uid,
     pub device_class: Class,
     pub by: Uid,
+    /// Whose place was taken with the recovery key.
+    pub gone: Option<Uid>,
     pub time: u64,
 }
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +184,7 @@ pub(crate) fn entry_view(entry: &Entry, hash: &Hash) -> EntryView {
         device: Uid(entry.device),
         device_class: entry.class,
         by: Uid(entry.by),
+        gone: entry.gone.map(Uid),
         time: entry.time,
     }
 }
@@ -471,6 +474,7 @@ impl Core {
             time: list.map_or(now, |l| now.max(l.entries[l.entries.len() - 1].0.time)),
             request: None,
             contract: CONTRACT_VERSION,
+            gone: None,
         }
     }
 

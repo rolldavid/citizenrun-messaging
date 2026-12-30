@@ -1,6 +1,6 @@
 //! Coming back with a passkey: the server keeps a sealed key and sealed pieces, and may change them.
 
-use protected_core::core::{Core, Record};
+use protected_core::core::{Core, LearnInput, Record};
 use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
 use protected_core::lists::Class;
@@ -41,7 +41,7 @@ fn with_recovery() -> (Core, Vec<Raw>, RecoverySetup) {
     (ann, entries, setup)
 }
 fn restore(core: &mut Core, entries: &[Raw], sealed: &[u8], secret: u8) -> Result<Vec<u8>, Error> {
-    core.recovery_restore(&passkey(secret), entries.to_vec(), sealed, NOW)
+    core.recovery_restore(&passkey(secret), entries.to_vec(), sealed, None, NOW)
 }
 
 #[test]
@@ -200,4 +200,58 @@ fn a_piece_counts_only_from_a_device_of_the_list() {
     let malformed = |core: &mut Core, lines: &str| core.recovery_add(lines, 2, NOW).err();
     assert_eq!(malformed(&mut ann, "{}"), Some(Error::Malformed));
     assert_eq!(malformed(&mut ann, "[1]"), Some(Error::Malformed));
+}
+
+#[test]
+fn comes_back_into_a_full_list_in_the_place_of_one_the_person_picks() {
+    let (mut ann, mut entries, setup) = with_recovery();
+    let mut others: Vec<Core> = Vec::new();
+    let into = |core: &mut Core, entries: &[Raw], gone: Option<[u8; 16]>| {
+        core.recovery_restore(&passkey(9), entries.to_vec(), &setup.sealed, gone, NOW)
+    };
+    for _ in 0..4 {
+        let mut other = device(ANN);
+        // There is room: nobody has to go for it.
+        let gone = Some(ann.name().device);
+        assert_eq!(
+            into(&mut other, &entries, gone).err(),
+            Some(Error::ListInvalid)
+        );
+        let entry = into(&mut other, &entries, None).unwrap();
+        ann.list_accepted(&entry, NOW).unwrap();
+        for one in &mut others {
+            one.list_accepted(&entry, NOW).unwrap();
+        }
+        entries.push(Raw(entry));
+        others.push(other);
+    }
+    let mut new = device(ANN);
+    assert_eq!(
+        into(&mut new, &entries, None).err(),
+        Some(Error::TooManyDevices)
+    );
+    assert_eq!(new.state(), DeviceState::New);
+    let gone = ann.name().device;
+    let entry = into(&mut new, &entries, Some(gone)).unwrap();
+    entries.push(Raw(entry.clone()));
+
+    // Everybody sees who went: the one itself, the other devices, and people outside.
+    ann.list_accepted(&entry, NOW).unwrap();
+    assert_eq!(ann.state(), DeviceState::Removed);
+    let list = others[0].list_accepted(&entry, NOW).unwrap();
+    assert_eq!(list.devices.len(), 5);
+    assert!(list.devices.iter().all(|d| d.device.0 != gone));
+    let (mut ben, _) = first(BEN);
+    let learned = ben
+        .learn(LearnInput {
+            account: ANN,
+            entries: entries.clone(),
+            proof: None,
+            handle: None,
+            now: NOW,
+        })
+        .unwrap();
+    assert_eq!(learned.news.last().unwrap().gone, Some(Uid(gone)));
+    // The recovery key goes on standing on the list.
+    assert_eq!(new.recovery_state(NOW).unwrap(), RecoveryState::Ready);
 }

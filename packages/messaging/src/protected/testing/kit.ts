@@ -11,6 +11,7 @@ export type EntryView = {
   device: Uuid;
   deviceClass: string;
   by: Uuid;
+  gone: Uuid | null;
 };
 export type Kit = {
   /** The real core compares some times with the clock of the computer. */

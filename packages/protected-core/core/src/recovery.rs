@@ -366,12 +366,14 @@ impl Core {
     }
 
     /// A new device without any other one. `entries` is the whole list as the server has it. Until the
-    /// server has taken the entry this is called again, with the list as it is then.
+    /// server has taken the entry this is called again, with the list as it is then. `gone` is the device
+    /// the person gives up for this one, and only a full list allows it.
     pub fn recovery_restore(
         &mut self,
         secret: &PasskeySecret,
         entries: Vec<Raw>,
         sealed: &[u8],
+        gone: Option<Id>,
         now: u64,
     ) -> Result<Vec<u8>> {
         let is_restoring = self.recovery.as_ref().is_some_and(|r| r.private.is_some());
@@ -400,13 +402,22 @@ impl Core {
             let taken = entries.iter().find(of_own).ok_or(Error::Internal)?;
             taken.0.clone()
         } else {
+            match gone {
+                None if list.is_full() => return Err(Error::TooManyDevices),
+                Some(_) if !list.is_full() => return Err(Error::ListInvalid),
+                _ => {}
+            }
             let last = &list.entries[list.entries.len() - 1].0;
             let entry = Entry {
                 account,
                 identity: Some(list.identity),
                 number: list.number() + 1,
                 previous: Some(list.hash()),
-                action: Action::Add,
+                action: if gone.is_some() {
+                    Action::RecoveryReplace
+                } else {
+                    Action::Add
+                },
                 device: own,
                 class: self.class,
                 key: keys.public().to_vec(),
@@ -414,6 +425,7 @@ impl Core {
                 time: now.max(last.time),
                 request: None,
                 contract: CONTRACT_VERSION,
+                gone,
             };
             let bytes = entry.sign(&self.crypto, &opened.keys, Some(&keys))?;
             list.next(&self.crypto, &bytes)?;

@@ -282,7 +282,14 @@ export type Moved = { writes: readonly StateWrite[] };
 // Device lists
 
 export type ListAction =
-  'first' | 'add' | 'remove' | 'replace' | 'recovery_add' | 'recovery_remove';
+  | 'first'
+  | 'add'
+  | 'remove'
+  | 'replace'
+  | 'recovery_add'
+  | 'recovery_remove'
+  /** A device that comes back with the passkey takes the place of another in a full list. */
+  | 'recovery_replace';
 
 /** An entry, read. `bytes` stay what counts. */
 export type ListEntryView = {
@@ -296,6 +303,8 @@ export type ListEntryView = {
   deviceClass: DeviceClass;
   /** Who signed it: the device itself for `first` and `replace`. */
   by: Uuid;
+  /** Whose place was taken: for `recovery_replace` alone. */
+  gone: Uuid | null;
   time: UnixSeconds;
 };
 
@@ -961,7 +970,15 @@ export interface ProtectedCore {
     /** A device without any other one: opens the archive and signs itself in. */
     restore(
       secret: PasskeySecret,
-      given: { entries: readonly Uint8Array[]; sealed: Uint8Array },
+      given: {
+        entries: readonly Uint8Array[];
+        sealed: Uint8Array;
+        /**
+         * The one device the person gives up for this one. Only a full list allows it, and wants it:
+         * without it `restore` throws `too_many_devices` there.
+         */
+        gone?: Uuid;
+      },
       now: UnixSeconds,
     ): Promise<RecoveredDevice>;
     /**

@@ -35,6 +35,7 @@ fn first(c: &Crypto, account: [u8; 16], d: &Dev) -> Vec<u8> {
         time: NOW,
         request: None,
         contract: 1,
+        gone: None,
     };
     entry.sign(c, &d.keys, None).unwrap()
 }
@@ -52,6 +53,7 @@ fn after(list: &List, action: Action, d: &Dev, by: &Dev) -> Entry {
         time: NOW,
         request: None,
         contract: 1,
+        gone: None,
     }
 }
 fn with(c: &Crypto, list: &List, action: Action, d: &Dev, by: &Dev) -> Vec<u8> {
@@ -148,8 +150,69 @@ fn five_devices_and_one_recovery_key_that_only_brings_back() {
     let sixth = with(&c, &list, Action::Add, &dev(&c, Class::Web), &phone);
     assert_eq!(list.next(&c, &sixth), Err(Error::TooManyDevices));
     assert_eq!(list.chatting().count(), 5);
+    comes_back_into_a_full_list(&c, &mut list, &phone, &key);
     list.next(&c, &with(&c, &list, Action::RecoveryRemove, &key, &key))
         .unwrap();
+}
+
+/// The one device that comes back takes the place of one other, in one entry.
+fn comes_back_into_a_full_list(c: &Crypto, list: &mut List, phone: &Dev, key: &Dev) {
+    let comer = dev(c, Class::Ios);
+    let entry = |list: &List, gone: Option<[u8; 16]>, action: Action, by: &Dev| {
+        let mut entry = after(list, action, &comer, by);
+        entry.gone = gone;
+        entry.sign(c, &by.keys, Some(&comer.keys)).unwrap()
+    };
+    let replace = Action::RecoveryReplace;
+    let refused = |list: &List, entry: &[u8]| list.clone().next(c, entry).unwrap_err();
+    for gone in [key.id, [9; 16], comer.id] {
+        let entry = entry(list, Some(gone), replace, key);
+        assert_eq!(refused(list, &entry), Error::ListInvalid);
+    }
+    // Only the recovery key does this, and only with the action that says so.
+    let by_phone = entry(list, Some(phone.id), replace, phone);
+    assert_eq!(refused(list, &by_phone), Error::ListInvalid);
+    let as_add = entry(list, Some(phone.id), Action::Add, key);
+    assert_eq!(refused(list, &as_add), Error::Malformed);
+    let of_nobody = entry(list, None, replace, key);
+    assert_eq!(refused(list, &of_nobody), Error::Malformed);
+    // Nobody goes without somebody who comes in and signs for it.
+    let mut alone = after(list, replace, &comer, key);
+    alone.gone = Some(phone.id);
+    let alone = alone.sign(c, &key.keys, None).unwrap();
+    assert!(list.clone().next(c, &alone).is_err());
+
+    let good = entry(list, Some(phone.id), replace, key);
+    list.next(c, &good).unwrap();
+    assert_eq!(list.chatting().count(), 5);
+    assert!(list.device(&phone.id).is_none() && list.device(&comer.id).is_some());
+    let number = list.number();
+    assert_eq!(list.at(number).unwrap(), list.devices);
+    assert!(list
+        .at(number - 1)
+        .unwrap()
+        .iter()
+        .any(|d| d.device == phone.id));
+
+    // With room in the list it is an ordinary addition or nothing.
+    let last = list.chatting().last().unwrap().device;
+    let mut with_room = list.clone();
+    let leaves = Dev {
+        id: comer.id,
+        ..dev(c, Class::Ios)
+    };
+    let mut remove = after(&with_room, Action::Remove, &leaves, &comer);
+    remove.key = comer.keys.public().to_vec();
+    with_room
+        .next(c, &remove.sign(c, &comer.keys, None).unwrap())
+        .unwrap();
+    assert_eq!(last, comer.id);
+    let next = dev(c, Class::Web);
+    let gone = with_room.chatting().next().unwrap().device;
+    let mut early = after(&with_room, replace, &next, key);
+    early.gone = Some(gone);
+    let early = early.sign(c, &key.keys, Some(&next.keys)).unwrap();
+    assert_eq!(refused(&with_room, &early), Error::ListInvalid);
 }
 
 #[test]

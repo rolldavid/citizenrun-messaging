@@ -338,6 +338,35 @@ describe('the recovery key', () => {
     const mine = await readDevices(db(), { accountId: lost.account, sessionId: lost.session });
     expect(mine.find(({ isThis }) => isThis)?.device).toBe(lost.core.device.device);
   });
+
+  it('lets a device into a full list in the place of one other, which goes with its session', async () => {
+    const one = await firstPhone(db());
+    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
+    const setup = await one.core.recovery.create(secret, SECONDS);
+    await hand(one, { ...setup, view: undefined as never }, 1);
+    const back = async (number: number, gone?: string) => {
+      const list = await readDeviceList(db(), { accountId: one.account });
+      const comer = await phone(one.account);
+      const given = {
+        entries: list?.entries ?? [],
+        sealed: setup.sealed,
+        ...(gone === undefined ? {} : { gone }),
+      };
+      const restored = await comer.core.recovery.restore(secret, given, SECONDS);
+      const taken = await hand(comer, { ...restored, view: undefined as never }, number);
+      expect(taken).toEqual({ ok: true, number: number + 1 });
+      return comer;
+    };
+    for (let number = 2; number < 6; number += 1) await back(number);
+    await expect(back(6)).rejects.toMatchObject({ code: 'too_many_devices' });
+    const comer = await back(6, one.core.device.device);
+    const devices = await devicesOf(one);
+    expect(devices).toHaveLength(5);
+    expect(devices).toContain(comer.core.device.device);
+    expect(devices).not.toContain(one.core.device.device);
+    expect(await sessionDevice(one)).toBeNull();
+    expect(await toldOf(db(), one.session)).toEqual([{ ended: one.session }]);
+  });
 });
 
 describe('a new identity', () => {

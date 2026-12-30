@@ -346,7 +346,13 @@ impl Core {
                 let mut of: WithPasskey = read(input)?;
                 let (sealed, entries) = (of.sealed()?.clone(), std::mem::take(&mut of.entries));
                 let now = of.now.ok_or(Error::Malformed)?;
-                let entry = self.recovery_restore(&of.secret, entries, &sealed.0, now)?;
+                let entry = self.recovery_restore(
+                    &of.secret,
+                    entries,
+                    &sealed.0,
+                    of.gone.map(|g| g.0),
+                    now,
+                )?;
                 Ok(json!({ "entry": answer(Raw(entry))? }))
             }
             "recovery.read" => {
@@ -396,6 +402,7 @@ struct WithPasskey {
     sealed: Option<Raw>,
     #[serde(default)]
     entries: Vec<Raw>,
+    gone: Option<Uid>,
     now: Option<u64>,
 }
 impl WithPasskey {
