@@ -71,8 +71,11 @@ function poolOf(connectionString: string): { pool: pg.Pool; close: () => Promise
   return { pool, close };
 }
 
-/** Gives the tests of a file their database. `make: false` leaves it without a table. */
-export function testDatabase({ make = true } = {}): () => Db {
+/**
+ * Gives the tests of a file their database. `make: false` leaves it without a table; `also` names files
+ * with further tables.
+ */
+export function testDatabase({ make = true, also = [] as readonly URL[] } = {}): () => Db {
   const name = `${PREFIX}${String(Date.now())}_${randomBytes(4).toString('hex')}`;
   let close: (() => Promise<void>) | null = null;
   let db: Db | null = null;
@@ -85,7 +88,9 @@ export function testDatabase({ make = true } = {}): () => Db {
     const { pool, close: closePool } = poolOf(urlOf(name));
     close = closePool;
     if (make) {
-      await pool.query(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+      for (const file of [new URL('./schema.sql', import.meta.url), ...also]) {
+        await pool.query(readFileSync(file, 'utf8'));
+      }
     }
     db = drizzle({ client: pool });
   });

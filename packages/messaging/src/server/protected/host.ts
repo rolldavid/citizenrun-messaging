@@ -1,0 +1,93 @@
+import type { SQL } from 'drizzle-orm';
+import type {
+  ChatKind,
+  DeviceClass,
+  Hash,
+  ListAction,
+  ProtectedSwitch,
+  Uuid,
+} from '../../protected/types.ts';
+import type { Tx } from '../store/database.ts';
+import type { Host } from '../store/host.ts';
+
+// What the rules of protected chats ask of the application, and of whatever checks signatures.
+
+/** A list whose every entry holds, as it stands after the newest one. */
+export type CheckedList = {
+  account: Uuid;
+  identity: Hash;
+  number: number;
+  hash: Hash;
+  /** Who is on it, the recovery key included. */
+  devices: readonly { device: Uuid; deviceClass: DeviceClass; signatureKey: Hash }[];
+  newest: {
+    number: number;
+    hash: Hash;
+    action: ListAction;
+    device: Uuid;
+    deviceClass: DeviceClass;
+    by: Uuid;
+    time: number;
+    /** The pairing it answers. */
+    request: Uuid | null;
+    signatureKey: Hash;
+  };
+};
+
+/**
+ * The signatures, checked by the core's build for servers. Nothing here knows how. Whatever throws is a
+ * no: also a failure of the module itself.
+ */
+export type SignatureChecks = {
+  /** SHA-384, as the core names a piece of a tree. */
+  hashOf: (bytes: Uint8Array) => Hash;
+  /** Every entry of one identity, from the first on. */
+  checkList: (account: Uuid, entries: readonly Uint8Array[]) => CheckedList;
+  /** That this device signed the value for this session. Both are the server's own, never the request's. */
+  checkProof: (
+    device: { account: Uuid; device: Uuid; signatureKey: Uint8Array },
+    session: Uuid,
+    value: Uint8Array,
+    signature: Uint8Array,
+  ) => void;
+  checkPackage: (
+    device: { account: Uuid; device: Uuid; signatureKey: Uint8Array },
+    bytes: Uint8Array,
+  ) => void;
+};
+
+/** What the servers tell each other, once the transaction is committed: ids and places. */
+export type ProtectedNote =
+  /** The own list, a pairing or the identity of the account `u` changed. */
+  | { t: 'chat_devices'; u: string }
+  /** The chat `q` has something at the place `h`. `u`: whose it is; null for a group, which is looked up. */
+  | { t: 'chat_queue'; q: string; h: number; u: readonly string[] | null }
+  /** The account `u` is no longer in the chat `q`. */
+  | { t: 'chat_out'; u: string; q: string };
+
+/**
+ * A text came to a chat. `from` is who sent it, so that they are not woken by it: it is used for that
+ * at once, and is written neither into a table nor into a log. A notice says that there is something
+ * new, and neither from whom nor what.
+ */
+export type ProtectedNotice = {
+  queueId: string;
+  kind: ChatKind;
+  place: number;
+  from: string;
+};
+
+export type ProtectedHost = {
+  checks: SignatureChecks;
+  /** An id for a new row. It says nothing about when: a random one. */
+  newId: () => string;
+  /** SQL: whether this part is open, as the database says it now. */
+  isOpen: (part: ProtectedSwitch) => SQL;
+  emit: (tx: Tx, note: ProtectedNote) => Promise<void>;
+  /** Wakes the people of a chat, if the transaction is committed. */
+  wake: (tx: Tx, notice: ProtectedNotice) => Promise<void>;
+  /** Signs these sessions out. */
+  endSessions: (tx: Tx, sessionIds: readonly string[]) => Promise<void>;
+  /** What the store of conversations and groups asks: who sees whom, limits of a first contact. */
+  store: Host;
+};

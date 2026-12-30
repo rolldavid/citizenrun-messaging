@@ -19,6 +19,7 @@ Messages are not end-to-end encrypted. That is being built and is in no release;
 | `@citizenrun/messaging/server/rules`      | what a server decides out of facts it has read, and turns at its database                 |
 | `@citizenrun/messaging/server/ids`        | ids of rooms; needs Node                                                                  |
 | `@citizenrun/messaging/server/store`      | rooms in a Postgres database; needs `drizzle-orm`                                         |
+| `@citizenrun/messaging/server/protected`  | protected chats at a server, which can read none of them; needs `drizzle-orm`             |
 
 The first three load no other package. An entry never loads more than it says, so that a page without a chat stays small.
 
@@ -80,6 +81,8 @@ await engine.sync();
 ```
 
 - **One engine for an account and a device.** Two of them use a key twice. In a browser `oneOfMany` lets one page run it and the others ask that page.
+- **What a screen asks.** `chatsOf(engine)` answers in plain data: the list, a page of a chat, what waits and what was not sent, a request, blocking, reporting, and the numbers two people compare. `askedEngine` and `chatsThrough` carry the same questions between the pages of a browser.
+- **An id is no secret.** Texts are told apart by their sender and their id. A second text of one person under one id is not shown; a line says that there is something.
 - **Where rows lie.** `sqliteStore` for a phone, in a file outside every backup; the core seals each row. `indexedDbStore` for a browser the person trusts, sealed by the browser. `memoryStore` for a session alone. Ids, places and times stay readable; no word of a text does.
 - **What was stored is sent.** `send` is answered once the text is on the device. From then on it goes by itself, once, also after the application was closed.
 - **Frames are hints.** `heard` makes the engine look; what counts is what it reads in the order of the chat.

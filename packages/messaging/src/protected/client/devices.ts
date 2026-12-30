@@ -1,6 +1,7 @@
 import { PROTECTED_LIMITS } from '../types.ts';
-import type { ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
+import type { DeviceState, ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
 import type { Kept } from './kept.ts';
+import { PostError } from './post.ts';
 import type { Post } from './post.ts';
 import { newChat } from './reading.ts';
 
@@ -15,6 +16,11 @@ export class DeviceSetup {
   readonly #now: () => UnixSeconds;
   readonly #newId: () => Uuid;
   #isReady = false;
+  #looking: Promise<boolean> | null = null;
+  /** What this device is, as far as it knows. */
+  state: DeviceState = 'new';
+  /** The account has devices, and this one is none of them. */
+  hasOthers = false;
   constructor(input: {
     core: ProtectedCore;
     kept: Kept;
@@ -33,20 +39,34 @@ export class DeviceSetup {
    * True when this device may take part. Every step is stored before the next one, and each looks first
    * at what the server has: whatever was begun before the application was closed is gone on with.
    */
-  async ready(): Promise<boolean> {
-    if (this.#isReady) return true;
+  ready(): Promise<boolean> {
+    if (this.#isReady) return Promise.resolve(true);
+    this.#looking ??= this.#look().finally(() => {
+      this.#looking = null;
+    });
+    return this.#looking;
+  }
+  async #look(): Promise<boolean> {
     const begun = await this.#kept.move(async (move) =>
       move.took(await this.#core.begin(this.#now())),
     );
+    this.state = begun.state;
     const { entries, packagesLeft, isTied } = await this.#post.ownDevices();
     if (begun.state === 'new') {
       const isFirst = await this.#first(entries);
+      this.hasOthers = !isFirst;
       if (!isFirst) return false;
+      this.state = 'active';
     } else if (begun.state !== 'active') {
       return false;
     } else if (!isTied) {
       // Signed in again, with the keys still here.
-      await this.#post.tie((given) => this.#core.proveDevice(given));
+      try {
+        await this.#post.tie((given) => this.#core.proveDevice(given));
+      } catch (error) {
+        if (error instanceof PostError && error.code === 'device_gone') this.state = 'removed';
+        throw error;
+      }
     }
     if (packagesLeft < PROTECTED_LIMITS.packagesPerDevice / 2) await this.#givePackages();
     this.#isReady = true;

@@ -73,11 +73,28 @@ export class Move {
     this.put('chats', chat, '', 0, null);
   }
 
-  text(message: Uuid): Promise<TextRow | null> {
-    return this.get('texts', message) as Promise<TextRow | null>;
+  /** An own text: its id was made here. */
+  async ownText(message: Uuid): Promise<TextRow | null> {
+    const row = (await this.get('texts', message)) as TextRow | null;
+    return row?.from.account === this.#kept.core.device.account ? row : null;
+  }
+  /**
+   * A text by its sender and its id. An id is no secret: somebody else may use it a second time, and
+   * neither text takes the place of the other.
+   */
+  async textOf(
+    chat: Uuid,
+    account: Uuid,
+    message: Uuid,
+  ): Promise<{ key: string; row: TextRow | null }> {
+    const first = (await this.get('texts', message)) as TextRow | null;
+    if (first === null) return { key: message, row: null };
+    if (first.chat === chat && first.from.account === account) return { key: message, row: first };
+    const key = `${chat}/${account}/${message}`;
+    return { key, row: (await this.get('texts', key)) as TextRow | null };
   }
   putText(row: TextRow, order: number): void {
-    this.put('texts', row.message, row.chat, order, row);
+    this.put('texts', row.key, row.chat, order, row);
   }
   outgoing(message: Uuid): Promise<OutgoingRow | null> {
     return this.get('outgoing', message) as Promise<OutgoingRow | null>;
@@ -90,11 +107,15 @@ export class Move {
   }
 }
 
+const BLOCKED = 'blocked';
+
 export class Kept {
   readonly core: ProtectedCore;
   readonly #store: DeviceStore;
   /** Every chat, for the list and for the decisions. The texts stay in the store. */
   readonly chats = new Map<Uuid, ChatRow>();
+  /** People whose texts and chats this device does not show. */
+  blocked: ReadonlySet<Uuid> = new Set();
   readonly #open = new Set<Uuid>();
   /** Records of the device itself that a failed transaction left behind: they go with the next one. */
   readonly #owed = new Map<string, StateWrite>();
@@ -113,6 +134,7 @@ export class Kept {
       const chat = row.value as ChatRow;
       this.chats.set(chat.chat, chat);
     }
+    this.blocked = new Set((await this.get('notes', BLOCKED)) as Uuid[] | null);
   }
 
   async list(
@@ -150,6 +172,22 @@ export class Kept {
   isOpen(chat: Uuid, isIt: boolean): void {
     if (isIt) this.#open.add(chat);
     else this.#open.delete(chat);
+  }
+
+  /** Decides who is hidden, out of who is now. Every chat may look different afterwards. */
+  async hide(
+    change: (blocked: Set<Uuid>) => void,
+    also: (move: Move) => void = () => undefined,
+  ): Promise<void> {
+    await this.move((move) => {
+      const blocked = new Set(this.blocked);
+      change(blocked);
+      move.put('notes', BLOCKED, '', 0, [...blocked]);
+      also(move);
+      return Promise.resolve();
+    });
+    this.blocked = new Set((await this.get('notes', BLOCKED)) as Uuid[] | null);
+    this.onStored([...this.chats.keys()]);
   }
 
   /** Lets go of a chat in the core, so that the next move loads it as it was stored. */

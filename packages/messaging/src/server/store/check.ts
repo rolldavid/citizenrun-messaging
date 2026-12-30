@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { getTableConfig } from 'drizzle-orm/pg-core';
-import type { PrimaryKey } from 'drizzle-orm/pg-core';
+import type { PgTable, PrimaryKey } from 'drizzle-orm/pg-core';
 import type { Db, Tx } from './database.ts';
 import { READ_TABLES, STORE_TABLES } from './tables.ts';
 
@@ -20,8 +20,8 @@ function keyOf(columns: readonly unknown[], partial = false): Key {
 }
 
 /** What each table is relied on for, read from its definition. */
-function shapes(): Shape[] {
-  return STORE_TABLES.map((table) => {
+function shapes(tables: readonly PgTable[]): Shape[] {
+  return tables.map((table) => {
     const config = getTableConfig(table);
     const primary = config.columns.filter((column) => column.primary);
     return {
@@ -87,9 +87,15 @@ function problemsOf(shape: Shape, found: Found | undefined): string[] {
   return problems;
 }
 
-/** What the database lacks or has in another form, a line each; none when the store can run on it. */
-export async function databaseProblems(db: Db | Tx): Promise<string[]> {
-  const wanted = shapes();
+/**
+ * What the database lacks or has in another form, a line each; none when the store can run on it.
+ * `tables`: those that are looked at, when it is not the store's.
+ */
+export async function databaseProblems(
+  db: Db | Tx,
+  tables: readonly PgTable[] = STORE_TABLES,
+): Promise<string[]> {
+  const wanted = shapes(tables);
   const found = await db.execute<Found>(
     sql`select w.name as "table",
                (select json_agg(json_build_object(
@@ -126,8 +132,11 @@ export class DatabaseShapeError extends Error {
 }
 
 /** Throws a DatabaseShapeError that names everything that does not fit. For the start of a server. */
-export async function requireDatabase(db: Db | Tx): Promise<void> {
-  const problems = await databaseProblems(db);
+export async function requireDatabase(
+  db: Db | Tx,
+  tables: readonly PgTable[] = STORE_TABLES,
+): Promise<void> {
+  const problems = await databaseProblems(db, tables);
   if (problems.length > 0) {
     throw new DatabaseShapeError(problems);
   }

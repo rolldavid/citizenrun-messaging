@@ -199,7 +199,6 @@ type StoredChat = {
   /** Numbers of texts the server said no to. Every text names them until one of those was read back. */
   void: number[];
   heard: Record<string, number>;
-  seen: string[];
   pending: { change: Change; id: Uuid } | null;
   /** People who said that they leave. */
   leaving: Uuid[];
@@ -638,7 +637,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       binding: { ...chat.binding, roster: plain(people) },
       members,
       epoch: chat.epoch + 1,
-      seen: [],
     };
   };
 
@@ -768,9 +766,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (!chat.members.some((member) => keyOf(member) === keyOf(text.from))) {
       return refuse('not_a_member');
     }
-    if (chat.seen.includes(text.message)) {
-      return refuse('repeated');
-    }
     // Of somebody never heard before, nothing is known to be missing.
     const heard = chat.heard[keyOf(text.from)] ?? text.running - 1;
     if (!isMine(text.from) && text.running <= heard) {
@@ -784,7 +779,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       chat.void = chat.void.filter((number) => number > text.running);
     }
     const isVoid = (number: number): boolean => number > heard && number < text.running;
-    chat.seen.push(text.message);
     chat.heard[keyOf(text.from)] = Math.max(heard, text.running);
     if (text.content.t === 'leave') {
       chat.leaving.push(text.from.account);
@@ -1244,7 +1238,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             onTheirWay: [],
             void: old?.void ?? [],
             heard: old?.heard ?? {},
-            seen: [],
             pending: null,
             leaving: [],
             absent: [],
@@ -1731,7 +1724,6 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       onTheirWay: [],
       void: old?.void ?? [],
       heard: old?.heard ?? {},
-      seen: [],
       pending: null,
       leaving: [],
       absent: [],

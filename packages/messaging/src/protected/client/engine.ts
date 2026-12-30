@@ -1,6 +1,8 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type {
   ChatStatus,
+  Comparison,
+  DeviceState,
   DeviceRef,
   OpenCore,
   ProtectedContent,
@@ -10,6 +12,7 @@ import type {
   Uuid,
 } from '../types.ts';
 import { DeviceSetup } from './devices.ts';
+import { Errands, putErrand } from './errands.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
 import { Kept } from './kept.ts';
@@ -76,6 +79,7 @@ export class Engine {
   readonly #lists: Lists;
   readonly #reader: Reader;
   readonly #devices: DeviceSetup;
+  readonly #errands: Errands;
   readonly #onNews: (news: EngineNews) => void;
   /** Work on one chat never overlaps. */
   readonly #turns = new Map<Uuid, Promise<unknown>>();
@@ -135,6 +139,7 @@ export class Engine {
       ownNote: () => Promise.resolve(),
     });
     this.#devices = new DeviceSetup({ core, kept, post, now, newId: host.newId });
+    this.#errands = new Errands(kept, post);
     kept.onStored = (chats) => {
       onNews({ type: 'chats', chats });
     };
@@ -145,6 +150,13 @@ export class Engine {
   }
   get kept(): Kept {
     return this.#kept;
+  }
+  get device(): { state: DeviceState; hasOthers: boolean } {
+    const { state, hasOthers } = this.#devices;
+    return { state, hasOthers };
+  }
+  now(): UnixSeconds {
+    return this.#host.now();
   }
   get state(): EngineState {
     return this.#state;
@@ -241,6 +253,7 @@ export class Engine {
     await this.#each(work, ({ chat, isRenewal }) =>
       this.#inTurn(chat, () => this.#work(chat, isRenewal)),
     );
+    await this.#errands.run();
     this.#reportLater();
   }
 
@@ -432,6 +445,17 @@ export class Engine {
     }
   }
 
+  /** Compares by a scanned code, or by the person's word that the digits are the same. */
+  compare(person: Uuid, code: string | null): Promise<Comparison> {
+    return this.#kept.move(async (move) => {
+      const now = this.now();
+      const { numbers } = this.#core;
+      return move.took(
+        await (code === null ? numbers.confirm(person, now) : numbers.scan(person, code, now)),
+      );
+    });
+  }
+
   // Writing
 
   /**
@@ -447,9 +471,10 @@ export class Engine {
     uploads?: readonly Uuid[];
   }): Promise<void> {
     const { chat, message, content, replyTo = null, files = [], uploads = [] } = input;
+    if (!this.#kept.chats.has(chat)) throw new ProtectedError('unknown_chat');
     const time = this.#host.now();
     await this.#kept.move(async (move) => {
-      if ((await move.outgoing(message)) !== null || (await move.text(message)) !== null) return;
+      if ((await move.outgoing(message)) !== null || (await move.ownText(message)) !== null) return;
       const before = await this.#kept.outgoing(chat);
       const number = (before.at(-1)?.number ?? 0) + 1;
       move.putOutgoing({
@@ -467,11 +492,13 @@ export class Engine {
         uploads,
         sealed: null,
       });
-      if (content.t !== 'text' && content.t !== 'shared' && content.t !== 'help') return;
+      move.changeChat(chat, { hasOutgoing: true });
+      if (!isShown(content)) return;
       const from = { account: this.#core.device.account, device: this.#core.device.device };
       move.putText(
         {
           type: 'text',
+          key: message,
           chat,
           message,
           from,
@@ -543,9 +570,83 @@ export class Engine {
     void this.#guarded(() => this.#inTurn(chat, () => this.#work(chat, false)));
   }
 
+  /** Takes an own text away, here and on every device, once the server has the word of it. */
+  async remove(chat: Uuid, message: Uuid): Promise<void> {
+    const isKnown = await this.#kept.move(async (move) => {
+      const text = await move.ownText(message);
+      if (text?.chat !== chat || text.place === null || text.content === null) return false;
+      for (const row of await this.#kept.outgoing(chat)) {
+        if (row.content.t !== 'remove' || row.content.message !== message) continue;
+        // It is on its way already, or was refused and is asked for again.
+        if (row.state !== 'refused') return false;
+        move.dropOutgoing(row.message);
+      }
+      return true;
+    });
+    if (!isKnown) return;
+    await this.send({ chat, message: this.#host.newId(), content: { t: 'remove', message } });
+  }
+
+  /** Hides somebody's texts, and the chat with them, on this device at once. The server is told after it. */
+  async block(person: Uuid, isBlocked: boolean): Promise<void> {
+    await this.#kept.hide(
+      (blocked) => {
+        if (isBlocked) blocked.add(person);
+        else blocked.delete(person);
+      },
+      (move) => {
+        putErrand(move, { do: 'block', person, isBlocked });
+      },
+    );
+    void this.#guarded(() => this.#errands.run());
+  }
+  /** Says who is reported, and blocks. The same id again is the same report. */
+  async report(id: Uuid, person: Uuid): Promise<void> {
+    await this.#kept.hide(
+      (blocked) => blocked.add(person),
+      (move) => {
+        putErrand(move, { do: 'report', id, person });
+        putErrand(move, { do: 'block', person, isBlocked: true });
+      },
+    );
+    void this.#guarded(() => this.#errands.run());
+  }
+  /** Everybody this person has blocked, as the server says it. What is still to be told to it stays. */
+  async setBlocked(people: readonly Uuid[]): Promise<void> {
+    const waiting = await this.#errands.blocks();
+    await this.#kept.hide((blocked) => {
+      blocked.clear();
+      for (const person of people) blocked.add(person);
+      for (const { person, isBlocked } of waiting) {
+        if (isBlocked) blocked.add(person);
+        else blocked.delete(person);
+      }
+    });
+  }
+
+  /** The person has seen the chat up to a place. */
+  async markRead(chat: Uuid, place: number): Promise<void> {
+    const row = this.#kept.chats.get(chat);
+    if (row === undefined || place <= row.readPlace) return;
+    await this.#kept.move(async (move) => {
+      const now = move.chat(chat);
+      if (now === null || place <= now.readPlace) return;
+      const { account } = this.#core.device;
+      const above =
+        now.last === null || now.last.place <= place
+          ? []
+          : await this.#kept.lines(chat, { after: place, before: UNPLACED });
+      const unread = above.filter(
+        ({ line }) => line.type === 'text' && line.from.account !== account,
+      ).length;
+      move.changeChat(chat, { readPlace: place, unread });
+    });
+  }
+
   /** Everything a chat has to tell the server, one step after the other. */
   async #work(chat: Uuid, mayRenew: boolean): Promise<void> {
     try {
+      if (!(await this.#devices.ready())) throw new Waits('not_in');
       for (let tries = 0; tries < CLIENT_PACE.triesInARow;) {
         const done = await this.#step(chat, mayRenew);
         if (done === 'nothing_left') return;
@@ -642,7 +743,8 @@ export class Engine {
   /** A text of another day is not sent without a question. True when it was dealt with. */
   async #isTooOld(row: OutgoingRow): Promise<boolean> {
     const age = this.#host.now() - row.time;
-    if (row.isWanted || age <= CLIENT_PACE.askAgainAfterSeconds) return false;
+    if (row.isWanted || !isShown(row.content) || age <= CLIENT_PACE.askAgainAfterSeconds)
+      return false;
     if (!(await this.#post.isStored(row.message))) {
       await this.#notStored(row, { state: 'ask_again', refusal: null });
       return true;
@@ -650,7 +752,7 @@ export class Engine {
     await this.#kept.move(async (move) => {
       // It stands in the queue, where this device reads its place.
       move.dropOutgoing(row.message);
-      const text = await move.text(row.message);
+      const text = await move.ownText(row.message);
       if (text !== null) move.putText({ ...text, state: 'sent' }, UNPLACED + row.number);
     });
     return true;
@@ -705,7 +807,7 @@ export class Engine {
     const { uploads } = row;
     const sealed = { message, period, epoch, envelope, sendNumber, removeHash, lists, uploads };
     move.putOutgoing({ ...row, state: 'sending', waitsFor: null, sealed });
-    const shown = await move.text(message);
+    const shown = await move.ownText(message);
     if (shown !== null) move.putText({ ...shown, removeToken }, UNPLACED + row.number);
     return sealed;
   }
@@ -714,7 +816,7 @@ export class Engine {
   async #stored(chat: Uuid, place: number, row: OutgoingRow, sealed: OutgoingText): Promise<void> {
     const halt = await this.#kept.move(async (move) => {
       await this.#kept.open(chat);
-      const text = await move.text(row.message);
+      const text = await move.ownText(row.message);
       if (text === null) move.dropOutgoing(row.message);
       else this.#reader.placed(move, text, place);
       if (move.chat(chat)?.status?.place !== place - 1) return null;
@@ -730,6 +832,7 @@ export class Engine {
     });
     // Whatever it was, the next round meets it again in its order.
     if (halt !== null) this.#wantRound();
+    if (row.content.t === 'remove') void this.#guarded(() => this.#errands.run());
     this.#reportLater();
   }
 
@@ -985,7 +1088,7 @@ export class Engine {
       this.#hear(move, news);
       for (const row of await this.#kept.outgoing(chat)) {
         move.putOutgoing({ ...row, chat: news.chat, sealed: null, waitsFor: null });
-        const text = await move.text(row.message);
+        const text = await move.ownText(row.message);
         if (text !== null) move.putText({ ...text, chat: news.chat }, UNPLACED + row.number);
       }
       move.dropChat(chat);
@@ -1035,7 +1138,7 @@ export class Engine {
     if (this.#cancelReport !== null || this.#isClosed || this.#toReport().length === 0) return;
     this.#cancelReport = this.#host.later(CLIENT_PACE.reportAfterSeconds, () => {
       this.#cancelReport = null;
-      void this.#guarded(() => this.report());
+      void this.#guarded(() => this.tellFetched());
     });
   }
   #toReport() {
@@ -1044,7 +1147,7 @@ export class Engine {
     );
   }
   /** Tells the server in one request what stands on this device. */
-  async report(): Promise<void> {
+  async tellFetched(): Promise<void> {
     const places = this.#toReport();
     if (places.length === 0) return;
     await this.#post.fetched(places);
@@ -1136,6 +1239,10 @@ export class Engine {
     });
   }
 }
+
+/** What stands in a chat as a bubble. The rest does something, and is not shown on its way. */
+const isShown = ({ t }: ProtectedContent): boolean =>
+  t === 'text' || t === 'shared' || t === 'help';
 
 const isStuck = (state: OutgoingRow['state']): boolean =>
   state === 'ask_again' || state === 'refused';

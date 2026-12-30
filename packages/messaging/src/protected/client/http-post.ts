@@ -45,6 +45,8 @@ export type HttpPostHost = {
   download: (url: string) => Promise<Uint8Array>;
   /** The application's own way to accept a request. */
   accept: (conversation: Uuid | null, chat: Uuid) => Promise<void>;
+  /** The application's own way to block somebody, and to take it back. */
+  block: (person: Uuid, isBlocked: boolean) => Promise<void>;
   now: () => UnixSeconds;
 };
 
@@ -222,6 +224,15 @@ export function httpPost(host: HttpPostHost, thisDevice: () => DeviceRef): Post 
       await host.accept(conversation, chat).catch((error: unknown) => {
         throw errorOf(error);
       });
+    },
+
+    async block(person, isBlocked) {
+      await host.block(person, isBlocked).catch((error: unknown) => {
+        throw errorOf(error);
+      });
+    },
+    async report(id, person) {
+      await send('POST /protected-reports', { body: { id, person } });
     },
 
     text: (chat, text) => send('POST /chat-queues/{id}/texts', { id: chat, body: textOf(text) }),

@@ -184,9 +184,7 @@ export type OutgoingState =
   | 'waiting'
   /** Older than a message id lives: the person is asked. */
   | 'ask_again'
-  | 'refused'
-  /** Not fetched within `envelopesKeptSeconds`. Never told of a request. */
-  | 'not_delivered';
+  | 'refused';
 
 export type IncomingState =
   | 'read'
