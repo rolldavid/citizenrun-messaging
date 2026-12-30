@@ -638,10 +638,13 @@ impl Core {
         })
     }
 
-    /// The list of somebody in the chat, if this device knows it at the number the group goes by.
+    /// The list of somebody in the chat, if this device knows it at the number the group goes by, or
+    /// knows a newer identity than the group.
     fn list_in(&self, account: &Id, person: &Person) -> Option<&List> {
-        devices(&self.known, account, person).ok()?;
-        self.known.list(account)
+        match devices(&self.known, account, person) {
+            Ok(_) | Err(Error::ListFraud) => self.known.list(account),
+            Err(_) => None,
+        }
     }
 
     fn unlisted(&self, chat: &Chat) -> Vec<Uid> {

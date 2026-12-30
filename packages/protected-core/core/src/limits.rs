@@ -45,6 +45,8 @@ pub mod max {
     pub const BODY: usize = 16 * KB;
 }
 
+/// Former identities a device remembers of one person.
+pub const FORMER_LISTS: usize = 5;
 /// Text is padded to a multiple of this, so that its length says less.
 pub const PADDING: usize = 256;
 /// Log states a device remembers, and those of others it has not checked yet.

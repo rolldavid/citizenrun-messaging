@@ -242,6 +242,10 @@ pub struct Leaf {
 /// Where the lists this device knows come from.
 pub trait Lists {
     fn list(&self, account: &Id) -> Option<&List>;
+    /// The list of an identity the person had before, and whether two lists were shown under it.
+    fn former(&self, _account: &Id, _identity: &Hash) -> Option<(&List, bool)> {
+        None
+    }
 }
 
 /// The devices of a person at the number the roster names. `ListOlder` when this device has to learn a
@@ -255,10 +259,15 @@ pub fn devices(
         return Ok(Vec::new());
     };
     let list = lists.list(account).ok_or(Error::ListOlder)?;
-    if list.identity != identity {
-        return Err(Error::ListOlder);
+    if list.identity == identity {
+        return list.at(number).ok_or(Error::ListOlder);
     }
-    list.at(number).ok_or(Error::ListOlder)
+    // The group still goes by the identity before: what its devices wrote then can be checked.
+    match lists.former(account, &identity) {
+        None => Err(Error::ListOlder),
+        Some((_, true)) => Err(Error::ListFraud),
+        Some((list, false)) => list.at(number).ok_or(Error::ListOlder),
+    }
 }
 
 pub fn is_listed(devices: &[crate::lists::Listed], leaf: &Leaf) -> bool {
