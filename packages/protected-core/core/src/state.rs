@@ -96,6 +96,10 @@ pub struct DeviceRecord {
     /// How often the own identity has changed. A comparison made before a change is over.
     #[serde(default)]
     pub turns: u32,
+    /// The identity whose list this device came onto. Another one in its place is a foreign list, whoever
+    /// stands on it. Only what this device does itself changes it. None in a store of an older core.
+    #[serde(default)]
+    pub identity: Option<Hex<48>>,
     /// What this device was before the server gave its account another identity.
     #[serde(default)]
     pub was: Option<DeviceState>,

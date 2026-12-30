@@ -2,6 +2,7 @@
 
 mod pair;
 
+use openmls_basic_credential::SignatureKeyPair;
 use pair::*;
 use protected_core::binding::{Kind, Role};
 use protected_core::chats::*;
@@ -13,7 +14,7 @@ use protected_core::limits::TURN_MAX;
 use protected_core::lists::{Action, Class, Entry};
 use protected_core::recovery::PasskeySecret;
 use protected_core::state::DeviceState;
-use protected_core::wire::id_of;
+use protected_core::wire::{id_of, Id};
 use serde_json::{json, Value};
 
 const DAY: u64 = 86_400;
@@ -867,6 +868,121 @@ fn a_device_comes_back_to_its_own_list() {
     assert_eq!(told(&mut ben, &all, now()), Err(Error::ListOlder));
     told(&mut ben, &[&Phone::new(BEN).entries[0].clone()], now()).unwrap();
     assert_eq!(told(&mut ben, &all, now()), Err(Error::ListOlder));
+    told(&mut ben, &[&reset], now()).unwrap();
+    assert_eq!(ben.core.state(), DeviceState::Active);
+}
+
+/// A first entry under a key of the server, for this device's own id or another one.
+fn false_first(account: Uid, device: Id) -> (Raw, SignatureKeyPair) {
+    let crypto = Crypto::default();
+    let keys = crypto.new_keys().unwrap();
+    let entry = Entry {
+        account: account.0,
+        identity: None,
+        number: 1,
+        previous: None,
+        action: Action::First,
+        device,
+        class: Class::Ios,
+        key: keys.public().to_vec(),
+        by: device,
+        time: now(),
+        request: None,
+        contract: 1,
+        gone: None,
+    };
+    (Raw(entry.sign(&crypto, &keys, None).unwrap()), keys)
+}
+
+/// The server knows the id of each device and can put it into a list of its own. That ends nothing.
+#[test]
+fn a_false_list_with_the_own_id_in_it_is_a_foreign_one_as_well() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    longer_list(&mut ben, 1);
+    let own = ben.core.own_list(now()).unwrap();
+    let all = ben.entries.clone();
+    let all: Vec<_> = all.iter().collect();
+    let id = ben.core.name().device;
+    for turn in 0..7 {
+        // The own id on one side, and an own id after a foreign one.
+        let device = if turn % 3 == 2 { id_of([9; 16]) } else { id };
+        let (false_one, _) = false_first(BEN, device);
+        for _ in 0..2 {
+            told(&mut ben, &[&false_one.0], now()).unwrap();
+            ben = ben.again();
+            assert_eq!(ben.core.state(), DeviceState::Replaced, "turn {turn}");
+        }
+        assert_eq!(ben.seal(9, "nothing").err(), Some(Error::DeviceNotActive));
+        // Nothing is signed there, whatever is asked for.
+        let secret = PasskeySecret::Prf {
+            credential: "YQ".into(),
+            output: Raw(vec![1; 32]),
+        };
+        let signed = [
+            ben.core.list_remove(device, now()).err(),
+            ben.core.list_replace(now()).err(),
+            ben.core.recovery_create(&secret, now()).err(),
+            ben.core.recovery_remove(now()).err(),
+        ];
+        assert_eq!(signed, [Some(Error::DeviceNotActive); 4]);
+        assert_eq!(told(&mut ben, &all[..1], now()), Err(Error::ListOlder));
+        told(&mut ben, &all, now()).unwrap();
+        ben = ben.again();
+        assert_eq!(ben.core.state(), DeviceState::Active, "turn {turn}");
+        assert_eq!(ben.core.own_list(now()).unwrap(), own);
+    }
+    queue.text(&ben.seal(1, "still here").unwrap());
+    assert_eq!(bodies(&ann.read(&queue)), ["still here"]);
+
+    // Taken off its own list in the meantime, with its id in the false one: it is removed.
+    let gone = ben.again().core.list_replace(now()).unwrap().entry;
+    let longer: Vec<_> = all.iter().copied().chain([&gone]).collect();
+    told(&mut ben, &[&false_first(BEN, id).0 .0], now()).unwrap();
+    assert_eq!(ben.core.state(), DeviceState::Replaced);
+    told(&mut ben, &longer, now()).unwrap();
+    assert_eq!(ben.core.state(), DeviceState::Removed);
+    // And stays so, on every list there is.
+    told(&mut ben, &[&false_first(BEN, id).0 .0], now()).unwrap();
+    told(&mut ben, &longer, now()).unwrap();
+    assert_eq!(ben.again().core.state(), DeviceState::Removed);
+}
+
+/// However many false ones there were, the list this device came onto is not forgotten, nor its length.
+#[test]
+fn many_false_lists_do_not_make_the_own_one_shorter() {
+    let mut ben = Phone::new(BEN);
+    longer_list(&mut ben, 2);
+    let own = ben.core.own_list(now()).unwrap();
+    for _ in 0..1_010 {
+        let (false_one, _) = false_first(BEN, id_of([9; 16]));
+        told(&mut ben, &[&false_one.0], now()).unwrap();
+    }
+    ben = ben.again();
+    let all = ben.entries.clone();
+    let all: Vec<_> = all.iter().collect();
+    assert_eq!(told(&mut ben, &all[..1], now()), Err(Error::ListOlder));
+    assert_eq!(ben.core.state(), DeviceState::Replaced);
+    told(&mut ben, &all, now()).unwrap();
+    assert_eq!(ben.core.state(), DeviceState::Active);
+    assert_eq!(ben.core.own_list(now()).unwrap(), own);
+}
+
+/// A new beginning while the server shows a false list ends both: the false one and the one before it.
+#[test]
+fn a_reset_on_a_false_list_ends_the_true_one_as_well() {
+    let mut ben = Phone::new(BEN);
+    let before = ben.entries[0].clone();
+    let id = ben.core.name().device;
+    told(&mut ben, &[&false_first(BEN, id).0 .0], now()).unwrap();
+    let reset = ben.core.list_reset(now()).unwrap().entry;
+    ben.core.list_accepted(&reset, now()).unwrap();
+    ben.keep();
+    ben = ben.again();
+    assert_eq!(ben.core.state(), DeviceState::Active);
+    assert_eq!(told(&mut ben, &[&before], now()), Err(Error::ListOlder));
+    told(&mut ben, &[&false_first(BEN, id).0 .0], now()).unwrap();
+    assert_eq!(told(&mut ben, &[&before], now()), Err(Error::ListOlder));
+    assert_eq!(ben.core.state(), DeviceState::Replaced);
     told(&mut ben, &[&reset], now()).unwrap();
     assert_eq!(ben.core.state(), DeviceState::Active);
 }
