@@ -18,3 +18,4 @@ await import('../client/false-identity.test.ts');
 await import('../client/own-list.test.ts');
 await import('../client/unread-texts.test.ts');
 await import('../client/new-period.test.ts');
+await import('../client/offline.test.ts');
