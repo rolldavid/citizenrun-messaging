@@ -22,7 +22,7 @@ pub const SUITE_NUMBER: u16 = 0x0022;
 
 /// Epochs whose keys are kept for messages that arrive after a change of the group.
 /// More of them means fewer lost messages and more old text in reach of a stolen device.
-const PAST_EPOCHS: usize = 3;
+pub const PAST_EPOCHS: usize = 3;
 /// Text is padded to a multiple of this, so that its length says less.
 const PADDING: usize = 256;
 
@@ -96,6 +96,7 @@ pub struct Device<P: Provider = OpenMlsRustCrypto> {
     keys: SignatureKeyPair,
     name: Vec<u8>,
     groups: HashMap<Vec<u8>, MlsGroup>,
+    past_epochs: usize,
 }
 
 impl<P: Provider> Device<P> {
@@ -103,7 +104,19 @@ impl<P: Provider> Device<P> {
         let provider = P::default();
         let keys = SignatureKeyPair::generate(provider.crypto(), SUITE.signature_algorithm())
             .map_err(refused)?;
-        Ok(Self { provider, keys, name: name.to_vec(), groups: HashMap::new() })
+        Ok(Self { provider, keys, name: name.to_vec(), groups: HashMap::new(), past_epochs: PAST_EPOCHS })
+    }
+
+    /// For groups started or joined from now on.
+    pub fn keep_past_epochs(&mut self, epochs: usize) {
+        self.past_epochs = epochs;
+    }
+
+    /// Bytes the library writes again with every message, sent or read.
+    pub fn rewritten_per_message(&self) -> usize {
+        let Ok(values) = self.provider.storage().values.read() else { return 0 };
+        let secrets = values.iter().filter(|(key, _)| key.starts_with(b"MessageSecrets"));
+        secrets.map(|(_, value)| value.len()).sum()
     }
 
     pub fn name(&self) -> &[u8] {
@@ -125,11 +138,11 @@ impl<P: Provider> Device<P> {
         Capabilities::new(None, Some(&[SUITE]), None, None, Some(&[CredentialType::Basic]))
     }
 
-    fn join_config() -> MlsGroupJoinConfig {
+    fn join_config(&self) -> MlsGroupJoinConfig {
         MlsGroupJoinConfig::builder()
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .padding_size(PADDING)
-            .max_past_epochs(PAST_EPOCHS)
+            .max_past_epochs(self.past_epochs)
             .use_ratchet_tree_extension(false)
             .build()
     }
@@ -156,7 +169,7 @@ impl<P: Provider> Device<P> {
             .capabilities(Self::capabilities())
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .padding_size(PADDING)
-            .max_past_epochs(PAST_EPOCHS)
+            .max_past_epochs(self.past_epochs)
             .use_ratchet_tree_extension(false)
             .build();
         let made = MlsGroup::new_with_group_id(
@@ -240,7 +253,7 @@ impl<P: Provider> Device<P> {
             return Err(Error::Malformed);
         };
         let tree = RatchetTreeIn::tls_deserialize_exact_bytes(tree).map_err(|_| Error::Malformed)?;
-        let staged = StagedWelcome::build_from_welcome(&self.provider, &Self::join_config(), welcome)
+        let staged = StagedWelcome::build_from_welcome(&self.provider, &self.join_config(), welcome)
             .map_err(refused)?
             .with_ratchet_tree(tree)
             .replace_old_group()
@@ -280,7 +293,7 @@ impl<P: Provider> Device<P> {
         let leaf = LeafNodeParameters::builder().with_capabilities(Self::capabilities()).build();
         let (state, bundle) = MlsGroup::external_commit_builder()
             .with_ratchet_tree(tree)
-            .with_config(Self::join_config())
+            .with_config(self.join_config())
             .build_group(&self.provider, info, self.credential())
             .map_err(refused)?
             .leaf_node_parameters(leaf)
@@ -422,7 +435,7 @@ impl<P: Provider> Device<P> {
                 .ok_or(Error::UnknownGroup)?;
             groups.insert(id, state);
         }
-        Ok(Self { provider, keys, name, groups })
+        Ok(Self { provider, keys, name, groups, past_epochs: PAST_EPOCHS })
     }
 }
 

@@ -24,6 +24,15 @@ cargo run --locked -p private-chat-core --profile measure --example measure -- 2
 
 The independent check needs Node 24.7 or newer.
 
+The browser build needs the target `wasm32-unknown-unknown` and `wasm-bindgen` 0.2.131:
+
+```sh
+cargo build --locked --release -p private-chat-web --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir web/pkg --out-name private_chat_web \
+  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/private_chat_web.wasm"
+node web/run.mjs <folder of playwright-core> [program of Firefox] [program of WebKit]
+```
+
 ## What it does not do
 
 It has no directory of keys. The core proves that the holder of a key signed; it does not prove whose key it is. The test `the_library_does_not_know_whose_key_it_is` shows a server reading along by handing out a key of its own. There is no recovery, no transfer of history, no protected storage, and the saved state holds private keys in the clear. It must not carry real conversations.

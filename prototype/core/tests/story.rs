@@ -351,3 +351,60 @@ fn two_sources_of_the_mathematics_understand_each_other() {
     assert_eq!(ada.agreement(ROOM), ben.agreement(ROOM));
     assert_eq!(dee.agreement(ROOM), cem.agreement(ROOM));
 }
+
+#[test]
+fn how_late_a_message_may_come_depends_on_the_epochs_kept() {
+    for keep in [0usize, 1, 2, 3, 5] {
+        let mut ada = Phone::new(b"ada/1").unwrap();
+        let mut ben = Phone::new(b"ben/1").unwrap();
+        ada.keep_past_epochs(keep);
+        ben.keep_past_epochs(keep);
+        ada.start(ROOM).unwrap();
+        let made = ada.change(ROOM, &[ben.key_package().unwrap()], &[]).unwrap();
+        ada.accepted(ROOM).unwrap();
+        ben.join(&made.welcome.unwrap(), &ada.tree(ROOM).unwrap()).unwrap();
+        // One message in every epoch, held back by the network until all seven commits are read.
+        let mut held = Vec::new();
+        for _ in 0..7 {
+            held.push(ada.send(ROOM, b"held back").unwrap());
+            let made = ada.change(ROOM, &[], &[]).unwrap();
+            ada.accepted(ROOM).unwrap();
+            ben.receive(ROOM, &made.commit, yes).unwrap();
+        }
+        let read = held.iter().filter(|m| ben.receive(ROOM, m, yes).is_ok()).count();
+        assert_eq!(read, keep, "kept {keep}");
+        let newest = held.len() - read;
+        assert!(held[..newest].iter().all(|m| ben.receive(ROOM, m, yes).is_err()));
+    }
+}
+
+#[test]
+fn in_the_order_of_the_server_nothing_is_lost_without_any_past_epoch() {
+    let mut ada = Phone::new(b"ada/1").unwrap();
+    let mut ben = Phone::new(b"ben/1").unwrap();
+    ada.keep_past_epochs(0);
+    ben.keep_past_epochs(0);
+    ada.start(ROOM).unwrap();
+    let made = ada.change(ROOM, &[ben.key_package().unwrap()], &[]).unwrap();
+    ada.accepted(ROOM).unwrap();
+    ben.join(&made.welcome.unwrap(), &ada.tree(ROOM).unwrap()).unwrap();
+    // Ben's phone is off for thirty epochs. The server kept messages and commits in one queue.
+    let mut queue = Vec::new();
+    for _ in 0..30 {
+        queue.push(ada.send(ROOM, b"hello").unwrap());
+        queue.push(ada.change(ROOM, &[], &[]).unwrap().commit);
+        ada.accepted(ROOM).unwrap();
+    }
+    let texts = queue
+        .iter()
+        .filter(|m| matches!(ben.receive(ROOM, m, yes), Ok(Received::Text { .. })))
+        .count();
+    assert_eq!(texts, 30);
+    // What Ben wrote before he caught up belongs to an epoch that is over. The server has to
+    // refuse it, and his device sends the text again in the new one.
+    let mut ben_before = Phone::restore(&ben.save().unwrap()).unwrap();
+    ada.change(ROOM, &[], &[]).unwrap();
+    ada.accepted(ROOM).unwrap();
+    let stale = ben_before.send(ROOM, b"am I late?").unwrap();
+    assert!(ada.receive(ROOM, &stale, yes).is_err());
+}

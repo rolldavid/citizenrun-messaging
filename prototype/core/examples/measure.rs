@@ -2,6 +2,7 @@
 //!
 //! `measure 50 3 [folder]` forms the group twice. "fresh": one device adds everybody in one
 //! commit. "settled": each device comes in by itself and commits once, as after weeks of use.
+//! With `PAST=0` in the environment the devices forget an epoch as soon as the next one begins.
 //! With a folder it leaves the state of one member there; `measure load <file>` then shows what
 //! a cold start costs in a process of its own.
 
@@ -19,6 +20,14 @@ fn timed<T>(f: impl FnOnce() -> T) -> (T, f64) {
 
 fn show(state: &str, what: &str, bytes: usize, ms: f64) {
     println!("{state}\t{what}\t{bytes}\t{ms}");
+}
+
+fn phone(name: &[u8]) -> Phone {
+    let mut device = Phone::new(name).unwrap();
+    if let Ok(past) = std::env::var("PAST") {
+        device.keep_past_epochs(past.parse().unwrap());
+    }
+    device
 }
 
 fn name(i: usize, devices: usize) -> Vec<u8> {
@@ -43,7 +52,7 @@ fn everyday(state: &str, by: &mut Phone, other: &mut Phone, person: &[Vec<u8>]) 
     let (_, ms) = timed(|| other.receive(ROOM, &c.commit, |_| true).unwrap());
     show(state, "new keys, read commit", c.commit.len(), ms);
 
-    let new = Phone::new(b"new/1").unwrap();
+    let new = phone(b"new/1");
     let package = new.key_package().unwrap();
     let (c, ms) = timed(|| by.change(ROOM, &[package], &[]).unwrap());
     show(state, "add one device, make commit", c.commit.len(), ms);
@@ -71,6 +80,7 @@ fn everyday(state: &str, by: &mut Phone, other: &mut Phone, person: &[Vec<u8>]) 
     }
     let (saved, ms) = timed(|| other.save().unwrap());
     show(state, "stored state of one device", saved.len(), ms);
+    show(state, "of it written again per message", other.rewritten_per_message(), 0.0);
 }
 
 fn main() {
@@ -87,9 +97,9 @@ fn main() {
     let all = people * devices;
     println!("# {people} people, {devices} devices each, {all} in the tree");
 
-    let (mut first, ms) = timed(|| Phone::new(&name(0, devices)).unwrap());
+    let (mut first, ms) = timed(|| phone(&name(0, devices)));
     show("fresh", "make a device identity", first.public_key().len(), ms);
-    let mut others: Vec<Phone> = (1..all).map(|i| Phone::new(&name(i, devices)).unwrap()).collect();
+    let mut others: Vec<Phone> = (1..all).map(|i| phone(&name(i, devices))).collect();
     let (package, ms) = timed(|| others[0].key_package().unwrap());
     show("fresh", "key package", package.len(), ms);
     let packages: Vec<_> = others.iter().map(|d| d.key_package().unwrap()).collect();
@@ -111,11 +121,11 @@ fn main() {
     everyday("fresh", &mut first, &mut second, &last);
     drop((second, others));
 
-    let mut first = Phone::new(&name(0, devices)).unwrap();
+    let mut first = phone(&name(0, devices));
     first.start(ROOM).unwrap();
     let mut second = None;
     for i in 1..all {
-        let mut next = Phone::new(&name(i, devices)).unwrap();
+        let mut next = phone(&name(i, devices));
         let made = first.change(ROOM, &[next.key_package().unwrap()], &[]).unwrap();
         first.accepted(ROOM).unwrap();
         next.join(&made.welcome.unwrap(), &first.tree(ROOM).unwrap()).unwrap();
