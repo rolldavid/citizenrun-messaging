@@ -39,6 +39,14 @@ async function pair(world?: WorldAt<Desk>) {
   await all.world.pass(60);
   return all;
 }
+/** Runs that wait for the database most of the time, several at once, each in a world of its own. */
+async function sideBySide(count: number, run: (at: number) => Promise<unknown>): Promise<void> {
+  let next = 1;
+  const one = async (): Promise<void> => {
+    while (next <= count) await run(next++);
+  };
+  await Promise.all(Array.from({ length: 8 }, one));
+}
 const wordsOf = async (who: Device, chat: Uuid): Promise<string[]> =>
   (await who.reads(chat)).map((line) => line.replace(/^\w+: /, ''));
 
@@ -270,7 +278,7 @@ describe('no text twice and none lost', () => {
       };
       const requests = await run(Infinity);
       expect(requests).toBeGreaterThan(10);
-      for (let at = 1; at <= requests; at += 1) await run(at);
+      await sideBySide(requests, run);
     }
   }, 120_000);
 
@@ -296,7 +304,7 @@ describe('no text twice and none lost', () => {
     };
     const moments = await run(Infinity);
     expect(moments).toBeGreaterThan(8);
-    for (let at = 1; at <= moments; at += 1) await run(at);
+    await sideBySide(moments, run);
   }, 120_000);
 });
 
@@ -417,14 +425,14 @@ describe('"Start fresh", after every device of somebody is lost', () => {
     };
     const moments = await run(Infinity);
     expect(moments).toBeGreaterThan(8);
-    for (let at = 1; at <= moments; at += 1) await run(at);
+    await sideBySide(moments, run);
   }, 120_000);
 
   it('leaves the old phone out, and gives it another start', async () => {
     const { world, ben, chats } = await lost();
     await chats.startFresh(null);
     await ben.restart();
-    expect(await chatsOf(ben.engine).device(null)).toMatchObject({ state: 'removed' });
+    expect(await chatsOf(ben.engine).device(null)).toMatchObject({ state: 'replaced' });
     await expect(chatsOf(ben.engine).startFresh(null)).rejects.toMatchObject({
       code: 'device_not_active',
     });
@@ -648,7 +656,7 @@ describe('a second device of the same person', () => {
       };
       const requests = await run(Infinity);
       expect(requests).toBeGreaterThan(8);
-      for (let at = 1; at <= requests; at += 1) await run(at);
+      await sideBySide(requests, run);
     }
   }, 240_000);
 });

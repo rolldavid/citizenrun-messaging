@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { fromBase64Url, toBase64Url } from '../../../protected/client/bytes.ts';
 import { ServerRefusal } from '../../../protected/client/http-post.ts';
@@ -115,13 +116,19 @@ export class Desk implements OfficeOfTests {
   readonly #sessions = new Map<Uuid, SessionOfTests>();
   readonly #asked: { account: Uuid; route: string }[] = [];
   #underWay = 0;
+  readonly #name = randomUUID();
 
   readonly #rules: ReturnType<typeof rulesOf>;
 
   /** `checks`: of the core whose signatures come here. */
   constructor(db: Db, now: UnixSeconds, checks: SignatureChecks = testHost.checks) {
     this.db = db;
-    this.#rules = rulesOf({ ...testHost, checks });
+    // Several desks may stand on one database: each hears what was said through it.
+    const emit: ProtectedHost['emit'] = async (tx, note) => {
+      const told = JSON.stringify({ ...note, desk: this.#name });
+      await tx.execute(sql`insert into test_told (note) values (${told}::jsonb)`);
+    };
+    this.#rules = rulesOf({ ...testHost, checks, emit });
     this.now = now;
   }
 
@@ -203,7 +210,7 @@ export class Desk implements OfficeOfTests {
   /** What was said in transactions that were committed goes to whoever is connected. */
   async #sendFrames(): Promise<void> {
     const told = await this.db.execute<{ note: ProtectedNote }>(
-      sql`delete from test_told returning note`,
+      sql`delete from test_told where note ->> 'desk' = ${this.#name} returning note`,
       'objects',
     );
     if (!this.hasFrames) return;
