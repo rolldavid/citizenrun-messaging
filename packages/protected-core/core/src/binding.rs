@@ -455,7 +455,7 @@ pub fn check_change(lists: &impl Lists, change: &Change<'_>) -> Result<()> {
     let touched: BTreeSet<Id> = after
         .0
         .iter()
-        .filter(|(account, person)| before.0.get(*account) != Some(person))
+        .filter(|(account, person)| before.0.get(*account).map(|old| old.list) != Some(person.list))
         .map(|(account, _)| *account)
         .chain(
             added

@@ -242,6 +242,42 @@ async function pair() {
   ben.keep(joined.writes);
   return { server, ann, ben, joined };
 }
+/** Ann, who leads it, Ben and Cat. The two know Ann's list alone. */
+async function three() {
+  const { ann, ben, server } = await pair();
+  const cat = await first(server, CAT);
+  await ann.learn(CAT);
+  const packages = [];
+  for (const one of [ben, cat]) {
+    const made = await one.core.packages.make(1, false, NOW);
+    packages.push({ ...one.core.device, package: made.packages[0]?.package ?? new Uint8Array() });
+  }
+  const group = newId();
+  const { prepared } = await ann.core.chats.start({
+    chat: group,
+    kind: 'group',
+    period: 1,
+    roster: [
+      { account: ANN, role: 'owner' },
+      { account: BEN, role: 'member' },
+      { account: CAT, role: 'member' },
+    ],
+    packages,
+    previousPlace: null,
+    now: NOW,
+  });
+  server.begin(group);
+  for (const one of [ben, cat]) {
+    await one.learn(ANN);
+    await one.core.chats.join({
+      ...cutFor(prepared.invitation, one),
+      place: 1,
+      expected: { chat: group, kind: 'group', period: 1, people: null },
+      now: NOW,
+    });
+  }
+  return { server, ann, ben, cat, group };
+}
 
 describe('the core of tests', () => {
   it('says what it is, on itself and on its bytes', async () => {
@@ -416,6 +452,8 @@ describe('the core of tests', () => {
     await ben.core.chats.acceptRequest(CHAT, NOW);
     await ben.send(CHAT, say('before'));
     await ann.read(CHAT);
+    // Only a device that cannot follow has something to take as it is.
+    await expect(ben.core.chats.askAgain(CHAT, NOW, true)).rejects.toMatchObject({ code: 'held' });
     await ben.core.chats.skip(CHAT, 2, true, NOW);
     expect((await ben.core.chats.status(CHAT, NOW)).state).toBe('broken');
     const { package: again } = await ben.core.chats.askAgain(CHAT, NOW);
@@ -510,38 +548,7 @@ describe('the core of tests', () => {
   });
 
   it('in a group a text of somebody whose list is not here yet waits for that list', async () => {
-    const { ann, ben, server } = await pair();
-    const cat = await first(server, CAT);
-    await ann.learn(CAT);
-    const packages = [];
-    for (const one of [ben, cat]) {
-      const made = await one.core.packages.make(1, false, NOW);
-      packages.push({ ...one.core.device, package: made.packages[0]?.package ?? new Uint8Array() });
-    }
-    const group = newId();
-    const { prepared } = await ann.core.chats.start({
-      chat: group,
-      kind: 'group',
-      period: 1,
-      roster: [
-        { account: ANN, role: 'owner' },
-        { account: BEN, role: 'member' },
-        { account: CAT, role: 'member' },
-      ],
-      packages,
-      previousPlace: null,
-      now: NOW,
-    });
-    server.begin(group);
-    for (const one of [ben, cat]) {
-      await one.learn(ANN);
-      await one.core.chats.join({
-        ...cutFor(prepared.invitation, one),
-        place: 1,
-        expected: { chat: group, kind: 'group', period: 1, people: null },
-        now: NOW,
-      });
-    }
+    const { ben, cat, group } = await three();
     expect(await ben.core.chats.status(group, NOW)).toMatchObject({
       state: 'active',
       unchecked: [CAT],
@@ -551,6 +558,29 @@ describe('the core of tests', () => {
     await expect(ben.read(group)).rejects.toMatchObject({ code: 'list_older' });
     await ben.learn(CAT);
     expect(bodies(await ben.read(group))).toEqual(['hello all']);
+  });
+
+  it('whoever follows an owner who leaves takes a stopped account out with the change after', async () => {
+    const { ann, ben, group, server } = await three();
+    await ben.learn(CAT);
+    await ann.send(group, { t: 'leave' });
+    await ben.read(group);
+    const stopped = [{ account: CAT, isClosed: false }];
+    ben.keep((await ben.core.chats.absent(group, [], NOW, stopped)).writes);
+    const change = async (gone: Uuid[]) => {
+      const { needed } = await ben.core.chats.status(group, NOW);
+      expect(needed?.remove.map(({ account }) => account)).toEqual(gone);
+      const { remove = [], roster = [] } = needed ?? {};
+      const made = await ben.core.chats.change({ chat: group, add: [], remove, roster, now: NOW });
+      ben.keep(made.writes);
+      server.add(group, 'change', made.prepared.change);
+      await ben.read(group);
+    };
+    await change([ANN]);
+    await change([CAT]);
+    const { binding, state } = await ben.core.chats.status(group, NOW);
+    expect(binding.roster).toMatchObject([{ account: BEN, role: 'owner' }]);
+    expect(state).toBe('active');
   });
 
   it('goes on without a device that left no package, and takes it in once it has', async () => {

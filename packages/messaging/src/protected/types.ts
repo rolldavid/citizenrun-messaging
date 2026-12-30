@@ -1064,8 +1064,16 @@ export interface ProtectedCore {
     open(envelope: Envelope, now: UnixSeconds): Promise<Opened>;
     /** Places the server no longer has. A missing change makes the chat `broken`. */
     skip(chat: Uuid, toPlace: number, lostChange: boolean, now: UnixSeconds): Promise<Joined>;
-    /** A package with which any device of the chat takes this one in again: `POST …/rejoin`. */
-    askAgain(chat: Uuid, now: UnixSeconds): Promise<Moved & { package: Uint8Array }>;
+    /**
+     * A package with which any device of the chat takes this one in again: `POST …/rejoin`. `asItIs` only
+     * after the person said so: the group is taken with people and roles that do not follow from those
+     * this device knows. `held` unless the chat is `broken` or `out`.
+     */
+    askAgain(
+      chat: Uuid,
+      now: UnixSeconds,
+      asItIs?: boolean,
+    ): Promise<Moved & { package: Uint8Array }>;
     /** Takes away all keys of a chat on this device. */
     forget(chat: Uuid): Promise<Moved>;
   };

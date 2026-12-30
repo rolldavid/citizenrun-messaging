@@ -25,6 +25,12 @@ const PEOPLE: usize = 7;
 const AT_FIRST: usize = 4;
 const DEVICES: usize = 3;
 
+/// `RANDOM_TRACE` prints more of what came before a failure.
+fn trace_lines() -> usize {
+    let lines = std::env::var("RANDOM_TRACE").ok();
+    lines.and_then(|n| n.parse().ok()).unwrap_or(60)
+}
+
 struct Random(u64);
 impl Random {
     fn next(&mut self) -> u64 {
@@ -271,7 +277,7 @@ impl World {
         self.trace.push(line);
     }
     fn fail(&self, why: &str) -> ! {
-        let from = self.trace.len().saturating_sub(60);
+        let from = self.trace.len().saturating_sub(trace_lines());
         for line in &self.trace[from..] {
             println!("{line}");
         }
@@ -611,7 +617,7 @@ impl World {
             bytes: Raw(Vec::new()),
             message: None,
             invitation: prepared.invitation,
-            leaving: BTreeSet::new(),
+            leaving: before.leaving.clone(),
         });
         let device = &mut self.devices[at];
         device.keep();
@@ -697,7 +703,13 @@ impl World {
         };
         let add = self.packages(&needed.add);
         if add.len() < needed.add.len() {
-            self.fail("a device on a list is nowhere");
+            // The server kept to itself that the list has moved.
+            if !self.is_false {
+                self.fail("a device on a list is nowhere");
+            }
+            self.count("devices on a list of before");
+            self.learn_all(at);
+            return self.makes_what_is_due(at);
         }
         let now = self.now;
         self.count("changes that were due");
@@ -862,6 +874,13 @@ impl World {
     }
 
     /// The next thing the server has for a device, or a lie.
+    fn give_all(&mut self, at: usize) {
+        // An own start on its way is answered before anything else is read.
+        self.post(at);
+        while !self.devices[at].book.queue.is_empty() {
+            self.give(at);
+        }
+    }
     fn give(&mut self, at: usize) {
         if self.devices[at]
             .outgoing
@@ -1242,7 +1261,7 @@ impl World {
             (made.period, made.from, made.to)
         };
         let inviter = self.slots[slot].author;
-        for _ in 0..3 {
+        for asked in 0..3 {
             let book = &self.devices[at].book;
             let place = book.place + 1;
             let invitation = self.slots[slot].invitation.as_ref().unwrap();
@@ -1251,6 +1270,8 @@ impl World {
             self.devices[at].keep();
             let book = &self.devices[at].book;
             let is_lost = matches!(book.stand, Stand::Broken | Stand::Out);
+            // Another roster was known where it was begun, or somebody's word that they leave.
+            let is_other = book.epoch != from || !self.slots[slot].leaving.is_subset(&book.leaving);
             if let Err(error) = &joined {
                 self.trace.push(format!("  {at} is not let in: {error:?}"));
             }
@@ -1284,6 +1305,11 @@ impl World {
                         self.count("invitations of somebody with another identity by now");
                         return self.lost_a_change(at);
                     }
+                    // It has asked for all there is: a roster that does not follow, as with `ChangeRefused`.
+                    if asked > 0 && is_other {
+                        self.count("starts out of another epoch");
+                        return self.lost_a_change(at);
+                    }
                     self.learn_all(at);
                 }
                 // It heard nothing of the period between: it asks, and its state is lost.
@@ -1299,7 +1325,7 @@ impl World {
                     return self.count("invitations that were used");
                 }
                 // Begun by somebody whose roster was another one.
-                Err(Error::ChangeRefused) if book.epoch != from => {
+                Err(Error::ChangeRefused) if is_other => {
                     self.count("starts out of another epoch");
                     return self.lost_a_change(at);
                 }
@@ -1311,10 +1337,7 @@ impl World {
     /// The private part of the package is gone, or was never in this copy of the device.
     fn is_used(&self, at: usize, slot: usize) -> bool {
         let to = self.slots[slot].to;
-        let name = self.devices[at].name;
-        self.devices[at].is_ghost
-            || self.trace.contains(&format!("  and {at} is in epoch {to}"))
-            || self.devices[at].name != name
+        self.devices[at].is_ghost || self.trace.contains(&format!("  and {at} is in epoch {to}"))
     }
 
     // ------------------------------------------------------------------------------------ the steps
@@ -1506,7 +1529,7 @@ impl World {
         let package = if device.book.stand == Stand::Outside {
             device.core.packages(1, false, now).unwrap().remove(0).0
         } else {
-            device.core.chat_ask_again(&CHAT.0, now).unwrap()
+            device.core.chat_ask_again(&CHAT.0, false, now).unwrap()
         };
         device.keep();
         let name = device.name;
@@ -1525,6 +1548,14 @@ impl World {
                 now,
             },
         );
+    }
+    /// A device refuses a period whose roster does not follow from the one it knows, and nobody can tell it
+    /// that the changes between were true ones. Its person decides.
+    fn takes_it_as_it_is(&mut self, at: usize) {
+        self.count("people who took the group as it is");
+        let device = &mut self.devices[at];
+        device.core.chat_ask_again(&CHAT.0, true, self.now).unwrap();
+        device.keep();
     }
     fn begin_again(&mut self, at: usize) {
         if self.devices[at].is_ghost || self.is_stopped(at) || self.devices[at].outgoing.is_some() {
@@ -1560,16 +1591,14 @@ impl World {
     fn end(&mut self) {
         self.is_false = false;
         self.note("the server is honest from here on".to_owned());
-        for round in 0..12 {
+        for round in 0..16 {
             self.now += 3_600;
             self.note(format!("round {round}"));
             for at in self.live() {
                 self.post(at);
             }
             for at in 0..self.devices.len() {
-                while !self.devices[at].book.queue.is_empty() {
-                    self.give(at);
-                }
+                self.give_all(at);
             }
             let stands = |world: &Self, at: usize| {
                 world.is_ready(at) && world.devices[at].book.epoch == Some(world.head)
@@ -1598,8 +1627,16 @@ impl World {
                 self.begin_again(at);
                 continue;
             };
-            self.learn_all(first);
-            if self.makes_what_is_due(first) {
+            // A word that the server kept from the one is known to another.
+            let ready: Vec<usize> = live
+                .iter()
+                .copied()
+                .filter(|at| stands(self, *at))
+                .collect();
+            if ready.into_iter().any(|at| {
+                self.learn_all(at);
+                self.makes_what_is_due(at)
+            }) {
                 continue;
             }
             let status = self.status(first);
@@ -1610,6 +1647,14 @@ impl World {
                 })
             });
             if missing {
+                if round == 8 {
+                    for at in live.iter().copied() {
+                        let stand = self.devices[at].book.stand;
+                        if !stands(self, at) && matches!(stand, Stand::Broken | Stand::Out) {
+                            self.takes_it_as_it_is(at);
+                        }
+                    }
+                }
                 if round % 4 == 3 {
                     self.begin_again(first);
                 } else {
@@ -1636,9 +1681,7 @@ impl World {
             let slot = self.devices[*at].outgoing;
             self.post(*at);
             for reader in 0..self.devices.len() {
-                while !self.devices[reader].book.queue.is_empty() {
-                    self.give(reader);
-                }
+                self.give_all(reader);
             }
             let Some(slot) =
                 slot.filter(|slot| matches!(self.slots[*slot].what, What::Text { .. }))

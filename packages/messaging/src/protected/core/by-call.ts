@@ -131,7 +131,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         open: (envelope, now) => opened(envelope, now),
         skip: (chat, toPlace, lostChange, now) =>
           ask('chats.skip', { chat, toPlace, lostChange, now }),
-        askAgain: (chat, now) => ask('chats.askAgain', { chat, now }),
+        askAgain: (chat, now, asItIs = false) => ask('chats.askAgain', { chat, now, asItIs }),
         forget: (chat) => ask('chats.forget', { chat }),
       },
       numbers: {

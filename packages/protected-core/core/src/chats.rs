@@ -704,8 +704,10 @@ impl Core {
                 role: Some(Role::Owner),
             }));
         }
+        // Whoever is only named by this change leads from the next one on.
+        let takes_over = follows && named.is_none();
         let may_remove = |person: &Person| {
-            follows
+            takes_over
                 || is_led == Some(Role::Owner)
                 || (is_led == Some(Role::Admin) && !person.role.leads())
         };
@@ -2042,11 +2044,21 @@ impl Core {
         self.brief(id, now)
     }
 
-    pub fn chat_ask_again(&mut self, id: &Id, now: u64) -> Result<Vec<u8>> {
+    /// `as_it_is`: the person takes the group as it is by now, with a roster that does not follow from the
+    /// one this device knows. The device never says so by itself: whoever broke the group on purpose could
+    /// lead the new one.
+    pub fn chat_ask_again(&mut self, id: &Id, as_it_is: bool, now: u64) -> Result<Vec<u8>> {
         self.must_be_active()?;
-        self.chat(id)?;
+        let chat = self.chat_mut(id)?;
+        if as_it_is {
+            if !matches!(chat.meta.state, ChatState::Broken | ChatState::Out) {
+                return Err(Error::Held);
+            }
+            chat.meta.is_behind = true;
+        }
         let package = self.package(false, now)?;
         self.save_packages()?;
+        self.save_chat(id)?;
         Ok(package)
     }
 }

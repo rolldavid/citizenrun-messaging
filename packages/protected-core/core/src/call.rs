@@ -31,6 +31,14 @@ struct OfChat {
     now: u64,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AskAgain {
+    chat: Uid,
+    #[serde(default)]
+    as_it_is: bool,
+    now: u64,
+}
+#[derive(Deserialize)]
 struct OfAccount {
     account: Uid,
     now: u64,
@@ -302,8 +310,9 @@ impl Core {
                 moved(self.chat_skip(&skip.chat.0, skip.to_place, skip.lost_change, skip.now)?)
             }
             "chats.askAgain" => {
-                let of: OfChat = read(input)?;
-                Ok(json!({ "package": answer(Raw(self.chat_ask_again(&of.chat.0, of.now)?))? }))
+                let of: AskAgain = read(input)?;
+                let package = self.chat_ask_again(&of.chat.0, of.as_it_is, of.now)?;
+                Ok(json!({ "package": answer(Raw(package))? }))
             }
             "chats.forget" => {
                 self.chat_forget(&read::<ChatOnly>(input)?.chat.0)?;

@@ -300,6 +300,22 @@ fn a_stranger_with_another_identity_by_now_does_not_keep_anybody_from_changing_t
     }
     world.write(DAN, "I can write").unwrap();
     assert_eq!(body(&world.read(BEN)), "I can write");
+    // A role is given to a person and not to a device: he needs no list to follow that.
+    let admin = RoleChange {
+        account: id(CAT),
+        role: Some(Role::Admin),
+    };
+    let input = ChangeInput {
+        roster: vec![admin],
+        ..nothing()
+    };
+    world.read(ANN);
+    world.change(ANN, input).unwrap();
+    for who in [ANN, BEN, DAN] {
+        assert!(matches!(world.read(who), Item::Change { .. }));
+        assert_eq!(world.role(who, CAT), Some(Role::Admin));
+    }
+    assert_eq!(world.status(DAN).unchecked, vec![id(CAT)]);
     // Whoever knew her before takes the old phone out and the new one in, and Dan follows.
     let needed = world.status(BEN).needed.unwrap();
     assert_eq!((needed.add.len(), needed.remove.len()), (1, 1));
@@ -536,6 +552,27 @@ fn an_owner_who_leaves_is_followed_whoever_makes_the_change() {
     }
 }
 
+/// Ben leads only once his change is in. Until then somebody whose account is stopped waits, and the change
+/// that makes him the owner must not be held up by them.
+#[test]
+fn whoever_follows_an_owner_who_leaves_takes_a_stopped_account_out_afterwards() {
+    let roles = [Role::Owner, Role::Member, Role::Member, Role::Member];
+    let mut world = World::group(&roles);
+    world.say(ANN, json!({ "t": "leave" })).unwrap();
+    world.read(BEN);
+    world.stop(BEN, DAN, false);
+    let first = world.needed(BEN).unwrap();
+    assert_eq!(first.removed, vec![world.device(ANN)]);
+    world.read(BEN);
+    assert_eq!(world.role(BEN, BEN), Some(Role::Owner));
+    let second = world.needed(BEN).unwrap();
+    assert_eq!(second.removed, vec![world.device(DAN)]);
+    world.read(BEN);
+    world.write(BEN, "two of us").unwrap();
+    assert_eq!(body(&world.read(CAT)), "two of us");
+    assert_eq!(world.role(CAT, DAN), None);
+}
+
 #[test]
 fn an_admin_leads_nobody_who_leads() {
     let roles = [Role::Owner, Role::Admin, Role::Admin, Role::Member];
@@ -609,4 +646,60 @@ fn a_new_period_gives_nobody_a_role_even_if_the_server_lets_it_through() {
     world.join_period(DAN, &right, 4, 3).unwrap();
     assert_eq!(world.role(CAT, ANN), Some(Role::Owner));
     assert_eq!(world.role(CAT, BEN), Some(Role::Member));
+}
+
+/// The roster Cat knows does not lead to that of the new period, as when she missed the changes between.
+/// Nobody can prove those to her, so her person decides. What she writes then is heard, and the numbers of
+/// her texts go on.
+#[test]
+fn a_person_takes_a_group_as_it_is_and_no_device_does_it_alone() {
+    let mut world = World::group(&GROUP);
+    world.write(CAT, "before").unwrap();
+    for who in [ANN, BEN, CAT, DAN] {
+        world.read(who);
+    }
+    let given = [Role::Owner, Role::Member, Role::Owner, Role::Member];
+    let refused = Err(Error::ChangeRefused);
+    // While she can follow, there is nothing to decide.
+    let early = world.phones[CAT].chat_ask_again(&CHAT.0, true, now());
+    assert_eq!(early.err(), Some(Error::Held));
+    let first = world.begin(BEN, &given, 2, 2);
+    assert_eq!(world.join_period(CAT, &first, 3, 2), refused);
+    world.phones[CAT]
+        .chat_skip(&CHAT.0, 3, true, now())
+        .unwrap();
+    world.phones[CAT]
+        .chat_ask_again(&CHAT.0, false, now())
+        .unwrap();
+    let second = world.begin(BEN, &given, 3, 3);
+    assert_eq!(world.join_period(CAT, &second, 4, 3), refused);
+    world.phones[CAT]
+        .chat_skip(&CHAT.0, 4, true, now())
+        .unwrap();
+    world.phones[CAT]
+        .chat_ask_again(&CHAT.0, true, now())
+        .unwrap();
+    let third = world.begin(BEN, &given, 4, 4);
+    world.join_period(CAT, &third, 5, 4).unwrap();
+    assert_eq!(world.role(CAT, CAT), Some(Role::Owner));
+
+    world.write(CAT, "here again").unwrap();
+    let (kind, message, bytes) = world.queue.last().cloned().unwrap().unwrap();
+    let text = Envelope {
+        chat: CHAT,
+        period: 4,
+        place: 6,
+        kind,
+        message,
+        bytes,
+    };
+    world.phones[BEN]
+        .chat_skip(&CHAT.0, 5, false, now())
+        .unwrap();
+    let (item, _) = world.phones[BEN].chat_open(text, now()).unwrap();
+    assert_eq!(body(&item), "here again");
+    // It was for that once: with the next period she goes by what she knows.
+    let owners = [Role::Owner; 4];
+    let more = world.begin(BEN, &owners, 5, 6);
+    assert!(world.join_period(CAT, &more, 7, 5).is_err());
 }

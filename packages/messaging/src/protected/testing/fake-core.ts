@@ -689,7 +689,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const gone = [...chat.leaving, ...closedIn(chat)];
     const ownRole = roleIn(chat, account);
     const follows = heirOf(chat, gone) === account;
-    const heir = heirOf(chat, chat.leaving) ?? (follows ? account : null);
+    const named = heirOf(chat, chat.leaving);
+    const heir = named ?? (follows ? account : null);
+    // Whoever is only named by this change leads from the next one on.
+    const takesOver = follows && named === null;
     if (heir !== null) roster.push({ account: heir, role: 'owner' });
     for (const person of chat.binding.roster) {
       const isLeaving = chat.leaving.includes(person.account);
@@ -705,7 +708,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         !isKept
       ) {
         const leads = person.role === 'owner' || person.role === 'admin';
-        if (isLeaving || follows || ownRole === 'owner' || (ownRole === 'admin' && !leads)) {
+        if (isLeaving || takesOver || ownRole === 'owner' || (ownRole === 'admin' && !leads)) {
           roster.push({ account: person.account, role: null });
         } else {
           waitsForLead.push(person.account);
@@ -2003,10 +2006,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           }
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
         }),
-      askAgain: (chat, now) =>
+      askAgain: (chat, now, asItIs = false) =>
         call(() => {
           mustBeActive();
-          chatOf(chat);
+          const { state } = chatOf(chat);
+          // The core here holds no roster against the one before, so there is nothing to take as it is.
+          if (asItIs && state !== 'broken' && state !== 'out') return refuse('held');
           const [one] = newPackages(1, false, now);
           return { writes: [ownRecord()], package: one?.package ?? refuse('internal') };
         }),
