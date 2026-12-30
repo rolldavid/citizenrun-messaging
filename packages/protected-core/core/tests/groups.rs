@@ -1,0 +1,418 @@
+//! Groups: who may change what, what a device does before it writes, and what waits for somebody else.
+
+use protected_core::binding::{Kind, Role};
+use protected_core::chats::*;
+use protected_core::core::{Core, LearnInput};
+use protected_core::error::Error;
+use protected_core::json::{Raw, Uid};
+use protected_core::lists::Class;
+use serde_json::json;
+use zeroize::Zeroizing;
+
+const CHAT: Uid = Uid([0xc3; 16]);
+const ANN: usize = 0;
+const BEN: usize = 1;
+const CAT: usize = 2;
+const DAN: usize = 3;
+
+fn now() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()
+}
+fn id(who: usize) -> Uid {
+    Uid([who as u8 + 1; 16])
+}
+/// A device with a list of its own.
+fn phone(account: Uid) -> (Core, Raw) {
+    let key = Zeroizing::new([5; 32]);
+    let mut core = Core::open(account.0, Class::Ios, key, Vec::new(), None).unwrap();
+    core.begin(now()).unwrap();
+    let entry = core.list_first(now()).unwrap().entry;
+    core.list_accepted(&entry, now()).unwrap();
+    (core, Raw(entry))
+}
+fn learn(core: &mut Core, account: Uid, entries: Vec<Raw>) {
+    let input = LearnInput {
+        account,
+        entries,
+        proof: None,
+        handle: None,
+        now: now(),
+    };
+    core.learn(input).unwrap();
+}
+
+struct World {
+    phones: Vec<Core>,
+    entries: Vec<Raw>,
+    /// A start has no bytes.
+    queue: Vec<Option<(EnvelopeKind, Option<Uid>, Raw)>>,
+}
+
+impl World {
+    /// Everybody knows everybody, and nobody is in a group yet.
+    fn new(people: usize) -> Self {
+        let (mut phones, entries): (Vec<_>, Vec<_>) = (0..people).map(|who| phone(id(who))).unzip();
+        for (who, phone) in phones.iter_mut().enumerate() {
+            for (other, entry) in entries.iter().enumerate() {
+                if other != who {
+                    learn(phone, id(other), vec![entry.clone()]);
+                }
+            }
+        }
+        Self {
+            phones,
+            entries,
+            queue: Vec::new(),
+        }
+    }
+    /// The first is the owner, and the group stands with the roles given.
+    fn group(roles: &[Role]) -> Self {
+        let mut world = Self::new(roles.len());
+        let invitation = world.start(roles);
+        for who in 1..roles.len() {
+            world.join(who, &invitation, 1).unwrap();
+        }
+        world
+    }
+    fn package(&mut self, who: usize) -> DevicePackage {
+        let (package, _, _) = self.phones[who]
+            .packages(1, false, now())
+            .unwrap()
+            .remove(0);
+        DevicePackage {
+            account: id(who),
+            device: self.device(who).device,
+            package: Raw(package),
+        }
+    }
+    fn device(&self, who: usize) -> DeviceRef {
+        self.phones[who].name().into()
+    }
+    fn start(&mut self, roles: &[Role]) -> Invitation {
+        let packages = (1..roles.len()).map(|who| self.package(who)).collect();
+        let people = roles.iter().enumerate();
+        let input = StartInput {
+            chat: CHAT,
+            kind: Kind::Group,
+            period: 1,
+            roster: people
+                .map(|(who, role)| RoleOf {
+                    account: id(who),
+                    role: *role,
+                })
+                .collect(),
+            packages,
+            previous_place: None,
+            now: now(),
+        };
+        let (prepared, _) = self.phones[ANN].chat_start(input).unwrap();
+        self.phones[ANN].chat_started(&CHAT.0, now()).unwrap();
+        self.queue.push(None);
+        prepared.invitation.unwrap()
+    }
+    fn join(&mut self, who: usize, invitation: &Invitation, place: u64) -> Result<(), Error> {
+        let device = self.device(who).device;
+        let ours = invitation.devices.iter().find(|one| one.device == device);
+        let input = JoinInput {
+            welcome: invitation.welcome.clone(),
+            secrets: ours.unwrap().secrets.clone(),
+            tree: invitation.tree.iter().map(|p| p.bytes.clone()).collect(),
+            roster: invitation.roster.clone(),
+            place,
+            expected: Expected {
+                chat: CHAT,
+                kind: Kind::Group,
+                period: 1,
+                people: None,
+            },
+            now: now(),
+        };
+        self.phones[who].chat_join(input).map(|_| ())
+    }
+    fn say(&mut self, who: usize, content: serde_json::Value) -> Result<(), Error> {
+        let message = Uid([self.queue.len() as u8 + 100; 16]);
+        let sealed = self.phones[who].chat_seal(SealInput {
+            chat: CHAT,
+            message,
+            time: now(),
+            reply_to: None,
+            content: content.to_string(),
+            files: Vec::new(),
+        })?;
+        let text = (EnvelopeKind::Text, Some(message), sealed.envelope);
+        self.queue.push(Some(text));
+        Ok(())
+    }
+    fn write(&mut self, who: usize, body: &str) -> Result<(), Error> {
+        self.say(who, json!({ "t": "text", "body": body, "files": [] }))
+    }
+    fn change(&mut self, who: usize, input: ChangeInput) -> Result<PreparedChange, Error> {
+        let prepared = self.phones[who].chat_change(input)?;
+        let change = (EnvelopeKind::Change, None, prepared.change.clone());
+        self.queue.push(Some(change));
+        Ok(prepared)
+    }
+    /// The change this device has to make before it writes.
+    fn needed(&mut self, who: usize) -> Result<PreparedChange, Error> {
+        let needed = self.status(who).needed.unwrap();
+        assert!(needed.add.is_empty());
+        self.change(
+            who,
+            ChangeInput {
+                remove: needed.remove,
+                roster: needed.roster,
+                ..nothing()
+            },
+        )
+    }
+    fn status(&self, who: usize) -> ChatStatus {
+        self.phones[who].chat_status(&CHAT.0, now()).unwrap()
+    }
+    fn next(&mut self, who: usize) -> Result<Item, Error> {
+        let place = self.status(who).brief.place + 1;
+        let (kind, message, bytes) = self.queue[place as usize - 1].clone().unwrap();
+        let envelope = Envelope {
+            chat: CHAT,
+            period: 1,
+            place,
+            kind,
+            message,
+            bytes,
+        };
+        let opened = self.phones[who].chat_open(envelope, now());
+        opened.map(|(item, _)| item)
+    }
+    /// Reads all there is and gives the last of it.
+    fn read(&mut self, who: usize) -> Item {
+        let mut last = None;
+        while self.status(who).brief.place < self.queue.len() as u64 {
+            last = Some(self.next(who).unwrap());
+        }
+        last.unwrap()
+    }
+    fn stop(&mut self, who: usize, account: usize, is_closed: bool) {
+        let account = id(account);
+        let stopped = vec![Stopped { account, is_closed }];
+        let phone = &mut self.phones[who];
+        phone
+            .chat_absent(&CHAT.0, vec![], Some(stopped), now())
+            .unwrap();
+    }
+    fn role(&self, who: usize, of: usize) -> Option<Role> {
+        let roster = self.status(who).binding.roster;
+        let person = roster.into_iter().find(|p| p.account == id(of));
+        person.map(|p| p.role)
+    }
+}
+fn nothing() -> ChangeInput {
+    ChangeInput {
+        chat: CHAT,
+        add: vec![],
+        remove: vec![],
+        roster: vec![],
+        now: now(),
+    }
+}
+fn body(item: &Item) -> String {
+    let Item::Text { content, .. } = item else {
+        panic!("{item:?}")
+    };
+    let content: serde_json::Value = serde_json::from_str(content).unwrap();
+    content["body"].as_str().unwrap().to_owned()
+}
+const GROUP: [Role; 4] = [Role::Owner, Role::Member, Role::Member, Role::Member];
+
+#[test]
+fn everybody_reads_everybody_and_a_stranger_only_once_their_list_is_here() {
+    let mut world = World::new(4);
+    // Dan has never heard of Cat.
+    let (mut dan, entry) = phone(id(DAN));
+    for who in [ANN, BEN] {
+        learn(&mut dan, id(who), vec![world.entries[who].clone()]);
+    }
+    world.phones[DAN] = dan;
+    world.entries[DAN] = entry.clone();
+    for who in [ANN, BEN, CAT] {
+        learn_new(&mut world.phones[who], id(DAN), &entry);
+    }
+    let invitation = world.start(&GROUP);
+    for who in [BEN, CAT, DAN] {
+        world.join(who, &invitation, 1).unwrap();
+    }
+    assert_eq!(world.status(DAN).unchecked, vec![id(CAT)]);
+    assert!(world.status(BEN).unchecked.is_empty());
+    world.write(BEN, "from Ben").unwrap();
+    world.write(CAT, "from Cat").unwrap();
+    assert_eq!(body(&world.read(ANN)), "from Cat");
+    assert_eq!(body(&world.next(DAN).unwrap()), "from Ben");
+    // Nothing has moved, and the same place opens afterwards.
+    assert_eq!(world.next(DAN).unwrap_err(), Error::ListOlder);
+    let cats = world.entries[CAT].clone();
+    learn(&mut world.phones[DAN], id(CAT), vec![cats]);
+    assert_eq!(body(&world.next(DAN).unwrap()), "from Cat");
+}
+/// A person who was known under other keys, as after the loss of all devices.
+fn learn_new(core: &mut Core, account: Uid, entry: &Raw) {
+    learn(core, account, vec![entry.clone()]);
+}
+
+#[test]
+fn a_device_the_inviter_was_deceived_about_is_never_shown() {
+    // The server gave Ann a list of its own in Cat's name; Ben knows the true one.
+    let mut world = World::new(4);
+    let (false_cat, entry) = phone(id(CAT));
+    let true_cat = std::mem::replace(&mut world.phones[CAT], false_cat);
+    learn_new(&mut world.phones[ANN], id(CAT), &entry);
+    for who in [ANN, BEN, DAN] {
+        let theirs = world.entries[who].clone();
+        learn(&mut world.phones[CAT], id(who), vec![theirs]);
+    }
+    let invitation = world.start(&GROUP);
+    world.join(BEN, &invitation, 1).unwrap();
+    world.join(CAT, &invitation, 1).unwrap();
+    assert_eq!(world.status(BEN).unchecked, vec![id(CAT)]);
+    world.write(CAT, "I am Cat").unwrap();
+    assert_eq!(body(&world.read(ANN)), "I am Cat");
+    assert_eq!(world.next(BEN).unwrap_err(), Error::ListOlder);
+    drop(true_cat);
+}
+
+#[test]
+fn somebody_who_leaves_is_taken_out_by_whoever_writes_next() {
+    let mut world = World::group(&GROUP);
+    world.say(CAT, json!({ "t": "leave" })).unwrap();
+    world.read(BEN);
+    let status = world.status(BEN);
+    assert_eq!(status.brief.state, ChatState::ChangeNeeded);
+    assert!(world.write(BEN, "too early").is_err());
+    let prepared = world.needed(BEN).unwrap();
+    assert_eq!(prepared.removed, vec![world.device(CAT)]);
+    assert!(matches!(world.read(BEN), Item::Change { is_own: true, .. }));
+    world.write(BEN, "without Cat").unwrap();
+    assert_eq!(body(&world.read(ANN)), "without Cat");
+    assert_eq!(world.role(ANN, CAT), None);
+    // Cat's device has no key left.
+    assert!(!matches!(world.next(CAT).unwrap(), Item::Out { .. }));
+    assert!(matches!(world.next(CAT).unwrap(), Item::Out { .. }));
+    assert_eq!(world.status(CAT).brief.state, ChatState::Out);
+}
+
+#[test]
+fn a_stopped_account_waits_for_an_owner_and_texts_go_on() {
+    let mut world = World::group(&GROUP);
+    for who in [ANN, BEN] {
+        world.stop(who, CAT, false);
+    }
+    let bens = world.status(BEN);
+    assert_eq!(bens.brief.state, ChatState::Active);
+    assert_eq!((bens.needed, bens.waits_for_lead), (None, vec![id(CAT)]));
+    world.write(BEN, "on we go").unwrap();
+    assert_eq!(body(&world.read(ANN)), "on we go");
+    // A member may not take somebody out, whatever a caller asks for.
+    let cats = world.device(CAT);
+    let out = ChangeInput {
+        remove: vec![cats],
+        roster: vec![RoleChange {
+            account: id(CAT),
+            role: None,
+        }],
+        ..nothing()
+    };
+    assert!(world.change(BEN, out).is_err());
+    let anns = world.status(ANN);
+    assert_eq!(anns.brief.state, ChatState::ChangeNeeded);
+    assert!(anns.waits_for_lead.is_empty());
+    world.needed(ANN).unwrap();
+    world.read(ANN);
+    world.read(BEN);
+    assert!(world.status(BEN).waits_for_lead.is_empty());
+    assert_eq!(world.role(BEN, CAT), None);
+}
+
+#[test]
+fn a_group_whose_owner_is_gone_passes_to_the_one_longest_in_the_role() {
+    let mut world = World::group(&GROUP);
+    // Dan becomes an admin first, then Ben, whose id is smaller.
+    for who in [DAN, BEN] {
+        let roster = vec![RoleChange {
+            account: id(who),
+            role: Some(Role::Admin),
+        }];
+        world
+            .change(
+                ANN,
+                ChangeInput {
+                    roster,
+                    ..nothing()
+                },
+            )
+            .unwrap();
+        for reader in [ANN, BEN, CAT, DAN] {
+            world.read(reader);
+        }
+    }
+    // A suspended owner stays the owner, and nobody waits for anything.
+    for who in [BEN, CAT, DAN] {
+        world.stop(who, ANN, false);
+        let status = world.status(who);
+        assert_eq!(status.brief.state, ChatState::Active);
+        assert!(status.waits_for_lead.is_empty());
+    }
+    for who in [BEN, DAN] {
+        world.stop(who, ANN, true);
+    }
+    assert_eq!(world.status(BEN).waits_for_lead, vec![id(ANN)]);
+    assert_eq!(world.status(BEN).needed, None);
+    world.needed(DAN).unwrap();
+    world.read(DAN);
+    world.read(BEN);
+    assert_eq!(world.role(BEN, DAN), Some(Role::Owner));
+    assert_eq!(world.role(BEN, ANN), None);
+    // Cat has not heard that the account is closed, asks, and goes on at the same place.
+    assert_eq!(world.next(CAT).unwrap_err(), Error::ListOlder);
+    world.stop(CAT, ANN, true);
+    world.read(CAT);
+    world.write(CAT, "to Dan's group").unwrap();
+    assert_eq!(body(&world.read(DAN)), "to Dan's group");
+}
+
+#[test]
+fn an_owner_who_leaves_is_followed_whoever_makes_the_change() {
+    let roles = [Role::Owner, Role::Member, Role::Admin, Role::Member];
+    let mut world = World::group(&roles);
+    world.say(ANN, json!({ "t": "leave" })).unwrap();
+    for who in [BEN, CAT, DAN] {
+        world.read(who);
+    }
+    world.needed(BEN).unwrap();
+    for who in [BEN, CAT, DAN] {
+        world.read(who);
+        assert_eq!(world.role(who, CAT), Some(Role::Owner));
+        assert_eq!(world.role(who, ANN), None);
+    }
+}
+
+#[test]
+fn an_admin_leads_nobody_who_leads() {
+    let roles = [Role::Owner, Role::Admin, Role::Admin, Role::Member];
+    let mut world = World::group(&roles);
+    let mut give = |who: usize, role| {
+        let account = id(who);
+        let roster = vec![RoleChange { account, role }];
+        let remove = match role {
+            None => vec![world.device(who)],
+            Some(_) => vec![],
+        };
+        let input = ChangeInput {
+            roster,
+            remove,
+            ..nothing()
+        };
+        world.phones[BEN].chat_change(input).map(|_| ())
+    };
+    assert!(give(CAT, None).is_err());
+    assert!(give(ANN, None).is_err());
+    assert!(give(DAN, Some(Role::Admin)).is_err());
+    assert!(give(BEN, Some(Role::Owner)).is_err());
+    assert!(give(DAN, None).is_ok());
+}
