@@ -115,17 +115,22 @@ function person(Device, count) {
 }
 
 /**
- * A group of `size` people with `devices` each, one of whom the browser is. Those who enter first renew
- * their keys, and the first eight of them write.
+ * A group of `size` people with `devices` each, one of whom the browser is. Those who renew their keys on
+ * entering stand evenly in the tree, as the core has it, and the first eight of them write.
  */
 export async function groupOf(size, devices, { renewing, writing, spare }) {
   const Device = await instance();
   const everybody = new Map();
   const active = [];
+  const all = 1 + (size - 1) * devices;
+  const apart = Math.ceil(all / renewing);
+  const chosen = new Set();
+  for (let leaf = apart; leaf < all; leaf += apart)
+    chosen.add(1 + Math.floor((leaf - 1) / devices));
   for (let i = 1; i < size + spare; i += 1) {
     const one = person(Device, devices);
     everybody.set(one.account, one);
-    if (i < size && i <= Math.max(renewing, writing)) active.push(one.first);
+    if (chosen.has(i)) active.push(one.first);
     else one.first.free();
   }
   const known = ({ account, entries, packages }) => ({ account, entries, packages });

@@ -256,7 +256,11 @@ async function story() {
       return { ...prepared, place: read.place };
     });
 
-  const lists = [{ account: ann.account, entries: ann.entries }, ...present.slice(0, 32)];
+  const soon = await others('writers');
+  const lists = [
+    { account: ann.account, entries: ann.entries },
+    ...present.filter(({ account }) => soon.includes(account)),
+  ];
   const early = await others('enter', { chat: CHAT, invitation: start, lists, changes: [] });
   if (early.length > 0) {
     await measured(`read the first renewals (${early.length})`, async (cost) => {
