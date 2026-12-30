@@ -1611,7 +1611,7 @@ impl Core {
             Ok(item) => item,
             Err(error) => {
                 let chat = self.chat_mut(&id)?;
-                chat.meta = before;
+                let heard = std::mem::replace(&mut chat.meta, before).heard;
                 chat.reset()?;
                 // Nothing has moved: the caller learns the list and opens the same place again. A text
                 // that names another log stops a chat of two. In a group it is passed and says why: one
@@ -1623,6 +1623,9 @@ impl Core {
                     chat.refused = Some(place);
                     return Err(error);
                 }
+                // A text whose words cannot be read has arrived all the same: the next one of this
+                // device must not call it missing.
+                chat.meta.heard = heard;
                 if envelope.kind == EnvelopeKind::Change && chat.group.is_some() {
                     chat.meta.state = ChatState::Broken;
                 }

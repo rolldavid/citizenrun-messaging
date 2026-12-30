@@ -23,6 +23,7 @@ describe('what another device wrote', () => {
     expect(readContent({ t: 'text', body: null, files: [PHOTO] }, 2)).not.toBeNull();
     for (const content of [
       { t: 'shared', body: null, kind: 'office', id: ID },
+      { t: 'shared', body: 'look', kind: 'user', id: ID },
       { t: 'help', body: 'I can help' },
       { t: 'remove', message: ID },
       { t: 'group_name', name: 'Neighbors' },

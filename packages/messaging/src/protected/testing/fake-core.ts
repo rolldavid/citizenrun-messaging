@@ -282,6 +282,36 @@ const viewOf = (entry: Entry): ListEntryView => {
   const hash = entryHash(entry);
   return { account, identity, number, previous, hash, action, device, deviceClass, by, gone, time };
 };
+/** The words of this version. Another one comes from a later version. */
+const CONTENTS = {
+  text: 1,
+  shared: 1,
+  remove: 1,
+  group_name: 1,
+  leave: 1,
+  help: 1,
+  own_contact: 1,
+  own_chat: 1,
+  own_blocked: 1,
+  own_summary: 1,
+  own_device: 1,
+  own_read: 1,
+  own_cleared: 1,
+  own_draft: 1,
+  own_history: 1,
+  own_history_wanted: 1,
+  own_packages: 1,
+  own_archive: 1,
+} satisfies Record<ProtectedContent['t'], 1>;
+function isLater(content: ProtectedContent): boolean {
+  if (!Object.hasOwn(CONTENTS, content.t)) return true;
+  if (content.t === 'shared') return !['office', 'person', 'user'].includes(content.kind);
+  return (
+    content.t === 'text' &&
+    content.files.some(({ kind }) => !['photo', 'video', 'file'].includes(kind))
+  );
+}
+
 const keyOf = (ref: DeviceRef): string => `${ref.account}/${ref.device}`;
 
 const isFull = (devices: readonly ListedDevice[]): boolean =>
@@ -1037,6 +1067,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     }
     const isVoid = (number: number): boolean => number > heard && number < text.running;
     chat.heard[keyOf(text.from)] = Math.max(heard, text.running);
+    if (isLater(text.content)) {
+      return refuse('too_new');
+    }
     if (text.content.t === 'leave') {
       chat.leaving.push(text.from.account);
     }
@@ -1863,7 +1896,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               kind: envelope.kind,
               error: error.code,
               from:
-                error.code === 'log_split' || error.code === 'repeated'
+                error.code === 'log_split' || error.code === 'repeated' || error.code === 'too_new'
                   ? fromBytes<Text>(envelope.bytes, 'text').from
                   : null,
             };

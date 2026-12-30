@@ -167,7 +167,7 @@ impl Text {
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 struct FileNote {
-    kind: FileKind,
+    kind: String,
     file: usize,
     thumb: Option<usize>,
     name: Option<String>,
@@ -176,19 +176,6 @@ struct FileNote {
     width: Option<u32>,
     height: Option<u32>,
     duration_ms: Option<u64>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum FileKind {
-    Photo,
-    Video,
-    File,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SharedKind {
-    Office,
-    Person,
 }
 
 #[derive(Deserialize)]
@@ -209,7 +196,7 @@ enum Content {
     },
     Shared {
         body: Option<String>,
-        kind: SharedKind,
+        kind: String,
         id: Uid,
     },
     Remove {
@@ -294,6 +281,11 @@ const KINDS: [&str; 18] = [
     "own_archive",
 ];
 
+/// A word that is not here comes from a later version, as a content that is not in `KINDS` does. It is
+/// `too_new`: "update the app" is true of it, and "cannot be read" is not.
+const FILE_KINDS: [&str; 3] = ["photo", "video", "file"];
+const SHARED_KINDS: [&str; 3] = ["office", "person", "user"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Meaning {
     Plain,
@@ -329,7 +321,13 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
             if !inside || (body.is_none() && notes.is_empty()) {
                 return Err(Error::Malformed);
             }
+            if notes.iter().any(|n| !FILE_KINDS.contains(&n.kind.as_str())) {
+                return Err(Error::TooNew);
+            }
             Meaning::Plain
+        }
+        Content::Shared { kind, .. } if !SHARED_KINDS.contains(&kind.as_str()) => {
+            return Err(Error::TooNew)
         }
         Content::OwnHistory { .. } if files != 1 => return Err(Error::Malformed),
         Content::Leave => Meaning::Leave,
@@ -403,6 +401,54 @@ mod tests {
             Text::read(&[head(3), start, end].concat()).err(),
             Some(Error::TooNew)
         );
+    }
+
+    #[test]
+    fn what_a_later_version_adds_is_too_new_and_what_is_broken_is_malformed() {
+        let id = "01010101-0101-4101-8101-010101010101";
+        let read = |word: &str| read_content(word.as_bytes(), 1, false, false);
+        let shared =
+            |kind: &str| format!(r#"{{"t":"shared","body":null,"kind":{kind},"id":"{id}"}}"#);
+        let file = |kind: &str, file: &str| {
+            format!(
+                r#"{{"t":"text","body":"with","files":[{{"kind":{kind},"file":{file},"thumb":null,
+                    "name":null,"contentType":"a/b","bytes":1,"width":null,"height":null,
+                    "durationMs":null}}]}}"#
+            )
+        };
+        for kind in ["office", "person", "user"] {
+            assert_eq!(read(&shared(&format!("\"{kind}\""))), Ok(Meaning::Plain));
+        }
+        for kind in ["photo", "video", "file"] {
+            let kind = format!("\"{kind}\"");
+            assert_eq!(read(&file(&kind, "0")), Ok(Meaning::Plain));
+        }
+        // Another content, another thing to share, another kind of file.
+        for later in [
+            r#"{"t":"poll","question":"when"}"#.to_owned(),
+            r#"{"t":"own_theme","color":3}"#.to_owned(),
+            shared("\"campaign\""),
+            file("\"sticker\"", "0"),
+        ] {
+            assert_eq!(read(&later), Err(Error::TooNew), "{later}");
+        }
+        // More beside what is known can be missed.
+        let more = shared("\"user\"").replace("null", "null,\"style\":\"large\"");
+        assert_eq!(read(&more), Ok(Meaning::Plain));
+        for broken in [
+            shared("7"),
+            shared("null"),
+            shared("\"campaign\"").replace(id, "somebody"),
+            shared("\"campaign\"").replace("null", "7"),
+            file("[]", "0"),
+            file("\"sticker\"", "1"),
+            file("\"photo\"", "\"0\""),
+            r#"{"t":7}"#.to_owned(),
+            r#"{"t":"shared"}"#.to_owned(),
+            "{".to_owned(),
+        ] {
+            assert_eq!(read(&broken), Err(Error::Malformed), "{broken}");
+        }
     }
 
     #[test]

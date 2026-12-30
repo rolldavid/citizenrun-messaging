@@ -591,6 +591,24 @@ describe('the core of tests', () => {
     expect((await ann.core.chats.status(CHAT, NOW)).state).toBe('broken');
   });
 
+  it('what a later version writes is too new, and the texts after it are read', async () => {
+    const { ann, ben } = await pair();
+    const later = [
+      { t: 'poll', question: 'when' },
+      { t: 'shared', body: null, kind: 'campaign', id: newId() },
+    ];
+    for (const content of later) {
+      await ann.send(CHAT, content as unknown as ProtectedContent);
+    }
+    await ann.send(CHAT, { t: 'shared', body: null, kind: 'user', id: newId() });
+    const from = { account: ANN };
+    expect(await ben.read(CHAT)).toMatchObject([
+      { type: 'unreadable', error: 'too_new', from },
+      { type: 'unreadable', error: 'too_new', from },
+      { type: 'text', missingBefore: 0 },
+    ]);
+  });
+
   it('the same envelope twice is not read twice', async () => {
     const { ann, ben, server } = await pair();
     const sealed = await ann.send(CHAT, say('once'));

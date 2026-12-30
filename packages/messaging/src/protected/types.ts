@@ -676,7 +676,10 @@ export type Opened = Moved & {
     | OpenedChange
     /** This device was taken out; its keys for the chat are gone. */
     | { type: 'out'; place: number; by: DeviceRef }
-    /** Could not be read. The place is passed; a change of this kind makes the chat `broken`. */
+    /**
+     * Could not be read. The place is passed; a change of this kind makes the chat `broken`. A text that
+     * is `too_new` is whole and comes from a later version of the application.
+     */
     | {
         type: 'unreadable';
         place: number;
@@ -706,7 +709,8 @@ export type ProtectedFile = {
 
 export type ProtectedContent =
   | { t: 'text'; body: string | null; files: readonly ProtectedFile[] }
-  | { t: 'shared'; body: string | null; kind: 'office' | 'person'; id: Uuid }
+  /** `user`: the profile of a member. */
+  | { t: 'shared'; body: string | null; kind: 'office' | 'person' | 'user'; id: Uuid }
   /** From a device of the author. Only then is the text deleted elsewhere. */
   | { t: 'remove'; message: Uuid }
   | { t: 'group_name'; name: string }

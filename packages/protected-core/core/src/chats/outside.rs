@@ -1,5 +1,6 @@
-//! MLS lets somebody come in without being asked, with what a member gives out about the group. Nobody
-//! here gives that out, and what such a person sends is refused.
+//! What no program of today sends. MLS lets somebody come in without being asked, with what a member gives
+//! out about the group: nobody here gives that out, and what such a person sends is refused. And a later
+//! version writes what this one does not know.
 
 use std::time::UNIX_EPOCH;
 
@@ -33,8 +34,8 @@ fn learn(core: &mut Core, account: u8, entry: &Raw) {
     core.learn(input).unwrap();
 }
 
-/// Ann in a chat with Ben, and Eve, who is in none.
-fn chat() -> (Core, Core, Core) {
+/// Ann in a chat with Ben, who has not entered it yet, and Eve, who is in none.
+fn chat() -> (Core, Core, Core, PreparedStart) {
     let ((mut ann, anns), (mut ben, bens)) = (device(1), device(2));
     let (eve, _) = device(9);
     learn(&mut ann, 2, &bens);
@@ -57,10 +58,116 @@ fn chat() -> (Core, Core, Core) {
         previous_place: None,
         now: now(),
     };
-    ann.chat_start(start).unwrap();
+    let (prepared, _) = ann.chat_start(start).unwrap();
     ann.chat_started(&CHAT.0, now()).unwrap();
 
-    (ann, ben, eve)
+    (ann, ben, eve, prepared)
+}
+
+/// Ben enters the chat Ann has started.
+fn enter(ben: &mut Core, prepared: &PreparedStart) {
+    let invitation = prepared.invitation.as_ref().unwrap();
+    let join = JoinInput {
+        welcome: invitation.welcome.clone(),
+        secrets: invitation.devices[0].secrets.clone(),
+        tree: invitation.tree.iter().map(|p| p.bytes.clone()).collect(),
+        roster: invitation.roster.clone(),
+        place: 1,
+        expected: Expected {
+            chat: CHAT,
+            kind: Kind::Dm,
+            period: 1,
+            people: None,
+        },
+        now: now(),
+    };
+    ben.chat_join(join).unwrap();
+}
+
+/// A text of Ann as another version of the program writes it: only the encryption is that of today.
+fn write(ann: &mut Core, place: u64, change: impl FnOnce(&mut Text) -> Vec<u8>) -> Envelope {
+    let own = ann.own().unwrap();
+    let own_list = (own.number(), own.hash());
+    let keys = ann.device.keys.pair().unwrap();
+    let chat = ann.chats.get_mut(&CHAT.0).unwrap();
+    chat.meta.running += 1;
+    let mut text = Text {
+        time: now(),
+        reply_to: None,
+        running: chat.meta.running,
+        before: chat.meta.total,
+        own_list,
+        seen: Seen::Text(None),
+        log: None,
+        files: Vec::new(),
+        body: Vec::new(),
+    };
+    chat.meta.total += 1;
+    let bytes = change(&mut text);
+    let message = Uid(id_of([place as u8; 16]));
+    let group = chat.group.as_mut().unwrap();
+    group.set_aad(open_part(&CHAT.0, 1, Some(&message.0)));
+    let signer = keys.signer(chat.provider.crypto());
+    let sealed = group.create_message(&chat.provider, &signer, &bytes);
+    Envelope {
+        chat: CHAT,
+        period: 1,
+        place,
+        kind: EnvelopeKind::Text,
+        message: Some(message),
+        bytes: Raw(sealed.unwrap().tls_serialize_detached().unwrap()),
+    }
+}
+
+#[test]
+fn what_a_later_version_writes_is_too_new_and_holds_no_text_after_it() {
+    let (mut ann, mut ben, _, prepared) = chat();
+    enter(&mut ben, &prepared);
+    let says = |body: &'static str| {
+        move |text: &mut Text| {
+            text.body = body.into();
+            text.bytes()
+        }
+    };
+    let hello = r#"{"t":"text","body":"hello","files":[]}"#;
+    let texts = [
+        write(&mut ann, 2, says(hello)),
+        write(&mut ann, 3, says(r#"{"t":"poll","question":"when"}"#)),
+        write(
+            &mut ann,
+            4,
+            says(
+                r#"{"t":"shared","body":null,"kind":"campaign",
+                    "id":"01010101-0101-4101-8101-010101010101"}"#,
+            ),
+        ),
+        write(&mut ann, 5, says(r#"{"t":"shared","body":7}"#)),
+        write(&mut ann, 6, |text| {
+            text.body = hello.into();
+            let mut bytes = text.bytes();
+            bytes[3] += 1; // the version of the format
+            bytes
+        }),
+        write(&mut ann, 7, says(hello)),
+    ];
+    let read = texts.map(|envelope| match ben.chat_open(envelope, now()).unwrap().0 {
+        Item::Text { missing_before, .. } => format!("a text, {missing_before} missing"),
+        Item::Unreadable { error, from, .. } => {
+            assert_eq!(from.unwrap().account, Uid(id_of([1; 16])));
+            error.to_owned()
+        }
+        _ => panic!(),
+    });
+    // Of a text in another format nothing is known, not even its number: it counts as missing.
+    let wanted = [
+        "a text, 0 missing",
+        "too_new",
+        "too_new",
+        "malformed",
+        "too_new",
+        "a text, 1 missing",
+    ];
+    assert_eq!(read, wanted);
 }
 
 /// The group as Ann's program would have it if it were not honest: in any epoch.
@@ -90,7 +197,7 @@ fn a_group_in_an_epoch_no_group_can_have_is_not_entered() {
         (TURN_MAX, false),
         (u64::MAX - 1, false),
     ] {
-        let (mut ann, _, mut cat) = chat();
+        let (mut ann, _, mut cat, _) = chat();
         at_epoch(&mut ann, epoch);
         let (package, _, _) = cat.packages(1, false, now()).unwrap().remove(0);
         let (package, _) = read_package(&cat.crypto, &package).unwrap();
@@ -144,7 +251,7 @@ fn a_group_in_an_epoch_no_group_can_have_is_not_entered() {
 
 #[test]
 fn whoever_comes_in_without_being_asked_is_refused() {
-    let (mut ann, _, eve) = chat();
+    let (mut ann, _, eve, _) = chat();
     // As if Ann's program gave away what it takes.
     let chat = ann.chat(&CHAT.0).unwrap();
     let group = chat.group().unwrap();

@@ -53,7 +53,9 @@ export function readContent(value: unknown, handles: number): ProtectedContent |
     case 'shared': {
       const { kind, id } = value;
       if (!(body === null || isText(body, BODY)) || !isId(id)) return null;
-      return kind === 'office' || kind === 'person' ? { t, body, kind, id } : null;
+      return kind === 'office' || kind === 'person' || kind === 'user'
+        ? { t, body, kind, id }
+        : null;
     }
     case 'help':
       return isText(body, BODY) ? { t, body } : null;
