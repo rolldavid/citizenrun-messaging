@@ -936,16 +936,17 @@ describe('a new period', () => {
     chat: string,
     previousPlace?: number,
     epoch = 1,
+    by = 1,
   ) => {
     const queue = await readQueue(db(), chat);
     const { invitation } = await changeOf(db(), chat, one, { add: [other] });
     const device = await deviceOf(db(), one);
     const next = {
-      period: (queue?.period ?? 0) + 1,
+      period: (queue?.period ?? 0) + by,
       epoch,
       previousPlace: previousPlace ?? queue?.head ?? 0,
       invitation,
-      text: firstText({ period: (queue?.period ?? 0) + 1, sendNumber: 8 }),
+      text: firstText({ period: (queue?.period ?? 0) + by, sendNumber: 8 }),
     };
     return db().transaction((tx) =>
       writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
@@ -973,6 +974,18 @@ describe('a new period', () => {
     expect(await begin(ben, ann, chat)).toMatchObject({ ok: true });
     expect(await listOf(ben)).toMatchObject([{ fetched: 3 }]);
     expect(await listOf(ann)).toMatchObject([{ fetched: 1 }]);
+  });
+
+  it('may pass over periods the server has lost, and never goes back', async () => {
+    const { ann, ben, chat } = await two(db());
+    for (const by of [-1, 0, 1_001, 2 ** 31]) {
+      expect(await begin(ben, ann, chat, undefined, 1, by)).toEqual(no('period_over'));
+    }
+    expect(await begin(ben, ann, chat, undefined, 1, 3)).toMatchObject({
+      ok: true,
+      queue: { period: 4 },
+    });
+    expect(await say(db(), chat, ann)).toMatchObject({ ok: true });
   });
 
   it('begins with the epoch of a new group, and no other', async () => {

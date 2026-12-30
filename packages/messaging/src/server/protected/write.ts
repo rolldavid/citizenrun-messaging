@@ -129,6 +129,9 @@ type May = { ok: true; isRequest: boolean; role: 'owner' | 'admin' | 'member' | 
 
 type Cursor = { status: 'active' | 'out'; sendNumber: number; isAsking: boolean };
 
+/** So many periods may be passed over at once: far more than a chat has begun since a backup. */
+const PERIODS_AHEAD = 1_000;
+
 export function protectedWrites(
   host: Pick<ProtectedHost, 'checks' | 'emit' | 'isOpen' | 'store' | 'wake'>,
 ) {
@@ -777,7 +780,8 @@ export function protectedWrites(
     if (queue === null) {
       return no('not_found');
     }
-    if (start.period !== queue.period + 1) {
+    // After a restore the devices may be some periods ahead of what the server has.
+    if (start.period <= queue.period || start.period > queue.period + PERIODS_AHEAD) {
       return no('period_over');
     }
     if (start.previousPlace !== queue.head || !hasFirstEpoch(start)) {
