@@ -8,7 +8,7 @@ use openmls::prelude::{
 
 use crate::crypto::Crypto;
 use crate::error::{Error, Result};
-use crate::limits::{max, PACKAGE_BEGINS_BEFORE, PACKAGE_LASTS};
+use crate::limits::max;
 use crate::wire::{Format, Id, Reader, Writer};
 
 /// ML-KEM-768 with X25519, ChaCha20-Poly1305, SHA-384, ML-DSA-44. Every key and signature, those of
@@ -59,12 +59,6 @@ pub fn read_package(crypto: &Crypto, bytes: &[u8]) -> Result<(KeyPackage, Name)>
         .map_err(|_| Error::SignatureInvalid)?;
     if package.ciphersuite() != SUITE {
         return Err(Error::WrongSuite);
-    }
-    // RFC 9420, 7.2: whoever uses packages sets the longest time, and refuses longer ones.
-    let lifetime = package.life_time();
-    let lasts = lifetime.not_after().saturating_sub(lifetime.not_before());
-    if lasts > PACKAGE_BEGINS_BEFORE + PACKAGE_LASTS {
-        return Err(Error::Malformed);
     }
     let name = Name::read(package.leaf_node().credential())?;
     Ok((package, name))
