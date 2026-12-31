@@ -6,10 +6,12 @@ use std::sync::Mutex;
 
 use protected_core::core::{Core, Record};
 use protected_core::error::Error;
-use protected_core::json::Uid;
+use protected_core::json::{Raw, Uid};
 use protected_core::lists::Class;
 use protected_core::log::{Log, LogKeys};
+use protected_core::recovery::PasskeySecret;
 use serde::Deserialize;
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use disk::Disk;
@@ -62,20 +64,36 @@ impl Device {
     }
 
     pub fn call(&self, name: &str, input: &str) -> Answer {
+        self.asked(|core, disk| {
+            let input = serde_json::from_str(input).map_err(|_| Error::Malformed.code())?;
+            if name.starts_with(disk::CALLS) {
+                disk.call(core, name, input)
+            } else {
+                core.call(name, input).map_err(|e| e.code())
+            }
+        })
+    }
+
+    /// `recovery.hold` with what a passkey gave as bytes. The caller overwrites its copy, and this one goes
+    /// with the call. `credential` is base64url.
+    pub fn hold(&self, credential: &str, output: &[u8], now: u64) -> Answer {
+        let secret = PasskeySecret::Prf {
+            credential: credential.to_owned(),
+            output: Raw(output.to_vec()),
+        };
+        self.asked(|core, _| core.hold(&secret, now).map_err(|e| e.code()))
+    }
+
+    fn asked(
+        &self,
+        work: impl FnOnce(&mut Core, &mut Disk) -> Result<Value, &'static str>,
+    ) -> Answer {
         let mut device = self.0.lock().map_err(|_| INTERNAL)?;
         // Taken out while it works: after a failure of the code nothing of it is left.
         let (mut core, mut disk) = device.take().ok_or(INTERNAL)?;
         let (used, answer) = guarded(move || {
-            let answer = serde_json::from_str(input)
-                .map_err(|_| Error::Malformed.code())
-                .and_then(|input| {
-                    if name.starts_with(disk::CALLS) {
-                        disk.call(&mut core, name, input)
-                    } else {
-                        core.call(name, input).map_err(|e| e.code())
-                    }
-                })
-                .and_then(|answer| serde_json::to_string(&answer).map_err(|_| INTERNAL));
+            let answer = work(&mut core, &mut disk);
+            let answer = answer.and_then(|one| serde_json::to_string(&one).map_err(|_| INTERNAL));
             Ok(((core, disk), answer))
         })?;
         *device = Some(used);
@@ -93,8 +111,7 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protected_core::json::Raw;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     const ANN: &str =
         r#"{"account":"00000000-0000-4000-8000-000000000001","deviceClass":"ios","records":[]}"#;
@@ -110,6 +127,29 @@ mod tests {
         assert!(device.call("lists.first", r#"{"now":1800000000}"#).is_ok());
         assert_eq!(Device::open(ANN, &[7; 31]).err(), Some("keys_unavailable"));
         assert_eq!(Device::open("", &[7; 32]).err(), Some("malformed"));
+    }
+
+    /// The same as `recovery.hold`, and in the answer nothing of the secret.
+    #[test]
+    fn holds_what_a_passkey_gave_without_a_text_of_it() {
+        let device = Device::open(ANN, &[7; 32]).unwrap();
+        let secret = [201; 32];
+        let answer = device.hold("AQI", &secret, 1_800_000_000).unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["self"], device.id().unwrap());
+        assert_eq!(answer["writes"], json!([]));
+        assert_eq!(answer["value"]["credential"], "AQI");
+        let input = json!({
+            "secret": { "type": "prf", "credential": "AQI", "output": Raw(secret.to_vec()) },
+            "now": 1_800_000_000,
+        });
+        let same = ask(&device, "recovery.hold", input).unwrap();
+        let fields = |one: &Value| one.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(fields(&answer["value"]), fields(&same));
+        let short = device.hold("AQI", &secret[1..], 1_800_000_000);
+        assert_eq!(short, Err("passkey_unsupported"));
+        assert_eq!(device.hold("AQI", &secret, u64::MAX), Err("malformed"));
+        assert!(device.hold("AQI", &secret, 1_800_000_000).is_ok());
     }
 
     /// A folder of its own, which goes with the test.

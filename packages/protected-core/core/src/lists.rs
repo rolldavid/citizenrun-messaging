@@ -801,6 +801,17 @@ impl List {
         last.map_or(0, |(entry, _)| entry.number)
     }
 
+    /// The id that a device has now or had last: new keys give it another one.
+    pub fn now_of(&self, device: &Id) -> Id {
+        let mut id = *device;
+        for (entry, _) in &self.entries {
+            if entry.action == Action::Replace && entry.by == id {
+                id = entry.device;
+            }
+        }
+        id
+    }
+
     /// The number of the entry with which a device came. New keys do not make it a later one.
     pub fn came_at(&self, device: &Id) -> Option<u32> {
         let (mut id, mut at) = (*device, None);

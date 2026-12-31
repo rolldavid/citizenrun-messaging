@@ -141,6 +141,12 @@ export function isFree(
   if (action === 'swap') return isNotAfter(gone);
   return action !== 'recovery_add' || cameAt(entries, signer.device) === 1;
 }
+/** The id that a device has now or had last: new keys give it another one. */
+export const nowOf = (entries: readonly Entry[], device: Uuid): Uuid =>
+  entries.reduce(
+    (id, entry) => (entry.action === 'replace' && entry.by === id ? entry.device : id),
+    device,
+  );
 /** The number of the entry with which a device came. New keys do not make it a later one. */
 export function cameAt(entries: readonly Entry[], device: Uuid): number {
   const entry = entries.find((one) => one.device === device && isComing(one.action));

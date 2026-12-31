@@ -2794,6 +2794,10 @@ impl Core {
             .add_proposals()
             .map(|proposal| {
                 let leaf = proposal.add_proposal().key_package().leaf_node();
+                // Every change after this one seals something for it.
+                if !takes_sealed(&self.crypto, leaf)? {
+                    return Err(Error::ChangeRefused);
+                }
                 leaf_of(leaf.credential(), leaf.signature_key().as_slice())
             })
             .collect::<Result<Vec<_>>>()?;

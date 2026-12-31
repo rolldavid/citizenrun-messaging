@@ -194,6 +194,25 @@ impl Core {
         } else {
             Err(Error::Malformed)
         };
+        self.answered(now, result)
+    }
+
+    /// `recovery.hold` for a phone, whose module has the secret as bytes: it never becomes a text.
+    pub fn hold(&mut self, secret: &PasskeySecret, now: u64) -> Result<Value> {
+        let result = if has_sane_numbers(&now.into()) {
+            self.hold_secret(secret, now)
+        } else {
+            Err(Error::Malformed)
+        };
+        self.answered(Some(now), result)
+    }
+    fn hold_secret(&mut self, secret: &PasskeySecret, now: u64) -> Result<Value> {
+        let (held, credential) = self.recovery_hold(secret, now)?;
+        let value = json!({ "held": answer(Uid(held))?, "credential": credential });
+        Ok(json!({ "value": value }))
+    }
+
+    fn answered(&mut self, now: Option<u64>, result: Result<Value>) -> Result<Value> {
         if result.is_err() {
             self.drop_writes();
         } else if let Some(now) = now {
@@ -429,9 +448,7 @@ impl Core {
             }
             "recovery.hold" => {
                 let of: Hold = read(input)?;
-                let (held, credential) = self.recovery_hold(&of.secret, of.now)?;
-                let value = json!({ "held": answer(Uid(held))?, "credential": credential });
-                Ok(json!({ "value": value }))
+                self.hold_secret(&of.secret, of.now)
             }
             "recovery.letGo" => {
                 self.recovery_let_go(&read::<LetGo>(input)?.held.0);
@@ -470,8 +487,10 @@ impl Core {
             }
             "recovery.open" => {
                 let of: SealedNow = read(input)?;
-                self.recovery_open(&of.sealed.0, of.now)?;
-                Ok(Value::Object(Map::new()))
+                match self.recovery_open(&of.sealed.0, of.now) {
+                    Err(Error::CopyKeyUnavailable) => Ok(json!({ "opens": false })),
+                    opened => opened.map(|()| json!({ "opens": true })),
+                }
             }
             "recovery.turn" => {
                 let of: Turn = read(input)?;
