@@ -580,6 +580,28 @@ export class Reader {
     move.put('notes', keyOfRemoved(message), REMOVED, removedAt, removed);
   }
 
+  /**
+   * The person lets a word go that was to take a text back, and nobody has heard it: the text stands, and no
+   * later chat takes it back either.
+   */
+  async standsAgain(move: Move, chat: Uuid, message: Uuid): Promise<void> {
+    const words = await move.waiting(chat);
+    if (words.some(({ content }) => content.t === 'remove' && content.message === message)) return;
+    const own = (await move.lines(chat)).find(
+      ({ line }) =>
+        line.type === 'text' &&
+        line.message === message &&
+        line.from.account === this.#core.device.account,
+    );
+    if (own?.line.type === 'text') {
+      if (own.line.state === 'removed' || own.line.removedAt === undefined) return;
+      const line = { ...own.line };
+      delete line.removedAt;
+      move.putText(line, own.order);
+    }
+    move.put('notes', keyOfRemoved(message), REMOVED, 0, null);
+  }
+
   /** Deleted texts are known when they come once more, but not for ever. */
   async #forgetDeleted(move: Move): Promise<void> {
     const old = { before: this.#now() - CLIENT_PACE.wordsAgainSeconds };

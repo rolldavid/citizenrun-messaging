@@ -159,6 +159,11 @@ export class Engine {
   /** Who had no device, and when they were last looked for. */
   readonly #lookedFor = new Map<Uuid, UnixSeconds>();
   readonly #heads = new Map<Uuid, number>();
+  /**
+   * The same of a chat that was deleted before it opened here: only what was named since the question that is to
+   * tell where it truly ends.
+   */
+  readonly #headsSince = new Map<Uuid, number>();
   /** Chats this very application cannot read any further. The next one that is opened tries again. */
   readonly #needUpdate = new Set<Uuid>();
   readonly #heardOf = new Set<Uuid>();
@@ -361,6 +366,8 @@ export class Engine {
   /** An answer may be older than a frame that came while it was on its way. */
   #knowHead(chat: Uuid, head: number): void {
     this.#heads.set(chat, Math.max(head, this.#heads.get(chat) ?? 0));
+    const since = this.#headsSince.get(chat);
+    if (since !== undefined) this.#headsSince.set(chat, Math.max(head, since));
   }
   #listen(): void {
     if (this.#isListening || this.#isClosed) return;
@@ -1058,6 +1065,14 @@ export class Engine {
       const part = this.rests
         .inOrder('reading', wanted)
         .slice(0, PROTECTED_LIMITS.queuesPerRequest);
+      // An answer to what was asked for before a deletion says nothing of where the chat ended then.
+      const deleted = new Set<Uuid>();
+      for (const { chat } of part) {
+        if (this.#kept.chats.get(chat)?.isClearedUnopened !== true) continue;
+        deleted.add(chat);
+        // Two may ask at once, and what was named since the first of them counts for both.
+        if (!this.#headsSince.has(chat)) this.#headsSince.set(chat, 0);
+      }
       const failed = (chat: Uuid): void => {
         this.#fails('reading', chat);
         still.add(chat);
@@ -1087,7 +1102,10 @@ export class Engine {
         const before = this.#kept.chats.get(chat)?.status?.place;
         await this.#byItself('reading', chat, () =>
           this.#inTurn(chat, async () => {
-            await this.#clearedTo(chat, head);
+            if (deleted.has(chat)) {
+              await this.#clearedTo(chat, Math.max(head, this.#headsSince.get(chat) ?? 0));
+              this.#headsSince.delete(chat);
+            }
             await this.#read(chat, arrived);
           }),
         );
@@ -1658,6 +1676,10 @@ export class Engine {
       }
       move.dropOutgoing(message);
       move.put('texts', message, row.chat, 0, null);
+      const { content } = row;
+      if (content.t === 'remove') {
+        await this.#reader.standsAgain(move, row.chat, content.message);
+      }
       const chat = move.chat(row.chat);
       const others = (await this.#kept.outgoing(row.chat)).filter((one) => one.message !== message);
       if (chat?.last === null && chat.cleared > 0 && others.length === 0) {
