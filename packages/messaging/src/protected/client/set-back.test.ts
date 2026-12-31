@@ -210,6 +210,35 @@ describe('a chat the server goes on with again', () => {
     expect(read).not.toContain('an answer');
   });
 
+  // Its invitation does not open for her, and she had heard of its longer form.
+  it('takes the text of somebody who never got in', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const { id: annId } = ann;
+    ann.kill();
+    await lose(chat);
+    await ben.write(chat, 'one more');
+    await hours(1, ben);
+    const [next] = [...chats.values()].filter(({ kind }) => kind === 'dm');
+    const invitation = next?.invitations.get(annId);
+    if (next === undefined || invitation === undefined) throw new Error('She was not invited.');
+    next.invitations.set(annId, { ...invitation, welcome: invitation.roster });
+    const length = next.envelopes.length;
+    for (const one of ['1', '2', '3', '4']) await ben.write(next.chat, `then ${one}`);
+    await world.pass(60);
+    ben.kill();
+    await ann.restart();
+    await hours(2, ann);
+    chats.set(next.chat, { ...next, envelopes: next.envelopes.slice(0, length) });
+    await hours(1, ann);
+    await ann.write(chat, 'from her');
+    await hours(3, ann);
+    // It has left her device, and he need not be there for it.
+    expect(await ann.reads(next.chat)).toContain('me: from her');
+    await ben.restart();
+    await hours(3, ann, ben);
+    expect(await ben.reads(next.chat)).toContain('other: from her');
+  });
   it('is closed to the keys from before a reset', async () => {
     const { ann, ben: old, chat } = await pair();
     const comesBack = await lose(chat);

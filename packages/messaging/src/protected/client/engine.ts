@@ -565,7 +565,11 @@ export class Engine {
       }
     });
     news = news.filter((one) => this.#isHeard(one));
-    for (const { chat, head } of news) this.#knowHead(chat, head);
+    for (const { chat, head } of news) {
+      this.#knowHead(chat, head);
+      // One this device is not in may be shorter than it was. What it begins there goes behind the end of now.
+      if (this.#kept.chats.get(chat)?.status == null) this.#heads.set(chat, head);
+    }
     for (const one of news) {
       const { chat, head } = one;
       const isNext = this.#hasPassed(one);
