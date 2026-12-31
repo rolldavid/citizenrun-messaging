@@ -230,7 +230,10 @@ export class Engine {
     kept.onBroken = () => live.renew();
     await kept.begin();
     const engine = new Engine(host, core, kept, input.onNews);
-    engine.rests.begin((await kept.list('notes', RESTS)).map(({ value }) => value as Rest));
+    const rests = (await kept.list('notes', RESTS)).map(({ value }) => value as Rest);
+    engine.rests.begin(
+      rests.filter(({ what, chat }) => what !== 'waiting' || kept.chats.has(chat)),
+    );
     await engine.#fromTooOld();
     return engine;
   }
@@ -2123,14 +2126,16 @@ export class Engine {
     // Nobody has to be asked whether these are over.
     const isHere = ['request', 'device_waiting', 'update'].includes(reason);
     const row = this.#kept.chats.get(chat);
-    if (isHere || (row != null && row.trouble !== null && !hasNewLists(row))) {
+    // One that came to nothing is there no more: what was to be written in it waits in the one before.
+    if (row === undefined || isHere || (row.trouble !== null && !hasNewLists(row))) {
       this.#waitsNoMore(chat);
       return;
     }
     const before = this.rests.whyOf(chat);
     const why = { reason, account, stood: this.#standsOf(chat) };
     const isUnanswered = account !== null && this.#lists.isUnanswered(account);
-    const isForOther = !isUnanswered && !OF_SERVER.includes(reason);
+    // A request that failed comes another way (`#fails`): here the server has answered.
+    const isForOther = !isUnanswered;
     this.#noteRest('waiting', chat, this.rests.waits(chat, why, afterSeconds, isForOther));
     if (this.rests.whyOf(chat)?.since !== before?.since) this.#kept.onStored([chat]);
     this.#roundIn(this.rests.nextAfter(this.#host.now()) ?? 0);
@@ -4676,8 +4681,6 @@ const asUnusable = (error: unknown): never => {
   if (!(error instanceof ProtectedError) || stepAfter(error.code) !== 'pass') throw error;
   throw new Unusable(error.code);
 };
-/** It is the server or the network that keeps a text waiting, and not the person it is for. */
-const OF_SERVER: readonly WaitReason[] = ['offline', 'later', 'paused'];
 /** What only a chat that is there can bring. */
 const IN_THE_CHAT: readonly WaitReason[] = ['not_in', 'no_protected_device', 'lists_missing'];
 /** In its group. Whoever was taken out can be brought in again, also at a place that was passed since. */

@@ -202,4 +202,32 @@ describe('while the server takes no new chat', () => {
     const own = [...ann.engine.kept.chats.values()].find(({ kind }) => kind === 'own');
     expect(own).toMatchObject({ isNew: false, pending: null, status: { state: 'active' } });
   });
+
+  it('asks for the next chat of two less and less often, and keeps nothing of those that came to nothing', async () => {
+    const { ann, ben, chat } = await waits(0);
+    heals();
+    await world.pass(600);
+    // The server has lost the chat, and says of each new one that the other person has not said yes.
+    for (const [id, { kind }] of [...world.office.chats]) {
+      if (kind === 'dm') world.office.chats.delete(id);
+    }
+    world.office.fault = (route, device) =>
+      device === ben.id && route === 'POST /protected-chats'
+        ? new ServerRefusal(409, 'request_not_accepted')
+        : null;
+    await ben.engine.sync();
+    await ben.write(chat, 'four');
+    await world.pass(9 * 3_600);
+    world.office.asked();
+    await world.pass(13 * 3_600);
+    const starts = world.office
+      .asked(ben.account)
+      .filter((route) => route === 'POST /protected-chats');
+    expect(starts.length).toBeLessThan(15);
+    expect(ben.engine.rests.all.length).toBeLessThan(5);
+    heals();
+    await ben.engine.sync();
+    await world.pass(120);
+    expect((await ann.reads(chat)).at(-1)).toBe('other: four');
+  });
 });

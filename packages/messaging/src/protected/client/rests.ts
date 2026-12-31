@@ -89,7 +89,7 @@ export class Rests {
     const pause = stepOf(CLIENT_PACE.restSeconds, tries);
     return this.#hasText(chat) ? Math.min(pause, CLIENT_PACE.longestWithTextSeconds) : pause;
   }
-  /** While the other person has nothing yet: short at first, and longer once it has been tried for hours. */
+  /** While the server answers and nothing comes of it: short at first, and longer once it has been tried for hours. */
   #forOther(chat: Uuid, pause: number, since: UnixSeconds): number {
     const { restsForOther } = CLIENT_PACE;
     const [first] = restsForOther;
@@ -134,7 +134,7 @@ export class Rests {
   }
   /**
    * The texts of a chat wait. `atLeast`: what is known of the time before which nothing changes. `isForOther`: the
-   * server answers, and the other person has nothing yet.
+   * server has answered, and asking it again soon would change nothing.
    */
   waits(chat: Uuid, why: Omit<Why, 'since'>, atLeast: number | null, isForOther: boolean): Rest {
     const before = this.whyOf(chat);
