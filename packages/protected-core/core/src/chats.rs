@@ -21,7 +21,7 @@ use crate::limits::*;
 use crate::lists::{Class, List};
 use crate::names::{Name, SUITE};
 use crate::state::{DeviceState, NamedState, Saved};
-use crate::text::{open_part, read_content, LogState, Meaning, Seen, Text, TextAt};
+use crate::text::{open_part, read_content, LogState, Marked, Meaning, Seen, Text, TextAt};
 use crate::tree::{cut_tree, cut_welcome, whole_tree, whole_welcome};
 use crate::wire::{id_text, within, Hash, Id, Writer, SUITE_NUMBER};
 
@@ -99,6 +99,11 @@ struct Meta {
     heard: Vec<Heard>,
     /// The last text that was read here, own ones included.
     last_text: Option<TextAt>,
+    /// In a chat of two: the last one of the other person, and how many of theirs were missing so far.
+    #[serde(default)]
+    read_of_other: Option<Marked>,
+    #[serde(default)]
+    missed_of_other: u32,
     outbox: Vec<Sent>,
     pending: Option<Pending>,
     /// The start or change of this device that was made last. An answer to another one comes late.
@@ -526,6 +531,10 @@ pub enum Item {
         missing_before: u32,
         /// The last text its author had read, own ones included. The author's word, which nothing here judges.
         author_read: Option<Box<TextAt>>,
+        /// In a chat of two, in the author's word as well: the last text of the other person it had read, and
+        /// how many of theirs were missing up to there.
+        read_of_other: Option<Box<Marked>>,
+        missed_of_other: u32,
         /// Written by a device that is not on its person's list as this device knows it by now.
         is_former: bool,
         log_state: Option<LogState>,
@@ -1547,6 +1556,8 @@ impl Core {
             total: 0,
             heard: Vec::new(),
             last_text: None,
+            read_of_other: None,
+            missed_of_other: 0,
             outbox: Vec::new(),
             pending: None,
             attempt: None,
@@ -1586,6 +1597,8 @@ impl Core {
                 })
                 .collect(),
             last_text: old.last_text,
+            read_of_other: old.read_of_other,
+            missed_of_other: old.missed_of_other,
             outbox: old.outbox,
             absent: old.absent,
             stopped: old.stopped,
@@ -2154,6 +2167,8 @@ impl Core {
             before: chat.meta.total,
             own_list,
             seen: Seen::Text(chat.meta.last_text),
+            read_of_other: chat.meta.read_of_other,
+            missed_of_other: chat.meta.missed_of_other,
             log,
             files,
             body,
@@ -2309,14 +2324,27 @@ impl Core {
     }
     fn passed(&mut self, envelope: &Envelope, item: &Item) -> Result<()> {
         let place = envelope.place;
-        let meta = &mut self.chat_mut(&envelope.chat.0)?.meta;
+        let own = Uid(self.name().account);
+        let chat = self.chat_mut(&envelope.chat.0)?;
+        let is_dm = chat.binding.kind == Kind::Dm;
+        let meta = &mut chat.meta;
         meta.place = place;
-        if let Item::Text { message, mark, .. } = item {
+        if let Item::Text {
+            message,
+            mark,
+            from,
+            ..
+        } = item
+        {
+            let (message, mark) = (*message, mark.as_deref().copied());
             meta.last_text = Some(TextAt {
                 place,
-                message: *message,
-                mark: mark.as_deref().copied(),
+                message,
+                mark,
             });
+            if is_dm && from.account != own {
+                meta.read_of_other = Some(Marked { message, mark });
+            }
         }
         Ok(())
     }
@@ -2335,7 +2363,11 @@ impl Core {
             Err(error) if !is_next => return Err(error),
             Err(error) => {
                 let chat = self.chat_mut(&id)?;
-                let heard = std::mem::replace(&mut chat.meta, before).heard;
+                let Meta {
+                    heard,
+                    missed_of_other,
+                    ..
+                } = std::mem::replace(&mut chat.meta, before);
                 chat.reset()?;
                 // Nothing has moved: the caller learns the list and opens the same place again. A text
                 // that names another log stops a chat of two. In a group it is passed and says why: one
@@ -2350,6 +2382,7 @@ impl Core {
                 // A text whose words cannot be read has arrived all the same: the next one of this
                 // device must not call it missing.
                 chat.meta.heard = heard;
+                chat.meta.missed_of_other = missed_of_other;
                 if envelope.kind == EnvelopeKind::Change && chat.group.is_some() {
                     chat.meta.state = ChatState::Broken;
                 }
@@ -2501,6 +2534,9 @@ impl Core {
                 0
             }
         };
+        if chat.binding.kind == Kind::Dm && from.account != own.account {
+            chat.meta.missed_of_other = chat.meta.missed_of_other.saturating_add(missing);
+        }
         // It has arrived, and does not count. What they wrote before that word does.
         if chat.meta.leaving.contains(&from.account) {
             return Err(Error::WantsToLeave);
@@ -2551,6 +2587,7 @@ impl Core {
             }
             _ => {}
         }
+        let is_dm = kind == Kind::Dm;
         let content_hash = Hex(self.crypto.hash(&text.content())?);
         let mark = text.mark(&self.crypto, &from.account.0, &message.0)?;
         let files = text.files.iter().map(|f| self.file_handle(f).map(Raw));
@@ -2576,6 +2613,9 @@ impl Core {
                 Seen::Text(text) => text.map(Box::new),
                 Seen::Place(_) => None,
             },
+            // Nobody writes them into another kind of chat, and there they would mean nothing.
+            read_of_other: text.read_of_other.filter(|_| is_dm).map(Box::new),
+            missed_of_other: if is_dm { text.missed_of_other } else { 0 },
             is_former: false,
             log_state: text.log,
             newer_lists: text.own_list.0 > known,
@@ -2847,6 +2887,33 @@ impl Core {
             chat.meta.is_behind |= !was_seen;
         }
         self.save_chat(id)?;
+        self.brief(id, now)
+    }
+
+    /// `chat` goes on where `previous` ended, another chat of the same two people: its first text says what
+    /// was read there. Places are of one chat alone, so that one is named by place 0. Once something was read
+    /// in `chat` itself, this changes nothing.
+    pub fn chat_follows(&mut self, id: &Id, previous: &Id, now: u64) -> Result<ChatBrief> {
+        let before = self.chat(previous)?;
+        let chat = self.chat(id)?;
+        let is_same = |a: &Chat, b: &Chat| {
+            a.binding.kind == Kind::Dm
+                && b.binding.kind == Kind::Dm
+                && a.roster.0.keys().eq(b.roster.0.keys())
+        };
+        if id == previous || !is_same(chat, before) {
+            return Err(Error::BindingMismatch);
+        }
+        let read = &before.meta;
+        let last_text = read.last_text.map(|text| TextAt { place: 0, ..text });
+        let (read_of_other, missed) = (read.read_of_other, read.missed_of_other);
+        let meta = &mut self.chat_mut(id)?.meta;
+        if meta.last_text.is_none() {
+            meta.last_text = last_text;
+            meta.read_of_other = read_of_other;
+            meta.missed_of_other = meta.missed_of_other.max(missed);
+            self.save_chat(id)?;
+        }
         self.brief(id, now)
     }
 

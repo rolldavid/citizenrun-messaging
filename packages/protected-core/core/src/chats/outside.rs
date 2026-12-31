@@ -107,6 +107,8 @@ fn write(ann: &mut Core, place: u64, change: impl FnOnce(&mut Text) -> Vec<u8>) 
         body: Vec::new(),
         mark_key: Some([3; 32]),
         reply_mark: None,
+        read_of_other: None,
+        missed_of_other: 0,
     };
     chat.meta.total += 1;
     let bytes = change(&mut text);
@@ -174,6 +176,14 @@ fn what_a_later_version_writes_is_too_new_and_holds_no_text_after_it() {
         "a text, 1 missing",
     ];
     assert_eq!(read, wanted);
+    let missed = |ben: &Core| ben.chats.get(&CHAT.0).unwrap().meta.missed_of_other;
+    assert_eq!(missed(&ben), 1);
+    // A hole before a text whose words nobody can show here is a hole all the same.
+    write(&mut ann, 99, says(hello));
+    let next = write(&mut ann, 8, says(r#"{"t":"poll","question":"where"}"#));
+    let item = ben.chat_open(next, now()).unwrap().0;
+    assert!(matches!(item, Item::Unreadable { .. }));
+    assert_eq!(missed(&ben), 2);
 }
 
 /// Who reads it sees that no mark is there: in a group such a text answers nothing that is here.

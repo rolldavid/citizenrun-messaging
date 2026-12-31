@@ -119,6 +119,12 @@ struct Skip {
     now: u64,
 }
 #[derive(Deserialize)]
+struct Follows {
+    chat: Uid,
+    previous: Uid,
+    now: u64,
+}
+#[derive(Deserialize)]
 struct Unsent {
     chat: Uid,
     message: Uid,
@@ -350,6 +356,10 @@ impl Core {
             "chats.skip" => {
                 let skip: Skip = read(input)?;
                 moved(self.chat_skip(&skip.chat.0, skip.to_place, skip.lost_change, skip.now)?)
+            }
+            "chats.follows" => {
+                let of: Follows = read(input)?;
+                moved(self.chat_follows(&of.chat.0, &of.previous.0, of.now)?)
             }
             "chats.askAgain" => {
                 let of: AskAgain = read(input)?;

@@ -260,6 +260,8 @@ type Text = {
   files: string[];
   ownList: number;
   read: OpenedText['authorRead'];
+  readOfOther: OpenedText['readOfOther'];
+  missedOfOther: number;
   logState: LogState | null;
 };
 /** Author, id and all a text says, with the key of this one message. */
@@ -307,6 +309,9 @@ type StoredChat = {
   anew: string[];
   /** The last text that was read, own ones included. */
   lastText: OpenedText['authorRead'];
+  /** In a chat of two: the last one of the other person, and how many of theirs were missing so far. */
+  readOfOther: OpenedText['readOfOther'];
+  missedOfOther: number;
   pending: { change: Change; id: Uuid } | null;
   /** What this device made last. An answer to anything else comes late. */
   attempt: Uuid | null;
@@ -1343,6 +1348,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     }
     const isVoid = (number: number): boolean => number > heard && number < text.running;
     chat.heard[keyOf(text.from)] = Math.max(heard, text.running);
+    const missingBefore = isMine(text.from)
+      ? 0
+      : text.running - heard - 1 - text.void.filter(isVoid).length;
+    const isDm = chat.binding.kind === 'dm';
+    if (isDm && text.from.account !== account) chat.missedOfOther += missingBefore;
     if (isLater(text.content)) {
       return refuse('too_new');
     }
@@ -1361,10 +1371,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       replyMark: text.replyMark,
       mark: markOf(text),
       contentHash: fakeHash(JSON.stringify([text.content, text.replyTo, text.files])),
-      missingBefore: isMine(text.from)
-        ? 0
-        : text.running - heard - 1 - text.void.filter(isVoid).length,
+      missingBefore,
       authorRead: text.read,
+      readOfOther: isDm ? text.readOfOther : null,
+      missedOfOther: isDm ? text.missedOfOther : 0,
       logState: text.logState,
       newerLists: text.ownList > (listFor(text.from.account, now)?.number ?? 0),
       isFormer:
@@ -2045,6 +2055,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             heard: old?.heard ?? {},
             anew: Object.keys(old?.heard ?? {}),
             lastText: old?.lastText ?? null,
+            readOfOther: old?.readOfOther ?? null,
+            missedOfOther: old?.missedOfOther ?? 0,
             pending: null,
             attempt: id(),
             leaving: [],
@@ -2242,6 +2254,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             files: seal.files.map((handle) => JSON.stringify(fromBytes<Handle>(handle, 'handle'))),
             ownList: own.entries.length,
             read: chat.lastText,
+            readOfOther: chat.readOfOther,
+            missedOfOther: chat.missedOfOther,
             logState: own.log.at(-1) ?? null,
           };
           return {
@@ -2286,6 +2300,22 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (lostChange && found.state !== 'out') {
             found.state = 'broken';
             found.isBehind = true;
+          }
+          return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
+        }),
+      follows: (chat, previous, now) =>
+        call(() => {
+          const before = chatOf(previous);
+          const found = chatOf(chat);
+          const people = ({ binding: { kind, roster } }: StoredChat): string =>
+            kind === 'dm' ? JSON.stringify(roster.map((one) => one.account).sort()) : '';
+          if (chat === previous || people(found) === '' || people(found) !== people(before)) {
+            return refuse('binding_mismatch');
+          }
+          if (found.lastText === null) {
+            found.lastText = before.lastText && { ...before.lastText, place: 0 };
+            found.readOfOther = before.readOfOther;
+            found.missedOfOther = Math.max(found.missedOfOther, before.missedOfOther);
           }
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
         }),
@@ -2632,8 +2662,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const read = chatOf(envelope.chat);
     read.place = envelope.place;
     if (item.type === 'text') {
-      const { place, message, mark } = item;
+      const { place, message, mark, from } = item;
       read.lastText = { place, message, mark };
+      if (read.binding.kind === 'dm' && from.account !== account) {
+        read.readOfOther = { message, mark };
+      }
     }
     if (item.type === 'text' && item.content.t === 'own_summary' && own.state === 'waiting') {
       own.state = 'active';
@@ -2724,6 +2757,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       heard: old?.heard ?? {},
       anew: Object.keys(old?.heard ?? {}),
       lastText: old?.lastText ?? null,
+      readOfOther: old?.readOfOther ?? null,
+      missedOfOther: old?.missedOfOther ?? 0,
       pending: null,
       attempt: null,
       // Who said that they leave still does, unless they have gone and come again since.

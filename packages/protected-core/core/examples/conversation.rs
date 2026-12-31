@@ -100,6 +100,39 @@ fn main() {
     ann.chat_started(&CHAT.0, prepared.attempt, now()).unwrap();
     let invitation = prepared.invitation.unwrap();
 
+    // Ben writes three texts and the server keeps the second back.
+    let ours = &invitation.devices[0];
+    ben.chat_join(JoinInput {
+        welcome: invitation.welcome.clone(),
+        secrets: ours.secrets.clone(),
+        tree: invitation.tree.iter().map(|p| p.bytes.clone()).collect(),
+        roster: invitation.roster.clone(),
+        place: 1,
+        expected: Expected {
+            chat: CHAT,
+            kind: Kind::Dm,
+            period: 1,
+            people: Some(vec![ANN, BEN]),
+        },
+        now: now(),
+    })
+    .unwrap();
+    ben.chat_accept(&CHAT.0, now()).unwrap();
+    let mut bens = Vec::new();
+    for number in 0..3_u8 {
+        let sealed = ben.chat_seal(SealInput {
+            chat: CHAT,
+            message: Uid(id_of([number + 101; 16])),
+            time: now(),
+            reply_to: None,
+            reply_mark: None,
+            content: json!({ "t": "text", "body": "yes", "files": [] }).to_string(),
+            files: Vec::new(),
+        });
+        bens.push(sealed.unwrap());
+    }
+    bens.remove(1);
+
     let mut place = 1;
     let mut messages = Vec::new();
     // The second text has two files, and each text but the first answers the one before it.
@@ -183,6 +216,28 @@ fn main() {
             now(),
         )
         .unwrap();
+        if turn > 0 {
+            continue;
+        }
+        for (missed, sealed) in std::mem::take(&mut bens).into_iter().enumerate() {
+            place += 1;
+            messages.push(
+                json!({ "kind": "of the other", "message": hex(&sealed.message.0),
+                "mark": hex(&sealed.mark.0), "missed": missed }),
+            );
+            ann.chat_open(
+                Envelope {
+                    chat: CHAT,
+                    period: 1,
+                    place,
+                    kind: EnvelopeKind::Text,
+                    message: Some(sealed.message),
+                    bytes: sealed.envelope,
+                },
+                now(),
+            )
+            .unwrap();
+        }
     }
     let tree: Vec<String> = invitation.tree.iter().map(|p| hex(&p.bytes.0)).collect();
     println!(

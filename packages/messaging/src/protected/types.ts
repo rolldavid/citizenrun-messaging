@@ -800,11 +800,26 @@ export type OpenedText = {
   /**
    * The last text its author had read when this one was sealed, in the order of the author's device. Its
    * own texts count once the server has given them back; places without a text, changes and what could not
-   * be read do not. It goes on through a new period. Null when there was none, and in a text of a device
+   * be read do not. It goes on through a new period, and through `follows` into another chat of the same
+   * two: then `place` is 0, for places are of one chat alone. Null when there was none, and in a text of a device
    * that did not say it yet. The author's word: the core does not judge it, whoever shows the texts
    * compares place, id and `mark`. Without a mark, from an older version, place and id have to do.
    */
   authorRead: { place: number; message: Uuid; mark: Hash | null } | null;
+  /**
+   * In a chat of two: the newest text of the other person that its author's device had read, whoever has
+   * written since. It goes on as `authorRead` does. Null in every other kind of chat, when there was none,
+   * and in a text of a device that did not say it yet.
+   */
+  readOfOther: { message: Uuid; mark: Hash | null } | null;
+  /**
+   * In a chat of two: how many texts of the other person were missing for its author's device, from the
+   * first one it heard of each of their devices up to `readOfOther`. It only grows. Whoever takes
+   * `readOfOther` for a sign that everything before it has arrived looks here first. What came and could
+   * not be opened counts as missing, and so does a text in a later version of the format. A kind of content
+   * that this device does not know yet has arrived.
+   */
+  missedOfOther: number;
   /** The newest log state the sender has seen; compared already when this device knew that epoch. */
   logState: LogState | null;
   /** The sender's own list is newer than the one known here: it is fetched before anything is sent. */
@@ -1246,6 +1261,13 @@ export interface ProtectedCore {
     openPage(envelopes: readonly Envelope[], now: UnixSeconds): Promise<OpenedPage>;
     /** Places the server no longer has. A missing change makes the chat `broken`. */
     skip(chat: Uuid, toPlace: number, lostChange: boolean, now: UnixSeconds): Promise<Joined>;
+    /**
+     * `chat` goes on where `previous` ended, another chat of the same two people: its texts say what was
+     * read there until something is read here. Called after `start` or `join` and before the first `seal`,
+     * with both loaded; called again it changes nothing, nor does it once a text was read in `chat`.
+     * `binding_mismatch` for two chats that are not of the same two people.
+     */
+    follows(chat: Uuid, previous: Uuid, now: UnixSeconds): Promise<Joined>;
     /**
      * A package with which any device of the chat takes this one in again: `POST …/rejoin`. `asItIs`, the
      * `hash` of what was `offered`, only after the person was shown that and said so: these people and

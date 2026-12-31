@@ -759,6 +759,72 @@ describe('the core of tests', () => {
     ]);
   });
 
+  it('says what was read of the other person and how much of theirs was missing', async () => {
+    const { ann, ben } = await pair();
+    await ben.core.chats.acceptRequest(CHAT, NOW);
+    const words = (chat: Uuid, content = say('on')) => ({
+      ...{ chat, message: newId(), time: NOW, replyTo: null, content, files: [] },
+    });
+    const none = { readOfOther: null, missedOfOther: 0 };
+    await ann.send(CHAT, say('one'));
+    expect(await ben.read(CHAT)).toMatchObject([none]);
+    // The second one is kept back.
+    await ann.core.chats.seal(words(CHAT));
+    const third = await ann.send(CHAT, say('three'));
+    await ben.send(CHAT, say('I have read one'));
+    await ben.read(CHAT);
+    // His own text is the last one he has read, and not the last one of hers.
+    await ben.send(CHAT, say('and three'));
+    const all = { readOfOther: { message: third.message, mark: third.mark }, missedOfOther: 1 };
+    expect((await ann.read(CHAT)).at(-1)).toMatchObject(all);
+
+    // Another chat of the two that takes the place of this one goes on from there.
+    const next = newId();
+    const [one] = (await ann.core.packages.make(1, false, NOW)).packages;
+    const { prepared } = await ben.begin({
+      chat: next,
+      kind: 'dm',
+      period: 1,
+      roster: TWO,
+      packages: [{ ...ann.core.device, package: one?.package ?? new Uint8Array() }],
+      previousPlace: null,
+      isAccepted: true,
+      now: NOW,
+    });
+    ben.keep((await ben.core.chats.follows(next, CHAT, NOW)).writes);
+    await ben.taken(next);
+    ben.keep((await ben.core.chats.follows(next, CHAT, NOW)).writes);
+    const joined = await ann.core.chats.join({
+      ...cutFor(prepared.invitation, ann),
+      place: 1,
+      expected: { chat: next, kind: 'dm', period: 1, people: null },
+      now: NOW,
+    });
+    ann.keep(joined.writes);
+    await ann.core.chats.acceptRequest(next, NOW);
+    const envelope = async (place: number) => {
+      const { message, envelope: bytes } = await ben.core.chats.seal(words(next));
+      return { chat: next, period: 1, place, kind: 'text' as const, message, bytes };
+    };
+    const first = await envelope(2);
+    const { item } = await ann.core.chats.open(first, NOW);
+    const authorRead = { place: 0, message: expect.any(String) as string };
+    expect(item).toMatchObject({ ...all, authorRead });
+    // Once something was read there, it goes by that.
+    await ben.core.chats.open(first, NOW);
+    await ben.core.chats.follows(next, CHAT, NOW);
+    const second = await ann.core.chats.open(await envelope(3), NOW);
+    expect(second.item).toMatchObject({ ...all, authorRead: { place: 2 } });
+    for (const [chat, previous, code] of [
+      [next, next, 'binding_mismatch'],
+      [next, newId(), 'chat_not_open'],
+      [newId(), CHAT, 'chat_not_open'],
+    ] as const) {
+      const wrong = ben.core.chats.follows(chat, previous, NOW);
+      await expect(wrong).rejects.toMatchObject({ code });
+    }
+  });
+
   it('a period follows the one before and never goes back to an older list', async () => {
     const { ann, ben } = await pair();
     const start = (period: number, people = TWO as readonly { account: Uuid; role: 'member' }[]) =>

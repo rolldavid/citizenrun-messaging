@@ -2558,9 +2558,16 @@ fn an_answer_names_one_text_and_no_other_under_its_id() {
     assert_eq!(read(&mut world), (Some(cats), Some(anns)));
     // So does the last text that an author had read.
     world.say(DAN, words("what?")).unwrap();
-    let Item::Text { author_read, .. } = world.next(ANN).unwrap() else {
+    let Item::Text {
+        author_read,
+        read_of_other,
+        missed_of_other,
+        ..
+    } = world.next(ANN).unwrap()
+    else {
         panic!("a text")
     };
+    assert!(read_of_other.is_none() && missed_of_other == 0);
     let last = author_read.unwrap();
     assert_eq!(
         (last.place, last.message, last.mark),

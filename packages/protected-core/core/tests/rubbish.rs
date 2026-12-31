@@ -10,7 +10,7 @@ use protected_core::error::Error;
 use protected_core::json::{Hex, Raw, Uid};
 use protected_core::limits::{COUNT_MAX, TURN_MAX};
 use protected_core::lists::Class;
-use protected_core::text::{read_content, LogState, Seen, Text, TextAt};
+use protected_core::text::{read_content, LogState, Marked, Seen, Text, TextAt};
 use protected_core::tree::{cut_tree, cut_welcome, whole_tree};
 use protected_core::wire::id_of;
 use serde_json::{json, Value};
@@ -515,6 +515,11 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         body: text("words").to_string().into_bytes(),
         mark_key: Some([7; 32]),
         reply_mark: Some([8; 48]),
+        read_of_other: Some(Marked {
+            message: Uid(id_of([4; 16])),
+            mark: Some(Hex([6; 48])),
+        }),
+        missed_of_other: u32::MAX,
     };
     let good = [text.bytes(), roster.bytes(), binding.bytes(), change];
     // Texts of the versions before, which stay as they are.
