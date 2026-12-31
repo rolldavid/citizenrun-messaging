@@ -19,3 +19,4 @@ await import('../client/unaccepted.test.ts');
 await import('../client/unopened.test.ts');
 await import('../client/same-period.test.ts');
 await import('../client/while-asked.test.ts');
+await import('../client/key-log.test.ts');

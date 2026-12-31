@@ -15,6 +15,9 @@ export type EntryView = {
   gone: Uuid | null;
   time: UnixSeconds;
 };
+/** A proof of the key log for the list of an account; null: there is no log. */
+export type Prove =
+  ((account: Uuid, views: readonly EntryView[], now: UnixSeconds) => LogProof) | null;
 export type Kit = {
   /** The real core compares some times with the clock of the computer. */
   start: () => UnixSeconds;
@@ -31,7 +34,7 @@ export type Kit = {
    */
   forged: (like: Uint8Array, account: Uuid, device: Uuid) => Uint8Array;
   /** `null`: there is no key log yet. */
-  proof: ((account: Uuid, views: readonly EntryView[], now: UnixSeconds) => LogProof) | null;
+  proof: Prove;
 };
 
 const fakeKit: Kit = {

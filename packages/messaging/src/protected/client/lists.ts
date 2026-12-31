@@ -2,6 +2,7 @@ import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type { ProtectedCore, UnixSeconds, Uuid, Hash } from '../types.ts';
 import { stepAfter } from './errors.ts';
 import type { Kept, Move } from './kept.ts';
+import { checkable } from './log-keys.ts';
 import { ServerFault } from './post.ts';
 import type { KnownList, PersonsLists, Post } from './post.ts';
 import { keyOfNote } from './rows.ts';
@@ -181,7 +182,10 @@ export class Lists {
       try {
         const now = this.#now();
         const before = await this.#core.lists.contact(person.account, now);
-        const { contact } = move.took(await this.#core.lists.learn({ ...person, now }));
+        const { account, entries, handle } = person;
+        const proof = checkable(person.proof);
+        const given = { account, entries, proof, handle: proof === null ? null : handle, now };
+        const { contact } = move.took(await this.#core.lists.learn(given));
         this.#kept.fromAhead.delete(person.account);
         this.#refused.delete(person.account);
         const { identityChangedAt } = contact;

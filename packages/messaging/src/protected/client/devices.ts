@@ -1,6 +1,7 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type { DeviceState, LogProof, ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
 import type { Kept, Move } from './kept.ts';
+import { checkable } from './log-keys.ts';
 import { PostError } from './post.ts';
 import type { Post } from './post.ts';
 import { newChat } from './rows.ts';
@@ -201,7 +202,8 @@ export class DeviceSetup {
     const { account, device: self } = this.#core.device;
     await this.#ofNow(account, () =>
       this.#kept.move(async (move) => {
-        const input = { account, entries, proof, handle: null, now: this.#now() };
+        const now = this.#now();
+        const input = { account, entries, proof: checkable(proof), handle: null, now };
         move.took(await this.#core.lists.learn(input));
       }),
     );

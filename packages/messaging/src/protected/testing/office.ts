@@ -27,6 +27,7 @@ import type {
 import { PROTECTED_LIMITS } from '../types.ts';
 import { Gate } from './gate.ts';
 import { answerOf, kit } from './kit.ts';
+import type { Prove } from './kit.ts';
 
 // The server of the client's tests, in memory, with the routes of `ProtectedRoutes`. It keeps the order
 // of a chat, refuses what the real one refuses, and loses any request or any answer a test wants lost.
@@ -143,6 +144,9 @@ export class Office implements OfficeOfTests {
   readonly people = new Map<Uuid, Person>();
   readonly packages = new Map<Uuid, { package: string; lastResort: boolean }[]>();
   readonly reports = new Map<Uuid, Uuid>();
+  /** Whether the log of keys is on, and who gets its proofs. `prove` makes them. */
+  proves: 'never' | 'when_asked' | 'always' = 'never';
+  prove: Prove = kit().proof;
   /** Who blocked whom. */
   readonly blocks = new Set<string>();
   /** Devices whose session is known to be theirs. */
@@ -300,13 +304,15 @@ export class Office implements OfficeOfTests {
     return views.map((view, at) => ({ entry: entries[at] ?? '', view }));
   }
 
-  #proof(account: Uuid): LogProofAnswer | null {
-    const prove = kit().proof;
+  /** The server that is there proves the list of a contact to whoever asks for it, and to nobody else. */
+  #proof(account: Uuid, isAsked: boolean): LogProofAnswer | null {
+    const isGiven = this.proves === 'always' || (this.proves === 'when_asked' && isAsked);
+    const prove = isGiven ? this.prove : kit().proof;
     const views = this.#viewsOf(account).map(({ view }) => view);
     if (prove === null || views.length === 0) return null;
     return answerOf(prove(account, views, this.now));
   }
-  #lists(account: Uuid, known: number, identity: Hash | null): DeviceListAnswer {
+  #lists(account: Uuid, known: number, identity: Hash | null, isAsked = false): DeviceListAnswer {
     const views = this.#viewsOf(account);
     const current = views.at(-1)?.view.identity ?? '';
     return {
@@ -317,7 +323,7 @@ export class Office implements OfficeOfTests {
           ({ view }) => view.identity === current && (identity !== current || view.number > known),
         )
         .map(({ entry }) => entry),
-      proof: this.#proof(account),
+      proof: this.#proof(account, isAsked),
       handleProof: null,
     };
   }
@@ -588,7 +594,10 @@ export class Office implements OfficeOfTests {
           ({ account }) =>
             !this.#isBlocked(account, me.account) || this.#isInOneChat(account, me.account),
         )
-        .map(({ account, known, identity }) => this.#lists(account, known, identity)),
+        .map(({ account, known, identity }) => {
+          const isAsked = 'proofs' in body && body.proofs === true;
+          return this.#lists(account, known, identity, isAsked);
+        }),
     }),
     'POST /chat-packages': (me, { body }) => {
       this.#mustBeActive(me);

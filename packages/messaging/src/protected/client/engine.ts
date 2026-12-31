@@ -28,6 +28,7 @@ import type { Move } from './kept.ts';
 import { requestOf } from './link-code.ts';
 import { Lists } from './lists.ts';
 import { LiveCore } from './live-core.ts';
+import { LOG_KEYS } from './log-keys.ts';
 import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PAUSES, PostError, ServerFault, stopsAll } from './post.ts';
@@ -198,7 +199,7 @@ export class Engine {
         // Records nobody will read again need no key that is kept.
         keep: host.store.lasts ? 'trusted' : 'session',
         records: records.map(({ key, bytes }) => ({ key, value: bytes })),
-        log: null,
+        log: LOG_KEYS,
       };
     });
     const { core } = live;
