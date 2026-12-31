@@ -189,11 +189,13 @@ impl CopyKey {
     ///
     /// The answer says as well whether it contradicts what is sure: then the key has to be turned, for the
     /// others may believe it. Once a key with the right seed was the newest it is let be. An earlier device that
-    /// nobody can convince would else be answered without an end.
+    /// nobody can convince would else be answered without an end. `has_gone`: somebody went off the list since
+    /// the key known here. Then it is said anew, for it may have been that one, and whoever was away has heard
+    /// nothing else.
     ///
     /// None when both are of one version and not the same. One that lacks something is no contradiction:
     /// whoever made it may never have had it.
-    pub fn joined(&self, known: &Self, came: u32) -> Option<(Self, bool)> {
+    pub fn joined(&self, known: &Self, came: u32, has_gone: bool) -> Option<(Self, bool)> {
         let is_later = self.copy == known.copy && self.version() >= known.version();
         let is_other = self.version() == known.version() && !self.has(known);
         if !is_later || is_other && known.version() > 0 {
@@ -206,6 +208,9 @@ impl CopyKey {
             by: self.by,
             ..known.clone()
         };
+        if has_gone {
+            joined.answered.clear();
+        }
         for (version, seed) in &self.seeds {
             match known.seed(*version) {
                 None => joined.seeds.push((*version, seed.clone())),
@@ -1033,19 +1038,19 @@ mod tests {
             key
         };
         let seed = |key: &CopyKey| key.seed(2).cloned();
-        let mut known = says(&two, 2).joined(&one, 5).unwrap().0;
+        let mut known = says(&two, 2).joined(&one, 5, false).unwrap().0;
         // Before any piece a later key changes nothing, whoever made it.
-        known = says(&other, 3).joined(&known, 1).unwrap().0;
+        known = says(&other, 3).joined(&known, 1, false).unwrap().0;
         assert!(seed(&known) == seed(&two));
         // The first piece does, whoever wrote it.
         assert!(known.proved(2, &seed(&other).unwrap(), 7));
         assert!(!known.proved(2, &seed(&two).unwrap(), 7));
         assert!(seed(&known) == seed(&other));
         // Then somebody who came earlier, by a piece or by a key, and nobody else.
-        known = says(&two, 4).joined(&known, 8).unwrap().0;
+        known = says(&two, 4).joined(&known, 8, false).unwrap().0;
         assert!(seed(&known) == seed(&other));
         assert!(known.proved(2, &seed(&third).unwrap(), 6));
-        known = says(&two, 5).joined(&known, 4).unwrap().0;
+        known = says(&two, 5).joined(&known, 4, false).unwrap().0;
         assert!(seed(&known) == seed(&two));
         assert!(!known.proved(2, &seed(&other).unwrap(), 4));
         assert!(!known.proved(2, &seed(&two).unwrap(), 3), "it is the same");
@@ -1063,15 +1068,15 @@ mod tests {
         let two = one.turned(&crypto, 1, 2, None).unwrap();
         // Made by somebody for whom the second one opened nothing.
         let three = one.turned(&crypto, 2, 3, None).unwrap();
-        let (all, contradicts) = three.joined(&two, 1).unwrap();
+        let (all, contradicts) = three.joined(&two, 1, false).unwrap();
         assert_eq!((all.version(), all.seeds.len()), (3, 3));
         assert!(!contradicts && three.follows(&two));
-        assert!(all.joined(&one, 1).unwrap().0.seeds == all.seeds);
-        assert!(two.joined(&three, 1).is_none(), "an older one");
+        assert!(all.joined(&one, 1, false).unwrap().0.seeds == all.seeds);
+        assert!(two.joined(&three, 1, false).is_none(), "an older one");
         let other = one.turned(&crypto, 1, 2, None).unwrap();
-        assert!(two.joined(&other, 1).is_none() && !two.follows(&other));
+        assert!(two.joined(&other, 1, false).is_none() && !two.follows(&other));
         let strange = CopyKey::new(&crypto, 1).unwrap();
-        assert!(two.joined(&strange, 1).is_none() && !two.follows(&strange));
+        assert!(two.joined(&strange, 1, false).is_none() && !two.follows(&strange));
         assert_eq!(
             two.turned(&crypto, 1, 3, None).err(),
             Some(Error::ArchiveOlder)
@@ -1079,18 +1084,22 @@ mod tests {
         // A later one with another word about what is sure: that stays, and is said once.
         let false_one = other.turned(&crypto, 2, 3, None).unwrap();
         assert!(!false_one.follows(&two));
-        let (known, contradicts) = false_one.joined(&two, 1).unwrap();
+        let (known, contradicts) = false_one.joined(&two, 1, false).unwrap();
         assert!(contradicts && known.has(&two) && known.version() == 3);
         // Another one was faster, and nobody has heard it yet.
         let again = false_one.turned(&crypto, 3, 4, None).unwrap();
-        let (known, contradicts) = again.joined(&known, 1).unwrap();
+        let (known, contradicts) = again.joined(&known, 1, false).unwrap();
         assert!(contradicts && known.has(&two));
         let right = known.turned(&crypto, 4, 5, None).unwrap();
-        let (known, contradicts) = right.joined(&known, 1).unwrap();
+        let (known, contradicts) = right.joined(&known, 1, false).unwrap();
         assert!(!contradicts);
         let again = again.turned(&crypto, 5, 6, None).unwrap();
-        let (known, contradicts) = again.joined(&known, 1).unwrap();
+        let (known, contradicts) = again.joined(&known, 1, false).unwrap();
         assert!(!contradicts && known.has(&two) && known.version() == 6);
+        // Somebody has gone: whoever was away may know nothing but the false word.
+        let again = again.turned(&crypto, 6, 7, None).unwrap();
+        let (known, contradicts) = again.joined(&known, 1, true).unwrap();
+        assert!(contradicts && known.has(&two));
         let mut full = one;
         for from in 1..LIST_ENTRIES as u32 {
             full = full.turned(&crypto, from, 1, None).unwrap();

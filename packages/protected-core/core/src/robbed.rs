@@ -1236,6 +1236,74 @@ fn a_first_device_that_was_told_wrong_is_contradicted_once() {
     }
 }
 
+/// The first device is the stolen one, and repeats a false word about a version that another one made. That
+/// one says so once, while a third is away. When the thief has gone the third hears it all the same.
+#[test]
+fn whoever_was_away_hears_the_right_word_once_the_thief_has_gone() {
+    for (is_away_first, is_by_away) in [(true, true), (false, true), (true, false), (false, false)]
+    {
+        let (mut world, by, one) = robbed();
+        let (two, _) = world.comes(by, 9);
+        let (stays, away) = if is_away_first {
+            (two, one)
+        } else {
+            (one, two)
+        };
+        settle_among(&mut world, &[stays, away]);
+        world.turn(stays);
+        world.open(stays).unwrap();
+        let (of, key_then) = (world.version, world.keys[&by].clone());
+        world.seen(stays).unwrap();
+        world.piece(stays, 2, &text("while one was away"));
+        let false_one = CopyKey::new(&c(), 1).unwrap();
+        let lies = |world: &mut World| {
+            let _ = world.open(0);
+            let at = world.list().number();
+            let next = key_of(world, 0).turned(&c(), world.version, at, None);
+            let odd = with_seed(&next.unwrap(), of, &false_one);
+            hands_in(world, 0, &odd, None);
+        };
+        lies(&mut world);
+        assert!(world.open(stays).is_err());
+        world.turn(stays);
+        world.open(stays).unwrap();
+        // The same word again. It was said, and this device lets it be.
+        lies(&mut world);
+        world.open(stays).unwrap();
+        settle_among(&mut world, &[away]);
+
+        let at = if is_by_away { away } else { stays };
+        let (thief, touch) = (world.id(0).0, world.touch(at, by, 9));
+        let made = world.devices[at].list_remove(thief, Some(&touch), NOW);
+        let made = made.unwrap();
+        world.take(&made.signed.entry, made.copy);
+        let turns = settle_among(&mut world, &[stays, away]);
+        assert!(turns <= 2, "{turns} turns");
+        // Whoever comes back is given every version there was, and reads it as well.
+        let mut new = device(ANN);
+        let held = hold(&mut new, 9);
+        let mut given = world.given(by);
+        given.copies.push((of, &key_then[..]));
+        new.recovery_restore(&held, given, None, NOW).unwrap();
+        let read = new.recovery_read(2, &world.pieces[&2].bytes.0).unwrap();
+        assert_eq!(read.1, text("while one was away"));
+
+        for at in [stays, away] {
+            let read = world.read(at, 2).unwrap();
+            assert_eq!(read, text("while one was away"));
+        }
+        // What was read shows which seed is right. Whoever learned it says so, and of a later device the
+        // earlier one makes that key anew.
+        let turns = settle_among(&mut world, &[stays, away]);
+        assert!(turns <= 2, "{turns} turns after reading");
+        let right = seed_of(&key_of(&world, stays), of);
+        assert_eq!(seed_of(&key_of(&world, away), of), right);
+        for at in [stays, away] {
+            assert_eq!(state(&world.devices[at], NOW), RecoveryState::Ready);
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------ a key that does not open
 
 /// The server took the entry without its keys, and its own key of that number contradicts what the phone knows.
@@ -1635,6 +1703,17 @@ fn a_server_does_not_pass_a_missing_front_off_as_one_whose_writer_left() {
         let doubts = (seen.is_behind, seen.is_unconfirmed);
         assert_eq!(doubts, (is_behind, !is_behind));
     }
+
+    // After it left somebody came back, whose entry brings a key as well.
+    let (mut world, by, other) = robbed();
+    world.seen(other).unwrap();
+    world.front(other, "older");
+    let (one, older) = (newest(&world, by), front(&world));
+    world.front(other, "its last");
+    world.removes(other, other);
+    world.comes(by, 9);
+    let seen = told(&world, by, &[&one], &older).unwrap();
+    assert_eq!(seen, ("older".into(), true, false));
 
     // A device that knew the newer one is not taken in by it.
     let (mut world, _, other) = robbed();

@@ -801,18 +801,20 @@ impl List {
         last.map_or(0, |(entry, _)| entry.number)
     }
 
-    /// Whether this device took itself off after that number, and nobody was taken off by another hand since:
-    /// such an entry brings a key of the copy, and only of one who leaves by itself there is none.
+    /// Whether this device took itself off after that number, and nothing on the list since then speaks of a
+    /// newer key of the copy. Who leaves by itself brings none. Whoever takes somebody off does, and after a
+    /// leaving everybody who changes the list, for the key is due then.
     pub fn has_left_alone(&self, device: &Id, after: u32) -> bool {
         let id = self.now_of(device);
-        let went = self.entries.iter().map(|(entry, _)| entry);
-        let went = went.filter(|entry| entry.number > after && entry.action.takes_off());
-        let mut has_left = false;
-        for entry in went {
-            if entry.action != Action::Remove || entry.by != entry.device {
+        let since = self.entries.iter().map(|(entry, _)| entry);
+        let (mut is_due, mut has_left) = (false, false);
+        for entry in since.filter(|entry| entry.number > after) {
+            if entry.action == Action::Remove && entry.by == entry.device {
+                is_due = true;
+                has_left |= entry.device == id;
+            } else if is_due || entry.action.takes_off() {
                 return false;
             }
-            has_left |= entry.device == id;
         }
         has_left
     }
