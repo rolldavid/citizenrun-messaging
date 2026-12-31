@@ -21,7 +21,9 @@ use crate::limits::*;
 use crate::lists::{Class, List};
 use crate::names::{Name, SUITE};
 use crate::state::{DeviceState, NamedState, Saved};
-use crate::text::{open_part, read_content, LogState, Marked, Meaning, Seen, Text, TextAt};
+use crate::text::{
+    open_part, read_content, written_content, LogState, Marked, Meaning, Seen, Text, TextAt,
+};
 use crate::tree::{cut_tree, cut_welcome, whole_tree, whole_welcome};
 use crate::wire::{id_text, within, Hash, Id, Writer, SUITE_NUMBER};
 
@@ -2115,7 +2117,7 @@ impl Core {
         let kind = self.chat(&id)?.binding.kind;
         let files = self.file_keys(&input.files)?;
         let body = input.content.clone().into_bytes();
-        let meaning = read_content(
+        let meaning = written_content(
             &body,
             input.files.len(),
             kind == Kind::Own,

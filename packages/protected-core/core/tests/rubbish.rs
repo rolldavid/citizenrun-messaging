@@ -602,5 +602,5 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
 fn text_with_files() -> Value {
     json!({ "t": "text", "body": null, "files": [{ "kind": "photo", "file": 0, "thumb": null,
         "name": null, "contentType": "image/webp", "bytes": 9, "width": 1, "height": 1,
-        "durationMs": null }] })
+        "durationMs": null }], "stored": [BEN] })
 }

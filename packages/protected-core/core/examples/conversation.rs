@@ -192,7 +192,9 @@ fn main() {
                 time: now(),
                 reply_to: last.map(|(id, _)| id),
                 reply_mark: last.map(|(_, mark)| mark),
-                content: json!({ "t": "text", "body": body, "files": notes }).to_string(),
+                content: json!({ "t": "text", "body": body, "files": notes,
+                    "stored": vec![Uid(id_of([0xf1; 16])); files.len()] })
+                .to_string(),
                 files,
             })
             .unwrap();

@@ -886,8 +886,15 @@ export type ProtectedFile = {
   durationMs: number | null;
 };
 
+/**
+ * The server's id of each stored file, in the order of the handles that go with the content; `POST
+ * /chat-files/links` takes them. `seal` refuses another number than there are handles (`malformed`). A text of
+ * somebody else is given out all the same: its words are shown, and its files as damaged. None: no handles.
+ */
+export type Stored = { stored?: readonly Uuid[] };
+
 export type ProtectedContent =
-  | { t: 'text'; body: string | null; files: readonly ProtectedFile[] }
+  | ({ t: 'text'; body: string | null; files: readonly ProtectedFile[] } & Stored)
   /** `user`: the profile of a member. Where a press leads is built from kind, slug and id alone. */
   | {
       t: 'shared';
@@ -931,11 +938,11 @@ export type ProtectedContent =
   | { t: 'own_cleared'; chat: Uuid; place: number }
   | { t: 'own_draft'; chat: Uuid; body: string | null; time: UnixSeconds }
   /** History for a new device, the newest first: a file of `HistoryLine`s, one JSON object a line. */
-  | { t: 'own_history'; request: Uuid; part: number; parts: number }
+  | ({ t: 'own_history'; request: Uuid; part: number; parts: number } & Stored)
   /** Sent again after a break, with the last part that came. */
   | { t: 'own_history_wanted'; request: Uuid; device: Uuid; after: number | null }
   /** Packages of a new device, one for each chat, for the device that takes it in: `count` files. */
-  | { t: 'own_packages'; device: Uuid; count: number }
+  | ({ t: 'own_packages'; device: Uuid; count: number } & Stored)
   /**
    * What the other own devices write the archive to. A public key, not a secret. It counts for the
    * recovery key it names alone, `device`, and a later one takes the place of an earlier one.

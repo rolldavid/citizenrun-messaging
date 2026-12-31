@@ -2239,6 +2239,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (isOfNothing || (chat.binding.kind === 'group' && isUnmarked)) {
             return refuse('malformed');
           }
+          const stored = 'stored' in content ? content.stored.length : 0;
+          if (stored !== seal.files.length) return refuse('malformed');
           const markKey = (chat.markKeys[seal.message] ??= id());
           chat.running += 1;
           chat.onTheirWay.push({ message: seal.message, running: chat.running });

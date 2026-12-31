@@ -1786,8 +1786,14 @@ describe('the core of tests', () => {
       await sealer.piece(Uint8Array.from([4, 5])),
     ];
     const { handle } = await sealer.finish();
-    await ann.send(CHAT, say('a file'), [handle]);
+    // Each handle has the id of its stored file beside it, or nobody could fetch it.
+    await expect(ann.send(CHAT, say('a file'), [handle])).rejects.toMatchObject({
+      code: 'malformed',
+    });
+    const content = { t: 'text', body: 'a file', files: [], stored: [newId()] } as const;
+    await ann.send(CHAT, content, [handle]);
     const item = (await ben.read(CHAT))[0];
+    expect(item).toMatchObject({ content });
     const received = item?.type === 'text' ? item.files[0] : undefined;
     const opener = await ben.core.files.open(received ?? new Uint8Array());
     for (const piece of pieces) {

@@ -533,6 +533,9 @@ fn a_lost_phone_goes_from_a_chat_of_two_before_the_new_one_can_come() {
     assert_eq!(status.binding.roster.len(), 2);
 }
 
+/// The id a server gave a stored file.
+const STORED: Uid = Uid(id_of([0xf1; 16]));
+
 #[test]
 fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
     let (mut ann, mut ben, mut queue) = accepted();
@@ -548,7 +551,7 @@ fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
         content: json!({ "t": "text", "body": null, "files": [{
             "kind": "photo", "file": 0, "thumb": null, "name": null, "contentType": "image/webp",
             "bytes": 9, "width": 1, "height": 1, "durationMs": null
-        }] })
+        }], "stored": [STORED] })
         .to_string(),
         files,
     };
@@ -558,9 +561,11 @@ fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
             .unwrap(),
     );
     ann.keep();
-    let Item::Text { files, .. } = ben.read(&queue).remove(0) else {
+    let Item::Text { files, content, .. } = ben.read(&queue).remove(0) else {
         panic!("no text")
     };
+    let content: serde_json::Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(content["stored"], json!([STORED]));
     // Another handle, for this device, of the same file.
     assert_ne!(files[0].0, handle);
     let (stream, size) = ben.core.file_open(&files[0].0).unwrap();
@@ -574,6 +579,10 @@ fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
     let refused = |ann: &mut Phone, files| ann.core.chat_seal(input(2, files)).err();
     assert_eq!(refused(&mut ann, files), Some(Error::FileDamaged));
     assert_eq!(refused(&mut ann, Vec::new()), Some(Error::Malformed));
+    // Without the ids of the stored files nobody could find them.
+    let mut unnamed = input(2, vec![Raw(handle)]);
+    unnamed.content = unnamed.content.replace(&json!([STORED]).to_string(), "[]");
+    assert_eq!(ann.core.chat_seal(unnamed).err(), Some(Error::Malformed));
 }
 
 /// Every file may have a small picture of its own, so ten files are twenty keys.
@@ -601,7 +610,8 @@ fn ten_files_with_their_small_pictures_and_the_longest_words_arrive() {
         reply_to: None,
         reply_mark: None,
         content: json!({
-            "t": "text", "body": "🏛".repeat(2_000), "files": (0..count).map(note).collect::<Vec<_>>()
+            "t": "text", "body": "🏛".repeat(2_000), "files": (0..count).map(note).collect::<Vec<_>>(),
+            "stored": vec![STORED; 2 * count]
         })
         .to_string(),
         files: handles[..2 * count].to_vec(),
