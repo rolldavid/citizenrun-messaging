@@ -215,6 +215,11 @@ export class Engine {
     input: {
       account: Uuid;
       deviceClass: 'ios' | 'android' | 'web';
+      /**
+       * True only where this very page has just made the account. Else a device begins no list by itself when the
+       * server says that there is none: nobody can check that, and the person decides.
+       */
+      mayBegin: boolean;
       onNews: (news: EngineNews) => void;
     },
   ): Promise<Engine> {
@@ -234,7 +239,7 @@ export class Engine {
     const kept = new Kept(core, store, host.now);
     kept.onBroken = () => live.renew();
     await kept.begin();
-    const engine = new Engine(host, core, kept, input.onNews);
+    const engine = new Engine(host, core, kept, input);
     const rests = (await kept.list('notes', RESTS)).map(({ value }) => value as Rest);
     engine.rests.begin(
       rests.filter(({ what, chat }) => what !== 'waiting' || kept.chats.has(chat)),
@@ -261,7 +266,7 @@ export class Engine {
     host: EngineHost,
     core: ProtectedCore,
     kept: Kept,
-    onNews: (news: EngineNews) => void,
+    { onNews, mayBegin }: { onNews: (news: EngineNews) => void; mayBegin: boolean },
   ) {
     const { now } = host;
     const post = host.openPost(() => core.device);
@@ -291,7 +296,7 @@ export class Engine {
       ownNote: (move, text) => this.#ownWord(move, text),
     });
     this.#devices = new DeviceSetup({
-      ...{ core, kept, store: host.store, post, now },
+      ...{ core, kept, store: host.store, post, now, mayBegin },
       newId: host.newId,
     });
     this.rests = new Rests(
@@ -320,6 +325,7 @@ export class Engine {
     DeviceSetup,
     | 'state'
     | 'hasOthers'
+    | 'hasNoList'
     | 'hasReader'
     | 'hasPasskey'
     | 'hasCodeFailed'
@@ -332,11 +338,11 @@ export class Engine {
   > & { changesFrom: UnixSeconds | null } {
     const { state, hasOthers, hasReader, hasPasskey, hasCodeFailed } = this.#devices;
     const { listEntries, isClockWrong, isListForged, listChangedAt } = this.#devices;
-    const { freshFrom, wantsSignIn } = this.#devices;
+    const { freshFrom, wantsSignIn, hasNoList } = this.#devices;
     const link = { state, hasOthers, hasReader, hasPasskey, hasCodeFailed };
     const list = { listEntries, isClockWrong, isListForged, listChangedAt };
     const changesFrom = (this.#changesFrom ?? 0) > this.now() ? this.#changesFrom : null;
-    return { ...link, ...list, freshFrom, wantsSignIn, changesFrom };
+    return { ...link, ...list, hasNoList, freshFrom, wantsSignIn, changesFrom };
   }
   now(): UnixSeconds {
     return this.#host.now();

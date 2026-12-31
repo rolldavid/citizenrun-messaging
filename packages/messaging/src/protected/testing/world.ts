@@ -183,6 +183,8 @@ export class Device {
   coreBreaks = (): boolean => false;
   /** How often each function of the core was called, by its last name. */
   readonly calls = new Map<string, number>();
+  /** This page has just made the account. */
+  mayBegin = true;
   /** Another core than the others have: an older application, until it is opened with the newer one. */
   openCore: OpenCore | null = null;
   /** How often a core was opened. */
@@ -311,7 +313,10 @@ export class Device {
         onUnforeseen: (error) => world.unforeseen.push(error),
         deviceName: this.name,
       },
-      { account, deviceClass: 'ios', onNews: (news) => this.news.push(news) },
+      {
+        ...{ account, deviceClass: 'ios', mayBegin: this.mayBegin },
+        onNews: (news) => this.news.push(news),
+      },
     );
     this.#engine = engine;
     return engine;

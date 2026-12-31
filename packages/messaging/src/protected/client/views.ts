@@ -34,6 +34,11 @@ export type ThisDevice = {
   /** The account has devices, and this one is none of them: it can be added. */
   hasOthers: boolean;
   /**
+   * The server says that this account has no devices yet, and nobody can check that. With `startFresh` this one
+   * begins the list. Whoever has used private chats before has a passkey or another device, and not that.
+   */
+  hasNoList: boolean;
+  /**
    * One of the account's devices is a phone, which can read the code of this one. The server says so and
    * nobody has checked it: it only decides which page is shown. Nothing is sent, opened or trusted
    * because of it.

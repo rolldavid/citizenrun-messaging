@@ -69,6 +69,9 @@ export class DeviceSetup {
   state: DeviceState = 'new';
   /** The account has devices, and this one is none of them. */
   hasOthers = false;
+  /** By the server's word there is no list, and nobody has said here that one may be begun. */
+  hasNoList = false;
+  #mayBegin: boolean;
   /** By the server's word alone, and for the choice of a page alone. */
   hasReader = false;
   hasPasskey: boolean | null = null;
@@ -108,7 +111,10 @@ export class DeviceSetup {
     post: Post;
     now: () => UnixSeconds;
     newId: () => Uuid;
+    /** Whether this device begins a list by itself where the server says that there is none. */
+    mayBegin: boolean;
   }) {
+    this.#mayBegin = input.mayBegin;
     this.#core = input.core;
     this.#kept = input.kept;
     this.#store = input.store;
@@ -144,6 +150,7 @@ export class DeviceSetup {
     const fresh = (await this.#kept.get('notes', 'fresh')) as Uint8Array | null;
     this.#freshWait = (await this.#kept.get('notes', FRESH_WAIT)) as FreshWait | null;
     const isFresh = fresh !== null;
+    this.hasNoList = false;
     // It was in use when it began anew, and the answer was lost.
     const hasBegunAnew = isFresh && entries[0] !== undefined && isSame(entries[0], fresh);
     if (begun.state === 'linking' && !isFresh) {
@@ -156,7 +163,7 @@ export class DeviceSetup {
       this.state = 'waiting';
     } else if (begun.state === 'new' || begun.state === 'linking' || hasBegunAnew) {
       const isFirst = await this.#first(entries);
-      this.hasOthers = !isFirst;
+      this.hasOthers = entries.length > 0 && !isFirst;
       if (!isFirst) return false;
       this.state = 'active';
     } else if (!LISTED.includes(begun.state) && begun.state !== 'replaced') {
@@ -368,6 +375,10 @@ export class DeviceSetup {
     // The keys of a device that was taken off cannot come back: they are erased first.
     if (OUT.includes(this.state)) throw new ProtectedError('device_not_active');
     if ((await this.ready()) && !this.isListForged) return;
+    if (this.hasNoList) {
+      this.#mayBegin = true;
+      if (await this.ready()) return;
+    }
     if (!this.isListForged && this.state !== 'new' && this.state !== 'linking') {
       throw new ProtectedError('device_not_active');
     }
@@ -462,6 +473,10 @@ export class DeviceSetup {
       if (entry === null) return false;
     }
     if (entry === null) {
+      if (!this.#mayBegin) {
+        this.hasNoList = true;
+        return false;
+      }
       entry = await this.#kept.move(async (move) => {
         const signed = move.took(await this.#core.lists.first(this.#now()));
         move.put('notes', 'entry', '', 0, signed.entry);
