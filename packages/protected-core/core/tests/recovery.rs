@@ -18,7 +18,7 @@ use protected_core::wire::id_of;
 use world::*;
 
 #[test]
-fn is_ready_only_after_the_passkey_opened_it() {
+fn is_ready_only_after_the_passkey_opened_it_and_a_front_is_there() {
     let mut world = World::new();
     let ann = &mut world.devices[0];
     assert_eq!(state(ann, NOW), RecoveryState::OnlyThisDevice);
@@ -61,12 +61,21 @@ fn is_ready_only_after_the_passkey_opened_it() {
     }
     assert_eq!(state(ann, NOW), RecoveryState::Unfinished);
     assert_eq!(ann.recovery_check(&held, &sealed, &copy, NOW), Ok(true));
+    // It opens, and there is nothing in it yet: whoever came back now would find no chats.
+    assert_eq!(state(ann, NOW), RecoveryState::Stale);
+    assert!(ann.recovery_seen(None).unwrap().is_none());
+    let front = ann.recovery_front("first", NOW).unwrap();
+    world.again(0);
+    let ann = &mut world.devices[0];
+    assert_eq!(state(ann, NOW), RecoveryState::Stale);
+    ann.recovery_taken(front.revision).unwrap();
     assert_eq!(state(ann, NOW), RecoveryState::Ready);
     assert_eq!(state(ann, NOW + 15 * DAY), RecoveryState::Stale);
 
     // With the last passkey the copy ends.
     let needed = ann.recovery_remove(&device.0, None, NOW).err();
     assert_eq!(needed, Some(Error::PasskeyNeeded));
+    let held = hold(ann, 9);
     let touch = Touch {
         held: Uid(held),
         passkey: Raw(sealed.clone()),
@@ -147,7 +156,7 @@ fn a_passkey_that_was_asked_before_makes_a_recovery_key_all_the_same() {
     let mut check = |sealed: &Raw| ann.recovery_check(&held, &sealed.0, copy, NOW + 1);
     assert_eq!(check(&lost.passkey.sealed), Ok(false));
     assert_eq!(check(&setup.passkey.sealed), Ok(true));
-    assert_eq!(state(ann, NOW + 1), RecoveryState::Ready);
+    assert_eq!(state(ann, NOW + 1), RecoveryState::Stale);
 }
 
 #[test]
@@ -607,10 +616,11 @@ fn the_key_changes_with_everybody_who_goes() {
     let held = hold(core, 4);
     assert_eq!(core.recovery_create(&held, None, NOW).err(), unavailable);
     world.open(two).unwrap();
-    assert_eq!(state(&world.devices[two], NOW), RecoveryState::Ready);
+    assert_eq!(state(&world.devices[two], NOW), RecoveryState::Stale);
     world.seen(two).unwrap();
     world.piece(two, 1, "[]");
     world.front(two, "");
+    assert_eq!(state(&world.devices[two], NOW), RecoveryState::Ready);
 
     // New keys of a device: the old ones went.
     let made = world.devices[two].list_replace(NOW).unwrap();

@@ -83,7 +83,7 @@ type Copy = {
   /** What to go back to while the server has not shown the key made here. Null: it has. */
   before: { copy: Copy | null } | null;
   shelf: Shelf;
-  /** The time of the front that the server has, and 0 when nobody can read that one. */
+  /** The time of the front that the server has, and 0 while there is none or nobody can read that one. */
   writtenAt: number;
 };
 type Stored = {
@@ -141,7 +141,7 @@ const newShelf = (): Shelf => ({
   written: null,
 });
 const versionOf = (key: Key): number => key.seeds.at(-1)?.version ?? 0;
-const newCopy = (key: Key, now: number): Copy => ({
+const newCopy = (key: Key): Copy => ({
   key,
   isTaken: false,
   newest: versionOf(key),
@@ -149,7 +149,7 @@ const newCopy = (key: Key, now: number): Copy => ({
   next: null,
   before: null,
   shelf: newShelf(),
-  writtenAt: now,
+  writtenAt: 0,
 });
 const isRemoval = ({ action }: Entry): boolean =>
   ['remove', 'replace', 'swap', 'recovery_replace', 'recovery_remove'].includes(action);
@@ -718,7 +718,7 @@ export function fakeRecovery(host: RecoveryHost) {
     const shelf = newShelf();
     const newest = given.copies[0]?.version ?? 0;
     if (given.copies.length === 0) {
-      const none = { key: null, newest, isSplit: false, shelf, front: null, writtenAt: null };
+      const none = { key: null, newest, isSplit: false, shelf, front: null, writtenAt: 0 };
       return given.fronts.length === 0 ? none : refuse('malformed');
     }
     const sealedKeys = given.copies.flatMap(
@@ -783,14 +783,14 @@ export function fakeRecovery(host: RecoveryHost) {
     key.front = shelf.front;
     const front =
       now === undefined && !isBehind ? null : frontOf(shelf, data?.text ?? null, doubts);
-    const time = now?.text === null ? 0 : now?.time;
-    return { key, newest, isSplit, shelf, front, writtenAt: time ?? null };
+    const writtenAt = now === undefined || now.text === null ? 0 : now.time;
+    return { key, newest, isSplit, shelf, front, writtenAt };
   };
   /**
    * False: it contradicts what is sure. It is taken in all the same, so that the next one lacks nothing, and
    * this device makes that one.
    */
-  const takeKey = (key: Key, now: number): boolean => {
+  const takeKey = (key: Key): boolean => {
     if (kept.left.includes(key.copy)) return refuse('archive_older');
     const entries = list();
     const left = leftAt(entries);
@@ -826,7 +826,7 @@ export function fakeRecovery(host: RecoveryHost) {
       return !next.isFalse;
     }
     if (copy?.isTaken === true && isPast) return refuse('archive_older');
-    putCopy({ ...newCopy(key, now), isTaken: true, isSplit: isOfLater });
+    putCopy({ ...newCopy(key), isTaken: true, isSplit: isOfLater });
     return true;
   };
   /** The recovery key that a touch signs with. */
@@ -887,14 +887,14 @@ export function fakeRecovery(host: RecoveryHost) {
       call(() => {
         held = held.filter(({ id }) => id !== of);
       }),
-    begin: (now) =>
+    begin: () =>
       call(() => {
         host.mustBeActive();
         host.mustBeOneList();
         if (!host.isOnOwnList()) return refuse('device_not_active');
         const entries = list();
         const key = newKey(entries.at(-1)?.number ?? 0);
-        putCopy(newCopy(key, now));
+        putCopy(newCopy(key));
         const to = devicesOf(entries).map(({ device }) => device);
         const copy = { version: 1, from: 0, keys: sealFor(entries, key, to) };
         return { writes: [written()], copy };
@@ -914,7 +914,7 @@ export function fakeRecovery(host: RecoveryHost) {
           ...host.sign('recovery_add', device, 'recovery', now),
           touchedBy,
         });
-        if (kept.copy === null) putCopy(newCopy(newKey(list().at(-1)?.number ?? 0), now));
+        if (kept.copy === null) putCopy(newCopy(newKey(list().at(-1)?.number ?? 0)));
         kept.unchecked.push(device);
         const { copy } = withCopy(made);
         const { identity } = made.view;
@@ -939,7 +939,7 @@ export function fakeRecovery(host: RecoveryHost) {
           ({ device } = sealed);
           const key = keyIn(readKey(list(), device, account, given.copy));
           if (!isOn(list(), sealed)) return { writes: [], opens: false };
-          opens = takeKey(key, now);
+          opens = takeKey(key);
         } catch {
           return { writes: [], opens: false };
         }
@@ -955,7 +955,7 @@ export function fakeRecovery(host: RecoveryHost) {
           host.signed({ ...host.sign('recovery_remove', device, 'recovery', now), touchedBy }),
         );
       }),
-    open: (sealed, now) =>
+    open: (sealed) =>
       call(() =>
         whole(() => {
           host.mustBeActive();
@@ -976,13 +976,13 @@ export function fakeRecovery(host: RecoveryHost) {
               (version === newest.version && read.keyHash !== fakeHash(newest.seed)));
           if (isInstead) undoKey();
           const key = readable(() => keyIn(read));
-          if (key !== null) return { opens: takeKey(key, now), writes: [written()] };
+          if (key !== null) return { opens: takeKey(key), writes: [written()] };
           const { copy } = kept;
           if (copy !== null) {
             close(copy, copy.key.copy === read.key.copy ? version : copy.newest);
           } else if (!kept.left.includes(read.key.copy)) {
             // Whoever has none at all knows now which copy it is, and makes the next key of it.
-            putCopy({ ...newCopy(unknownKey(read.key.copy), now), newest: version, isTaken: true });
+            putCopy({ ...newCopy(unknownKey(read.key.copy)), newest: version, isTaken: true });
           }
           return isClosed();
         }),
@@ -1002,7 +1002,7 @@ export function fakeRecovery(host: RecoveryHost) {
           // Nothing opens the copy here, and its front says which one it is.
           if (kept.copy === null && id !== null && bytes !== null && !kept.left.includes(id)) {
             openPiece(entries, unknownKey(id), 0, bytes);
-            putCopy({ ...newCopy(unknownKey(id), 0), isTaken: true });
+            putCopy({ ...newCopy(unknownKey(id)), isTaken: true });
           }
           const copy = kept.copy ?? refuse('copy_key_unavailable');
           const piece = bytes === null ? null : openPiece(entries, copy.key, 0, bytes);
@@ -1135,8 +1135,8 @@ export function fakeRecovery(host: RecoveryHost) {
           entry = pending ?? undefined;
         }
         host.waitsOn(entries);
-        const made = key && newCopy(key, writtenAt ?? now);
-        putCopy(made && { ...made, newest, next, isSplit, isTaken: true, shelf });
+        const found = { newest, next, isSplit, isTaken: true, shelf, writtenAt };
+        putCopy(key && { ...newCopy(key), ...found });
         kept.isRestoring = true;
         entry ??= {
           ...host.sign(gone === null ? 'add' : 'recovery_replace', device, host.deviceClass, now),

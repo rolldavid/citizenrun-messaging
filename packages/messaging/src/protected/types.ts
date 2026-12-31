@@ -254,7 +254,11 @@ export type RecoveryState =
   | 'unfinished'
   /** The front that the server has would open. One that it did not take counts for nothing. */
   | 'ready'
-  /** That front is older than `renewAfterSeconds`, or nobody can read it: write one. */
+  /**
+   * That front is older than `renewAfterSeconds`, or nobody can read it, or there is none yet (`copy.front` is
+   * 0 or null). Look at the one the server has (`seen`), and write one when it still says so. No passkey is
+   * needed for it.
+   */
   | 'stale'
   /** This device has no key of the copy, or an old one: `open` with the one the server has for it. */
   | 'unavailable_here';

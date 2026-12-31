@@ -170,7 +170,7 @@ class World {
 const stateOf = async (phone: Phone, at = now) => phone.core.recovery.state(at);
 
 describe('the copy of the chats', () => {
-  it('is ready once the passkey opened it, and over with the last passkey', async () => {
+  it('is ready once the passkey opened it and a front is there, and over with the last passkey', async () => {
     const { world, phone } = await World.begin();
     expect(await stateOf(phone)).toEqual({ state: 'only_this_device', passkeys: [], copy: null });
     const setup = phone.keep(await addPasskey(phone.core, 1, now));
@@ -183,7 +183,13 @@ describe('the copy of the chats', () => {
     expect(await stateOf(phone)).toEqual({ state: 'unfinished', passkeys, copy });
     expect((await checkPasskey(phone.core, 2, setup, now)).opens).toBe(false);
     expect(phone.keep(await checkPasskey(phone.core, 1, setup, now)).opens).toBe(true);
-    expect((await stateOf(phone)).state).toBe('ready');
+    // It opens, and there is nothing in it yet. Nobody is asked for the passkey again.
+    const opened = passkeys.map((passkey) => ({ ...passkey, isChecked: true }));
+    expect(await stateOf(phone)).toEqual({ state: 'stale', passkeys: opened, copy });
+    const front = await phone.does((core) => core.recovery.front('first', now));
+    expect(await stateOf(phone)).toMatchObject({ state: 'stale', copy: { front: 0 } });
+    await phone.does((core) => core.recovery.taken(front.revision));
+    expect(await stateOf(phone)).toMatchObject({ state: 'ready', copy: { front: 1 } });
     expect((await stateOf(phone, now + 15 * DAY)).state).toBe('stale');
     const needed = refused('passkey_needed');
     await expect(phone.core.recovery.remove(device, now)).rejects.toMatchObject(needed);
@@ -509,7 +515,7 @@ describe('the copy of the chats', () => {
     expect(world.version).toBe(2);
     expect(world.phones).toHaveLength(5);
     expect(world.phones).not.toContain(phone);
-    expect((await stateOf(back)).state).toBe('ready');
+    expect((await stateOf(back)).state).toBe('stale');
   });
 });
 

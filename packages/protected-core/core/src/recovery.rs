@@ -88,7 +88,7 @@ pub struct Copy {
     #[serde(default)]
     before: Before,
     shelf: Shelf,
-    /// The time of the front that the server has, and 0 when nobody can read that one.
+    /// The time of the front that the server has, and 0 while there is none or nobody can read that one.
     written_at: u64,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -101,7 +101,7 @@ enum Before {
     Was(Box<Copy>),
 }
 impl Copy {
-    fn new(key: CopyKey, now: u64) -> Self {
+    fn new(key: CopyKey) -> Self {
         Self {
             newest: key.version(),
             key,
@@ -110,7 +110,7 @@ impl Copy {
             next: None,
             before: Before::Over,
             shelf: Shelf::default(),
-            written_at: now,
+            written_at: 0,
         }
     }
 }
@@ -283,8 +283,7 @@ struct Found {
     is_split: bool,
     shelf: Shelf,
     front: Option<FrontView>,
-    /// None: the server has no front.
-    written_at: Option<u64>,
+    written_at: u64,
 }
 /// What counts of the time of a front: nothing when nobody can read it, for a copy is ready when the server has
 /// one that would open.
@@ -653,7 +652,7 @@ impl Core {
         let sealed = seal_key(&self.crypto, &account, &device, &expects, &keys, passkey)?;
         if self.recovery.copy.is_none() {
             let key = CopyKey::new(&self.crypto, self.own()?.number())?;
-            self.put_copy(Some(Copy::new(key, now)));
+            self.put_copy(Some(Copy::new(key)));
         }
         let copy = self.keys_for(&signed.entry)?;
         self.recovery.unchecked.push(Uid(device));
@@ -686,7 +685,7 @@ impl Core {
             return Ok(false);
         };
         // Whoever has none, or an older one, has it now.
-        let opens = self.take_key(key, now) == Ok(true);
+        let opens = self.take_key(key) == Ok(true);
         if opens {
             self.recovery.unchecked.retain(|one| one.0 != device);
         }
@@ -847,7 +846,7 @@ impl Core {
     }
 
     /// Begins a copy that nobody but the devices opens, or a new one after the last.
-    pub fn recovery_begin(&mut self, now: u64) -> Result<CopyKeys> {
+    pub fn recovery_begin(&mut self, _now: u64) -> Result<CopyKeys> {
         self.must_be_active()?;
         self.must_be_one_list()?;
         if !self.is_on_own_list() {
@@ -858,7 +857,7 @@ impl Core {
         let to: Vec<Id> = own.devices.iter().map(|d| d.device).collect();
         let keys = self.seal_for(&own, &key, &to)?;
         let version = key.version();
-        self.put_copy(Some(Copy::new(key, now)));
+        self.put_copy(Some(Copy::new(key)));
         self.save_recovery()?;
         Ok(CopyKeys {
             version,
@@ -903,7 +902,7 @@ impl Core {
             (None, _) => None,
         };
         if let Some(key) = unknown {
-            let mut copy = Copy::new(key, 0);
+            let mut copy = Copy::new(key);
             copy.is_taken = true;
             self.put_copy(Some(copy));
         }
@@ -964,13 +963,13 @@ impl Core {
 
     /// The key as the server has it for this device. `copy_key_unavailable`: nothing is written before this
     /// device made the next one. This refusal alone changes what is stored, and `call` answers it as `opens`.
-    pub fn recovery_open(&mut self, sealed: &[u8], now: u64) -> Result<()> {
-        let opens = self.whole(|core| core.open_key(sealed, now))?;
+    pub fn recovery_open(&mut self, sealed: &[u8], _now: u64) -> Result<()> {
+        let opens = self.whole(|core| core.open_key(sealed))?;
         opens.then_some(()).ok_or(Error::CopyKeyUnavailable)
     }
     /// Whatever comes out of it is written down: after a new start nothing is written with a key that the
     /// server has no more.
-    fn open_key(&mut self, sealed: &[u8], now: u64) -> Result<bool> {
+    fn open_key(&mut self, sealed: &[u8]) -> Result<bool> {
         self.must_be_active()?;
         if !self.is_on_own_list() {
             return Err(Error::DeviceNotActive);
@@ -998,7 +997,7 @@ impl Core {
                 // Whoever has none at all knows now which copy it is, and makes the next key of it.
                 None if has_left => {}
                 None => {
-                    let mut copy = Copy::new(CopyKey::unknown(sealed.copy()), now);
+                    let mut copy = Copy::new(CopyKey::unknown(sealed.copy()));
                     (copy.newest, copy.is_taken) = (sealed.version(), true);
                     self.put_copy(Some(copy));
                 }
@@ -1006,14 +1005,14 @@ impl Core {
             self.save_recovery()?;
             return Ok(false);
         };
-        let opens = self.take_key(key, now)?;
+        let opens = self.take_key(key)?;
         self.save_recovery()?;
         Ok(opens)
     }
 
     /// False: it contradicts what is sure. It is taken in all the same, so that the next one lacks nothing, and
     /// this device makes that one.
-    fn take_key(&mut self, key: CopyKey, now: u64) -> Result<bool> {
+    fn take_key(&mut self, key: CopyKey) -> Result<bool> {
         if self.has_left(&key.copy.0) {
             return Err(Error::ArchiveOlder);
         }
@@ -1060,7 +1059,7 @@ impl Core {
             }
             Some(copy) if copy.is_taken && is_past => return Err(Error::ArchiveOlder),
             _ => {
-                let mut copy = Copy::new(key, now);
+                let mut copy = Copy::new(key);
                 (copy.is_taken, copy.is_split) = (true, is_of_later);
                 self.put_copy(Some(copy));
             }
@@ -1293,7 +1292,8 @@ impl Core {
             is_split: found.is_split,
             is_taken: true,
             shelf: found.shelf,
-            ..Copy::new(key, found.written_at.unwrap_or(now))
+            written_at: found.written_at,
+            ..Copy::new(key)
         });
         self.put_copy(copy);
         self.recovery.is_restoring = true;
@@ -1427,7 +1427,7 @@ impl Core {
             || hints.iter().any(is_missing);
         let is_unconfirmed = gone.is_some() && !is_behind;
         let newest_front = now.as_ref();
-        let written_at = newest_front.map(|piece| opened_at(piece.time, &piece.front()));
+        let written_at = newest_front.map_or(0, |piece| opened_at(piece.time, &piece.front()));
         key.front = shelf.front;
         let front = (shelf.front.is_some() || is_behind).then(|| FrontView {
             is_behind,
