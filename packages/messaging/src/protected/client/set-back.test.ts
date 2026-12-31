@@ -579,13 +579,15 @@ describe('a server that has only the older part of a chat', () => {
   it('has less of it, and what is written then stands and goes on in the order it was written in', async () => {
     const { ann, ben, chat } = await pair();
     const { chats } = world.office;
-    const before = structuredClone(chats.get(chat));
-    if (before === undefined) throw new Error('The server has no such chat.');
-    for (const one of ['1', '2', '3', '4', '5']) await ben.write(chat, `before ${one}`);
-    await world.pass(60);
+    const length = chats.get(chat)?.envelopes.length;
+    for (let one = 0; one < 9; one += 1) await ben.write(chat, `before ${String(one)}`);
+    // None of these goes again: they are of another day.
+    await hours(24, ann, ben);
     ben.kill();
     world.office.hasFrames = false;
-    chats.set(chat, before);
+    const now = chats.get(chat);
+    if (now === undefined) throw new Error('The server has no such chat.');
+    chats.set(chat, { ...now, envelopes: now.envelopes.slice(0, length) });
     await Promise.all([ann.write(chat, 'first'), ann.write(chat, 'second')]);
     await ann.write(chat, 'third');
     const written = ['first', 'second', 'third'];
@@ -596,6 +598,21 @@ describe('a server that has only the older part of a chat', () => {
     await ben.restart();
     await hours(12, ann, ben);
     expect(those(await ann.reads(chat))).toEqual(written);
+    // Each of them has come to him, or says that it may not have been read.
+    await ann.write(chat, 'an hour later');
+    await hours(12, ann, ben);
+    const his = those(await ben.reads(chat));
+    const thread = await chatsOf(ann.engine).thread({
+      chat: ann.shown(chat),
+      before: null,
+      limit: 50,
+    });
+    const silent = (thread?.lines ?? []).flatMap((line) => {
+      const body = line.type === 'text' && line.content?.t === 'text' ? line.content.body : null;
+      const isSilent = line.type === 'text' && !line.mayBeUnread && !his.includes(body ?? '');
+      return isSilent && written.includes(body ?? '') ? [body] : [];
+    });
+    expect(silent).toEqual([]);
   });
   // As many places as before, and Ben is a change of keys ahead of the server and of Ann.
   const both = 'has less of it, and the other one wrote since: both read each other again';

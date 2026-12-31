@@ -875,13 +875,15 @@ export class Engine {
       const time = this.#host.now();
       const { status } = move.took(await this.#core.chats.skip(chat, now.status.place, true, time));
       // They stand between that end and what comes behind it, in the order they had.
-      const behind = (await move.lines(chat, { after: end, before: UNPLACED })).filter(
-        ({ line }) => line.place !== null,
+      // So do those of which no place is known.
+      const behind = (await move.lines(chat, { after: end, before: UNPLACED })).sort(
+        (one, two) => one.order - two.order,
       );
       const movedTo = (at: number): number => end + (at + 1) / (2 * (behind.length + 1));
       for (const [at, { key, line }] of behind.entries()) {
         const order = movedTo(at);
-        move.put('texts', key, chat, order, { ...line, place: order });
+        const moved = line.place === null ? line : { ...line, place: order };
+        move.put('texts', key, chat, order, moved);
       }
       const upTo = (at: number): number => Math.min(at, end);
       // What the other one had answered goes with the lines it counts. Of what comes there now it says nothing.
