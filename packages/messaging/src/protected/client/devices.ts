@@ -1,10 +1,19 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
-import type { DeviceState, LogProof, ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
+import type {
+  CopyKeys,
+  DeviceState,
+  HeldPasskey,
+  LogProof,
+  ProtectedCore,
+  UnixSeconds,
+  Uuid,
+} from '../types.ts';
+import { everythingFor } from './archive.ts';
 import type { Kept, Move } from './kept.ts';
 import { checkable } from './log-keys.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError, isWaitAfterReturn } from './post.ts';
-import type { Post } from './post.ts';
+import type { Post, StoredCopy } from './post.ts';
 import { newChat } from './rows.ts';
 import type { ChatRow } from './rows.ts';
 import type { DeviceStore } from './store.ts';
@@ -12,6 +21,11 @@ import type { DeviceStore } from './store.ts';
 const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
   one.length === two.length && one.every((byte, at) => byte === two[at]);
 
+/** So long after a return the server lets nobody else change the list. */
+const PROTECTED_AFTER_RETURN = 3_600;
+/** By the days the server names. One that was never seen comes first. */
+const longestAway = (seen: readonly { device: Uuid; on: string | null }[]): Uuid | null =>
+  seen.toSorted((one, two) => (one.on ?? '').localeCompare(two.on ?? ''))[0]?.device ?? null;
 const isFromAhead = (error: unknown): boolean =>
   (error instanceof ProtectedError && error.code === 'list_ahead') ||
   (error instanceof PostError && error.reason === 'list_ahead');
@@ -49,6 +63,24 @@ async function outOf(kept: Kept, move: Move, row: ChatRow): Promise<void> {
 
 /** `from`: when it is asked for again by itself. Null: the person signs in once more first. */
 type FreshWait = { from: UnixSeconds | null };
+/** The entry with which a passkey brings this device back, until the server has answered. */
+type ComingBack = {
+  entry: Uint8Array;
+  copy: CopyKeys | null;
+  /** The number of the entry before it. */
+  expected: number;
+  gone: Uuid | null;
+};
+const COMING_BACK = 'coming-back';
+/** This device came back with a passkey, and the person has not said "Done" since. */
+export type Returned = {
+  at: UnixSeconds;
+  /** Until then only this device changes the list. */
+  until: UnixSeconds;
+  /** Whose place it took. */
+  gone: Uuid | null;
+};
+const RETURNED = 'returned';
 const FRESH_WAIT = 'fresh-wait';
 
 const LISTED: readonly DeviceState[] = ['active', 'waiting'];
@@ -94,6 +126,11 @@ export class DeviceSetup {
   get wantsSignIn(): boolean {
     return this.#freshWait?.from === null;
   }
+  returned: Returned | null = null;
+  /** The passkey has to be touched once more: another device changed the list before the answer came. */
+  wantsTouch = false;
+  /** In the transaction with which this device is on the list again. */
+  readonly #cameBack: (move: Move) => void;
   get isClockWrong(): boolean {
     return this.#kept.isClockWrong;
   }
@@ -111,10 +148,12 @@ export class DeviceSetup {
     post: Post;
     now: () => UnixSeconds;
     newId: () => Uuid;
+    cameBack: (move: Move) => void;
     /** Whether this device begins a list by itself where the server says that there is none. */
     mayBegin: boolean;
   }) {
     this.#mayBegin = input.mayBegin;
+    this.#cameBack = input.cameBack;
     this.#core = input.core;
     this.#kept = input.kept;
     this.#store = input.store;
@@ -151,6 +190,13 @@ export class DeviceSetup {
     this.#freshWait = (await this.#kept.get('notes', FRESH_WAIT)) as FreshWait | null;
     const isFresh = fresh !== null;
     this.hasNoList = false;
+    this.returned = (await this.#kept.get('notes', RETURNED)) as Returned | null;
+    const coming = (await this.#kept.get('notes', COMING_BACK)) as ComingBack | null;
+    if (coming !== null) {
+      this.hasOthers = true;
+      if (!(await this.#isBack(coming, entries))) return false;
+      begun.state = 'active';
+    }
     // It was in use when it began anew, and the answer was lost.
     const hasBegunAnew = isFresh && entries[0] !== undefined && isSame(entries[0], fresh);
     if (begun.state === 'linking' && !isFresh) {
@@ -367,6 +413,133 @@ export class DeviceSetup {
   }
 
   /**
+   * Comes back with a passkey that was touched just now. `gone`: whose place this device takes; without it, and
+   * with a full list, the one that was away the longest by what the server says. Everything the passkey opens
+   * is asked for first: a key or a front that somebody made for nobody must hide nothing.
+   */
+  async comeBack(held: HeldPasskey, gone: Uuid | null): Promise<void> {
+    if (OUT.includes(this.state)) throw new ProtectedError('device_not_active');
+    if (await this.ready()) return;
+    await this.#noFresh();
+    const { signingKeys, copies } = await everythingFor(this.#post);
+    const now = copies.find(({ isAside }) => !isAside) ?? null;
+    let takes = gone;
+    for (let tries = 0; tries < CLIENT_PACE.triesInARow; tries += 1) {
+      const { entries, lastSeen } = await this.#post.ownDevices();
+      let coming: ComingBack;
+      try {
+        coming = await this.#signBack(held, { signingKeys, now, entries, gone: takes });
+      } catch (error) {
+        const isFull = error instanceof ProtectedError && error.code === 'too_many_devices';
+        const away = takes === null && isFull ? longestAway(lastSeen) : null;
+        if (away === null) throw error;
+        takes = away;
+        continue;
+      }
+      try {
+        await this.#post.entry(coming.entry, coming.expected, { copy: coming.copy });
+      } catch (error) {
+        // Another device was faster, or the answer was lost: what the list says now decides.
+        const isOpen =
+          error instanceof PostError && ['read_first', 'no_answer'].includes(error.code);
+        if (!isOpen) throw error;
+        const { entries: there } = await this.#post.ownDevices();
+        if (!there.some((one) => isSame(one, coming.entry))) continue;
+      }
+      await this.#isIn(coming);
+      return;
+    }
+    throw new PostError('later');
+  }
+  /** Signed with the one of the passkey's keys that is on the list, and stored before it leaves. */
+  async #signBack(
+    held: HeldPasskey,
+    given: {
+      signingKeys: readonly { sealed: Uint8Array }[];
+      now: StoredCopy | null;
+      entries: readonly Uint8Array[];
+      gone: Uuid | null;
+    },
+  ): Promise<ComingBack> {
+    const { signingKeys, now, entries, gone } = given;
+    let first: unknown = new ProtectedError('passkey_needed');
+    for (const [at, { sealed: passkey }] of signingKeys.entries()) {
+      try {
+        return await this.#kept.move(async (move) => {
+          const before = (await move.get('notes', COMING_BACK)) as ComingBack | null;
+          // The person chose another device to go: the server has not taken the first entry.
+          if (before !== null && before.gone !== gone) await this.#giveUp(move, before.entry);
+          const { entry, copy } = move.took(
+            await this.#core.recovery.restore(
+              held,
+              {
+                ...{ entries, passkey, gone },
+                copies: now?.keys.map(({ version, sealed }) => ({ version, sealed })) ?? [],
+                fronts: now?.fronts.map(({ bytes }) => bytes) ?? [],
+              },
+              this.#now(),
+            ),
+          );
+          const coming = { entry, copy, expected: entries.length, gone };
+          move.put('notes', COMING_BACK, '', 0, coming);
+          return coming;
+        });
+      } catch (error) {
+        // One that was made for another list of this account opens nothing here.
+        const isOther = error instanceof ProtectedError && error.code === 'archive_damaged';
+        if (!isOther) throw error;
+        if (at === 0) first = error;
+      }
+    }
+    throw first;
+  }
+  /** The application was closed before the answer came. The touch is over: the same entry goes, or none. */
+  async #isBack(coming: ComingBack, entries: readonly Uint8Array[]): Promise<boolean> {
+    if (!entries.some((one) => isSame(one, coming.entry))) {
+      if (entries.length !== coming.expected) {
+        this.state = 'new';
+        this.wantsTouch = true;
+        return false;
+      }
+      await this.#post.entry(coming.entry, coming.expected, { copy: coming.copy });
+    }
+    await this.#isIn(coming);
+    return true;
+  }
+  async #isIn({ entry, gone }: ComingBack): Promise<void> {
+    const at = this.#now();
+    const returned = { at, until: at + PROTECTED_AFTER_RETURN, gone };
+    await this.#kept.move(async (move) => {
+      move.took(await this.#core.lists.accepted(entry));
+      await this.#beginsAnew(move);
+      this.#cameBack(move);
+      move.put('notes', RETURNED, '', 0, returned);
+      move.put('notes', COMING_BACK, '', 0, null);
+    });
+    this.returned = returned;
+    this.wantsTouch = false;
+    this.codeUntil = null;
+    this.state = 'active';
+    this.#isReady = false;
+  }
+  /** "Done", after the person has looked at the devices and the passkeys on the list. */
+  async settleReturn(): Promise<void> {
+    await this.#kept.move((move) => {
+      move.put('notes', RETURNED, '', 0, null);
+      return Promise.resolve();
+    });
+    this.returned = null;
+  }
+  /** Under new keys a device is in none of its chats any more, and begins the group of the own devices anew. */
+  async #beginsAnew(move: Move): Promise<void> {
+    for (const row of this.#kept.chats.values()) await outOf(this.#kept, move, row);
+    const { account } = this.#core.device;
+    move.putChat({ ...newChat(this.#newId(), 'own'), isNew: true, people: [account] });
+    for (const name of ['entry', 'fresh', FRESH_WAIT, 'code']) move.put('notes', name, '', 0, null);
+    this.#freshWait = null;
+  }
+
+  /**
    * "Start fresh": a new identity for an account whose devices are all lost, with this one as its first.
    * One that is in use begins anew when its list exists in two versions, and keeps what it has read.
    * The entry is stored before it leaves, so that one whose answer was lost is known again.
@@ -489,16 +662,8 @@ export class DeviceSetup {
     else if (!isSame(first, entry)) return false;
     await this.#kept.move(async (move) => {
       move.took(await this.#core.lists.accepted(accepted));
-      const { account } = this.#core.device;
-      // Under new keys a device that was in use is in none of its chats any more.
-      for (const row of this.#kept.chats.values()) await outOf(this.#kept, move, row);
-      move.putChat({ ...newChat(this.#newId(), 'own'), isNew: true, people: [account] });
-      move.put('notes', 'entry', '', 0, null);
-      move.put('notes', 'fresh', '', 0, null);
-      move.put('notes', FRESH_WAIT, '', 0, null);
-      move.put('notes', 'code', '', 0, null);
+      await this.#beginsAnew(move);
     });
-    this.#freshWait = null;
     this.codeUntil = null;
     this.isListForged = false;
     return true;

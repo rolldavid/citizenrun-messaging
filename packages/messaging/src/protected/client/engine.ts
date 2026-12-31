@@ -310,6 +310,9 @@ export class Engine {
     this.#devices = new DeviceSetup({
       ...{ core, kept, store: host.store, post, now, mayBegin },
       newId: host.newId,
+      cameBack: (move) => {
+        this.#archive.cameBack(move);
+      },
     });
     this.rests = new Rests(
       now,
@@ -563,6 +566,8 @@ export class Engine {
       if (this.#devices.state === 'replaced') this.#roundIn(CLIENT_PACE.ownListAgainSeconds);
       return;
     }
+    // Before anybody's list is asked for.
+    await this.#archive.recall();
     const { account } = this.#core.device;
     await this.#byItself('own_step', this.#own ?? account, async () => {
       await this.#notingTheHour(() => this.#settleOwnStep());
@@ -3219,6 +3224,21 @@ export class Engine {
       await this.#core.recovery.letGo(held);
       this.#wantRound();
     }
+  }
+  /**
+   * Comes back with a passkey that the page has just proved to the server, with this very touch. The people and
+   * the chats are there when it is done, and the texts come by themselves, the newest first. `gone`: the device
+   * whose place this one takes, when the person has chosen it.
+   */
+  async comeBack(secret: PasskeySecret, gone: Uuid | null): Promise<void> {
+    const { held } = await this.#core.recovery.hold(secret, this.now());
+    try {
+      await this.#devices.comeBack(held, gone);
+    } finally {
+      await this.#core.recovery.letGo(held);
+    }
+    await this.sync();
+    void this.#copy();
   }
   /** What the application shows of the copy and the passkeys. */
   copy(): Promise<ArchiveView> {

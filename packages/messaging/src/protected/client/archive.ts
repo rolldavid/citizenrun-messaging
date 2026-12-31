@@ -20,9 +20,11 @@ import {
   sumOf,
 } from './archive-lines.ts';
 import type { Kept, Move } from './kept.ts';
+import { noteNames } from './names.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError, ServerFault } from './post.ts';
 import type { Post, StoredCopy, StoredPiece } from './post.ts';
+import { isFromBefore, recallChats, recallText } from './recall.ts';
 import type { Line, TextRow } from './rows.ts';
 
 // The sealed copy of this person's chats, with which a device comes back. It is made of numbered pieces: some
@@ -40,6 +42,8 @@ const DUE = 'copy/due';
 const HELD = 'copy/held';
 /** What this device itself last thought of a person or a chat, as a sum. */
 const SAID = 'copy/said';
+/** This device is on the list again, and has not read yet whom it wrote with. */
+const RECALL = 'copy/recall';
 /** How the client's part of the front is laid out. */
 const LAYOUT = 1;
 
@@ -53,8 +57,8 @@ type CopyNote = {
   base: readonly number[];
   /** Chats of which not every text was looked at yet, and how far the first of them was. */
   fill: { chats: readonly Uuid[]; after: number | null } | null;
-  /** This device came onto the list with the copy already there. */
-  cameLater: boolean;
+  /** When this device came onto the list with the copy already there. Null: it has made the copy itself. */
+  cameAt: UnixSeconds | null;
   isBehind: boolean;
   isDamaged: boolean;
 };
@@ -82,6 +86,8 @@ export type ArchiveView = {
   recovery: RecoveryView;
   /** Texts of here that are not in the copy yet. */
   isFilling: boolean;
+  /** Texts of before are still on their way from the copy to this device. */
+  isComing: boolean;
   isBehind: boolean;
   isDamaged: boolean;
   /** Pieces that do not open. They are tried again with every new key. */
@@ -109,6 +115,37 @@ const isClosedBy = (error: unknown): boolean =>
 /** What another device did first, or what has to be done before. */
 const isMoved = (error: unknown): boolean =>
   error instanceof PostError && error.code === 'read_first';
+
+/**
+ * Everything the passkey that was proved just now opens: all the keys and fronts, those of before as well. The
+ * first request uses up the touch.
+ */
+export async function everythingFor(post: Post): Promise<{
+  signingKeys: readonly { id: Uuid; sealed: Uint8Array }[];
+  copies: readonly StoredCopy[];
+}> {
+  const { signingKeys, copies } = await post.copies();
+  const whole: StoredCopy[] = [];
+  for (const one of copies) {
+    const [keys, fronts] = [[...one.keys], [...one.fronts]];
+    for (let more = one.moreKeys; more;) {
+      const before = Math.min(...keys.map(({ version }) => version));
+      const next = await post.copyKeys(one.copy, before);
+      if (next.keys.length === 0) break;
+      keys.push(...next.keys);
+      more = next.more;
+    }
+    for (let more = one.moreFronts; more;) {
+      const before = Math.min(...fronts.map(({ key }) => key));
+      const next = await post.copyFronts(one.copy, before);
+      if (next.fronts.length === 0) break;
+      fronts.push(...next.fronts);
+      more = next.more;
+    }
+    whole.push({ ...one, keys, fronts, moreKeys: false, moreFronts: false });
+  }
+  return { signingKeys, copies: whole };
+}
 
 export class Archive {
   readonly #core: ProtectedCore;
@@ -170,10 +207,30 @@ export class Archive {
     return {
       recovery: await this.#kept.look(() => this.#core.recovery.state(this.#now())),
       isFilling: this.#note?.fill != null,
+      isComing: this.#note?.cameAt != null && this.#doubtful.size > 0,
       isBehind: this.#note?.isBehind ?? false,
       isDamaged: this.#note?.isDamaged ?? false,
       closed: [...this.#pieces.values()].filter(({ closed }) => closed !== null).length,
     };
+  }
+
+  /** In the transaction with which this device is on the list again. */
+  cameBack(move: Move): void {
+    move.put('notes', RECALL, '', 0, true);
+  }
+  /**
+   * Whom this person wrote with, before the server is asked who that is: else everybody would be met for the
+   * first time, and it could show somebody else unnoticed. The texts come after that, by themselves.
+   */
+  async recall(): Promise<void> {
+    if ((await this.#kept.get('notes', RECALL)) === null) return;
+    await this.see();
+    await this.#readPieces(true);
+    await this.#kept.move((move) => {
+      move.put('notes', RECALL, '', 0, null);
+      return Promise.resolve();
+    });
+    this.#isDue(false);
   }
 
   /** Learns the key and the front that the server has now, and writes nothing but a key that is due. */
@@ -355,7 +412,7 @@ export class Archive {
       highest: 0,
       base: [],
       fill: chats.length === 0 ? null : { chats, after: null },
-      cameLater: cameLater && this.#note === null,
+      cameAt: cameLater && this.#note === null ? this.#now() : null,
       isBehind: false,
       isDamaged: false,
     });
@@ -409,9 +466,12 @@ export class Archive {
     const isBase = (number: number): number => Number(this.#note?.base.includes(number) === true);
     return [...all].toSorted((one, two) => isBase(two) - isBase(one) || two - one);
   }
-  async #readPieces(): Promise<void> {
+  async #readPieces(isBaseAlone = false): Promise<void> {
     for (;;) {
-      const wanted = this.#wanted();
+      const all = this.#wanted();
+      const wanted = isBaseAlone
+        ? all.filter((number) => this.#note?.base.includes(number) === true)
+        : all;
       const [first] = wanted;
       const { copy } = this.#note ?? {};
       if (first === undefined || copy === undefined) return;
@@ -428,6 +488,8 @@ export class Archive {
   }
   async #take(number: number, piece: StoredPiece | null): Promise<void> {
     const version = this.#note?.version ?? 0;
+    const before = this.#pieces.get(number);
+    const isNew = before === undefined || before.closed !== null;
     try {
       await this.#kept.move(async (move) => {
         if (piece === null) {
@@ -438,6 +500,8 @@ export class Archive {
         const { revision, lines } = move.took(await this.#core.recovery.read(number, piece.bytes));
         this.#lines.set(number, { revision, lines });
         await this.#holds(move, { number, revision }, lines);
+        const cameAt = this.#note?.cameAt ?? null;
+        if (isNew && cameAt !== null) await this.#takeOver(move, lines, cameAt);
       });
     } catch (error) {
       if (piece === null || !isClosedBy(error)) throw error;
@@ -449,6 +513,30 @@ export class Archive {
       });
     }
     this.#doubtful.delete(number);
+  }
+  /** What stood on the devices of before stands here from now on. Whatever is here already stays as it is. */
+  async #takeOver(move: Move, lines: readonly ArchiveLine[], cameAt: UnixSeconds): Promise<void> {
+    const contacts = lines.flatMap((line) => (line.a === 'contact' ? [line.note] : []));
+    if (contacts.length > 0) {
+      move.took(await this.#core.lists.recall(contacts, false));
+      const names = contacts.flatMap(({ account, handle, name }) =>
+        handle === null || name === null ? [] : [{ account, handle, name }],
+      );
+      await noteNames(move, names, this.#now());
+    }
+    recallChats(
+      move,
+      lines.flatMap((line) => (line.a === 'chat' ? [line.note] : [])),
+    );
+    for (const [at, line] of lines.entries()) {
+      if (line.a !== 'text' || !isFromBefore(line.line, cameAt)) continue;
+      const chat = this.#kept.chatOf(line.line.chat);
+      if ((await recallText(move, chat, line.line, at)) !== 'deleted') continue;
+      const id = idOf(line);
+      const due: DueNote = { id, key: line.line.message, mark: this.#newId() };
+      move.put('notes', `${DUE}/${id}`, DUE, line.line.time, due);
+      this.#isDue(false);
+    }
   }
   /** Those lines are in that piece now. What was deleted here meanwhile has to leave it. */
   async #holds(
@@ -734,7 +822,7 @@ export class Archive {
         ...(this.#note ?? note),
         ...{ base, highest },
         // What this device has is in the copy now. One that came later goes on saying what it lacks.
-        ...(note.cameLater ? {} : { isBehind: false, isDamaged: false }),
+        ...(note.cameAt !== null ? {} : { isBehind: false, isDamaged: false }),
       });
       await this.#settle(move, settled);
     });
