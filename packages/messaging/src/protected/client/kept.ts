@@ -104,6 +104,16 @@ export class Move {
     const row = this.chat(chat);
     if (row !== null) this.putChat({ ...row, ...change });
   }
+  /**
+   * What the core says of a chat that nothing was read in. One that cannot be read any more is counted on
+   * here alone: where it stands and which period came last is what its row says, and not the core.
+   */
+  stands(chat: Uuid, status: ChatBrief): void {
+    const was = this.chat(chat)?.status ?? null;
+    const isCountedHere = was?.state === 'broken' && status.state === 'broken';
+    const { period, place } = isCountedHere ? was : status;
+    this.changeChat(chat, { status: { ...status, period, place } });
+  }
   dropChat(chat: Uuid): void {
     this.chats.set(chat, null);
     this.put('chats', chat, '', 0, null);

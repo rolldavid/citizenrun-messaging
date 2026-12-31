@@ -479,4 +479,36 @@ describe('a server that has only the older part of a chat', () => {
     const asked = world.office.asked(ann.account);
     expect(asked.length).toBeLessThan(24 * 30);
   });
+
+  it.each([true, false])(
+    'takes the texts of somebody who said yes after an invitation that did not open, all read: %s',
+    async (isAllRead) => {
+      let isLying = false;
+      lyingServer(world, (_account, route, answer: { welcome?: string; secrets?: string }) =>
+        isLying && route.includes('/invitation') && answer.welcome !== undefined
+          ? { ...answer, welcome: answer.secrets }
+          : answer,
+      );
+      const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+      const chat = await ann.engine.begin(ben.account);
+      await ann.write(chat, 'one');
+      await ben.engine.sync();
+      const before = structuredClone(world.office.chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      if (!isAllRead) ben.kill();
+      await ann.write(chat, 'two');
+      await world.pass(30);
+      world.office.chats.set(chat, before);
+      isLying = true;
+      await hours(1, ann);
+      expect(world.office.chats.get(chat)?.period).toBe(2);
+      if (!isAllRead) await ben.restart();
+      await hours(30, ben);
+      isLying = false;
+      await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
+      await ben.write(chat, 'yes');
+      await hours(3, ann, ben);
+      expect(await ann.reads(chat)).toContain('other: yes');
+    },
+  );
 });
