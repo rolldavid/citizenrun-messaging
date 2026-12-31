@@ -186,15 +186,21 @@ const follows = (key: Key, known: Key): boolean =>
 /**
  * The later key with what this device knows already, which stays. What only a piece has shown gives way to a
  * key of a device that came earlier than the one that wrote it. `came`: when the maker of the key came.
- * `isFalse`: it contradicts what is sure, and no key with the right one was the newest since. Null: it is an
- * older one, or another one of the same version.
+ * `isFalse`: it contradicts what is sure, and no key with the right one was the newest since. `hasGone`:
+ * somebody went off the list since the known key, and it is said anew. Null: it is an older one, or another
+ * one of the same version.
  */
-function joined(key: Key, known: Key, came: number): { key: Key; isFalse: boolean } | null {
+function joined(
+  key: Key,
+  known: Key,
+  came: number,
+  hasGone: boolean,
+): { key: Key; isFalse: boolean } | null {
   const mine = known.seeds.at(-1);
   const isOther = versionOf(key) === mine?.version && seedOf(key, mine.version) !== mine.seed;
   if (key.copy !== known.copy || versionOf(key) < versionOf(known) || isOther) return null;
   const wasSaid = (version: number): boolean => seedOf(key, version) === seedOf(known, version);
-  const answered = [...known.answered, ...known.denied.filter(wasSaid)];
+  const answered = [...(hasGone ? [] : known.answered), ...known.denied.filter(wasSaid)];
   const isOpen = (version: number): boolean => !answered.includes(version);
   const all: Key = {
     ...known,
@@ -782,7 +788,7 @@ export function fakeRecovery(host: RecoveryHost) {
       const showsOwn = mine !== undefined && seedOf(key, mine.version) === mine.seed;
       const isWhole = copy.key.seeds.every(({ version }) => seedOf(key, version) !== undefined);
       // Its own one from before it learned better says nothing against that.
-      const next = joined(key, copy.key, came === ownCame ? Infinity : came);
+      const next = joined(key, copy.key, came === ownCame ? Infinity : came, copy.key.at < left);
       if (next === null) {
         close(copy, versionOf(key));
         return false;

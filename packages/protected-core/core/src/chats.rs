@@ -1791,6 +1791,11 @@ impl Core {
         if !members.iter().any(|(_, leaf)| is_in(leaf)) {
             return Err(Error::NotAMember);
         }
+        // Else nobody could renew: every change seals something for each of them.
+        let is_good = |member: Member| self.crypto.can_seal_for(&member.encryption_key);
+        if !staged.members().all(is_good) {
+            return Err(Error::ChangeRefused);
+        }
         let all: Vec<Leaf> = members.iter().map(|(_, leaf)| leaf.clone()).collect();
         // What was shown of an earlier one is not of this one.
         if let Some(chat) = self.chats.get_mut(&id) {
