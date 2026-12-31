@@ -7,7 +7,7 @@ import type { Channel, OneOfMany } from './one-of-many.ts';
 import type { IdbDatabase, IdbHost } from './store-indexed-db.ts';
 import { removeEndedSession, tabSession } from './store-tab.ts';
 import type { TabStorage } from './store-tab.ts';
-import { TABLES } from './store.ts';
+import { STORE_VERSION, TABLES } from './store.ts';
 import type { DeviceStore } from './store.ts';
 
 // "Only for now": what outlasts a reload, and what does not outlast the tab.
@@ -58,8 +58,11 @@ const read = async (store: DeviceStore, key: string): Promise<(string | null)[]>
 /** Every row as it lies in the browser. */
 async function lying(factory: IdbHost['factory']): Promise<string[]> {
   const seen = { isThere: true };
-  const database = await new Promise<IdbDatabase>((resolve) => {
-    const request = factory.open('private-chats-session', 1);
+  const database = await new Promise<IdbDatabase>((resolve, reject) => {
+    const request = factory.open('private-chats-session', STORE_VERSION);
+    request.onerror = () => {
+      reject(new Error('The rows were not opened.'));
+    };
     request.onupgradeneeded = () => {
       seen.isThere = false;
     };

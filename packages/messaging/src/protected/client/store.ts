@@ -50,6 +50,8 @@ export type StoreErrorCode =
   | 'closed'
   /** Made by a newer version of the application. */
   | 'too_new'
+  /** Made by a version from before the first one anybody was given. Its rows lack what is needed now. */
+  | 'too_old'
   /** A row was changed from outside, or its key is gone. */
   | 'damaged'
   /** Anything else. Nothing of the transaction is stored. */
@@ -82,5 +84,8 @@ export interface DeviceStore {
   close(): Promise<void>;
 }
 
-/** The layout of the rows. A store with a higher number is left alone. */
-export const STORE_VERSION = 1;
+/**
+ * The layout of the rows. A store with another number is left alone: nothing in a row is optional because
+ * an earlier version lacked it. Whoever changes a row later says here how the rows of before get it.
+ */
+export const STORE_VERSION = 2;

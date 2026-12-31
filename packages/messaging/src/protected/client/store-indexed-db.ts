@@ -13,6 +13,7 @@ export interface IdbRequest<T> extends Settled {
   readonly error: { readonly name: string } | null;
 }
 export interface IdbOpenRequest extends IdbRequest<IdbDatabase> {
+  readonly transaction: { abort(): void } | null;
   onupgradeneeded: unknown;
 }
 export interface IdbObjectStore {
@@ -106,7 +107,13 @@ export async function openRows(
   name: string,
 ): Promise<{ rows: DeviceStore; keyOf: () => Promise<WebKey> }> {
   const opening = host.factory.open(name, STORE_VERSION);
-  opening.onupgradeneeded = () => {
+  let isOld = false;
+  opening.onupgradeneeded = ({ oldVersion }: { oldVersion: number }) => {
+    if (oldVersion !== 0) {
+      isOld = true;
+      opening.transaction?.abort();
+      return;
+    }
     for (const table of TABLES) {
       opening.result
         .createObjectStore(table, { keyPath: 'key' })
@@ -114,7 +121,9 @@ export async function openRows(
     }
     opening.result.createObjectStore(KEYS, { keyPath: 'key' });
   };
-  const database = await settled(opening);
+  const database = await settled(opening).catch((error: unknown) => {
+    throw isOld ? new StoreError('too_old') : error;
+  });
   let isClosed = false;
   const close = (): void => {
     isClosed = true;
