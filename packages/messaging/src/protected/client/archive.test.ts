@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
+import { ProtectedError } from '../types.ts';
 import type { ProtectedContent } from '../types.ts';
 import { ServerRefusal } from './http-post.ts';
 import { chatsOf } from './chats.ts';
+import { CLIENT_PACE } from './pace.ts';
 
 // The sealed copy: what is written goes into it by itself, what is deleted leaves it, and several devices write to
 // one without losing or doubling anything.
@@ -16,9 +18,13 @@ afterEach(() => {
 
 const wordsOf = (content: ProtectedContent): string =>
   content.t === 'text' ? (content.body ?? '') : '?';
-/** What a copy holds, as somebody with this device's keys reads it from the server. */
+/**
+ * What a copy holds, as somebody with this device's keys reads it from the server. `mayBeClosed`: a piece that
+ * does not open is passed over.
+ */
 async function inCopy(
   device: Device,
+  mayBeClosed = false,
 ): Promise<{ texts: string[]; chats: number; contacts: number }> {
   const copy = world.office.copies.current(device.account);
   const { core } = device.engine;
@@ -27,8 +33,12 @@ async function inCopy(
   for (const [number, { data }] of [...(copy?.pieces ?? [])].toSorted(([a], [b]) => a - b)) {
     if (number === 0) continue;
     const bytes = new Uint8Array(Buffer.from(data, 'base64url'));
-    const { lines } = await device.engine.kept.look(() => core.recovery.read(number, bytes));
-    for (const line of lines) {
+    const read = () => device.engine.kept.look(() => core.recovery.read(number, bytes));
+    const piece = await read().catch((error: unknown) => {
+      if (mayBeClosed && error instanceof ProtectedError) return null;
+      throw error;
+    });
+    for (const line of piece?.lines ?? []) {
       if (line.a === 'text') texts.push(wordsOf(line.line.content));
       else counts[line.a === 'chat' ? 'chats' : 'contacts'] += 1;
     }
@@ -165,6 +175,43 @@ describe('the copy of the chats', () => {
   });
 });
 
+describe('a piece and the front that names it', () => {
+  const { copyWriteBytes, copyPieceBytes } = CLIENT_PACE;
+  afterEach(() => {
+    Object.assign(CLIENT_PACE, { copyWriteBytes, copyPieceBytes });
+  });
+  it('go in one request, however large they are together', async () => {
+    const { ann, chat } = await talk();
+    await ann.engine.addPasskey(ann.touch(1));
+    await world.pass(60);
+    Object.assign(CLIENT_PACE, { copyWriteBytes: 4_096, copyPieceBytes: 3_000 });
+    ann.kill();
+    await ann.restart();
+    const bodies = Array.from({ length: 8 }, (_, at) => `${String(at)} ${'long '.repeat(200)}`);
+    for (const body of bodies) await ann.write(chat, body);
+    await world.pass(3_600);
+    expect((await inCopy(ann)).texts).toEqual(['one', 'two', ...bodies]);
+    expect(await stateOf(ann)).toMatchObject({ state: 'ready', isBehind: false, closed: 0 });
+  });
+  it('are written only after a look at the server when there is a new key', async () => {
+    const { ann, chat } = await talk();
+    await ann.engine.addPasskey(ann.touch(1));
+    await world.pass(60);
+    const copy = world.office.copies.current(ann.account);
+    if (copy === null) throw new Error('there is no copy');
+    copy.isDue = true;
+    world.office.asked();
+    await ann.write(chat, 'three');
+    await world.pass(120);
+    const asked = world.office.asked(ann.account).filter((route) => route.includes('/chat-copy'));
+    const turned = asked.indexOf('POST /chat-copy');
+    expect(turned).toBeGreaterThanOrEqual(0);
+    expect(asked[turned + 1]).toBe('GET /chat-copy');
+    expect(asked.at(-1)).toBe('POST /chat-copy/pieces');
+    expect((await inCopy(ann)).texts).toEqual(['one', 'two', 'three']);
+  });
+});
+
 describe('two devices and one copy', () => {
   async function two(): Promise<{ ann: Device; web: Device; ben: Device; chat: string }> {
     const { ann, ben, chat } = await talk();
@@ -220,4 +267,33 @@ describe('two devices and one copy', () => {
     expect((await inCopy(ann)).texts).toEqual(['one', 'two', 'three', 'four']);
     expect(await stateOf(ann)).toMatchObject({ state: 'ready', isBehind: false });
   });
+
+  // The new keys go back to the front that the remaining device knows. It asks for the newest one first, and
+  // where it hears nothing it writes once more what stands on it.
+  it.each([true, false])(
+    'lose nothing when the one that wrote last is taken off at once (the server answers: %s)',
+    async (isAnswered) => {
+      const { ann, web, ben, chat } = await two();
+      const { id } = web;
+      ann.kill();
+      await web.write(chat, 'four');
+      await world.pass(120);
+      expect((await inCopy(web)).texts).toContain('four');
+      web.kill();
+      await ann.restart();
+      let left = isAnswered ? 0 : 1;
+      world.office.fault = (route, device) =>
+        device === ann.id && route === 'GET /chat-copy' && left-- > 0 ? 'lost' : null;
+      await chatsOf(ann.engine).removeDevice({ device: id });
+      expect(await chatsOf(ann.engine).devices(null)).toHaveLength(1);
+      await world.pass(isAnswered ? 5 : 3_600);
+      const texts = ['one', 'two', 'three', 'four'];
+      expect((await inCopy(ann, !isAnswered)).texts.toSorted()).toEqual(texts.toSorted());
+      await ben.write(chat, 'five');
+      await world.pass(240);
+      expect((await inCopy(ann, !isAnswered)).texts.toSorted()).toEqual(
+        [...texts, 'five'].toSorted(),
+      );
+    },
+  );
 });

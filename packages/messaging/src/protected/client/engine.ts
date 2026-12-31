@@ -3111,6 +3111,18 @@ export class Engine {
   async #leaving(): Promise<Uuid[]> {
     return (await this.#kept.list('notes', LEAVING)).map(({ value }) => value as Uuid);
   }
+  /**
+   * The new keys name the front this device knows, and the server goes back to that one: what the device that
+   * goes has written since would be lost with it. Whatever fails here keeps nobody on the list.
+   */
+  async #seeCopy(): Promise<void> {
+    try {
+      await this.#copying;
+      await this.#archive.see();
+    } catch {
+      this.#archive.doubt();
+    }
+  }
   async #removeNow(device: Uuid): Promise<void> {
     const wantsNoMore = (): Promise<void> =>
       this.#kept.move((move) => {
@@ -3120,6 +3132,7 @@ export class Engine {
     const isThere = async (): Promise<boolean> =>
       (await this.#core.lists.own(this.now()))?.devices.some((one) => one.device === device) ===
       true;
+    await this.#seeCopy();
     try {
       await this.#ownStep(async (move) => {
         const { entry, copy } = move.took(await this.#core.lists.remove(device, this.now()));

@@ -138,8 +138,8 @@ export class OfficeCopies {
       newest.action === 'recovery_remove' && !list.some(({ isPasskey }) => isPasskey);
     const isAside = current !== null && (isReset || losesPasskeys);
     const given = this.losesKeys(account) ? undefined : body.copy;
-    let keys: { is: 'begin' | 'turn' | 'add'; copy: CopyBody; id: Uuid; keyHash: Hash } | null =
-      null;
+    type Keys = { is: 'begin' | 'turn' | 'add'; copy: CopyBody; id: Uuid };
+    let keys: (Keys & { keyHash: Hash; named: number }) | null = null;
     let isDue = false;
     if (given !== undefined) {
       try {
@@ -206,13 +206,14 @@ export class OfficeCopies {
     current: Copy | null,
     { version, keys }: CopyBody,
     list: readonly Listed[],
-  ): { id: Uuid; keyHash: Hash } {
+  ): { id: Uuid; keyHash: Hash; named: number } {
     const left = new Set(list.map(({ device }) => device));
     if (keys.length !== left.size || !keys.every(({ to }) => left.delete(to))) {
       refuse(400, 'copy_invalid');
     }
     let id = current?.id ?? null;
     let keyHash = current?.version === version ? current.keyHash : null;
+    let named = 0;
     for (const { to, sealed } of keys) {
       const said = this.#read(account, entries, sealed);
       if (said.is !== 'key') return refuse(400, 'copy_invalid');
@@ -226,9 +227,10 @@ export class OfficeCopies {
       if (said.front !== null && said.front.revision > (front?.revision ?? 0)) {
         refuse(400, 'copy_invalid');
       }
+      named = said.front?.revision ?? 0;
     }
     if (id === null || keyHash === null) return refuse(400, 'copy_invalid');
-    return { id, keyHash };
+    return { id, keyHash, named };
   }
   #read(account: Uuid, entries: readonly Base64Url[], sealed: Base64Url) {
     try {
@@ -265,10 +267,13 @@ export class OfficeCopies {
   #put(
     account: Uuid,
     current: Copy,
-    { copy, keyHash }: { copy: CopyBody; keyHash: Hash },
+    { copy, keyHash, named = 0 }: { copy: CopyBody; keyHash: Hash; named?: number },
     entries: readonly Base64Url[],
   ): void {
-    if (copy.version !== current.version) this.#takeKeys(account, current, []);
+    if (copy.version !== current.version) {
+      this.#leaveFrontOfGone(account, current, named, entries);
+      this.#takeKeys(account, current, []);
+    }
     const { version } = copy;
     Object.assign(current, { version, keyHash, entries, updatedAt: this.#now() });
     if (copy.version !== copy.from) current.isDue = false;
@@ -276,6 +281,26 @@ export class OfficeCopies {
       current.keys = current.keys.filter((one) => one.to !== to || one.version !== version);
       current.keys.unshift({ version, to, sealed, goneAt: null });
     }
+  }
+  /** A last front of somebody who has gone, and that the new keys do not name: the one before it counts again. */
+  #leaveFrontOfGone(
+    account: Uuid,
+    { pieces, former }: Copy,
+    named: number,
+    entries: readonly Base64Url[],
+  ): void {
+    const list = listedIn(kit().read(account, entries.map(bytesOf)));
+    const isThere = (by: Uuid): boolean => list.some(({ device }) => device === by);
+    const front = pieces.get(0);
+    if (front === undefined || isThere(front.by) || front.revision <= named) return;
+    const [back] = former
+      .filter(({ by, revision }) => isThere(by) || revision <= named)
+      .toSorted((one, two) => two.key - one.key || two.revision - one.revision);
+    former.unshift(front);
+    pieces.delete(0);
+    if (back === undefined) return;
+    former.splice(former.indexOf(back), 1);
+    pieces.set(0, back);
   }
   #takeKeys(account: Uuid, copy: Copy, stay: readonly Uuid[]): void {
     const goes = copy.keys.filter(({ to, goneAt }) => goneAt === null && !stay.includes(to));
@@ -403,6 +428,8 @@ export class OfficeCopies {
     ): void => {
       const copy = this.current(account) ?? refuse(409, 'copy_moved');
       if (copy.isDue) refuse(409, 'copy_missing');
+      // A piece that no front names is lost to everybody once its writer has gone.
+      if (!given.some(({ number }) => number === 0)) refuse(400, 'copy_invalid');
       const pieces = given.toSorted((one, two) => one.number - two.number);
       const isThere = pieces.every(({ number, data }) => copy.pieces.get(number)?.data === data);
       if (isThere) return;

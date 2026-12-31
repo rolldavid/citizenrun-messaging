@@ -133,6 +133,8 @@ export class Archive {
   readonly #doubtful = new Set<number>();
   /** A front is to be written although no piece has changed. */
   #wantsFront = false;
+  /** How large the newest front is. */
+  #frontBytes = 0;
   /** Something of the people or the chats may be another thing than in the copy. */
   #hasNotes = true;
   /** Since when something waits to go into the copy. */
@@ -172,6 +174,14 @@ export class Archive {
       isDamaged: this.#note?.isDamaged ?? false,
       closed: [...this.#pieces.values()].filter(({ closed }) => closed !== null).length,
     };
+  }
+
+  /** Learns the key and the front that the server has now, and writes nothing but a key that is due. */
+  async see(): Promise<void> {
+    const { passkeys, state } = await this.#state();
+    if (passkeys.length === 0 || state === 'unfinished') return;
+    this.#isLooked = false;
+    await this.#look();
   }
 
   /** Brings the copy to what is here. There is one only while a passkey is on the list. */
@@ -291,6 +301,7 @@ export class Archive {
       if (!opens || there.isDue || (await isOld())) return false;
       const bytes = there.fronts[0]?.bytes ?? null;
       const { front } = move.took(await this.#core.recovery.seen(bytes, now));
+      this.#frontBytes = bytes?.length ?? 0;
       // What the front says may make the key an old one.
       if (await isOld()) return false;
       await this.#sees(move, there, front);
@@ -321,13 +332,23 @@ export class Archive {
       if (revision > (this.#pieces.get(number)?.revision ?? 0)) this.#doubtful.add(number);
     }
   }
-  /** Another copy than the one this device knew: everything that is here is looked at once. */
-  async #startNote(move: Move, there: StoredCopy, cameLater: boolean): Promise<void> {
-    await this.#clear(move);
-    const chats = [...this.#kept.chats.values()]
+  /** A piece is of no use any more: what it had and stands here goes into the copy once more. */
+  #fillAgain(move: Move): void {
+    if (this.#note === null) return;
+    const chats = this.#chatsToFill();
+    if (chats.length > 0) this.#putNote(move, { ...this.#note, fill: { chats, after: null } });
+    this.#isDue(true);
+  }
+  #chatsToFill(): Uuid[] {
+    return [...this.#kept.chats.values()]
       .filter(({ kind }) => kind !== 'own')
       .toSorted((one, two) => (one.last?.time ?? 0) - (two.last?.time ?? 0))
       .map(({ chat }) => chat);
+  }
+  /** Another copy than the one this device knew: everything that is here is looked at once. */
+  async #startNote(move: Move, there: StoredCopy, cameLater: boolean): Promise<void> {
+    await this.#clear(move);
+    const chats = this.#chatsToFill();
     this.#putNote(move, {
       copy: there.copy,
       version: there.version,
@@ -410,6 +431,7 @@ export class Archive {
     try {
       await this.#kept.move(async (move) => {
         if (piece === null) {
+          if (this.#isOpen(number)) this.#fillAgain(move);
           this.#putPiece(move, { number, revision: 0, ids: [], closed: null, isGone: true });
           return;
         }
@@ -421,6 +443,7 @@ export class Archive {
       if (piece === null || !isClosedBy(error)) throw error;
       await this.#kept.move((move) => {
         const ids = this.#pieces.get(number)?.ids ?? [];
+        if (this.#isOpen(number)) this.#fillAgain(move);
         this.#putPiece(move, { number, revision: piece.revision, ids, closed: version });
         return Promise.resolve();
       });
@@ -498,7 +521,10 @@ export class Archive {
   #hasSame(id: string, row: TextRow & { content: ProtectedContent }): boolean {
     const [number] = this.#at.get(id) ?? [];
     if (number === undefined) return false;
-    const has = this.#pieces.get(number)?.ids.find(([one]) => one === id);
+    const piece = this.#pieces.get(number);
+    // One that does not open is of no use to anybody: what it had goes in again.
+    if (piece === undefined || !this.#isOpen(number)) return false;
+    const has = piece.ids.find(([one]) => one === id);
     return has?.[1] === sumOf({ a: 'text', line: lineOf(row) });
   }
   #hasClosed(): boolean {
@@ -536,7 +562,7 @@ export class Archive {
       await this.#fill();
       return true;
     }
-    const plan = new Plan(this.#note?.highest ?? 0);
+    const plan = new Plan(this.#note?.highest ?? 0, this.#frontBytes);
     const done: DueNote[] = [];
     const held: DueNote[] = [];
     const said = this.#hasNotes ? await this.#planNotes(plan) : [];
@@ -655,10 +681,14 @@ export class Archive {
     line: ArchiveLine | null,
   ): Promise<boolean> {
     if (!plan.pieces.has(number)) {
-      if (plan.isFull) return false;
-      plan.pieces.set(number, await this.#mapOf(number));
+      const lines = await this.#mapOf(number);
+      if (plan.isFull || !plan.hasRoomFor(...lines.values(), ...(line === null ? [] : [line]))) {
+        return false;
+      }
+      plan.pieces.set(number, lines);
     }
     const lines = plan.pieces.get(number);
+    if (line !== null && plan.pieces.size > 1 && !plan.hasRoomFor(line)) return false;
     if (line === null) lines?.delete(id);
     else lines?.set(id, line);
     return true;
@@ -684,12 +714,8 @@ export class Archive {
       return [all, move.took(await this.#core.recovery.front(data, now))] as const;
     });
     try {
-      // A front may be too large to go with the pieces it names. They are there before it then.
-      const isTogether =
-        [...pieces, front].reduce((sum, { bytes }) => sum + bytes.length, 0) <=
-        CLIENT_PACE.copyWriteBytes;
-      if (!isTogether) await this.#post.writeCopy(pieces);
-      await this.#post.writeCopy(isTogether ? [...pieces, front] : [front]);
+      // Always in one request: a piece that no front names yet is lost to everybody when this device is.
+      await this.#post.writeCopy([...pieces, front]);
     } catch (error) {
       // Whatever of it is there is read first.
       for (const { number } of changed) this.#doubtful.add(number);
@@ -713,6 +739,7 @@ export class Archive {
       await this.#settle(move, settled);
     });
     this.#wantsFront = false;
+    this.#frontBytes = front.bytes.length;
     this.#keepFew([...changed.map(({ number }) => number), ...base]);
   }
   /** The lines of a few pieces stay in the memory. */
@@ -727,15 +754,27 @@ class Plan {
   /** New ones that hold people and chats. */
   readonly base = new Set<number>();
   #highest: number;
-  constructor(highest: number) {
+  /** How large the front was that is there now: the next one goes along, and names a few more. */
+  readonly #frontBytes: number;
+  constructor(highest: number, frontBytes: number) {
     this.#highest = highest;
+    this.#frontBytes = frontBytes;
+  }
+  /** One piece goes with its front however large the two are; others only while all of it fits. */
+  hasRoomFor(...lines: ArchiveLine[]): boolean {
+    if (this.pieces.size === 0) return true;
+    const there = [...this.pieces.values()].reduce(
+      (sum, one) => sum + sizeOf([...one.values()]),
+      0,
+    );
+    return there + sizeOf(lines) + this.#frontBytes <= CLIENT_PACE.copyWriteBytes;
   }
   get isFull(): boolean {
     return this.pieces.size >= CLIENT_PACE.copyPiecesPerWrite;
   }
   /** Begins a new piece with that line. */
   add(id: string, line: ArchiveLine, isBase: boolean): boolean {
-    if (this.isFull) return false;
+    if (this.isFull || !this.hasRoomFor(line)) return false;
     this.#highest += 1;
     this.pieces.set(this.#highest, new Map([[id, line]]));
     if (isBase) this.base.add(this.#highest);
