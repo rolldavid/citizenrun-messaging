@@ -592,6 +592,31 @@ describe('a text that was taken back in a conversation that was deleted then', (
   );
 });
 
+describe('a conversation that is deleted after its chat was lost', () => {
+  it('takes along what was to begin another chat, when theirs has come first', async () => {
+    const { ann, ben, chat } = await pair();
+    lose();
+    // Hers does not get through, and his does.
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'POST /protected-chats' ? 'lost' : null;
+    await ann.write(chat, 'from ann');
+    await hours(1, ann);
+    await ben.write(chat, 'from ben');
+    await hours(1, ben, ann);
+    expect(await read(ann, ben)).toEqual(
+      expect.arrayContaining(['me: from ann ...', 'other: from ben']),
+    );
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(await chatWith(ann, ben)) });
+    await world.settled();
+    expect(await read(ann, ben)).toEqual([]);
+    // It may have been on its way, so the server is asked with it once more. To her it does not come back.
+    lose();
+    world.office.fault = () => null;
+    await hours(30, ann, ben);
+    expect(await read(ann, ben)).not.toContain('me: from ann');
+  });
+});
+
 describe('a chat that the server gives back', () => {
   /** Holds back the answers to one device for one kind of request until they are let go. */
   const hold = (who: Device, routes: Record<string, Promise<void>>): void => {

@@ -344,9 +344,12 @@ export class Kept {
   }
   /** What waits in a chat, the text included with which another one begins that is to follow it. */
   async waiting(chat: Uuid): Promise<OutgoingRow[]> {
-    const next = [...this.chats.values()].find(({ previous }) => previous === chat);
-    const first = next === undefined ? [] : await this.outgoing(next.chat);
-    return [...first, ...(await this.outgoing(chat))];
+    // Another one may have taken the place of the one it was begun after.
+    const next = [...this.chats.values()].filter(
+      ({ previous }) => previous !== null && this.chatOf(previous) === chat,
+    );
+    const first = await Promise.all(next.map((one) => this.outgoing(one.chat)));
+    return [...first.flat(), ...(await this.outgoing(chat))];
   }
 
   /** Loads a chat into the core if it is not there. Only within a move. */
