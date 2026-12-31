@@ -152,6 +152,37 @@ describe('another list in the place of the own one', () => {
     await both(ann, ben, chat);
   });
 
+  it('holds back no text for good when the server loses the chat meanwhile', async () => {
+    const { ann, ben, chat, truth, false1 } = await two();
+    // It comes in before Ann's device hears of the false list.
+    await ben.write(chat, 'three');
+    // The server says once that the text comes too late. It is to go once more, and the list comes first.
+    world.office.fault = (route, device) =>
+      route === 'POST /chat-queues/{id}/texts' && device === ann.id
+        ? new ServerRefusal(409, 'epoch_over')
+        : null;
+    await ann.write(chat, 'four');
+    expect((await ann.engine.kept.outgoing(chat))[0]?.sealed?.isBack).toBe(true);
+    world.office.fault = () => null;
+    // The same device under another key: nothing has to change in the chat for it.
+    const like = new Uint8Array(Buffer.from(false1[0] ?? '', 'base64url'));
+    const forged = Buffer.from(kit().forged(like, ann.account, ann.id)).toString('base64url');
+    const { people } = world.office;
+    people.set(ann.account, { entries: [forged], version: 9_001 });
+    await rounds(ann, ann);
+    await ann.write(chat, 'five');
+    expect(ann.chat(chat).status?.state).toBe('held');
+    world.office.chats.delete(chat);
+    people.set(ann.account, { entries: truth, version: 9_002 });
+    for (let hour = 0; hour < 6; hour += 1) {
+      for (const who of [ann, ben]) await who.engine.look();
+      await world.pass(3_600);
+    }
+    expect(await ben.reads(await ben.engine.begin(ann.account))).toEqual(
+      expect.arrayContaining(['other: four', 'other: five']),
+    );
+  });
+
   it('asks the server only now and then while it lasts', async () => {
     const { ann, say, false1 } = await two();
     say(false1);

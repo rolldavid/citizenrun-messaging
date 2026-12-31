@@ -2,6 +2,7 @@ import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type {
   ChatBinding,
   Hash,
+  ChatBrief,
   ChatStatus,
   Comparison,
   DevicePackage,
@@ -2217,6 +2218,15 @@ export class Engine {
     if (wait !== undefined) throw new Waits(wait.reason, wait.account);
     if (status.needed !== null || isRenewal) return this.#change(status);
     if (next !== undefined && !now.wantsChange) {
+      // The core goes on by itself once the lists are right again: nothing in the chat says so, and the
+      // server may not have the chat any more.
+      if (status.state !== now.status.state) {
+        await this.#kept.still(now, (move) => {
+          move.changeChat(chat, { status: briefOf(status) });
+          return Promise.resolve();
+        });
+        return 'went';
+      }
       // It could not be sealed, and nothing is asked for: a change of this very device stands in the queue,
       // and the answer that would have told of it was lost.
       await this.#readFirst(chat);
@@ -4409,6 +4419,11 @@ class Unusable extends Error {
     super(reason);
     this.reason = reason;
   }
+}
+/** What a row keeps of it. */
+function briefOf(status: ChatStatus): ChatBrief {
+  const { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt } = status;
+  return { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
 }
 const asUnusable = (error: unknown): never => {
   if (!(error instanceof ProtectedError) || stepAfter(error.code) !== 'pass') throw error;
