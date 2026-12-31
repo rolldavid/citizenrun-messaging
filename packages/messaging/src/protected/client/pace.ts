@@ -42,8 +42,15 @@ export const CLIENT_PACE = {
   rowsOfFaultsPerRound: 3,
   /** Rests of a chat on which the server fails; the last one is repeated. */
   restSeconds: [2, 15, 60, 300, 1_800],
-  /** No rest of a chat is longer than this while a text of this person waits there. */
-  longestWithTextSeconds: 300,
+  /**
+   * The longest rest of a chat while a text of this person waits there, by how long it has been tried. A sign
+   * from the server or a look at the chat ends each of them early.
+   */
+  restsWithText: [
+    { afterSeconds: 0, seconds: 300 },
+    { afterSeconds: 2 * 3_600, seconds: 1_800 },
+    { afterSeconds: 8 * 3_600, seconds: 2 * 3_600 },
+  ],
   /** Something says that it is worth another try: the rest of that chat ends, but no more often than this. */
   wakeAgainSeconds: 60,
   /**
