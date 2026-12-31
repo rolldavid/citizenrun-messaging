@@ -8,9 +8,9 @@ import { ROOT, report } from './lib/repo.ts';
 // which protects nothing, under an entry of its own. The rest is checked as a release is: no other file
 // may name that core.
 
-const number = Number(process.argv[2]);
-if (!Number.isInteger(number) || number < 1) {
-  throw new Error('Say which preview it is: 1, 2, 3 ...');
+const number = process.argv[2] ?? '';
+if (!/^[1-9][0-9]*(\.[1-9][0-9]*)?$/u.test(number)) {
+  throw new Error('Say which preview it is: 1, 2, 2.1, 3 ...');
 }
 const built = build(number);
 const { manifest } = built;
