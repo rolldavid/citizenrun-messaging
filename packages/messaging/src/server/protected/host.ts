@@ -5,6 +5,7 @@ import type {
   Hash,
   ListAction,
   ProtectedSwitch,
+  Role,
   Uuid,
 } from '../../protected/types.ts';
 import type { Tx } from '../store/database.ts';
@@ -19,7 +20,13 @@ export type CheckedList = {
   number: number;
   hash: Hash;
   /** Who is on it, the recovery key included. */
-  devices: readonly { device: Uuid; deviceClass: DeviceClass; signatureKey: Hash }[];
+  devices: readonly {
+    device: Uuid;
+    deviceClass: DeviceClass;
+    signatureKey: Hash;
+    /** False: it came onto the list before there was a copy, so nobody can seal the key for it yet. */
+    hasCopyKey?: boolean | undefined;
+  }[];
   newest: {
     number: number;
     hash: Hash;
@@ -27,8 +34,12 @@ export type CheckedList = {
     device: Uuid;
     deviceClass: DeviceClass;
     by: Uuid;
-    /** Whose place was taken: for `recovery_replace` alone. */
+    /** Whose place was taken: for `swap` and `recovery_replace` alone. */
     gone: Uuid | null;
+    /** The recovery key whose passkey was touched for it, beside the device that signed. */
+    touchedBy: Uuid | null;
+    /** Of a passkey that is taken off: a device added it that came onto the list after the one that signs. */
+    addedLater?: boolean | undefined;
     time: number;
     /** The pairing it answers. */
     request: Uuid | null;
@@ -37,6 +48,24 @@ export type CheckedList = {
   /** What the next entry is checked against: kept beside the number and the hash, and given to nobody. */
   state: Uint8Array;
 };
+
+/**
+ * What can be told of the copy of the chats without opening it. `version`: that of the key. `front` of a
+ * key: the newest one that its maker knew. The piece with the number 0 is the front.
+ */
+export type CheckedSealed = { copy: Uuid; version: number; by: Uuid } & (
+  | {
+      is: 'key';
+      to: Uuid;
+      /** Of the public key of that version: one for everybody. */
+      keyHash: Hash;
+      front: { revision: number; hash: Hash } | null;
+    }
+  | { is: 'piece'; number: number; revision: number }
+);
+
+/** `since`: which change gave the role. The smaller, the longer in it. */
+export type RosterPerson = { account: Uuid; role: Role; since: number };
 
 /**
  * The signatures, checked by the core's build for servers. Nothing here knows how. Whatever throws is a
@@ -59,6 +88,11 @@ export type SignatureChecks = {
     entries: readonly Uint8Array[],
     now: number,
   ) => CheckedList;
+  /**
+   * A key of the copy, a piece or its front: a device of the list signed it at the place where the list of
+   * `state` stands. Throws `list_older` for another place and `state_old` as `checkNext` does.
+   */
+  checkSealed: (state: Uint8Array, bytes: Uint8Array) => CheckedSealed;
   /** That this device signed the value for this session. Both are the server's own, never the request's. */
   checkProof: (
     device: { account: Uuid; device: Uuid; signatureKey: Uint8Array },
@@ -66,12 +100,17 @@ export type SignatureChecks = {
     value: Uint8Array,
     signature: Uint8Array,
   ) => void;
-  /** `now` in seconds. Throws `clock_wrong` for a good package whose time has not begun or is over. */
+  /**
+   * `now` in seconds. Throws `clock_wrong` for a good package whose time has not begun or is over, and
+   * another code for one that could bring nobody in. `expiresAt`, in seconds, stands in the package itself.
+   */
   checkPackage: (
     device: { account: Uuid; device: Uuid; signatureKey: Uint8Array },
     bytes: Uint8Array,
     now: number,
-  ) => void;
+  ) => { expiresAt: number };
+  /** Who is in a group by the roster beside a change, as whoever sent it says. It is not signed. */
+  readRoster: (roster: Uint8Array) => { people: readonly RosterPerson[] };
 };
 
 /** What the servers tell each other, once the transaction is committed: ids and places. */

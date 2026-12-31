@@ -25,7 +25,8 @@ export async function endEnvelopes(
 ): Promise<{ next: Uuid | null; ended: number }> {
   const { now, chats } = input;
   const old = at(after(now, -envelopesKeptSeconds));
-  // index: chat_queues_unswept, chat_cursors_pkey, chat_devices_pkey, chat_envelopes_pkey
+  // Somebody suspended is waited for, and nobody who left the room.
+  // index: chat_queues_unswept, chat_cursors_pkey, chat_devices_pkey, chat_envelopes_pkey, room_members_pkey
   const page = await tx.execute<{ id: string; upTo: string | null }>(
     sql`select q.id, greatest(
                (select max(e.place) from chat_envelopes e
@@ -37,7 +38,10 @@ export async function endEnvelopes(
                       (select min(k.fetched_place) from chat_cursors k
                        join chat_devices d on d.id = k.device_id and d.status = 'active'
                        where k.queue_id = q.id
-                         and (k.paused_place is not null
+                         and ((k.paused_place is not null and q.room_id is not null
+                               and exists (select 1 from room_members m
+                                           where m.room_id = q.room_id and m.user_id = d.account_id
+                                             and m.status = 'active'))
                               or exists (select 1 from ${peopleOf(sql`q`)} p
                                          where p.account_id = d.account_id))),
                       q.head_place) end) as "upTo"

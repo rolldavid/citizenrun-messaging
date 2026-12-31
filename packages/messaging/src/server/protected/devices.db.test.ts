@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { describe, expect, it, vi } from 'vitest';
@@ -17,7 +18,7 @@ import {
 import { claimPackages, countPackages, keyPackages } from './packages.ts';
 import { pairings, readPairing } from './pairings.ts';
 import { PROTECTED_STORE_TABLES } from './tables.ts';
-import { person, start } from './testing/chats.ts';
+import { person, ref, start } from './testing/chats.ts';
 import { entryHash, makeFake, readFake } from './testing/fake-checks.ts';
 import type { Entry } from './testing/fake-checks.ts';
 import { SECONDS, deviceOf, firstPhone, host, phone, protectedDatabase } from './testing/world.ts';
@@ -31,6 +32,12 @@ const { signInDevice } = deviceSignIns(host);
 /** What the old device seals for the new one; nothing here can read it. */
 const SEALED = new Uint8Array([4, 2]);
 
+/** The entry that puts a passkey's key on the list brings that key, sealed. */
+const passkeyFor = (entry: Uint8Array) =>
+  Buffer.from(entry).includes('"recovery_add"')
+    ? { credential: new Uint8Array([1]), sealed: new Uint8Array([2]) }
+    : null;
+
 /** Hands in an entry as the device `one`; `accepted` when it was taken. */
 async function hand(one: Phone, signed: SignedEntry, expected: number, session = one.session) {
   const added = await db().transaction((tx) =>
@@ -39,6 +46,7 @@ async function hand(one: Phone, signed: SignedEntry, expected: number, session =
       sessionId: session,
       entry: signed.entry,
       expected,
+      passkey: passkeyFor(signed.entry),
       now: NOW,
     }),
   );
@@ -84,16 +92,28 @@ async function link(
   two: Phone,
   alongside: Parameters<typeof approvePairing>[1]['alongside'] = () => Promise.resolve(7),
   lists = 0,
+  gone: string | null = null,
 ) {
   const { code } = await ask(two);
   await one.core.link.read(code.text, code.offer, SECONDS);
-  const approval = await one.core.link.approve(code.request, SECONDS);
+  return approve(one, code.request, alongside, lists, gone);
+}
+
+/** Says yes to a code that was read; also once more, when the own group had moved. */
+async function approve(
+  one: Phone,
+  request: string,
+  alongside: Parameters<typeof approvePairing>[1]['alongside'],
+  lists: number,
+  gone: string | null = null,
+) {
+  const approval = await one.core.link.approve(request, SECONDS, gone);
   const list = await readDeviceList(db(), { accountId: one.account });
   const approved = await db().transaction((tx) =>
     approvePairing(tx, {
       accountId: one.account,
       sessionId: one.session,
-      request: code.request,
+      request,
       entry: approval.entry,
       expected: list?.number ?? 0,
       answer: approval.answer,
@@ -105,7 +125,7 @@ async function link(
   if (approved.ok) {
     await one.core.lists.accepted(approval.entry);
   }
-  return { approved, request: code.request, approval };
+  return { approved, request, approval };
 }
 
 /** An account with two devices on its list. */
@@ -247,26 +267,48 @@ describe('the list of an account', () => {
   const listOf = async (one: Phone) => {
     const list = await readDeviceList(db(), { accountId: one.account });
     let last = readFake<Entry>(list?.entries.at(-1) ?? new Uint8Array(), 'entry');
-    const add = async (action: Entry['action'], device: string) => {
+    const add = async (
+      action: Entry['action'],
+      device: string,
+      deviceClass: Entry['deviceClass'] = action.startsWith('recovery_') ? 'recovery' : 'ios',
+    ) => {
       const entry = makeFake({
         ...last,
         number: last.number + 1,
         previous: entryHash(last),
         action,
         device,
-        deviceClass: action.startsWith('recovery_') ? 'recovery' : 'ios',
+        deviceClass,
         by: one.core.device.device,
+        touchedBy: action === 'recovery_remove' ? device : null,
         request: undefined as never,
       } as Entry);
       const { accountId, sessionId } = { accountId: one.account, sessionId: one.session };
       const added = await db().transaction((tx) =>
-        addEntry(tx, { accountId, sessionId, entry, expected: last.number, now: NOW }),
+        addEntry(tx, {
+          accountId,
+          sessionId,
+          entry,
+          expected: last.number,
+          passkey: passkeyFor(entry),
+          now: NOW,
+        }),
       );
       last = added.ok ? readFake<Entry>(entry, 'entry') : last;
       return added;
     };
     return { add, number: () => last.number };
   };
+
+  it('gets no device from an entry that takes a passkey off, whatever class that names', async () => {
+    const one = await firstPhone(db());
+    const { add } = await listOf(one);
+    const recovery = randomUUID();
+    await add('recovery_add', recovery);
+    expect(await add('recovery_remove', recovery, 'ios')).toMatchObject({ ok: true });
+    const devices = await readDevices(db(), { accountId: one.account, sessionId: one.session });
+    expect(devices).toMatchObject([{ device: one.core.device.device, isThis: true }]);
+  });
 
   it('names no device and no recovery key by an id that no answer can carry', async () => {
     const invalid = { ok: false, code: 'list_invalid' };
@@ -352,14 +394,15 @@ describe('the list of an account', () => {
     const { one, two } = await pair();
     const { listEntries, listReserve } = PROTECTED_LIMITS;
     const { add, number } = await listOf(one);
-    const recovery = randomUUID();
+    let recovery = randomUUID();
     const full = { ok: false, code: 'list_full' };
     while (number() < listEntries - listReserve) {
       const action = number() % 2 === 0 ? 'recovery_add' : 'recovery_remove';
+      recovery = action === 'recovery_add' ? randomUUID() : recovery;
       expect(await add(action, recovery)).toMatchObject({ ok: true });
       expect(await hasRecoveryKey(db(), one.account)).toBe(action === 'recovery_add');
     }
-    expect(await add('recovery_add', recovery)).toEqual(full);
+    expect(await add('recovery_add', randomUUID())).toEqual(full);
     expect(await add('remove', two.core.device.device)).toEqual({
       ok: true,
       number: listEntries - listReserve + 1,
@@ -749,9 +792,34 @@ describe('a pairing', () => {
     await one.core.lists.release(late.approval.entry);
     const seen: unknown[] = [];
     const place = (own: unknown) => Promise.resolve(seen.push(own));
-    const { approved } = await link(one, await phone(one.account), place, lists);
+    // The same code: the entry for it is signed, and no other may take its number.
+    const { approved } = await approve(one, late.request, place, lists);
     expect(approved).toMatchObject({ ok: true });
     expect(seen).toEqual([{ id, lists: lists + 1 }]);
+  });
+
+  it('puts a device in the place of another when the list is full', async () => {
+    const { one, two } = await pair();
+    const others: Phone[] = [];
+    for (let n = 3; n <= PROTECTED_LIMITS.devicesPerAccount; n += 1) {
+      const more = await phone(one.account);
+      expect((await link(one, more)).approved).toMatchObject({ ok: true, number: n });
+      others.push(more);
+    }
+    const comer = await phone(one.account);
+    const { approved, approval } = await link(one, comer, undefined, 0, two.core.device.device);
+    expect(approved).toMatchObject({ ok: true });
+    const devices = await devicesOf(one);
+    const stay = [one, ...others, comer].map(({ core }) => core.device.device);
+    expect([...devices].sort()).toEqual(stay.sort());
+    // Who went lost the session, and who came has one.
+    expect(await sessionDevice(two)).toBeNull();
+    expect(await toldOf(db(), two.session)).toEqual([{ ended: two.session }]);
+    expect(await sessionDevice(comer)).toMatchObject({ id: comer.core.device.device });
+    // Such an entry too comes only as the answer to a code.
+    const direct = { ...approval, view: undefined as never };
+    const list = await readDeviceList(db(), { accountId: one.account });
+    expect(await hand(one, direct, list?.number ?? 0)).toMatchObject({ ok: false });
   });
 
   it('is used once, and is over after ten minutes', async () => {
@@ -779,6 +847,30 @@ describe('a pairing', () => {
       ok: false,
       code: 'pairing_over',
     });
+  });
+
+  it('waits with its code when somebody else came back with a passkey within the hour', async () => {
+    const one = await firstPhone(db());
+    await withOwnGroup(one);
+    const two = await phone(one.account);
+    const { code } = await ask(two);
+    await one.core.link.read(code.text, code.offer, SECONDS);
+    await db().execute(
+      sql`update chat_identities
+          set returned_id = ${randomUUID()}::uuid,
+              returned_at = ${new Date(NOW.getTime() - 55 * MINUTE_MS).toISOString()}::timestamptz
+          where account_id = ${one.account}::uuid`,
+    );
+    const { entry, answer } = await one.core.link.approve(code.request, SECONDS);
+    const at = (now: Date) =>
+      db().transaction((tx) =>
+        approvePairing(tx, {
+          ...{ accountId: one.account, sessionId: one.session, request: code.request, now },
+          ...{ entry, answer, expected: 1, lists: 0, alongside: () => Promise.resolve(7) },
+        }),
+      );
+    expect(await at(NOW)).toEqual({ ok: false, code: 'wait_after_return', seconds: 300 });
+    expect(await at(later(5 * MINUTE_MS))).toMatchObject({ ok: true, number: 2 });
   });
 
   it('takes no entry that answers another one, and an entry of its kind comes no other way', async () => {
@@ -1047,24 +1139,25 @@ describe('packages', () => {
     const device = await deviceOf(db(), one);
     const own = await one.core.packages.make(11, false, SECONDS);
     const theirs = await other.core.packages.make(1, false, SECONDS);
-    const at = (seconds: number) => new Date(seconds * 1000);
-    const store = (packages: { package: Uint8Array; lastResort: boolean; expiresAt: Date }[]) =>
+    const store = (packages: { package: Uint8Array; lastResort: boolean }[]) =>
       db().transaction((tx) => storePackages(tx, { device, packages, now: NOW }));
-    const all = [...own.packages, ...theirs.packages].map((each) => ({
-      ...each,
-      expiresAt: at(each.expiresAt),
-    }));
+    const all = [...own.packages, ...theirs.packages];
     const no = { ok: false, code: 'package_invalid' };
     expect(await store(all.slice(0, 11))).toEqual(no);
     expect(await store(all.slice(10))).toEqual(no);
-    const [first] = all;
-    if (first === undefined) {
-      throw new Error('No package was made.');
-    }
+    const endsAt = (expiresAt: number) => {
+      const { account, device: id } = ref(one);
+      const made = { is: 'package', account, device: id, expiresAt };
+      return { package: makeFake(made), lastResort: false };
+    };
     const clock = { ok: false, code: 'clock_wrong' };
-    expect(await store([{ ...first, expiresAt: later(90 * DAY_MS) }])).toEqual(clock);
-    expect(await store([{ ...first, expiresAt: NOW }])).toEqual(clock);
+    expect(await store([endsAt(SECONDS + 90 * 86_400)])).toEqual(clock);
+    expect(await store([endsAt(SECONDS)])).toEqual(clock);
     expect(await countPackages(db(), device.id, NOW)).toBe(0);
+    // Its end is what stands in it, whatever is said beside it.
+    const short = { ...endsAt(SECONDS + 2), expiresAt: later(84 * DAY_MS) };
+    expect(await store([short])).toEqual({ ok: true, left: 1 });
+    expect(await countPackages(db(), device.id, later(3_000))).toBe(0);
   });
 });
 

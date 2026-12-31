@@ -18,7 +18,7 @@ import { roomWrites } from '../store/send.ts';
 import { idArray } from '../store/sql.ts';
 import type { ActiveDevice } from './sessions.ts';
 import { bytesOfHex, bytesParam } from './bytes.ts';
-import type { ProtectedHost } from './host.ts';
+import type { ProtectedHost, RosterPerson } from './host.ts';
 import {
   emitQueue,
   holdQueue,
@@ -29,9 +29,11 @@ import {
   settleChangeDue,
 } from './queues.ts';
 import type { ChangeDue, Queue } from './queues.ts';
-import { packageRefusal } from './packages.ts';
+import { checkedPackage } from './packages.ts';
 import type { PackageRefusal } from './packages.ts';
 import { noteFetched } from './read.ts';
+import { MARK_HASH } from './restore.ts';
+import { bookAfter, keepRoster } from './rosters.ts';
 import { holdPieces, treeBytesMax } from './trees.ts';
 
 // What a device puts into a chat: a text, a change of the group's keys, the start of a chat or period.
@@ -74,6 +76,8 @@ export type ChangeIn = {
   /** Nothing but new keys. Without it, one that moves nobody changes people or roles. */
   isRenewal: boolean;
   invitation: InvitationIn | null;
+  /** In a group: whom it leads to when people or roles change and no invitation brings it. */
+  roster: Uint8Array | null;
 };
 
 /** The first group of a chat, or of its next period. */
@@ -85,6 +89,8 @@ export type StartIn = {
   previousPlace: number | null;
   /** Null when there is no other device. */
   invitation: InvitationIn | null;
+  /** In a group without one: who is in it. A period of a group without either is refused. */
+  roster: Uint8Array | null;
   /** Stored with it, or neither of them. */
   text: TextIn | null;
 };
@@ -130,6 +136,34 @@ type May = { ok: true; isRequest: boolean; role: 'owner' | 'admin' | 'member' | 
 
 type Cursor = { status: 'active' | 'out'; sendNumber: number; isAsking: boolean };
 
+/** So many periods may be passed over at once: far more than a chat has begun since a backup. */
+const PERIODS_AHEAD = 1_000;
+
+/**
+ * What one person may do in a group, with all their devices, of what is counted for the whole group: so
+ * nobody uses it up for the others. Renewals of a day; and of an hour other changes that move no device,
+ * those that take a device in again, and the periods somebody begins.
+ */
+export const SHARE_OF_ONE = { renewals: 4, changes: 10 } as const;
+
+/**
+ * Whether more devices come into a group than have a place there: the rule by which the core picks those
+ * that fit. `people`: those with a device that stays. Somebody's first device takes any place that is
+ * left, and each further one leaves one free for everybody who can still come.
+ */
+export function takesTooMany(input: {
+  stays: number;
+  people: ReadonlySet<Uuid>;
+  comers: readonly Pick<DeviceRef, 'account'>[];
+}): boolean {
+  const { stays, people, comers } = input;
+  const { groupDevices, groupPeople } = PROTECTED_LIMITS;
+  const room = groupDevices - stays - comers.length;
+  const fresh = new Set(comers.map(({ account }) => account).filter((who) => !people.has(who)));
+  const keptFree = Math.max(0, groupPeople - people.size - fresh.size);
+  return room < (fresh.size === comers.length ? 0 : keptFree);
+}
+
 export function protectedWrites(
   host: Pick<ProtectedHost, 'checks' | 'emit' | 'isOpen' | 'store' | 'wake'>,
 ) {
@@ -165,12 +199,16 @@ export function protectedWrites(
       : { ok: true, place: Number(row.place), createdAt: toDate(row.createdAt) };
   }
 
-  /** The texts in a queue. While a request waits none of them ends, so this is how many were sent. */
+  /**
+   * The texts in a queue, but for the marks of a restore. While a request waits none of them ends, so this
+   * is how many were sent.
+   */
   async function countTexts(tx: Tx, queueId: string): Promise<number> {
     // index: chat_envelopes_pkey
     const [row] = await tx.execute<{ n: number }>(
       sql`select count(*)::int as n from chat_envelopes
-          where queue_id = ${queueId}::uuid and kind = 'text'`,
+          where queue_id = ${queueId}::uuid and kind = 'text'
+            and not (bytes is null and remove_hash = ${bytesParam(MARK_HASH)})`,
       'objects',
     );
     return row?.n ?? 0;
@@ -436,6 +474,10 @@ export function protectedWrites(
    * Whether these devices are those that may come and go: in come devices that belong into the group,
    * out go those that do not. One that is inside and asks for it goes out and in with one change.
    * `isStart`: nobody is inside before.
+   *
+   * Who is inside is what the senders of changes said, and a change itself cannot be read here. So in a
+   * group a book that was told something wrong can be put right: in comes also one that is inside by the
+   * book, and out goes also one that is not, unless it belongs there and stays out.
    */
   async function isFitting(
     tx: Tx,
@@ -445,9 +487,10 @@ export function protectedWrites(
       added: readonly DeviceRef[];
       removed: readonly DeviceRef[];
       isStart: boolean;
+      isGroup: boolean;
     },
-  ): Promise<boolean> {
-    const { queueId, device, added, removed, isStart } = input;
+  ): Promise<'no' | 'moves' | 'takes_again' | 'moves_nobody'> {
+    const { queueId, device, added, removed, isStart, isGroup } = input;
     const [comers, goers] = [added, removed].map(
       (refs) => new Set(refs.map((each) => each.device)),
     ) as [Set<string>, Set<string>];
@@ -457,24 +500,103 @@ export function protectedWrites(
       comers.has(device.id) ||
       goers.has(device.id)
     ) {
-      return false;
+      return 'no';
     }
     const places = await readPlaces(tx, queueId, [...new Set([...comers, ...goers, device.id])]);
-    return (
+    const isGood =
       places.get(device.id)?.isWanted === true &&
       added.every(({ account, device: id }) => {
         const place = places.get(id);
         return (
           place?.isWanted === true &&
           place.accountId === account &&
-          (isStart || !place.isInside || (place.asksAgain && goers.has(id)))
+          (isStart ||
+            !place.isInside ||
+            (place.asksAgain && goers.has(id)) ||
+            (isGroup && !goers.has(id)))
         );
       }) &&
       removed.every(({ device: id }) => {
         const place = places.get(id);
-        return place?.isInside === true && (!place.isWanted || (place.asksAgain && comers.has(id)));
-      })
+        return place?.isInside === true
+          ? !place.isWanted || (place.asksAgain && comers.has(id))
+          : isGroup && (place?.isWanted !== true || comers.has(id));
+      });
+    if (!isGood) {
+      return 'no';
+    }
+    const isInside = (id: string): boolean => places.get(id)?.isInside === true;
+    const asks = (id: string): boolean => places.get(id)?.asksAgain === true;
+    if (!isStart && [...comers].some((id) => isInside(id) && asks(id))) {
+      return 'takes_again';
+    }
+    return [...comers].some((id) => !isInside(id)) || [...goers].some(isInside)
+      ? 'moves'
+      : 'moves_nobody';
+  }
+
+  /** Null for one that cannot be read. */
+  function readPeopleIn(roster: Uint8Array): readonly RosterPerson[] | null {
+    try {
+      return host.checks.readRoster(roster).people;
+    } catch {
+      return null;
+    }
+  }
+
+  /** How many devices a held group has by the book. */
+  async function countInside(tx: Tx, queueId: string): Promise<number> {
+    // index: chat_cursors_pkey
+    const [row] = await tx.execute<{ n: number }>(
+      sql`select count(*)::int as n from chat_cursors
+          where queue_id = ${queueId}::uuid and status = 'active'`,
+      'objects',
     );
+    return row?.n ?? 0;
+  }
+
+  /**
+   * Whether a change brings more devices into a group than there are places. One place stays free for
+   * everybody who can still come: a second or later device of somebody takes none of those.
+   */
+  async function isOverfull(
+    tx: Tx,
+    {
+      queueId,
+      added,
+      removed,
+    }: { queueId: string } & Record<'added' | 'removed', readonly DeviceRef[]>,
+  ): Promise<boolean> {
+    const { groupDevices, groupPeople } = PROTECTED_LIMITS;
+    if (added.length === 0) {
+      return false;
+    }
+    const inside = await countInside(tx, queueId);
+    if (inside + added.length + groupPeople <= groupDevices) {
+      return false;
+    }
+    const places = await readPlaces(
+      tx,
+      queueId,
+      [...added, ...removed].map(({ device }) => device),
+    );
+    const isInside = ({ device }: DeviceRef): boolean => places.get(device)?.isInside === true;
+    const back = new Set(added.map(({ device }) => device));
+    // One that comes back with the change that takes it out keeps its place.
+    const goers = removed.filter((each) => isInside(each) && !back.has(each.device));
+    // index: chat_cursors_pkey, chat_devices_pkey
+    const people = await tx.execute<{ account: string }>(
+      sql`select distinct d.account_id as account
+          from chat_cursors k join chat_devices d on d.id = k.device_id
+          where k.queue_id = ${queueId}::uuid and k.status = 'active'
+            and k.device_id <> all(${idArray(goers.map(({ device }) => device))})`,
+      'objects',
+    );
+    return takesTooMany({
+      stays: inside - goers.length,
+      people: new Set(people.map(({ account }) => account)),
+      comers: added.filter((each) => !isInside(each)),
+    });
   }
 
   /**
@@ -531,6 +653,31 @@ export function protectedWrites(
     return counted.rowCount === 1;
   }
 
+  /** Counts a change of a group for the person who sent it. False when there were enough. */
+  async function countForOne(
+    tx: Tx,
+    given: { queueId: string; account: string; isRenewal: boolean; now: Date },
+  ): Promise<boolean> {
+    const { queueId, account, isRenewal, now } = given;
+    const since = new Date(now);
+    since.setUTCMinutes(0, 0, 0);
+    if (isRenewal) since.setUTCHours(0);
+    const [count, from, most] = isRenewal
+      ? [sql.raw('renewals'), sql.raw('renewals_since'), SHARE_OF_ONE.renewals]
+      : [sql.raw('changes'), sql.raw('changes_since'), SHARE_OF_ONE.changes];
+    const start = at(since);
+    // index: chat_people_pkey
+    const counted = await tx.execute<never>(
+      sql`insert into chat_people as mine (queue_id, account_id, ${count}, ${from})
+          values (${queueId}::uuid, ${account}::uuid, 1, ${start})
+          on conflict (queue_id, account_id) do update
+            set ${count} = case when mine.${from} = ${start} then mine.${count} + 1 else 1 end,
+                ${from} = ${start}
+            where mine.${from} is distinct from ${start} or mine.${count} < ${most}`,
+    );
+    return counted.rowCount === 1;
+  }
+
   /** Lets devices in at a place, and leaves there what they need to follow. */
   async function letIn(
     tx: Tx,
@@ -550,8 +697,8 @@ export function protectedWrites(
     // Who was there before may still fetch what came until now. Its numbers begin again with its keys.
     // index: chat_cursors_pkey
     await tx.execute<never>(
-      sql`insert into chat_cursors (queue_id, device_id, status, fetched_place)
-          select ${q}, id, 'active', ${place} from unnest(${idArray(comers)}) comer (id)
+      sql`insert into chat_cursors (queue_id, device_id, status, fetched_place, came_place)
+          select ${q}, id, 'active', ${place}, ${place} from unnest(${idArray(comers)}) comer (id)
           on conflict (queue_id, device_id) do update
             set status = 'active', send_number = 0, rejoin_package = null`,
     );
@@ -589,6 +736,7 @@ export function protectedWrites(
     const { invitation, removed } = change;
     if (
       change.change.length > PROTECTED_BYTES_MAX.change ||
+      (change.roster !== null && change.roster.length > PROTECTED_BYTES_MAX.roster) ||
       isInvitationTooLarge(invitation, PROTECTED_LIMITS.addPerChange)
     ) {
       return no('too_large');
@@ -615,28 +763,54 @@ export function protectedWrites(
       return late;
     }
     const added = invitation?.devices ?? [];
-    if (!(await isFitting(tx, { queueId, device, added, removed, isStart: false }))) {
+    const isGroup = queue.kind === 'group';
+    const given = { queueId, device, added, removed };
+    const fits = await isFitting(tx, { ...given, isStart: false, isGroup });
+    if (fits === 'no') {
+      return no('members_changed');
+    }
+    if (isGroup && (await isOverfull(tx, given))) {
+      return no('too_large');
+    }
+    // None: nobody comes and no role changes. A member's device may so take out a phone of somebody who left.
+    const roster = isGroup ? (invitation?.roster ?? change.roster) : null;
+    const by = { queue, account: accountId, sender: may.role, added, removed, now };
+    const said = roster === null ? null : readPeopleIn(roster);
+    const people = await bookAfter(tx, { ...by, isStart: false, people: said });
+    if (roster !== null && people === null) {
       return no('members_changed');
     }
     const lacking = await refusedTree(tx, queue, invitation, now);
     if (lacking !== null) {
       return lacking;
     }
-    // What brings somebody in or takes somebody out is never counted.
-    if (added.length === 0 && removed.length === 0) {
-      if (change.isRenewal && !(await countRenewal(tx, queueId, now))) {
+    // What brings somebody in or takes somebody out is not counted, for whoever is in or out by then is so
+    // once. A device that is taken in again can ask for it as often as it likes.
+    const again = { queueId, account: accountId, isRenewal: false, now };
+    if (isGroup && fits === 'takes_again' && !(await countForOne(tx, again))) {
+      return no('too_many_changes');
+    }
+    if (fits === 'moves_nobody') {
+      const isRepair = added.length > 0 || removed.length > 0;
+      const isRenewal = change.isRenewal && !isRepair;
+      const one = { queueId, account: accountId, isRenewal, now };
+      if (isGroup && !(await countForOne(tx, one))) {
+        return no(isRenewal ? 'later' : 'too_many_changes');
+      }
+      if (isRenewal && !(await countRenewal(tx, queueId, now))) {
         return no('later');
       }
-      if (!change.isRenewal && !(await countChange(tx, queueId, now))) {
+      // One that puts the book right costs its sender alone, for the others have to be able to do it too.
+      if (!isRenewal && !(isGroup && isRepair) && !(await countChange(tx, queueId, now))) {
         return no('too_many_changes');
       }
     }
     const place = queue.head + 1;
     const q = sql`${queueId}::uuid`;
     await tx.execute<never>(
-      sql`insert into chat_envelopes (queue_id, place, period, epoch, kind, bytes, created_at)
+      sql`insert into chat_envelopes (queue_id, place, period, epoch, kind, bytes, sender_id, created_at)
           values (${q}, ${place}, ${queue.period}, ${queue.epoch}, 'change',
-                  ${bytesParam(change.change)}, ${at(now)})`,
+                  ${bytesParam(change.change)}, ${isGroup ? device.id : null}::uuid, ${at(now)})`,
     );
     // index: chat_queues_pkey, chat_cursors_pkey, chat_welcomes_device
     await tx.execute<never>(
@@ -660,6 +834,9 @@ export function protectedWrites(
     if (invitation !== null) {
       await letIn(tx, { queueId, place, invitation, starter: null, now });
     }
+    if (people !== null) {
+      await keepRoster(tx, queueId, people);
+    }
     await settleChangeDue(tx, queueId);
     await emitQueue(tx, host, queue, { place, isText: false });
     return { ok: true, place, createdAt: now };
@@ -671,19 +848,34 @@ export function protectedWrites(
    */
   async function writeStart(
     tx: Tx,
-    input: { queue: Queue; device: ActiveDevice; start: StartIn; person: string | null; now: Date },
+    input: {
+      queue: Queue;
+      device: ActiveDevice;
+      role: May['role'];
+      start: StartIn;
+      person: string | null;
+      now: Date;
+    },
   ): Promise<{ ok: true; head: number } | WriteRefusal> {
-    const { queue, device, start, person, now } = input;
+    const { queue, device, role, start, person, now } = input;
     const { invitation, text } = start;
     const queueId = queue.id;
-    // Only its owner begins a group.
-    const role = queue.kind === 'group' ? 'owner' : null;
     const added = invitation?.devices ?? [];
+    const given = { queueId, device, added, removed: [] };
     // A chat with somebody who could not read it is none.
     if (
       (person !== null && !added.some(({ account }) => account === person)) ||
-      !(await isFitting(tx, { queueId, device, added, removed: [], isStart: true }))
+      (await isFitting(tx, { ...given, isStart: true, isGroup: queue.kind === 'group' })) === 'no'
     ) {
+      return no('members_changed');
+    }
+    const isGroup = queue.kind === 'group';
+    const roster = isGroup ? (invitation?.roster ?? start.roster) : null;
+    const by = { queue, account: device.accountId, sender: role, added, removed: [], now };
+    const said = roster === null ? null : readPeopleIn(roster);
+    const people = isGroup ? await bookAfter(tx, { ...by, isStart: true, people: said }) : null;
+    // A period says who is in it, also when a device begins it alone.
+    if (isGroup && people === null) {
       return no('members_changed');
     }
     const lacking = await refusedTree(tx, queue, invitation, now);
@@ -693,13 +885,18 @@ export function protectedWrites(
     const place = queue.head + 1;
     const q = sql`${queueId}::uuid`;
     await tx.execute<never>(
-      sql`insert into chat_envelopes (queue_id, place, period, epoch, kind, created_at)
-          values (${q}, ${place}, ${start.period}, ${start.epoch}, 'start', ${at(now)})`,
+      sql`insert into chat_envelopes (queue_id, place, period, epoch, kind, sender_id, created_at)
+          values (${q}, ${place}, ${start.period}, ${start.epoch}, 'start',
+                  ${isGroup ? device.id : null}::uuid, ${at(now)})`,
     );
+    // The tree of a group is new with it, and changes are large until its first devices have renewed.
+    // Only the owner begins one. A chat of two has a small tree and gets no new count, for either of
+    // them could begin periods for the sake of it.
     // index: chat_queues_pkey, chat_cursors_pkey, chat_invitations_pkey
     await tx.execute<never>(
       sql`update chat_queues
-          set period = ${start.period}, epoch = ${start.epoch}, head_place = ${place}
+          set period = ${start.period}, next_period = null, epoch = ${start.epoch}, head_place = ${place},
+              renewals_first = case when kind = 'group' then 0 else renewals_first end
           where id = ${q}`,
     );
     // What waited for the old group is of no use. Who belongs into the chat may still fetch from it.
@@ -715,6 +912,9 @@ export function protectedWrites(
       sql`update chat_cursors set status = 'out', rejoin_package = null where queue_id = ${q}`,
     );
     await letIn(tx, { queueId, place, invitation, starter: device.id, now });
+    if (people !== null) {
+      await keepRoster(tx, queueId, people);
+    }
     await settleChangeDue(tx, queueId);
     if (text === null) {
       return { ok: true, head: place };
@@ -730,12 +930,19 @@ export function protectedWrites(
   const hasFirstEpoch = ({ epoch, invitation }: StartIn): boolean =>
     epoch === (invitation === null ? 0 : 1);
 
-  const isStartTooLarge = ({ invitation, text }: StartIn): boolean =>
-    isInvitationTooLarge(invitation, PROTECTED_LIMITS.groupDevices) ||
+  const isStartTooLarge = ({ invitation, roster, text }: StartIn): boolean =>
+    (roster !== null && roster.length > PROTECTED_BYTES_MAX.roster) ||
+    // The device that begins it is one of them.
+    isInvitationTooLarge(invitation, PROTECTED_LIMITS.groupDevices - 1) ||
     (text !== null && isTextTooLarge(text));
 
+  /** The device that begins it is in already. */
+  const isStartOverfull = ({ invitation }: StartIn, accountId: string): boolean =>
+    invitation !== null &&
+    takesTooMany({ stays: 1, people: new Set([accountId]), comers: invitation.devices });
+
   /**
-   * A new group for a chat whose old one nobody can follow any more; in a group its owner begins it.
+   * A new group for a chat whose old one nobody can follow any more; in a group somebody who leads it begins it.
    * The first of two for one period counts.
    */
   async function startPeriod(
@@ -767,21 +974,30 @@ export function protectedWrites(
     if (!may.ok) {
       return may;
     }
-    if (may.role !== null && may.role !== 'owner') {
+    if (may.role === 'member') {
       return no('members_changed');
     }
     const queue = await holdQueue(tx, queueId);
     if (queue === null) {
       return no('not_found');
     }
-    if (start.period !== queue.period + 1) {
+    // After a restore the devices may be some periods ahead of what the server has.
+    if (start.period < queue.nextPeriod || start.period >= queue.nextPeriod + PERIODS_AHEAD) {
       return no('period_over');
     }
     if (start.previousPlace !== queue.head || !hasFirstEpoch(start)) {
       return no('epoch_over');
     }
+    // A period puts everybody out whom it does not bring in, so nobody begins one after the other.
+    const one = { queueId, account: accountId, isRenewal: false, now };
+    if (queue.kind === 'group' && isStartOverfull(start, accountId)) {
+      return no('too_large');
+    }
+    if (queue.kind === 'group' && !(await countForOne(tx, one))) {
+      return no('too_many_changes');
+    }
     const person = queue.kind === 'dm' ? await otherIn(tx, queueId, accountId) : null;
-    const begun = await writeStart(tx, { queue, device, start, person, now });
+    const begun = await writeStart(tx, { queue, device, role: may.role, start, person, now });
     if (!begun.ok) {
       throw new ChatRefusedError(begun);
     }
@@ -829,7 +1045,7 @@ export function protectedWrites(
   > {
     const { chat, of, device, start, now } = input;
     const { accountId } = device;
-    if (isStartTooLarge(start)) {
+    if (isStartTooLarge(start) || (of.kind === 'group' && isStartOverfull(start, accountId))) {
       return no('too_large');
     }
     const again = await readQueue(tx, chat);
@@ -901,7 +1117,9 @@ export function protectedWrites(
       );
     }
     const person = of.kind === 'dm' ? of.person : null;
-    const begun = await writeStart(tx, { queue, device, start, person, now });
+    // Only its owner begins a group.
+    const role = of.kind === 'group' ? 'owner' : null;
+    const begun = await writeStart(tx, { queue, device, role, start, person, now });
     if (!begun.ok) {
       throw new ChatRefusedError(begun);
     }
@@ -1007,9 +1225,9 @@ export function protectedWrites(
     const { queueId, device, package: bytes, now } = input;
     const { id, accountId: account, signatureKey } = device;
     const owner = { account, device: id, signatureKey };
-    const refusal = packageRefusal(host.checks, owner, bytes, now);
-    if (refusal !== null) {
-      return { ok: false, code: refusal };
+    const checked = checkedPackage(host.checks, owner, bytes, now);
+    if (!checked.ok) {
+      return checked;
     }
     if (bytes.length > PROTECTED_BYTES_MAX.package) {
       return { ok: false, code: 'package_invalid' };

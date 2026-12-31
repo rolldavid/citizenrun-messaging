@@ -30,6 +30,8 @@ export type QueueOfDevice = Pick<
   Queue,
   'id' | 'kind' | 'conversationId' | 'roomId' | 'period' | 'epoch' | 'head' | 'ended' | 'lists'
 > & {
+  /** The lowest number of the next period, since a restore and until one was begun. Null: the one after. */
+  nextPeriod: number | null;
   /** Up to where this device has said that it read. */
   fetched: number;
   /** False: another device still has to bring this one in, or it begins a new period. */
@@ -113,7 +115,7 @@ async function readSome(
           join chat_queues q on q.room_id = m.room_id
           where m.user_id = ${a} and m.status = 'active' and r.state <> 'hidden')
         select q.id, q.kind, q.conversation_id as "conversationId", q.room_id as "roomId", q.period,
-               q.epoch, q.head_place as head, q.ended_place as ended, q.lists,
+               q.next_period as "nextPeriod", q.epoch, q.head_place as head, q.ended_place as ended, q.lists,
                coalesce(k.fetched_place, 0) as fetched,
                coalesce(k.status = 'active', false) as "isInside",
                (select max(w.place) from chat_welcomes w
@@ -204,6 +206,8 @@ export type StoredEnvelope = {
   message: Uuid | null;
   /** Null for a start, once its author took it away, and when it is not for this device. */
   bytes: Uint8Array | null;
+  /** Which device sent a change of a group or began its period. Null for all else, and when the account is gone. */
+  sender: DeviceRef | null;
   createdAt: Date;
 };
 
@@ -237,11 +241,14 @@ export async function readEnvelopes(
     endedChange: string;
     /** Texts from the time of a suspension. Their places are named, and nothing else of them. */
     skipped: string;
+    /** Where this device came in. What was before is not even named. */
+    came: string;
     /** The person deleted the chat up to here. Of texts before it, too, the places alone are named. */
     cleared: string;
   }>(
     sql`select q.id as chat, q.head_place as head, q.ended_place as ended,
                q.ended_change as "endedChange", k.skipped::text as skipped,
+               k.came_place as came,
                coalesce((select said.cleared_place from chat_people said
                          where said.queue_id = q.id and said.account_id = ${input.accountId}::uuid),
                         0) as cleared
@@ -261,9 +268,12 @@ export async function readEnvelopes(
       more = true;
       break;
     }
-    // The sizes first, so that no more is read than goes out. index: chat_envelopes_pkey
+    // The sizes first, so that no more is read than goes out.
+    // index: chat_envelopes_pkey, chat_devices_pkey
     const rows = await db.execute<
-      Omit<StoredEnvelope, 'place' | 'epoch' | 'createdAt'> & {
+      Omit<StoredEnvelope, 'place' | 'epoch' | 'sender' | 'createdAt'> & {
+        senderAccount: string | null;
+        senderDevice: string | null;
         place: string;
         epoch: string;
         createdAt: PgInstant;
@@ -273,12 +283,14 @@ export async function readEnvelopes(
             select place, sum(coalesce(octet_length(bytes), 0) + 64) over (order by place)
                             - (coalesce(octet_length(bytes), 0) + 64) as before
             from (select place, bytes from chat_envelopes
-                  where queue_id = ${chat}::uuid and place > ${after}
+                  where queue_id = ${chat}::uuid and place > ${after} and place >= ${state.came}
                   order by place limit ${ENVELOPES_PER_CHAT}) first)
           select e.place, e.period, e.epoch, e.kind,
                  case when kept.is_given then e.message_id end as message,
-                 case when kept.is_given then e.bytes end as bytes, e.created_at as "createdAt"
+                 case when kept.is_given then e.bytes end as bytes, e.created_at as "createdAt",
+                 d.account_id as "senderAccount", d.id as "senderDevice"
           from chat_envelopes e
+          left join chat_devices d on d.id = e.sender_id
           cross join lateral (select e.kind <> 'text' or (e.place > ${state.cleared}
                                 and not e.place <@ ${state.skipped}::int8multirange)
                                 as is_given) kept
@@ -286,8 +298,9 @@ export async function readEnvelopes(
           where e.queue_id = ${chat}::uuid order by e.place`,
       'objects',
     );
-    const envelopes = rows.map((row) => ({
+    const envelopes = rows.map(({ senderAccount: account, senderDevice: device, ...row }) => ({
       ...row,
+      sender: account === null || device === null ? null : { account, device },
       place: Number(row.place),
       epoch: Number(row.epoch),
       createdAt: toDate(row.createdAt),

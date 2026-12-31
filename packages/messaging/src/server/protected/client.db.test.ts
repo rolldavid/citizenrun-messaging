@@ -555,6 +555,19 @@ describe('how far somebody has read, and "Delete conversation"', () => {
     expect(await listOf(again)).toHaveLength(1);
   });
 
+  it('stays as it is when a month goes by in another world on this database', async () => {
+    const [ahead, { world, ann, ben, chat }] = [await two(), await two()];
+    // The request stands, and he has not heard of it yet.
+    ben.kill();
+    await ann.write(chat, 'hello');
+    await ahead.world.pass(31 * 86_400);
+    await ahead.ann.engine.sync();
+    await ben.restart();
+    const message = world.newMessage();
+    await ben.engine.send({ chat, message, content: say('from ben') });
+    expect(await listOf(ben)).toMatchObject([{ chat, isRequest: true }]);
+  });
+
   it('declines a request without a word to who asked', async () => {
     const { world, ann, ben, chat } = await two();
     await ann.write(chat, 'hello');

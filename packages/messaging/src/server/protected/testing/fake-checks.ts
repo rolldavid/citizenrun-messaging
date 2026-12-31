@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { FAKE_MARK, fakeHash, isInTime } from '../../../protected/testing/fake-core.ts';
 import { PROTECTED_LIMITS, ProtectedError } from '../../../protected/types.ts';
 import type { DeviceClass, Hash, ListAction, Uuid } from '../../../protected/types.ts';
-import type { CheckedList, SignatureChecks } from '../host.ts';
+import type { CheckedList, RosterPerson, SignatureChecks } from '../host.ts';
 
 // The checks of a server for the core of tests, which signs nothing: what it makes is read, and a chain
 // that does not hold is refused. Every key it has is the hash of the device's id.
@@ -58,7 +58,7 @@ type FakeState = {
 };
 
 const { listEntries, listReserve } = PROTECTED_LIMITS;
-const TAKES_OFF: readonly ListAction[] = ['remove', 'recovery_remove', 'recovery_replace'];
+const TAKES_OFF: readonly ListAction[] = ['remove', 'recovery_remove', 'recovery_replace', 'swap'];
 
 const checkList: SignatureChecks['checkList'] = (account, entries, now) =>
   readOn(account, { devices: [], last: null }, entries, now);
@@ -155,9 +155,68 @@ function readOn(
   return { account, identity, number, hash: newest.hash, devices, newest, state };
 }
 
+type FakeSeal = {
+  account: Uuid;
+  identity: Hash;
+  by: Uuid;
+  list: { number: number; hash: Hash };
+};
+type FakeNamed = { revision: number; hash: Hash };
+type FakeKey = FakeSeal & {
+  is: 'copy_key';
+  to: Uuid;
+  key: { copy: Uuid; front: FakeNamed | null; seeds: { version: number; seed: string }[] };
+};
+type FakePiece = FakeSeal & {
+  is: 'piece';
+  copy: Uuid;
+  key: number;
+  number: number;
+  revision: number;
+};
+
+function readSealed(bytes: Uint8Array): FakeKey | FakePiece {
+  try {
+    return readFake<FakeKey>(bytes, 'copy_key');
+  } catch {
+    return readFake<FakePiece>(bytes, 'piece');
+  }
+}
+
+const checkSealed: SignatureChecks['checkSealed'] = (state, bytes) => {
+  const { account, devices, last } = (() => {
+    try {
+      return readFake<FakeState>(state, 'state of a list');
+    } catch {
+      throw new ProtectedError('state_old');
+    }
+  })();
+  const sealed = readSealed(bytes);
+  const { by, list } = sealed;
+  if (sealed.account !== account || sealed.identity !== last.identity) {
+    throw new ProtectedError('malformed');
+  }
+  if (list.number !== last.number || list.hash !== entryHash(last)) {
+    throw new ProtectedError('list_older');
+  }
+  if (!devices.some((one) => one.device === by && one.deviceClass !== 'recovery')) {
+    throw new ProtectedError('not_a_member');
+  }
+  if (sealed.is === 'piece') {
+    const { is, copy, key: version, number, revision } = sealed;
+    return { is, copy, version, by, number, revision };
+  }
+  const { to, key } = sealed;
+  const { copy, front } = key;
+  const newest = key.seeds.at(-1);
+  const keyHash = fakeHash(`public key of ${newest?.seed ?? ''}`);
+  return { is: 'key', copy, version: newest?.version ?? 0, by, to, keyHash, front };
+};
+
 export const fakeChecks: SignatureChecks = {
   checkList,
   checkNext,
+  checkSealed,
   hashOf: (bytes) => fakeHash(bytes.join()),
   // The core of tests does not say which device it is, for it has no keys.
   checkProof: ({ account }, session, value, signature) => {
@@ -179,5 +238,11 @@ export const fakeChecks: SignatureChecks = {
       refuse();
     }
     if (!isInTime(given.expiresAt, now)) throw new ProtectedError('clock_wrong');
+    return { expiresAt: given.expiresAt };
   },
+  readRoster: (roster) => ({
+    people: readFake<{ is: 'roster'; people: RosterPerson[] }>(roster, 'roster').people.map(
+      ({ account, role, since }) => ({ account, role, since }),
+    ),
+  }),
 };

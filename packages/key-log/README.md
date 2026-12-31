@@ -69,13 +69,24 @@ A change comes in with the next run, so **within one to two minutes** when the j
 
 ## A database that was set back
 
-Every epoch goes, encrypted, to a store outside the database that writes each key once (`LogStore`). No epoch is made while the one before is not there. Each run first compares:
+Every epoch goes, encrypted, to a store outside the database that writes each key once (`LogStore`), **before it is committed**: nobody is shown an epoch that is not outside. A writer that ends between the two leaves a page without an epoch, and the next run makes that epoch out of the page. Each run first compares:
 
 - **The store is further:** the database was set back. The missing epochs are made again out of the store. The same entries give the same roots, so nobody ever sees a second truth. A state that is older for a while is a true one. Forgotten names are emptied again as well.
-- **Pages are missing** (`journal_gap`): the log stands still and gives out nothing. Put back a newer backup, or call `acceptLostJournal` when this database is the newest there is.
-- **Another root for one epoch** (`split`): it stands still for good. A new log needs a new secret and an app that names it.
+- **Pages are missing** (`journal_gap`): the log stands still and gives out nothing. A page that only the listing lacks is none of them: each is asked for by its name. When the page is there again the next run goes on by itself. Else put back a newer backup, or call `acceptLostJournal` when this database is the newest there is. `standing` says how far each of the two goes.
+- **Another root for one epoch** (`split`): the same entries give another tree than the page or the database says. It stands still for good. A new log needs a new secret and an app that names it.
+- **Another key signed** the newest state or the next page (`wrong_key`), as when the writer was started with a wrong secret; **or the signature does not hold, or the application says that another state was shown** (`unproven`). The log stands still, signs nothing and gives out nothing. Every run looks again, and it goes on by itself when all holds: a mistake of the host never ends a log.
 
-The pages are kept for 35 days. A backup may not be older than that. Left open: a database set back by exactly the one epoch whose page had not reached the store yet.
+- **Database and pages went back together:** `source.seen()` keeps, in the application's database, the newest state anybody may have been shown. A log that is behind it stands still (`journal_gap`), also after `acceptLostJournal`, for another epoch under a number that was shown would be a second truth. Another root under that number is `unproven`: either of the two databases may be the wrong one, and a person looks which. A log that is gone altogether is not begun anew (`no_log`).
+
+**Everything goes on from a signed state.** Before a run extends the newest state or signs it again, it checks its own signature on it, and that of each page it takes. Whoever may write in the database or in the store, and has no key that signs, can stop the log for as long as that stands there, and cannot change it. After a change of the key the former public one is named in `olderSigners`.
+
+The log takes no page away. A page holds names, so it should not stay for ever, and the host drops it: when every backup it still keeps has that epoch, and never the newest page. Whoever checks the log from its first epoch needs no pages. The steps in the database are kept for good, and they name nobody.
+
+**So an honest restore never signs a second root for an epoch.** A witness and a device see at most a state that is older for a while; run the log to its end before the server answers again. Two roots under one epoch are therefore no restore, and nobody has to believe that they are one.
+
+When the database of the application was set back as well, `changedSince(writer, time)` names all that changed in the log since then, as far as the journal goes. The application wants each of these names again with what is true there now: what it lost and the log has comes back as `list_behind`, a person it no longer knows is given up.
+
+If database and journal are both lost, the log is over. A new one has new secrets, and an app has to name it. It never goes on under the old ones.
 
 ## What others learn
 

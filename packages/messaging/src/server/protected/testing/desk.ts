@@ -117,10 +117,12 @@ const changeIn = (body: ChangeBody): ChangeIn => ({
   ...body,
   change: bytesOf(body.change),
   invitation: invitationIn(body.invitation),
+  roster: body.roster == null ? null : bytesOf(body.roster),
 });
 const startIn = (body: StartBody): StartIn => ({
   ...body,
   invitation: invitationIn(body.invitation),
+  roster: body.roster == null ? null : bytesOf(body.roster),
   text: body.text === null ? null : textIn(body.text),
 });
 
@@ -614,7 +616,8 @@ export class Desk implements OfficeOfTests {
       const queue = await readQueueOfDevice(this.db, { ...at, queueId: id, sees });
       if (queue === null) no('not_found');
       const known = query['known'];
-      return readPeople(this.db, id, known === undefined ? null : Number(known));
+      const asked = { viewer: me.account, now: this.#date() };
+      return readPeople(this.db, id, known === undefined ? null : Number(known), asked);
     },
     'POST /chat-queues/envelopes': async (me, { body }) => {
       const at = await this.#at(me);
