@@ -1967,7 +1967,7 @@ function fakeCore(
         call(() => {
           const record = records.find((one) => one.key === `chat/${chat}/group`);
           if (record === undefined) {
-            return refuse('unknown_chat');
+            return refuse('state_damaged');
           }
           const kept = read(record) as StoredChat;
           chats.set(chat, kept);
@@ -1984,6 +1984,9 @@ function fakeCore(
           if (start.kind === 'dm' && start.roster.length !== 2) {
             return refuse('binding_mismatch');
           }
+          const inside = start.roster.map((person) => person.account);
+          if (new Set(inside).size !== inside.length) return refuse('malformed');
+          if (start.period < 1 || !inside.includes(account)) return refuse('binding_mismatch');
           const place = (start.previousPlace ?? 0) + 1;
           const old = settledOf(chats.get(start.chat));
           if (old !== undefined) {
@@ -2107,6 +2110,8 @@ function fakeCore(
         }),
       join: (join) =>
         call(() => {
+          // The real one opens no invitation, and uses up no keys, while its device is on no list.
+          if (own.state !== 'active' && own.state !== 'waiting') refuse('device_not_active');
           joinChat(join);
           return {
             writes: [ownRecord(), chatRecord(join.expected.chat)],
@@ -2138,6 +2143,18 @@ function fakeCore(
             roster = role === null ? others : [...others, withList(of, role, change.now, before)];
           }
           const { good: added, unusable } = readPackages(change.add, change.now);
+          // Nobody is taken out who is not in it, or who has a place there: in a chat of two only whom the
+          // lists take out, or who comes back by the same change.
+          const due = new Set(
+            (wholeOf(change.chat, change.now, null).needed?.remove ?? []).map(keyOf),
+          );
+          for (const one of (plain(change.remove) as DeviceRef[]).map(keyOf)) {
+            if (!chat.members.some((member) => keyOf(member) === one))
+              return refuse('not_a_member');
+            const comes = change.add.some((back) => keyOf(back) === one);
+            const isDue = comes || due.has(one) || chat.binding.kind === 'group';
+            if (!isDue) return refuse('change_refused');
+          }
           // Somebody who was to be taken in again by a bad package stays.
           const bad = new Set(unusable.map(keyOf));
           const remove = (plain(change.remove) as DeviceRef[]).filter(
@@ -2334,6 +2351,7 @@ function fakeCore(
         }),
       forget: (chat) =>
         call(() => {
+          chatOf(chat);
           chats.delete(chat);
           return { writes: [{ key: `chat/${chat}/group`, value: null }] };
         }),
@@ -2587,6 +2605,7 @@ function fakeCore(
     if (binding.contractVersion > PROTECTED_LIMITS.contractVersion) {
       refuse('too_new');
     }
+    if (join.place < 1) refuse('wrong_period');
     // The real one checks every device against its person's list. In a group that may come later.
     const isUnknown =
       binding.kind !== 'group' &&
