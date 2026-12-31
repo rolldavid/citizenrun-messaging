@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, sep } from 'node:path';
+import { join, posix, relative, sep } from 'node:path';
 import { PACKAGE_DIR, ROOT, output } from './repo.ts';
 import { tarball } from './tarball.ts';
 
@@ -66,8 +66,23 @@ export function publishedManifest(manifest: Manifest): Manifest {
 
 /** The entry that only a preview has, and the one folder of tests it brings. */
 export const PREVIEW_ENTRY = './protected/testing';
-const PREVIEW_FILES = /^dist\/protected\/testing\/(?:index|fake-core)\.(?:d\.ts|js)$/;
+const PREVIEW_FILES = /^dist\/protected\/testing\/(?:index|fake-[a-z]+)\.(?:d\.ts|js)$/;
 const isOfTests = (name: string): boolean => /(?:^|\/)testing\//.test(name);
+
+/** What a packed file imports of the package itself and does not find there. Types name their source. */
+export function missingFiles(files: ReadonlyMap<string, Buffer>): string[] {
+  const missing: string[] = [];
+  for (const [name, bytes] of files) {
+    if (!/\.(?:js|d\.ts)$/.test(name)) continue;
+    const text = bytes.toString('utf8');
+    for (const [, path = ''] of text.matchAll(/\b(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g)) {
+      const target = posix.join(posix.dirname(name), path);
+      const wanted = name.endsWith('.js') ? target : target.replace(/(?:\.d)?\.[jt]s$/, '.d.ts');
+      if (!files.has(wanted)) missing.push(`${name}: ${path}`);
+    }
+  }
+  return missing;
+}
 
 /**
  * Compiles the package into a folder of its own and packs it. `preview`: the number of a build that is no
@@ -99,6 +114,8 @@ export function build(preview: number | null = null): Build {
         if (!isOfTests(name) || PREVIEW_FILES.test(name)) files.set(name, readFileSync(path));
       }
     }
+    const missing = missingFiles(files);
+    if (missing.length > 0) throw new Error(`Not in the package:\n${missing.join('\n')}`);
     const fileName = `${manifest.name.replace('@', '').replace('/', '-')}-${manifest.version}.tgz`;
     return { manifest, files, fileName, bytes: tarball(files) };
   } finally {
