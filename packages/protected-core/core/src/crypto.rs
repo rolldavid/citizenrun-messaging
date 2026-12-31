@@ -122,6 +122,12 @@ impl Crypto {
         })
     }
 
+    /// Whether anything can be sealed for this public key: whoever names one that is none would stop every
+    /// device that has to.
+    pub fn can_seal_for(&self, key: &[u8]) -> bool {
+        self.hpke_seal(key, "trial", &[], &[]).is_ok()
+    }
+
     pub fn hpke_open(
         &self,
         private: &[u8],

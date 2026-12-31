@@ -591,3 +591,63 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
     assert_eq!(named, [Uid(id_of([2; 16])), Uid(id_of([5; 16]))]);
     assert_eq!(made.invitation.unwrap().devices.len(), 2);
 }
+
+/// Everything in it is signed as it should be. One of its two keys is none, and nobody could write a change
+/// for a group it is in.
+#[test]
+fn a_package_whose_keys_nothing_can_be_sealed_for_is_refused() {
+    use openmls_traits::signatures::Signer;
+
+    use crate::wire::{Reader, Writer};
+    let (mut ann, _) = device(1);
+    let good = ann.package(false, now()).unwrap();
+    let keys = ann.device.keys.pair().unwrap();
+    let crypto = Crypto::default();
+    let signed = |label: &str, content: &[u8]| {
+        let label = format!("MLS 1.0 {label}");
+        let content = Writer::default().vec(label.as_bytes()).vec(content).done();
+        keys.signer(crypto.0.crypto()).sign(&content).unwrap()
+    };
+    let with = |init: Option<&[u8]>, own: Option<&[u8]>| {
+        let mut r = Reader::plain(&good);
+        let (message, head) = (r.take(4).unwrap(), r.take(4).unwrap());
+        let init_key = r.vec().unwrap();
+        let own_key = r.vec().unwrap();
+        let leaf = r.rest();
+        // The key it signs with, the credential, what it is able to, its time, its extensions.
+        r.vec().unwrap();
+        assert_eq!(r.u16().unwrap(), 1);
+        r.vec().unwrap();
+        for _ in 0..5 {
+            r.vec().unwrap();
+        }
+        assert_eq!(r.u8().unwrap(), 1);
+        r.take(16).unwrap();
+        r.vec().unwrap();
+        let leaf = &leaf[..leaf.len() - r.rest().len()];
+        r.vec().unwrap();
+        let extensions = r.rest();
+        r.vec().unwrap();
+        let extensions = &extensions[..extensions.len() - r.rest().len()];
+        let leaf = Writer::default()
+            .vec(own.unwrap_or(own_key))
+            .raw(leaf)
+            .done();
+        let leaf = Writer::default()
+            .raw(&leaf)
+            .vec(&signed("LeafNodeTBS", &leaf));
+        let package = Writer::default().raw(head).vec(init.unwrap_or(init_key));
+        let package = package.raw(&leaf.done()).raw(extensions).done();
+        let signature = signed("KeyPackageTBS", &package);
+        let whole = Writer::default().raw(message).raw(&package);
+        whole.vec(&signature).done()
+    };
+    assert!(read_package(&crypto, &with(None, None), now()).is_ok());
+    let bad = vec![0xff; crypto.new_hpke_keys().unwrap().public.len()];
+    for one in [with(Some(&bad), None), with(None, Some(&bad))] {
+        assert_eq!(
+            read_package(&crypto, &one, now()).err(),
+            Some(Error::Malformed)
+        );
+    }
+}

@@ -70,7 +70,7 @@ struct Dev {
     id: [u8; 16],
     keys: SignatureKeyPair,
     class: Class,
-    /// What the key of the copy is sealed for. The list looks at its length alone.
+    /// What the key of the copy is sealed for. The list looks whether anything can be.
     copy: Vec<u8>,
 }
 fn dev(c: &Crypto, class: Class) -> Dev {
@@ -79,7 +79,7 @@ fn dev(c: &Crypto, class: Class) -> Dev {
         id,
         keys: c.new_keys().unwrap(),
         class,
-        copy: vec![id[0]; COPY_PUBLIC],
+        copy: c.new_hpke_keys().unwrap().public,
     }
 }
 fn first(c: &Crypto, account: [u8; 16], d: &Dev) -> Vec<u8> {
@@ -275,7 +275,7 @@ fn comes_back_into_a_full_list(c: &Crypto, list: &mut Both, phone: &Dev, key: &D
         .iter()
         .any(|d| d.device == phone.id));
 
-    // With room in the list it is an ordinary addition or nothing.
+    // With room in the list as well, for a thief's device may have come before.
     let last = list.chatting().last().unwrap().device;
     let mut with_room = list.clone();
     let leaves = Dev {
@@ -293,7 +293,9 @@ fn comes_back_into_a_full_list(c: &Crypto, list: &mut Both, phone: &Dev, key: &D
     let mut early = after(&with_room, replace, &next, key);
     early.gone = Some(gone);
     let early = early.sign(c, &key.keys, Some(&next.keys)).unwrap();
-    assert_eq!(refused(&with_room, &early), Error::ListInvalid);
+    with_room.next(c, &early).unwrap();
+    assert!(with_room.device(&gone).is_none() && with_room.device(&next.id).is_some());
+    assert_eq!(with_room.chatting().count(), DEVICES_PER_ACCOUNT - 1);
 }
 
 /// A device of a full list lets another one in for one that goes, in one entry.
@@ -391,6 +393,25 @@ fn an_entry_names_the_keys_of_the_copy_and_none_of_them_twice() {
             ..add(&list)
         };
         assert_eq!(refused(&list, of_signer, &phone, &tablet), Error::Malformed);
+    }
+    // One that nothing can be sealed for would keep everybody on the list.
+    let mut half = c.new_hpke_keys().unwrap().public;
+    half[..1_184].fill(0xff);
+    for bad in [vec![0xff; COPY_PUBLIC], half] {
+        let bad = Some(bad);
+        let (of_comer, of_signer) = (bad.clone(), bad);
+        for entry in [
+            Entry {
+                copy: of_comer,
+                ..add(&list)
+            },
+            Entry {
+                signer_copy: of_signer,
+                ..add(&list)
+            },
+        ] {
+            assert_eq!(refused(&list, entry, &phone, &tablet), Error::ListInvalid);
+        }
     }
     // The newcomer signed the one of its own: whoever lets it in cannot name another one.
     let entry = add(&list);
@@ -755,8 +776,18 @@ fn touched(
     by: &Dev,
     passkey: &Dev,
 ) -> Vec<u8> {
+    touched_at(c, list, of, (by, NOW), passkey)
+}
+fn touched_at(
+    c: &Crypto,
+    list: &List,
+    of: (Action, &Dev, Option<&Dev>),
+    (by, time): (&Dev, u64),
+    passkey: &Dev,
+) -> Vec<u8> {
     let (action, d, gone) = of;
     let mut entry = after(list, action, d, by);
+    entry.time = time;
     entry.gone = gone.map(|gone| gone.id);
     entry.touch = Some(passkey.id);
     let comer = entry.expects.map(|expects| {
@@ -797,12 +828,15 @@ fn who_came_first_takes_off_who_came_later_and_the_others_wait_or_touch() {
         (Action::Remove, &one, &three),
         (Action::Remove, &two, &three),
         (Action::RecoveryAdd, &other, &two),
+        // The first device had added it.
         (Action::RecoveryRemove, &key, &one),
         (Action::RecoveryRemove, &key, &three),
     ] {
         assert_eq!(at(action, of, by, NOW), refused);
         assert_eq!(at(action, of, by, late - 1), refused);
-        assert_eq!(at(action, of, by, late), Ok(()));
+        let is_passkey = action == Action::RecoveryRemove;
+        let in_time = if is_passkey { refused } else { Ok(()) };
+        assert_eq!(at(action, of, by, late), in_time);
         let with_touch = touched(&c, &list, (action, of, None), by, &key);
         assert_eq!(try_one(&list, with_touch.clone()), Ok(()));
         // The touch of somebody who is not on the list, of a device, and one that was changed or taken away.
@@ -829,12 +863,25 @@ fn who_came_first_takes_off_who_came_later_and_the_others_wait_or_touch() {
     let new_keys = dev(&c, Class::Ios);
     let entry = dated(&c, &list, Action::Replace, &new_keys, &one, NOW + 3 * DAY);
     list.next(&c, &entry).unwrap();
+    // Also that of the first device.
+    let entry = dated(
+        &c,
+        &list,
+        Action::RecoveryAdd,
+        &other,
+        &new_keys,
+        NOW + 3 * DAY,
+    );
+    assert_eq!(try_one(&list, entry), Ok(()));
+    assert_eq!(list.came_at(&new_keys.id), Some(1));
+    assert_eq!(list.came_at(&one.id), Some(1));
+    assert_eq!(list.came_at(&three.id), Some(4));
     assert_eq!(list.devices[0].device, new_keys.id);
     assert_eq!(list.devices[0].since, NOW);
     let try_late = |of, by, time| try_one(&list, dated(&c, &list, Action::Remove, of, by, time));
     assert_eq!(try_late(&two, &new_keys, NOW + 3 * DAY), Ok(()));
     assert_eq!(try_late(&new_keys, &two, NOW + 3 * DAY), refused);
-    // With the first one gone, the next one is the first.
+    // With the first one gone nobody is: else a thief would only have to wait for that.
     let entry = dated(
         &c,
         &list,
@@ -844,12 +891,64 @@ fn who_came_first_takes_off_who_came_later_and_the_others_wait_or_touch() {
         NOW + 3 * DAY,
     );
     list.next(&c, &entry).unwrap();
-    let adds = |by| {
-        let entry = dated(&c, &list, Action::RecoveryAdd, &other, by, NOW + 3 * DAY);
+    let adds = |by, time| {
+        let entry = dated(&c, &list, Action::RecoveryAdd, &other, by, time);
         try_one(&list, entry)
     };
-    assert_eq!(adds(&two), Ok(()));
-    assert_eq!(adds(&three), refused);
+    for by in [&two, &three] {
+        assert_eq!(adds(by, NOW + 3 * DAY), refused);
+        assert_eq!(adds(by, late), Ok(()));
+        let of_other = (Action::RecoveryAdd, &other, None);
+        let with_touch = touched_at(&c, &list, of_other, (by, NOW + 3 * DAY), &key);
+        assert_eq!(try_one(&list, with_touch), Ok(()));
+    }
+}
+
+/// A thief's device fills the places for passkeys. Whoever came before it takes them off without having one,
+/// and nobody does the same to a passkey of somebody who came before.
+#[test]
+fn passkeys_of_a_later_device_go_without_a_touch_and_no_others() {
+    let c = Crypto::default();
+    let [one, two, three] = [Class::Ios, Class::Android, Class::Web].map(|class| dev(&c, class));
+    let mut list = Both::begin(&c, ANN, &first(&c, ANN, &one)).unwrap();
+    for new in [&two, &three] {
+        let entry = with(&c, &list, Action::Add, new, &one);
+        list.next(&c, &entry).unwrap();
+    }
+    let late = NOW + 7 * DAY;
+    let [of_one, of_two] = [(); 2].map(|()| dev(&c, Class::Recovery));
+    for (key, by) in [(&of_one, &one), (&of_two, &two)] {
+        let entry = dated(&c, &list, Action::RecoveryAdd, key, by, late);
+        list.next(&c, &entry).unwrap();
+    }
+    let off = Action::RecoveryRemove;
+    let refused = Err(Error::ListInvalid);
+    let check = |list: &Both, one: &Dev, two: Option<&Dev>| {
+        let tries = |of, by| {
+            let entry = dated(&c, list, off, of, by, late + 30 * DAY);
+            list.clone().next(&c, &entry)
+        };
+        assert_eq!(tries(&of_two, one), Ok(()));
+        for by in [Some(one), two, Some(&three)].into_iter().flatten() {
+            assert_eq!(tries(&of_one, by), refused);
+        }
+        for by in [two, Some(&three)].into_iter().flatten() {
+            assert_eq!(tries(&of_two, by), refused);
+        }
+    };
+    check(&list, &one, Some(&two));
+    // New keys change nothing, and it holds when that device has gone.
+    let [new_one, new_two] = [Class::Ios, Class::Android].map(|class| dev(&c, class));
+    for (new, by) in [(&new_one, &one), (&new_two, &two)] {
+        let entry = dated(&c, &list, Action::Replace, new, by, late);
+        list.next(&c, &entry).unwrap();
+        let one = if new.id == new_one.id { new } else { &new_one };
+        let two = if new.id == new_two.id { new } else { &two };
+        check(&list, one, Some(two));
+    }
+    let entry = dated(&c, &list, Action::Remove, &new_two, &new_one, late);
+    list.next(&c, &entry).unwrap();
+    check(&list, &new_one, None);
 }
 
 /// Nobody's list becomes invalid: the rule begins with the first entry of the version that has it.

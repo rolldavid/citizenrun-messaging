@@ -69,6 +69,8 @@ const SAME: Record<string, number> = {
   FILE_BYTES: LIMITS.fileBytes,
   ARCHIVE_LINES: LIMITS.archivePieceBytes,
   ARCHIVE_FRONT: LIMITS.archiveFrontBytes,
+  COPY_VERSIONS: LIMITS.copyVersions,
+  COPY_COUNT_MAX: LIMITS.turnMax,
   RECOVERY_KEYS: LIMITS.recoveryKeysPerAccount,
   PASSKEY_HELD: LIMITS.passkeyHeldSeconds,
   LIST_HEAD: BYTES.listHead,

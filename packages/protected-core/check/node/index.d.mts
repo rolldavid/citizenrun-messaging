@@ -16,7 +16,13 @@ export type CheckedList = {
   number: number;
   hash: string;
   /** Who is on the list now, the recovery key included. */
-  devices: { device: string; deviceClass: DeviceClass; signatureKey: string }[];
+  devices: {
+    device: string;
+    deviceClass: DeviceClass;
+    signatureKey: string;
+    /** Whether the list names its key for the copy. Nobody can seal one for a device without. */
+    hasCopyKey: boolean;
+  }[];
   newest: {
     number: number;
     hash: string;
@@ -28,6 +34,11 @@ export type CheckedList = {
     gone: string | null;
     /** The recovery key whose passkey was touched for it, beside the device that signed. */
     touchedBy: string | null;
+    /**
+     * For `recovery_remove`: whether a device had added this passkey that came onto the list after the one
+     * that signs. That needs no touch; every other one is refused without `touchedBy`.
+     */
+    addedLater: boolean;
     time: number;
     /** The pairing it answers. */
     request: string | null;
@@ -79,6 +90,8 @@ export type CheckedSealed =
       version: number;
       by: string;
       to: string;
+      /** Of the public key that belongs to this version. The same in all keys of one version. */
+      keyHash: string;
       front: { revision: number; hash: string } | null;
     }
   | {
@@ -96,8 +109,9 @@ export type CheckedSealed =
  * device has to learn the list first. `not_a_member`: whoever signed it is not on the list.
  *
  * Whether it opens nobody but the devices can tell. The rest is for the caller to compare: `version`, `to`,
- * `number` and `revision` with the request, and `front` with the fronts it has. A key that names a later
- * front than there is, or another one of that revision, would keep every device from reading.
+ * `number` and `revision` with the request, `front` with the fronts it has, and `keyHash`: new keys are taken
+ * only when all of them name the same one, and a key of the same version for a newcomer only with the one that
+ * is there. Else a device could give each of the others another key.
  */
 export declare function checkSealed(state: Uint8Array, bytes: Uint8Array): CheckedSealed;
 /** `value` and `session` are the server's own, never those of the request. */

@@ -13,12 +13,14 @@ use zeroize::{Zeroize, Zeroizing};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::types::HpkeKeyPair;
 
-use crate::copy::{check_lines, front_plain, identity_of, CopyKey, Named, Piece, Shelf, FRONT};
+use crate::copy::{
+    add_older, check_lines, copy_of, front_plain, CopyKey, Named, Piece, SealedKey, Shelf, FRONT,
+};
 use crate::core::{Core, SignedEntry};
 use crate::crypto::{Crypto, Key, Sealed};
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
-use crate::limits::{max, ARCHIVE_STALE, CONTRACT_VERSION, PASSKEY_HELD};
+use crate::limits::{max, ARCHIVE_STALE, CONTRACT_VERSION, COPY_COUNT_MAX, PASSKEY_HELD};
 use crate::lists::{claims, hash_of, sign_comer, Action, Class, Comer, Entry, List};
 use crate::state::{DeviceState, Keys};
 use crate::wire::{Format, Hash, Id, Reader, Writer};
@@ -55,17 +57,35 @@ pub struct RecoveryRecord {
     /// Came back with a passkey, and the server has not said yet that it took the entry.
     is_restoring: bool,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Copy {
     key: CopyKey,
     /// Whether the server has this copy.
     is_taken: bool,
     /// The version the server has. It is another one than that of `key` when the newest does not open here.
     newest: u32,
+    /// Whether this device has to turn the key before it writes, though it is the newest: it knows a seed
+    /// better than the others or one they lack, or one that came after it made the key. That one could have given a passkey
+    /// something else, which nobody sees but whoever comes back with it.
+    #[serde(default)]
+    is_split: bool,
     /// The key as it is once an entry stands that this device signed.
     next: Option<(Hex<48>, CopyKey)>,
+    /// What to go back to when the server did not take the key made here. It may have taken the entry alone:
+    /// somebody goes, whatever is wrong with the keys.
+    #[serde(default)]
+    before: Before,
     shelf: Shelf,
     written_at: u64,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Before {
+    /// The server has shown the key there is.
+    #[default]
+    Over,
+    Nothing,
+    Was(Box<Copy>),
 }
 impl Copy {
     fn new(key: CopyKey, now: u64) -> Self {
@@ -73,7 +93,9 @@ impl Copy {
             newest: key.version(),
             key,
             is_taken: false,
+            is_split: false,
             next: None,
+            before: Before::Over,
             shelf: Shelf::default(),
             written_at: now,
         }
@@ -81,7 +103,16 @@ impl Copy {
 }
 impl Copy {
     fn is_of_now(&self, left_at: u32) -> bool {
+        self.is_newest(left_at) && !self.is_split
+    }
+    fn is_newest(&self, left_at: u32) -> bool {
         self.key.at >= left_at && self.key.version() == self.newest
+    }
+    /// What opened a piece of its version is the seed of it.
+    fn learn_from(&mut self, piece: &Piece) {
+        if let Some((version, seed)) = &piece.opens {
+            self.is_split |= self.key.proved(*version, seed);
+        }
     }
 }
 /// The passkey that goes onto the list, and one that allows it.
@@ -160,10 +191,13 @@ pub struct FrontView {
     pub revision: u32,
     /// The highest number first.
     pub pieces: Vec<PieceView>,
-    /// A device of the list wrote what nobody can read. The rest is what was known before it.
+    /// A device of the list wrote what nobody can read, or nothing opens the copy here. The rest is what was
+    /// known before it.
     pub is_damaged: bool,
+    /// Something newer was given or named, and nothing opened it: the latest may be missing.
+    pub is_behind: bool,
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct WrittenPiece {
     pub number: u32,
     pub revision: u32,
@@ -204,6 +238,24 @@ pub struct Former {
     list: List,
     key: CopyKey,
     shelf: Shelf,
+}
+
+/// What a passkey opens of a copy.
+#[derive(Default)]
+struct Found {
+    key: Option<CopyKey>,
+    /// The version the server has.
+    newest: u32,
+    is_split: bool,
+    shelf: Shelf,
+    front: Option<FrontView>,
+}
+/// None for what a device of the list made for nobody. That the list is too short stays an error.
+fn readable<T>(read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Err(Error::ArchiveDamaged | Error::Malformed) => Ok(None),
+        read => read.map(Some),
+    }
 }
 
 struct FromPasskey {
@@ -310,6 +362,7 @@ impl Shelf {
         let pieces = self.index.iter().rev();
         FrontView {
             is_damaged: data.is_none(),
+            is_behind: false,
             data: data.unwrap_or_default(),
             revision: self.front.map_or(0, |is| is.revision),
             pieces: pieces
@@ -341,18 +394,69 @@ impl Core {
         let copy = self.recovery.copy.as_mut();
         copy.ok_or(Error::CopyKeyUnavailable)
     }
+    fn has_left(&self, copy: &Id) -> bool {
+        self.recovery.left.contains(&Uid(*copy))
+    }
     /// Puts another copy in the place of the one before, which never comes back.
-    fn put_copy(&mut self, copy: Option<Copy>) {
+    /// While the server has not taken the new one, the one before can come back.
+    fn put_copy(&mut self, mut copy: Option<Copy>) {
         let record = &mut self.recovery;
-        if let Some(copy) = &copy {
-            record.left.retain(|id| *id != copy.key.copy);
+        let was = record.copy.take();
+        let mut gone = Vec::new();
+        match (&mut copy, was) {
+            (Some(copy), was) if !copy.is_taken => {
+                copy.before = match was {
+                    None => Before::Nothing,
+                    Some(was) if matches!(was.before, Before::Over) => Before::Was(Box::new(was)),
+                    Some(was) => {
+                        gone.push(was.key.copy);
+                        was.before
+                    }
+                };
+            }
+            (_, Some(was)) => {
+                gone.push(was.key.copy);
+                if let Before::Was(before) = was.before {
+                    gone.push(before.key.copy);
+                }
+            }
+            (_, None) => {}
         }
-        if let Some(before) = std::mem::replace(&mut record.copy, copy) {
-            let id = before.key.copy;
-            if record.copy.as_ref().is_none_or(|now| now.key.copy != id) {
+        let now = copy.as_ref().map(|copy| copy.key.copy);
+        record.left.retain(|id| Some(*id) != now);
+        record.copy = copy;
+        for id in gone {
+            if Some(id) != now && !record.left.contains(&id) {
                 record.left.push(id);
-                let over = record.left.len().saturating_sub(LEFT);
-                record.left.drain(..over);
+            }
+        }
+        let over = record.left.len().saturating_sub(LEFT);
+        record.left.drain(..over);
+    }
+    /// The server never took the key made here: back to the one before.
+    fn undo_key(&mut self) {
+        let Some(copy) = self.recovery.copy.take() else {
+            return;
+        };
+        self.recovery.copy = match copy.before {
+            Before::Over => Some(copy),
+            Before::Nothing => None,
+            Before::Was(was) if was.key.copy == copy.key.copy => Some(Copy {
+                shelf: copy.shelf,
+                written_at: copy.written_at,
+                ..*was
+            }),
+            Before::Was(was) => Some(*was),
+        };
+    }
+    /// The server has shown the key there is, so nobody goes back behind it.
+    fn confirm_key(&mut self) {
+        let Some(copy) = &mut self.recovery.copy else {
+            return;
+        };
+        if let Before::Was(was) = std::mem::take(&mut copy.before) {
+            if was.key.copy != copy.key.copy {
+                self.recovery.left.push(was.key.copy);
             }
         }
     }
@@ -485,14 +589,14 @@ impl Core {
         let add = Action::RecoveryAdd;
         let signed = self.sign_with(add, device, class, public, Some(comer), None, touch, now)?;
         let sealed = seal_key(&self.crypto, &account, &device, &expects, &keys, passkey)?;
-        self.note_signed(&signed.entry)?;
         if self.recovery.copy.is_none() {
             let key = CopyKey::new(&self.crypto, self.own()?.number())?;
             self.put_copy(Some(Copy::new(key, now)));
         }
-        self.recovery.unchecked.push(Uid(device));
         let copy = self.keys_for(&signed.entry)?;
+        self.recovery.unchecked.push(Uid(device));
         self.save_recovery()?;
+        self.note_signed(&signed.entry)?;
         Ok(RecoverySetup {
             made: EntryWithCopy { signed, copy },
             passkey: SealedPasskey {
@@ -570,13 +674,14 @@ impl Core {
 
     // --------------------------------------------------------------------------- the key of the copy
 
-    /// Ends every call that signs an entry of the own list.
+    /// Ends every call that signs an entry of the own list. The entry is noted at the end, so that none is
+    /// pending after a failure.
     pub(crate) fn with_copy(&mut self, signed: SignedEntry) -> Result<EntryWithCopy> {
-        self.note_signed(&signed.entry)?;
         let copy = self.keys_for(&signed.entry)?;
         if copy.is_some() {
             self.save_recovery()?;
         }
+        self.note_signed(&signed.entry)?;
         Ok(EntryWithCopy { signed, copy })
     }
 
@@ -590,9 +695,18 @@ impl Core {
         Ok(after)
     }
 
-    /// The keys that go with an entry of this device. None: it does not have the key of now, it goes itself
-    /// and would know the next one, or the copy ends with the last passkey.
+    /// The keys that go with an entry of this device. Nobody stays on a list, and nobody who comes back with
+    /// a passkey stays away, because something is wrong with the copy: that entry goes without keys then.
     fn keys_for(&mut self, entry: &[u8]) -> Result<Option<CopyKeys>> {
+        let goes_first = self.recovery.is_restoring || claims(entry)?.0.action.takes_off();
+        match self.keys_with(entry) {
+            Err(_) if goes_first => Ok(None),
+            keys => keys,
+        }
+    }
+    /// None: it does not have the key of now, it goes itself and would know the next one, or the copy ends
+    /// with the last passkey.
+    fn keys_with(&mut self, entry: &[u8]) -> Result<Option<CopyKeys>> {
         let after = self.after(entry)?;
         let hash = Hex(after.hash());
         let (entry, _) = after.entries.last().ok_or(Error::Internal)?;
@@ -608,7 +722,7 @@ impl Core {
         let comer = entry.device;
         let is_restoring = self.recovery.is_restoring;
         let copy = self.recovery.copy.as_ref().filter(|_| !is_last && !goes);
-        let Some(copy) = copy.filter(|copy| is_restoring || copy.is_of_now(left_at)) else {
+        let Some(copy) = copy.filter(|copy| is_restoring || copy.is_newest(left_at)) else {
             return Ok(None);
         };
         // A device that comes back with a passkey turns a key that is due as well.
@@ -622,13 +736,7 @@ impl Core {
             Some((_, key)) => key.clone(),
             None if turns && copy.is_taken => {
                 let front = copy.shelf.front.or(copy.key.front);
-                let turned = copy.key.turned(&self.crypto, copy.newest, number, front);
-                match turned {
-                    Ok(key) => key,
-                    // Nobody stays on a list because the copy is at its end.
-                    Err(Error::ArchiveFull) => return Ok(None),
-                    Err(other) => return Err(other),
-                }
+                copy.key.turned(&self.crypto, copy.newest, number, front)?
             }
             // Nobody has a copy that the server never had, and whoever goes may have seen its key.
             None if turns => CopyKey::new(&self.crypto, number)?,
@@ -710,24 +818,65 @@ impl Core {
         if !self.is_on_own_list() {
             return Err(Error::DeviceNotActive);
         }
-        let is_due = self.copy_now().is_err();
-        let piece = front.map(|bytes| self.open_own(FRONT, bytes)).transpose()?;
         let own = self.own()?.clone();
+        let id = front.and_then(copy_of).map(|(_, id)| id);
+        let is_behind =
+            |copy: &Copy| from < copy.key.version() || id.is_some_and(|id| id != copy.key.copy.0);
+        if self.recovery.copy.as_ref().is_some_and(is_behind) {
+            self.undo_key();
+        }
+        // Nothing opens the copy here, and its front says which one it is.
+        let unknown = match id {
+            Some(id) if self.recovery.copy.is_none() && !self.has_left(&id) => {
+                Some(CopyKey::unknown(id))
+            }
+            _ => None,
+        };
+        let piece = match (front, &unknown) {
+            (Some(bytes), Some(key)) => Some(key.open_piece(&self.crypto, &own, FRONT, bytes)?),
+            (Some(bytes), None) => Some(self.open_own(FRONT, bytes)?),
+            (None, _) => None,
+        };
+        if let Some(key) = unknown {
+            let mut copy = Copy::new(key, 0);
+            copy.is_taken = true;
+            self.put_copy(Some(copy));
+        }
         let copy = self.copy_mut()?;
         if !copy.is_taken {
             return Err(Error::CopyKeyUnavailable);
         }
-        let is_due = is_due || from != copy.key.version();
+        let version = copy.key.version();
+        let is_due = copy.key.at < own.left_at() || version != copy.newest || from != version;
         let view = match piece {
             None => None,
             Some(piece) => {
                 let time = piece.time;
-                let data = copy.shelf.take_front(&copy.key, piece, is_due)?;
+                copy.learn_from(&piece);
+                let mut taken = copy
+                    .shelf
+                    .take_front(&own, &copy.key, piece.clone(), is_due);
+                // What the key says of a later one was wrong, or the server keeps that one back. The next key
+                // names the one there is.
+                let is_missing = copy.key.front.is_some()
+                    && matches!(taken, Err(Error::ArchiveOlder | Error::ArchiveDamaged));
+                if is_missing {
+                    let mut without = copy.key.clone();
+                    without.front = None;
+                    taken = copy.shelf.take_front(&own, &without, piece, is_due);
+                }
+                let mut view = copy.shelf.view(taken?);
+                view.is_behind = is_missing;
                 copy.written_at = time;
-                Some(copy.shelf.view(data))
+                Some(view)
             }
         };
-        let front = copy.shelf.front.or(copy.key.front);
+        // Without a front at the server the key names none of a device that has gone.
+        let front = if front.is_some() {
+            copy.shelf.front
+        } else {
+            copy.shelf.binding(&own)
+        };
         let key = copy.key.clone();
         let key = key.turned(&self.crypto, from, own.number(), front)?;
         let to: Vec<Id> = own.devices.iter().map(|d| d.device).collect();
@@ -752,20 +901,37 @@ impl Core {
         }
         let own = self.device.device.0;
         let private = self.device.copy_private(&self.crypto)?;
-        let key = CopyKey::open(&self.crypto, self.own()?, &own, &private, sealed);
-        let key = key.map_err(|error| match error {
-            Error::ArchiveDamaged | Error::Malformed => Error::CopyKeyUnavailable,
-            other => other,
-        })?;
+        let sealed = SealedKey::read(&self.crypto, self.own()?, &own, sealed);
+        let sealed = readable(sealed)?.ok_or(Error::CopyKeyUnavailable)?;
+        if let Some(copy) = &self.recovery.copy {
+            if sealed.is_instead_of(&self.crypto, &copy.key)? {
+                self.undo_key();
+            }
+        }
+        let Some(key) = readable(sealed.open(&self.crypto, &private))? else {
+            // Whoever has none at all knows now which copy it is, and makes the next key of it.
+            if self.recovery.copy.is_none() && !self.has_left(&sealed.copy()) {
+                let mut copy = Copy::new(CopyKey::unknown(sealed.copy()), now);
+                (copy.newest, copy.is_taken) = (sealed.version(), true);
+                self.put_copy(Some(copy));
+                self.save_recovery()?;
+            }
+            return Err(Error::CopyKeyUnavailable);
+        };
         self.take_key(key, now)?;
         self.save_recovery()
     }
 
     fn take_key(&mut self, key: CopyKey, now: u64) -> Result<()> {
-        if self.recovery.left.contains(&key.copy) {
+        if self.has_left(&key.copy.0) {
             return Err(Error::ArchiveOlder);
         }
-        let left_at = self.own()?.left_at();
+        let own = self.own()?;
+        let left_at = own.left_at();
+        let came_at = |id: &Id| own.came_at(id).unwrap_or(u32::MAX);
+        let is_of_later = key
+            .by
+            .is_some_and(|by| came_at(&by.0) > came_at(&self.device.device.0));
         // Whoever made it may have gone since. It is no reason to give up one that is there.
         let is_past = key.at < left_at;
         match &mut self.recovery.copy {
@@ -777,6 +943,8 @@ impl Core {
                     return Err(Error::ArchiveOlder);
                 }
                 let at = copy.key.at;
+                let shows_own = key.has(&copy.key);
+                let is_whole = copy.key.is_whole_in(&key);
                 copy.key = key.joined(&copy.key).ok_or(Error::CopyKeyUnavailable)?;
                 // The same version is sealed for others at other places of the list.
                 if !is_later {
@@ -784,12 +952,18 @@ impl Core {
                 }
                 copy.newest = copy.key.version();
                 copy.is_taken = true;
+                if is_later {
+                    copy.is_split = is_of_later || !is_whole;
+                }
                 copy.next = None;
+                if shows_own {
+                    self.confirm_key();
+                }
             }
             Some(copy) if copy.is_taken && is_past => return Err(Error::ArchiveOlder),
             _ => {
                 let mut copy = Copy::new(key, now);
-                copy.is_taken = true;
+                (copy.is_taken, copy.is_split) = (true, is_of_later);
                 self.put_copy(Some(copy));
             }
         }
@@ -803,15 +977,17 @@ impl Core {
         self.must_be_active()?;
         self.copy_now()?;
         let piece = front.map(|bytes| self.open_own(FRONT, bytes)).transpose()?;
+        let own = self.own()?.clone();
         let copy = self.copy_mut()?;
         let seen = match piece {
             None => {
-                copy.shelf.take_none(&copy.key)?;
+                copy.shelf.take_none(&own, &copy.key)?;
                 None
             }
             Some(piece) => {
                 let time = piece.time;
-                let data = copy.shelf.take_front(&copy.key, piece, false)?;
+                copy.learn_from(&piece);
+                let data = copy.shelf.take_front(&own, &copy.key, piece, false)?;
                 copy.written_at = time;
                 Some(copy.shelf.view(data))
             }
@@ -831,7 +1007,7 @@ impl Core {
         if number == FRONT {
             return Err(Error::Malformed);
         }
-        let identity = identity_of(bytes);
+        let identity = copy_of(bytes).map(|(identity, _)| identity);
         if let Some(former) = &mut self.former {
             if identity == Some(former.list.identity) {
                 let Former { list, key, shelf } = former;
@@ -843,7 +1019,9 @@ impl Core {
             return Err(Error::DeviceNotActive);
         }
         let piece = self.open_own(number, bytes)?;
-        let read = self.copy_mut()?.shelf.take_piece(number, piece)?;
+        let copy = self.copy_mut()?;
+        copy.learn_from(&piece);
+        let read = copy.shelf.take_piece(number, piece)?;
         self.save_recovery()?;
         Ok(read)
     }
@@ -883,7 +1061,8 @@ impl Core {
         lines: &str,
         now: u64,
     ) -> Result<WrittenPiece> {
-        if number == FRONT || lines.len() > max::ARCHIVE_LINES {
+        let is_count = number.max(revision) <= COPY_COUNT_MAX;
+        if number == FRONT || !is_count || lines.len() > max::ARCHIVE_LINES {
             return Err(Error::Malformed);
         }
         check_lines(lines)?;
@@ -908,6 +1087,9 @@ impl Core {
             return Err(Error::ArchiveOlder);
         }
         let revision = shelf.front.map_or(0, |is| is.revision) + 1;
+        if revision > COPY_COUNT_MAX {
+            return Err(Error::ArchiveFull);
+        }
         let named = shelf.named();
         let written = self.write(FRONT, revision, &front_plain(&named, data), now)?;
         if written.bytes.0.len() > max::ARCHIVE_FRONT {
@@ -922,6 +1104,7 @@ impl Core {
     }
 
     pub fn recovery_taken(&mut self, revision: u32) -> Result<()> {
+        let by = self.device.device;
         let shelf = &mut self.copy_mut()?.shelf;
         // Said twice.
         if shelf.front.is_some_and(|is| is.revision == revision) {
@@ -929,7 +1112,8 @@ impl Core {
         }
         let written = shelf.written.take_if(|(is, _)| is.revision == revision);
         let (front, index) = written.ok_or(Error::ArchiveOlder)?;
-        shelf.set(front, index);
+        shelf.set(front, by, index);
+        self.confirm_key();
         self.save_recovery()
     }
 
@@ -937,8 +1121,8 @@ impl Core {
 
     /// A new device without any other one. `entries` is the whole list as the server has it. Until the
     /// server has taken the entry this is called again, with the list as it is then. `gone` is the device
-    /// the person gives up for this one, and only a full list allows it. When the copy or its front was
-    /// written on a longer list, nothing is signed.
+    /// the person gives up for this one, and a full list wants it. When the copy or its front was written on
+    /// a longer list, nothing is signed.
     pub fn recovery_restore(
         &mut self,
         held: &Id,
@@ -970,7 +1154,7 @@ impl Core {
         let opened = open_key(&self.crypto, &account, given.passkey, passkey)?;
         let mut list = List::new_here(&self.crypto, account, &given.entries, now)?;
         self.is_no_shorter(&list)?;
-        let (key, newest, shelf, front) = self.open_all(&list, &opened, passkey, &given)?;
+        let found = self.open_all(&list, &opened, passkey, &given)?;
         let own = self.device.device.0;
         let keys = self.device.keys.pair()?;
         let mut entries = given.entries;
@@ -995,23 +1179,25 @@ impl Core {
             .copy
             .as_mut()
             .and_then(|copy| copy.next.take());
-        let copy = key.map(|key| Copy {
+        let front = found.front;
+        let copy = found.key.map(|key| Copy {
             next,
-            newest,
+            newest: found.newest,
+            is_split: found.is_split,
             is_taken: true,
-            shelf,
+            shelf: found.shelf,
             ..Copy::new(key, now)
         });
         self.put_copy(copy);
         self.recovery.is_restoring = true;
         self.set_own(list)?;
-        self.note_signed(&entry)?;
         let copy = if is_on_it {
             None
         } else {
             self.keys_for(&entry)?
         };
         self.save_recovery()?;
+        self.note_signed(&entry)?;
         Ok(Restored { entry, copy, front })
     }
 
@@ -1035,64 +1221,109 @@ impl Core {
 
     /// What a passkey opens of a copy, by the list it belongs to. The signing key comes first: nobody but
     /// the passkey can have sealed it, so it says that the list is a true one.
-    #[allow(clippy::type_complexity)]
+    ///
+    /// A device of the list may have signed keys and fronts that say something false. Each that opens counts,
+    /// and none of them stands in the way of the others.
     fn open_all(
         &self,
         list: &List,
         opened: &Opened,
         passkey: &FromPasskey,
         given: &Given<'_>,
-    ) -> Result<(Option<CopyKey>, u32, Shelf, Option<FrontView>)> {
+    ) -> Result<Found> {
         if !opened.is_on(list) {
             return Err(Error::ArchiveDamaged);
         }
-        let mut shelf = Shelf::default();
-        let private = &passkey.pair.private;
         let Some((newest, _)) = given.copies.first() else {
             if !given.fronts.is_empty() {
                 return Err(Error::Malformed);
             }
-            return Ok((None, 0, shelf, None));
+            return Ok(Found::default());
         };
-        // One that a device of the list made for nobody does not hide the one before.
-        let mut key = Err(Error::ArchiveDamaged);
+        let crypto = &self.crypto;
+        let private = &passkey.pair.private;
+        let (mut sealed, mut keys) = (Vec::new(), Vec::new());
         for (_, bytes) in &given.copies {
-            key = CopyKey::open(&self.crypto, list, &opened.device, private, bytes);
-            if !matches!(key, Err(Error::ArchiveDamaged | Error::Malformed)) {
-                break;
+            if let Some(one) = readable(SealedKey::read(crypto, list, &opened.device, bytes))? {
+                if let Some(key) = readable(one.open(crypto, private))? {
+                    keys.push((key, one.by()));
+                }
+                sealed.push(one);
             }
         }
-        let (newest, key) = (*newest, key?);
-        if newest < key.version() {
+        // It is one copy, and whoever began it came before a thief.
+        let oldest = keys.iter().min_by_key(|(key, _)| key.version());
+        let copy = oldest.map(|(key, _)| key.copy);
+        let copy = copy.or(sealed.first().map(|one| Uid(one.copy())));
+        let copy = copy.ok_or(Error::ArchiveDamaged)?;
+        keys.retain(|(key, _)| key.copy == copy);
+        let of_copy = sealed.iter().filter(|one| one.copy() == copy.0);
+        let named = of_copy.map(|one| (one.version(), one.key_hash()));
+        let hints: Vec<(Named, bool)> = keys
+            .iter()
+            .filter_map(|(key, _)| Some((key.front?, key.at >= list.left_at())))
+            .collect();
+        let all = CopyKey::of_all(crypto, list, keys, &named.collect())?;
+        // Nothing opens it: then the next version begins with nothing older, and nothing is deleted by it.
+        let (mut key, mut is_split) = all.unwrap_or((CopyKey::unknown(copy.0), false));
+        if *newest < key.version() {
             return Err(Error::Malformed);
         }
-        let is_due = newest != key.version() || key.at < list.left_at();
-        let mut front = None;
+
+        // One of a device that has gone counts when a key made since names it, or when nobody has made one.
+        let is_due = *newest != key.version() || key.at < list.left_at();
+        let mut fronts = Vec::new();
         for bytes in &given.fronts {
-            let piece = match key.open_piece(&self.crypto, list, FRONT, bytes) {
-                Err(Error::ArchiveDamaged | Error::Malformed) => continue,
-                other => other?,
-            };
-            if front.is_none() {
-                match shelf.take_front(&key, piece, is_due) {
-                    Err(Error::ArchiveDamaged) => {}
-                    taken => front = Some(taken?),
-                }
-            } else if let Some((index, data)) = piece.front() {
-                shelf.index = index;
-                front = Some(Some(data));
-            }
-            if matches!(front, Some(Some(_))) {
-                break;
-            }
+            let piece = readable(key.open_piece(crypto, list, FRONT, bytes))?;
+            let counts =
+                |piece: &Piece| piece.is_here || is_due || hints.contains(&(piece.is, true));
+            fronts.extend(piece.filter(counts));
         }
-        if given.fronts.is_empty() {
-            shelf.take_none(&key)?;
-        } else if front.is_none() {
+        if fronts.is_empty() && !given.fronts.is_empty() {
             return Err(Error::ArchiveDamaged);
         }
-        let front = front.map(|data| shelf.view(data));
-        Ok((Some(key), newest, shelf, front))
+        // The server's word is the first one, unless somebody on the list wrote a later one. After a device was
+        // taken off there may be later ones of that device behind it.
+        let first = fronts.first().map_or(0, |piece| piece.is.revision);
+        let is_now = |piece: &Piece| piece.is_here && piece.is.revision > first;
+        let now = fronts.iter().filter(|piece| is_now(piece));
+        let now = now.max_by_key(|piece| piece.is.revision).or(fronts.first());
+        let now = now.cloned();
+        fronts.sort_by_key(|piece| std::cmp::Reverse(piece.is.revision));
+        fronts.splice(0..0, now.clone());
+        let mut shelf = Shelf::default();
+        let mut data = None;
+        for piece in &fronts {
+            if let Some((version, seed)) = &piece.opens {
+                is_split |= key.proved(*version, seed);
+            }
+            if let Some((index, words)) = piece.front() {
+                add_older(&mut shelf.index, &index);
+                data.get_or_insert((piece.is, words));
+            }
+        }
+        shelf.is_known = true;
+        (shelf.front, shelf.by) =
+            now.map_or((None, None), |piece| (Some(piece.is), Some(piece.by)));
+        let is_missing = |(hint, _): &(Named, bool)| {
+            let there = shelf.front.filter(|is| is.revision >= hint.revision);
+            there.is_none_or(|is| is.revision == hint.revision && is != *hint)
+        };
+        let is_behind = *newest != key.version()
+            || data.as_ref().map(|(is, _)| *is) != shelf.front
+            || hints.iter().any(is_missing);
+        key.front = shelf.front;
+        let front = (shelf.front.is_some() || is_behind).then(|| FrontView {
+            is_behind,
+            ..shelf.view(data.map(|(_, words)| words))
+        });
+        Ok(Found {
+            key: Some(key),
+            newest: *newest,
+            is_split,
+            shelf,
+            front,
+        })
     }
 
     /// The entry of a device that comes back, signed with the recovery key and with its own.
@@ -1104,10 +1335,8 @@ impl Core {
         gone: Option<Id>,
         now: u64,
     ) -> Result<Vec<u8>> {
-        match gone {
-            None if list.is_full() => return Err(Error::TooManyDevices),
-            Some(_) if !list.is_full() => return Err(Error::ListInvalid),
-            _ => {}
+        if gone.is_none() && list.is_full() {
+            return Err(Error::TooManyDevices);
         }
         // Signed before, and the server has not taken it yet, or says so.
         if let Some(signed) = self.entry_pending(list) {
@@ -1189,9 +1418,10 @@ impl Core {
                 Some(_) => {}
             }
         }
-        let (key, _, shelf, front) = self.open_all(&list, &opened, passkey, given)?;
-        let key = key.ok_or(Error::Malformed)?;
-        let front = front.ok_or(Error::Malformed)?;
+        let found = self.open_all(&list, &opened, passkey, given)?;
+        let key = found.key.ok_or(Error::Malformed)?;
+        let front = found.front.ok_or(Error::Malformed)?;
+        let shelf = found.shelf;
         Ok((Former { list, key, shelf }, front))
     }
     pub fn recovery_leave_former(&mut self) {
@@ -1224,8 +1454,15 @@ impl Core {
                 let is_same = key.copy == copy.key.copy;
                 // The server may have shown a later one meanwhile.
                 if !is_same || key.version() >= copy.key.version() {
+                    if is_same && matches!(copy.before, Before::Over) {
+                        copy.before = Before::Was(Box::new(Copy {
+                            shelf: Shelf::default(),
+                            ..copy.clone()
+                        }));
+                    }
                     copy.newest = key.version();
                     copy.key = key;
+                    copy.is_split = false;
                 }
                 copy.is_taken = true;
                 if !is_same {
@@ -1261,3 +1498,7 @@ impl Core {
         self.save_recovery()
     }
 }
+
+#[cfg(test)]
+#[path = "robbed.rs"]
+mod robbed;

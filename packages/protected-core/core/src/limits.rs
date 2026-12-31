@@ -13,6 +13,11 @@ pub const LIST_RESERVE: usize = 16;
 /// The largest period of a chat and the largest epoch of a group or a log. At a change a minute one
 /// would come there after 4,000 years.
 pub const TURN_MAX: u64 = 2_147_483_647;
+/// The last version of a key of the copy: each holds all before it. A device may lack some of them, so it is
+/// the number that counts, as for a server.
+pub const COPY_VERSIONS: u32 = 256;
+/// The largest revision and number of a piece of the copy.
+pub const COPY_COUNT_MAX: u32 = 2_147_483_647;
 /// The largest time or place: the largest whole number JavaScript counts exactly.
 pub const COUNT_MAX: u64 = 9_007_199_254_740_991;
 pub const GROUP_PEOPLE: usize = 1_000;
