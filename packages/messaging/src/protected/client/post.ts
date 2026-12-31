@@ -151,6 +151,8 @@ export type OutgoingChange =
       text: OutgoingText | null;
       /** It was posted, and no answer came. */
       isUnanswered: boolean;
+      /** The chat was left meanwhile. It is not posted again: either the server has it, or it is given up. */
+      isLeft?: boolean;
       /** The core's records of the chat as they were. The core gives up the period before for a new one. */
       before?: readonly StateRecord[] | null;
     };

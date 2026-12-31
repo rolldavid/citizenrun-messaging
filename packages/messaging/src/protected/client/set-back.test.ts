@@ -121,6 +121,57 @@ describe('a chat the server goes on with again', () => {
     },
   );
 
+  it.each([
+    ['lost', false],
+    ['lost', true],
+    ['unanswered', false],
+    ['unanswered', true],
+  ] as const)(
+    'takes texts when a new period was under way as it was lost: %s, opened again: %s',
+    async (fault, isRestarted) => {
+      const { ann, ben, chat } = await pair();
+      let isBenWell = false;
+      let hasAsked = false;
+      world.office.fault = (route, device) => {
+        if (isBenWell || device !== ben.id) return null;
+        if (route.endsWith('/periods')) {
+          hasAsked = true;
+          return fault;
+        }
+        return hasAsked ? 'lost' : null;
+      };
+      // Ben has lost a change of the chat, and begins its second period with his next text.
+      await ben.engine.kept.move(async (move) => {
+        await ben.engine.kept.open(chat);
+        const { place = 0 } = ben.chat(chat).status ?? {};
+        const { status } = move.took(
+          await ben.engine.core.chats.skip(chat, place, true, world.office.now),
+        );
+        move.changeChat(chat, { status });
+      });
+      await ben.write(chat, 'three');
+      await world.settled();
+      expect(ben.chat(chat).pending?.way).toBe('period');
+      const comesBack = await lose(chat);
+      isBenWell = true;
+      await ann.write(chat, 'in between');
+      await hours(3, ann, ben);
+      expect(await ben.reads(await ben.engine.begin(ann.account))).toContain('other: in between');
+      if (isRestarted) await ben.restart();
+      comesBack();
+      await hours(3, ann, ben);
+      await ben.write(await ben.engine.begin(ann.account), 'an answer');
+      await hours(3, ann, ben);
+      await ann.write(await ann.engine.begin(ben.account), 'and back');
+      await hours(3, ann, ben);
+      const theirs = await ann.reads(await ann.engine.begin(ben.account));
+      expect(theirs.filter((line) => line === 'other: an answer')).toHaveLength(1);
+      expect(theirs.filter((line) => line === 'other: three')).toHaveLength(1);
+      expect(await ben.reads(await ben.engine.begin(ann.account))).toContain('other: and back');
+      expect(ben.chat(await ben.engine.begin(ann.account)).pending).toBe(null);
+    },
+  );
+
   it('is closed to a device that was removed meanwhile', async () => {
     const { ann, ben, chat } = await pair();
     const web = await world.device('ben', 'Browser');

@@ -115,8 +115,11 @@ export class Move {
     const { status = null, waitsForYes = true, pending = null } = row ?? {};
     const isUnproven = row !== null && neverOpened(row);
     this.dropChat(from);
-    // The core still has the change that was under way, and makes no other one before it has an answer.
-    const change = pending?.way === 'change' ? pending : null;
+    // The core still has the change or the period that was under way, and makes no other one before it has
+    // an answer. The text that was to go with a period has gone over with the others.
+    let change: OutgoingChange | null = null;
+    if (pending?.way === 'change') change = pending;
+    if (pending?.way === 'period') change = { ...pending, text: null, isLeft: true };
     this.lead(from, { to, up, status, waitsForYes, isUnproven, change });
   }
   lead(from: Uuid, followed: Followed): void {
@@ -244,7 +247,7 @@ export type Followed = {
   waitsForYes: boolean;
   /** It never opened here: only the server had said whose it was. */
   isUnproven: boolean;
-  /** The change of this device that had no answer yet. */
+  /** The change or the new period of this device that had no answer yet. */
   change?: OutgoingChange | null;
 };
 

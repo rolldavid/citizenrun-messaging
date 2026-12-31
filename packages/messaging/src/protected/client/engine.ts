@@ -3673,6 +3673,7 @@ export class Engine {
   ): Promise<'went' | 'read_first'> {
     const { chat } = row;
     const { place, period } = pending.prepared;
+    if (pending.isLeft === true) return this.#lostStart(row, pending);
     let news: ChatNews;
     try {
       news = await this.#post.start(chat, pending);
