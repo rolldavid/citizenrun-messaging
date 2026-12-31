@@ -233,7 +233,7 @@ Every call that returns `writes` is followed by **one transaction** that stores 
 
 - **Loading:** `openBy(() => connect(startWorker('/…/worker.mjs')))` from `@citizenrun/messaging/protected/core` gives the `openCore` of the client. Nothing is fetched before a core is opened. Do that when somebody opens the private chats, never at the start of the application, and `import()` the entry there as well.
 - **Policy:** the page needs `worker-src 'self'` and nothing for WebAssembly. The four files are served with a policy of their own, which counts for the worker: `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'`. Types: `text/javascript` and `application/wasm`.
-- **Size:** 2.2 MB, 0.8 MB on the way with gzip.
+- **Size:** 2.4 MB, 0.8 MB on the way with gzip.
 - When the worker cannot be loaded or ends by itself, every call fails with `internal`: open again.
 
 ### On a phone: asking for the passkey
@@ -321,18 +321,19 @@ Order of the checks for a text, in that transaction: (1) message id known: the s
 
 Measured with this suite where the row says so. The rest is **calculated** from measurements with the suite `0x0011`, which differs in the signatures alone, and the lengths of keys and signatures.
 
-| Thing                                                | Size                                |
-| ---------------------------------------------------- | ----------------------------------- |
-| Public key, signature                                | 1.3 KB, 2.4 KB                      |
-| Key package                                          | about 8.7 KB                        |
-| Short text                                           | 2.9 KB, measured                    |
-| A renewal between two devices                        | 10 KB, measured                     |
-| Offer of a new device, answer to it                  | 13.7 KB, 1.3 KB; measured           |
-| The core in a browser                                | 2.2 MB, 0.8 MB compressed; measured |
-| Proof of the newest list, with its state's signature | 5.4 KB with 10,000 names; measured  |
-| Tree of 3,000 devices                                | about 15 MB                         |
-| Welcome: part for all, for each device               | about 3 KB, 1.4 KB                  |
-| List entry: first, later device                      | about 4 KB, 6.5 KB                  |
+| Thing                                                | Size                                                |
+| ---------------------------------------------------- | --------------------------------------------------- |
+| Public key, signature                                | 1.3 KB, 2.4 KB                                      |
+| Key package                                          | about 8.7 KB                                        |
+| Short text                                           | 2.9 KB, measured                                    |
+| A renewal between two devices                        | 10 KB, measured                                     |
+| Offer of a new device, answer to it                  | 13.7 KB, 1.3 KB; measured                           |
+| The core in a browser                                | 2.4 MB, 0.8 MB compressed; measured                 |
+| The core in an iPhone, in an Android phone (64 bit)  | 4.0 MB, 4.2 MB; 1.9 MB, 2.1 MB compressed; measured |
+| Proof of the newest list, with its state's signature | 5.4 KB with 10,000 names; measured                  |
+| Tree of 3,000 devices                                | about 15 MB                                         |
+| Welcome: part for all, for each device               | about 3 KB, 1.4 KB                                  |
+| List entry: first, later device                      | about 4 KB, 6.5 KB                                  |
 
 **Groups, measured** in Chrome on Linux, one device each. Bytes are those of the core; on the way base64 adds a third. The two times are those of an ordinary computer and of the same one with its processor slowed down four times, in place of a middling phone; no real phone has been measured, and loading comes on top.
 
@@ -359,6 +360,7 @@ Measured with this suite where the row says so. The rest is **calculated** from 
 - **The table reads one envelope at a time.** By pages (`openPage`), on the faster computer and slowed down: 200 texts take 0.3 to 0.4 seconds with 15, 50 or 150 people instead of 2.1, 2.9 and 4.2; 2,000 texts with 150 people 3.1 seconds; the first renewals of 150 people 3.8 seconds instead of 8.6, with 1 MB written instead of 27. With 1,000 people 200 texts take 1.0 seconds; their first renewals still take 28, without a pause, with 11 MB written instead of 180. That is work for the background.
 - **250 people with four devices each** cost what 1,000 people with one cost, except for taking a person out (0.3 MB), the lists (5.7 MB) and what is stored (16 MB).
 - **At the usual sizes**, measured on a computer nearly twice as fast and slowed down in the same way: with 15, 50 and 150 people, entering and writing the first text takes 0.1, 0.3 and 0.6 seconds and loads 0.1, 0.4 and 0.9 MB. Adding the first person after the renewals takes 0.1, 0.3 and 0.5 seconds and sends 0.1, 0.4 and 0.9 MB.
+- **A device with 50 chats**, 40 with one person each and 10 groups of eight, stores 1.5 MB. Its library, called from Swift on a computer with an Apple processor, opens the device in 2 ms and loads all 50 chats in 30 ms; reading one waiting text in each takes 10 ms more. The browser's core takes 7, 50 and 25 ms there. Reading the records from the disk comes on top. An application need not load them all at once: it shows its list from its own store and loads a chat when it is used. `expo/check/chats.js` takes these times in the simulator and in the emulator on every run; no real phone has been measured.
 - `groupPeople` and `groupDevices` are values, so that they can be lowered when phones have been measured.
 
 ## 9. The core of tests
