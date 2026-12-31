@@ -3271,18 +3271,16 @@ export class Engine {
   }
 
   /**
-   * Whether the server has this person in the chat that is there. When it called the chat of a stranger one
-   * with somebody else, nobody brings that one in.
+   * Before a new period: has the server this person in the chat that is there? When it called the chat of a
+   * stranger one with somebody else, nobody brings that one in. For these two there is no such chat then,
+   * as the server says it itself when it is asked for their keys there.
    */
-  async #isNamedThere(chat: Uuid, person: Uuid): Promise<boolean> {
-    try {
-      const news = await this.#post.people(chat, 0);
-      return news?.people.some(({ account }) => account === person) === true;
-    } catch (error) {
-      // A chat the server does not have: it says so once more when the period is to begin.
-      if (error instanceof PostError && error.code === 'refused') return true;
-      throw error;
-    }
+  async #mustBeNamedThere(chat: Uuid, person: Uuid): Promise<void> {
+    const route = 'GET /chat-queues/{id}/people';
+    const news = await this.#post.people(chat, 0);
+    if (news === null) throw new ServerFault();
+    if (news.people.some(({ account }) => account === person)) return;
+    throw new PostError('refused', 'not_found', null, route);
   }
 
   async #emptyPausesOf(person: Uuid): Promise<readonly number[]> {
@@ -3316,9 +3314,7 @@ export class Engine {
       if (learned === 'stopped') throw new Waits('stopped', person);
       if (learned === 'held') throw this.#withoutList([person]);
     }
-    if (person !== null && before !== null && !(await this.#isNamedThere(chat, person))) {
-      throw new Waits('later', person);
-    }
+    if (person !== null && before !== null) await this.#mustBeNamedThere(chat, person);
     if (person !== null && first?.goesAgain !== undefined) {
       const { list } = await this.#core.lists.contact(person, this.#host.now());
       const reader = list?.identity ?? null;
