@@ -4,6 +4,7 @@ import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
+import { CLIENT_PACE } from './pace.ts';
 
 // Eve has written something, or is something, that the server cannot deal with: its answers about her
 // chat make no sense, or fail altogether. Everybody else's texts come and go as if nothing had happened.
@@ -477,7 +478,8 @@ describe('the keys of one person', () => {
     const chat = await ann.engine.begin(ben.account);
     await ann.write(chat, 'hello');
     await world.pass(6 * 3_600);
-    expect(asked).toBeLessThan(8);
+    // Three times until the server names a pause, and then once an hour: no pause it names is longer.
+    expect(asked).toBeLessThanOrEqual(3 + (6 * 3_600) / CLIENT_PACE.namedPauseSeconds);
     expect((await ann.engine.kept.outgoing(chat))[0]).toMatchObject({ state: 'waiting' });
     world.office.packages.set(ben.id, left);
     world.office.fault = () => null;

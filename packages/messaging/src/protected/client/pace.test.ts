@@ -193,7 +193,10 @@ describe('a device with a text that has to wait', () => {
     world.office.asked();
     await world.pass(HOUR);
     expect(count(ann).most).toBeLessThanOrEqual(MOST);
-    expect(ann.calls.get('seal') ?? 0).toBeLessThanOrEqual(2);
+    // Once for each beginning. A server that fails may have it and lose it: the next one is another, as
+    // long as there are keys for it.
+    const beginnings = name === 'a start that fails' ? CLIENT_PACE.keyRequestsPerDay : 2;
+    expect(ann.calls.get('seal') ?? 0).toBeLessThanOrEqual(beginnings);
     expect(await ann.reads(chat)).toEqual(['me: hello ...']);
   });
 
