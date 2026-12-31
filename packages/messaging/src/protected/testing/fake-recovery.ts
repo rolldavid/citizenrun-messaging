@@ -414,10 +414,10 @@ function doubt(shelf: Shelf): void {
 }
 const without = (of: Index, piece: number): Index =>
   Object.fromEntries(Object.entries(of).filter(([number]) => Number(number) !== piece));
-/** It is known what the server has under this number. */
-function settle(shelf: Shelf, number: number): void {
-  shelf.doubts = without(shelf.doubts, number);
-  shelf.made = without(shelf.made, number);
+/** It is known what the server has under this number. What was made since the doubt has not gone there yet. */
+function settle(shelf: Shelf, number: number, wasInDoubt: boolean): void {
+  if (wasInDoubt) shelf.doubts = without(shelf.doubts, number);
+  else shelf.made = without(shelf.made, number);
 }
 function takePiece(shelf: Shelf, piece: OpenedPiece) {
   const { text } = piece;
@@ -1107,12 +1107,14 @@ export function fakeRecovery(host: RecoveryHost) {
       call(() => {
         if (number === 0) return refuse('malformed');
         const { shelf } = kept.copy ?? refuse('copy_key_unavailable');
-        if (!(number in shelf.doubts) && !(number in shelf.made)) return { writes: [] };
+        // Asked before the read, for that may end the doubt itself.
+        const wasInDoubt = number in shelf.doubts;
+        if (!wasInDoubt && !(number in shelf.made)) return { writes: [] };
         if (bytes !== null) {
           const passed = ['archive_damaged', 'malformed', 'archive_older', 'copy_key_unavailable'];
           unless(passed, () => read(number, bytes));
         }
-        settle(shelf, number);
+        settle(shelf, number, wasInDoubt);
         return { writes: [written()] };
       }),
     piece: ({ number, revision, lines }, now) =>

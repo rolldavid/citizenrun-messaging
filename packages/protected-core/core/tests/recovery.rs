@@ -1267,6 +1267,40 @@ fn a_doubt_keeps_no_device_on_the_list() {
     has_all(&mut world, by);
 }
 
+/// The client made the next piece under the number before it asked what the server has there.
+#[test]
+fn a_piece_made_since_the_doubt_outlives_its_answer() {
+    for (number, arrived) in [(2, false), (2, true), (3, false), (3, true)] {
+        for reads in [true, false] {
+            let (mut world, by, b) = two_with_a_piece();
+            let revision = if number == 2 { 2 } else { 1 };
+            let first = lost(&mut world, b, number, revision);
+            world.seen(b).unwrap();
+            let revision = revision + u32::from(arrived);
+            if arrived {
+                world.pieces.insert(number, first);
+            }
+            let core = &mut world.devices[b];
+            let made = core.recovery_piece(number, revision, &text("of now"), NOW);
+            let there = world.pieces.get(&number).map(|piece| &piece.bytes.0[..]);
+            if let Some(bytes) = there.filter(|_| reads && arrived) {
+                core.recovery_read(number, bytes).unwrap();
+            } else {
+                core.recovery_found(number, there).unwrap();
+            }
+            let front = core.recovery_front("goes on", NOW).unwrap();
+            // Both go in one request.
+            world
+                .pieces
+                .extend([(number, made.unwrap()), (0, front.clone())]);
+            core.recovery_taken(front.revision).unwrap();
+            world.again(b);
+            world.seen(0).unwrap();
+            has_all(&mut world, by);
+        }
+    }
+}
+
 /// Written twice under one revision, for the first answer was lost: the first one is there.
 #[test]
 fn the_first_of_two_that_were_made_for_one_revision_is_named_when_it_arrived() {

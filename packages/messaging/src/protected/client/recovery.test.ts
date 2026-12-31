@@ -650,6 +650,30 @@ describe('with a stolen device on the list', () => {
     for (const number of [1, 2, 3]) await world.read(back, number);
   });
 
+  it('keeps a piece that was made since the doubt about its number', async () => {
+    const { world, phone } = await robbed();
+    await phone.does((core) => core.recovery.seen(world.bytes(0), now));
+    const make = async (revision: number) =>
+      phone.keep(await phone.core.recovery.piece({ number: 2, revision, lines: [OTHER] }, now));
+    const sees = async () => phone.keep(await phone.core.recovery.seen(world.bytes(0), now));
+    const goes = async (revision: number, arrives: boolean) => {
+      const first = await make(revision);
+      await sees();
+      if (arrives) world.pieces.set(2, first);
+      // The next one is made before the client asks what became of the first.
+      const next = await make(first.revision + Number(arrives));
+      phone.keep(await phone.core.recovery.found(2, arrives ? first.bytes : null));
+      const front = phone.keep(await phone.core.recovery.front('goes on', now));
+      phone.keep(await phone.core.recovery.taken(front.revision));
+      world.pieces.set(2, next).set(0, front);
+      const { pieces } = (await sees()).front ?? {};
+      expect(pieces?.[0]).toEqual({ number: 2, revision: next.revision });
+      expect(await world.read(phone, 2)).toMatchObject({ revision: next.revision });
+    };
+    await goes(1, false);
+    await goes(2, true);
+  });
+
   it('names what was made before it in a front that goes after its pieces', async () => {
     const { world, phone } = await robbed();
     const seen = () => phone.does((core) => core.recovery.seen(world.bytes(0), now));
