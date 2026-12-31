@@ -202,7 +202,6 @@ const OFTEN = [
   'another invitation',
   'another place',
   'a stranger under another name',
-  'envelopes gives_others',
   'envelopes has_nothing',
   'envelopes mixes_chats',
   'honest: a conversation is deleted',
@@ -229,10 +228,6 @@ const OFTEN = [
   'lying: taken back while both write',
   'lying: taken back while both write, the chat lost',
   'lying: the chat of the two is lost',
-  'no answer: GET /chat-queues',
-  'no answer: GET /chat-queues/{id}/people',
-  'no answer: POST /chat-queues/envelopes',
-  'no answer: POST /chat-queues/{id}/texts',
   'queues miscounts',
   'queues turns_requests',
 ];
@@ -249,10 +244,13 @@ const SELDOM = [
   'honest: a text says that it may not have been read, and is sent again',
   'lying: a lost chat is there again',
   'lying: a text is sent again',
+  'no answer: GET /chat-queues',
   'no answer: GET /chat-queues/{id}/invitation',
+  'no answer: GET /chat-queues/{id}/people',
   'no answer: POST /chat-identities',
   'no answer: POST /chat-packages',
-  'no answer: POST /chat-queues/{id}/periods',
+  'no answer: POST /chat-queues/envelopes',
+  'no answer: POST /chat-queues/{id}/texts',
   'no answer: POST /protected-chats',
   'no answer: the application: accept',
   'packages gives_others',
@@ -263,11 +261,13 @@ const SELDOM = [
 ];
 /** What only a round of a thousand runs has for sure. */
 const RARELY = [
+  'envelopes gives_others',
   'honest: a request is answered unopened',
   'honest: a text is sent again',
   'lying: a request is answered unopened',
   'no answer: POST /chat-queues/{id}/changes',
   'packages names_others',
+  'no answer: POST /chat-queues/{id}/periods',
 ];
 
 /** How many runs ended with somebody who had to press "Send again". */
@@ -893,6 +893,15 @@ async function run(seed: number, story: string[]): Promise<void> {
     await write(ben);
     await world.pass(MINUTE);
   }
+  /** Whatever the server does, nobody asks it without end: some for what is done, and some for each hour. */
+  let countedAt = office.now;
+  const holdsBack = (): void => {
+    const asked = office.asked().length;
+    const hours = (office.now - countedAt) / 3_600;
+    countedAt = office.now;
+    // Every five minutes at most for a text that waits, in each chat and on each device.
+    expect(asked).toBeLessThan(300 + 150 * hours);
+  };
   const steps = 6 + random(12);
   for (let step = 0; step < steps; step += 1) {
     const lie = random(2) === 0 ? random.of(Object.keys(isTrue ? BAD : LIES)) : null;
@@ -937,6 +946,7 @@ async function run(seed: number, story: string[]): Promise<void> {
       await holdsAuthors(who);
     }
     await holdsReaders();
+    holdsBack();
   }
 
   // Honest from here on. Whoever opens the application sees what is there within a day.
