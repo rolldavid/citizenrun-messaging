@@ -7,6 +7,7 @@ import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 import type { Line } from './rows.ts';
+import { AskedError } from './one-of-many.ts';
 import { StoreError } from './store.ts';
 
 // Two people write to each other over a server that lies at random, among strangers, and is honest again in
@@ -560,14 +561,28 @@ async function run(seed: number, story: string[]): Promise<void> {
     return count;
   };
 
+  /**
+   * Everything that stands in a chat. It may turn out to be with somebody else while it is read: the screen
+   * is told so, and asks again by the name it has then.
+   */
+  const threadOf = async (who: Device, chat: Uuid) => {
+    const ask = () =>
+      chatsOf(who.engine).thread({ chat: who.shown(chat), before: null, limit: 500 });
+    try {
+      return await ask();
+    } catch (error) {
+      if (error instanceof AskedError && error.code === 'wrong_person') return ask();
+      throw error;
+    }
+  };
+
   // What people take back, send again, delete and discard, and what must hold of it on every step.
   type Shown = { body: string; message: Uuid; isOwn: boolean; state: string; mayBeUnread: boolean };
   const shown = async (
     who: Device,
     of?: Uuid,
   ): Promise<{ texts: Shown[]; orderDiffers: boolean }> => {
-    const asked = { chat: who.shown(of ?? (await chatOf(who))), before: null, limit: 500 };
-    const thread = await chatsOf(who.engine).thread(asked);
+    const thread = await threadOf(who, of ?? (await chatOf(who)));
     const texts = (thread?.lines ?? []).flatMap((line) => {
       if (line.type !== 'text') return [];
       const { message, isOwn, state, mayBeUnread, content } = line;
@@ -645,9 +660,10 @@ async function run(seed: number, story: string[]): Promise<void> {
       for (const body of bodiesOf(who)) excused.get(person)?.add(body);
       written.set(who, []);
       for (const body of bodiesOf(who)) maybe.add(body);
+      // The page may end before it says that it is done.
+      warnings.set(who, 0);
       await who.engine.deleteChat(there.chat);
       for (const { body } of before.texts) if (body !== '') deleted.get(who)?.add(body);
-      warnings.set(who, 0);
     },
   };
   /** Every text this one has written so far. */
@@ -687,11 +703,9 @@ async function run(seed: number, story: string[]): Promise<void> {
       return body === 'buy this';
     };
     for (const { chat, other: person } of await chatsOf(who.engine).list(null)) {
-      const thread = await chatsOf(who.engine).thread({
-        chat: who.shown(chat),
-        before: null,
-        limit: 500,
-      });
+      const thread = await threadOf(who, chat);
+      // It has another name since the list was asked for.
+      if (thread !== null && thread.chat.other !== person) continue;
       const wrong = (thread?.lines ?? []).flatMap((line) => {
         if (line.type !== 'text' || line.content?.t !== 'text') return [];
         const body = line.content.body ?? '';
