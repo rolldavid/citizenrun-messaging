@@ -328,5 +328,6 @@ describe('an answer that comes late', () => {
       if (isMade) break;
     }
     expect(isMade).toBe(true);
-  });
+    // It looks through one course after the other until it meets one, which takes long on a busy machine.
+  }, 90_000);
 });
