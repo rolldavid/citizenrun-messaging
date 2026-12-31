@@ -2223,11 +2223,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             chats.delete(chat);
             return { writes: [{ key: `chat/${chat}/group`, value: null }] };
           } else {
-            // The others may have read its texts after all: no number comes again. Here they are refused.
-            const { sent, running, absent, stopped, markKeys, onTheirWay } = found;
-            const refused = [...found.void, ...onTheirWay.map((sealed) => sealed.running)];
-            const kept = { sent, running, absent, stopped, markKeys, void: refused };
-            chats.set(chat, { ...found.before, ...kept });
+            chats.set(chat, settledOf(found) ?? found.before);
           }
           return { writes: [chatRecord(chat)] };
         }),
@@ -2632,7 +2628,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
 
   /** A chat as it counts: an own start changes nothing in it before the server has taken that. */
   function settledOf(chat: StoredChat | undefined): StoredChat | undefined {
-    return chat?.before ?? chat;
+    if (chat === undefined || chat.before === null) return chat;
+    // The others may have read its texts after all: no number comes again. Here they are refused.
+    const { sent, running, absent, stopped, markKeys, onTheirWay } = chat;
+    const refused = [...chat.void, ...onTheirWay.map((sealed) => sealed.running)];
+    return { ...chat.before, sent, running, absent, stopped, markKeys, void: refused };
   }
   /** What is behind an own start belongs to the new period, and a refusal would bring back what stood before. */
   function readsOn({ state }: StoredChat): void {

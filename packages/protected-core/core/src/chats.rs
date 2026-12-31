@@ -143,6 +143,39 @@ struct Settled {
 }
 
 impl Meta {
+    /// Of an own start that does not count, or not yet: the chat as it was `before`, with what was learned
+    /// since. Should the server have taken the start after all, the others have read its texts. So no number
+    /// comes again, and a text that is sealed again keeps its mark. For this device they are refused.
+    fn as_if_refused(&self, before: &Self) -> Self {
+        let mut meta = Self {
+            sent: self.sent,
+            running: self.running,
+            total: self.total,
+            outbox: self.outbox.clone(),
+            absent: self.absent.clone(),
+            stopped: self.stopped.clone(),
+            ..before.clone()
+        };
+        let is_new = |sent: &&Sent| !before.outbox.iter().any(|one| one.hash == sent.hash);
+        let new: Vec<Uid> = self
+            .outbox
+            .iter()
+            .filter(is_new)
+            .map(|s| s.message)
+            .collect();
+        for message in new {
+            meta.refuse(message);
+        }
+        meta
+    }
+    /// The server said no to this text. False when there was none that waited.
+    fn refuse(&mut self, message: Uid) -> bool {
+        let sent = self.outbox.iter_mut();
+        let sent = sent.filter(|s| s.message == message && !s.refused);
+        let refused = sent.map(|sent| sent.refused = true).count() as u32;
+        self.total -= refused;
+        refused > 0
+    }
     /// The state without what somebody has to do first.
     fn state(&self) -> ChatState {
         match self.state {
@@ -778,7 +811,7 @@ impl Chat {
         Ok(Settled {
             binding: Binding::read(&before.meta.binding.0).map_err(damaged)?,
             roster: Roster::read(&before.meta.roster.0).map_err(damaged)?,
-            meta: (*before.meta).clone(),
+            meta: self.meta.as_if_refused(&before.meta),
             records: before.records.iter().map(|name| name.0.clone()).collect(),
         })
     }
@@ -821,14 +854,7 @@ impl Chat {
 
     /// An own text that the server refused no longer counts. True when there was one.
     fn refuse(&mut self, message: Uid) -> bool {
-        let sent = self
-            .meta
-            .outbox
-            .iter_mut()
-            .filter(|s| s.message == message && !s.refused);
-        let refused = sent.map(|sent| sent.refused = true).count() as u32;
-        self.meta.total -= refused;
-        refused > 0
+        self.meta.refuse(message)
     }
 }
 
@@ -2114,34 +2140,18 @@ impl Core {
         }
         if chat.meta.state == ChatState::Starting {
             let settled = chat.settled()?;
-            let Some(before) = chat.meta.before.take() else {
+            if chat.meta.before.is_none() {
                 return self.chat_forget(id);
-            };
-            // Should the server have taken it after all, the others have read its texts: no number comes
-            // again, and a text that is sealed again keeps its mark. For this device they are refused.
-            let known = |sent: &Sent| before.meta.outbox.iter().any(|one| one.hash == sent.hash);
-            let new = chat.meta.outbox.iter().filter(|sent| !known(sent));
-            for message in new.map(|sent| sent.message).collect::<Vec<_>>() {
-                chat.refuse(message);
             }
             only(&chat.provider, |name| settled.records.contains(name))?;
             chat.group = None;
-            if before.meta.state != ChatState::Out {
+            if settled.meta.state != ChatState::Out {
                 let name = group_id(id, settled.binding.period);
                 let group = MlsGroup::load(chat.provider.storage(), &name).map_err(failed)?;
                 chat.group = Some(group.ok_or(Error::Internal)?);
             }
             (chat.binding, chat.roster) = (settled.binding, settled.roster);
-            chat.meta = Meta {
-                // What was learned meanwhile stays, and no number is used twice.
-                sent: chat.meta.sent,
-                running: chat.meta.running,
-                total: chat.meta.total,
-                outbox: std::mem::take(&mut chat.meta.outbox),
-                absent: std::mem::take(&mut chat.meta.absent),
-                stopped: std::mem::take(&mut chat.meta.stopped),
-                ..*before.meta
-            };
+            chat.meta = settled.meta;
             return self.save_chat(id);
         }
         if chat.meta.pending.take().is_some() {

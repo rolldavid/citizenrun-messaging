@@ -1060,6 +1060,9 @@ describe('the core of tests', () => {
       files: [],
     };
     const first = await ann.core.chats.seal(seal);
+    // Nor does one more start in the place of the first.
+    await begin(1, 1);
+    expect((await ann.core.chats.seal(seal)).mark).toEqual(first.mark);
     await ann.refused(group);
     const again = await ann.core.chats.seal(seal);
     expect(again.mark).toEqual(first.mark);

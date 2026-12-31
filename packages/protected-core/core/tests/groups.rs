@@ -2086,6 +2086,64 @@ fn a_start_that_was_taken_after_all_costs_no_text() {
     }
 }
 
+/// She has begun a period and written in it, and then goes into that of somebody else, or begins it once more.
+/// No number comes twice, and a text that is sealed again keeps its mark.
+#[test]
+fn a_text_of_an_own_start_that_was_overtaken_keeps_its_mark() {
+    for joins in [true, false] {
+        let mut world = World::group(&GROUP);
+        world.write(ANN, "before").unwrap();
+        for who in ALL {
+            world.read(who);
+        }
+        let seal = |world: &mut World| {
+            let input = SealInput {
+                chat: CHAT,
+                message: Uid(id_of([1; 16])),
+                time: now(),
+                reply_to: None,
+                reply_mark: None,
+                content: json!({ "t": "text", "body": "once more", "files": [] }).to_string(),
+                files: Vec::new(),
+            };
+            let sealed = world.phones[ANN].chat_seal(input).unwrap();
+            (sealed.message, sealed.envelope, sealed.mark.0)
+        };
+        let theirs = world.begin(BEN, &GROUP, 2, 2);
+        let own = world.begin_only(ANN, &GROUP, 2, 2);
+        world.queue.push(None);
+        let first = seal(&mut world);
+        // Cat goes by Ann's own start, as if the server had taken that.
+        world.join_period(CAT, &own, 3, 2).unwrap();
+        world
+            .queue
+            .push(Some((EnvelopeKind::Text, Some(first.0), first.1)));
+        assert_eq!(body(&world.next_of(CAT, 2).unwrap()), "once more");
+        world.restart(ANN);
+        let invitation = if joins {
+            world.join_period(ANN, &theirs, 3, 2).unwrap();
+            theirs
+        } else {
+            let again = world.begin_only(ANN, &GROUP, 2, 2);
+            world.started(ANN);
+            again
+        };
+        let again = seal(&mut world);
+        assert_eq!(again.2, first.2, "joins: {joins}");
+        world.queue.pop();
+        world
+            .queue
+            .push(Some((EnvelopeKind::Text, Some(again.0), again.1)));
+        // The refused one is none that is missing.
+        world.join_period(DAN, &invitation, 3, 2).unwrap();
+        let item = world.next_of(DAN, 2).unwrap();
+        let Item::Text { missing_before, .. } = item else {
+            panic!("{item:?}")
+        };
+        assert_eq!(missing_before, 0);
+    }
+}
+
 /// Each answer names what it answers. One that comes late is about something that is long decided.
 #[test]
 fn a_late_answer_changes_nothing() {
