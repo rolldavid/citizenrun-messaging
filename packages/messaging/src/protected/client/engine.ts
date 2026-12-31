@@ -414,7 +414,7 @@ export class Engine {
       return;
     }
     const { account } = this.#core.device;
-    await this.#byItself('writing', this.#own ?? account, () => this.#settleOwnStep());
+    await this.#byItself('own_step', this.#own ?? account, () => this.#settleOwnStep());
     const begun = this.#host.now();
     // A no to one question does not keep the texts of the others waiting.
     const refusals: PostError[] = [];
@@ -3445,8 +3445,8 @@ export class Engine {
     }
   }
   /**
-   * Words that took texts back, of the last hours: whoever had not fetched one still has the text. Heard
-   * twice they say nothing new.
+   * Words that took texts back, of the last weeks: whoever had not fetched one still has the text, and
+   * nobody may have written for days before the loss is noticed. Heard twice they say nothing new.
    */
   async #wordsAgain(move: Move, chat: Uuid): Promise<OutgoingRow[]> {
     const row = move.chat(chat);
@@ -3456,15 +3456,16 @@ export class Engine {
     const now = this.#host.now();
     const { list } = await this.#core.lists.contact(other, now);
     const onTheWay = takenBack(await move.waiting(chat));
-    return (await move.lines(chat)).flatMap(({ line }) => {
+    const words = (await move.lines(chat)).flatMap(({ line }) => {
       if (line.type !== 'text' || line.removedAt === undefined) return [];
       const { message, removedAt, writtenFor, sealedFor = null } = line;
       if (writtenFor === null) return [];
-      const isRecent = now - removedAt <= CLIENT_PACE.newIdAfterSeconds;
+      const isRecent = now - removedAt <= CLIENT_PACE.wordsAgainSeconds;
       if (!isRecent || onTheWay.has(message) || sealedFor !== (list?.identity ?? null)) return [];
       const word = { t: 'remove', message } as const;
       return [{ ...waitsNew(chat, writtenFor, this.#host.newMessageId(), word), time: now }];
     });
+    return words.slice(-CLIENT_PACE.wordsAgainAtOnce);
   }
   /** After a new period: it begins behind whatever waits. */
   async #sayAgain(move: Move, chat: Uuid): Promise<void> {

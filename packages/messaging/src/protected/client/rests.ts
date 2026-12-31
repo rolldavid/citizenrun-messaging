@@ -14,7 +14,16 @@ export const pauseUntil = (at: UnixSeconds, now: UnixSeconds, longest: number): 
  * What fails of a chat: its row in the list, reading it, what it has to say, or a word about it. With
  * `waiting` nothing has failed: its texts wait for something, and it is looked at later and later.
  */
-export type Failing = 'row' | 'accepting' | 'reading' | 'writing' | 'waiting' | 'report' | 'errand';
+export type Failing =
+  | 'row'
+  | 'accepting'
+  | 'reading'
+  | 'writing'
+  | 'waiting'
+  | 'report'
+  | 'errand'
+  /** The list of the own devices. It goes by the own chat, and says nothing of that chat's texts. */
+  | 'own_step';
 
 /**
  * Chats on which the server fails, or about which it says what makes no sense. Each rests by itself, a

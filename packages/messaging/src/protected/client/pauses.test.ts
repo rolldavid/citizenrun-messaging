@@ -93,3 +93,20 @@ describe('a pause of a chat with a text that waits', () => {
     expect(texts(ann)).toBeLessThan(6);
   });
 });
+
+describe('while the server takes no new chat', () => {
+  it('a new device asks for its own one less and less often', async () => {
+    const isStart = (route: string): boolean => route === 'POST /protected-chats';
+    const ann = await world.device('ann', undefined, () => {
+      world.office.fault = (route) => (isStart(route) ? 'unanswered' : null);
+    });
+    await world.pass(600);
+    world.office.asked();
+    await world.pass(24 * 3_600);
+    expect(world.office.asked(ann.account).length).toBeLessThan(24 * 20);
+    heals();
+    await world.pass(2 * 3_600);
+    const own = [...ann.engine.kept.chats.values()].find(({ kind }) => kind === 'own');
+    expect(own).toMatchObject({ isNew: false, pending: null, status: { state: 'active' } });
+  });
+});

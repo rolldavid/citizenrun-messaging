@@ -251,15 +251,21 @@ describe('a text its author took back', () => {
     expect(seen).not.toContain('other: four');
     expect(seen.filter((line) => line === 'other: three')).toHaveLength(1);
   });
-  it.each([true, false])(
-    'is gone for the other one, though the word was lost with the chat: they write first %s',
-    async (isBen) => {
+  it.each([
+    [true, 0],
+    [false, 0],
+    [true, 50],
+    [false, 50],
+  ])(
+    'is gone for the other one, though the word was lost with the chat: they write first %s, after %s hours',
+    async (isBen, after) => {
       const { ann, ben, chat } = await pair();
       const three = await ann.write(chat, 'three');
       await rounds(ben);
       await ann.engine.remove(chat, three);
       await world.settled();
       lose();
+      await world.pass(after * HOUR);
       await (isBen ? ben : ann).write(chat, 'hello');
       await hours(3, ann, ben);
       expect(await read(ben, ann)).not.toContain('other: three');

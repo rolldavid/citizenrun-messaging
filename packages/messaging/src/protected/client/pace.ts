@@ -73,6 +73,12 @@ export const CLIENT_PACE = {
   heldBackSeconds: 36 * 3_600,
   /** The server takes no message id that is a day old. One older than this gets a new one. */
   newIdAfterSeconds: 20 * 3_600,
+  /**
+   * When a chat was lost, words that took a text back go once more, for so long after they were said and
+   * so many at once. Each goes under an id of its own, so the server's day does not count.
+   */
+  wordsAgainSeconds: 30 * 24 * 3_600,
+  wordsAgainAtOnce: 50,
   /** An id from further ahead was made by nobody. */
   clocksDifferSeconds: 600,
   /** After the server put off new keys for a chat, it is asked again so much later. */
