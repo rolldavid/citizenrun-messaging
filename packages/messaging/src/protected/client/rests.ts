@@ -16,7 +16,12 @@ export const pauseUntil = (at: UnixSeconds, now: UnixSeconds, longest: number): 
  */
 export type Failing =
   | 'row'
+  /** Each of these has a name of its own: what goes well under one says nothing of the others. */
   | 'accepting'
+  | 'leaving'
+  | 'gathering'
+  /** What stands in a chat the server names no more is asked for. */
+  | 'lost'
   | 'reading'
   | 'writing'
   | 'waiting'

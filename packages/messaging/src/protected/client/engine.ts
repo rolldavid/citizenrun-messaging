@@ -736,7 +736,7 @@ export class Engine {
    */
   async #leave(): Promise<void> {
     for (const chat of this.#unnamed) {
-      await this.#byItself('accepting', chat, () =>
+      await this.#byItself('leaving', chat, () =>
         this.#inTurn(chat, () =>
           this.#kept.move(async (move) => {
             const row = move.chat(chat);
@@ -769,7 +769,7 @@ export class Engine {
    */
   async #askForLost(): Promise<void> {
     for (const chat of this.#unnamed) {
-      await this.#byItself('accepting', chat, () =>
+      await this.#byItself('lost', chat, () =>
         this.#inTurn(chat, async () => {
           if (this.rests.isResting('missing', chat)) return;
           const row = this.#kept.chats.get(chat);
@@ -820,7 +820,7 @@ export class Engine {
     for (const row of [...this.#kept.chats.values()]) {
       const { chat } = row;
       if (thereOf(row) === null) continue;
-      await this.#byItself('accepting', chat, () =>
+      await this.#byItself('gathering', chat, () =>
         this.#inTurn(chat, () =>
           this.#kept.move(async (move) => {
             const to = thereOf(this.#kept.chats.get(chat));

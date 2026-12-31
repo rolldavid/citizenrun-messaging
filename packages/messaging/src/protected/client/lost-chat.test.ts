@@ -67,6 +67,27 @@ const bothRead = async (author: Device, reader: Device): Promise<string[][]> => 
 const read = async (who: Device, other: Device): Promise<string[]> =>
   (await who.reads(await chatWith(who, other))).filter((line) => !line.startsWith('('));
 
+describe('a chat the server names no more', () => {
+  it.each(['lost', 'unanswered'] as const)(
+    'is asked for with growing pauses while the server fails on it: %s',
+    async (fault) => {
+      const { ann, ben, chat } = await pair();
+      await ann.write(chat, 'three');
+      lose();
+      world.office.fault = (route) => (route === 'POST /chat-queues/envelopes' ? fault : null);
+      await rounds(ann, ben);
+      world.office.asked();
+      await world.pass(HOUR);
+      expect(world.office.asked(ann.account).length).toBeLessThan(60);
+      expect(world.office.asked(ben.account).length).toBeLessThan(60);
+      // Once the server is well, both go on.
+      world.office.fault = () => null;
+      await hours(30, ann, ben);
+      expect((await read(ben, ann)).filter((line) => line === 'other: three')).toHaveLength(1);
+    },
+  );
+});
+
 describe('texts that go once more after a chat was lost', () => {
   it('come in the order they were written in', async () => {
     const { ann, ben, chat } = await pair();
