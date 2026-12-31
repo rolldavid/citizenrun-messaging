@@ -512,6 +512,9 @@ export class Engine {
     let news: readonly ChatNews[] = [];
     // One that is begun while the list is on its way is not missing in it.
     const before = [...this.#kept.chats.values()].flatMap((row) => (row.isNew ? [] : [row.chat]));
+    const places = new Map(
+      [...this.#kept.chats.values()].map((row) => [row.chat, row.status?.place]),
+    );
     await unlessRefused(async () => {
       try {
         const { chats: all, broken, isWhole, hasMoreRequests } = await this.#post.chats();
@@ -558,6 +561,11 @@ export class Engine {
     });
     news = news.filter((one) => this.#isHeard(one));
     for (const { chat, head } of news) this.#knowHead(chat, head);
+    for (const one of news) {
+      const { chat, head } = one;
+      if (head >= (places.get(chat) ?? 0)) continue;
+      await this.#byItself('lost', chat, () => this.#inTurn(chat, () => this.#endsBefore(one)));
+    }
     for (const { chat, isAccepted } of [...this.#kept.chats.values()]) {
       if (isAccepted) await this.#byItself('accepting', chat, () => this.#acceptedElsewhere(chat));
     }
@@ -827,6 +835,58 @@ export class Engine {
         }),
       );
     }
+  }
+  /**
+   * The server has a chat of two, and it ends before what this device has read there: it was set back, or
+   * has lost the chat and took the same beginning once more. Nobody reads now what stood behind that end,
+   * and this device would never read what comes to the places it has passed. The chat goes on behind the
+   * end of now, in a period of its own, and the texts go there once more.
+   */
+  async #endsBefore({ chat, period, head: said, invitedAt }: ChatNews): Promise<void> {
+    if (this.rests.isResting('missing', chat)) return;
+    const row = this.#kept.chats.get(chat);
+    const place = row?.status?.place ?? 0;
+    if (row?.kind !== 'dm' || row.status == null || row.pending !== null || row.isOver) return;
+    // Nothing begins there before the person has said yes.
+    if (row.waitsForYes) return;
+    // One answer may be a mistake. This one is asked for anew.
+    const { head = place } = (await this.#arrivedIn(chat, place)) ?? {};
+    const { missingAgainSeconds } = CLIENT_PACE;
+    this.#noteRest('missing', chat, this.rests.putOff('missing', chat, missingAgainSeconds));
+    if (head >= place) return;
+    // Somebody may have begun the next period already. This device is let in where that one begins.
+    const isNext = period > row.status.period && invitedAt !== null;
+    const end = isNext ? Math.min(invitedAt - 1, head) : Math.min(said, head);
+    const isDone = await this.#kept.still(row, async (move, now) => {
+      if (now.status === null) return;
+      await this.#kept.open(chat);
+      const time = this.#host.now();
+      const { status } = move.took(await this.#core.chats.skip(chat, now.status.place, true, time));
+      // They stand between that end and what comes behind it, in the order they had.
+      const behind = (await move.lines(chat, { after: end, before: UNPLACED })).filter(
+        ({ line }) => line.place !== null,
+      );
+      for (const [at, { key, line }] of behind.entries()) {
+        const order = end + (at + 1) / (2 * (behind.length + 1));
+        move.put('texts', key, chat, order, { ...line, place: order });
+      }
+      const upTo = (at: number): number => Math.min(at, end);
+      const { last, newestOther } = now;
+      move.changeChat(chat, {
+        status: { ...status, place: end },
+        cleared: upTo(now.cleared),
+        readPlace: upTo(now.readPlace),
+        reported: upTo(now.reported),
+        last: last === null ? null : { ...last, place: upTo(last.place) },
+        newestOther:
+          newestOther === null ? null : { ...newestOther, place: upTo(newestOther.place) },
+      });
+      await this.#goAgain(move, chat);
+      await unsureAfterLoss(move, chat);
+    });
+    if (!isDone) return;
+    this.#heads.set(chat, said);
+    this.#wantRound();
   }
   /** One the server names no more, and that nothing is on its way in. */
   #isLeft(row: ChatRow | undefined): row is ChatRow {

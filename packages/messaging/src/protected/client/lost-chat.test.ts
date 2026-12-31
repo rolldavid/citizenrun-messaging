@@ -1141,6 +1141,46 @@ describe('a chat whose beginning had no answer, and that the server loses as wel
     await isAllRead(ben, ann);
   });
 
+  it.each([
+    ['at once', 0, 0],
+    ['at once', 3, 0],
+    ['at once', 0, 1],
+    ['at once', 3, 1],
+    ['while there are no keys', 0, 0],
+    ['while there are no keys', 3, 0],
+    ['while there are no keys', 0, 1],
+    ['while there are no keys', 3, 1],
+  ])(
+    'is read by both in the end when it is lost %s, after %d texts and %d later ones',
+    async (when, count, later) => {
+      const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+      const chat = await ann.engine.begin(ben.account);
+      deafAfterBeginning(ann);
+      await ann.write(chat, 'one');
+      await world.pass(30);
+      await rounds(ben);
+      await ben.engine.accept(await chatWith(ben, ann));
+      for (let text = 0; text < count; text += 1) {
+        await ben.write(await chatWith(ben, ann), `there ${String(text)}`);
+      }
+      await world.pass(when === 'at once' ? 60 : 900);
+      lose();
+      const hasNoKeys = when !== 'at once';
+      world.office.fault = (route, device) =>
+        hasNoKeys && device === ann.id && route === 'POST /chat-packages'
+          ? new ServerRefusal(429, 'daily_limit_reached', null)
+          : null;
+      await hours(3, ann, ben);
+      if (later > 0) await ann.write(await chatWith(ann, ben), 'later');
+      await hours(3, ann, ben);
+      // Nobody has to do anything for it, and it may take until there are keys again.
+      world.office.fault = () => null;
+      await hours(30, ann, ben);
+      await isAllRead(ann, ben);
+      await isAllRead(ben, ann);
+    },
+  );
+
   it('takes another key only after a while when nothing was lost before', async () => {
     const [ann, ben] = [await world.device('ann'), await world.device('ben')];
     const chat = await ann.engine.begin(ben.account);
