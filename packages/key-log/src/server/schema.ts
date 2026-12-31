@@ -50,10 +50,8 @@ CREATE TABLE log_epochs (
   signed_at bigint NOT NULL,
   signer bytea NOT NULL,
   signature bytea NOT NULL,
-  -- Held here until the store outside has it, then there until its time is over.
-  journal bytea,
-  journal_state text NOT NULL CHECK (journal_state IN ('held', 'stored', 'dropped')),
-  CHECK ((journal_state = 'held') = (journal IS NOT NULL))
+  -- Its page is in the store outside before the row is here, and stays there until its time is over.
+  journal_state text NOT NULL CHECK (journal_state IN ('stored', 'dropped'))
 );
 CREATE INDEX log_epochs_journal ON log_epochs (journal_state, epoch) WHERE journal_state <> 'dropped';
 
@@ -101,6 +99,14 @@ BEGIN
 END $$;
 CREATE TRIGGER log_epochs_fixed BEFORE UPDATE ON log_epochs
   FOR EACH ROW EXECUTE FUNCTION log_epochs_fixed();
+`,
+  },
+  {
+    name: '0002_stops_that_heal',
+    sql: `
+ALTER TABLE log_head DROP CONSTRAINT log_head_stopped_check;
+ALTER TABLE log_head ADD CONSTRAINT log_head_stopped_check
+  CHECK (stopped IN ('split', 'journal_gap', 'wrong_key', 'unproven'));
 `,
   },
 ];

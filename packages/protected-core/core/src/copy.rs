@@ -20,7 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::crypto::{Crypto, Sealed};
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
-use crate::limits::{max, COPY_COUNT_MAX, COPY_VERSIONS, LIST_ENTRIES};
+use crate::limits::{max, COPY_COUNT_MAX, COPY_VERSIONS, DEVICES_PER_ACCOUNT};
 use crate::lists::{Class, Head, List};
 use crate::wire::{add, Format, Hash, Id, Reader, Writer};
 
@@ -28,10 +28,16 @@ const KEY: &str = "copy key";
 const KEY_SIGNED: &str = "CopyKey";
 const PIECE: &str = "archive piece";
 const PIECE_SIGNED: &str = "ArchivePiece";
-/// The version of a piece.
+/// The version of a sealed key, and that of a piece.
+const KEY_VERSION: u16 = 2;
 const PIECE_VERSION: u16 = 2;
 /// A version and what its key pair is made of.
 const SEED: usize = 4 + 32;
+/// Other seeds that are kept for one version: one for each other device of the list. Of each that is what it
+/// believes itself, so the word of whoever knows better is never pushed out by those who were told wrong.
+const BESIDE: usize = DEVICES_PER_ACCOUNT - 1;
+/// All seeds in one sealed key. With all its versions there is room for 64 more, which `max::COPY_KEY` holds.
+const SEEDS: usize = COPY_VERSIONS as usize + 64;
 /// The number of the front.
 pub const FRONT: u32 = 0;
 
@@ -93,7 +99,8 @@ pub struct CopyKey {
     /// And those of which that is over: everybody was told, and it is not said again.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     answered: BTreeSet<u32>,
-    /// What later keys said instead of a seed that is not sure. Each is tried on the pieces of its version.
+    /// What was said instead of a seed that is not sure, the last heard at the end. Each is tried on the pieces
+    /// of its version, and goes along to whoever is given this key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     beside: Vec<(u32, Seed)>,
 }
@@ -211,6 +218,12 @@ impl CopyKey {
         if has_gone {
             joined.answered.clear();
         }
+        // First what goes along, and then what its maker believes, which is the last to be pushed out.
+        for (version, seed) in &self.beside {
+            if !known.sure.contains(version) && known.seed(*version) != Some(seed) {
+                joined.keep_beside(*version, seed);
+            }
+        }
         for (version, seed) in &self.seeds {
             match known.seed(*version) {
                 None => joined.seeds.push((*version, seed.clone())),
@@ -252,18 +265,35 @@ impl CopyKey {
         let mut versions = self.seeds.iter().map(|(version, _)| *version);
         versions.all(|version| other.seed(version).is_some())
     }
+    /// The last ones heard stay, and one that is said again was heard again. A thief who has gone says nothing
+    /// more, so whatever is said after that finds room.
     fn keep_beside(&mut self, version: u32, seed: &Seed) {
-        let is_known = |(one, other): &(u32, Seed)| *one == version && other == seed;
-        if self.beside.len() < LIST_ENTRIES && !self.beside.iter().any(is_known) {
-            self.beside.push((version, seed.clone()));
+        self.beside
+            .retain(|(one, other)| *one != version || other != seed);
+        let mut of_it = self.beside.iter().enumerate();
+        let first = of_it.find(|(_, (one, _))| *one == version);
+        if let Some((first, _)) = first {
+            if of_it.filter(|(_, (one, _))| *one == version).count() + 1 >= BESIDE {
+                self.beside.remove(first);
+            }
         }
+        self.beside.push((version, seed.clone()));
+    }
+    /// What goes along in a sealed key: whatever is in doubt, and the last heard when there is no room for all.
+    fn doubts(&self) -> impl Iterator<Item = &(u32, Seed)> {
+        let is_open = |(version, _): &&(u32, Seed)| !self.sure.contains(version);
+        let count = self.beside.iter().filter(is_open).count();
+        let room = SEEDS.saturating_sub(self.seeds.len());
+        let all = self.beside.iter().filter(is_open);
+        all.skip(count.saturating_sub(room))
     }
 
     /// Of all keys that somebody without any device is given, which may contradict each other: `opened`, and
     /// `named`, what the hash of each version is by a key of that version, also by one that opens nothing.
     /// The seed that fits stays, whoever says another one later. About a version that no key given names,
-    /// whoever came first on the list is believed, and what the others say is tried on its pieces. The answer
-    /// says as well whether the newest key contradicts what came out, so that it has to be turned.
+    /// whoever came first on the list is believed. What the others say, and what goes along with their keys, is
+    /// tried on its pieces. The answer says as well whether the newest key contradicts what came out, so that
+    /// it has to be turned.
     pub fn of_all(
         crypto: &Crypto,
         list: &List,
@@ -274,6 +304,8 @@ impl CopyKey {
         let Some((newest, _)) = opened.last().cloned() else {
             return Ok(None);
         };
+        let words = |(key, _): &(Self, Id)| [key.beside.clone(), key.seeds.clone()].concat();
+        let heard: Vec<(u32, Seed)> = opened.iter().flat_map(words).collect();
         // Of one device the newest counts: it may have learned better.
         let came_at = |by: &Id| list.came_at(by).unwrap_or(u32::MAX);
         opened.sort_by_key(|(key, by)| (came_at(by), u32::MAX - key.version()));
@@ -295,8 +327,13 @@ impl CopyKey {
                     }
                 }
                 (None, None) => all.seeds.push((*version, seed.clone())),
-                (None, Some(one)) if one != seed => all.keep_beside(*version, seed),
                 (None, Some(_)) => {}
+            }
+        }
+        for (version, seed) in &heard {
+            let is_open = !all.sure.contains(version);
+            if is_open && all.seed(*version).is_some_and(|one| one != seed) {
+                all.keep_beside(*version, seed);
             }
         }
         all.seeds.sort_by_key(|(version, _)| *version);
@@ -341,7 +378,7 @@ impl CopyKey {
         by: (&Id, &SignatureKeyPair),
         key_hash: Hash,
     ) -> Result<Vec<u8>> {
-        let head = Writer::new(Format::CopyKey)
+        let head = Writer::of_version(Format::CopyKey, KEY_VERSION)
             .raw(&list.account)
             .raw(&list.identity)
             .raw(&self.copy.0)
@@ -356,8 +393,8 @@ impl CopyKey {
             Some(front) => head.u8(1).u32(front.revision).raw(&front.hash.0),
         }
         .done();
-        let mut plain = Zeroizing::new(Vec::with_capacity(SEED * self.seeds.len()));
-        for (version, seed) in &self.seeds {
+        let mut plain = Zeroizing::new(Vec::with_capacity(SEED * SEEDS));
+        for (version, seed) in self.seeds.iter().chain(self.doubts()) {
             add(&mut plain, &version.to_be_bytes());
             add(&mut plain, &seed.0 .0);
         }
@@ -479,7 +516,10 @@ impl<'a> SealedKey<'a> {
     /// `list` is the newest one known. When somebody has gone since, `at` of the key says so: it opens what
     /// was written with it, and whoever writes makes another one first. The one who went may have made it.
     pub fn read(crypto: &Crypto, list: &List, to: &Id, bytes: &'a [u8]) -> Result<Self> {
-        let mut r = Reader::new(Format::CopyKey, bytes, max::COPY_KEY)?;
+        let (mut r, version) = Reader::up_to(Format::CopyKey, KEY_VERSION, bytes, max::COPY_KEY)?;
+        if version != KEY_VERSION {
+            return Err(Error::ArchiveDamaged);
+        }
         let parts = |r: &mut Reader<'_>| {
             Ok((
                 (r.id()?, r.array::<48>()?),
@@ -532,7 +572,8 @@ impl<'a> SealedKey<'a> {
     pub fn by(&self) -> Id {
         self.place.by
     }
-    /// One whose newest seed is not the one it names opens nothing: the others have another one.
+    /// One whose newest seed is not the one it names opens nothing: the others have another one. Behind the
+    /// newest seed stand the others that are in doubt, each of an older version.
     pub fn open(&self, crypto: &Crypto, private: &[u8]) -> Result<CopyKey> {
         let plain = crypto.hpke_open(private, KEY, self.head, &self.sealed);
         let plain = Zeroizing::new(plain.ok_or(Error::ArchiveDamaged)?);
@@ -543,6 +584,13 @@ impl<'a> SealedKey<'a> {
             let seed = Zeroizing::new(r.array::<32>().map_err(damaged)?);
             seeds.push((of, Seed(Raw(seed.to_vec()))));
         }
+        let is_newest = |(of, _): &(u32, Seed)| *of == self.version;
+        let versions = seeds.iter().position(is_newest).map_or(0, |at| at + 1);
+        let doubts = seeds.split_off(versions);
+        let is_older = |(of, _): &(u32, Seed)| (1..self.version).contains(of);
+        if versions + doubts.len() > SEEDS || !doubts.iter().all(is_older) {
+            return Err(Error::ArchiveDamaged);
+        }
         let is_whole = seeds.first().is_some_and(|(first, _)| *first > 0)
             && seeds.is_sorted_by(|(one, _), (other, _)| one < other);
         let newest = seeds
@@ -552,7 +600,7 @@ impl<'a> SealedKey<'a> {
         if newest.hash(crypto)? != self.key_hash {
             return Err(Error::ArchiveDamaged);
         }
-        Ok(CopyKey {
+        let mut key = CopyKey {
             copy: Uid(self.copy),
             at: self.place.number,
             front: self.front,
@@ -563,7 +611,11 @@ impl<'a> SealedKey<'a> {
             denied: BTreeSet::new(),
             answered: BTreeSet::new(),
             beside: Vec::new(),
-        })
+        };
+        for (version, seed) in &doubts {
+            key.keep_beside(*version, seed);
+        }
+        Ok(key)
     }
 }
 
@@ -702,7 +754,7 @@ pub enum Sealing {
 /// Whether a device of the list as it stands signed this for the copy, at this very place of the list.
 /// Whatever does not hold here would stand in everybody's way. What is inside only a device can tell.
 pub fn check(crypto: &Crypto, head: &Head, bytes: &[u8]) -> Result<Outside> {
-    let key = Reader::new(Format::CopyKey, bytes, max::COPY_KEY);
+    let key = Reader::up_to(Format::CopyKey, KEY_VERSION, bytes, max::COPY_KEY);
     let is_key = key.is_ok();
     let mut r = match key {
         Err(Error::Malformed) => {
@@ -713,7 +765,13 @@ pub fn check(crypto: &Crypto, head: &Head, bytes: &[u8]) -> Result<Outside> {
             }
             r
         }
-        key => key?,
+        key => {
+            let (r, version) = key?;
+            if version != KEY_VERSION {
+                return Err(Error::Malformed);
+            }
+            r
+        }
     };
     let owner = (r.id()?, r.array::<48>()?);
     let (copy, version) = (r.id()?, r.u32()?);
@@ -982,6 +1040,171 @@ mod tests {
         (List::begin(crypto, ANN, &entry).unwrap(), keys)
     }
 
+    /// The key as whoever it is sealed for reads it, and how many bytes it is.
+    fn passed(
+        crypto: &Crypto,
+        key: &CopyKey,
+        by: &(List, SignatureKeyPair),
+    ) -> Result<(CopyKey, usize)> {
+        let own = crypto.new_hpke_keys()?;
+        let sealed = key.seal(crypto, &by.0, (&OWN, &own.public), (&OWN, &by.1))?;
+        let opened = CopyKey::open(crypto, &by.0, &OWN, &own.private, &sealed)?;
+        Ok((opened, sealed.len()))
+    }
+    fn beside(key: &CopyKey, of: u32) -> Vec<Seed> {
+        let of_it = key.beside.iter().filter(|(version, _)| *version == of);
+        of_it.map(|(_, seed)| seed.clone()).collect()
+    }
+
+    #[test]
+    fn what_is_in_doubt_goes_along_and_what_is_sure_does_not() {
+        let crypto = Crypto::default();
+        let ann = begun(&crypto);
+        let mut key = CopyKey::new(&crypto, 1).unwrap();
+        for from in 1..3 {
+            key = key.turned(&crypto, from, 1, None).unwrap();
+        }
+        key.sure = BTreeSet::from([2, 3]);
+        let mut others: Vec<Seed> = (0..6).map(|_| Seed::new(&crypto).unwrap()).collect();
+        for seed in &others {
+            key.keep_beside(1, seed);
+            key.keep_beside(2, seed);
+        }
+        // The last ones heard stay, and one that is said again was heard again.
+        assert!(beside(&key, 1) == others[2..]);
+        key.keep_beside(1, &others[2]);
+        others.rotate_left(3);
+        let kept = [&others[..3], &others[5..]].concat();
+        assert!(beside(&key, 1) == kept);
+        let (opened, _) = passed(&crypto, &key, &ann).unwrap();
+        assert!(opened.seeds == key.seeds && beside(&opened, 1) == kept);
+        assert!(beside(&opened, 2).is_empty());
+        assert_eq!(opened.sure, BTreeSet::from([3]));
+
+        // With all its versions there is room for 64, and the last ones heard go along.
+        for from in 3..COPY_VERSIONS {
+            key = key.turned(&crypto, from, 1, None).unwrap();
+        }
+        key.sure = BTreeSet::from([COPY_VERSIONS]);
+        for _ in 0..BESIDE {
+            for version in 1..COPY_VERSIONS {
+                key.keep_beside(version, &Seed::new(&crypto).unwrap());
+            }
+        }
+        assert_eq!(key.beside.len(), BESIDE * (COPY_VERSIONS as usize - 1));
+        let (opened, len) = passed(&crypto, &key, &ann).unwrap();
+        assert!(len <= max::COPY_KEY && len + SEED > 15_300, "{len} bytes");
+        assert!(opened.seeds == key.seeds);
+        assert!(opened.beside == key.beside[key.beside.len() - 64..]);
+    }
+
+    #[test]
+    fn what_goes_along_is_heard_before_the_word_of_its_maker() {
+        let crypto = Crypto::default();
+        let one = CopyKey::new(&crypto, 1).unwrap();
+        let mut known = one.turned(&crypto, 1, 1, None).unwrap();
+        known.sure = BTreeSet::from([2]);
+        let others: Vec<Seed> = (0..3).map(|_| Seed::new(&crypto).unwrap()).collect();
+        known.keep_beside(1, &others[0]);
+        let mut next = known.turned(&crypto, 2, 1, None).unwrap();
+        next.beside.clear();
+        next.seeds[0].1 = others[1].clone();
+        next.keep_beside(1, &others[2]);
+        // What this device believes itself, and what it is sure of, is not in doubt.
+        next.keep_beside(1, &one.seeds[0].1);
+        next.keep_beside(2, &others[2]);
+        let (joined, contradicts) = next.joined(&known, 9, false).unwrap();
+        assert!(!contradicts && joined.seed(1) == Some(&one.seeds[0].1));
+        let heard = [&others[..1], &others[2..], &others[1..2]].concat();
+        assert!(beside(&joined, 1) == heard && beside(&joined, 2).is_empty());
+    }
+
+    /// Whoever comes back is given several keys, and none of the version they speak about.
+    #[test]
+    fn what_goes_along_with_any_of_the_keys_is_kept() {
+        let crypto = Crypto::default();
+        let (list, _) = begun(&crypto);
+        let one = CopyKey::new(&crypto, 1).unwrap();
+        let two = one.turned(&crypto, 1, 1, None).unwrap();
+        let mut three = two.turned(&crypto, 2, 1, None).unwrap();
+        let mut four = three.turned(&crypto, 3, 1, None).unwrap();
+        let others: Vec<Seed> = (0..3).map(|_| Seed::new(&crypto).unwrap()).collect();
+        three.keep_beside(1, &others[0]);
+        four.seeds[0].1 = others[1].clone();
+        four.keep_beside(1, &others[2]);
+        four.keep_beside(1, &one.seeds[0].1);
+        let named: BTreeMap<u32, Hash> = [&three, &four]
+            .iter()
+            .map(|key| (key.version(), key.seeds.last().unwrap().1.hash(&crypto)))
+            .map(|(version, hash)| (version, hash.unwrap()))
+            .collect();
+        // Both are of one device, and of that the newest counts.
+        let opened = vec![(four.clone(), OWN), (three.clone(), OWN)];
+        let (all, _) = CopyKey::of_all(&crypto, &list, opened, &named)
+            .unwrap()
+            .unwrap();
+        assert!(all.seed(1) == Some(&others[1]));
+        let kept = [&others[..1], &others[2..], &[one.seeds[0].1.clone()]].concat();
+        assert!(beside(&all, 1) == kept);
+    }
+
+    /// Rightly sealed and signed by a program of somebody's own.
+    #[test]
+    fn a_key_with_other_things_in_it_opens_nothing() {
+        let crypto = Crypto::default();
+        let (list, keys) = begun(&crypto);
+        let one = CopyKey::new(&crypto, 1).unwrap();
+        let key = one.turned(&crypto, 1, 1, None).unwrap();
+        let own = crypto.new_hpke_keys().unwrap();
+        let sealed = key.seal(&crypto, &list, (&OWN, &own.public), (&OWN, &keys));
+        let sealed = sealed.unwrap();
+        let opens = |bytes: &[u8]| CopyKey::open(&crypto, &list, &OWN, &own.private, bytes);
+        let head = SealedKey::read(&crypto, &list, &OWN, &sealed).unwrap().head;
+        let with = |head: &[u8], seeds: &[(u32, &Seed)]| {
+            let mut plain = Vec::new();
+            for (version, seed) in seeds {
+                add(&mut plain, &version.to_be_bytes());
+                add(&mut plain, &seed.0 .0);
+            }
+            let inside = crypto.hpke_seal(&own.public, KEY, head, &plain).unwrap();
+            signed(&crypto, KEY_SIGNED, head.to_vec(), &inside, &keys).unwrap()
+        };
+        let [first, newest] = [&key.seeds[0].1, &key.seeds[1].1];
+        let other = &Seed::new(&crypto).unwrap();
+        let good = [(1, first), (2, newest), (1, other)];
+        assert!(beside(&opens(&with(head, &good)).unwrap(), 1) == [other.clone()]);
+        // Of its own version, of a later one, of none; another order; none of its own.
+        let more = |one| [&good[..2], &[one]].concat();
+        for bad in [
+            more((2, other)),
+            more((3, other)),
+            more((0, other)),
+            vec![(1, first), (1, other), (2, newest)],
+            vec![(1, first), (1, other)],
+        ] {
+            assert_eq!(opens(&with(head, &bad)).err(), Some(Error::ArchiveDamaged));
+        }
+        // So many say something, and no more are kept than have room.
+        let mut many = good.to_vec();
+        many.resize(SEEDS, (1, other));
+        assert!(opens(&with(head, &many)).is_ok());
+        many.push((1, other));
+        let too_many = with(head, &many);
+        assert!(too_many.len() <= max::COPY_KEY);
+        assert_eq!(opens(&too_many).err(), Some(Error::ArchiveDamaged));
+
+        // The version before had nothing in doubt and no place for it. A program that knows only that one says
+        // `too_new` of this one, and takes it for no damage.
+        let mut before = head.to_vec();
+        before[3] = 1;
+        let before = with(&before, &good[..2]);
+        assert_eq!(opens(&before).err(), Some(Error::ArchiveDamaged));
+        let server = Head::read(&crypto, &list.bytes(&crypto).unwrap()).unwrap();
+        let seen = check(&crypto, &server, &before);
+        assert_eq!(seen.err(), Some(Error::Malformed));
+        assert!(check(&crypto, &server, &sealed).is_ok());
+    }
+
     /// A program with a fault, or a thief: rightly signed, and nobody can read it. The next front has to
     /// come after it all the same.
     #[test]
@@ -1101,7 +1324,7 @@ mod tests {
         let (known, contradicts) = again.joined(&known, 1, true).unwrap();
         assert!(contradicts && known.has(&two));
         let mut full = one;
-        for from in 1..LIST_ENTRIES as u32 {
+        for from in 1..COPY_VERSIONS {
             full = full.turned(&crypto, from, 1, None).unwrap();
         }
         let over = full.turned(&crypto, 256, 1, None).err();

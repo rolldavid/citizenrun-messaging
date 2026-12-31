@@ -66,6 +66,7 @@ export const ProtectedChangeBodySchema = named(
     sendNumber: count,
     lists: count,
     isRenewal: z.boolean(),
+    roster: some(PROTECTED_BYTES_MAX.roster).nullable().optional(),
   }),
 );
 
@@ -91,6 +92,7 @@ export const ProtectedStartBodySchema = named(
     epoch,
     previousPlace: count.nullable(),
     invitation: InvitationBodySchema.nullable(),
+    roster: some(PROTECTED_BYTES_MAX.roster).nullable().optional(),
     text: ProtectedTextBodySchema.nullable(),
   }),
 );
@@ -115,6 +117,7 @@ const deviceList = {
   entries: z.array(answered),
   proof: LogProofSchema.nullable(),
   handleProof: LogProofSchema.nullable(),
+  provenHandle: z.string().optional(),
 };
 export const ProtectedDeviceListSchema = named('ProtectedDeviceList', z.object(deviceList));
 
@@ -149,15 +152,144 @@ export const ProtectedProofBodySchema = named(
   }),
 );
 
+// The sealed copy. How many keys and pieces go together, and how large they may be there, `COPY_...` of the
+// server says.
+
+const COPY_KEYS = 2 * PROTECTED_LIMITS.devicesPerAccount;
+const CREDENTIAL_BYTES = 1_023;
+const copyTurn = {
+  version: place,
+  from: count,
+  keys: z
+    .array(z.strictObject({ to: id, sealed: some(PROTECTED_BYTES_MAX.copyKey) }))
+    .min(1)
+    .max(COPY_KEYS),
+};
+const copyBody = z.strictObject(copyTurn).optional();
+const passkeyBody = z
+  .strictObject({
+    credential: some(CREDENTIAL_BYTES),
+    sealed: some(PROTECTED_BYTES_MAX.recoveryKey),
+  })
+  .optional();
+const revision = place;
+const copyData = some(PROTECTED_BYTES_MAX.copyPiece);
+const copyFront = z.strictObject({ revision, key: place, data: copyData });
+const copyPiece = { number: count, revision, key: place };
+
+export const ProtectedCopyBodySchema = named('ProtectedCopyBody', z.strictObject(copyTurn));
+export const ProtectedCopyPiecesBodySchema = named(
+  'ProtectedCopyPiecesBody',
+  z.strictObject({
+    pieces: z
+      .array(z.strictObject({ ...copyPiece, data: copyData }))
+      .min(1)
+      .max(4),
+  }),
+);
+export const ProtectedCopyUploadBodySchema = named(
+  'ProtectedCopyUploadBody',
+  z.strictObject({
+    revision,
+    key: place,
+    bytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(PROTECTED_LIMITS.archivePieceBytes + 64 * 1_024),
+  }),
+);
+export const ProtectedCopyArrivedBodySchema = named(
+  'ProtectedCopyArrivedBody',
+  z.strictObject({ revision, front: copyFront }),
+);
+export const ProtectedCopyRemovedBodySchema = named(
+  'ProtectedCopyRemovedBody',
+  z.strictObject({ numbers: z.array(place).min(1).max(1_000), front: copyFront }),
+);
+const CopyPieceSchema = named(
+  'ProtectedCopyPiece',
+  z.object({ ...copyPiece, bytes: place, data: answered.nullable(), url: z.url().nullable() }),
+);
+const copyState = {
+  version: place,
+  highest: count,
+  isDue: z.boolean(),
+  revisions: z.object({ front: place.nullable(), highest: place.nullable() }),
+};
+/** Beside `copy_moved` and `copy_missing`. */
+export const ProtectedCopyStateSchema = named('ProtectedCopyState', z.object(copyState));
+const CopyKeySchema = named(
+  'ProtectedCopyKey',
+  z.object({ version: place, to: id, sealed: answered, until: InstantSchema.nullable() }),
+);
+export const ProtectedCopyKeysSchema = named(
+  'ProtectedCopyKeys',
+  z.object({ keys: z.array(CopyKeySchema), more: z.boolean() }),
+);
+export const ProtectedCopyFrontsSchema = named(
+  'ProtectedCopyFronts',
+  z.object({ fronts: z.array(CopyPieceSchema), more: z.boolean() }),
+);
+export const ProtectedCopiesSchema = named(
+  'ProtectedCopies',
+  z.object({
+    signingKeys: z.array(z.object({ id, sealed: answered, until: InstantSchema.nullable() })),
+    copies: z.array(
+      z.object({
+        ...copyState,
+        copy: id,
+        keys: z.array(CopyKeySchema),
+        moreKeys: z.boolean(),
+        fronts: z.array(CopyPieceSchema),
+        moreFronts: z.boolean(),
+        updatedAt: InstantSchema,
+        asideUntil: InstantSchema.nullable(),
+        entries: z.array(answered).nullable(),
+      }),
+    ),
+  }),
+);
+export const ProtectedCopyPiecesSchema = named(
+  'ProtectedCopyPieces',
+  z.object({ pieces: z.array(CopyPieceSchema), more: z.boolean() }),
+);
+
 export const ProtectedEntryBodySchema = named(
   'ProtectedEntryBody',
   z.strictObject({
     entry: some(PROTECTED_BYTES_MAX.listEntry),
     expected: count,
     device: z.strictObject({ signatureKey: some(PROTECTED_BYTES_MAX.listEntry) }).nullable(),
+    copy: copyBody,
+    passkey: passkeyBody,
   }),
 );
 export const ProtectedEntryTakenSchema = named('ProtectedEntryTaken', z.object({ number: place }));
+
+export const ProtectedStorePartBodySchema = named(
+  'ProtectedStorePartBody',
+  z.strictObject({
+    store: id,
+    version: z.number().int().min(1).max(32_767).nullable(),
+    isFirst: z.boolean(),
+  }),
+);
+export const ProtectedStorePartSchema = named(
+  'ProtectedStorePart',
+  z.discriminatedUnion('state', [
+    z.object({ state: z.literal('open'), version: place, part: answered }),
+    z.object({ state: z.literal('aside') }),
+    z.object({ state: z.literal('over') }),
+    z.object({ state: z.literal('none') }),
+  ]),
+);
+export const ProtectedStoresAsideSchema = named(
+  'ProtectedStoresAside',
+  z.object({
+    stores: z.array(z.object({ store: id, asideAt: InstantSchema, askedAt: InstantSchema })),
+  }),
+);
 
 export const ProtectedPackagesBodySchema = named(
   'ProtectedPackagesBody',
@@ -204,11 +336,12 @@ export const ProtectedPairingAnswerBodySchema = named(
     expected: count,
     answer: some(PROTECTED_BYTES_MAX.linkAnswer),
     ownChange: ProtectedChangeBodySchema,
+    copy: copyBody,
   }),
 );
 export const ProtectedResetBodySchema = named(
   'ProtectedResetBody',
-  z.strictObject({ entry: some(PROTECTED_BYTES_MAX.listEntry) }),
+  z.strictObject({ entry: some(PROTECTED_BYTES_MAX.listEntry), copy: copyBody }),
 );
 
 export const ProtectedIdentitiesBodySchema = named(
@@ -219,6 +352,7 @@ export const ProtectedIdentitiesBodySchema = named(
       .min(1)
       .max(PROTECTED_LIMITS.peoplePerRequest),
     handles: z.boolean(),
+    proofs: z.boolean().optional(),
   }),
 );
 export const ProtectedIdentitiesSchema = named(
@@ -271,6 +405,8 @@ export const ProtectedQueueSchema = named(
     conversationId: id.nullable(),
     roomId: id.nullable(),
     period,
+    /** The lowest number the next period may have, after a restore. Null or missing: the one after. */
+    nextPeriod: period.nullable().optional(),
     epoch: count,
     head: count,
     ended: count,
@@ -322,6 +458,7 @@ export const ProtectedPeopleSchema = named(
           absent: z.array(id),
           isClosed: z.boolean(),
           isSuspended: z.boolean().optional(),
+          since: count.nullable().optional(),
         }),
       ),
     })
@@ -351,6 +488,7 @@ export const ProtectedEnvelopesSchema = named(
             kind: z.enum(['text', 'change', 'start']),
             message: id.nullable(),
             bytes: answered.nullable(),
+            sender: z.object({ account: id, device: id }).nullable().optional(),
             createdAt: InstantSchema,
           }),
         ),

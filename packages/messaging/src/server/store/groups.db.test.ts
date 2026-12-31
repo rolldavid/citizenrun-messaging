@@ -331,6 +331,36 @@ describe('who runs a group', () => {
     expect(await rolesOf(roomId)).toEqual({ [cam]: 'owner' });
   });
 
+  it('goes to the longest admin, else to the longest member, also while suspended', async () => {
+    const [ann, ben, cam, dee] = [
+      await user(db()),
+      await user(db()),
+      await user(db()),
+      await user(db()),
+    ];
+    const roomId = await groupOf(ann, [ben, cam, dee]);
+    const since = async (id: string, role: string, day: number): Promise<void> => {
+      await db().execute(
+        sql`update room_members
+            set role = ${role}, role_since = ${NOW.toISOString()}::timestamptz + make_interval(days => ${day}),
+                joined_at = ${NOW.toISOString()}::timestamptz
+            where room_id = ${roomId}::uuid and user_id = ${id}::uuid`,
+      );
+    };
+    // Ben came first, was an admin in between, and is a member again since the third day.
+    await since(ben, 'member', 3);
+    await since(cam, 'member', 2);
+    await since(dee, 'admin', 4);
+    await db().execute(sql`update users set status = 'suspended' where id = ${cam}::uuid`);
+    const next = async (owner: string): Promise<string | undefined> => {
+      await db().transaction((tx) => groups.handOnOneGroup(tx, owner, NOW));
+      return Object.entries(await rolesOf(roomId)).find(([, role]) => role === 'owner')?.[0];
+    };
+    expect(await next(ann)).toBe(dee);
+    expect(await next(dee)).toBe(cam);
+    expect(await next(cam)).toBe(ben);
+  });
+
   it('that nobody is left in is closed, with the places of its messages', async () => {
     const ann = await user(db());
     const roomId = await groupOf(ann);

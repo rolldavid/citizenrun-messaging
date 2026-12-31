@@ -18,6 +18,51 @@ use protected_core::wire::id_of;
 use world::*;
 
 #[test]
+fn a_passkey_opens_the_key_of_a_store_without_the_records_in_it() {
+    let mut world = World::new();
+    let secret = key();
+    assert_eq!(
+        world.devices[0]
+            .recovery_seal_here("one", &secret)
+            .unwrap()
+            .len(),
+        0
+    );
+    let two = [world.add_passkey(0, 9), world.add_passkey(0, 8)];
+    let sealed = world.devices[0].recovery_seal_here("one", &secret).unwrap();
+    assert_eq!(sealed.iter().map(|one| one.device).collect::<Vec<_>>(), two);
+    let mine = &sealed[0].sealed.0;
+    println!("a sealed key of a store is {} bytes", mine.len());
+    assert!(mine.len() < max::STORE_KEY);
+
+    // A page that has nothing but the account.
+    let account = world.devices[0].account();
+    let mut fresh = device(Uid(account));
+    let (held, other) = (hold(&mut fresh, 9), hold(&mut fresh, 8));
+    for _ in 0..2 {
+        let opened = fresh.recovery_open_here(&held, "one", mine, NOW).unwrap();
+        assert_eq!(opened, secret);
+    }
+    let damaged = Err(Error::ArchiveDamaged);
+    assert_eq!(fresh.recovery_open_here(&other, "one", mine, NOW), damaged);
+    assert_eq!(fresh.recovery_open_here(&held, "two", mine, NOW), damaged);
+    for byte in [6, 22, 38, 60, 1_100, mine.len() - 1] {
+        let mut changed = mine.clone();
+        changed[byte] ^= 1;
+        assert!(fresh
+            .recovery_open_here(&held, "one", &changed, NOW)
+            .is_err());
+    }
+    let late = NOW + PASSKEY_HELD + 1;
+    let over = fresh.recovery_open_here(&held, "one", mine, late);
+    assert_eq!(over, Err(Error::PasskeyCancelled));
+    // Another account with the same passkey.
+    let mut ben = device(Uid([7; 16]));
+    let held = hold(&mut ben, 9);
+    assert_eq!(ben.recovery_open_here(&held, "one", mine, NOW), damaged);
+}
+
+#[test]
 fn is_ready_only_after_the_passkey_opened_it() {
     let mut world = World::new();
     let ann = &mut world.devices[0];

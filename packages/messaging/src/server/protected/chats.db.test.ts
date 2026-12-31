@@ -6,6 +6,7 @@ import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import { directWrites } from '../store/direct-writes.ts';
 import { DAY_MS, NOW, later, toldOf } from '../store/testing/world.ts';
 import { deviceLists } from './devices.ts';
+import { dropExpired } from './ending.ts';
 import { noteAccountMoved, noteRoomMoved, readPeople, readQueue } from './queues.ts';
 import {
   noteFetched,
@@ -30,7 +31,9 @@ import {
   person,
   put,
   ref,
+  rosterFor,
   say,
+  secondPhone,
   send,
   start,
   textOf,
@@ -39,10 +42,11 @@ import {
   two,
   writes,
 } from './testing/chats.ts';
-import { SECONDS, deviceOf, firstPhone, host, phone, protectedDatabase } from './testing/world.ts';
+import { SECONDS, deviceOf, firstPhone, host, protectedDatabase } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
 import { dropPieces, storePieces, treePieces } from './trees.ts';
 import { ChatRaceError, ChatRefusedError } from './write.ts';
+import type { InvitationIn } from './write.ts';
 
 const db = protectedDatabase();
 const { addEntry } = deviceLists(host);
@@ -79,36 +83,6 @@ async function waitingFor(one: Phone, chat: string, after = 0): Promise<string[]
   return (queues[0]?.envelopes ?? []).map(
     ({ place, kind, bytes }) => `${String(place)} ${kind}${bytes === null ? '' : ' bytes'}`,
   );
-}
-
-/** The same account with a second device. How it comes onto the list has tests of its own. */
-async function secondPhone(one: Phone): Promise<Phone> {
-  const other = await phone(one.account, 'web');
-  const code = await other.core.link.show(SECONDS, await one.core.lists.ownFrom(0));
-  await one.core.link.read(code.text, code.offer, SECONDS);
-  await one.core.chats.start({
-    chat: randomUUID(),
-    kind: 'own',
-    period: 1,
-    roster: [{ account: one.account, role: 'owner' }],
-    packages: [],
-    previousPlace: null,
-    now: SECONDS,
-  });
-  const { entry } = await one.core.link.approve(code.request, SECONDS);
-  const added = await db().transaction((tx) =>
-    addEntry(tx, {
-      accountId: one.account,
-      sessionId: one.session,
-      entry,
-      expected: 1,
-      letIn: { request: code.request, sessionId: other.session },
-      now: NOW,
-    }),
-  );
-  expect(added).toMatchObject({ ok: true });
-  await one.core.lists.accepted(entry);
-  return other;
 }
 
 /** Takes a device off the list, as another one of the same account. */
@@ -421,6 +395,132 @@ describe('a request', () => {
     expect(await listOf(ben)).toEqual([]);
   });
 
+  describe('that was declined, when both begin another at the same moment', () => {
+    type Tx = Parameters<Parameters<ReturnType<typeof db>['transaction']>[0]>[0];
+    const begins = async (one: Phone, other: Phone) => {
+      const input = {
+        chat: randomUUID(),
+        of: toPerson(other, 'request'),
+        device: await deviceOf(db(), one),
+        start: {
+          ...{ period: 1, epoch: 1, previousPlace: null, text: firstText() },
+          ...{ invitation: await invitationFor(db(), [other]), roster: null },
+        },
+        now: later(DAY_MS),
+      };
+      return { chat: input.chat, run: (tx: Tx) => writes.startChat(tx, input) };
+    };
+    /** `first` has done its work and is not over. `second` waits for it at a lock; then both go on. */
+    async function inOrder<A, B>(
+      first: (tx: Tx) => Promise<A>,
+      second: (tx: Tx) => Promise<B>,
+    ): Promise<[A, B]> {
+      let end = () => {};
+      const over = new Promise<void>((resolve) => {
+        end = resolve;
+      });
+      let one: Promise<A> | undefined;
+      await new Promise<void>((resolve, reject) => {
+        one = db().transaction(async (tx) => {
+          const answer = await first(tx);
+          resolve();
+          await over;
+          return answer;
+        });
+        one.catch(reject);
+      });
+      if (one === undefined) throw new Error('Nothing was begun.');
+      const other = db().transaction(second);
+      for (let waits = false; !waits;) {
+        const { rows } = await db().execute<{ waits: boolean }>(
+          sql`select count(*) > 0 as waits from pg_stat_activity
+              where datname = current_database() and wait_event_type = 'Lock'`,
+        );
+        waits = rows[0]?.waits === true;
+      }
+      end();
+      return [await one, await other];
+    }
+    const chatsOfBoth = async (...both: Phone[]) =>
+      Promise.all(both.map(async (one) => (await listOf(one)).map(({ id }) => id)));
+    const declined = async () => {
+      const pair = await two(db(), 'request');
+      await act(pair.ben, pair.conversationId, 'decline');
+      return pair;
+    };
+    const month = later(31 * DAY_MS);
+    const dayIsOver = (tx: Tx) => dropExpired(tx, { now: month, limit: 1_000 });
+
+    it.each(['ann', 'ben'] as const)(
+      'is one chat, that of %s, once the old one is gone',
+      async (who) => {
+        const { ann, ben } = await declined();
+        await db().transaction(dayIsOver);
+        const [one, other] = who === 'ann' ? [ann, ben] : [ben, ann];
+        const [first, second] = [await begins(one, other), await begins(other, one)];
+        const [made, found] = await inOrder(first.run, second.run);
+        expect(made).toMatchObject({ ok: true, queue: { id: first.chat } });
+        // It stands in the list of whoever came second, as a request to them.
+        expect(found).toEqual(no('request_not_accepted'));
+        expect(await chatsOfBoth(ann, ben)).toEqual([[first.chat], [first.chat]]);
+      },
+    );
+
+    it('is the one of who declined while the old one stands, whoever comes first', async () => {
+      for (const isAnnFirst of [true, false]) {
+        const { ann, ben, chat } = await declined();
+        const [anns, bens] = [await begins(ann, ben), await begins(ben, ann)];
+        const [first, second] = isAnnFirst ? [anns, bens] : [bens, anns];
+        const answers = await inOrder(first.run, second.run);
+        const [her, his] = isAnnFirst ? answers : answers.toReversed();
+        // Before him she hears what she would of one that waits.
+        if (isAnnFirst) expect(her).toMatchObject({ code: 'exists', queue: { id: chat } });
+        else expect(her).toEqual(no('request_not_accepted'));
+        expect(his).toMatchObject({ ok: true, queue: { id: bens.chat } });
+        expect(await readQueue(db(), chat)).toBeNull();
+        expect(await chatsOfBoth(ann, ben)).toEqual([[bens.chat], [bens.chat]]);
+      }
+    });
+
+    it('takes a text of who asked along with the old one, and never says that it is stored', async () => {
+      for (const isTextFirst of [true, false]) {
+        const { ann, ben, chat } = await declined();
+        const [text, device] = [await textOf(db(), chat, ann), await deviceOf(db(), ann)];
+        const write = (tx: Tx) => writes.storeText(tx, { queueId: chat, device, text, now: NOW });
+        const bens = await begins(ben, ann);
+        const [said, made] = isTextFirst
+          ? await inOrder(write, bens.run)
+          : (await inOrder(bens.run, write)).toReversed();
+        // Hers is in a chat that he has declined: he was never to read it. After him she hears that he
+        // is the one who asks now.
+        expect(said).toMatchObject(
+          isTextFirst ? { ok: true, place: 3 } : no('request_not_accepted'),
+        );
+        expect(made).toMatchObject({ ok: true, queue: { id: bens.chat } });
+        expect(
+          await readMessagePlace(db(), { accountId: ann.account, message: text.message }),
+        ).toBeNull();
+        expect(await waitingFor(ben, bens.chat)).toEqual(['1 start', '2 text bytes']);
+      }
+    });
+
+    it.each(['ann', 'ben'] as const)(
+      'and the old one goes just then, is that of %s',
+      async (who) => {
+        const { ann, ben, chat } = await declined();
+        const [one, other] = who === 'ann' ? [ann, ben] : [ben, ann];
+        const [first, second] = [await begins(one, other), await begins(other, one)];
+        const [, made] = await inOrder(dayIsOver, first.run);
+        expect(made).toMatchObject({ ok: true, queue: { id: first.chat } });
+        const found = await db().transaction(second.run);
+        // It stands in the list of whoever came second, as a request to them.
+        expect(found).toEqual(no('request_not_accepted'));
+        expect(await readQueue(db(), chat)).toBeNull();
+        expect(await chatsOfBoth(ann, ben)).toEqual([[first.chat], [first.chat]]);
+      },
+    );
+  });
+
   it('says to an application who may write into the chat, by the rules of a text', async () => {
     const { ann, ben, chat, conversationId } = await two(db(), 'request');
     const { account: stranger } = await person(db());
@@ -466,7 +566,7 @@ describe('a change', () => {
   it('is due for a new device as soon as others can bring it in, and texts wait for it', async () => {
     const { ann, ben, chat } = await two(db());
     const before = await textOf(db(), chat, ann);
-    const tablet = await secondPhone(ben);
+    const tablet = await secondPhone(db(), ben);
     expect(await send(db(), chat, ann, before)).toEqual(no('list_changed'));
     // Nobody could bring it in yet.
     const { device } = tablet.core.device;
@@ -490,7 +590,7 @@ describe('a change', () => {
 
   it('is due when a device goes, which gets nothing from that moment on', async () => {
     const { ann, ben, chat } = await two(db());
-    const tablet = await secondPhone(ben);
+    const tablet = await secondPhone(db(), ben);
     await leavePackages(db(), tablet);
     await change(db(), chat, ann, { add: [tablet] });
     await say(db(), chat, ann);
@@ -513,7 +613,7 @@ describe('a change', () => {
     expect(await change(db(), chat, ann, { add: [cat] })).toEqual(no('members_changed'));
     expect(await change(db(), chat, ann, { add: [ben] })).toEqual(no('members_changed'));
     expect(await change(db(), chat, ann, { add: [ann] })).toEqual(no('members_changed'));
-    const tablet = await secondPhone(ben);
+    const tablet = await secondPhone(db(), ben);
     const wrong = await changeOf(db(), chat, ann, { add: [tablet] });
     const [device] = wrong.invitation?.devices ?? [];
     if (wrong.invitation === null || device === undefined) {
@@ -533,7 +633,7 @@ describe('a change', () => {
     }
     expect(await change(db(), chat, ann)).toEqual(no('later'));
     expect(await say(db(), chat, ann)).toMatchObject({ ok: true });
-    const tablet = await secondPhone(ben);
+    const tablet = await secondPhone(db(), ben);
     expect(await change(db(), chat, ann, { add: [tablet] })).toMatchObject({ ok: true });
     expect(await change(db(), chat, ann)).toEqual(no('later'));
     expect(await change(db(), chat, ann, {}, later(DAY_MS))).toMatchObject({ ok: true });
@@ -718,6 +818,7 @@ describe('an invitation', () => {
         epoch: 1,
         previousPlace: queue.head,
         invitation: await bringing(cat, named),
+        roster: null,
         text: null,
       };
       const period = db().transaction((tx) =>
@@ -800,12 +901,14 @@ describe('a group', () => {
     expect(await change(db(), chat, cat)).toMatchObject({ ok: false });
     const people = await readPeople(db(), chat, null);
     const { device } = cat.core.device;
-    const isClosed = people?.people.filter((one) => one.isClosed);
-    expect(isClosed).toMatchObject([{ account: cat.account, devices: [device] }]);
+    const stopped = people?.people.filter((one) => one.isClosed || one.isSuspended);
+    expect(stopped).toMatchObject([
+      { account: cat.account, devices: [device], isClosed: false, isSuspended: true },
+    ]);
     // Ann comes back and takes the device out.
     expect(await change(db(), chat, ann, { remove: [ref(cat)] })).toMatchObject({ ok: true });
     const after = (await readPeople(db(), chat, null))?.people ?? [];
-    expect(after.find((one) => one.isClosed)?.devices).toEqual([]);
+    expect(after.find((one) => one.isSuspended)?.devices).toEqual([]);
   });
 
   it('gives somebody back who was suspended all that comes after it, and never what came between', async () => {
@@ -849,7 +952,10 @@ describe('a group', () => {
     const people = (await readPeople(db(), chat, null))?.people ?? [];
     expect(people.map(({ account }) => account)).toEqual([ann.account, ben.account].sort());
     expect(await change(db(), chat, ben, { remove: [ref(cat)] })).toMatchObject({ ok: true });
-    expect(await change(db(), chat, ben, { remove: [ref(cat)] })).toEqual(no('members_changed'));
+    // Once more puts right a book that is right already: it moves nobody, and counts like a change of roles.
+    const { devices } = (await readPeople(db(), chat, null))?.people[0] ?? {};
+    expect(await change(db(), chat, ben, { remove: [ref(cat)] })).toMatchObject({ ok: true });
+    expect((await readPeople(db(), chat, null))?.people[0]?.devices).toEqual(devices);
   });
 
   it('goes on when somebody left and only ordinary members are there, until its owner is back', async () => {
@@ -875,9 +981,10 @@ describe('a group', () => {
   it('waits for a change that every member can make', async () => {
     const [ann, ben, cat] = [await person(db()), await person(db()), await person(db())];
     const { chat } = await group(db(), [ann, ben, cat]);
-    const tablet = await secondPhone(cat);
+    const tablet = await secondPhone(db(), cat);
     await leavePackages(db(), tablet);
-    expect(await say(db(), chat, ben)).toEqual(no('members_changed'));
+    // One that only has to come in holds up nobody: its owner may have left packages no one can use.
+    expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
     expect(await change(db(), chat, ben, { add: [tablet] })).toMatchObject({ ok: true });
     expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
     await takeOff(cat, tablet, 2);
@@ -892,65 +999,247 @@ describe('a group', () => {
     const lists = (await readQueue(db(), chat))?.lists ?? 0;
     expect(await readPeople(db(), chat, lists)).toBeNull();
     await joinRoom(db(), room, cat.account);
-    expect(await say(db(), chat, ann)).toEqual(no('members_changed'));
+    expect(await say(db(), chat, ann)).toMatchObject({ ok: true });
     expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
     const news = await readPeople(db(), chat, lists);
     expect(news?.people.find(({ account }) => account === cat.account)).toEqual({
       account: cat.account,
       role: 'member',
+      since: null,
       identity: expect.any(String) as string,
       listNumber: 1,
       devices: [],
       absent: [],
       isClosed: false,
+      isSuspended: false,
     });
-    expect(await change(db(), chat, ben, { add: [cat] })).toMatchObject({ ok: true });
+    // Only those who lead it bring a person.
+    expect(await change(db(), chat, ben, { add: [cat] })).toEqual(no('members_changed'));
+    expect(await change(db(), chat, ann, { add: [cat] })).toMatchObject({ ok: true });
     expect(await say(db(), chat, cat)).toMatchObject({ ok: true });
   });
 
-  it('is begun by its owner alone, also a new period', async () => {
-    const [ann, ben] = [await person(db()), await person(db())];
+  it('is begun by its owner alone, and a new period also by an admin', async () => {
+    const [ann, ben, cat] = [await person(db()), await person(db()), await person(db())];
     const { room, chat } = await group(db(), [ann, ben]);
     expect(await start(db(), ben, { kind: 'group', room }, [ann])).toEqual(no('members_changed'));
+    await joinRoom(db(), room, cat.account, 'admin');
+    expect(await change(db(), chat, ann, { add: [cat] })).toMatchObject({ ok: true });
+    const again = async (one: Phone, others: readonly Phone[]) => {
+      const queue = await readQueue(db(), chat);
+      const device = await deviceOf(db(), one);
+      const people = await rosterFor(db(), room, { by: one.account, isStart: true });
+      const next = {
+        ...{ period: (queue?.period ?? 0) + 1, epoch: 1, previousPlace: queue?.head ?? 0 },
+        ...{ invitation: await invitationFor(db(), others, people), roster: null, text: null },
+      };
+      return db().transaction((tx) =>
+        writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
+      );
+    };
+    expect(await again(ben, [ann, cat])).toEqual(no('members_changed'));
+    // Ann is away or suspended, and nobody can follow any more.
+    await setStatus(ann, 'suspended');
+    expect(await again(cat, [ben])).toMatchObject({ ok: true, queue: { period: 2 } });
+    expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
+  });
+
+  it('says which device sent a change or began the period, and of a text nothing', async () => {
+    const [ann, ben, cat] = [await person(db()), await person(db()), await person(db())];
+    const { chat } = await group(db(), [ann, ben, cat]);
+    await change(db(), chat, ben);
+    await say(db(), chat, ben);
+    const { queues } = await readEnvelopes(db(), { ...at(cat), queues: [{ chat, after: 0 }] });
+    expect(queues[0]?.envelopes.map(({ kind, sender }) => ({ kind, sender }))).toEqual([
+      { kind: 'start', sender: ref(ann) },
+      { kind: 'change', sender: ref(ben) },
+      { kind: 'text', sender: null },
+    ]);
+    const pair = await two(db());
+    await change(db(), pair.chat, pair.ann);
+    const own = await readEnvelopes(db(), {
+      ...at(pair.ben),
+      queues: [{ chat: pair.chat, after: 0 }],
+    });
+    expect(own.queues[0]?.envelopes.map(({ sender }) => sender)).toEqual([null, null]);
+  });
+
+  it('puts a book right that says other devices are inside than are', async () => {
+    const [ann, ben, cat, dan] = [
+      await person(db()),
+      await person(db()),
+      await person(db()),
+      await person(db()),
+    ];
+    const { chat } = await group(db(), [ann, ben, cat]);
+    // Ben said that he brought the tablet in, and the change did not: it is brought in once more.
+    const tablet = await secondPhone(db(), cat);
+    await leavePackages(db(), tablet);
+    expect(await change(db(), chat, ben, { add: [tablet] })).toMatchObject({ ok: true });
+    expect(await change(db(), chat, ann, { add: [tablet] })).toMatchObject({ ok: true });
+    // He took a phone in and did not say so: it goes out, though the book never had it.
+    expect(await change(db(), chat, ann, { remove: [ref(dan)] })).toMatchObject({ ok: true });
+    // Or it belongs into the group: then it goes out and in with one change.
+    const watch = await secondPhone(db(), ben);
+    await leavePackages(db(), watch);
+    expect(await change(db(), chat, ann, { add: [watch], remove: [ref(watch)] })).toMatchObject({
+      ok: true,
+    });
+    expect(await say(db(), chat, watch)).toMatchObject({ ok: true });
+    // Nobody takes out a device that is inside and belongs there.
+    expect(await change(db(), chat, ben, { remove: [ref(tablet)] })).toEqual(no('members_changed'));
+    expect(await change(db(), chat, ben, { add: [tablet], remove: [ref(tablet)] })).toEqual(
+      no('members_changed'),
+    );
+    // And such a change moves nobody in the book, so it is counted like one of roles.
+    const { changesPerHour } = PROTECTED_LIMITS;
+    const answers = [];
+    for (let n = 0; n <= changesPerHour; n += 1) {
+      answers.push(await change(db(), chat, ann, { remove: [ref(dan)] }));
+    }
+    expect(answers.at(-1)).toEqual(no('too_many_changes'));
+    const pair = await two(db());
+    expect(await change(db(), pair.chat, pair.ann, { remove: [ref(dan)] })).toEqual(
+      no('members_changed'),
+    );
+  });
+
+  it('holds so many devices and no more, and says so before anything is stored', async () => {
+    const [ann, ben, cat, dan] = [
+      await person(db()),
+      await person(db()),
+      await person(db()),
+      await person(db()),
+    ];
+    const { room, chat } = await group(db(), [ann, ben, cat]);
+    // Places of devices nobody has any more: three more fit in.
+    const { groupDevices } = PROTECTED_LIMITS;
+    await db().execute(
+      sql`insert into chat_cursors (queue_id, device_id)
+          select ${chat}::uuid, gen_random_uuid() from generate_series(1, ${groupDevices - 3})`,
+    );
+    await joinRoom(db(), room, dan.account);
+    const before = await readQueue(db(), chat);
+    expect(await change(db(), chat, ann, { add: [dan] })).toEqual(no('too_large'));
+    expect(await readQueue(db(), chat)).toEqual(before);
+    await setStatus(cat, 'suspended');
+    expect(await change(db(), chat, ann, { add: [dan], remove: [ref(cat)] })).toMatchObject({
+      ok: true,
+    });
+    const most = { ...(await invitationFor(db(), [ben])) } as InvitationIn;
+    const [one] = most.devices;
+    const tooMany = { ...most, devices: Array.from({ length: groupDevices }, () => one) };
+    const device = await deviceOf(db(), ann);
     const queue = await readQueue(db(), chat);
-    const invitation = (await changeOf(db(), chat, ben)).invitation;
-    const device = await deviceOf(db(), ben);
     const next = {
-      period: 2,
-      epoch: 0,
-      previousPlace: queue?.head ?? 0,
-      invitation,
-      text: null,
+      ...{ period: 2, epoch: 1, previousPlace: queue?.head ?? 0 },
+      ...{ invitation: tooMany as InvitationIn, roster: null, text: null },
+    };
+    expect(
+      await db().transaction((tx) =>
+        writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
+      ),
+    ).toEqual(no('too_large'));
+  });
+
+  it('tells those who lead it who is suspended, who is gone for good, and who is invited', async () => {
+    const [ann, ben, cat, dan, eve] = [
+      await person(db()),
+      await person(db()),
+      await person(db()),
+      await person(db()),
+      await person(db()),
+    ];
+    const { room, chat } = await group(db(), [ann, ben, cat, dan]);
+    await setStatus(cat, 'suspended');
+    await setStatus(dan, 'closing');
+    const invite = async (to: Phone, by: Phone, status: string, days: number) =>
+      db().execute(
+        sql`insert into room_invitations (id, room_id, inviter_id, invitee_id, group_name, silent, status,
+                                          created_at, expires_at, decided_at)
+            values (gen_random_uuid(), ${room}::uuid, ${by.account}::uuid, ${to.account}::uuid, 'x', false,
+                    ${status}, ${NOW.toISOString()}::timestamptz,
+                    ${NOW.toISOString()}::timestamptz + make_interval(days => ${days}),
+                    case when ${status} <> 'pending' then ${NOW.toISOString()}::timestamptz end)`,
+      );
+    await invite(eve, ann, 'pending', 7);
+    const askedBy = async (viewer: Phone) =>
+      (await readPeople(db(), chat, null, { viewer: viewer.account, now: NOW }))?.people ?? [];
+    const seen = await askedBy(ann);
+    const find = (one: Phone) => seen.find(({ account }) => account === one.account);
+    expect(find(cat)).toMatchObject({ isClosed: false, isSuspended: true });
+    expect(find(dan)).toMatchObject({ isClosed: true, isSuspended: false });
+    expect(find(ben)).toMatchObject({ isClosed: false, isSuspended: false });
+    expect(find(eve)).toMatchObject({ role: 'invited', listNumber: 1, devices: [], absent: [] });
+    // An ordinary member sees who is in it, and nobody else.
+    expect((await askedBy(ben)).map(({ account }) => account)).not.toContain(eve.account);
+    expect((await readPeople(db(), chat, null))?.people).toHaveLength(4);
+    // One that was declined looks open for as long as it would be, so nobody learns of the no.
+    await db().execute(sql`update room_invitations set status = 'declined', decided_at = now()`);
+    expect((await askedBy(ann)).map(({ account }) => account)).toContain(eve.account);
+    await db().execute(sql`update room_invitations set status = 'revoked'`);
+    expect((await askedBy(ann)).map(({ account }) => account)).not.toContain(eve.account);
+  });
+
+  it('gets its first renewals again with a new period, whose tree is new', async () => {
+    const [ann, ben] = [await person(db()), await person(db())];
+    const { chat } = await group(db(), [ann, ben]);
+    const renewUntilLater = async (): Promise<number> => {
+      for (let n = 0; ; n += 1) {
+        // What one person may do of it has a test of its own.
+        await db().execute(sql`update chat_people set renewals = 0 where queue_id = ${chat}::uuid`);
+        const answer = await change(db(), chat, ann);
+        if (!answer.ok) {
+          expect(answer).toEqual(no('later'));
+          return n;
+        }
+      }
+    };
+    const { renewOnEntering, renewalsPerDay } = PROTECTED_LIMITS;
+    expect(await renewUntilLater()).toBe(renewOnEntering + renewalsPerDay);
+    const queue = await readQueue(db(), chat);
+    const { invitation } = await changeOf(db(), chat, ann, { add: [ben] });
+    const device = await deviceOf(db(), ann);
+    const next = {
+      ...{ period: 2, epoch: 1, previousPlace: queue?.head ?? 0 },
+      ...{ invitation, roster: null, text: null },
     };
     const begun = await db().transaction((tx) =>
       writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
     );
-    expect(begun).toEqual(no('members_changed'));
+    expect(begun).toMatchObject({ ok: true });
+    // Those of the day are used up, whatever the period.
+    expect(await renewUntilLater()).toBe(renewOnEntering);
   });
 });
 
 describe('a new period', () => {
-  const begin = async (
+  /** Makes a new period out of what the server says now. What it gives back sends it. */
+  const prepare = async (
     one: Phone,
     other: Phone,
     chat: string,
     previousPlace?: number,
     epoch = 1,
+    by = 1,
   ) => {
     const queue = await readQueue(db(), chat);
     const { invitation } = await changeOf(db(), chat, one, { add: [other] });
     const device = await deviceOf(db(), one);
     const next = {
-      period: (queue?.period ?? 0) + 1,
+      period: (queue?.period ?? 0) + by,
       epoch,
       previousPlace: previousPlace ?? queue?.head ?? 0,
       invitation,
-      text: firstText({ period: (queue?.period ?? 0) + 1, sendNumber: 8 }),
+      roster: null,
+      text: firstText({ period: (queue?.period ?? 0) + by, sendNumber: 8 }),
     };
-    return db().transaction((tx) =>
-      writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
-    );
+    return () =>
+      db().transaction((tx) =>
+        writes.startPeriod(tx, { queueId: chat, device, start: next, now: NOW }),
+      );
   };
+  const begin = async (...input: Parameters<typeof prepare>) => (await prepare(...input))();
 
   it('goes on with the places, and what was sent before can still be fetched', async () => {
     const { ann, ben, chat } = await two(db());
@@ -975,13 +1264,25 @@ describe('a new period', () => {
     expect(await listOf(ann)).toMatchObject([{ fetched: 1 }]);
   });
 
+  it('may pass over periods the server has lost, and never goes back', async () => {
+    const { ann, ben, chat } = await two(db());
+    for (const by of [-1, 0, 1_001, 2 ** 31]) {
+      expect(await begin(ben, ann, chat, undefined, 1, by)).toEqual(no('period_over'));
+    }
+    expect(await begin(ben, ann, chat, undefined, 1, 3)).toMatchObject({
+      ok: true,
+      queue: { period: 4 },
+    });
+    expect(await say(db(), chat, ann)).toMatchObject({ ok: true });
+  });
+
   it('begins with the epoch of a new group, and no other', async () => {
     const { ann, ben, chat } = await two(db());
     expect(await begin(ben, ann, chat, undefined, 2 ** 31 - 1)).toEqual(no('epoch_over'));
     expect(await begin(ben, ann, chat, undefined, 0)).toEqual(no('epoch_over'));
   });
 
-  it('gives no new count of renewals', async () => {
+  it('gives a chat of two no new count of renewals', async () => {
     const { ann, ben, chat } = await two(db());
     const most = PROTECTED_LIMITS.renewOnEntering + PROTECTED_LIMITS.renewalsPerDay;
     for (let n = 0; n < most; n += 1) {
@@ -993,7 +1294,9 @@ describe('a new period', () => {
 
   it('is begun once when both do it at the same moment', async () => {
     const { ann, ben, chat } = await two(db());
-    const answers = await Promise.all([begin(ann, ben, chat), begin(ben, ann, chat)]);
+    // Both saw the same state. Otherwise a slow one would only begin the period after.
+    const [anns, bens] = [await prepare(ann, ben, chat), await prepare(ben, ann, chat)];
+    const answers = await Promise.all([anns(), bens()]);
     expect(answers.map((answer) => (answer.ok ? 'ok' : answer.code)).sort()).toEqual([
       'ok',
       'period_over',

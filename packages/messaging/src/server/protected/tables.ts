@@ -57,6 +57,9 @@ export const chatIdentities = pgTable(
     listState: bytea('list_state'),
     /** For the account alone. */
     hasRecoveryKey: boolean('has_recovery_key').notNull().default(false),
+    /** The newest device that came back with a passkey, and when: for a while it alone changes the list. */
+    returnedId: uuid('returned_id'),
+    returnedAt: time('returned_at'),
   },
   (table) => [
     primaryKey({ name: 'chat_identities_pkey', columns: [table.accountId, table.identity] }),
@@ -143,6 +146,8 @@ export const chatQueues = pgTable(
     roomId: uuid('room_id'),
     accountId: uuid('account_id'),
     period: integer('period').notNull().default(1),
+    /** The lowest number of the next period, where that is not simply one more: after a restore. */
+    nextPeriod: integer('next_period'),
     epoch: bigint('epoch', { mode: 'number' }).notNull().default(0),
     headPlace: bigint('head_place', { mode: 'number' }).notNull().default(0),
     lastText: bigint('last_text', { mode: 'number' }).notNull().default(0),
@@ -170,7 +175,10 @@ export const chatQueues = pgTable(
   ],
 );
 
-/** What waits to be fetched, once for all devices. Nothing says who sent it. */
+/**
+ * What waits to be fetched, once for all devices. Nothing says who sent it, but for a change of a group:
+ * a device that cannot read one has to be able to say whose it was.
+ */
 export const chatEnvelopes = pgTable(
   'chat_envelopes',
   {
@@ -182,6 +190,7 @@ export const chatEnvelopes = pgTable(
     messageId: uuid('message_id'),
     removeHash: bytea('remove_hash'),
     bytes: bytea('bytes'),
+    senderId: uuid('sender_id'),
     createdAt: time('created_at').notNull().defaultNow(),
   },
   (table) => [
@@ -203,6 +212,8 @@ export const chatCursors = pgTable(
     deviceId: uuid('device_id').notNull(),
     status: text('status').notNull().default('active'),
     fetchedPlace: bigint('fetched_place', { mode: 'number' }).notNull().default(0),
+    /** Where the device came in. Nothing of before is given to it. */
+    camePlace: bigint('came_place', { mode: 'number' }).notNull().default(0),
     sendNumber: bigint('send_number', { mode: 'number' }).notNull().default(0),
     pausedPlace: bigint('paused_place', { mode: 'number' }),
     skipped: places('skipped').notNull().default('{}'),
@@ -222,6 +233,14 @@ export const chatPeople = pgTable(
     accountId: uuid('account_id').notNull(),
     readMessage: uuid('read_message'),
     clearedPlace: bigint('cleared_place', { mode: 'number' }).notNull().default(0),
+    /** In a group, as the last roster has it: the role in the keys, and which change gave it. */
+    role: text('role'),
+    since: bigint('since', { mode: 'number' }),
+    /** Of what is counted for a whole group, how much was this person's: by the day, and by the hour. */
+    renewals: integer('renewals').notNull().default(0),
+    renewalsSince: time('renewals_since'),
+    changes: integer('changes').notNull().default(0),
+    changesSince: time('changes_since'),
   },
   (table) => [primaryKey({ name: 'chat_people_pkey', columns: [table.queueId, table.accountId] })],
 );
@@ -240,6 +259,79 @@ export const chatSealedFiles = pgTable(
     createdAt: time('created_at').notNull().defaultNow(),
   },
   (table) => [unique('chat_sealed_files_object_key_key').on(table.objectKey)],
+);
+
+/** The sealed copies of people's chats: the one that counts, and those that were set aside for some weeks. */
+export const chatCopies = pgTable('chat_copies', {
+  id: uuid('id').primaryKey(),
+  accountId: uuid('account_id').notNull(),
+  identity: bytea('identity').notNull(),
+  state: text('state').notNull().default('current'),
+  version: integer('version').notNull(),
+  keyHash: bytea('key_hash').notNull(),
+  highest: integer('highest').notNull().default(0),
+  bytes: bigint('bytes', { mode: 'number' }).notNull().default(0),
+  turnDue: boolean('turn_due').notNull().default(false),
+  createdAt: time('created_at').notNull().defaultNow(),
+  updatedAt: time('updated_at').notNull().defaultNow(),
+  asideAt: time('aside_at'),
+});
+
+/** The key of a copy, sealed for each device and each passkey, and for some weeks the passkeys' ones of before. */
+export const chatCopyKeys = pgTable(
+  'chat_copy_keys',
+  {
+    copyId: uuid('copy_id').notNull(),
+    toId: uuid('to_id').notNull(),
+    version: integer('version').notNull(),
+    sealed: bytea('sealed').notNull(),
+    goneAt: time('gone_at'),
+  },
+  (table) => [
+    primaryKey({
+      name: 'chat_copy_keys_pkey',
+      columns: [table.copyId, table.toId, table.version],
+    }),
+  ],
+);
+
+/** The signing keys of passkeys, each sealed with the passkey itself. */
+export const chatPasskeyKeys = pgTable(
+  'chat_passkey_keys',
+  {
+    accountId: uuid('account_id').notNull(),
+    identity: bytea('identity').notNull(),
+    keyId: uuid('key_id').notNull(),
+    credential: bytea('credential').notNull(),
+    sealed: bytea('sealed').notNull(),
+    createdAt: time('created_at').notNull().defaultNow(),
+    goneAt: time('gone_at'),
+  },
+  (table) => [
+    primaryKey({
+      name: 'chat_passkey_keys_pkey',
+      columns: [table.accountId, table.identity, table.keyId],
+    }),
+  ],
+);
+
+export const chatCopyPieces = pgTable(
+  'chat_copy_pieces',
+  {
+    id: uuid('id').primaryKey(),
+    copyId: uuid('copy_id'),
+    number: integer('number').notNull(),
+    revision: integer('revision').notNull(),
+    keyVersion: integer('key_version').notNull(),
+    state: text('state').notNull(),
+    deviceId: uuid('device_id'),
+    bytes: integer('bytes').notNull(),
+    data: bytea('data'),
+    objectKey: text('object_key'),
+    createdAt: time('created_at').notNull().defaultNow(),
+    replacedAt: time('replaced_at'),
+  },
+  (table) => [unique('chat_copy_pieces_object_key_key').on(table.objectKey)],
 );
 
 /** The pieces of the trees of all groups, by the hash of their bytes. A change alters few of them. */
@@ -298,7 +390,40 @@ export const PROTECTED_STORE_TABLES = [
   chatCursors,
   chatPeople,
   chatSealedFiles,
+  chatCopies,
+  chatCopyKeys,
+  chatPasskeyKeys,
+  chatCopyPieces,
   chatTreePieces,
   chatInvitations,
   chatWelcomes,
 ] as const;
+
+/** A random value of an account, part of what every store's part is worked out from. It goes with it. */
+export const chatStoreValues = pgTable('chat_store_values', {
+  accountId: uuid('account_id').primaryKey(),
+  value: bytea('value').notNull(),
+});
+
+/**
+ * One for each browser with private chats whose key has the server's part. `aside_at`: another browser or
+ * phone has signed out everywhere since. The row stays when that is over, so that the part is given to
+ * nobody any more. `aside_identity`: the list that was current then, whose devices may open it again.
+ */
+export const chatStores = pgTable(
+  'chat_stores',
+  {
+    accountId: uuid('account_id').notNull(),
+    id: uuid('id').notNull(),
+    /** The session that had its part last. It may be over. */
+    sessionId: uuid('session_id'),
+    asideAt: time('aside_at'),
+    asideIdentity: bytea('aside_identity'),
+    /** When it last asked for its part while it was set aside. */
+    askedAt: time('asked_at'),
+  },
+  (table) => [primaryKey({ name: 'chat_stores_pkey', columns: [table.accountId, table.id] })],
+);
+
+/** Apart from the others: only an application that gives such parts has them. */
+export const PROTECTED_PART_TABLES = [chatStoreValues, chatStores] as const;

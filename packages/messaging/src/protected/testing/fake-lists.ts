@@ -96,7 +96,11 @@ export function fakeHash(text: string): string {
 
 export const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-export type Entry = { is: 'entry'; request?: Uuid } & Omit<ListEntryView, 'hash'>;
+/** `opensFor`: of a passkey, what stands for its public key. */
+export type Entry = { is: 'entry'; request?: Uuid; opensFor?: string } & Omit<
+  ListEntryView,
+  'hash'
+>;
 /** A list of one identity, and whether two true entries were seen under one number of it. */
 export type Book = { entries: Entry[]; fraud: boolean };
 export const identityOf = (book: Book | undefined): string | null =>

@@ -1,6 +1,6 @@
 {
   "name": "@citizenrun/key-log",
-  "version": "0.1.0",
+  "version": "0.1.4",
   "private": true,
   "description": "A log of keys that is the same for everybody, on Postgres, for a server written for Node",
   "license": "Apache-2.0",

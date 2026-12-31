@@ -579,13 +579,12 @@ function fakeCore(
       if (pending !== null && entryHash(pending) !== entryHash(entry)) refuse('entry_pending');
       const devices = devicesOf(own.entries);
       const signer = devices.find(({ device }) => device === entry.by);
-      const time = Math.max(...own.entries.map((one) => one.time), entry.time);
       const isForAll =
-        entry.action === 'remove' ||
-        entry.action === 'recovery_remove' ||
+        ['remove', 'recovery_remove', 'swap'].includes(entry.action) ||
         signer?.deviceClass === 'recovery';
       const { listEntries, listReserve } = PROTECTED_LIMITS;
       if (entry.number > listEntries - listReserve && !isForAll) return refuse('list_full');
+      const time = Math.max(...own.entries.map((one) => one.time), entry.time);
       if (signer !== undefined && entry.touchedBy === null) {
         if (!isFree(own.entries, devices, signer, entry, time)) refuse('passkey_needed');
       }
@@ -1370,8 +1369,12 @@ function fakeCore(
       });
       return { type: 'out', place: envelope.place, by: change.by };
     }
+    // What was known of somebody who is taken out does not hold when they come back.
+    const stays = (of: Uuid): boolean => roleOf(after.binding.roster, of) !== null;
     chats.set(chatId, {
       ...after,
+      leaving: after.leaving.filter(stays),
+      stopped: after.stopped.filter((one) => stays(one.account)),
       pending: null,
       renewAt: isOwn ? now + renewEvery(after.members.length) : after.renewAt,
     });

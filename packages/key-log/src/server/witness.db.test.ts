@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execPath } from 'node:process';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { isSigned, newSecrets } from './keys.ts';
 import type { SignedState } from './keys.ts';
@@ -27,7 +27,8 @@ import { runLog } from './writer.ts';
 import { writeState } from './witness-http.ts';
 
 const databases = new Databases();
-afterAll(() => databases.end());
+// After each test and not at the end, where fifty of them would take longer than a hook may.
+afterEach(() => databases.end());
 
 const ADA = accountName(1);
 const BEN = accountName(2);

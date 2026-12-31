@@ -5,7 +5,7 @@ import type { Uuid } from '../../protected/types.ts';
 import type { Tx } from '../store/database.ts';
 import { timestamptz as at } from '../store/params.ts';
 import { after, bytesParam } from './bytes.ts';
-import { holdIdentity } from './devices.ts';
+import { holdIdentity } from './identities.ts';
 import type { ProtectedHost } from './host.ts';
 
 // Which device a session is. Every route of protected chats begins here: the device is the one tied to

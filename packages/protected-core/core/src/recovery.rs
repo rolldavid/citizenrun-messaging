@@ -27,6 +27,9 @@ use crate::state::{DeviceState, Keys};
 use crate::wire::{Format, Hash, Id, Reader, Writer};
 
 const SEALED_KEY: &str = "recovery key";
+const STORE_KEY: &str = "store key";
+/// The longest name of a store.
+const STORE_NAME: usize = 256;
 
 /// What the passkey gave for the fixed input.
 #[derive(Deserialize)]
@@ -201,6 +204,11 @@ pub struct EntryWithCopy {
     pub copy: Option<CopyKeys>,
 }
 #[derive(Debug, Serialize)]
+pub struct StoreKey {
+    pub device: Uid,
+    pub sealed: Raw,
+}
+#[derive(Serialize)]
 pub struct SealedPasskey {
     pub device: Uid,
     pub credential: String,
@@ -349,6 +357,11 @@ fn seal_key(
         .vec(&sealed.kem)
         .vec(&sealed.sealed)
         .done())
+}
+
+fn store_head(account: &Id, passkey: &Id, name: &str) -> Vec<u8> {
+    let head = Writer::new(Format::StoreKey).raw(account).raw(passkey);
+    head.vec(name.as_bytes()).done()
 }
 
 fn open_key(crypto: &Crypto, account: &Id, bytes: &[u8], passkey: &FromPasskey) -> Result<Opened> {
@@ -706,6 +719,58 @@ impl Core {
         let key = CopyKey::open(&self.crypto, own, &opened.device, private, copy);
         let opens = verified.is_ok() && opened.is_on(own);
         Ok(key.ok().filter(|_| opens).map(|key| (opened.device, key)))
+    }
+
+    /// A key of the client's own store, sealed for every passkey of the own list. It stays beside that
+    /// store: with one of them it opens there without a server. `name` says which store it is for.
+    pub fn recovery_seal_here(&self, name: &str, key: &Key) -> Result<Vec<StoreKey>> {
+        self.must_be_active()?;
+        if name.len() > STORE_NAME {
+            return Err(Error::Malformed);
+        }
+        let (own, account) = (self.own()?, self.known.account);
+        let mut sealed = Vec::new();
+        for passkey in own.recovery() {
+            // One of an older core has none.
+            let Some(public) = own.copy_key(&passkey.device) else {
+                continue;
+            };
+            let head = store_head(&account, &passkey.device, name);
+            let one = self
+                .crypto
+                .hpke_seal(public, STORE_KEY, &head, key.as_slice())?;
+            let bytes = Writer::default().raw(&head).vec(&one.kem).vec(&one.sealed);
+            sealed.push(StoreKey {
+                device: Uid(passkey.device),
+                sealed: Raw(bytes.done()),
+            });
+        }
+        Ok(sealed)
+    }
+    /// Asks nothing of the list: the records of this device may lie in the very store that is closed.
+    pub fn recovery_open_here(
+        &mut self,
+        held: &Id,
+        name: &str,
+        sealed: &[u8],
+        now: u64,
+    ) -> Result<Key> {
+        let mut r = Reader::new(Format::StoreKey, sealed, max::STORE_KEY)?;
+        let (account, device) = (r.id()?, r.id()?);
+        let theirs = r.vec()? != name.as_bytes() || account != self.known.account;
+        let one = Sealed {
+            kem: r.vec()?.to_vec(),
+            sealed: r.vec()?.to_vec(),
+        };
+        r.end()?;
+        let held = self.held(held, now)?;
+        let head = store_head(&self.known.account, &device, name);
+        let private = &held.passkey.pair.private;
+        let plain = self.crypto.hpke_open(private, STORE_KEY, &head, &one);
+        self.held.push(held);
+        let plain = Zeroizing::new(plain.filter(|_| !theirs).ok_or(Error::ArchiveDamaged)?);
+        let key = <[u8; 32]>::try_from(plain.as_slice()).map_err(|_| Error::ArchiveDamaged)?;
+        Ok(Zeroizing::new(key))
     }
 
     pub fn recovery_remove(
