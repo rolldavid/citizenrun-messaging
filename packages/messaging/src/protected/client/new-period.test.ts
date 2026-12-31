@@ -17,10 +17,10 @@ afterEach(() => {
 });
 
 /** Ben has lost a change of the chat, and is about to begin its second period. */
-async function lost(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
+async function lost(): Promise<{ ann: Device; ben: Device; chat: Uuid; one: Uuid }> {
   const [ann, ben] = [await world.device('ann'), await world.device('ben')];
   const chat = await ann.engine.begin(ben.account);
-  await ann.write(chat, 'one');
+  const one = await ann.write(chat, 'one');
   await ben.engine.sync();
   await ben.engine.accept(chat);
   await ben.write(chat, 'two');
@@ -31,9 +31,13 @@ async function lost(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
   await ann.write(chat, 'three');
   const envelopes = world.office.chats.get(chat)?.envelopes ?? [];
   world.office.end(chat, envelopes.findLast(({ kind }) => kind === 'change')?.place ?? 0);
-  return { ann, ben, chat };
+  return { ann, ben, chat, one };
 }
-async function bothWrite({ ann, ben, chat }: Awaited<ReturnType<typeof lost>>): Promise<void> {
+async function bothWrite({
+  ann,
+  ben,
+  chat,
+}: Omit<Awaited<ReturnType<typeof lost>>, 'one'>): Promise<void> {
   expect(ben.chat(chat).status).toMatchObject({ state: 'active', period: 2 });
   await ben.write(chat, 'from ben');
   await ann.engine.sync();
@@ -71,6 +75,32 @@ describe('a new period', () => {
     for (let hour = 0; hour < 12; hour += 1) await world.pass(3_600);
     expect(losses).toBe(1);
     await bothWrite(all);
+  });
+
+  it('takes a text back once more whose word came into the period before', async () => {
+    const { ann, ben, chat, one } = await lost();
+    // She hears neither that the word has arrived nor where it stands.
+    let isAway = false;
+    world.office.fault = (route, device) => {
+      if (device !== ann.id || (!isAway && !route.endsWith('/texts'))) return null;
+      const isWord = !isAway;
+      isAway = true;
+      return isWord ? 'unanswered' : 'lost';
+    };
+    await ann.engine.remove(chat, one);
+    await world.pass(60);
+    expect(isAway).toBe(true);
+    await ben.restart();
+    for (let hour = 0; hour < 3; hour += 1) await world.pass(3_600);
+    expect(ben.chat(chat).status).toMatchObject({ state: 'active', period: 2 });
+    expect(await ben.reads(chat)).toContain('other: one');
+    world.office.fault = () => null;
+    for (let hour = 0; hour < 12; hour += 1) {
+      await ann.engine.look();
+      await world.pass(3_600);
+      await ben.engine.look();
+    }
+    expect(await ben.reads(chat)).not.toContain('other: one');
   });
 });
 

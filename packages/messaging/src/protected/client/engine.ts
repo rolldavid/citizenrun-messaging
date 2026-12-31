@@ -2483,7 +2483,14 @@ export class Engine {
       // It stands in the queue, where this device reads its place.
       move.dropOutgoing(message);
       const text = await move.ownText(message);
-      if (text === null) return;
+      if (text === null) {
+        // A word that takes a text back came into a period that is over: whoever has begun the next one may
+        // never have read it. While it was on its way it was not said again.
+        const period = move.chat(now.chat)?.status?.period;
+        const isOver = period !== undefined && period !== was.sealed?.period;
+        if (now.content.t === 'remove' && isOver) await this.#sayAgain(move, now.chat);
+        return;
+      }
       if (text.stood?.chat === text.chat && move.chat(text.chat)?.isOver === true) {
         // The server has it where it stood. It says so when another chat follows that one, and not before.
         const { isUnsure } = text.stood;
