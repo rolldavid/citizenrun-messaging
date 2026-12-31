@@ -736,7 +736,10 @@ describe('the core of tests', () => {
     expect(await ann.read(CHAT)).toMatchObject([
       { message: first.message, authorRead: null },
       { authorRead: null },
-      { message: second.message, authorRead: { place: 2, message: first.message } },
+      {
+        message: second.message,
+        authorRead: { place: 2, message: first.message, mark: first.mark },
+      },
     ]);
   });
 
@@ -824,6 +827,7 @@ describe('the core of tests', () => {
         previousPlace: period,
         isAccepted: true,
         invites: [BEN, CAT],
+        rolesGiven: roles.map((role, at) => ({ account: accounts[at] ?? CAT, role })),
         now: NOW,
       });
       const expected = { chat: group, kind: 'group', period, people: null } as const;
@@ -996,6 +1000,7 @@ describe('the core of tests', () => {
       add: [],
       remove: [],
       roster,
+      rolesGiven: roster,
       now: NOW,
     });
     ann.keep(made.writes);
@@ -1064,6 +1069,31 @@ describe('the core of tests', () => {
       });
     await expect(start([])).rejects.toMatchObject({ code: 'not_invited' });
     await start([ANN]);
+  });
+
+  it('gives nobody a role that its own person did not give', async () => {
+    const { ann, ben, group } = await three();
+    ann.keep((await ann.core.chats.started(group, NOW)).writes);
+    const roster = [
+      { account: ANN, role: 'admin' as const },
+      { account: BEN, role: 'owner' as const },
+    ];
+    const change = (rolesGiven?: typeof roster) => {
+      const none = { chat: group, add: [], remove: [], now: NOW };
+      return ann.core.chats.change({ ...none, roster, ...(rolesGiven && { rolesGiven }) });
+    };
+    const notGiven = async () => (await ann.core.chats.status(group, NOW)).notGiven;
+    await expect(change()).rejects.toMatchObject({ code: 'role_not_given' });
+    expect(await notGiven()).toEqual(roster);
+    // To hand the group over she names who follows her, and what she is from then on.
+    await expect(change(roster.slice(1))).rejects.toMatchObject({ code: 'role_not_given' });
+    expect(await notGiven()).toEqual(roster.slice(0, 1));
+    const made = await change(roster);
+    expect(await notGiven()).toEqual([]);
+    ann.server.add(group, 'change', made.prepared.change);
+    await ben.read(group);
+    const after = (await ben.core.chats.status(group, NOW)).binding.roster;
+    expect(after.find((one) => one.account === BEN)?.role).toBe('owner');
   });
 
   it('names a text by a mark that no other text has, whoever writes it', async () => {
@@ -1146,7 +1176,11 @@ describe('the core of tests', () => {
     expect(renewal.prepared).toMatchObject({ roster: null, isRenewal: true });
     ann.keep((await ann.core.chats.dropped(group)).writes);
     const roles = [BEN, CAT].map((account) => ({ account, role: 'admin' as const }));
-    const { prepared } = await ann.core.chats.change({ ...change, roster: roles });
+    const { prepared } = await ann.core.chats.change({
+      ...change,
+      roster: roles,
+      rolesGiven: roles,
+    });
     expect(readFake(prepared.roster ?? new Uint8Array()).people).toMatchObject([
       { account: ANN, role: 'owner', since: 1 },
       { account: BEN, role: 'admin', since: 2 },

@@ -59,6 +59,7 @@ fn chat() -> (Core, Core, Core, PreparedStart) {
         previous_place: None,
         is_accepted: false,
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
     let (prepared, _) = ann.chat_start(start).unwrap();
@@ -245,6 +246,7 @@ fn a_group_in_an_epoch_no_group_can_have_is_not_entered() {
             remove: Vec::new(),
             roster: Vec::new(),
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now: now(),
         });
         assert_eq!(own.err() == Some(Error::Malformed), !is_known);
@@ -485,6 +487,7 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
         previous_place: (period > 1).then_some(2),
         is_accepted: false,
         invites: (1..=people).map(|who| Uid(id_of([who; 16]))).collect(),
+        roles_given: Vec::new(),
         now: now(),
     };
     let given = (1..4).map(|who| package(&mut phones[who])).collect();
@@ -497,6 +500,7 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
         remove: vec![],
         roster: vec![],
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
     let renewal = phones[0].chat_change(renewal).unwrap();
@@ -535,6 +539,7 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
             remove,
             roster,
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now: now(),
         };
         let alone = phones[0].chat_change(change(vec![bad.clone()], vec![], vec![]));

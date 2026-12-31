@@ -26,6 +26,7 @@ const STEPS: Record<ProtectedErrorCode, Step> = {
   wrong_period: 'pass',
   change_refused: 'pass',
   not_invited: 'pass',
+  role_not_given: 'pass',
   roster_differs: 'pass',
   wants_to_leave: 'pass',
   binding_mismatch: 'pass',

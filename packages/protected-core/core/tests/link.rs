@@ -51,6 +51,7 @@ fn first(account: Uid) -> (Core, Vec<Raw>) {
         previous_place: None,
         is_accepted: false,
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     })
     .unwrap();

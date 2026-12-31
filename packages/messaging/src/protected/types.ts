@@ -260,6 +260,8 @@ export const PROTECTED_ERRORS = [
   'change_refused',
   /** Somebody new stands in the roster of a group whom the person of this device did not name in `invites`. */
   'not_invited',
+  /** Somebody gets a role in a group that the person of this device did not name in `rolesGiven`. */
+  'role_not_given',
   // A period of a group with people or roles that do not follow from those known here.
   'roster_differs',
   /** A text of somebody who had said before it that they want to leave the group. Nothing is shown for it. */
@@ -589,6 +591,8 @@ export type StartInput = {
    * one it knows, whoever is new is asked about by `offered`.
    */
   invites?: readonly Uuid[];
+  /** As in `ChangeInput`: everybody but the own person who leads. Read where `invites` is. */
+  rolesGiven?: readonly { account: Uuid; role: Role }[];
   now: UnixSeconds;
 };
 
@@ -620,6 +624,13 @@ export type ChangeInput = {
    * about again.
    */
   invites?: readonly Uuid[];
+  /**
+   * The roles the person of this device gives with this change, each by an own act and never out of an answer
+   * of the server: also the own one, when they hand the group over, and that of somebody new who is to lead.
+   * Any other new role makes the change `role_not_given`, and nothing has moved. What is due needs no word:
+   * somebody invited becomes a member, and the one who follows the owner leads.
+   */
+  rolesGiven?: readonly { account: Uuid; role: Role }[];
   now: UnixSeconds;
 };
 
@@ -674,6 +685,11 @@ export type ChatStatus = ChatBrief & {
    * taken them out, and that comes after they left the room.
    */
   wantToLeave: readonly Uuid[];
+  /**
+   * Whom the last own change was about when it was `not_invited` or `role_not_given`, and as what they would
+   * have been in the group. The person is asked by name. It lies in the memory alone, until the next change.
+   */
+  notGiven: readonly { account: Uuid; role: Role }[];
   /**
    * In a group: people whose list is not known here yet. A text of theirs is opened once their list is
    * here, and never shown before. No own text goes out before either (`held`, `lists_missing`): whoever
@@ -782,9 +798,9 @@ export type OpenedText = {
    * own texts count once the server has given them back; places without a text, changes and what could not
    * be read do not. It goes on through a new period. Null when there was none, and in a text of a device
    * that did not say it yet. The author's word: the core does not judge it, whoever shows the texts
-   * compares.
+   * compares place, id and `mark`. Without a mark, from an older version, place and id have to do.
    */
-  authorRead: { place: number; message: Uuid } | null;
+  authorRead: { place: number; message: Uuid; mark: Hash | null } | null;
   /** The newest log state the sender has seen; compared already when this device knew that epoch. */
   logState: LogState | null;
   /** The sender's own list is newer than the one known here: it is fetched before anything is sent. */

@@ -190,6 +190,7 @@ impl Phone {
             remove: vec![],
             roster: vec![],
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now: now(),
         };
         let change = self.core.chat_change(input).unwrap();
@@ -217,6 +218,7 @@ pub fn start(ann: &mut Phone, packages: Vec<DevicePackage>) -> Result<PreparedSt
         previous_place: None,
         is_accepted: false,
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     });
     ann.keep();

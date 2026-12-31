@@ -45,11 +45,13 @@ pub struct LogState {
     pub root: Hex<32>,
 }
 
-/// The place and the id of a text.
+/// The place, the id and the mark of a text. A text before version 3 has no mark and names none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextAt {
     pub place: u64,
     pub message: Uid,
+    #[serde(default)]
+    pub mark: Option<Hex<48>>,
 }
 
 /// What the author had read when the text was sealed.
@@ -103,17 +105,22 @@ impl Text {
         let log = self
             .log
             .map(|log| Writer::default().u64(log.epoch).raw(&log.root.0).done());
-        let seen = match self.seen {
-            Seen::Place(place) => Writer::default().u64(place),
-            Seen::Text(text) => {
-                let text = text.map(|t| Writer::default().u64(t.place).raw(&t.message.0).done());
-                Writer::default().opt(text.as_deref())
-            }
-        };
         let version = match (self.seen, self.mark_key) {
             (Seen::Place(_), _) => 1,
             (Seen::Text(_), None) => 2,
             (Seen::Text(_), Some(_)) => NEWEST,
+        };
+        let text_at = |at: TextAt| {
+            let named = Writer::default().u64(at.place).raw(&at.message.0);
+            let mark = at.mark.as_ref().map(|mark| mark.0.as_slice());
+            match version {
+                NEWEST => named.opt(mark).done(),
+                _ => named.done(),
+            }
+        };
+        let seen = match self.seen {
+            Seen::Place(place) => Writer::default().u64(place),
+            Seen::Text(text) => Writer::default().opt(text.map(text_at).as_deref()),
         };
         let text = Writer::of_version(Format::Text, version)
             .u64(self.time)
@@ -186,6 +193,10 @@ impl Text {
                     Ok(TextAt {
                         place: r.count()?,
                         message: Uid(r.id()?),
+                        mark: match version {
+                            NEWEST => r.opt(Reader::array)?.map(Hex),
+                            _ => None,
+                        },
                     })
                 })?)
             },
@@ -468,6 +479,7 @@ mod tests {
         let last = TextAt {
             place: 8,
             message: Uid(id_of([4; 16])),
+            mark: None,
         };
         assert_eq!(read.seen, Seen::Text(Some(last)));
         assert_eq!(read.bytes(), new);

@@ -46,6 +46,7 @@ fn begin_again(
         previous_place: Some(after),
         is_accepted: false,
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     })?;
     by.core.chat_started(&CHAT.0, now())?;
@@ -351,6 +352,7 @@ fn a_new_period_changes_neither_the_kind_nor_the_people_of_a_chat_of_two() {
         previous_place: Some(1),
         is_accepted: false,
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
     let eves = Uid(eve.core.account());
@@ -405,7 +407,7 @@ fn a_text_says_which_text_its_author_had_read_last() {
     for text in [&keep, &sell, &yes] {
         anns.text(text);
     }
-    let first = json!({ "place": 2, "message": keep.message });
+    let first = json!({ "place": 2, "message": keep.message, "mark": keep.mark });
     assert_eq!(author_read(&mut ann, anns.at(2)), Value::Null);
     assert_eq!(author_read(&mut ann, anns.at(3)), Value::Null);
     // The question about selling stands above the answer, and Ben had not read it.
@@ -427,7 +429,7 @@ fn a_text_says_which_text_its_author_had_read_last() {
     on.text(&ann.seal(4, "So I keep it").unwrap());
     let mut next = on.at(7);
     next.period = 2;
-    let last = json!({ "place": 4, "message": yes.message });
+    let last = json!({ "place": 4, "message": yes.message, "mark": yes.mark });
     assert_eq!(author_read(&mut ben, next), last);
 }
 
@@ -1200,6 +1202,7 @@ fn a_change() -> ChangeInput {
         remove: vec![],
         roster: vec![],
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     }
 }

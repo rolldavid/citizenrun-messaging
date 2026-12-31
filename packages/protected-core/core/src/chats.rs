@@ -153,6 +153,8 @@ pub struct Chat {
     /// A change or start that was seen here and did not count. Passing its place loses nothing.
     refused: Option<u64>,
     offered: Option<Offered>,
+    /// Why the last own change was refused: roles and newcomers its person had not given.
+    not_given: Vec<RoleGiven>,
 }
 
 // ------------------------------------------------------------------------- shapes of the interface
@@ -213,6 +215,11 @@ struct Due {
     waits_for_lead: Vec<Uid>,
 }
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct RoleGiven {
+    pub account: Uid,
+    pub role: Role,
+}
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct RoleChange {
     pub account: Uid,
     pub role: Option<Role>,
@@ -233,6 +240,10 @@ pub struct StartInput {
     /// As in a change. Read where no roster of the group is known: whoever stands in that needs no invitation.
     #[serde(default)]
     pub invites: Vec<Uid>,
+    /// The roles the person of this device gives, by an own act and never by the server's word. Any other new
+    /// role is `RoleNotGiven`, but for what is due by itself.
+    #[serde(default)]
+    pub roles_given: Vec<RoleGiven>,
     pub now: u64,
 }
 #[derive(Deserialize)]
@@ -253,6 +264,7 @@ pub struct JoinInput {
     pub now: u64,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChangeInput {
     pub chat: Uid,
     pub add: Vec<DevicePackage>,
@@ -262,6 +274,10 @@ pub struct ChangeInput {
     /// Nobody else can come into a roster: `NotInvited`.
     #[serde(default)]
     pub invites: Vec<Uid>,
+    /// The roles the person of this device gives, by an own act and never by the server's word. Any other new
+    /// role is `RoleNotGiven`, but for what is due by itself.
+    #[serde(default)]
+    pub roles_given: Vec<RoleGiven>,
     pub now: u64,
 }
 #[derive(Deserialize)]
@@ -300,15 +316,35 @@ pub struct OpenedPage {
     pub stopped: Option<Error>,
     pub status: ChatBrief,
 }
-/// Whoever is new in a roster was named by the person of this device. `own` needs no word.
-fn is_invited(before: &Roster, after: &Roster, invites: &[Uid], own: &Id) -> Result<()> {
-    let is_known = |account: &Id| {
-        account == own || before.0.contains_key(account) || invites.contains(&Uid(*account))
-    };
-    if after.0.keys().all(is_known) {
-        Ok(())
-    } else {
-        Err(Error::NotInvited)
+/// What the person of this device has done, and nobody else can say for them.
+struct OwnWord<'a> {
+    invites: &'a [Uid],
+    roles: &'a [RoleGiven],
+}
+impl OwnWord<'_> {
+    /// Leaves over what the person did not do. To lead takes a word of its own, for somebody new as well.
+    fn not_given(&self, changes: Vec<(Id, Role)>, before: &Roster) -> Vec<RoleGiven> {
+        let changes = changes.into_iter().map(|(account, role)| RoleGiven {
+            account: Uid(account),
+            role,
+        });
+        let is_given = |one: &RoleGiven| {
+            let is_invited = !before.0.contains_key(&one.account.0)
+                && !one.role.leads()
+                && self.invites.contains(&one.account);
+            is_invited || self.roles.contains(one)
+        };
+        changes.filter(|one| !is_given(one)).collect()
+    }
+    fn refusal(&self, not_given: &[RoleGiven], before: &Roster) -> Result<()> {
+        let is_stranger = |one: &RoleGiven| {
+            !before.0.contains_key(&one.account.0) && !self.invites.contains(&one.account)
+        };
+        match not_given {
+            [] => Ok(()),
+            some if some.iter().any(is_stranger) => Err(Error::NotInvited),
+            _ => Err(Error::RoleNotGiven),
+        }
     }
 }
 struct Point {
@@ -447,6 +483,8 @@ pub struct ChatStatus {
     pub want_to_leave: Vec<Uid>,
     pub unchecked: Vec<Uid>,
     pub offered: Option<Offered>,
+    /// Whom the last change was about that was `NotInvited` or `RoleNotGiven`.
+    pub not_given: Vec<RoleGiven>,
     pub has_web_device: bool,
 }
 #[derive(Debug, Clone, Serialize)]
@@ -477,7 +515,7 @@ pub enum Item {
         content_hash: Hex<48>,
         missing_before: u32,
         /// The last text its author had read, own ones included. The author's word, which nothing here judges.
-        author_read: Option<TextAt>,
+        author_read: Option<Box<TextAt>>,
         /// Written by a device that is not on its person's list as this device knows it by now.
         is_former: bool,
         log_state: Option<LogState>,
@@ -763,6 +801,7 @@ impl Core {
                 roster,
                 refused: None,
                 offered: None,
+                not_given: Vec::new(),
             },
         );
         self.brief(&id, now)
@@ -1099,6 +1138,7 @@ impl Core {
             want_to_leave: chat.meta.leaving.clone(),
             unchecked: self.unlisted(chat),
             offered: chat.offered.clone(),
+            not_given: chat.not_given.clone(),
         })
     }
 
@@ -1312,7 +1352,14 @@ impl Core {
         let binding = unbound.with(&self.crypto, &roster)?;
         if input.kind == Kind::Group {
             if before.is_none() {
-                is_invited(&Roster::default(), &roster, &input.invites, &own.account)?;
+                let nobody = Roster::default();
+                let word = OwnWord {
+                    invites: &input.invites,
+                    roles: &input.roles_given,
+                };
+                let mut all = nobody.not_due(&roster, &BTreeSet::new());
+                all.retain(|(account, _)| *account != own.account);
+                word.refusal(&word.not_given(all, &nobody), &nobody)?;
             }
             // The people and roles of an own start are the server's word as well.
             self.check_new_period(&binding, &roster, &own.account, None)?;
@@ -1409,6 +1456,7 @@ impl Core {
                 roster,
                 refused: None,
                 offered: None,
+                not_given: Vec::new(),
             },
         );
         // Whoever is on a list and was not given has no package.
@@ -1629,6 +1677,7 @@ impl Core {
                 roster,
                 refused: None,
                 offered: None,
+                not_given: Vec::new(),
             },
         );
         self.save_packages()?;
@@ -1853,7 +1902,13 @@ impl Core {
             },
         )?;
         if binding.kind == Kind::Group {
-            is_invited(&chat.roster, &after, &input.invites, &own.account)?;
+            let word = OwnWord {
+                invites: &input.invites,
+                roles: &input.roles_given,
+            };
+            let gone = leaving.iter().copied().chain(closed).collect();
+            chat.not_given = word.not_given(chat.roster.not_due(&after, &gone), &chat.roster);
+            word.refusal(&chat.not_given, &chat.roster)?;
         }
         let chat_roster = chat.roster.clone();
         let send_number = chat.meta.sent + 1;
@@ -2173,8 +2228,12 @@ impl Core {
         let place = envelope.place;
         let meta = &mut self.chat_mut(&envelope.chat.0)?.meta;
         meta.place = place;
-        if let Item::Text { message, .. } = *item {
-            meta.last_text = Some(TextAt { place, message });
+        if let Item::Text { message, mark, .. } = item {
+            meta.last_text = Some(TextAt {
+                place,
+                message: *message,
+                mark: mark.as_deref().copied(),
+            });
         }
         Ok(())
     }
@@ -2419,7 +2478,7 @@ impl Core {
             content_hash,
             missing_before,
             author_read: match text.seen {
-                Seen::Text(text) => text,
+                Seen::Text(text) => text.map(Box::new),
                 Seen::Place(_) => None,
             },
             is_former: false,
@@ -2633,7 +2692,7 @@ impl Core {
             stopped: &stopped,
         };
         let left: BTreeSet<Id> = leaving.iter().chain(gone.closed).copied().collect();
-        let is_quiet = at.is_some() || chat.roster.gives_nothing(roster, &left);
+        let is_quiet = at.is_some() || chat.roster.not_due(roster, &left).is_empty();
         let checked = match check_people(new.kind, &chat.roster, roster, by, &gone) {
             Ok(()) if is_quiet && chat.roster.numbers_follow(roster) => return Ok(()),
             Err(Error::ListOlder) => Error::ListOlder,

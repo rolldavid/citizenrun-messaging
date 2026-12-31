@@ -219,6 +219,12 @@ impl Device {
 fn everybody() -> Vec<Uid> {
     (0..PEOPLE).map(id).collect()
 }
+/// These people give every role themselves.
+fn every_role() -> Vec<RoleGiven> {
+    let roles = [Role::Owner, Role::Admin, Role::Member, Role::Invited];
+    let of = |account| roles.map(|role| RoleGiven { account, role });
+    everybody().into_iter().flat_map(of).collect()
+}
 fn id(who: usize) -> Uid {
     Uid(id_of([who as u8 + 1; 16]))
 }
@@ -376,6 +382,7 @@ impl World {
             previous_place: None,
             is_accepted: false,
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now,
         };
         device.core.chat_start(start).unwrap();
@@ -485,6 +492,7 @@ impl World {
             remove: needed.remove,
             roster: needed.roster,
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now,
         });
         let change = self.must("the own group without it", change).change;
@@ -677,6 +685,7 @@ impl World {
             previous_place: (period > 1).then_some(before.place),
             is_accepted: false,
             invites: everybody(),
+            roles_given: every_role(),
             now,
         };
         let device = &mut self.devices[at];
@@ -797,6 +806,7 @@ impl World {
                 remove: needed.remove,
                 roster: needed.roster,
                 invites: Vec::new(),
+                roles_given: Vec::new(),
                 now,
             },
         );
@@ -1632,6 +1642,7 @@ impl World {
             remove: Vec::new(),
             roster: Vec::new(),
             invites: everybody(),
+            roles_given: every_role(),
             now: self.now,
         };
         match roles.get(&account) {
@@ -1654,6 +1665,7 @@ impl World {
                 let names = self.names_of(who);
                 input.add = self.packages(&names);
                 input.invites = Vec::new();
+                input.roles_given = Vec::new();
                 input.roster.push(RoleChange {
                     account,
                     role: Some(Role::Member),
@@ -1749,6 +1761,7 @@ impl World {
                 remove: vec![name],
                 roster: Vec::new(),
                 invites: Vec::new(),
+                roles_given: Vec::new(),
                 now,
             },
         );

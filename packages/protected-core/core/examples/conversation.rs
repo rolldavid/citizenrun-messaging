@@ -86,6 +86,7 @@ fn main() {
         previous_place: None,
         is_accepted: false,
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
     let (prepared, _) = ann.chat_start(start).unwrap();
@@ -103,6 +104,7 @@ fn main() {
                     remove: Vec::new(),
                     roster: Vec::new(),
                     invites: Vec::new(),
+                    roles_given: Vec::new(),
                     now: now(),
                 })
                 .unwrap()

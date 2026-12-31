@@ -520,6 +520,7 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
         previous_place: None,
         is_accepted: false,
         invites: vec![BEN],
+        roles_given: Vec::new(),
         now: now(),
     };
     let (prepared, _) = ann.core.chat_start(input).unwrap();

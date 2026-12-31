@@ -256,6 +256,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
             remove: needed.remove,
             roster: vec![],
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now: now(),
         })
         .unwrap();
@@ -308,6 +309,7 @@ fn a_change_that_names_a_list_not_known_here_waits_for_it() {
         remove,
         roster: vec![],
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
     queue.change(&ann.core.chat_change(input).unwrap());
@@ -463,6 +465,7 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
         remove: needed.remove,
         roster: vec![],
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     });
     let change = change.unwrap();
@@ -516,6 +519,7 @@ fn a_lost_phone_goes_from_a_chat_of_two_before_the_new_one_can_come() {
         remove: needed.remove,
         roster: vec![],
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     });
     let change = change.unwrap();

@@ -497,6 +497,7 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         seen: Seen::Text(Some(TextAt {
             place: COUNT_MAX,
             message: Uid(id_of([4; 16])),
+            mark: Some(Hex([6; 48])),
         })),
         log: Some(LogState {
             epoch: TURN_MAX,
@@ -524,6 +525,7 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
             t.seen = Seen::Text(Some(TextAt {
                 place: COUNT_MAX + 1,
                 message: Uid(id_of([4; 16])),
+                mark: None,
             }))
         },
         |t: &mut Text| t.log.as_mut().unwrap().epoch += 1,
