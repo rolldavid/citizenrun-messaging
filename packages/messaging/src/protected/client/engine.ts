@@ -33,7 +33,7 @@ import { LiveCore } from './live-core.ts';
 import { LOG_KEYS } from './log-keys.ts';
 import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
-import { PAUSES, PostError, ServerFault, stopsAll } from './post.ts';
+import { PAUSES, PostError, ServerFault, TOO_OLD, stopsAll } from './post.ts';
 import { Rests, inParts, pauseUntil } from './rests.ts';
 import type { Failing, InParts, Rest } from './rests.ts';
 import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './post.ts';
@@ -231,7 +231,22 @@ export class Engine {
     await kept.begin();
     const engine = new Engine(host, core, kept, input.onNews);
     engine.rests.begin((await kept.list('notes', RESTS)).map(({ value }) => value as Rest));
+    await engine.#fromTooOld();
     return engine;
+  }
+  /** Versions before took it for a no to the text that the server wanted a newer one, and asked the person. */
+  async #fromTooOld(): Promise<void> {
+    for (const { chat, hasOutgoing } of this.#kept.chats.values()) {
+      if (!hasOutgoing) continue;
+      const isLeft = (row: OutgoingRow) => row.state === 'refused' && row.refusal === TOO_OLD;
+      if (!(await this.#kept.outgoing(chat)).some(isLeft)) continue;
+      await this.#kept.move(async (move) => {
+        for (const row of (await this.#kept.outgoing(chat)).filter(isLeft)) {
+          move.putOutgoing({ ...row, state: 'not_sent', refusal: null });
+        }
+        move.changeChat(chat, { refusals: null });
+      });
+    }
   }
 
   private constructor(

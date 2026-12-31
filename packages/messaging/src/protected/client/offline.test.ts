@@ -3,6 +3,7 @@ import type { ProtectedContent, Uuid } from '../types.ts';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
+import { ServerRefusal } from './http-post.ts';
 
 // What somebody has written stays, whether there is a connection or not and however often the application
 // is closed, and goes once.
@@ -120,5 +121,49 @@ describe('a text written without a connection', () => {
     await ben.engine.sync();
     expect(await texts(ben, chat)).toEqual(['other: from the train']);
     expect(await texts(ann, chat)).toEqual(['me: from the train']);
+  });
+});
+
+describe('an application that is too old for the server', () => {
+  const tooOld = (device: string): void => {
+    world.office.fault = (_route, by) =>
+      by === device ? new ServerRefusal(426, 'upgrade_required') : null;
+  };
+
+  it('keeps what was written, and the next one sends it by itself', async () => {
+    const { ann, ben, chat } = await two(false);
+    tooOld(ann.id);
+    const message = await ann.write(chat, 'from the train');
+    for (let hour = 0; hour < 12; hour += 1) {
+      await world.pass(3_600);
+      await ann.engine.sync();
+    }
+    expect(await stateOf(ann, chat, message)).toBe('waiting');
+    world.office.fault = () => null;
+    await ann.restart();
+    await world.pass(60);
+    expect(await texts(ben, chat)).toEqual(['other: from the train']);
+  });
+
+  it('left a text as refused in versions before: it goes, and one that was truly refused stays', async () => {
+    const { ann, ben, chat } = await two(false);
+    world.office.fault = () => 'lost';
+    const left = await ann.write(chat, 'from the train');
+    const refused = await ann.write(chat, 'another from the train');
+    const { kept } = ann.engine;
+    await kept.move(async (move) => {
+      for (const [message, refusal] of [
+        [left, 'upgrade_required'],
+        [refused, 'not_allowed'],
+      ] as const) {
+        const row = await move.outgoing(message);
+        if (row !== null) move.putOutgoing({ ...row, state: 'refused', refusal });
+      }
+    });
+    world.office.fault = () => null;
+    await ann.restart();
+    await world.pass(60);
+    expect(await texts(ben, chat)).toEqual(['other: from the train']);
+    expect(await stateOf(ann, chat, refused)).toBe('refused');
   });
 });
