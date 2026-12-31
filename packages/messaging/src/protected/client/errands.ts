@@ -73,6 +73,16 @@ export class Errands {
     move.put('notes', key, GROUP, 0, this.#onTheirWay.has(key) ? errand : null);
   }
 
+  /** The server has it, though it never said so. One that is on its way has its answer coming. */
+  hasArrived(errand: Errand): Promise<void> {
+    return this.#kept.move(async (move) => {
+      const key = keyOf(errand);
+      const now = (await move.get('notes', key)) as Errand | null;
+      if (this.#onTheirWay.has(key) || JSON.stringify(now) !== JSON.stringify(errand)) return;
+      move.put('notes', key, GROUP, 0, null);
+    });
+  }
+
   /** One that fails does not hold up the others. The first failure is told at the end. */
   async run(isMeant: (errand: Errand) => boolean = () => true): Promise<void> {
     while (await this.#runOnce(isMeant));

@@ -20,6 +20,7 @@ import type {
 } from '../types.ts';
 import { DeviceSetup } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
+import type { Errand } from './errands.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
 import { isShown, maySend, readOwnWord } from './content.ts';
@@ -120,6 +121,8 @@ type Done = 'went' | 'read_first' | 'nothing_left';
 /** Nothing was begun, for something changed meanwhile: that counts as a try, and those have an end. */
 const tryOf = (isBegun: boolean): Done => (isBegun ? 'went' : 'read_first');
 type BlockedWord = { person: Uuid; isBlocked: boolean };
+/** `waited`: what the server had not confirmed when it was asked. `words`: what was said since. */
+type BlockedAsk = { waited: readonly Extract<Errand, { do: 'block' }>[]; words: BlockedWord[] };
 
 /** Ends the work on a chat for now, with the reason its texts wait for. */
 class Waits extends Error {
@@ -180,7 +183,7 @@ export class Engine {
   /** Chats the server did not know for one question, and named again when another one was to follow. */
   readonly #stands = new Set<Uuid>();
   /** What this person has said of blocking since the server was asked whom they have blocked. */
-  readonly #blockedAsks = new Map<Uuid, BlockedWord[]>();
+  readonly #blockedAsks = new Map<Uuid, BlockedAsk>();
   /** Chats of two the server did not name when it was asked last. */
   #unnamed: ReadonlySet<Uuid> = new Set();
 
@@ -1711,7 +1714,7 @@ export class Engine {
     void this.#guarded(() => this.#errands.run());
   }
   #sayBlocked(word: BlockedWord): void {
-    for (const words of this.#blockedAsks.values()) words.push(word);
+    for (const { words } of this.#blockedAsks.values()) words.push(word);
   }
   /**
    * Before the application asks the server whom this person has blocked. The answer is given to
@@ -1719,14 +1722,14 @@ export class Engine {
    */
   async beforeBlocked(): Promise<Uuid> {
     const asked = this.#host.newId();
-    const words: BlockedWord[] = [];
-    this.#blockedAsks.set(asked, words);
+    const ask: BlockedAsk = { waited: [], words: [] };
+    this.#blockedAsks.set(asked, ask);
     const [oldest] = this.#blockedAsks.keys();
     if (this.#blockedAsks.size > CLIENT_PACE.blockedAsksAtOnce && oldest !== undefined) {
       this.#blockedAsks.delete(oldest);
     }
     // What the server has not heard yet may reach it after it has made its answer.
-    words.unshift(...(await this.#errands.blocks()));
+    ask.waited = await this.#errands.blocks();
     return asked;
   }
   /**
@@ -1734,8 +1737,9 @@ export class Engine {
    * the server was asked, and so does a later answer. False: this one is not taken, and is asked for anew.
    */
   async setBlocked(asked: Uuid, people: readonly Uuid[]): Promise<boolean> {
-    const words = this.#blockedAsks.get(asked);
-    if (words === undefined) return false;
+    const ask = this.#blockedAsks.get(asked);
+    if (ask === undefined) return false;
+    const { waited, words } = ask;
     // Answers to what was asked before are older.
     for (const one of [...this.#blockedAsks.keys()]) {
       this.#blockedAsks.delete(one);
@@ -1745,11 +1749,18 @@ export class Engine {
     await this.#kept.hide((blocked) => {
       blocked.clear();
       for (const person of people) blocked.add(person);
-      for (const { person, isBlocked } of [...words, ...waiting]) {
+      for (const { person, isBlocked } of [...waited, ...words, ...waiting]) {
         if (isBlocked) blocked.add(person);
         else blocked.delete(person);
       }
     });
+    // What waited when the server was asked, and stands in its answer, has arrived: only the answer to it
+    // was lost. Told once more it could undo what was said elsewhere since.
+    for (const word of waited) {
+      const isNewest = !words.some(({ person }) => person === word.person);
+      const isThere = people.includes(word.person) === word.isBlocked;
+      if (isNewest && isThere) await this.#errands.hasArrived(word);
+    }
     return true;
   }
 

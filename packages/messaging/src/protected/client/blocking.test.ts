@@ -132,3 +132,78 @@ describe('a block that was said in two places', () => {
     expect(stands()).toEqual([true, true]);
   });
 });
+
+/**
+ * Orders in which a word is said here (`press`), said on another device (`phone`), told by a report of the
+ * chats themselves, and heard from a list. `+` blocks and `-` unblocks. Of a press the server and the chats
+ * can hear at two times: `server` and `yes`. At the end the server is asked for the list once more.
+ */
+const ORDERS: readonly (readonly [steps: string, isBlocked: boolean])[] = [
+  ['press+', true],
+  ['press+ press-', false],
+  ['press+ press- press+', true],
+  ['ask answer press+ arrives', true],
+  ['press+ ask answer press- arrives', false],
+  ['ask server+ answer arrives yes+', true],
+  ['ask server+ answer yes+ arrives', true],
+  ['press+ ask server- answer arrives yes-', false],
+  ['ask answer press+ press- arrives', false],
+  ['press+ server- phone+ yes-', true],
+  ['press+ ask server- phone+ answer yes- arrives', true],
+  ['server+ phone- yes+', false],
+  ['lost report press-', false],
+  ['unanswered report press-', false],
+  ['held report press- go', false],
+  ['lost report press- phone+', true],
+  ['lost press+ press- phone+', true],
+  ['lost press+ phone-', false],
+  ['lost report server+ ask answer press- arrives', false],
+  ['unanswered report ask answer arrives phone-', false],
+  ['lost report ask answer arrives', true],
+  ['unanswered report ask answer arrives phone- press+', true],
+  ['held report server+ ask answer arrives press- go', false],
+  // The list is older than the word that waits, and agrees with it by chance.
+  ['press+ ask answer press- lost report arrives', true],
+];
+
+describe('the last word about somebody holds', () => {
+  it.each(ORDERS)('%s', async (steps, isBlocked) => {
+    const { ann, ben, chats, stands } = await pair();
+    const person = ben.account;
+    const name = `${ann.account} ${person}`;
+    const server = (is: boolean): void => {
+      if (is) world.office.blocks.add(name);
+      else world.office.blocks.delete(name);
+    };
+    let asked = '';
+    let people: string[] = [];
+    let go = (): void => undefined;
+    for (const step of steps.split(' ')) {
+      const is = step.endsWith('+');
+      if (step === 'lost' || step === 'unanswered') {
+        world.office.fault = (route) => (route === BLOCK ? step : null);
+      } else if (step === 'held') {
+        const held = new Promise<void>((done) => {
+          go = done;
+        });
+        world.office.onItsWay = (route, _device, isAnswer) =>
+          route === BLOCK && !isAnswer ? held : Promise.resolve();
+      } else if (step === 'go') go();
+      else if (step === 'report') await chats.report({ id: world.newId(), person });
+      else if (step === 'ask') asked = await chats.beforeBlocked(null);
+      else if (step === 'answer') people = world.office.blocks.has(name) ? [person] : [];
+      else if (step === 'arrives') await chats.setBlocked({ asked, people });
+      else {
+        if (!step.startsWith('yes')) server(is);
+        if (/^(press|yes)/.test(step)) await chats.heardBlock({ person, isBlocked: is });
+      }
+      await world.settled();
+    }
+    world.office.fault = () => null;
+    await later(ann);
+    const last = await chats.beforeBlocked(null);
+    await chats.setBlocked({ asked: last, people: world.office.blocks.has(name) ? [person] : [] });
+    await later(ann);
+    expect(stands()).toEqual([isBlocked, isBlocked]);
+  });
+});
