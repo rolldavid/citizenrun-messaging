@@ -389,6 +389,19 @@ async function run(seed: number, story: string[]): Promise<void> {
   // screen. This run keeps it by itself, and holds the client to it.
   const yes = new Set<string>();
   const yesOf = (account: Uuid, person: Uuid): string => `${account} to ${person}`;
+  /**
+   * Who wrote to somebody who was asking them. The text waits as long as they ask. When their request is
+   * gone, because the server has lost it, it is a first text like any other, and that is a yes.
+   */
+  const wroteBack = new Set<string>();
+  const isYes = (who: Device, person: Uuid): boolean => {
+    const said = yesOf(who.account, person);
+    const isAsking = [...who.engine.kept.chats.values()].some(
+      ({ isRequest, people }) => isRequest && people.includes(person),
+    );
+    if (wroteBack.has(said) && !isAsking) yes.add(said);
+    return yes.has(said);
+  };
   /** Said to a chat of which only the server had told whose it is. */
   const unopened = new Set<string>();
   const unasked: string[] = [];
@@ -473,17 +486,15 @@ async function run(seed: number, story: string[]): Promise<void> {
   /** Nothing of somebody this person has not said yes to is on the screen but as a request. */
   const holdsRequests = async (who: Device): Promise<void> => {
     for (const { other: person, isRequest, last, chat } of await chatsOf(who.engine).list(null)) {
-      if (person === null || last === null || yes.has(yesOf(who.account, person))) continue;
-      // What this person began to write to somebody who asks as well stands by itself, and is not sent:
-      // nothing of the other one is in it.
+      if (person === null || last === null || isYes(who, person)) continue;
+      // What this person wrote to somebody who asks as well may stand by itself: nothing of the other one is
+      // in it.
       const thread = await chatsOf(who.engine).thread({
         chat: who.shown(chat),
         before: null,
         limit: 500,
       });
-      const isBegunHere = who.engine.kept.chats.get(chat)?.isNew === true;
-      const isAllOwn = thread?.lines.every((line) => line.type === 'text' && line.isOwn) === true;
-      if (isBegunHere && isAllOwn) continue;
+      if (thread?.lines.every((line) => line.type === 'text' && line.isOwn) === true) continue;
       expect([person, isRequest]).toEqual([person, true]);
       // They look at it. That is told to nobody.
       await who.engine.markRead(chat, { chat: chat, order: 10_000 });
@@ -496,8 +507,8 @@ async function run(seed: number, story: string[]): Promise<void> {
       const isTaken = row.isAccepted || !row.waitsForYes || row.status.state === 'active';
       return isTaken
         ? trulyWith(row.chat, row.status.period, who.account)
+            .filter((person) => !isYes(who, person))
             .map((person) => yesOf(who.account, person))
-            .filter((said) => !yes.has(said))
         : [];
     });
     expect(taken).toEqual([]);
@@ -506,8 +517,13 @@ async function run(seed: number, story: string[]): Promise<void> {
   const writesTo = async (who: Device): Promise<void> => {
     const { account } = other(who);
     const list = who.isOver ? [] : await chatsOf(who.engine).list(null);
-    const isAsking = list.some((one) => one.other === account && one.isRequest);
-    if (!isAsking) yes.add(yesOf(who.account, account));
+    // A request of somebody else under this name is not theirs, and the text does not go there.
+    const isTheirs = (chat: Uuid): boolean =>
+      [undefined, account].includes(trulyIn(chat, who.account));
+    const isAsking = list.some(
+      (one) => one.other === account && one.isRequest && isTheirs(one.chat),
+    );
+    (isAsking ? wroteBack : yes).add(yesOf(who.account, account));
   };
   const write = async (who: Device, word = 'text'): Promise<string> => {
     count += 1;
