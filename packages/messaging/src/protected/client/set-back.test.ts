@@ -565,6 +565,7 @@ describe('a server that has only the older part of a chat', () => {
     expect(chats.get(chat)?.period).toBeGreaterThan(period);
     world.office.fault = (route) => (route.endsWith('/invitation') ? 'unanswered' : null);
     await ben.restart();
+    await ben.write(chat, 'meanwhile');
     for (let quarter = 0; quarter < 4; quarter += 1) {
       await ben.engine.look();
       await world.pass(900);
@@ -572,7 +573,8 @@ describe('a server that has only the older part of a chat', () => {
     world.office.fault = () => null;
     await ben.write(chat, 'after');
     await hours(3, ann, ben);
-    expect(await ann.reads(chat)).toContain('other: after');
+    const his = (await ann.reads(chat)).filter((line) => /: (meanwhile|after)$/u.test(line));
+    expect(his).toEqual(['other: meanwhile', 'other: after']);
     expect(await ben.reads(chat)).toContain('me: after');
   });
   // The places these get were passed. Two wait together, and the third is written when they have gone.

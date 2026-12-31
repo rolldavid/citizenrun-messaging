@@ -164,6 +164,8 @@ export class Engine {
    * tell where it truly ends.
    */
   readonly #headsSince = new Map<Uuid, number>();
+  /** Their next period has begun at a place this device had passed, and it is not in it yet. */
+  readonly #toBeLetIn = new Set<Uuid>();
   /** Chats this very application cannot read any further. The next one that is opened tries again. */
   readonly #needUpdate = new Set<Uuid>();
   readonly #heardOf = new Set<Uuid>();
@@ -566,7 +568,10 @@ export class Engine {
     for (const { chat, head } of news) this.#knowHead(chat, head);
     for (const one of news) {
       const { chat, head } = one;
-      if (head >= (places.get(chat) ?? 0) && !this.#hasPassed(one)) continue;
+      const isNext = this.#hasPassed(one);
+      if (isNext) this.#toBeLetIn.add(chat);
+      else this.#toBeLetIn.delete(chat);
+      if (head >= (places.get(chat) ?? 0) && !isNext) continue;
       await this.#byItself('lost', chat, () => this.#inTurn(chat, () => this.#endsBefore(one)));
     }
     for (const { chat, isAccepted } of [...this.#kept.chats.values()]) {
@@ -863,7 +868,18 @@ export class Engine {
     this.#noteRest('missing', chat, this.rests.putOff('missing', chat, pause));
     let end = (invitedAt ?? 1) - 1;
     if (isNext) {
-      if (!(await this.#isInvited(chat, end + 1))) return;
+      let isInvitedThere: boolean;
+      try {
+        isInvitedThere = await this.#isInvited(chat, end + 1);
+      } catch (error) {
+        // No answer is none that lets it rest for hours: whatever is written here waits for it.
+        this.#noteRest('missing', chat, this.rests.putOff('missing', chat, null));
+        throw error;
+      }
+      if (!isInvitedThere) {
+        this.#toBeLetIn.delete(chat);
+        return;
+      }
     } else {
       const { head = place } = (await this.#arrivedIn(chat, place)) ?? {};
       if (head >= place) return;
@@ -916,6 +932,7 @@ export class Engine {
       await unsureAfterLoss(move, chat);
     });
     if (!isDone) return;
+    this.#toBeLetIn.delete(chat);
     this.#heads.set(chat, said);
     this.#wantRound();
   }
@@ -2418,6 +2435,11 @@ export class Engine {
       if (await this.#isNotToday(next)) return 'went';
       if (!row.isNew && !(await this.#mayBeginAnew(row))) throw new Waits('not_in');
       return tryOf(await this.#begin(row, next));
+    }
+    if (this.#toBeLetIn.has(chat)) {
+      // The server would refuse whatever is sent before that.
+      if (next === undefined) return 'nothing_left';
+      throw new Waits('later');
     }
     if (row.status.state === 'broken') {
       // In a group others are still in it: one of them takes this device in again.
