@@ -79,10 +79,20 @@ pub struct CopyKey {
     /// The oldest first, one for each version. One is missing when somebody made it for others alone. None at
     /// all: this device knows which copy it is, and has nothing that opens it.
     seeds: Vec<(u32, Seed)>,
-    /// The versions whose seed fits the hash that a key of that version named, or opened a piece of it. The
-    /// others are the word of whoever made a later key.
+    /// The versions whose seed fits the hash that a key of that version named. The others are the word of
+    /// whoever made a later key.
     #[serde(default)]
     sure: BTreeSet<u32>,
+    /// The other versions about which a piece has spoken, and when whoever stands for the seed there is came
+    /// onto the list. From then on nobody but one who came earlier says another one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    told: BTreeMap<u32, u32>,
+    /// The sure versions that a later key contradicted, until a key with the right seed is that of now.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    denied: BTreeSet<u32>,
+    /// And those of which that is over: everybody was told, and it is not said again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    answered: BTreeSet<u32>,
     /// What later keys said instead of a seed that is not sure. Each is tried on the pieces of its version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     beside: Vec<(u32, Seed)>,
@@ -109,6 +119,9 @@ impl CopyKey {
             by: None,
             seeds: vec![(1, Seed::new(crypto)?)],
             sure: BTreeSet::from([1]),
+            told: BTreeMap::new(),
+            denied: BTreeSet::new(),
+            answered: BTreeSet::new(),
             beside: Vec::new(),
         })
     }
@@ -121,6 +134,9 @@ impl CopyKey {
             by: None,
             seeds: Vec::new(),
             sure: BTreeSet::new(),
+            told: BTreeMap::new(),
+            denied: BTreeSet::new(),
+            answered: BTreeSet::new(),
             beside: Vec::new(),
         }
     }
@@ -154,16 +170,33 @@ impl CopyKey {
         let seed = self.seeds.iter().find(|(one, _)| *one == version);
         seed.map(|(_, seed)| seed)
     }
-    /// The newest version, with what this device knows from before: that stays whatever a later key says.
-    /// None when the later one contradicts what is sure. One that lacks something is no contradiction: whoever
-    /// made it may never have had it.
-    pub fn joined(&self, known: &Self) -> Option<Self> {
-        let is_false = |(version, seed): &(u32, Seed)| {
+    fn contradicts<'a>(&'a self, known: &'a Self) -> impl Iterator<Item = u32> + 'a {
+        let is_false = |(version, seed): &&(u32, Seed)| {
             let other = known.seed(*version);
             known.sure.contains(version) && other.is_some_and(|other| other != seed)
         };
+        let all = self.seeds.iter().filter(is_false);
+        all.map(|(version, _)| *version)
+    }
+    /// Whether it can come after what this device knows, and contradicts nothing of it that is sure.
+    pub fn follows(&self, known: &Self) -> bool {
         let is_later = self.copy == known.copy && self.version() >= known.version();
-        if !is_later || self.seeds.iter().any(is_false) {
+        is_later && self.contradicts(known).next().is_none()
+    }
+    /// The newest version, with what this device knows from before: what is sure stays whatever a later key
+    /// says, and so does what no piece has spoken about. What only a piece has shown gives way to a key of a
+    /// device that came earlier than the one that wrote it. `came`: when the maker of this key came.
+    ///
+    /// The answer says as well whether it contradicts what is sure: then the key has to be turned, for the
+    /// others may believe it. Once a key with the right seed was the newest it is let be. An earlier device that
+    /// nobody can convince would else be answered without an end.
+    ///
+    /// None when both are of one version and not the same. One that lacks something is no contradiction:
+    /// whoever made it may never have had it.
+    pub fn joined(&self, known: &Self, came: u32) -> Option<(Self, bool)> {
+        let is_later = self.copy == known.copy && self.version() >= known.version();
+        let is_other = self.version() == known.version() && !self.has(known);
+        if !is_later || is_other && known.version() > 0 {
             return None;
         }
         let mut joined = Self {
@@ -176,13 +209,33 @@ impl CopyKey {
         for (version, seed) in &self.seeds {
             match known.seed(*version) {
                 None => joined.seeds.push((*version, seed.clone())),
-                Some(one) if one != seed => joined.keep_beside(*version, seed),
-                Some(_) => {}
+                Some(one) if one == seed || known.sure.contains(version) => {}
+                Some(_) if known.told.get(version).is_some_and(|was| came <= *was) => {
+                    joined.put_first(*version, seed);
+                    joined.told.insert(*version, came);
+                }
+                Some(_) => joined.keep_beside(*version, seed),
             }
         }
+        let was_said = |version: &u32| self.seed(*version) == known.seed(*version);
+        let said = known.denied.iter().filter(|version| was_said(version));
+        joined.answered.extend(said);
+        joined.denied.extend(self.contradicts(known));
+        joined.denied.retain(|v| !joined.answered.contains(v));
+        let is_denied = self.contradicts(known).any(|v| joined.denied.contains(&v));
         joined.sure.extend(&self.sure);
         joined.seeds.sort_by_key(|(version, _)| *version);
-        Some(joined)
+        Some((joined, is_denied))
+    }
+    /// This seed for a version that has another one, which is tried on the pieces as before.
+    fn put_first(&mut self, version: u32, seed: &Seed) {
+        let place = self.seeds.iter_mut().find(|(one, _)| *one == version);
+        if let Some((_, other)) = place {
+            let other = std::mem::replace(other, seed.clone());
+            let is_first = |(one, now): &(u32, Seed)| *one == version && now == seed;
+            self.beside.retain(|one| !is_first(one));
+            self.keep_beside(version, &other);
+        }
     }
     /// Whether the newest seed of the other one is in this one.
     pub fn has(&self, other: &Self) -> bool {
@@ -222,6 +275,7 @@ impl CopyKey {
         let mut all = Self {
             seeds: Vec::new(),
             sure: BTreeSet::new(),
+            told: BTreeMap::new(),
             ..newest.clone()
         };
         for (version, seed) in opened.iter().flat_map(|(key, _)| &key.seeds) {
@@ -246,21 +300,20 @@ impl CopyKey {
         Ok(Some((all, is_due)))
     }
 
-    /// This seed opened a piece of its version. Whether it takes the place of another one by that, which was
-    /// not sure: then the key has to be turned, for the others may have the other one.
-    pub fn proved(&mut self, version: u32, seed: &Seed) -> bool {
-        if !self.sure.insert(version) {
+    /// This seed opened a piece of its version. `came`: when whoever wrote the piece came onto the list. It
+    /// counts once, and then again only for somebody who came earlier. Whether it takes the place of another
+    /// one by that, which was not sure: then the key has to be turned, for the others may have the other one.
+    pub fn proved(&mut self, version: u32, seed: &Seed, came: u32) -> bool {
+        let was = self.told.get(&version);
+        if self.sure.contains(&version) || was.is_some_and(|was| *was <= came) {
             return false;
         }
-        let place = self.seeds.iter_mut().find(|(one, _)| *one == version);
-        match place {
-            Some((_, other)) if other != seed => {
-                let other = std::mem::replace(other, seed.clone());
-                self.keep_beside(version, &other);
-                true
-            }
-            _ => false,
+        self.told.insert(version, came);
+        let is_other = self.seed(version).is_some_and(|other| other != seed);
+        if is_other {
+            self.put_first(version, seed);
         }
+        is_other
     }
 
     /// For one device or passkey of the list. `by` stands on it.
@@ -501,6 +554,9 @@ impl<'a> SealedKey<'a> {
             by: Some(Uid(self.place.by)),
             seeds,
             sure: BTreeSet::from([self.version]),
+            told: BTreeMap::new(),
+            denied: BTreeSet::new(),
+            answered: BTreeSet::new(),
             beside: Vec::new(),
         })
     }
@@ -835,6 +891,16 @@ impl Shelf {
         Ok(())
     }
 
+    /// Whether this device knew another front that was as new as this one, or newer.
+    pub fn is_ahead_of(&self, piece: &Piece) -> bool {
+        let is_older = |known: Named| known.revision >= piece.is.revision && known != piece.is;
+        self.front.is_some_and(is_older)
+    }
+    /// Whether it is of a device that has gone, and neither this device nor the key of now knows it.
+    pub fn is_of_gone(&self, key: &CopyKey, piece: &Piece) -> bool {
+        !piece.is_here && self.front != Some(piece.is) && key.front != Some(piece.is)
+    }
+
     /// The front that no older one may take the place of.
     pub fn binding(&self, list: &List) -> Option<Named> {
         let is_here = self.by.is_none_or(|by| list.device(&by.0).is_some());
@@ -954,6 +1020,42 @@ mod tests {
         assert_eq!(refused, Err(Error::ArchiveDamaged));
     }
 
+    /// Every order of what speaks about a version that no key of its own named.
+    #[test]
+    fn a_seed_stands_by_the_word_of_whoever_came_first() {
+        let crypto = Crypto::default();
+        let one = CopyKey::new(&crypto, 1).unwrap();
+        let [two, other, third] = [(); 3].map(|()| one.turned(&crypto, 1, 2, None).unwrap());
+        // Version 3, with a word about version 2.
+        let says = |of: &CopyKey, from| {
+            let mut key = of.turned(&crypto, from, 3, None).unwrap();
+            key.sure.remove(&2);
+            key
+        };
+        let seed = |key: &CopyKey| key.seed(2).cloned();
+        let mut known = says(&two, 2).joined(&one, 5).unwrap().0;
+        // Before any piece a later key changes nothing, whoever made it.
+        known = says(&other, 3).joined(&known, 1).unwrap().0;
+        assert!(seed(&known) == seed(&two));
+        // The first piece does, whoever wrote it.
+        assert!(known.proved(2, &seed(&other).unwrap(), 7));
+        assert!(!known.proved(2, &seed(&two).unwrap(), 7));
+        assert!(seed(&known) == seed(&other));
+        // Then somebody who came earlier, by a piece or by a key, and nobody else.
+        known = says(&two, 4).joined(&known, 8).unwrap().0;
+        assert!(seed(&known) == seed(&other));
+        assert!(known.proved(2, &seed(&third).unwrap(), 6));
+        known = says(&two, 5).joined(&known, 4).unwrap().0;
+        assert!(seed(&known) == seed(&two));
+        assert!(!known.proved(2, &seed(&other).unwrap(), 4));
+        assert!(!known.proved(2, &seed(&two).unwrap(), 3), "it is the same");
+        assert!(!known.proved(2, &seed(&other).unwrap(), 3));
+        // None of the others is lost, and it is there after a new start.
+        assert_eq!(known.beside.len(), 2);
+        let stored = serde_json::to_string(&known).unwrap();
+        assert!(known == serde_json::from_str(&stored).unwrap());
+    }
+
     #[test]
     fn keys_go_together_when_nothing_in_them_contradicts() {
         let crypto = Crypto::default();
@@ -961,18 +1063,34 @@ mod tests {
         let two = one.turned(&crypto, 1, 2, None).unwrap();
         // Made by somebody for whom the second one opened nothing.
         let three = one.turned(&crypto, 2, 3, None).unwrap();
-        let all = three.joined(&two).unwrap();
+        let (all, contradicts) = three.joined(&two, 1).unwrap();
         assert_eq!((all.version(), all.seeds.len()), (3, 3));
-        assert!(all.joined(&one).unwrap().seeds == all.seeds);
-        assert!(two.joined(&three).is_none(), "an older one");
+        assert!(!contradicts && three.follows(&two));
+        assert!(all.joined(&one, 1).unwrap().0.seeds == all.seeds);
+        assert!(two.joined(&three, 1).is_none(), "an older one");
         let other = one.turned(&crypto, 1, 2, None).unwrap();
-        assert!(two.joined(&other).is_none());
+        assert!(two.joined(&other, 1).is_none() && !two.follows(&other));
         let strange = CopyKey::new(&crypto, 1).unwrap();
-        assert!(two.joined(&strange).is_none());
+        assert!(two.joined(&strange, 1).is_none() && !two.follows(&strange));
         assert_eq!(
             two.turned(&crypto, 1, 3, None).err(),
             Some(Error::ArchiveOlder)
         );
+        // A later one with another word about what is sure: that stays, and is said once.
+        let false_one = other.turned(&crypto, 2, 3, None).unwrap();
+        assert!(!false_one.follows(&two));
+        let (known, contradicts) = false_one.joined(&two, 1).unwrap();
+        assert!(contradicts && known.has(&two) && known.version() == 3);
+        // Another one was faster, and nobody has heard it yet.
+        let again = false_one.turned(&crypto, 3, 4, None).unwrap();
+        let (known, contradicts) = again.joined(&known, 1).unwrap();
+        assert!(contradicts && known.has(&two));
+        let right = known.turned(&crypto, 4, 5, None).unwrap();
+        let (known, contradicts) = right.joined(&known, 1).unwrap();
+        assert!(!contradicts);
+        let again = again.turned(&crypto, 5, 6, None).unwrap();
+        let (known, contradicts) = again.joined(&known, 1).unwrap();
+        assert!(!contradicts && known.has(&two) && known.version() == 6);
         let mut full = one;
         for from in 1..LIST_ENTRIES as u32 {
             full = full.turned(&crypto, from, 1, None).unwrap();

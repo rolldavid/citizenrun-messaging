@@ -651,3 +651,122 @@ fn a_package_whose_keys_nothing_can_be_sealed_for_is_refused() {
         );
     }
 }
+
+/// A member's own program takes a device in with a leaf that nothing can be sealed for. Whoever let it stand
+/// could write no change any more: so nobody who reads it does, and the group goes on with a new period.
+#[test]
+fn a_change_that_brings_in_a_leaf_nobody_can_seal_for_is_refused() {
+    brings_in(true);
+    brings_in(false);
+}
+fn brings_in(is_good: bool) {
+    let mut phones: Vec<(Core, Raw)> = (1..=4).map(device).collect();
+    let entries: Vec<Raw> = phones.iter().map(|(_, entry)| entry.clone()).collect();
+    for (who, (core, _)) in (1..).zip(&mut phones) {
+        for (other, entry) in (1..).zip(&entries).filter(|(other, _)| *other != who) {
+            learn(core, other, entry);
+        }
+    }
+    let mut phones: Vec<Core> = phones.into_iter().map(|(core, _)| core).collect();
+    let package = |core: &mut Core| DevicePackage {
+        account: Uid(core.name().account),
+        device: Uid(core.name().device),
+        package: Raw(core.packages(1, false, now()).unwrap().remove(0).0),
+    };
+    let role = |who: u8, role| RoleOf {
+        account: Uid(id_of([who; 16])),
+        role,
+        since: None,
+    };
+    let roster = vec![
+        role(1, Role::Owner),
+        role(2, Role::Admin),
+        role(3, Role::Member),
+    ];
+    let packages = vec![package(&mut phones[1]), package(&mut phones[2])];
+    let start = StartInput {
+        chat: CHAT,
+        kind: Kind::Group,
+        period: 1,
+        roster,
+        packages,
+        previous_place: None,
+        is_accepted: false,
+        invites: (1..=3).map(|who| Uid(id_of([who; 16]))).collect(),
+        roles_given: vec![RoleGiven {
+            account: Uid(id_of([2; 16])),
+            role: Role::Admin,
+        }],
+        now: now(),
+    };
+    let (begun, _) = phones[0].chat_start(start).unwrap();
+    phones[0]
+        .chat_started(&CHAT.0, begun.attempt, now())
+        .unwrap();
+    let invitation = begun.invitation.unwrap();
+    for who in [1, 2] {
+        let device = Uid(phones[who].name().device);
+        let mut secrets = invitation.devices.iter();
+        let secrets = secrets.find(|one| one.device == device).unwrap();
+        let join = JoinInput {
+            welcome: invitation.welcome.clone(),
+            secrets: secrets.secrets.clone(),
+            tree: invitation.tree.iter().map(|p| p.bytes.clone()).collect(),
+            roster: invitation.roster.clone(),
+            place: 1,
+            expected: Expected {
+                chat: CHAT,
+                kind: Kind::Group,
+                period: 1,
+                people: None,
+            },
+            now: now(),
+        };
+        phones[who].chat_join(join).unwrap();
+        phones[who].chat_accept(&CHAT.0, now()).unwrap();
+    }
+    let good = package(&mut phones[3]);
+    let none = vec![0xff; key_of(&good.package.0).len()];
+    let bad = DevicePackage {
+        package: with_key(&phones[3], &good.package.0, &none),
+        ..good.clone()
+    };
+    let one = if is_good { good } else { bad };
+    let input = || ChangeInput {
+        chat: CHAT,
+        add: vec![one.clone()],
+        remove: vec![],
+        roster: vec![RoleChange {
+            account: Uid(id_of([4; 16])),
+            role: Some(Role::Member),
+        }],
+        invites: vec![Uid(id_of([4; 16]))],
+        roles_given: Vec::new(),
+        now: now(),
+    };
+    // An honest program looks itself, and leaves such a package out.
+    let kept = phones[1].chat_change(input()).unwrap();
+    assert_eq!(kept.unusable.is_empty(), is_good);
+    phones[1].chat_dropped(&CHAT.0, kept.attempt).unwrap();
+    let made = crate::names::careless::runs(|| phones[1].chat_change(input())).unwrap();
+    let envelope = || Envelope {
+        chat: CHAT,
+        period: 1,
+        place: 2,
+        kind: EnvelopeKind::Change,
+        message: None,
+        bytes: made.change.clone(),
+    };
+    // Its own reader as well, or that one would be alone in the group.
+    for who in [0, 2, 1] {
+        let stored = phones[who].chat(&CHAT.0).unwrap().group().unwrap().epoch();
+        assert_eq!(stored.as_u64(), 1);
+        let (item, _) = phones[who].chat_open(envelope(), now()).unwrap();
+        let is_taken = matches!(item, Item::Change { .. });
+        assert_eq!(is_taken, is_good, "{who}: {item:?}");
+    }
+    for phone in &phones[..3] {
+        let status = phone.chat_status(&CHAT.0, None, now()).unwrap();
+        assert_eq!(status.brief.state == ChatState::Broken, !is_good);
+    }
+}

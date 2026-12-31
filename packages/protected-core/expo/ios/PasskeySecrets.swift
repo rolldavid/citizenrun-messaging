@@ -33,23 +33,40 @@ struct PasskeySecrets {
     return id
   }
 
-  /// The input of `recovery.hold` with the secret in place of its name. Nil for every other call.
-  mutating func filled(call: String, input: String, now: Int) throws -> String? {
-    guard call == "recovery.hold",
-      var given = (try? JSONSerialization.jsonObject(with: Data(input.utf8))) as? [String: Any],
-      let secret = given["secret"] as? [String: Any], secret["type"] as? String == "asked"
+  /// What `recovery.hold` names. The secret stays bytes, for nobody can wipe a text. `now` is the time of the
+  /// call, in seconds since 1970.
+  struct Given {
+    let credential: Data
+    let output: PasskeySecret
+    let now: UInt64
+  }
+
+  private struct Asked: Decodable {
+    struct Secret: Decodable {
+      let type: String
+      let id: String
+    }
+    let secret: Secret
+  }
+  private struct Time: Decodable {
+    let now: UInt64
+  }
+
+  /// Nil for every other call, and for one that has the secret itself. Whoever takes it wipes it.
+  mutating func given(call: String, input: String, now: Int) throws -> Given? {
+    let input = Data(input.utf8)
+    guard call == "recovery.hold", let asked = try? JSONDecoder().decode(Asked.self, from: input),
+      asked.secret.type == "asked"
     else { return nil }
     clean(now: now)
-    guard let place = kept.firstIndex(where: { $0.id == secret["id"] as? String }) else {
+    guard let time = try? JSONDecoder().decode(Time.self, from: input) else {
+      throw CodeError(code: "malformed")
+    }
+    guard let place = kept.firstIndex(where: { $0.id == asked.secret.id }) else {
       throw CodeError(code: "passkey_cancelled")
     }
-    defer { drop(place) }
-    given["secret"] = [
-      "type": "prf",
-      "credential": Base64Url.text(kept[place].credential),
-      "output": ["$b": Base64Url.text(kept[place].output.bytes)],
-    ]
-    return String(decoding: try JSONSerialization.data(withJSONObject: given), as: UTF8.self)
+    let one = kept.remove(at: place)
+    return Given(credential: one.credential, output: one.output, now: time.now)
   }
 
   mutating func clean(now: Int) {

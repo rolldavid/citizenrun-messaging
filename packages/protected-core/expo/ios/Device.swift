@@ -28,6 +28,17 @@ final class Device {
     return try Device.read(protected_core_call(core, name, name.count, input, input.count))
   }
 
+  /// The call `recovery.hold`. The secret goes to the core as the bytes that lie here, and nowhere else.
+  func hold(_ given: PasskeySecrets.Given) throws -> String {
+    let credential = Array(Base64Url.text(given.credential).utf8)
+    return try given.output.bytes.withUnsafeBytes { secret in
+      try Device.read(
+        protected_core_hold(
+          core, credential, credential.count, secret.bindMemory(to: UInt8.self).baseAddress,
+          secret.count, given.now))
+    }
+  }
+
   private static func read(_ answer: ProtectedCoreAnswer) throws -> String {
     defer { protected_core_free(answer) }
     let text = String(decoding: UnsafeBufferPointer(start: answer.bytes, count: answer.length), as: UTF8.self)

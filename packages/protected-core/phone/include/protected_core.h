@@ -25,6 +25,12 @@ ProtectedCoreAnswer protected_core_open(const uint8_t *input, size_t input_lengt
 ProtectedCoreAnswer protected_core_call(const ProtectedCoreDevice *device, const uint8_t *name,
                                         size_t name_length, const uint8_t *input, size_t input_length);
 
+// The call `recovery.hold` with what a passkey gave: 32 bytes, which never become a text. The caller
+// overwrites its copy. `credential` is base64url.
+ProtectedCoreAnswer protected_core_hold(const ProtectedCoreDevice *device, const uint8_t *credential,
+                                        size_t credential_length, const uint8_t *secret,
+                                        size_t secret_length, uint64_t now);
+
 // Once for each device, when no call of it is under way.
 void protected_core_close(ProtectedCoreDevice *device);
 
