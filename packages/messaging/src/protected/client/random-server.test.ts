@@ -969,8 +969,10 @@ async function run(seed: number, story: string[]): Promise<void> {
     const asked = office.asked().length;
     const hours = (office.now - countedAt) / 3_600;
     countedAt = office.now;
-    // Every five minutes at most for a text that waits, in each chat and on each device.
-    expect(asked).toBeLessThan(300 + 150 * hours);
+    // Every five minutes at most for a text that waits, in each chat and on each device: the list of the
+    // chats, and one try for each of them.
+    const devices = world.devices.filter((one) => !one.isOver).length;
+    expect(asked).toBeLessThan(300 + Math.max(150, 30 * devices) * hours);
   };
   const steps = 6 + random(12);
   for (let step = 0; step < steps; step += 1) {
