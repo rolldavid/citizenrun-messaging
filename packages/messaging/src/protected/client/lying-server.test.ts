@@ -407,6 +407,29 @@ describe('who a chat is with', () => {
     expect(invitations.length).toBeLessThan(30);
   });
 
+  it('is seen once the server says whose it is, although it named nobody first', async () => {
+    const ann = await world.device('ann');
+    const eve = await world.device('eve');
+    world.office.hasFrames = false;
+    // Nothing of it opens here, so only the server can say who asks.
+    world.office.fault = (route, device) =>
+      device === ann.id && /(invitation|people)$/u.test(route)
+        ? new ServerRefusal(404, 'not_found')
+        : null;
+    lies = { to: ann.account, tells: { queue: (queue) => ({ ...queue, person: null }) } };
+    await eve.write(await eve.engine.begin(ann.account), 'one');
+    await ann.engine.sync();
+    await world.settled();
+    lies = null;
+    for (let hour = 0; hour < 3; hour += 1) {
+      await ann.engine.look();
+      await world.pass(3_600);
+    }
+    const all = await chatsOf(ann.engine).list(null);
+    expect(all.map(({ other, isRequest }) => ({ other, isRequest }))).toEqual([
+      { other: eve.account, isRequest: true },
+    ]);
+  });
   it('stays a request that is seen, although the server called it none for a while', async () => {
     const { ann, eve } = await people();
     const opensNothing: Lies = { invitation: (one) => ({ ...one, welcome: one.secrets }) };

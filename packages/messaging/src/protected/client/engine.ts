@@ -900,6 +900,7 @@ export class Engine {
       row.status === null && !row.isNew && !isIn ? { period: news.period, place: news.head } : null;
     if (
       isOver === known.isOver &&
+      people === known.people &&
       row.outside?.period === outside?.period &&
       row.outside?.place === outside?.place &&
       row.newestLists === news.lists &&
