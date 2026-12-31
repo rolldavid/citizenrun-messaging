@@ -628,6 +628,17 @@ describe('with a stolen device on the list', () => {
     expect(same).toMatchObject({ data: 'the newest', isBehind: false, isUnconfirmed: false });
     expect(older).toMatchObject({ data: 'the chats', isBehind: true, isUnconfirmed: false });
     expect(older?.pieces).toHaveLength(2);
+    // Somebody came back after it left. That entry brings a key, and a server that shows none keeps it back.
+    const { copies, fronts } = world.given(by.device);
+    await world.comesBack(by.device, 1);
+    const last = new Phone(ANN);
+    await last.start();
+    const again = await last.core.recovery.restore(
+      await hold(last.core, 1, now),
+      { ...world.given(by.device), copies: [...copies], fronts, gone: null },
+      now,
+    );
+    expect(again.front).toMatchObject({ isBehind: true, isUnconfirmed: false });
   });
 
   it('names the device that added a passkey, also with new keys and after it went', async () => {

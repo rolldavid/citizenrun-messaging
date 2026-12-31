@@ -1026,7 +1026,8 @@ impl Core {
                 let is_whole = copy.key.is_whole_in(&key);
                 // Its own one from before it learned better says nothing against that.
                 let came = if came == own_came { u32::MAX } else { came };
-                let Some((joined, contradicts)) = key.joined(&copy.key, came) else {
+                let has_gone = copy.key.at < left_at;
+                let Some((joined, contradicts)) = key.joined(&copy.key, came, has_gone) else {
                     copy.close(key.version());
                     return Ok(false);
                 };
