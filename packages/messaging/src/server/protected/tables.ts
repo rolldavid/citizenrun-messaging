@@ -57,6 +57,9 @@ export const chatIdentities = pgTable(
     listState: bytea('list_state'),
     /** For the account alone. */
     hasRecoveryKey: boolean('has_recovery_key').notNull().default(false),
+    /** The newest device that came back with a passkey, and when: for a while it alone changes the list. */
+    returnedId: uuid('returned_id'),
+    returnedAt: time('returned_at'),
   },
   (table) => [
     primaryKey({ name: 'chat_identities_pkey', columns: [table.accountId, table.identity] }),

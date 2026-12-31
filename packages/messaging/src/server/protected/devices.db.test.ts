@@ -847,6 +847,30 @@ describe('a pairing', () => {
     });
   });
 
+  it('waits with its code when somebody else came back with a passkey within the hour', async () => {
+    const one = await firstPhone(db());
+    await withOwnGroup(one);
+    const two = await phone(one.account);
+    const { code } = await ask(two);
+    await one.core.link.read(code.text, code.offer, SECONDS);
+    await db().execute(
+      sql`update chat_identities
+          set returned_id = ${randomUUID()}::uuid,
+              returned_at = ${new Date(NOW.getTime() - 55 * MINUTE_MS).toISOString()}::timestamptz
+          where account_id = ${one.account}::uuid`,
+    );
+    const { entry, answer } = await one.core.link.approve(code.request, SECONDS);
+    const at = (now: Date) =>
+      db().transaction((tx) =>
+        approvePairing(tx, {
+          ...{ accountId: one.account, sessionId: one.session, request: code.request, now },
+          ...{ entry, answer, expected: 1, lists: 0, alongside: () => Promise.resolve(7) },
+        }),
+      );
+    expect(await at(NOW)).toEqual({ ok: false, code: 'wait_after_return', seconds: 300 });
+    expect(await at(later(5 * MINUTE_MS))).toMatchObject({ ok: true, number: 2 });
+  });
+
   it('takes no entry that answers another one, and an entry of its kind comes no other way', async () => {
     const one = await firstPhone(db());
     await withOwnGroup(one);

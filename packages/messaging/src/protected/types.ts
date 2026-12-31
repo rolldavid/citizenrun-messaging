@@ -1794,6 +1794,12 @@ export const PROTECTED_SERVER_ERRORS = {
   /** Only the touch of a passkey on the list takes one off. */
   passkey_touch_required: 403,
   too_many_changes: 429,
+  /**
+   * For the list of devices and the key of the copy, in the hour after somebody came back with a passkey: from
+   * every device but that one. It is no fault. The same goes through after the time the answer names, or at
+   * once with the touch of a passkey, where one can be touched for it.
+   */
+  wait_after_return: 429,
   /** One renewal more than `renewalsPerDay`: `dropped`, and again on another day. */
   later: 429,
   protected_paused: 503,
@@ -1836,6 +1842,9 @@ export type ProtectedTables = {
      * `checkNext`: all entries are read once, and what that gives out is kept.
      */
     list_state: Uint8Array | null;
+    /** The newest device that came back with a passkey, and when. */
+    returned_id: Uuid | null;
+    returned_at: Date | null;
   };
   chat_key_packages: {
     id: Uuid;

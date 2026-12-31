@@ -7,7 +7,7 @@ import { after, bytesParam } from './bytes.ts';
 import type { CopyIn } from './copy.ts';
 import { deviceLists, readDeviceList } from './devices.ts';
 import { holdIdentity } from './identities.ts';
-import type { EntryRefusal } from './devices.ts';
+import type { EntryRefusal, WaitAfterReturn } from './devices.ts';
 import type { ProtectedHost } from './host.ts';
 
 // How a new device gets onto the list. It leaves its keys here under a random id; the old one scans
@@ -113,7 +113,9 @@ export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessi
       now: Date;
     },
   ): Promise<
-    { ok: true; number: number; place: number } | { ok: false; code: PairingRefusal | EntryRefusal }
+    | { ok: true; number: number; place: number }
+    | { ok: false; code: PairingRefusal | EntryRefusal }
+    | WaitAfterReturn
   > {
     const { accountId, sessionId, request, entry, expected, answer, lists, alongside, now } = input;
     const { copy = null } = input;

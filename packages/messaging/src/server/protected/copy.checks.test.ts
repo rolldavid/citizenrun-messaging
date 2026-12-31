@@ -13,7 +13,7 @@ import {
   writeCopyPieces,
 } from './copy.ts';
 import type { PasskeyIn } from './copy.ts';
-import { deviceLists } from './devices.ts';
+import { deviceLists, readDeviceList, readDevices } from './devices.ts';
 import type { SignatureChecks } from './host.ts';
 import { builtChecks, realKit } from './testing/real-core.ts';
 import { host as testHost, protectedDatabase } from './testing/world.ts';
@@ -149,4 +149,134 @@ it('is taken from the real core, and nothing that no device sealed for its place
   const off = await core.recovery.remove(setup.passkey.device, at, by);
   expect(await enter(off)).toEqual({ ok: true, number: 4 });
   expect(await readCopies(db(), { accountId, reader: { device: deviceId }, now })).toEqual([]);
+});
+
+it('lets one stolen device keep nobody away who comes back with the passkey, with a second one or without', async () => {
+  const at = kit().start();
+  const accountId = await user(db());
+  const open = kit().cores(1);
+  const device = async () => ({
+    core: await open({
+      account: accountId,
+      deviceClass: 'ios',
+      keep: 'trusted',
+      records: [],
+      log: null,
+    }),
+    session: randomUUID(),
+    /** How many entries of the list it has. */
+    known: 0,
+  });
+  type One = Awaited<ReturnType<typeof device>>;
+  const idOf = ({ core }: One) => core.device.device;
+  const entries = async () =>
+    ((await readDeviceList(db(), { accountId }))?.entries ?? []).map(sent);
+  const learn = async (one: One, now: number) => {
+    const all = await entries();
+    const news = all.slice(one.known);
+    const from = { account: accountId, proof: null, handle: null, now };
+    await one.core.lists.learn({ ...from, entries: news });
+    one.known = all.length;
+  };
+  const enter = async (
+    one: One,
+    signed: Pick<SignedEntry, 'entry'> & { copy?: CopyKeys | null },
+    now: number,
+    more: { passkey?: PasskeyIn; letIn?: { request: string; sessionId: string } } = {},
+  ) => {
+    const expected = (await entries()).length;
+    const { entry, copy = null } = signed;
+    const by = { accountId, sessionId: one.session, now: new Date(now * 1_000) };
+    const added = await db().transaction((tx) =>
+      addEntry(tx, { ...by, entry, expected, copy, ...more }),
+    );
+    await (added.ok ? one.core.lists.accepted(entry) : one.core.lists.release(entry));
+    one.known = added.ok ? added.number : one.known;
+    return added;
+  };
+
+  const stolen = await device();
+  await enter(stolen, await stolen.core.lists.first(at), at);
+  const setup = await addPasskey(stolen.core, 1, at);
+  const passkey = { credential: Uint8Array.of(1), sealed: setup.passkey.sealed };
+  expect(await enter(stolen, setup, at, { passkey })).toMatchObject({ ok: true });
+
+  // The thief links a helper.
+  const chat = randomUUID();
+  const group = await stolen.core.chats.start({
+    ...{ chat, kind: 'own', period: 1, packages: [], previousPlace: null, now: at },
+    roster: [{ account: accountId, role: 'owner' }],
+  });
+  await stolen.core.chats.started(chat, group.prepared.attempt, at);
+  const link = async (one: One, now: number) => {
+    const comer = await device();
+    const code = await comer.core.link.show(now, await entries());
+    await one.core.link.read(code.text, code.offer, now);
+    const approval = await one.core.link.approve(code.request, now, null);
+    const letIn = { request: code.request, sessionId: comer.session };
+    const done = await enter(one, approval, now, { letIn });
+    const { ownChange, answer } = approval;
+    if (done.ok && ownChange.invitation !== null) {
+      // Both follow the change of the own group, at its place after the start.
+      const { change, invitation } = ownChange;
+      const { welcome, devices, tree, roster } = invitation;
+      const envelope = { chat, period: 1, place: 2, kind: 'change', message: null } as const;
+      await one.core.chats.open({ ...envelope, bytes: change }, now);
+      const secrets = devices[0]?.secrets ?? new Uint8Array();
+      const join = {
+        ...{ welcome, secrets, roster, place: 2, tree: tree.map(({ bytes }) => bytes) },
+        expected: { chat, kind: 'own', period: 1, people: [accountId] } as const,
+      };
+      const all = await entries();
+      await comer.core.link.finish({ entries: all, answer, join }, now);
+      comer.known = all.length;
+      // It is active once it has read what the other one closes the linking with.
+      const sealed = await one.core.chats.seal({
+        ...{ chat, message: randomUUID(), time: now, replyTo: null, files: [] },
+        content: { t: 'own_summary', contacts: 0, chats: 0 },
+      });
+      const { message } = sealed;
+      const text = { chat, period: 1, place: 3, kind: 'text', message } as const;
+      await comer.core.chats.open({ ...text, bytes: sealed.envelope }, now);
+    }
+    return { comer, done };
+  };
+  const helper = await link(stolen, at);
+  expect(helper.done).toMatchObject({ ok: true });
+
+  // The owner comes back, once.
+  const mine = await device();
+  const reader = { credential: passkey.credential, isRemoved: false };
+  const now = new Date(at * 1_000);
+  const [stored] = await readCopies(db(), { accountId, reader, now });
+  const restored = await mine.core.recovery.restore(
+    await hold(mine.core, 1, at),
+    {
+      passkey: setup.passkey.sealed,
+      entries: await entries(),
+      copies: (stored?.keys ?? []).map(({ version, sealed }) => ({
+        ...{ version, sealed: sent(sealed) },
+      })),
+      fronts: [],
+    },
+    at,
+  );
+  expect(await enter(mine, restored, at)).toMatchObject({ ok: true });
+
+  const waits = (seconds: number) => ({ ok: false, code: 'wait_after_return', seconds });
+  for (const thief of [stolen, helper.comer]) {
+    await learn(thief, at + 10);
+    const off = await thief.core.lists.remove(idOf(mine), at + 10);
+    expect(await enter(thief, off, at + 10)).toEqual(waits(3_590));
+  }
+  expect((await link(stolen, at + 20)).done).toEqual(waits(3_580));
+
+  // Both go, each with a touch of the passkey, and nobody else is left but the owner.
+  for (const thief of [stolen, helper.comer]) {
+    const by = await touch(mine.core, 1, setup.passkey, at + 30);
+    const off = await mine.core.lists.remove(idOf(thief), at + 30, by);
+    expect(await enter(mine, off, at + 30)).toMatchObject({ ok: true });
+  }
+  const left = await readDevices(db(), { accountId, sessionId: mine.session });
+  expect(left.map((one) => one.device)).toEqual([idOf(mine)]);
 });

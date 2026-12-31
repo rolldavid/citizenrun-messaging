@@ -1,5 +1,8 @@
 import { sql } from 'drizzle-orm';
+import type { Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
+import { toDate } from '../store/params.ts';
+import type { PgInstant } from '../store/params.ts';
 import { bytesParam, secondsOf } from './bytes.ts';
 import type { CheckedSealed, SignatureChecks } from './host.ts';
 
@@ -10,20 +13,48 @@ export type Identity = {
   listNumber: number;
   listHash: Uint8Array;
   listState: Uint8Array | null;
+  /** The newest device that came back with a passkey. */
+  returned: { device: Uuid; at: Date } | null;
 };
 
 /** Holds the current identity of an account; null when it has none. */
 export async function holdIdentity(tx: Tx, accountId: string): Promise<Identity | null> {
   // index: chat_identities_current
-  const [row] = await tx.execute<Identity>(
+  const [row] = await tx.execute<
+    Omit<Identity, 'returned'> & { returnedId: Uuid | null; returnedAt: PgInstant | null }
+  >(
     sql`select identity, list_number as "listNumber", list_hash as "listHash",
-               list_state as "listState"
+               list_state as "listState", returned_id as "returnedId", returned_at as "returnedAt"
         from chat_identities
         where account_id = ${accountId}::uuid and state = 'current'
         for no key update`,
     'objects',
   );
-  return row ?? null;
+  if (row === undefined) {
+    return null;
+  }
+  const { returnedId, returnedAt, ...identity } = row;
+  const isThere = returnedId !== null && returnedAt !== null;
+  return { ...identity, returned: isThere ? { device: returnedId, at: toDate(returnedAt) } : null };
+}
+
+/** After somebody came back with a passkey, so long nobody else changes the list on their own. */
+export const RETURN_SECONDS = 3_600;
+
+/**
+ * How many seconds this device still has to wait, or null. Whoever stole one device could else link a second
+ * one with it, and the two would take off everybody who comes back, one after the other.
+ */
+export function waitAfterReturn(
+  { returned }: Pick<Identity, 'returned'>,
+  device: Uuid,
+  now: Date,
+): number | null {
+  if (returned === null || returned.device === device) {
+    return null;
+  }
+  const left = Math.ceil(RETURN_SECONDS - (now.getTime() - returned.at.getTime()) / 1_000);
+  return left > 0 ? Math.min(left, RETURN_SECONDS) : null;
 }
 
 export async function readEntries(

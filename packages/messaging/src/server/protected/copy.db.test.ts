@@ -32,7 +32,7 @@ import {
   writeCopyPieces,
 } from './copy.ts';
 import type { CopyIn, CopyKey, CopyReader, PieceWithData } from './copy.ts';
-import { deviceLists, readDeviceList } from './devices.ts';
+import { deviceLists, readDeviceList, readDevices } from './devices.ts';
 import type { CheckedList, CheckedSealed, ProtectedHost } from './host.ts';
 import { entryHash, fakeChecks, makeFake, readFake } from './testing/fake-checks.ts';
 import type { Entry } from './testing/fake-checks.ts';
@@ -91,6 +91,11 @@ type Said = {
   touchedBy?: Uuid | null;
   /** Of a device that signs for itself, or is let in. */
   session?: Uuid;
+  /** The request of a code that it answers, and the session of whoever showed it. */
+  letIn?: { request: Uuid; sessionId: Uuid };
+  now?: Date;
+  /** A return was this moment. Else its hour is over when the next entry comes. */
+  isJustNow?: boolean;
 };
 const copyOf = async ({ account }: Phone): Promise<Uuid> => {
   const [copy] = await db().execute<{ id: Uuid }>(
@@ -120,7 +125,7 @@ async function tellPieces(one: Phone, by: Uuid, pieces: readonly PieceWithData[]
 }
 /** The next entry of somebody's list, as the core of tests would sign it, with what comes beside it. */
 async function sign(one: Phone, said: Said) {
-  const { action, device, copy = null, passkey, by, gone, session } = said;
+  const { action, device, copy = null, passkey, by, gone, session, letIn, now = NOW } = said;
   const { touchedBy = action === 'recovery_remove' && by === undefined ? device : null } = said;
   await tellKeys(one, copy, said.front);
   const last = await lastOf(one.account);
@@ -135,19 +140,28 @@ async function sign(one: Phone, said: Said) {
     by: by ?? idOf(one),
     gone: gone ?? null,
     touchedBy,
+    request: letIn?.request,
   } as Entry);
-  return db().transaction((tx) =>
+  const added = await db().transaction((tx) =>
     addEntry(tx, {
       accountId: one.account,
       // Who comes with another key than that of a device has a session of its own.
       sessionId: session ?? (by === undefined ? one.session : randomUUID()),
       entry,
       expected: last.number,
+      ...(letIn !== undefined && { letIn }),
       copy,
       passkey: passkey ?? (action === 'recovery_add' ? passkeyOf(1) : null),
-      now: NOW,
+      now,
     }),
   );
+  if (said.isJustNow !== true) {
+    await db().execute(
+      sql`update chat_identities set returned_at = returned_at - interval '1 hour'
+          where account_id = ${one.account}::uuid`,
+    );
+  }
+  return added;
 }
 /** Keys for these, each other bytes. */
 const keysFor = (version: number, ...to: Uuid[]) =>
@@ -1435,4 +1449,151 @@ it('after a restore of the database every copy is set aside, and the devices wri
     expect(await write(one, piece(1, 1, 1, 5), piece(0, 1, 1, 9))).toMatchObject({ ok: true });
     expect(await read(one, byPasskey())).toMatchObject([{ asideUntil: null }, old]);
   }
+});
+
+describe('the hour after somebody came back with a passkey', () => {
+  const at = (seconds: number) => new Date(NOW.getTime() + seconds * 1_000);
+  // Nothing here lets the time pass by itself.
+  const signNow = (one: Phone, said: Said) => sign(one, { ...said, isJustNow: true });
+  const waits = (seconds: number) => ({ ok: false, code: 'wait_after_return', seconds });
+  /** A device that comes back, in a session of its own. */
+  const back = async (one: Phone, key: Uuid, gone: Uuid | null = null, now = NOW) => {
+    const [device, session] = [randomUUID(), randomUUID()];
+    const action = gone === null ? 'add' : 'recovery_replace';
+    const said = { action, device, by: key, session, now, ...(gone !== null && { gone }) } as const;
+    return { device, session, done: await signNow(one, said) };
+  };
+  /** Another device comes with a code that `by` has read. */
+  const link = (one: Phone, by: { device: Uuid; session: Uuid }, now = NOW) => {
+    const comer = { device: randomUUID(), session: randomUUID() };
+    const letIn = { request: randomUUID(), sessionId: comer.session };
+    const said = {
+      action: 'add',
+      device: comer.device,
+      by: by.device,
+      session: by.session,
+    } as const;
+    return { comer, done: () => signNow(one, { ...said, letIn, now }) };
+  };
+  const onList = async (one: Phone) =>
+    (await readDevices(db(), { accountId: one.account, sessionId: one.session }))
+      .map(({ device }) => device)
+      .sort();
+
+  it('gives a stolen device no way to link another one and take off whoever came back', async () => {
+    const { one: stolen, key } = await withCopy();
+    const thief = { device: idOf(stolen), session: stolen.session };
+    const helper = link(stolen, thief);
+    expect(await helper.done()).toMatchObject({ ok: true });
+
+    // One return. Neither of the two can do anything to it, nor bring in a third.
+    const mine = await back(stolen, key);
+    expect(mine.done).toMatchObject({ ok: true });
+    for (const by of [thief, helper.comer]) {
+      const said = { by: by.device, session: by.session } as const;
+      const off = { ...said, action: 'remove', device: mine.device } as const;
+      const [at10, at3599] = [at(10), at(3_599)];
+      expect(await signNow(stolen, { ...off, now: at10 })).toEqual(waits(3_590));
+      expect(await signNow(stolen, { ...off, now: at3599 })).toEqual(waits(1));
+      expect(await link(stolen, by, at10).done()).toEqual(waits(3_590));
+      const add = { ...said, action: 'recovery_add', device: randomUUID(), now: at10 } as const;
+      expect(await signNow(stolen, add)).toEqual(waits(3_590));
+      const anew = { ...said, action: 'replace', device: randomUUID(), now: at10 } as const;
+      expect(await signNow(stolen, anew)).toEqual(waits(3_590));
+    }
+    expect(await onList(stolen)).toEqual([thief.device, helper.comer.device, mine.device].sort());
+
+    // The owner takes both off at once, and lets another device of their own in.
+    for (const { device } of [thief, helper.comer]) {
+      const off = { action: 'remove', device, by: mine.device, session: mine.session } as const;
+      expect(await signNow(stolen, { ...off, touchedBy: key, now: at(20) })).toMatchObject({
+        ok: true,
+      });
+    }
+    const tablet = link(stolen, mine, at(30));
+    expect(await tablet.done()).toMatchObject({ ok: true });
+    expect(await onList(stolen)).toEqual([mine.device, tablet.comer.device].sort());
+  });
+
+  it('begins anew with each return, and is that of the newest one', async () => {
+    const { one, key } = await withCopy();
+    const [first, second] = [await back(one, key), await back(one, key, null, at(1_800))];
+    expect(second.done).toMatchObject({ ok: true });
+    const off = (device: Uuid, by: typeof first, now: Date) =>
+      signNow(one, { action: 'remove', device, by: by.device, session: by.session, now });
+    expect(await off(idOf(one), first, at(3_700))).toEqual(waits(1_700));
+    expect(await off(idOf(one), second, at(3_700))).toMatchObject({ ok: true });
+    expect(await off(second.device, first, at(5_400))).toMatchObject({ ok: true });
+  });
+
+  it('holds nobody who takes themselves off or touches a passkey of the account', async () => {
+    const { one, key } = await withCopy();
+    const helper = link(one, { device: idOf(one), session: one.session });
+    await helper.done();
+    const mine = await back(one, key);
+    const { device, session } = helper.comer;
+    expect(await signNow(one, { action: 'remove', device, by: device, session })).toMatchObject({
+      ok: true,
+    });
+    const off = { action: 'remove', device: mine.device } as const;
+    expect(await signNow(one, off)).toEqual(waits(3_600));
+    expect(await signNow(one, { ...off, touchedBy: key })).toMatchObject({ ok: true });
+
+    // One that was taken off the account signs nothing any more, though it is on the list.
+    const next = await signNow(one, {
+      action: 'recovery_add',
+      device: randomUUID(),
+      touchedBy: key,
+    });
+    expect(next).toMatchObject({ ok: true });
+    await db().transaction((tx) =>
+      endPasskey(tx, { accountId: one.account, credential: passkeyOf(1).credential, now: NOW }),
+    );
+    expect(await signNow(one, { ...off, device: randomUUID(), touchedBy: key })).toEqual(
+      waits(3_600),
+    );
+  });
+
+  it('lets an honest phone turn the key of the copy afterwards', async () => {
+    const { one, key } = await withCopy();
+    const mine = await back(one, key);
+    const keys = turned(2, idOf(one), key, mine.device);
+    expect(await turn(one, keys, at(5))).toEqual(waits(3_595));
+    // It is due all the while, and nothing was changed.
+    expect(await read(one)).toMatchObject([{ version: 1 }]);
+    expect(await turn(one, keys, at(3_600))).toEqual({ ok: true });
+  });
+
+  it('goes on for the same device with new keys', async () => {
+    const { one, key } = await withCopy();
+    const mine = await back(one, key);
+    const anew = { device: randomUUID(), session: mine.session };
+    const said = { action: 'replace', by: mine.device, session: mine.session } as const;
+    expect(await signNow(one, { ...said, device: anew.device })).toMatchObject({ ok: true });
+    const off = { action: 'remove', device: idOf(one), now: at(60) } as const;
+    expect(await signNow(one, { ...off, action: 'remove', device: anew.device })).toEqual(
+      waits(3_540),
+    );
+    expect(await signNow(one, { ...off, by: anew.device, session: anew.session })).toMatchObject({
+      ok: true,
+    });
+  });
+
+  it('is there after a restore of the database, from the time of the entry', async () => {
+    const { one, key } = await withCopy();
+    const last = await lastOf(one.account);
+    const device = randomUUID();
+    const said = { action: 'add', device, deviceClass: 'ios', by: key, touchedBy: null } as const;
+    const entry = { ...last, ...said, number: last.number + 1, previous: entryHash(last) } as Entry;
+    const replayed = await db().transaction((tx) =>
+      replayEntry(tx, {
+        ...{ accountId: one.account, identity: last.identity },
+        ...{ number: entry.number, entry: makeFake(entry), at: NOW, now: at(1_200) },
+      }),
+    );
+    expect(replayed).toBe('applied');
+    const off = { action: 'remove', device } as const;
+    expect(await signNow(one, { ...off, now: at(1_200) })).toEqual(waits(2_400));
+    expect(await signNow(one, { ...off, now: at(3_600) })).toMatchObject({ ok: true });
+  });
 });

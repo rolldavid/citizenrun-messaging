@@ -174,13 +174,14 @@ export async function isKnownPasskey(
 /** Whether the passkey that signed this may still do so: not once it has left the account. */
 export async function canPasskeySign(
   tx: Tx,
-  { account, identity, newest }: CheckedList,
+  { account, identity }: CheckedList,
+  keyId: Uuid,
 ): Promise<boolean> {
   // index: chat_passkey_keys_pkey
   const rows = await tx.execute<{ one: number }>(
     sql`select 1 as one from chat_passkey_keys
         where account_id = ${account}::uuid and identity = ${bytesParam(bytesOfHex(identity))}
-          and key_id = ${newest.by}::uuid and gone_at is null`,
+          and key_id = ${keyId}::uuid and gone_at is null`,
     'objects',
   );
   return rows.length > 0;

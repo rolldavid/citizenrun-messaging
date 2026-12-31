@@ -30,9 +30,13 @@ create table chat_identities (
   list_hash bytea not null,
   list_state bytea,
   has_recovery_key boolean not null default false,
+  -- The newest device that came back with a passkey, and when.
+  returned_id uuid,
+  returned_at timestamptz,
   constraint chat_identities_pkey primary key (account_id, identity),
   constraint chat_identities_state_check check (state in ('current', 'replaced')),
-  constraint chat_identities_number_check check (list_number >= 1)
+  constraint chat_identities_number_check check (list_number >= 1),
+  constraint chat_identities_returned_check check ((returned_id is null) = (returned_at is null))
 );
 create unique index chat_identities_current on chat_identities (account_id) where state = 'current';
 

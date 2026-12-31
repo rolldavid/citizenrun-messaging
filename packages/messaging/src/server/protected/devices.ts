@@ -19,7 +19,7 @@ import {
 } from './copy.ts';
 import type { CopyIn, CopyKey, CopyRefusal, PasskeyIn } from './copy.ts';
 import type { CheckedList, ProtectedHost } from './host.ts';
-import { holdIdentity, readEntries, sealedUnder } from './identities.ts';
+import { holdIdentity, readEntries, sealedUnder, waitAfterReturn } from './identities.ts';
 import type { Identity } from './identities.ts';
 import { holdQueuesOf, noteAccountMoved } from './queues.ts';
 
@@ -47,7 +47,13 @@ export type EntryRefusal =
   | 'device_not_active'
   /** A passkey goes only with the touch of one that is on the list. */
   | 'passkey_touch_required';
-export type EntryResult = { ok: true; number: number } | { ok: false; code: EntryRefusal };
+/**
+ * Somebody came back with a passkey a moment ago, and it is not this device. It is no fault: the same goes
+ * through after that time, and at once with the touch of a passkey.
+ */
+export type WaitAfterReturn = { ok: false; code: 'wait_after_return'; seconds: number };
+export type EntryResult =
+  { ok: true; number: number } | { ok: false; code: EntryRefusal } | WaitAfterReturn;
 
 /** An entry as the log beside the backups has it. */
 export type LostEntry = {
@@ -308,7 +314,7 @@ export function deviceLists(
         sql`update chat_identities
             set list_number = ${list.number}, list_hash = ${hex(list.hash)},
                 list_state = ${bytesParam(list.state)},
-                has_recovery_key = ${hasRecoveryKeyOn(list)}
+                has_recovery_key = ${hasRecoveryKeyOn(list)}${noteReturned(list, now)}
             where account_id = ${accountId}::uuid and identity = ${hex(list.identity)}`,
       );
     }
@@ -424,7 +430,7 @@ export function deviceLists(
     if (isComing && letIn === undefined && !byRecovery) {
       return { ok: false, code: 'list_invalid' };
     }
-    if (byRecovery && newest.device !== newest.by && !(await canPasskeySign(tx, list))) {
+    if (byRecovery && newest.device !== newest.by && !(await canPasskeySign(tx, list, newest.by))) {
       return { ok: false, code: 'list_invalid' };
     }
     if (current !== null && !byRecovery) {
@@ -432,6 +438,13 @@ export function deviceLists(
       if (!(await isSignedHere(tx, { accountId, sessionId, by: newest.by, isReplaced }))) {
         return { ok: false, code: 'device_not_active' };
       }
+    }
+    const seconds = current === null ? null : waitAfterReturn(current, newest.by, now);
+    const isAlone = newest.action === 'remove' && newest.device === newest.by;
+    const isTouched = async () =>
+      newest.touchedBy !== null && (await canPasskeySign(tx, list, newest.touchedBy));
+    if (seconds !== null && !byRecovery && !isAlone && !(await isTouched())) {
+      return { ok: false, code: 'wait_after_return', seconds };
     }
     const isOpen = await isRecoveryOpen(tx);
     const check = sealedUnder(host.checks, list);
@@ -526,14 +539,19 @@ export function deviceLists(
         ok: false;
         code: CopyRefusal | 'list_changed' | 'device_not_active' | 'protected_paused';
       }
+    | WaitAfterReturn
   > {
-    const { accountId, now } = input;
+    const { accountId, deviceId, now } = input;
     const current = await holdIdentity(tx, accountId);
     if (current === null) {
       return { ok: false, code: 'device_not_active' };
     }
     if (!(await isRecoveryOpen(tx))) {
       return { ok: false, code: 'protected_paused' };
+    }
+    const seconds = waitAfterReturn(current, deviceId, now);
+    if (seconds !== null) {
+      return { ok: false, code: 'wait_after_return', seconds };
     }
     const entries = await readEntries(tx, accountId, current.identity);
     const list = host.checks.checkList(accountId, entries, secondsOf(now));
@@ -612,6 +630,19 @@ export class DeviceIdTakenError extends Error {
   constructor() {
     super('The device id is taken.');
   }
+}
+
+/** What an entry does to who came back last. New keys for that device are the same device. */
+function noteReturned({ devices, newest }: CheckedList, now: Date): SQL {
+  const { action, device, by } = newest;
+  const isByPasskey = devices.some((one) => one.device === by && one.deviceClass === 'recovery');
+  if (isByPasskey && (action === 'add' || action === 'recovery_replace')) {
+    return sql`, returned_id = ${device}::uuid, returned_at = ${at(now)}`;
+  }
+  return action === 'replace'
+    ? sql`, returned_id = case when returned_id = ${by}::uuid then ${device}::uuid
+                               else returned_id end`
+    : sql``;
 }
 
 const hasRecoveryKeyOn = (list: CheckedList): boolean =>
