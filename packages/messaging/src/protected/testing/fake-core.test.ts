@@ -365,10 +365,14 @@ it('names of the missing devices those that fit, one of each person first', () =
   const [ann, ben, ben2] = [of(ANN, '13'), of(BEN, '22'), of(BEN, '23')];
   const [cat, cat2] = [of(CAT, '31'), of(CAT, '32')];
   const missing = [cat2, ann, ben2, ben, cat];
-  expect(fittingDevices(missing, stay, 8)).toEqual(missing);
-  expect(fittingDevices(missing, stay, 6)).toEqual([cat, ben, cat2]);
-  expect(fittingDevices(missing, stay, 4)).toEqual([cat]);
-  expect(fittingDevices(missing, stay, 2)).toEqual([]);
+  expect(fittingDevices(missing, stay, 8, 3)).toEqual(missing);
+  expect(fittingDevices(missing, stay, 6, 3)).toEqual([cat, ben, cat2]);
+  expect(fittingDevices(missing, stay, 4, 3)).toEqual([cat]);
+  expect(fittingDevices(missing, stay, 2, 3)).toEqual([]);
+  // Two more people can come: a place stays free for each, and only first devices take it.
+  expect(fittingDevices(missing, stay, 8, 5)).toEqual([cat, ben, cat2]);
+  expect(fittingDevices(missing, stay, 6, 5)).toEqual([cat]);
+  expect(fittingDevices([ann, ben], stay, 5, 5)).toEqual([]);
 });
 
 describe('the core of tests', () => {

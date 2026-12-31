@@ -62,14 +62,23 @@ import { fromBase64Url } from '../client/bytes.ts';
 
 const MARK = 'FAKE CORE, NOT PROTECTED';
 
-/** Of the missing devices those that still fit: of people with the fewest first, then in the order of ids. */
+/**
+ * Of the missing devices those that still fit: of people with the fewest first, then in the order of ids. For
+ * everybody of `people` who can still come one place stays free of second and later devices.
+ */
 export function fittingDevices(
   missing: readonly DeviceRef[],
   stay: readonly DeviceRef[],
   most: number,
+  people: number,
 ): DeviceRef[] {
-  const room = Math.max(0, most - stay.length);
-  if (missing.length <= room) return [...missing];
+  const accounts = new Set(stay.map(({ account }) => account));
+  const come = new Set(missing.map(({ account }) => account));
+  const first = [...come].filter((account) => !accounts.has(account)).length;
+  const all = Math.max(0, most - stay.length);
+  const open = Math.max(0, all - Math.max(0, people - accounts.size - first));
+  if (missing.length <= open) return [...missing];
+  const room = Math.min(all, Math.max(first, open));
   const has = new Map<Uuid, number>();
   const next = (account: Uuid): number => {
     const count = has.get(account) ?? 0;
@@ -85,6 +94,8 @@ export function fittingDevices(
     .slice(0, room)
     .map(({ ref }) => ref);
 }
+
+const GROUP_ROOM = [PROTECTED_LIMITS.groupDevices, PROTECTED_LIMITS.groupPeople] as const;
 
 /** What the bytes of this core start with, for a check that none of them reached a real place. */
 export const FAKE_MARK = MARK;
@@ -883,8 +894,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       .filter((member) => !wanted.has(keyOf(member)))
       .map((member) => ({ account: member.account, device: member.device }));
     const stay = chat.members.filter((member) => wanted.has(keyOf(member)));
-    const most = chat.binding.kind === 'group' ? PROTECTED_LIMITS.groupDevices : Infinity;
-    const add = fittingDevices(missing, stay, most);
+    const add =
+      chat.binding.kind === 'group' ? fittingDevices(missing, stay, ...GROUP_ROOM) : missing;
     const isAny = add.length + remove.length + roster.length > 0;
     return { needed: isAny ? { add, remove, roster } : null, waitsForLead };
   };
@@ -2085,8 +2096,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           }
           checkNumbers(begun.binding, place);
           const { good, unusable } = readPackages(start.packages, start.now);
-          const most = start.kind === 'group' ? PROTECTED_LIMITS.groupDevices : Infinity;
-          const fit = new Set(fittingDevices(good, [me()], most).map(keyOf));
+          const fitting =
+            start.kind === 'group' ? fittingDevices(good, [me()], ...GROUP_ROOM) : good;
+          const fit = new Set(fitting.map(keyOf));
           const added = good.filter((one) => fit.has(keyOf(one)));
           const [bad] = start.kind === 'group' ? [] : unusable;
           if (bad !== undefined) return refuse(bad.error);
@@ -2179,8 +2191,21 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (first !== undefined && added.length + remove.length + change.roster.length === 0) {
             return refuse(first.error);
           }
+          // What does not fit stays out, but for a device that only comes back.
+          const isBack = (one: DeviceRef) => remove.some((gone) => keyOf(gone) === keyOf(one));
+          const stay = chat.members.filter(
+            (one) => !isBack(one) || added.some((back) => keyOf(back) === keyOf(one)),
+          );
+          const named = added.filter((one) => !isBack(one));
+          const fitting =
+            chat.binding.kind === 'group' ? fittingDevices(named, stay, ...GROUP_ROOM) : named;
+          const fit = new Set(fitting.map(keyOf));
+          const come = added.filter((one) => isBack(one) || fit.has(keyOf(one)));
+          if (change.add.length > 0 && come.length + remove.length + change.roster.length === 0) {
+            return refuse('too_many_devices');
+          }
           const people = refreshed(chat, change.now, roster);
-          return prepare(change.chat, chat, added, remove, people, unusable, change);
+          return prepare(change.chat, chat, come, remove, people, unusable, change);
         }),
       absent: (of, devices, now, stopped) =>
         call(() => {

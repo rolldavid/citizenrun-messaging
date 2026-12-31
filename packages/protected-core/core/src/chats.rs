@@ -613,25 +613,51 @@ fn binding_of(extensions: &Extensions<GroupContext>) -> Result<Binding> {
     }
 }
 
+/// How many devices and people a chat has room for.
+#[derive(Clone, Copy)]
+struct Room {
+    devices: usize,
+    people: usize,
+}
+impl Room {
+    fn of(kind: Kind) -> Self {
+        match kind {
+            Kind::Group => Self {
+                devices: GROUP_DEVICES,
+                people: GROUP_PEOPLE,
+            },
+            Kind::Dm | Kind::Own => Self {
+                devices: usize::MAX,
+                people: 0,
+            },
+        }
+    }
+}
+
 /// Of the devices that are missing in a group those that still fit beside `stays`. Whose person has the
-/// fewest devices there comes first, so that nobody is left without one for somebody else's third. The
-/// others hold nobody up: they come in when there is room. Nobody can bring in one that is `absent`, so
-/// it takes no place from another.
+/// fewest devices there comes first, so that nobody is left without one for somebody else's third. For
+/// everybody who can still come one place stays free: a second or later device takes none of those, for
+/// nothing is taken from anybody afterwards. The others hold nobody up: they come in when there is room.
+/// Nobody can bring in one that is `absent`, so it takes no place from another.
 fn fitting(
     mut add: Vec<DeviceRef>,
     absent: &[DeviceRef],
     stays: &BTreeSet<Name>,
-    most: usize,
+    most: Room,
 ) -> Vec<DeviceRef> {
     add.retain(|one| !absent.contains(one));
-    let room = most.saturating_sub(stays.len());
-    if add.len() <= room {
-        return add;
-    }
     let mut has: BTreeMap<Id, usize> = BTreeMap::new();
     for name in stays {
         *has.entry(name.account).or_default() += 1;
     }
+    let come: BTreeSet<Id> = add.iter().map(|one| one.account.0).collect();
+    let first = come.iter().filter(|who| !has.contains_key(*who)).count();
+    let kept_free = most.people.saturating_sub(has.len() + first);
+    let room = most.devices.saturating_sub(stays.len());
+    if add.len() <= room.saturating_sub(kept_free) {
+        return add;
+    }
+    let room = room.min(first.max(room.saturating_sub(kept_free)));
     let mut ranked: Vec<(usize, DeviceRef)> = Vec::with_capacity(add.len());
     for one in add.drain(..) {
         let count = has.entry(one.account.0).or_default();
@@ -644,14 +670,16 @@ fn fitting(
     ranked.into_iter().map(|(_, one)| one).collect()
 }
 
-/// The newcomers of a new period that fit beside the device that begins it, by the same rule. Whoever is left
-/// out is so in every group that is full, and no reason to refuse all others.
-fn that_fit<T>(mut added: Vec<(T, Name)>, own: Name, most: usize) -> Vec<(T, Name)> {
-    let mut all: Vec<DeviceRef> = added.iter().map(|(_, name)| (*name).into()).collect();
+/// The newcomers of a new period or a change that fit beside the devices that are in, by the same rule. Whoever
+/// is left out is so in every group that is full, and no reason to refuse all others. A device that comes back
+/// with the change that takes it out keeps its place: `stays` names it.
+fn that_fit<T>(mut added: Vec<(T, Name)>, stays: &BTreeSet<Name>, most: Room) -> Vec<(T, Name)> {
+    let new = added.iter().filter(|(_, name)| !stays.contains(name));
+    let mut all: Vec<DeviceRef> = new.map(|(_, name)| (*name).into()).collect();
     all.sort();
-    let fit = fitting(all, &[], &BTreeSet::from([own]), most);
+    let fit = fitting(all, &[], stays, most);
     let fit: BTreeSet<DeviceRef> = fit.into_iter().collect();
-    added.retain(|(_, name)| fit.contains(&(*name).into()));
+    added.retain(|(_, name)| stays.contains(name) || fit.contains(&(*name).into()));
     added
 }
 
@@ -1070,10 +1098,7 @@ impl Core {
             .difference(&stays)
             .map(|name| DeviceRef::from(*name))
             .collect();
-        let most = match chat.binding.kind {
-            Kind::Group => GROUP_DEVICES,
-            Kind::Dm | Kind::Own => usize::MAX,
-        };
+        let most = Room::of(chat.binding.kind);
         due.add = fitting(due.add, &chat.meta.absent, &stays, most);
         due.remove = members
             .iter()
@@ -1501,10 +1526,8 @@ impl Core {
         if input.kind != Kind::Group && !unusable.is_empty() {
             return Err(self.why_unusable(&input.packages, input.now));
         }
-        let added = match input.kind {
-            Kind::Group => that_fit(added, self.name(), GROUP_DEVICES),
-            Kind::Dm | Kind::Own => added,
-        };
+        let stays = BTreeSet::from([self.name()]);
+        let added = that_fit(added, &stays, Room::of(input.kind));
         let is_reached = added.iter().any(|(_, name)| name.account != own.account);
         if input.kind == Kind::Dm && !is_reached {
             return Err(Error::Held);
@@ -1911,6 +1934,20 @@ impl Core {
                 .iter()
                 .find(|(_, leaf)| leaf.name == Name::from(*one));
             removed.push(found.ok_or(Error::NotAMember)?.clone());
+        }
+        let is_there = |(_, leaf): &&(LeafNodeIndex, Leaf)| {
+            added.iter().any(|(_, name)| *name == leaf.name)
+                || !removed.iter().any(|(_, gone)| gone.name == leaf.name)
+        };
+        let there = members.iter().filter(is_there);
+        let there = there.map(|(_, leaf)| leaf.name).collect();
+        let added = that_fit(added, &there, Room::of(chat.binding.kind));
+        if added.is_empty()
+            && !input.add.is_empty()
+            && removed.is_empty()
+            && input.roster.is_empty()
+        {
+            return Err(Error::TooManyDevices);
         }
         let mut after = chat.roster.clone();
         for RoleChange { account, role } in &input.roster {
@@ -3139,7 +3176,10 @@ mod tests {
         let stays = BTreeSet::from([name(1, 11), name(1, 12), name(2, 21)]);
         let missing = [(1, 13), (2, 22), (2, 23), (3, 31), (3, 32)];
         let missing: Vec<DeviceRef> = missing.map(|(a, d)| name(a, d).into()).to_vec();
-        let named = |most: usize| -> Vec<DeviceRef> { fitting(missing.clone(), &[], &stays, most) };
+        // Nobody else can come.
+        let room = |devices: usize| Room { devices, people: 3 };
+        let named =
+            |most: usize| -> Vec<DeviceRef> { fitting(missing.clone(), &[], &stays, room(most)) };
         let of = |names: &[(u8, u8)]| -> Vec<DeviceRef> {
             names.iter().map(|(a, d)| name(*a, *d).into()).collect()
         };
@@ -3149,14 +3189,14 @@ mod tests {
         assert!(named(3).is_empty() && named(2).is_empty());
         // One without a package does not block the last place.
         let absent = of(&[(3, 31)]);
-        let named = fitting(missing.clone(), &absent, &stays, 4);
+        let named = fitting(missing.clone(), &absent, &stays, room(4));
         assert_eq!(named, of(&[(3, 32)]));
 
         // At a start the same rule: of the packages those that fit beside the first device, in their order.
         let given = [(3, 33), (1, 12), (3, 31), (2, 21), (1, 13), (3, 32)];
         let start = |most: usize| -> Vec<(u8, u8)> {
             let given = given.map(|(a, d)| ((a, d), name(a, d))).to_vec();
-            let fit = that_fit(given, name(1, 11), most);
+            let fit = that_fit(given, &BTreeSet::from([name(1, 11)]), room(most));
             fit.into_iter().map(|(which, _)| which).collect()
         };
         assert_eq!(start(7), given);
@@ -3164,5 +3204,50 @@ mod tests {
         assert_eq!(start(5), [(1, 12), (3, 31), (2, 21), (3, 32)]);
         assert_eq!(start(3), [(3, 31), (2, 21)]);
         assert!(start(1).is_empty());
+    }
+
+    /// Who comes later finds a place, whatever came before, and nobody goes for that.
+    #[test]
+    fn somebody_new_gets_a_first_device_into_a_group_with_many_devices() {
+        let id = |number: usize| {
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&number.to_be_bytes());
+            crate::wire::id_of(bytes)
+        };
+        let name = |who: usize, device: usize| Name {
+            account: id(who),
+            device: id(device),
+        };
+        let five = |who: usize| (0..5).map(move |device| ((), name(who, device)));
+        let most = Room::of(Kind::Group);
+        // 600 people with five devices each begin, and 400 more come one after the other.
+        let first = BTreeSet::from([name(0, 0)]);
+        let begin = (0..600).flat_map(five).skip(1).collect();
+        let mut there = that_fit(begin, &first, most);
+        there.push(((), name(0, 0)));
+        assert_eq!(there.len(), 2_600);
+        let mut there: BTreeSet<Name> = there.into_iter().map(|(_, name)| name).collect();
+        for who in 600..1_000 {
+            let missing = five(who).map(|(_, name)| name.into()).collect();
+            let named = fitting(missing, &[], &there, most);
+            let came = that_fit(five(who).collect(), &there, most);
+            assert!(named.len() == 1 && came.len() == 1, "{who}: {}", came.len());
+            there.extend(came.into_iter().map(|(_, name)| name));
+        }
+        assert_eq!(there.len(), 3_000);
+        assert!((0..600).all(|who| there.iter().filter(|one| one.account == id(who)).count() >= 4));
+        // One that comes back with the same change is in, and the place of one that goes is free for others.
+        assert_eq!(that_fit(vec![((), name(0, 0))], &there, most).len(), 1);
+        let missing: Vec<DeviceRef> = (0..1_000)
+            .flat_map(five)
+            .filter(|(_, name)| !there.contains(name))
+            .map(|(_, name)| name.into())
+            .collect();
+        assert!(fitting(missing.clone(), &[], &there, most).is_empty());
+        there.remove(&name(0, 0));
+        assert_eq!(fitting(missing, &[], &there, most).len(), 1);
+        // A thousand with three each fill it, as before.
+        let all = (0..1_000).flat_map(five).skip(1).collect();
+        assert_eq!(that_fit(all, &first, most).len(), 2_999);
     }
 }
