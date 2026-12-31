@@ -34,6 +34,8 @@ import { unsureAfterEnd } from './unsure.ts';
 // transaction. A place is passed once and for all: either its text is stored, or a line says what is
 // missing there.
 
+/** Own texts that were deleted before it was known whether they had arrived. */
+const DROPPED = 'dropped';
 const keyOfDropped = (message: Uuid): string => `dropped/${message}`;
 /** A text this person has deleted with its chat. Its author's device may send it once more. */
 /** Where a text without a place stands. */
@@ -276,10 +278,14 @@ export class Reader {
     if (lines.some(isOwn)) return true;
     let named = message;
     if (message !== null) {
-      if ((await move.get('notes', keyOfDropped(message))) !== null) {
-        this.forgetDropped(move, message);
+      const dropped = await move.get('notes', keyOfDropped(message));
+      const stands = `${chat}/${String(place)}`;
+      // It explains one place, and that one as often as it comes.
+      if (dropped === true || dropped === stands) {
+        move.put('notes', keyOfDropped(message), DROPPED, this.#now(), stands);
         return true;
       }
+      if (dropped !== null) named = null;
       // The word about one text explains one place. The server may name the same id for two.
       const isTaken =
         (await move.get('texts', message)) !== null ||
@@ -417,8 +423,7 @@ export class Reader {
     const self = this.#core.device;
     const isOwn = from.account === self.account;
     if (known === null && isOwn && (await move.get('notes', keyOfDropped(message))) !== null) {
-      // Its chat was deleted here while the text was on its way.
-      this.forgetDropped(move, message);
+      // Its chat was deleted here while the text was on its way. It may be read here more than once.
       return;
     }
     if (known === null) {
@@ -612,11 +617,10 @@ export class Reader {
     for (const { key, order } of await this.#kept.list('notes', DELETED, { before })) {
       move.put('notes', key, DELETED, order, null);
     }
-  }
-
-  /** Nothing of a dropped text comes any more. */
-  forgetDropped(move: Move, message: Uuid): void {
-    move.put('notes', keyOfDropped(message), 'dropped', 0, null);
+    // Those of a version before have no time, and stay.
+    for (const { key, order } of await this.#kept.list('notes', DROPPED, { after: 0, before })) {
+      move.put('notes', key, DROPPED, order, null);
+    }
   }
 
   /**
@@ -645,7 +649,7 @@ export class Reader {
           move.put('notes', name, DELETED, line.time, line.contentHash);
         } else if (isText && isOwn(line) && (line.state !== 'sending' || line.stood != null)) {
           // Its place was not read yet, or it was to go once more: it may still come from the server.
-          move.put('notes', keyOfDropped(line.message), 'dropped', 0, true);
+          move.put('notes', keyOfDropped(line.message), DROPPED, this.#now(), true);
         }
       } else if (isText && line.from.account !== this.#core.device.account) {
         unread += order > row.readPlace ? 1 : 0;
@@ -658,7 +662,7 @@ export class Reader {
         if (!isShown(waiting.content)) continue;
         // Any of them may have been sent before: the server said no, which need not be true, or it was to go
         // once more in another chat. Should it come it is not shown.
-        move.put('notes', keyOfDropped(waiting.message), 'dropped', 0, true);
+        move.put('notes', keyOfDropped(waiting.message), DROPPED, this.#now(), true);
         // It may be on its way now. The server is asked before it is forgotten.
         if (waiting.sealed !== null) move.putOutgoing({ ...waiting, isDropped: true });
         else move.dropOutgoing(waiting.message);

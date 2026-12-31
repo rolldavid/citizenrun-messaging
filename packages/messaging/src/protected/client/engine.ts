@@ -2853,10 +2853,9 @@ export class Engine {
         await this.#kept.open(now.chat);
         move.took(await this.#core.chats.unsent(now.chat, now.message));
       }
-      if (now.isDropped) {
-        move.dropOutgoing(now.message);
-        this.#reader.forgetDropped(move, now.message);
-      } else if (now.goesAgain !== undefined && outcome.state !== 'sending') {
+      // Its chat was deleted. That it is not there is so for now: a server may have it again.
+      if (now.isDropped) move.dropOutgoing(now.message);
+      else if (now.goesAgain !== undefined && outcome.state !== 'sending') {
         await this.#letStand(move, now);
       } else move.putOutgoing({ ...now, ...outcome, waitsFor, sealed: null });
     });
@@ -4005,7 +4004,6 @@ export class Engine {
       for (const row of await this.#kept.outgoing(chat)) {
         if (row.isDropped) {
           move.dropOutgoing(row.message);
-          this.#reader.forgetDropped(move, row.message);
           continue;
         }
         const text = await move.ownText(row.message);
@@ -4490,7 +4488,6 @@ export class Engine {
     for (const row of all) {
       if (row.chat === from && row.isDropped) {
         move.dropOutgoing(row.message);
-        this.#reader.forgetDropped(move, row.message);
         continue;
       }
       number += 1;
@@ -4527,7 +4524,6 @@ export class Engine {
       for (const row of await this.#kept.outgoing(chat)) {
         if (row.isDropped) {
           move.dropOutgoing(row.message);
-          this.#reader.forgetDropped(move, row.message);
           continue;
         }
         const isRefused = row.message === refused;
