@@ -145,6 +145,21 @@ describe('a device that is on its list and has left no keys yet', () => {
     await world.pass(7 * HOUR);
     expect(await isIn(ann, chat)).toBe(true);
   });
+  it('is asked for them within hours, however often this person has looked', async () => {
+    const { ann, chat } = await waits(700);
+    const ben = await halfThere(ann);
+    const lookFor = async (hours: number): Promise<void> => {
+      for (let at = 0; at < hours * 12; at += 1) {
+        await chatsOf(ann.engine).sync(null);
+        await world.pass(300);
+      }
+    };
+    await lookFor(4);
+    world.office.fault = () => null;
+    await ben.engine.look();
+    await lookFor(5);
+    expect(await isIn(ann, chat)).toBe(true);
+  });
   it('is asked a few times that day, however often this person looks', async () => {
     const { ann, chat } = await waits(700);
     await halfThere(ann);

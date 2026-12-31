@@ -3207,9 +3207,10 @@ export class Engine {
         }
         const last = empty.at(-1);
         if (last !== undefined) {
-          const { newKeysOnLookSeconds, newKeysOnLookPart } = CLIENT_PACE;
+          const { newKeysOnLookSeconds, newKeysOnLookPart, newKeysOnLookPerDay } = CLIENT_PACE;
           const soonest = Math.max(newKeysOnLookSeconds, pause * newKeysOnLookPart);
-          const wait = this.#lookedAt - last >= soonest ? 0 : last + pause - now;
+          const isLook = this.#lookedAt - last >= soonest && empty.length < newKeysOnLookPerDay;
+          const wait = isLook ? 0 : last + pause - now;
           if (wait > 0) throw new Waits('keys_missing', person, wait);
         }
         // Until there is an answer it counts as one that brings keys.

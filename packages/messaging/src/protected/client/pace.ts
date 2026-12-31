@@ -78,6 +78,8 @@ export const CLIENT_PACE = {
    * after the last question, nor before this part of the pause is over.
    */
   newKeysOnLookSeconds: 300,
+  /** Whoever looks often uses up no more than this. The rest of `emptyKeysPerDay` is for the pauses. */
+  newKeysOnLookPerDay: 10,
   newKeysOnLookPart: 1 / 8,
   /**
    * Whoever has no device yet is looked for again so often at most while the chat is in front. This is less
