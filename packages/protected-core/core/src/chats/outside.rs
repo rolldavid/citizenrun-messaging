@@ -659,20 +659,27 @@ fn a_change_that_brings_in_a_leaf_nobody_can_seal_for_is_refused() {
     brings_in(true);
     brings_in(false);
 }
-fn brings_in(is_good: bool) {
-    let mut phones: Vec<(Core, Raw)> = (1..=4).map(device).collect();
+/// So many people with a device each, who know each other.
+fn people(count: u8) -> Vec<Core> {
+    let mut phones: Vec<(Core, Raw)> = (1..=count).map(device).collect();
     let entries: Vec<Raw> = phones.iter().map(|(_, entry)| entry.clone()).collect();
     for (who, (core, _)) in (1..).zip(&mut phones) {
         for (other, entry) in (1..).zip(&entries).filter(|(other, _)| *other != who) {
             learn(core, other, entry);
         }
     }
-    let mut phones: Vec<Core> = phones.into_iter().map(|(core, _)| core).collect();
-    let package = |core: &mut Core| DevicePackage {
+    phones.into_iter().map(|(core, _)| core).collect()
+}
+fn package_of(core: &mut Core) -> DevicePackage {
+    DevicePackage {
         account: Uid(core.name().account),
         device: Uid(core.name().device),
         package: Raw(core.packages(1, false, now()).unwrap().remove(0).0),
-    };
+    }
+}
+fn brings_in(is_good: bool) {
+    let mut phones = people(4);
+    let package = package_of;
     let role = |who: u8, role| RoleOf {
         account: Uid(id_of([who; 16])),
         role,
@@ -768,5 +775,59 @@ fn brings_in(is_good: bool) {
     for phone in &phones[..3] {
         let status = phone.chat_status(&CHAT.0, None, now()).unwrap();
         assert_eq!(status.brief.state == ChatState::Broken, !is_good);
+    }
+}
+
+/// The same with the start of a chat, by a program that does not look.
+#[test]
+fn a_start_with_a_leaf_nobody_can_seal_for_is_refused() {
+    for is_good in [true, false] {
+        let mut phones = people(3);
+        let (ben, mut cat) = (package_of(&mut phones[1]), package_of(&mut phones[2]));
+        if !is_good {
+            let none = vec![0xff; key_of(&cat.package.0).len()];
+            cat.package = with_key(&phones[2], &cat.package.0, &none);
+        }
+        let role = |who: u8, role| RoleOf {
+            account: Uid(id_of([who; 16])),
+            role,
+            since: None,
+        };
+        let start = StartInput {
+            chat: CHAT,
+            kind: Kind::Group,
+            period: 1,
+            roster: vec![
+                role(1, Role::Owner),
+                role(2, Role::Member),
+                role(3, Role::Member),
+            ],
+            packages: vec![ben, cat],
+            previous_place: None,
+            is_accepted: false,
+            invites: (1..=3).map(|who| Uid(id_of([who; 16]))).collect(),
+            roles_given: Vec::new(),
+            now: now(),
+        };
+        let made = crate::names::careless::runs(|| phones[0].chat_start(start));
+        let invitation = made.unwrap().0.invitation.unwrap();
+        let join = JoinInput {
+            welcome: invitation.welcome.clone(),
+            secrets: invitation.devices[0].secrets.clone(),
+            tree: invitation.tree.iter().map(|p| p.bytes.clone()).collect(),
+            roster: invitation.roster.clone(),
+            place: 1,
+            expected: Expected {
+                chat: CHAT,
+                kind: Kind::Group,
+                period: 1,
+                people: None,
+            },
+            now: now(),
+        };
+        let at = usize::from(invitation.devices[0].device != Uid(phones[1].name().device)) + 1;
+        let joined = phones[at].chat_join(join);
+        assert_eq!(joined.err(), (!is_good).then_some(Error::ChangeRefused));
+        assert_eq!(phones[at].chat(&CHAT.0).is_ok(), is_good);
     }
 }

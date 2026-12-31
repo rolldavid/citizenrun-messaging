@@ -148,7 +148,7 @@ export const PROTECTED_FORMATS = {
   rosterChange: { number: 19, version: 1 },
   logState: { number: 20, version: 1 },
   listHead: { number: 21, version: 1 },
-  copyKey: { number: 22, version: 1 },
+  copyKey: { number: 22, version: 2 },
 } as const;
 
 // ---------------------------------------------------------------------------------------------------
@@ -254,8 +254,13 @@ export type RecoveryState =
    * may be taken away without the person: `remove`, then `create`.
    */
   | 'unfinished'
+  /** The front that the server has would open. One that it did not take counts for nothing. */
   | 'ready'
-  /** Nothing was written for `renewAfterSeconds`. */
+  /**
+   * That front is older than `renewAfterSeconds`, or nobody can read it, or there is none yet (`copy.front` is
+   * 0 or null). Look at the one the server has (`seen`), and write one when it still says so. No passkey is
+   * needed for it.
+   */
   | 'stale'
   /** This device has no key of the copy, or an old one: `open` with the one the server has for it. */
   | 'unavailable_here';
@@ -339,6 +344,11 @@ export const PROTECTED_ERRORS = [
    * the key has had its last version, `copyVersions`. `begin` starts a new copy then.
    */
   'archive_full',
+  /**
+   * No front before `found` was called for each number of `inDoubt`: this device made these pieces and does not
+   * know whether the server took them.
+   */
+  'piece_in_doubt',
   /**
    * This device cannot open the key of the copy, or has none of now. Taking a device off works all the same.
    */
@@ -1243,9 +1253,18 @@ export type RecoveryView = {
    * The copy as this device knows it. `isKeyOld`: before this device writes it has to `turn` the key, for
    * somebody went from the list since, a device made it that came onto the list after this one, it lacks an
    * older version that this device has, or it never counted.
-   * `front`: the revision of the newest front this device read or knows to be taken, null before that.
+   * `front`: the revision of the newest front this device read or knows to be taken. Null: it has to look
+   * (`seen`) before it writes one.
+   * `inDoubt`: the numbers of the pieces this device made and does not know whether the server has them. The
+   * front it saw does not name them, or it was started anew since. They stay until `found`, and no front is
+   * written before that.
    */
-  copy: { version: number; isKeyOld: boolean; front: number | null } | null;
+  copy: {
+    version: number;
+    isKeyOld: boolean;
+    front: number | null;
+    inDoubt: readonly number[];
+  } | null;
 };
 
 /** What the server gives to whoever touches a passkey: the list and the copy that belong together. */
@@ -1604,6 +1623,9 @@ export interface ProtectedCore {
      * `opens` false: it opens nothing here, or contradicts what this device knows. That is no refusal, for it is
      * stored: `state` says `isKeyOld` from here on, also after a new start, and nothing is written before the
      * next key. When `opens` is false, or `isKeyOld` stands in `state` after it, `turn` comes next.
+     *
+     * After it the client looks at the front (`seen`). When nobody here could read the last one, `front` is
+     * `archive_older` until then, for with this key it may open and name pieces that nothing here knows of.
      */
     open(sealed: Uint8Array, now: UnixSeconds): Promise<Moved & { opens: boolean }>;
     /**
@@ -1622,6 +1644,8 @@ export interface ProtectedCore {
     /**
      * The front as the server has it, null when there is none yet. An active device reads it before it
      * writes its first one, and whenever another device was faster.
+     *
+     * Pieces this device made that this front does not name are in doubt from here on (`inDoubt` in `state`).
      */
     seen(
       front: Uint8Array | null,
@@ -1638,15 +1662,23 @@ export interface ProtectedCore {
     ): Promise<Moved & { revision: number; lines: readonly ArchiveLine[] }>;
     /**
      * A new piece, or a known one written again: `revision` is one more than the one before, 1 for the first.
-     * The next `front` names it, so it has to be with the server before that front, or go with it.
+     * It goes to the server in one request with the `front` that names it, and never without one. Without an
+     * answer, or after a refusal: `seen`, and `found` with what the server has.
      */
     piece(
       input: { number: number; revision: number; lines: readonly ArchiveLine[] },
       now: UnixSeconds,
     ): Promise<ArchivePiece>;
     /**
+     * What the server has now under the number of a piece that this device made, null when it has none. The
+     * next front names it, or leaves it out. Bytes that nobody can read are an answer as well. Without effect
+     * for a number of which nothing is open.
+     */
+    found(number: number, bytes: Uint8Array | null): Promise<Moved>;
+    /**
      * The front with the client's own data, about 25 KB with 256 pieces. Asked again before `taken`, it has
-     * the same revision. `archive_older` before the one that is there was `seen`.
+     * the same revision. `archive_older` before the one that is there was `seen`,
+     * `piece_in_doubt` while `inDoubt` names a number.
      */
     front(data: string, now: UnixSeconds): Promise<ArchivePiece>;
     /** The server has taken the front of this revision, and with it every piece it names. */

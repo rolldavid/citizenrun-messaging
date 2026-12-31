@@ -979,9 +979,9 @@ fn a_false_list_costs_no_recovery_key() {
     assert_eq!(state(&old), RecoveryState::Unfinished);
     let opens = check(&mut old, 1, &setup);
     assert_eq!(opens, Ok(true));
-    // Whole.
+    // Whole, but for the front.
     away_and_back(&mut old, &mut store, &list);
-    assert_eq!(state(&old), RecoveryState::Ready);
+    assert_eq!(state(&old), RecoveryState::Stale);
     let piece = old.recovery_piece(1, 1, "[]", now()).unwrap().bytes.0;
     assert_eq!(check(&mut old, 1, &setup), Ok(true));
 
@@ -1002,7 +1002,7 @@ fn a_false_list_costs_no_recovery_key() {
     assert_eq!(back.recovery_read(1, &piece).unwrap().1, "[]");
     back.list_accepted(&entry, now()).unwrap();
     assert_eq!(back.state(), DeviceState::Active);
-    assert_eq!(state(&back), RecoveryState::Ready);
+    assert_eq!(state(&back), RecoveryState::Stale);
 
     // Taken off the true list while the false one is shown: that counts.
     told(&mut old, &list).unwrap();
@@ -1038,10 +1038,10 @@ fn a_recovery_key_that_has_brought_a_device_back_is_whole() {
     told(&mut old, &list[..3]).unwrap();
     assert_eq!(state(&old), RecoveryState::Unfinished);
     told(&mut old, &list).unwrap();
-    assert_eq!(state(&old), RecoveryState::Ready);
+    assert_eq!(state(&old), RecoveryState::Stale);
     let mut store = BTreeMap::new();
     again(&mut old, &mut store);
-    assert_eq!(state(&old), RecoveryState::Ready);
+    assert_eq!(state(&old), RecoveryState::Stale);
 }
 
 #[test]

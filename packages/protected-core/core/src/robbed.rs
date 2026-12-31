@@ -3,10 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::{json, Value};
+
 use super::*;
 use crate::copy::{check, Index, Outside, Sealing};
 use crate::core::Record;
-use crate::limits::{COPY_PUBLIC, COPY_VERSIONS, DAY, RECOVERY_KEYS};
+use crate::limits::{
+    ARCHIVE_STALE, COPY_PUBLIC, COPY_VERSIONS, DAY, DEVICES_PER_ACCOUNT, RECOVERY_KEYS,
+};
 use crate::lists::Head;
 
 #[path = "../tests/world/mod.rs"]
@@ -349,6 +353,36 @@ fn a_piece_says_which_seed_was_right_when_no_key_does() {
     let (given, fronts) = ([newest(&world, by)], [front(&world)]);
     let Comes { at, .. } = comes_with(&mut world, by, &given, &fronts);
     assert_eq!(world.read(at, 2).unwrap(), text("written with the second"));
+}
+
+/// A phone wrote a piece again, with the front that names it, and is lost. The laptop takes it off. The new key
+/// names the last front the laptop knows, so it looks right before: else the server puts the front of before
+/// back, whose piece it has no more, and the one there is of a device that has gone.
+#[test]
+fn what_a_lost_phone_wrote_again_stays_when_the_laptop_looked_before_it_took_it_off() {
+    let (mut world, by, phone) = robbed();
+    world.seen(0).unwrap();
+    settle_among(&mut world, &[0, phone]);
+    let before = front(&world);
+    let old = world.read(phone, 1).unwrap();
+    let new = old.replace("all of it", "all of it, and more");
+    world.piece(phone, 1, &new);
+    world.front(phone, "of the phone");
+    let last = Named {
+        revision: world.pieces[&FRONT].revision,
+        hash: Hex(c().hash(&front(&world)).unwrap()),
+    };
+    world.seen(0).unwrap();
+    world.removes(0, phone);
+    world.open(0).unwrap();
+    assert_eq!(key_of(&world, 0).front, Some(last));
+    assert_ne!(front(&world), before);
+    world.seen(0).unwrap();
+    assert_eq!(world.read(0, 1).unwrap(), new);
+    world.front(0, "goes on");
+    let (back, seen) = world.comes(by, 9);
+    assert!(seen.is_some_and(|seen| !seen.is_behind && !seen.is_damaged));
+    assert_eq!(world.read(back, 1).unwrap(), new);
 }
 
 /// The right seeds, and the name of a front that nobody can reach.
@@ -787,6 +821,8 @@ fn a_seed_that_the_thief_keeps_hides_nothing() {
     world.take_keys(Some(keys));
     world.open(0).unwrap();
     assert_eq!(world.read(0, 1).unwrap(), text("all of it"));
+    let core = &mut world.devices[0];
+    core.recovery_seen(Some(&false_front)).unwrap();
     world.front(0, "after");
     let (_, seen) = world.comes(by, 9);
     let seen = seen.unwrap();
@@ -1236,6 +1272,440 @@ fn a_first_device_that_was_told_wrong_is_contradicted_once() {
     }
 }
 
+/// The first device is the stolen one, and repeats a false word about a version that another one made. That
+/// one says so once, while a third is away. When the thief has gone the third hears it all the same.
+#[test]
+fn whoever_was_away_hears_the_right_word_once_the_thief_has_gone() {
+    for (is_away_first, is_by_away) in [(true, true), (false, true), (true, false), (false, false)]
+    {
+        let (mut world, by, one) = robbed();
+        let (two, _) = world.comes(by, 9);
+        let (stays, away) = if is_away_first {
+            (two, one)
+        } else {
+            (one, two)
+        };
+        settle_among(&mut world, &[stays, away]);
+        world.turn(stays);
+        world.open(stays).unwrap();
+        let (of, key_then) = (world.version, world.keys[&by].clone());
+        world.seen(stays).unwrap();
+        world.piece(stays, 2, &text("while one was away"));
+        let false_one = CopyKey::new(&c(), 1).unwrap();
+        let lies = |world: &mut World| {
+            let _ = world.open(0);
+            let at = world.list().number();
+            let next = key_of(world, 0).turned(&c(), world.version, at, None);
+            let odd = with_seed(&next.unwrap(), of, &false_one);
+            hands_in(world, 0, &odd, None);
+        };
+        lies(&mut world);
+        assert!(world.open(stays).is_err());
+        world.turn(stays);
+        world.open(stays).unwrap();
+        // The same word again. It was said, and this device lets it be.
+        lies(&mut world);
+        world.open(stays).unwrap();
+        settle_among(&mut world, &[away]);
+
+        let at = if is_by_away { away } else { stays };
+        let (thief, touch) = (world.id(0).0, world.touch(at, by, 9));
+        let made = world.devices[at].list_remove(thief, Some(&touch), NOW);
+        let made = made.unwrap();
+        world.take(&made.signed.entry, made.copy);
+        let turns = settle_among(&mut world, &[stays, away]);
+        assert!(turns <= 2, "{turns} turns");
+        // Whoever comes back is given every version there was, and reads it as well.
+        let mut new = device(ANN);
+        let held = hold(&mut new, 9);
+        let mut given = world.given(by);
+        given.copies.push((of, &key_then[..]));
+        new.recovery_restore(&held, given, None, NOW).unwrap();
+        let read = new.recovery_read(2, &world.pieces[&2].bytes.0).unwrap();
+        assert_eq!(read.1, text("while one was away"));
+
+        for at in [stays, away] {
+            let read = world.read(at, 2).unwrap();
+            assert_eq!(read, text("while one was away"));
+        }
+        // What was read shows which seed is right. Whoever learned it says so, and of a later device the
+        // earlier one makes that key anew.
+        let turns = settle_among(&mut world, &[stays, away]);
+        assert!(turns <= 2, "{turns} turns after reading");
+        let right = seed_of(&key_of(&world, stays), of);
+        assert_eq!(seed_of(&key_of(&world, away), of), right);
+        for at in [stays, away] {
+            assert_eq!(state(&world.devices[at], NOW), RecoveryState::Ready);
+        }
+    }
+}
+
+/// The key as others get it from this device.
+fn passes(world: &World, at: usize, key: &CopyKey) -> CopyKey {
+    let (core, list, own) = (
+        &world.devices[at],
+        world.list(),
+        c().new_hpke_keys().unwrap(),
+    );
+    let to = list.devices[0].device;
+    let by = (&core.name().device, &keys_of(core));
+    let sealed = key.seal(&c(), &list, (&to, &own.public), by).unwrap();
+    CopyKey::open(&c(), &list, &to, &own.private, &sealed).unwrap()
+}
+fn opened_with(world: &World, key: &CopyKey, number: u32) -> Result<Vec<u8>> {
+    let bytes = &world.pieces[&number].bytes.0;
+    key.open_piece(&c(), &world.list(), number, bytes)?.plain
+}
+fn changed(key: &CopyKey, what: &str, now: Value) -> CopyKey {
+    let mut value = serde_json::to_value(key).unwrap();
+    value[what] = now;
+    serde_json::from_value(value).unwrap()
+}
+/// Says another thing about this version.
+fn lies_about(key: &CopyKey, version: u32) -> CopyKey {
+    with_seed(key, version, &CopyKey::new(&c(), 1).unwrap())
+}
+/// Whether the newest seed of `of` is one of those in doubt.
+fn has_beside(key: &CopyKey, version: u32, of: &CopyKey) -> bool {
+    let value = serde_json::to_value(key).unwrap();
+    let of = serde_json::to_value(of).unwrap();
+    let seed = &of["seeds"].as_array().unwrap().last().unwrap()[1];
+    let mut beside = value["beside"].as_array().into_iter().flatten();
+    beside.any(|one| one[0] == version && one[1] == *seed)
+}
+
+/// The thief writes a piece under its own seed as well, and whoever was away reads it. As the thief came first
+/// that seed stays the first one there for good. Somebody new reads everything all the same.
+#[test]
+fn whoever_believes_a_piece_of_the_thief_gives_the_right_seed_on_too() {
+    for (reads_it, is_by_away) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (mut world, by, away) = robbed();
+        let (stays, _) = world.comes(by, 9);
+        settle_among(&mut world, &[stays, away]);
+        world.turn(stays);
+        world.open(stays).unwrap();
+        let of = world.version;
+        world.seen(stays).unwrap();
+        world.piece(stays, 2, &text("while one was away"));
+        // Its own key for that version, which nobody else has.
+        let next = key_of(&world, stays);
+        let false_one = with_seed(&next, of, &CopyKey::new(&c(), 1).unwrap());
+        let bytes = writes(&world, 0, &false_one, (3, 1), text("a bait").as_bytes());
+        let bait = WrittenPiece {
+            bytes: Raw(bytes),
+            ..world.pieces[&2].clone()
+        };
+        world.pieces.insert(3, bait);
+        let lies = |world: &mut World| {
+            let _ = world.open(0);
+            let at = world.list().number();
+            let next = key_of(world, 0).turned(&c(), world.version, at, None);
+            hands_in(world, 0, &with_seed(&next.unwrap(), of, &false_one), None);
+        };
+        lies(&mut world);
+        assert!(world.open(stays).is_err());
+        world.turn(stays);
+        world.open(stays).unwrap();
+        lies(&mut world);
+        world.open(stays).unwrap();
+        settle_among(&mut world, &[away]);
+        if reads_it {
+            assert_eq!(world.read(away, 3).unwrap(), text("a bait"));
+            settle_among(&mut world, &[stays, away]);
+        }
+
+        let at = if is_by_away { away } else { stays };
+        let (thief, touch) = (world.id(0).0, world.touch(at, by, 9));
+        let made = world.devices[at].list_remove(thief, Some(&touch), NOW);
+        let made = made.unwrap();
+        world.take(&made.signed.entry, made.copy);
+        settle_among(&mut world, &[stays, away]);
+        for _ in 0..2 {
+            for at in [stays, away] {
+                // Somebody new has it from this one, and the next one from that.
+                let new = passes(&world, at, &key_of(&world, at));
+                let next = passes(&world, at, &new);
+                for key in [new, next] {
+                    let read = opened_with(&world, &key, 2).unwrap();
+                    assert_eq!(read, text("while one was away").as_bytes());
+                }
+                let read = world.read(at, 2).unwrap();
+                assert_eq!(read, text("while one was away"));
+            }
+            settle_among(&mut world, &[stays, away]);
+        }
+    }
+}
+
+/// Every key of a thief says something else about each version that is in doubt. The right word finds room.
+#[test]
+fn no_number_of_false_words_leaves_no_room_for_the_right_one() {
+    let world = World::new();
+    let first = CopyKey::new(&c(), 1).unwrap();
+    let in_doubt = |key: &CopyKey| changed(key, "sure", json!([]));
+    let mut known = in_doubt(&lies_about(&first.turned(&c(), 1, 1, None).unwrap(), 1));
+    for from in 2..40 {
+        let mut lie = known.turned(&c(), from, 1, None).unwrap();
+        for of in 1..from {
+            lie = lies_about(&lie, of);
+        }
+        let heard = passes(&world, 0, &lie).joined(&known, 9, false);
+        known = in_doubt(&heard.unwrap().0);
+        let right = known.turned(&c(), from + 1, 1, None).unwrap();
+        let right = changed(&with_seed(&right, 1, &first), "beside", json!([]));
+        let heard = passes(&world, 0, &right).joined(&known, 9, false);
+        let heard = heard.unwrap().0;
+        assert!(has_beside(&heard, 1, &first), "after {from} versions");
+    }
+}
+
+/// Each device was told something else, and each says its own word after the right one was said. What goes
+/// along with a key is heard again by that, so all of them together do not push the right one out.
+#[test]
+fn devices_told_wrong_do_not_push_the_right_word_out() {
+    let world = World::new();
+    let first = CopyKey::new(&c(), 1).unwrap();
+    let begun = first.turned(&c(), 1, 1, None).unwrap();
+    // All that a list has room for beside the one that knows better. Each heard other lies before.
+    let told_wrong = |_| {
+        let mut key = lies_about(&changed(&begun, "sure", json!([2])), 1);
+        for from in 2..8 {
+            let lie = lies_about(&key.turned(&c(), from, 1, None).unwrap(), 1);
+            let lie = passes(&world, 0, &changed(&lie, "beside", json!([])));
+            key = lie.joined(&key, 9, false).unwrap().0;
+        }
+        key
+    };
+    let mut all: Vec<CopyKey> = (1..DEVICES_PER_ACCOUNT).map(told_wrong).collect();
+    let mut says = with_seed(&changed(&all[0], "beside", json!([])), 1, &first);
+    for (version, at) in (8..).zip(0..=all.len()) {
+        let next = says.turned(&c(), version, 1, None).unwrap();
+        let next = passes(&world, 0, &next);
+        for one in &mut all {
+            *one = next.joined(one, 9, false).unwrap().0;
+            assert!(has_beside(one, 1, &first), "after {at} others");
+        }
+        if let Some(one) = all.get(at) {
+            says = one.clone();
+        }
+    }
+}
+
+// --------------------------------------------------------------- a front under a version that is missing
+
+/// The next key of this device, with everything but one version.
+fn leaves_out(world: &World, at: usize, version: u32) -> CopyKey {
+    let number = world.list().number();
+    let next = key_of(world, at).turned(&c(), world.version, number, None);
+    let mut key = serde_json::to_value(next.unwrap()).unwrap();
+    let seeds = key["seeds"].as_array_mut().unwrap();
+    seeds.retain(|one| one[0] != version);
+    serde_json::from_value(key).unwrap()
+}
+/// As a client goes on: it opens the key, turns it when that is due, and looks at the front.
+fn goes_on(world: &mut World, at: usize) -> Option<FrontView> {
+    if world.open(at).is_err() || is_due(&world.devices[at]) {
+        return world.turn(at);
+    }
+    world.seen(at).unwrap()
+}
+fn numbers(front: &FrontView) -> Vec<u32> {
+    front.pieces.iter().map(|piece| piece.number).collect()
+}
+
+/// The thief makes a version, writes the front under it, and leaves it out of the next key. Nobody else has it.
+/// The one honest device says so to the person and writes on.
+#[test]
+fn a_front_under_a_version_that_was_left_out_stops_nobody() {
+    for is_thief_first in [true, false] {
+        let (mut world, by, other) = robbed();
+        let (thief, honest) = if is_thief_first {
+            (0, other)
+        } else {
+            (other, 0)
+        };
+        settle_among(&mut world, &[honest, thief]);
+        world.seen(honest).unwrap();
+        world.piece(honest, 2, &text("before"));
+        world.front(honest, "of the honest one");
+        world.open(thief).unwrap();
+        world.seen(thief).unwrap();
+        let mut given = vec![newest(&world, by)];
+        world.turn(thief);
+        given.push(newest(&world, by));
+        let of = world.version;
+        world.front(thief, "of the thief");
+        let next = leaves_out(&world, thief, of);
+        hands_in(&mut world, thief, &next, None);
+        given.push(newest(&world, by));
+
+        let seen = goes_on(&mut world, honest).unwrap();
+        assert!(seen.is_damaged && numbers(&seen) == [2, 1]);
+        // Nobody could open what the server has now.
+        assert_eq!(state(&world.devices[honest], NOW), RecoveryState::Stale);
+        // After a key it looks once more, for that one might open what it could not read.
+        world.open(honest).unwrap();
+        let early = world.devices[honest].recovery_front("new", NOW).err();
+        assert_eq!(early, Some(Error::ArchiveOlder));
+        world.seen(honest).unwrap();
+        if newest(&world, by) != given[2] {
+            given.push(newest(&world, by));
+        }
+        world.piece(honest, 3, &text("since then"));
+        world.front(honest, "new");
+        assert_eq!(state(&world.devices[honest], NOW), RecoveryState::Ready);
+        given.reverse();
+        let fronts = [front(&world)];
+        let Comes { at, front, .. } = comes_with(&mut world, by, &given, &fronts);
+        assert!(!front.is_damaged && !front.is_behind);
+        assert_eq!((&front.data[..], numbers(&front)), ("new", vec![3, 2, 1]));
+        assert_eq!(world.read(at, 3).unwrap(), text("since then"));
+    }
+}
+
+/// The version left out was made by an honest device, which wrote under it and is away then. Another one goes on
+/// without it meanwhile, and in the end nothing of either is missing.
+#[test]
+fn whoever_has_the_version_that_was_left_out_brings_its_pieces_back() {
+    let (mut world, by, a) = robbed();
+    let (b, _) = world.comes(by, 9);
+    settle_among(&mut world, &[0, a, b]);
+    let mut given = vec![newest(&world, by)];
+    world.turn(a);
+    given.push(newest(&world, by));
+    let of = world.version;
+    world.piece(a, 3, &text("of a, while b was away"));
+    world.front(a, "of a");
+    let mut fronts = vec![front(&world)];
+    world.open(0).unwrap();
+    let next = leaves_out(&world, 0, of);
+    hands_in(&mut world, 0, &next, None);
+    given.push(newest(&world, by));
+
+    assert!(goes_on(&mut world, b).unwrap().is_damaged);
+    if world.version > given[2].0 {
+        given.push(newest(&world, by));
+    }
+    // A piece is not given up: whoever has the version may still bring it.
+    assert_eq!(world.read(b, 3), Err(Error::CopyKeyUnavailable));
+    world.piece(b, 4, &text("of b"));
+    world.front(b, "of b");
+    fronts.push(front(&world));
+    // Whoever comes back now is given all of it, the newest first.
+    given.reverse();
+    fronts.reverse();
+    let mut new = device(ANN);
+    let held = hold(&mut new, 9);
+    let all = Given {
+        copies: given.iter().map(|(of, key)| (*of, &key[..])).collect(),
+        fronts: fronts.iter().map(Vec::as_slice).collect(),
+        ..world.given(by)
+    };
+    let back = new.recovery_restore(&held, all, None, NOW).unwrap();
+    let back = back.front.unwrap();
+    assert_eq!((&back.data[..], numbers(&back)), ("of b", vec![4, 3, 1]));
+
+    settle_among(&mut world, &[a, b]);
+    for at in [a, b, a] {
+        world.seen(at).unwrap();
+        world.front(at, "goes on");
+    }
+    for at in [a, b] {
+        let seen = world.seen(at).unwrap().unwrap();
+        assert!(!seen.is_damaged && numbers(&seen) == [4, 3, 1]);
+        assert_eq!(world.read(at, 3).unwrap(), text("of a, while b was away"));
+        assert_eq!(world.read(at, 4).unwrap(), text("of b"));
+        assert_eq!(state(&world.devices[at], NOW), RecoveryState::Ready);
+    }
+}
+
+/// The same without a thief: the server gives one device rubbish in place of its key, once.
+#[test]
+fn rubbish_in_place_of_one_key_stops_no_other_device() {
+    let (mut world, by, a) = robbed();
+    let (b, _) = world.comes(by, 9);
+    settle_among(&mut world, &[0, a, b]);
+    world.turn(a);
+    world.seen(a).unwrap();
+    world.piece(a, 3, &text("of a, while b was away"));
+    world.front(a, "of a");
+    *world
+        .keys
+        .get_mut(&world.id(0))
+        .unwrap()
+        .last_mut()
+        .unwrap() ^= 1;
+    assert!(world.open(0).is_err());
+    assert!(world.turn(0).unwrap().is_damaged);
+    let seen = goes_on(&mut world, b).unwrap();
+    assert!(seen.is_damaged && numbers(&seen) == [1]);
+    world.piece(b, 4, &text("of b"));
+    world.front(b, "of b");
+    settle_among(&mut world, &[0, a, b]);
+    for at in [a, b, 0, a] {
+        world.seen(at).unwrap();
+        world.front(at, "goes on");
+    }
+    for at in [0, a, b] {
+        let seen = world.seen(at).unwrap().unwrap();
+        assert!(!seen.is_damaged && numbers(&seen) == [4, 3, 1]);
+        assert_eq!(world.read(at, 3).unwrap(), text("of a, while b was away"));
+    }
+}
+
+/// "Ready" means that what the server has now would open. A front that it never took is none of that.
+#[test]
+fn a_front_the_server_did_not_take_makes_nothing_ready() {
+    let (mut world, by, thief) = robbed();
+    let day = |of: u64| NOW + of * DAY;
+    world.seen(0).unwrap();
+    for of in 1..=20 {
+        let front = world.devices[0].recovery_front("refused", day(of)).unwrap();
+        world.again(0);
+        let is_old = day(of) - NOW > ARCHIVE_STALE;
+        let says = state(&world.devices[0], day(of));
+        assert_eq!(says == RecoveryState::Stale, is_old, "day {of}");
+        if of == 20 {
+            // The time counts at which it was written, also when the server says so days later.
+            world.devices[0].recovery_taken(front.revision).unwrap();
+            world.pieces.insert(0, front);
+            world.again(0);
+        }
+    }
+    let says = |world: &World, of| state(&world.devices[0], day(of));
+    assert_eq!(says(&world, 34), RecoveryState::Ready);
+    assert_eq!(says(&world, 35), RecoveryState::Stale);
+
+    // A clock that was wrong, or a thief, puts the time of a front years ahead.
+    world.open(thief).unwrap();
+    world.seen(thief).unwrap();
+    let ahead = world.devices[thief].recovery_front("ahead", day(4_000));
+    world.pieces.insert(0, ahead.unwrap());
+    assert!(!world.seen(0).unwrap().unwrap().is_damaged);
+    assert_eq!(says(&world, 21), RecoveryState::Stale);
+    world.front(0, "good");
+    assert_eq!(says(&world, 0), RecoveryState::Ready);
+    // Whoever comes back goes by the front there is, and one that nobody can read makes nothing ready.
+    let (back, _) = world.comes(by, 9);
+    assert_eq!(state(&world.devices[back], NOW), RecoveryState::Ready);
+    assert_eq!(state(&world.devices[back], day(15)), RecoveryState::Stale);
+    world.open(0).unwrap();
+    let revision = world.pieces[&0].revision + 1;
+    let key = key_of(&world, 0);
+    let bytes = writes(&world, thief, &key, (FRONT, revision), b"\xff");
+    let bad = WrittenPiece {
+        revision,
+        bytes: Raw(bytes),
+        ..world.pieces[&0].clone()
+    };
+    world.pieces.insert(0, bad);
+    assert!(world.seen(0).unwrap().unwrap().is_damaged);
+    assert_eq!(says(&world, 0), RecoveryState::Stale);
+    let (back, front) = world.comes(by, 9);
+    assert!(front.unwrap().is_damaged);
+    assert_eq!(state(&world.devices[back], NOW), RecoveryState::Stale);
+}
+
 // ------------------------------------------------------------------------------ a key that does not open
 
 /// The server took the entry without its keys, and its own key of that number contradicts what the phone knows.
@@ -1635,6 +2105,17 @@ fn a_server_does_not_pass_a_missing_front_off_as_one_whose_writer_left() {
         let doubts = (seen.is_behind, seen.is_unconfirmed);
         assert_eq!(doubts, (is_behind, !is_behind));
     }
+
+    // After it left somebody came back, whose entry brings a key as well.
+    let (mut world, by, other) = robbed();
+    world.seen(other).unwrap();
+    world.front(other, "older");
+    let (one, older) = (newest(&world, by), front(&world));
+    world.front(other, "its last");
+    world.removes(other, other);
+    world.comes(by, 9);
+    let seen = told(&world, by, &[&one], &older).unwrap();
+    assert_eq!(seen, ("older".into(), true, false));
 
     // A device that knew the newer one is not taken in by it.
     let (mut world, _, other) = robbed();

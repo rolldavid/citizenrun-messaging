@@ -56,6 +56,7 @@ errors! {
     ArchiveDamaged = "archive_damaged",
     ArchiveOlder = "archive_older",
     ArchiveFull = "archive_full",
+    PieceInDoubt = "piece_in_doubt",
     CopyKeyUnavailable = "copy_key_unavailable",
     PasskeyUnsupported = "passkey_unsupported",
     PasskeyCancelled = "passkey_cancelled",

@@ -456,6 +456,10 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
         "recovery.piece",
         json!({ "lines": lines, "number": 1, "revision": 1, "now": now() }),
     );
+    ben.ask(
+        "recovery.found",
+        json!({ "number": 1, "bytes": piece["bytes"] }),
+    );
     let front = ben.ask("recovery.front", json!({ "data": "all", "now": now() }));
     ben.ask("recovery.taken", json!({ "revision": 1 }));
     ben.ask("recovery.seen", json!({ "front": front["bytes"] }));
