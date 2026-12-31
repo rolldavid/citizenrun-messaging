@@ -9,6 +9,7 @@ pub mod binding;
 mod books;
 pub mod call;
 pub mod chats;
+pub mod copy;
 pub mod core;
 pub mod crypto;
 pub mod error;

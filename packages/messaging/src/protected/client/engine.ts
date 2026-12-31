@@ -2723,7 +2723,7 @@ class OlderLists extends Error {
   }
 }
 /** What the other devices of this person hear of a chat that is no request any more. */
-const acceptedNote = ({ chat, status, outside, readPlace }: ChatRow) =>
+const acceptedNote = ({ chat, status, outside, people, readPlace }: ChatRow) =>
   ({
     t: 'own_chat',
     chat: {
@@ -2731,6 +2731,8 @@ const acceptedNote = ({ chat, status, outside, readPlace }: ChatRow) =>
       kind: 'dm',
       period: status?.period ?? outside?.period ?? 0,
       isRequest: false,
+      waitsForYes: false,
+      people,
       readPlace: Math.max(readPlace, 0),
       clearedAt: null,
       mutedUntil: null,

@@ -6,7 +6,9 @@ import type { Db, Tx } from '../store/database.ts';
 import { timestamptz as at, toDate } from '../store/params.ts';
 import type { PgInstant } from '../store/params.ts';
 import { bytesOfHex, bytesParam, hexOf } from './bytes.ts';
-import type { CheckedList } from './host.ts';
+import type { CheckedList, SignatureChecks } from './host.ts';
+import { holdIdentity, sealedNow } from './identities.ts';
+import type { SealedCheck } from './identities.ts';
 
 // The sealed copy of a person's chats. It has a key of its own, sealed once for each device and each
 // passkey on the list, and another one as soon as somebody goes from there. Its pieces are sealed on a
@@ -54,7 +56,7 @@ export type CopyIn = { version: number; from: number; keys: readonly CopyKey[] }
 export type CopyRefusal =
   /** Another device was faster. */
   | 'copy_moved'
-  /** Not a key for everybody on the list, or one too many. */
+  /** Not a key for everybody on the list, one too many, or one that is not what it is said to be. */
   | 'copy_invalid'
   | 'copy_full';
 
@@ -66,10 +68,12 @@ type Current = {
   /** Somebody left who knows its key, and nobody has made another one yet. */
   isDue: boolean;
 };
+type KeysDo = 'begin' | 'turn' | 'add';
 export type CopyStep = {
   current: Current | null;
   isAside: boolean;
-  keys: { do: 'begin' | 'turn' | 'add'; version: number; keys: readonly CopyKey[] } | null;
+  /** `id`: of the copy they are for, which whoever begins one has chosen. */
+  keys: { do: KeysDo; id: Uuid; version: number; keys: readonly CopyKey[] } | null;
 };
 
 /** Who goes from the list with an entry: the device itself, or the one whose place is taken. */
@@ -81,8 +85,8 @@ export function goesWith({ action, device, by, gone }: CheckedList['newest']): U
 }
 
 /** Whoever takes themselves off may not make the key of those who stay: they would know it. */
-const leavesAlone = ({ action, device, by }: CheckedList['newest']): boolean =>
-  (action === 'remove' || action === 'recovery_remove') && device === by;
+const leavesAlone = (newest: CheckedList['newest']): boolean =>
+  newest.action !== 'replace' && goesWith(newest) === newest.by;
 
 const hasPasskey = ({ devices }: CheckedList): boolean =>
   devices.some(({ deviceClass }) => deviceClass === 'recovery');
@@ -136,21 +140,132 @@ async function countAside(tx: Tx, accountId: Uuid, now: Date): Promise<number> {
 }
 
 /**
+ * Whether these keys are what is said of them: a device of the list signed each one, for this version of
+ * this very copy, and after a front that is there. What is in them only the devices can tell.
+ */
+async function judgeKeys(
+  tx: Tx,
+  input: {
+    /** Null for the first key of a new copy. */
+    current: Current | null;
+    version: number;
+    keys: readonly CopyKey[];
+    check: SealedCheck;
+    /** Who has to have signed them, when that is known. */
+    by?: Uuid;
+  },
+): Promise<{ ok: true; id: Uuid } | { ok: false; code: CopyRefusal | 'list_changed' }> {
+  const { current, version, keys, check, by } = input;
+  const all = await check.read(keys.map(({ sealed }) => sealed));
+  if (all.includes('list_changed')) {
+    return { ok: false, code: 'list_changed' };
+  }
+  const front = current === null ? null : await frontOf(tx, current.id);
+  let id = current?.id ?? null;
+  for (const [n, said] of all.entries()) {
+    if (typeof said === 'string' || said.is !== 'key') {
+      return { ok: false, code: 'copy_invalid' };
+    }
+    id ??= said.copy;
+    if (said.copy !== id) {
+      return { ok: false, code: current === null ? 'copy_invalid' : 'copy_moved' };
+    }
+    const isKnown =
+      said.front === null ||
+      (front !== null &&
+        (said.front.revision < front.revision ||
+          (said.front.revision === front.revision &&
+            said.front.hash === check.hashOf(front.data))));
+    const isSaid = said.version === version && said.to === keys[n]?.to;
+    if (!isSaid || !isKnown || (by !== undefined && said.by !== by)) {
+      return { ok: false, code: 'copy_invalid' };
+    }
+  }
+  if (id === null || (current === null && (await isTaken(tx, id)))) {
+    return { ok: false, code: 'copy_invalid' };
+  }
+  return { ok: true, id };
+}
+
+async function frontOf(
+  tx: Tx,
+  copyId: Uuid,
+): Promise<{ revision: number; data: Uint8Array } | null> {
+  // index: chat_copy_pieces_number
+  const [row] = await tx.execute<{ revision: number; data: Uint8Array }>(
+    sql`select revision, data from chat_copy_pieces
+        where copy_id = ${copyId}::uuid and state = 'stored' and number = 0`,
+    'objects',
+  );
+  return row ?? null;
+}
+
+/** Ids are random, so nobody meets one by chance. */
+async function isTaken(tx: Tx, id: Uuid): Promise<boolean> {
+  // index: chat_copies_pkey
+  const rows = await tx.execute<{ one: number }>(
+    sql`select 1 as one from chat_copies where id = ${id}::uuid`,
+    'objects',
+  );
+  return rows.length > 0;
+}
+
+type Judged = { ok: false; code: CopyRefusal | 'protected_paused' };
+
+/**
  * What an entry does to the copy, before anything of it is stored. `list` is the list with the entry;
  * `isReset`: it begins a new identity. An entry is never held up for want of a key: without one the copy is
  * due for it. While recovery is closed no copy begins, but one that is there follows the list all the same.
  */
 export async function judgeCopy(
   tx: Tx,
-  input: { list: CheckedList; copy: CopyIn; isReset: boolean; isOpen: boolean; now: Date },
-): Promise<{ ok: true; step: CopyStep } | { ok: false; code: CopyRefusal | 'protected_paused' }> {
-  const { list, copy, isReset, isOpen, now } = input;
-  const { account: accountId, newest } = list;
-  const current = await holdCopy(tx, accountId);
+  input: {
+    list: CheckedList;
+    copy: CopyIn;
+    isReset: boolean;
+    isOpen: boolean;
+    /** Against the list with the entry. */
+    check: SealedCheck;
+    now: Date;
+  },
+): Promise<{ ok: true; step: CopyStep } | Judged> {
+  const { list, copy, isReset, check } = input;
+  const current = await holdCopy(tx, list.account);
   const isAside = current !== null && (isReset || losesPasskeys(list));
   if (copy === null) {
     return { ok: true, step: { current, isAside, keys: null } };
   }
+  const does = await whatKeysDo(tx, { ...input, copy, current, isAside });
+  if (typeof does !== 'string') {
+    return does;
+  }
+  const { version, keys } = copy;
+  const before = does === 'begin' ? null : current;
+  const judged = await judgeKeys(tx, { current: before, version, keys, check });
+  if (!judged.ok) {
+    // They come with the entry, so they are sealed under the list as it makes it.
+    return { ok: false, code: judged.code === 'list_changed' ? 'copy_invalid' : judged.code };
+  }
+  return {
+    ok: true,
+    step: { current, isAside, keys: { do: does, id: judged.id, version, keys } },
+  };
+}
+
+async function whatKeysDo(
+  tx: Tx,
+  input: {
+    list: CheckedList;
+    copy: NonNullable<CopyIn>;
+    current: Current | null;
+    isAside: boolean;
+    isReset: boolean;
+    isOpen: boolean;
+    now: Date;
+  },
+): Promise<KeysDo | Judged> {
+  const { list, copy, current, isAside, isReset, isOpen, now } = input;
+  const { newest } = list;
   if (!isReset && leavesAlone(newest)) {
     return { ok: false, code: 'copy_invalid' };
   }
@@ -164,27 +279,19 @@ export async function judgeCopy(
     if (!isForAll(copy.keys, idsOf(list))) {
       return { ok: false, code: 'copy_invalid' };
     }
-    const count = await countAside(tx, accountId, now);
-    if (count + (isAside && current.bytes > 0 ? 1 : 0) >= COPIES_ASIDE_MAX) {
-      return { ok: false, code: 'copy_full' };
-    }
-    return { ok: true, step: { current, isAside, keys: { do: 'begin', ...copy } } };
+    const count = await countAside(tx, list.account, now);
+    const isFull = count + (current !== null && current.bytes > 0 ? 1 : 0) >= COPIES_ASIDE_MAX;
+    return isFull ? { ok: false, code: 'copy_full' } : 'begin';
   }
   if (copy.from !== current.version) {
     return { ok: false, code: 'copy_moved' };
   }
   // The next version is for everybody on the list, the same one for whoever comes.
-  const isTurned = copy.version === current.version + 1;
-  const [key, ...more] = copy.keys;
-  const isRight = isTurned
-    ? isForAll(copy.keys, idsOf(list))
-    : copy.version === current.version &&
-      key !== undefined &&
-      more.length === 0 &&
-      key.to === newest.device &&
-      isSound(key);
-  return isRight
-    ? { ok: true, step: { current, isAside, keys: { do: isTurned ? 'turn' : 'add', ...copy } } }
+  if (copy.version === current.version + 1) {
+    return isForAll(copy.keys, idsOf(list)) ? 'turn' : { ok: false, code: 'copy_invalid' };
+  }
+  return copy.version === current.version && isForAll(copy.keys, [newest.device])
+    ? 'add'
     : { ok: false, code: 'copy_invalid' };
 }
 
@@ -205,18 +312,14 @@ export async function carryOutCopy(
   if (keys === null) {
     return;
   }
-  if (keys.do === 'begin' || current === null) {
-    await insertCopy(tx, {
-      accountId: list.account,
-      identity: list.identity,
-      keys: keys.keys,
-      now,
-    });
+  if (keys.do === 'begin') {
+    const { account: accountId, identity } = list;
+    await insertCopy(tx, { id: keys.id, accountId, identity, keys: keys.keys, now });
     return;
   }
   await (keys.do === 'turn'
-    ? turnKey(tx, { copyId: current.id, ...keys, now })
-    : putKeys(tx, { copyId: current.id, ...keys }));
+    ? turnKey(tx, { copyId: keys.id, ...keys, now })
+    : putKeys(tx, { copyId: keys.id, ...keys }));
 }
 
 async function turnKey(
@@ -264,20 +367,15 @@ async function takeKeys(
 
 async function insertCopy(
   tx: Tx,
-  input: { accountId: Uuid; identity: Hash; keys: readonly CopyKey[]; now: Date },
+  input: { id: Uuid; accountId: Uuid; identity: Hash; keys: readonly CopyKey[]; now: Date },
 ): Promise<void> {
-  const { accountId, identity, keys, now } = input;
-  const [made] = await tx.execute<{ id: Uuid }>(
+  const { id, accountId, identity, keys, now } = input;
+  await tx.execute<never>(
     sql`insert into chat_copies (id, account_id, identity, version, created_at, updated_at)
-        values (gen_random_uuid(), ${accountId}::uuid, ${bytesParam(bytesOfHex(identity))}, 1,
-                ${at(now)}, ${at(now)})
-        returning id`,
-    'objects',
+        values (${id}::uuid, ${accountId}::uuid, ${bytesParam(bytesOfHex(identity))}, 1,
+                ${at(now)}, ${at(now)})`,
   );
-  if (made === undefined) {
-    throw new Error('A new copy has no id.');
-  }
-  await putKeys(tx, { copyId: made.id, version: 1, keys });
+  await putKeys(tx, { copyId: id, version: 1, keys });
 }
 
 async function putKeys(
@@ -345,10 +443,12 @@ export async function beginCopy(
     version: number;
     from: number;
     keys: readonly CopyKey[];
+    /** Against the list of now. */
+    check: SealedCheck;
     now: Date;
   },
-): Promise<{ ok: true } | { ok: false; code: CopyRefusal | 'device_not_active' }> {
-  const { accountId, deviceId, identity, version, from, keys, now } = input;
+): Promise<{ ok: true } | { ok: false; code: CopyRefusal | 'list_changed' | 'device_not_active' }> {
+  const { accountId, deviceId, identity, version, from, keys, check, now } = input;
   const current = await holdCopy(tx, accountId);
   const isNext = version === from + 1 && from === (current?.version ?? 0);
   if (!isNext) {
@@ -370,6 +470,10 @@ export async function beginCopy(
   if (!isForAll(keys, listed)) {
     return { ok: false, code: 'copy_invalid' };
   }
+  const judged = await judgeKeys(tx, { current, version, keys, check, by: deviceId });
+  if (!judged.ok) {
+    return judged;
+  }
   if (current !== null) {
     await turnKey(tx, { copyId: current.id, version, keys, now });
     return { ok: true };
@@ -377,12 +481,12 @@ export async function beginCopy(
   if ((await countAside(tx, accountId, now)) >= COPIES_ASIDE_MAX) {
     return { ok: false, code: 'copy_full' };
   }
-  await insertCopy(tx, { accountId, identity, keys, now });
+  await insertCopy(tx, { id: judged.id, accountId, identity, keys, now });
   return { ok: true };
 }
 
 /**
- * After a person took a passkey off their account, for which a sign-in is enough and no device signs. Its key
+ * After a passkey left the account in another way than with an entry of the list. Its key
  * is ended here like that of one that went from the list: it opens what is there now for some weeks, and
  * nothing that is written after that, for the copy is due for a new key.
  */
@@ -455,7 +559,17 @@ export type Written = { ok: true; added: number; replaced: number; bytes: number
 export type NotWritten = {
   ok: false;
   /** `copy_missing`: a new key has to come first. `device_not_active`: the device is on the list no more. */
-  code: 'copy_moved' | 'copy_missing' | 'copy_full' | 'device_not_active';
+  /**
+   * `copy_invalid`: it is not signed by this device, or says something else than the request does.
+   * `list_changed`: it was sealed before the list went on.
+   */
+  code:
+    | 'copy_moved'
+    | 'copy_missing'
+    | 'copy_full'
+    | 'copy_invalid'
+    | 'list_changed'
+    | 'device_not_active';
   state: CopyState | null;
 };
 export type PieceWithData = PieceIn & { data: Uint8Array };
@@ -501,6 +615,52 @@ async function holdFor(
   return current ?? movedTo(tx, null);
 }
 
+/** The checks and who writes. */
+type WrittenBy = { checks: SignatureChecks; accountId: Uuid; deviceId: Uuid; now: Date };
+type Writing = { current: Current; check: SealedCheck };
+
+/** As `holdFor`, with the identity held before it: what is written is checked against the list of now. */
+async function holdToWrite(tx: Tx, input: WrittenBy): Promise<Writing | NotWritten> {
+  const identity = await holdIdentity(tx, input.accountId);
+  const current = await holdFor(tx, input);
+  if ('ok' in current) {
+    return current;
+  }
+  if (identity === null) {
+    return { ok: false, code: 'device_not_active', state: null };
+  }
+  return { current, check: sealedNow(tx, { ...input, current: identity }) };
+}
+
+/** Whether this device sealed these pieces for the copy as they say, under the list of now. */
+async function judgePieces(
+  tx: Tx,
+  { current, check }: Writing,
+  { deviceId, pieces }: { deviceId: Uuid; pieces: readonly PieceWithData[] },
+): Promise<NotWritten | null> {
+  const all = await check.read(pieces.map(({ data }) => data));
+  for (const [n, said] of all.entries()) {
+    const piece = pieces[n];
+    if (typeof said === 'string') {
+      const code = said === 'invalid' ? 'copy_invalid' : said;
+      return { ok: false, code, state: null };
+    }
+    if (said.copy !== current.id) {
+      return movedTo(tx, current);
+    }
+    const isSaid =
+      said.is === 'piece' &&
+      said.by === deviceId &&
+      said.version === piece?.key &&
+      said.number === piece.number &&
+      said.revision === piece.revision;
+    if (!isSaid) {
+      return { ok: false, code: 'copy_invalid', state: null };
+    }
+  }
+  return null;
+}
+
 async function movedTo(tx: Tx, current: Current | null): Promise<NotWritten> {
   if (current === null) {
     return { ok: false, code: 'copy_moved', state: null };
@@ -538,14 +698,15 @@ const kindOf = ({ number }: PieceIn, { highest }: Current): 'added' | 'replaced'
  */
 export async function writeCopyPieces(
   tx: Tx,
-  input: { accountId: Uuid; deviceId: Uuid; pieces: readonly PieceWithData[]; now: Date },
+  input: WrittenBy & { pieces: readonly PieceWithData[] },
 ): Promise<Written | NotWritten> {
   const { now } = input;
   const pieces = [...input.pieces].sort((one, two) => one.number - two.number);
-  const current = await holdFor(tx, input);
-  if ('ok' in current) {
-    return current;
+  const writing = await holdToWrite(tx, input);
+  if ('ok' in writing) {
+    return writing;
   }
+  const { current } = writing;
   const numbers = pieces.map(({ number }) => number);
   const stored = await storedOf(tx, current.id, numbers);
   if (await isThereAlready(tx, current.id, pieces)) {
@@ -568,6 +729,10 @@ export async function writeCopyPieces(
   }
   if (highest > COPY_PIECES_MAX || bytes > COPY_BYTES_MAX) {
     return { ok: false, code: 'copy_full', state: null };
+  }
+  const wrong = await judgePieces(tx, writing, { ...input, pieces });
+  if (wrong !== null) {
+    return wrong;
   }
   for (const piece of pieces) {
     await putSmall(tx, current.id, piece, now);
@@ -702,20 +867,15 @@ export async function holdCopyPiece(
  */
 export async function removeCopyPieces(
   tx: Tx,
-  input: {
-    accountId: Uuid;
-    deviceId: Uuid;
-    numbers: readonly number[];
-    front: Omit<PieceWithData, 'number'>;
-    now: Date;
-  },
+  input: WrittenBy & { numbers: readonly number[]; front: Omit<PieceWithData, 'number'> },
 ): Promise<{ ok: true } | NotWritten> {
   const { now } = input;
   const front: PieceWithData = { ...input.front, number: 0 };
-  const current = await holdFor(tx, input);
-  if ('ok' in current) {
-    return current;
+  const writing = await holdToWrite(tx, input);
+  if ('ok' in writing) {
+    return writing;
   }
+  const { current } = writing;
   const numbers = [...new Set(input.numbers)].filter((number) => number > 0);
   const stored = await storedOf(tx, current.id, [0, ...numbers]);
   const oldFront = stored.get(0);
@@ -725,6 +885,10 @@ export async function removeCopyPieces(
       stored.size === (oldFront === undefined ? 0 : 1) &&
       (await isThereAlready(tx, current.id, [front]));
     return isDone ? { ok: true } : movedTo(tx, current);
+  }
+  const wrong = await judgePieces(tx, writing, { ...input, pieces: [front] });
+  if (wrong !== null) {
+    return wrong;
   }
   let bytes = current.bytes + front.data.length;
   for (const { number, bytes: size } of stored.values()) {
@@ -763,14 +927,20 @@ export async function readHeldCopyPiece(
  */
 export async function settleCopyPiece(
   tx: Tx,
-  input: HeldBy & { front: Omit<PieceWithData, 'number'>; now: Date },
+  input: HeldBy &
+    WrittenBy & {
+      /** What the object holds. Nothing of it is kept here. */
+      data: Uint8Array;
+      front: Omit<PieceWithData, 'number'>;
+    },
 ): Promise<Written | NotWritten> {
-  const { deviceId, number, revision, now } = input;
+  const { deviceId, number, revision, data, now } = input;
   const front: PieceWithData = { ...input.front, number: 0 };
-  const current = await holdFor(tx, input);
-  if ('ok' in current) {
-    return current;
+  const writing = await holdToWrite(tx, input);
+  if ('ok' in writing) {
+    return writing;
   }
+  const { current } = writing;
   const stored = await storedOf(tx, current.id, [0, number]);
   const [oldFront, before] = [stored.get(0), stored.get(number)];
   // index: chat_copy_pieces_held
@@ -791,6 +961,13 @@ export async function settleCopyPiece(
     current.bytes + held.bytes - (before?.bytes ?? 0) + front.data.length - (oldFront?.bytes ?? 0);
   if (bytes > COPY_BYTES_MAX) {
     return { ok: false, code: 'copy_full', state: null };
+  }
+  if (data.length !== held.bytes) {
+    return { ok: false, code: 'copy_invalid', state: null };
+  }
+  const wrong = await judgePieces(tx, writing, { deviceId, pieces: [{ ...held, data }, front] });
+  if (wrong !== null) {
+    return wrong;
   }
   await takeAway(tx, current.id, number);
   // Which device wrote it is not known any more.

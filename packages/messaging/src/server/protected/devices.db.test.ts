@@ -2,8 +2,9 @@ import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { describe, expect, it, vi } from 'vitest';
+import { addPasskey, hold, keyFor } from '../../protected/testing/passkeys.ts';
 import { PROTECTED_LIMITS } from '../../protected/types.ts';
-import type { SignedEntry } from '../../protected/types.ts';
+import type { RecoverySetup, SignedEntry } from '../../protected/types.ts';
 import { databaseProblems } from '../store/check.ts';
 import { DAY_MS, MINUTE_MS, NOW, later, toldOf, user, waiting } from '../store/testing/world.ts';
 import { deviceSignIns, holdDeviceOfSession, issueProofValue, noteDeviceSeen } from './sessions.ts';
@@ -91,10 +92,11 @@ async function link(
   two: Phone,
   alongside: Parameters<typeof approvePairing>[1]['alongside'] = () => Promise.resolve(7),
   lists = 0,
+  gone: string | null = null,
 ) {
   const { code } = await ask(two);
   await one.core.link.read(code.text, code.offer, SECONDS);
-  return approve(one, code.request, alongside, lists);
+  return approve(one, code.request, alongside, lists, gone);
 }
 
 /** Says yes to a code that was read; also once more, when the own group had moved. */
@@ -103,8 +105,9 @@ async function approve(
   request: string,
   alongside: Parameters<typeof approvePairing>[1]['alongside'],
   lists: number,
+  gone: string | null = null,
 ) {
-  const approval = await one.core.link.approve(request, SECONDS);
+  const approval = await one.core.link.approve(request, SECONDS, gone);
   const list = await readDeviceList(db(), { accountId: one.account });
   const approved = await db().transaction((tx) =>
     approvePairing(tx, {
@@ -273,6 +276,7 @@ describe('the list of an account', () => {
         device,
         deviceClass: action.startsWith('recovery_') ? 'recovery' : 'ios',
         by: one.core.device.device,
+        touchedBy: action === 'recovery_remove' ? device : null,
         request: undefined as never,
       } as Entry);
       const { accountId, sessionId } = { accountId: one.account, sessionId: one.session };
@@ -534,10 +538,15 @@ describe('a device that goes', () => {
 });
 
 describe('the recovery key', () => {
+  const givenBack = ({ passkey: { device, sealed }, copy }: RecoverySetup) => ({
+    passkey: sealed,
+    copies: [{ version: 1, sealed: keyFor(copy, device) }],
+    fronts: [],
+  });
+
   it('stands on the list and is no device, and lets a new device in without another one', async () => {
     const one = await firstPhone(db());
-    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
-    const setup = await one.core.recovery.create(secret, SECONDS);
+    const setup = await addPasskey(one.core, 1, SECONDS);
     expect(await hand(one, { ...setup, view: undefined as never }, 1)).toEqual({
       ok: true,
       number: 2,
@@ -546,8 +555,8 @@ describe('the recovery key', () => {
     const list = await readDeviceList(db(), { accountId: one.account });
     const lost = await phone(one.account, 'android');
     const back = await lost.core.recovery.restore(
-      secret,
-      { entries: list?.entries ?? [], sealed: setup.sealed, newest: null },
+      await hold(lost.core, 1, SECONDS),
+      { ...givenBack(setup), entries: list?.entries ?? [] },
       SECONDS,
     );
     expect(await hand(lost, { ...back, view: undefined as never }, 2)).toEqual({
@@ -563,8 +572,7 @@ describe('the recovery key', () => {
     const one = await firstPhone(db());
     const has = () => hasRecoveryKey(db(), one.account);
     expect(await has()).toBe(false);
-    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
-    const setup = await one.core.recovery.create(secret, SECONDS);
+    const setup = await addPasskey(one.core, 1, SECONDS);
     await hand(one, { ...setup, view: undefined as never }, 1);
     expect(await has()).toBe(true);
     const list = await readDeviceList(db(), { accountId: one.account });
@@ -585,8 +593,7 @@ describe('the recovery key', () => {
 
   it('comes onto no list while recovery is closed', async () => {
     const one = await firstPhone(db());
-    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
-    const setup = await one.core.recovery.create(secret, SECONDS);
+    const setup = await addPasskey(one.core, 1, SECONDS);
     await db().execute(
       sql`insert into test_switches (key, enabled) values ('protected_recovery_open', false)`,
     );
@@ -600,19 +607,21 @@ describe('the recovery key', () => {
 
   it('lets a device into a full list in the place of one other, which goes with its session', async () => {
     const one = await firstPhone(db());
-    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
-    const setup = await one.core.recovery.create(secret, SECONDS);
+    const setup = await addPasskey(one.core, 1, SECONDS);
     await hand(one, { ...setup, view: undefined as never }, 1);
     const back = async (number: number, gone?: string) => {
       const list = await readDeviceList(db(), { accountId: one.account });
       const comer = await phone(one.account);
       const given = {
+        ...givenBack(setup),
         entries: list?.entries ?? [],
-        sealed: setup.sealed,
-        newest: null,
         ...(gone === undefined ? {} : { gone }),
       };
-      const restored = await comer.core.recovery.restore(secret, given, SECONDS);
+      const restored = await comer.core.recovery.restore(
+        await hold(comer.core, 1, SECONDS),
+        given,
+        SECONDS,
+      );
       const taken = await hand(comer, { ...restored, view: undefined as never }, number);
       expect(taken).toEqual({ ok: true, number: number + 1 });
       return comer;
@@ -770,6 +779,30 @@ describe('a pairing', () => {
     const { approved } = await approve(one, late.request, place, lists);
     expect(approved).toMatchObject({ ok: true });
     expect(seen).toEqual([{ id, lists: lists + 1 }]);
+  });
+
+  it('puts a device in the place of another when the list is full', async () => {
+    const { one, two } = await pair();
+    const others: Phone[] = [];
+    for (let n = 3; n <= PROTECTED_LIMITS.devicesPerAccount; n += 1) {
+      const more = await phone(one.account);
+      expect((await link(one, more)).approved).toMatchObject({ ok: true, number: n });
+      others.push(more);
+    }
+    const comer = await phone(one.account);
+    const { approved, approval } = await link(one, comer, undefined, 0, two.core.device.device);
+    expect(approved).toMatchObject({ ok: true });
+    const devices = await devicesOf(one);
+    const stay = [one, ...others, comer].map(({ core }) => core.device.device);
+    expect([...devices].sort()).toEqual(stay.sort());
+    // Who went lost the session, and who came has one.
+    expect(await sessionDevice(two)).toBeNull();
+    expect(await toldOf(db(), two.session)).toEqual([{ ended: two.session }]);
+    expect(await sessionDevice(comer)).toMatchObject({ id: comer.core.device.device });
+    // Such an entry too comes only as the answer to a code.
+    const direct = { ...approval, view: undefined as never };
+    const list = await readDeviceList(db(), { accountId: one.account });
+    expect(await hand(one, direct, list?.number ?? 0)).toMatchObject({ ok: false });
   });
 
   it('is used once, and is over after ten minutes', async () => {

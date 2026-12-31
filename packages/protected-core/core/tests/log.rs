@@ -222,9 +222,15 @@ impl Phone {
             credential: "Y3JlZGVudGlhbA".into(),
             output: Raw(vec![9; 32]),
         };
-        let made = self.core.recovery_create(&passkey, now()).unwrap();
-        self.core.list_accepted(&made.entry, now()).unwrap();
-        self.entries.push(Raw(made.entry));
+        let made = {
+            let held = self.core.recovery_hold(&passkey, now()).unwrap().0;
+            self.core.recovery_create(&held, None, now())
+        }
+        .unwrap();
+        self.core
+            .list_accepted(&made.made.signed.entry, now())
+            .unwrap();
+        self.entries.push(Raw(made.made.signed.entry));
     }
 }
 

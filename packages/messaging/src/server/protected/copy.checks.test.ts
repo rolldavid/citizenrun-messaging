@@ -1,0 +1,148 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { kit, useKit } from '../../protected/testing/kit.ts';
+import { addPasskey, hold, keyFor, touch } from '../../protected/testing/passkeys.ts';
+import type { ArchivePiece, CopyKeys, SignedEntry } from '../../protected/types.ts';
+import { user } from '../store/testing/world.ts';
+import {
+  readCopies,
+  readCopyFronts,
+  readCopyPieces,
+  readListOfCopy,
+  writeCopyPieces,
+} from './copy.ts';
+import type { PasskeyIn } from './copy.ts';
+import { deviceLists } from './devices.ts';
+import type { SignatureChecks } from './host.ts';
+import { builtChecks, realKit } from './testing/real-core.ts';
+import { host as testHost, protectedDatabase } from './testing/world.ts';
+
+// The copy from its first key until another device has it back, with real signatures and the real checks.
+
+useKit(realKit);
+const checks: SignatureChecks = { ...builtChecks, hashOf: realKit.hashOf };
+const db = protectedDatabase();
+const { addEntry, startCopy } = deviceLists({ ...testHost, checks });
+
+/** As it goes over the wire: the core takes no `Buffer` of the database. */
+const sent = (bytes: Uint8Array | null | undefined): Uint8Array => Uint8Array.from(bytes ?? []);
+const listOf = async (copyId: string) => (await readListOfCopy(db(), copyId)).map(sent);
+
+it('is taken from the real core, and nothing that no device sealed for its place', async () => {
+  const at = kit().start();
+  const now = new Date(at * 1_000);
+  const accountId = await user(db());
+  const open = kit().cores(1);
+  const device = () =>
+    open({ account: accountId, deviceClass: 'ios', keep: 'trusted', records: [], log: null });
+  const core = await device();
+  const deviceId = core.device.device;
+  const session = randomUUID();
+  const put = (pieces: readonly ArchivePiece[]) =>
+    db().transaction((tx) =>
+      writeCopyPieces(tx, {
+        checks,
+        accountId,
+        deviceId,
+        pieces: pieces.map(({ bytes: data, ...of }) => ({ ...of, data })),
+        now,
+      }),
+    );
+  let expected = 0;
+  const enter = async (
+    { entry, copy = null }: SignedEntry & { copy?: CopyKeys | null },
+    passkey: PasskeyIn | null = null,
+    sessionId = session,
+  ) => {
+    const given = { accountId, sessionId, entry, expected, copy, passkey, now };
+    const added = await db().transaction((tx) => addEntry(tx, given));
+    expected = added.ok ? added.number : expected;
+    return added;
+  };
+
+  const first = await core.lists.first(at);
+  expect(await enter(first)).toMatchObject({ ok: true });
+  await core.lists.accepted(first.entry);
+  const setup = await addPasskey(core, 1, at);
+  const passkey = { credential: Uint8Array.of(1), sealed: setup.passkey.sealed };
+  const [mine, theirs] = setup.copy?.keys ?? [];
+  if (setup.copy === null || mine === undefined || theirs === undefined) {
+    throw new Error('No keys came with the passkey.');
+  }
+  const swapped = [
+    { to: mine.to, sealed: theirs.sealed },
+    { to: theirs.to, sealed: mine.sealed },
+  ];
+  const broken = theirs.sealed.with(-1, theirs.sealed.at(-1) === 1 ? 2 : 1);
+  for (const keys of [swapped, [mine, { ...theirs, sealed: broken }]]) {
+    const copy = { ...setup.copy, keys };
+    expect(await enter({ ...setup, copy }, passkey)).toEqual({ ok: false, code: 'copy_invalid' });
+  }
+  expect(await enter(setup, passkey)).toEqual({ ok: true, number: 2 });
+  await core.lists.accepted(setup.entry);
+
+  await core.recovery.seen(null, at);
+  const lines = [{ text: 'a word' }] as never;
+  const piece = await core.recovery.piece({ number: 1, revision: 1, lines }, at);
+  const front = await core.recovery.front('names', at);
+  const wrong = { ...piece, bytes: piece.bytes.with(-1, piece.bytes.at(-1) === 1 ? 2 : 1) };
+  expect(await put([wrong, front])).toMatchObject({ ok: false, code: 'copy_invalid' });
+  expect(await put([piece, front])).toMatchObject({ ok: true });
+  await core.recovery.taken(front.revision);
+
+  // The next key names the front that is there, and nobody has to come or go for it.
+  const { copy } = await core.recovery.turn({ from: 1, front: front.bytes });
+  const turned = await db().transaction((tx) =>
+    startCopy(tx, { accountId, deviceId, ...copy, now }),
+  );
+  expect(turned).toEqual({ ok: true });
+  await core.recovery.open(keyFor(copy, deviceId), at);
+  const next = await core.recovery.front('more names', at);
+  expect(await put([next])).toMatchObject({ ok: true });
+  await core.recovery.taken(next.revision);
+
+  // Another device brings everything back with the passkey alone.
+  const back = await device();
+  const reader = { credential: passkey.credential, isRemoved: false };
+  const [stored] = await readCopies(db(), { accountId, reader, now });
+  if (stored === undefined || stored.signingKey === null) {
+    throw new Error('The passkey has no copy.');
+  }
+  const { id: copyId, version: upTo, signingKey, keys } = stored;
+  const fronts = await readCopyFronts(db(), { copyId, upTo, now });
+  const restored = await back.recovery.restore(
+    await hold(back, 1, at),
+    {
+      passkey: sent(signingKey),
+      entries: await listOf(copyId),
+      copies: keys.map(({ version, sealed }) => ({ version, sealed: sent(sealed) })),
+      fronts: fronts.map(({ data }) => sent(data)),
+    },
+    at,
+  );
+  expect(restored.front?.data).toBe('more names');
+  const comes = { ...restored, view: undefined as never };
+  expect(await enter(comes, null, randomUUID())).toEqual({ ok: true, number: 3 });
+  await back.lists.accepted(restored.entry);
+  const { pieces } = await readCopyPieces(db(), { copyId, upTo, before: 9, limit: 9, bytes: 1 });
+  const read = await back.recovery.read(1, sent(pieces[0]?.data));
+  expect(read.lines).toEqual(lines);
+
+  // What the first device seals before it has seen the newcomer is sealed again.
+  const early = await core.recovery.front('too early', at);
+  expect(await put([early])).toMatchObject({ ok: false, code: 'list_changed' });
+
+  // Its passkey goes with a touch.
+  const list = await listOf(copyId);
+  await core.lists.learn({
+    account: accountId,
+    entries: list.slice(2),
+    proof: null,
+    handle: null,
+    now: at,
+  });
+  const by = await touch(core, 1, setup.passkey, at);
+  const off = await core.recovery.remove(setup.passkey.device, at, by);
+  expect(await enter(off)).toEqual({ ok: true, number: 4 });
+  expect(await readCopies(db(), { accountId, reader: { device: deviceId }, now })).toEqual([]);
+});

@@ -18,7 +18,7 @@ let options =
 
 @main struct Test {
   static func main() throws {
-    let asked = try PasskeyRequest(call: "recovery.check", input: input(options))
+    let asked = try PasskeyRequest(call: "recovery.hold", input: input(options))
     guard let asked else { fatalError("a question") }
     expect(asked.challenge == Data([251, 255]) && asked.site == "example.org", "challenge and site")
     expect(asked.credentials == [Data([1, 2])] && asked.verification == "required", "credentials")
@@ -39,14 +39,14 @@ let options =
         == "passkey_unsupported", "another length")
 
     expect(try PasskeyRequest(call: "begin", input: input(options)) == nil, "another call")
-    expect(try PasskeyRequest(call: "recovery.check", input: input("", type: "prf")) == nil, "a secret")
-    expect(try PasskeyRequest(call: "recovery.check", input: "{") == nil, "the core refuses it")
+    expect(try PasskeyRequest(call: "recovery.hold", input: input("", type: "prf")) == nil, "a secret")
+    expect(try PasskeyRequest(call: "recovery.hold", input: "{") == nil, "the core refuses it")
     for wrong in [
       "", "[]", "{}", #"{"challenge":"","rpId":"example.org"}"#, #"{"challenge":"AQ","rpId":""}"#,
       #"{"challenge":"A+","rpId":"example.org"}"#,
       #"{"challenge":"AQ","rpId":"example.org","allowCredentials":[{"id":"="}]}"#,
     ] {
-      let found = code { _ = try PasskeyRequest(call: "recovery.create", input: input(wrong)) }
+      let found = code { _ = try PasskeyRequest(call: "recovery.hold", input: input(wrong)) }
       expect(found == "malformed", wrong)
     }
     print("the requests for a passkey are right")

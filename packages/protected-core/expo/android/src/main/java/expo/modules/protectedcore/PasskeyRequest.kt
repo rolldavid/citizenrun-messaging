@@ -30,7 +30,7 @@ internal class PasskeyRequest private constructor(
   companion object {
     /** `protected-chat recovery v1`, the same on every system. */
     private const val SALT = "cHJvdGVjdGVkLWNoYXQgcmVjb3ZlcnkgdjE"
-    private val CALLS = setOf("recovery.create", "recovery.check", "recovery.restore")
+    private val CALLS = setOf("recovery.hold")
     private val ID = Regex("[A-Za-z0-9_-]+=*")
 
     /** 32 bytes. Some systems pad them. */

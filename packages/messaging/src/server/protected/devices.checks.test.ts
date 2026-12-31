@@ -43,6 +43,7 @@ const checks: SignatureChecks = {
   checkList: (account, entries, now) => built.checkList(account, entries, now),
   checkNext: (account, head, state, entries, now) =>
     built.checkNext(account, head, state, entries, now),
+  checkSealed: (state, sealed) => built.checkSealed(state, sealed),
   checkProof: (device, session, value, signature) => {
     built.checkProof(device, session, value, signature);
   },

@@ -2,6 +2,7 @@
 //! public. There is no call that makes a key, signs or decrypts.
 
 use protected_core::binding::{Role, Roster};
+use protected_core::copy::{self, Sealing};
 use protected_core::crypto::Crypto;
 use protected_core::error::{Error, Result};
 use protected_core::limits::{COUNT_MAX, LIST_AHEAD_HERE, LIST_ENTRIES};
@@ -22,6 +23,7 @@ struct EntryView {
     device_class: protected_core::lists::Class,
     by: String,
     gone: Option<String>,
+    touched_by: Option<String>,
     time: u64,
     request: Option<String>,
     signature_key: String,
@@ -45,6 +47,28 @@ struct ListView {
     devices: Vec<DeviceView>,
     newest: EntryView,
     state: String,
+}
+
+#[derive(Serialize)]
+struct FrontView {
+    revision: u32,
+    hash: String,
+}
+
+#[derive(Serialize)]
+struct SealedView {
+    is: &'static str,
+    copy: String,
+    version: u32,
+    by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    front: Option<FrontView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -85,6 +109,7 @@ fn view(crypto: &Crypto, head: &Head, newest: &Entry) -> Result<String> {
             device_class: newest.class,
             by: id_text(&newest.by),
             gone: newest.gone.as_ref().map(id_text),
+            touched_by: newest.touch.as_ref().map(id_text),
             time: newest.time,
             request: newest.request.as_ref().map(id_text),
             signature_key: hex(&newest.key),
@@ -161,6 +186,32 @@ pub fn check_next(
 }
 
 /// Throws when the signature is not that of this device for this value, account and session.
+/// A sealed key of the copy, a piece of it, or its front, against the list as `state` has it.
+#[wasm_bindgen(js_name = checkSealed)]
+pub fn check_sealed(state: &[u8], bytes: &[u8]) -> std::result::Result<String, JsError> {
+    js((|| {
+        let crypto = Crypto::default();
+        let found = copy::check(&crypto, &Head::read(&crypto, state)?, bytes)?;
+        let (to, front, number, revision) = match found.what {
+            Sealing::Key { to, front } => (Some(id_text(&to)), front, None, None),
+            Sealing::Piece { number, revision } => (None, None, Some(number), Some(revision)),
+        };
+        json(&SealedView {
+            is: if to.is_some() { "key" } else { "piece" },
+            copy: id_text(&found.copy),
+            version: found.version,
+            by: id_text(&found.by),
+            to,
+            front: front.map(|front| FrontView {
+                revision: front.revision,
+                hash: hex(&front.hash.0),
+            }),
+            number,
+            revision,
+        })
+    })())
+}
+
 #[wasm_bindgen(js_name = checkProof)]
 pub fn check_proof(
     account: &str,

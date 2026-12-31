@@ -209,29 +209,44 @@ async function story() {
     credential: 'YQ',
     output: crypto.getRandomValues(new Uint8Array(32)),
   };
-  const setup = await timed('recovery', () => ann.keep(ann.core.recovery.create(secret, now)));
+  const { recovery } = ann.core;
+  const { held } = await recovery.hold(secret, now);
+  const setup = await timed('recovery', () => ann.keep(recovery.create(held, now)));
   await ann.keep(ann.core.lists.accepted(setup.entry));
-  const { opens } = await ann.keep(ann.core.recovery.check(secret, setup.sealed));
+  const sealed = {
+    passkey: setup.passkey.sealed,
+    copy: setup.copy.keys.find(({ to }) => to === setup.passkey.device).sealed,
+  };
+  const { opens } = await ann.keep(recovery.check(held, sealed, now));
   check('the passkey opens the recovery key', opens);
-  check('recovery is ready', (await ann.core.recovery.state(now)) === 'ready');
+  check('recovery is ready', (await recovery.state(now)).state === 'ready');
   const lines = [{ a: 'text', line: { body: 'Grüße 🌍', odd: { $b: 'AA' } } }];
-  const piece = await ann.keep(ann.core.recovery.add(lines, 1, now));
+  const piece = await ann.keep(recovery.piece({ number: 1, revision: 1, lines }, now));
+  const front = await ann.keep(recovery.front('{"$b":"🌍"}', now));
+  await ann.keep(recovery.taken(front.revision));
   const restoredPhone = new Phone();
   restoredPhone.account = ann.account;
   await restoredPhone.open();
   await restoredPhone.keep(restoredPhone.core.begin(now));
-  const given = { entries: [ann.entry, setup.entry], sealed: setup.sealed };
-  await timed('restore', () =>
-    restoredPhone.keep(restoredPhone.core.recovery.restore(secret, given, now)),
+  const given = {
+    entries: [ann.entry, setup.entry],
+    passkey: sealed.passkey,
+    copies: [{ version: 1, sealed: sealed.copy }],
+    fronts: [front.bytes],
+  };
+  const again = await restoredPhone.core.recovery.hold(secret, now);
+  const cameBack = await timed('restore', () =>
+    restoredPhone.keep(restoredPhone.core.recovery.restore(again.held, given, now)),
   );
+  check('the front comes back as it was written', cameBack.front.data === '{"$b":"🌍"}');
+  await restoredPhone.keep(restoredPhone.core.lists.accepted(cameBack.entry));
   const { lines: restored } = await restoredPhone.keep(
-    restoredPhone.core.recovery.read(piece.bytes),
+    restoredPhone.core.recovery.read(1, piece.bytes),
   );
   check(
-    'the archive comes back as it was written',
+    'the copy comes back as it was written',
     JSON.stringify(restored) === JSON.stringify(lines),
   );
-  await restoredPhone.keep(restoredPhone.core.recovery.done());
   check('the new device is active', (await restoredPhone.core.begin(now)).state === 'active');
   await restoredPhone.core.close();
 

@@ -4,7 +4,7 @@ import Foundation
 struct PasskeyRequest {
   /// What the passkey gives its secret for. The same on every system.
   static let salt = Data("protected-chat recovery v1".utf8)
-  private static let calls: Set = ["recovery.create", "recovery.check", "recovery.restore"]
+  private static let calls: Set = ["recovery.hold"]
 
   let challenge: Data
   let site: String

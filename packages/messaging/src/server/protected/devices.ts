@@ -17,6 +17,8 @@ import {
 } from './copy.ts';
 import type { CopyIn, CopyKey, CopyRefusal, PasskeyIn } from './copy.ts';
 import type { CheckedList, ProtectedHost } from './host.ts';
+import { holdIdentity, readEntries, sealedNow, sealedUnder } from './identities.ts';
+import type { Identity } from './identities.ts';
 import { holdQueuesOf, noteAccountMoved } from './queues.ts';
 
 // The devices of an account and its signed list. The server puts nobody on a list: it stores the next
@@ -40,7 +42,9 @@ export type EntryRefusal =
   /** Recovery is closed. */
   | 'protected_paused'
   /** It is signed by a device that this session does not belong to. */
-  | 'device_not_active';
+  | 'device_not_active'
+  /** A passkey goes only with the touch of one that is on the list. */
+  | 'passkey_needed';
 export type EntryResult = { ok: true; number: number } | { ok: false; code: EntryRefusal };
 
 /** An entry as the log beside the backups has it. */
@@ -55,13 +59,6 @@ export type LostEntry = {
 /** `gap`: one before it is missing, and may still come. `refused`: it does not fit what is there. */
 export type Replayed = 'applied' | 'unchanged' | 'gap' | 'refused' | 'account_missing';
 
-type Current = {
-  identity: Uint8Array;
-  listNumber: number;
-  listHash: Uint8Array;
-  listState: Uint8Array | null;
-};
-
 /**
  * What of a list goes into the answers of others. A signature says who made a list, not that it makes
  * sense: an id that no answer can carry would fail every answer it stands in, for everybody who asks.
@@ -73,37 +70,6 @@ const SayableListSchema = z.object({
   newest: z.object({ device: z.uuid(), by: z.uuid(), gone: z.uuid().nullable() }),
   devices: z.array(z.object({ device: z.uuid() })),
 });
-
-/** Holds the current identity of an account; null when it has none. */
-export async function holdIdentity(tx: Tx, accountId: string): Promise<Current | null> {
-  // index: chat_identities_current
-  const [row] = await tx.execute<Current>(
-    sql`select identity, list_number as "listNumber", list_hash as "listHash",
-               list_state as "listState"
-        from chat_identities
-        where account_id = ${accountId}::uuid and state = 'current'
-        for no key update`,
-    'objects',
-  );
-  return row ?? null;
-}
-
-async function readEntries(
-  db: Db | Tx,
-  accountId: string,
-  identity: Uint8Array,
-  above = 0,
-): Promise<Uint8Array[]> {
-  // index: chat_device_lists_pkey
-  const rows = await db.execute<{ entry: Uint8Array }>(
-    sql`select entry from chat_device_lists
-        where account_id = ${accountId}::uuid and identity = ${bytesParam(identity)}
-          and number > ${above}
-        order by number`,
-    'objects',
-  );
-  return rows.map(({ entry }) => entry);
-}
 
 export function deviceLists(
   host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessions' | 'isOpen'>,
@@ -135,7 +101,7 @@ export function deviceLists(
   async function checkedWith(
     tx: Tx,
     accountId: string,
-    current: Current | null,
+    current: Identity | null,
     entry: Uint8Array,
     now: Date,
   ): Promise<CheckedList | 'list_invalid' | 'list_full' | 'list_ahead'> {
@@ -429,7 +395,8 @@ export function deviceLists(
       return { ok: false, code: 'list_invalid' };
     }
     const { newest } = list;
-    if (letIn !== undefined && (newest.action !== 'add' || newest.request !== letIn.request)) {
+    const isComing = newest.action === 'add' || newest.action === 'swap';
+    if (letIn !== undefined && !(isComing && newest.request === letIn.request)) {
       return { ok: false, code: 'list_invalid' };
     }
     const signer = list.devices.find(({ device }) => device === newest.by);
@@ -441,10 +408,14 @@ export function deviceLists(
     if (isRecovery && newest.action !== 'recovery_remove' && !(await isRecoveryOpen(tx))) {
       return { ok: false, code: 'protected_paused' };
     }
+    // A device alone takes off no passkey, or whoever holds one could shut the person out of the copy.
+    if (newest.action === 'recovery_remove' && !byRecovery && newest.touchedBy === null) {
+      return { ok: false, code: 'passkey_needed' };
+    }
     if (!isRightPasskey(newest, passkey)) {
       return { ok: false, code: 'list_invalid' };
     }
-    if (newest.action === 'add' && letIn === undefined && !byRecovery) {
+    if (isComing && letIn === undefined && !byRecovery) {
       return { ok: false, code: 'list_invalid' };
     }
     if (current !== null && !byRecovery) {
@@ -454,7 +425,8 @@ export function deviceLists(
       }
     }
     const isOpen = await isRecoveryOpen(tx);
-    const judged = await judgeCopy(tx, { list, copy, isReset: false, isOpen, now });
+    const check = sealedUnder(host.checks, list);
+    const judged = await judgeCopy(tx, { list, copy, isReset: false, isOpen, check, now });
     if (!judged.ok) {
       return judged;
     }
@@ -514,7 +486,8 @@ export function deviceLists(
       return { ok: false, code: 'list_changed' };
     }
     const isOpen = await isRecoveryOpen(tx);
-    const judged = await judgeCopy(tx, { list, copy, isReset: true, isOpen, now });
+    const check = sealedUnder(host.checks, list);
+    const judged = await judgeCopy(tx, { list, copy, isReset: true, isOpen, check, now });
     if (!judged.ok) {
       return judged;
     }
@@ -539,15 +512,22 @@ export function deviceLists(
       now: Date;
     },
   ): Promise<
-    { ok: true } | { ok: false; code: CopyRefusal | 'device_not_active' | 'protected_paused' }
+    | { ok: true }
+    | {
+        ok: false;
+        code: CopyRefusal | 'list_changed' | 'device_not_active' | 'protected_paused';
+      }
   > {
-    const current = await holdIdentity(tx, input.accountId);
+    const { accountId, now } = input;
+    const current = await holdIdentity(tx, accountId);
     if (current === null) {
       return { ok: false, code: 'device_not_active' };
     }
-    return (await isRecoveryOpen(tx))
-      ? beginCopy(tx, { ...input, identity: hexOf(current.identity) })
-      : { ok: false, code: 'protected_paused' };
+    if (!(await isRecoveryOpen(tx))) {
+      return { ok: false, code: 'protected_paused' };
+    }
+    const check = sealedNow(tx, { checks: host.checks, accountId, current, now });
+    return beginCopy(tx, { ...input, identity: hexOf(current.identity), check });
   }
 
   /**

@@ -1303,8 +1303,10 @@ fn a_text_of_a_false_device_is_not_shown_and_stops_nobody() {
 fn a_person_without_a_device_holds_nobody_up() {
     let mut world = World::group(&GROUP);
     let cats = world.device(CAT);
-    let out = world.phones[CAT].list_remove(cats.device.0, now()).unwrap();
-    let entries = vec![world.entries[CAT].clone(), Raw(out.entry)];
+    let out = world.phones[CAT]
+        .list_remove(cats.device.0, None, now())
+        .unwrap();
+    let entries = vec![world.entries[CAT].clone(), Raw(out.signed.entry)];
     for who in [ANN, BEN, DAN] {
         learn(&mut world.phones[who], id(CAT), entries.clone());
         // Her device has to go first.
@@ -1337,8 +1339,16 @@ fn a_person_with_two_lists_holds_nobody_up_and_is_named() {
     let mut twin = Core::open(id(CAT).0, Class::Ios, key, stored.collect(), None).unwrap();
     twin.begin(now()).unwrap();
     let cats = world.device(CAT).device.0;
-    let one = world.phones[CAT].list_remove(cats, now()).unwrap().entry;
-    let two = twin.list_remove(cats, now() + 1).unwrap().entry;
+    let one = world.phones[CAT]
+        .list_remove(cats, None, now())
+        .unwrap()
+        .signed
+        .entry;
+    let two = twin
+        .list_remove(cats, None, now() + 1)
+        .unwrap()
+        .signed
+        .entry;
     for who in [ANN, BEN, DAN] {
         for entry in [&one, &two] {
             let entries = vec![other[0].clone(), Raw(entry.clone())];
@@ -2385,8 +2395,12 @@ fn a_list_number_that_never_was_ends_the_period() {
             credential: "Y2F0".to_owned(),
             output: Raw(vec![9; 32]),
         };
-        let made = world.phones[CAT].recovery_create(&secret, now()).unwrap();
-        let second = Raw(made.entry);
+        let made = {
+            let held = world.phones[CAT].recovery_hold(&secret, now()).unwrap().0;
+            world.phones[CAT].recovery_create(&held, None, now())
+        }
+        .unwrap();
+        let second = Raw(made.made.signed.entry);
         world.phones[CAT].list_accepted(&second.0, now()).unwrap();
         learn(&mut world.phones[ANN], id(CAT), vec![second.clone()]);
         let invitation = world.start(&GROUP);
@@ -2477,7 +2491,7 @@ impl OldPhone {
         world.entries[DAN] = entry;
         let name = world.device(CAT);
         let packages = (0..2).map(|_| world.package(CAT)).collect();
-        let last = Raw(world.phones[CAT].list_replace(now()).unwrap().entry);
+        let last = Raw(world.phones[CAT].list_replace(now()).unwrap().signed.entry);
         world.phones[CAT].list_accepted(&last.0, now()).unwrap();
         learn(&mut world.phones[ANN], id(CAT), vec![last.clone()]);
         let invitation = world.start(&GROUP);

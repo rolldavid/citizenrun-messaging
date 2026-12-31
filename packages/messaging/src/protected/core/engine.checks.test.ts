@@ -10,5 +10,6 @@ await import('../client/chats.test.ts');
 await import('../client/warnings.test.ts');
 await import('../client/known-lists.test.ts');
 await import('../client/clock.test.ts');
+await import('../client/recovery.test.ts');
 await import('../client/learn.test.ts');
 await import('../client/false-identity.test.ts');

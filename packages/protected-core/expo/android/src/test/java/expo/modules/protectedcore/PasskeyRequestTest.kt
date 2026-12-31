@@ -42,7 +42,7 @@ class PasskeyRequestTest {
 
   @Test
   fun asksWithTheOneInput() {
-    val asked = JSONObject(PasskeyRequest.of("recovery.check", input(options))!!.options)
+    val asked = JSONObject(PasskeyRequest.of("recovery.hold", input(options))!!.options)
     assertEquals("-_8", asked.getString("challenge"))
     val salt = asked.getJSONObject("extensions").getJSONObject("prf").getJSONObject("eval")
     assertEquals(setOf("first"), salt.keys().asSequence().toSet())
@@ -52,7 +52,7 @@ class PasskeyRequestTest {
 
   @Test
   fun putsTheSecretInPlaceOfTheQuestion() {
-    val asked = PasskeyRequest.of("recovery.check", input(options))!!
+    val asked = PasskeyRequest.of("recovery.hold", input(options))!!
     val wanted = JSONObject(input(options)).put(
       "secret",
       JSONObject().put("type", "prf").put("credential", "__4")
@@ -67,7 +67,7 @@ class PasskeyRequestTest {
 
   @Test
   fun saysThatThisPhoneCannot() {
-    val asked = PasskeyRequest.of("recovery.create", input(options))!!
+    val asked = PasskeyRequest.of("recovery.hold", input(options))!!
     val answers =
       listOf("", "{}", answer("__4", null), answer("", output), answer("__4", "AAAA"), answer("_", ""))
     for (given in answers) {
@@ -78,9 +78,9 @@ class PasskeyRequestTest {
   @Test
   fun leavesEveryOtherCallAsItIs() {
     assertNull(PasskeyRequest.of("begin", input(options)))
-    assertNull(PasskeyRequest.of("recovery.check", input("", "prf")))
-    assertNull(PasskeyRequest.of("recovery.check", "{"))
-    assertNull(PasskeyRequest.of("recovery.check", JSONArray().toString()))
+    assertNull(PasskeyRequest.of("recovery.hold", input("", "prf")))
+    assertNull(PasskeyRequest.of("recovery.hold", "{"))
+    assertNull(PasskeyRequest.of("recovery.hold", JSONArray().toString()))
   }
 
   @Test
@@ -89,7 +89,7 @@ class PasskeyRequestTest {
       "", "[]", "{}", """{"challenge":"","rpId":"example.org"}""", """{"challenge":"AQ"}""",
     )
     for (options in wrong) {
-      assertEquals("malformed", codeOf { PasskeyRequest.of("recovery.create", input(options)) })
+      assertEquals("malformed", codeOf { PasskeyRequest.of("recovery.hold", input(options)) })
     }
   }
 }

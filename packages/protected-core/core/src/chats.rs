@@ -2683,9 +2683,6 @@ impl Core {
             Meaning::Summary if self.state() == DeviceState::Waiting => {
                 self.device.state = DeviceState::Active;
             }
-            Meaning::Archive if from.device.0 != self.name().device => {
-                self.recovery_heard(&text.body, text.time)?;
-            }
             _ => {}
         }
         let is_dm = kind == Kind::Dm;

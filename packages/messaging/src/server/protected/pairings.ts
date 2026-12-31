@@ -5,7 +5,8 @@ import type { Db, Tx } from '../store/database.ts';
 import { timestamptz as at } from '../store/params.ts';
 import { after, bytesParam } from './bytes.ts';
 import type { CopyIn } from './copy.ts';
-import { deviceLists, holdIdentity, readDeviceList } from './devices.ts';
+import { deviceLists, readDeviceList } from './devices.ts';
+import { holdIdentity } from './identities.ts';
 import type { EntryRefusal } from './devices.ts';
 import type { ProtectedHost } from './host.ts';
 

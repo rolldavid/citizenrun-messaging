@@ -18,6 +18,7 @@ export type Entry = {
   deviceClass: DeviceClass;
   by: Uuid;
   gone: Uuid | null;
+  touchedBy: Uuid | null;
   time: number;
   request?: Uuid;
 };
@@ -57,7 +58,7 @@ type FakeState = {
 };
 
 const { listEntries, listReserve } = PROTECTED_LIMITS;
-const TAKES_OFF: readonly ListAction[] = ['remove', 'recovery_remove', 'recovery_replace'];
+const TAKES_OFF: readonly ListAction[] = ['remove', 'recovery_remove', 'recovery_replace', 'swap'];
 
 const checkList: SignatureChecks['checkList'] = (account, entries, now) =>
   readOn(account, { devices: [], last: null }, entries, now);
@@ -95,7 +96,8 @@ function readOn(
   }
   for (const bytes of entries) {
     const entry = readFake<Entry>(bytes, 'entry');
-    const ids = [entry.account, entry.device, entry.by, entry.gone, entry.request ?? null];
+    const ids = [entry.account, entry.device, entry.by, entry.gone, entry.touchedBy];
+    ids.push(entry.request ?? null);
     if (ids.some((id) => id !== null && !ID.test(id))) {
       return refuse();
     }
@@ -118,13 +120,16 @@ function readOn(
     if (entry.number > listEntries || isKept) {
       throw new ProtectedError('list_full');
     }
-    const isTaken = action === 'recovery_replace';
-    if (action === 'remove' || action === 'recovery_remove' || action === 'replace' || isTaken) {
-      const goes = isTaken ? entry.gone : action === 'replace' ? entry.by : device;
+    const isTaken = action === 'recovery_replace' || action === 'swap';
+    const listed = { device, deviceClass, signatureKey: fakeKey(device) };
+    if (action === 'remove' || action === 'recovery_remove' || isTaken) {
+      const goes = isTaken ? entry.gone : device;
       devices = devices.filter((one) => one.device !== goes);
     }
-    if (action !== 'remove' && action !== 'recovery_remove') {
-      devices = [...devices, { device, deviceClass, signatureKey: fakeKey(device) }];
+    if (action === 'replace') {
+      devices = devices.map((one) => (one.device === entry.by ? listed : one));
+    } else if (action !== 'remove' && action !== 'recovery_remove') {
+      devices = [...devices, listed];
     }
     if (entry.time > now + 86_400) throw new ProtectedError('list_ahead');
     last = entry;
@@ -132,7 +137,7 @@ function readOn(
   if (last === null) {
     return refuse();
   }
-  const { identity, number, action, device, deviceClass, by, gone, time } = last;
+  const { identity, number, action, device, deviceClass, by, gone, touchedBy, time } = last;
   const newest = {
     number,
     hash: entryHash(last),
@@ -141,6 +146,7 @@ function readOn(
     deviceClass,
     by,
     gone,
+    touchedBy,
     time,
     request: last.request ?? null,
     signatureKey: fakeKey(device),
@@ -149,9 +155,66 @@ function readOn(
   return { account, identity, number, hash: newest.hash, devices, newest, state };
 }
 
+type FakeSeal = {
+  account: Uuid;
+  identity: Hash;
+  by: Uuid;
+  list: { number: number; hash: Hash };
+};
+type FakeNamed = { revision: number; hash: Hash };
+type FakeKey = FakeSeal & {
+  is: 'copy_key';
+  to: Uuid;
+  key: { copy: Uuid; front: FakeNamed | null; seeds: { version: number }[] };
+};
+type FakePiece = FakeSeal & {
+  is: 'piece';
+  copy: Uuid;
+  key: number;
+  number: number;
+  revision: number;
+};
+
+function readSealed(bytes: Uint8Array): FakeKey | FakePiece {
+  try {
+    return readFake<FakeKey>(bytes, 'copy_key');
+  } catch {
+    return readFake<FakePiece>(bytes, 'piece');
+  }
+}
+
+const checkSealed: SignatureChecks['checkSealed'] = (state, bytes) => {
+  const { account, devices, last } = (() => {
+    try {
+      return readFake<FakeState>(state, 'state of a list');
+    } catch {
+      throw new ProtectedError('state_old');
+    }
+  })();
+  const sealed = readSealed(bytes);
+  const { by, list } = sealed;
+  if (sealed.account !== account || sealed.identity !== last.identity) {
+    throw new ProtectedError('malformed');
+  }
+  if (list.number !== last.number || list.hash !== entryHash(last)) {
+    throw new ProtectedError('list_older');
+  }
+  if (!devices.some((one) => one.device === by && one.deviceClass !== 'recovery')) {
+    throw new ProtectedError('not_a_member');
+  }
+  if (sealed.is === 'piece') {
+    const { is, copy, key: version, number, revision } = sealed;
+    return { is, copy, version, by, number, revision };
+  }
+  const { to, key } = sealed;
+  const { copy, front } = key;
+  return { is: 'key', copy, version: key.seeds.at(-1)?.version ?? 0, by, to, front };
+};
+
 export const fakeChecks: SignatureChecks = {
   checkList,
   checkNext,
+  checkSealed,
   hashOf: (bytes) => fakeHash(bytes.join()),
   // The core of tests does not say which device it is, for it has no keys.
   checkProof: ({ account }, session, value, signature) => {

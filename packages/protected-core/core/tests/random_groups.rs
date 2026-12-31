@@ -433,7 +433,7 @@ impl World {
         let code = new.core.link_show(&self.lists[who], now).unwrap();
         let old = &mut self.devices[devices[0]];
         old.core.link_read(&code.text, &code.offer.0, now).unwrap();
-        let approval = old.core.link_approve(&code.request.0, now);
+        let approval = old.core.link_approve(&code.request.0, None, None, now);
         let approval = self.must("a device is let in", approval);
         let entry = Raw(approval.entry.entry);
         self.devices[devices[0]]
@@ -479,8 +479,8 @@ impl World {
         let name = self.devices[lost].name;
         let signed = self.devices[devices[0]]
             .core
-            .list_remove(name.device.0, now);
-        let entry = self.must("a device goes off the list", signed).entry;
+            .list_remove(name.device.0, None, now);
+        let entry = self.must("a device goes off the list", signed).signed.entry;
         self.devices[devices[0]]
             .core
             .list_accepted(&entry, now)

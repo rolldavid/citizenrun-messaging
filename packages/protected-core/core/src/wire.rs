@@ -29,6 +29,7 @@ pub enum Format {
     RosterChange = 19,
     LogState = 20,
     ListHead = 21,
+    CopyKey = 22,
 }
 const VERSION: u16 = 1;
 
@@ -79,6 +80,12 @@ impl Writer {
         match bytes {
             None => self.u8(0),
             Some(bytes) => self.u8(1).raw(bytes),
+        }
+    }
+    pub fn opt_vec(self, bytes: Option<&[u8]>) -> Self {
+        match bytes {
+            None => self.u8(0),
+            Some(bytes) => self.u8(1).vec(bytes),
         }
     }
     /// `opaque value<V>` of RFC 9420, 2.1.2.

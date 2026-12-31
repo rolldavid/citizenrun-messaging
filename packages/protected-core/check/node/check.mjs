@@ -228,6 +228,39 @@ refuses(/^signature_invalid$/, () =>
 );
 refuses(/^malformed$/, () => checks.checkProof(device, v.proof.session, proof, proof));
 
+// The first day of the tablet: only the touch of the passkey lets it take the phone off.
+const four = checks.checkNext(v.account, two, state, [bytes(v.addPasskey)], v.time);
+assert.equal(four.newest.touchedBy, null);
+const after = (entry) => checks.checkNext(v.account, four, four.state, [bytes(entry)], v.time);
+refuses(/^list_invalid$/, () => after(v.withoutTouch));
+assert.equal(after(v.withTouch).newest.touchedBy, v.recovery);
+refuses(/^list_invalid$/, () => after(v.withTouch.slice(0, -2 * 2_422)));
+
+// The copy of the chats, of which the server opens nothing.
+const [copyKey, front] = [v.copyKey, v.front].map(bytes);
+const { copy, ...sealedKey } = checks.checkSealed(state, copyKey);
+const byPhone = { version: 1, by: v.phone };
+assert.deepEqual(sealedKey, { is: 'key', ...byPhone, to: v.tablet, front: null });
+assert.deepEqual(checks.checkSealed(state, front), {
+  is: 'piece',
+  copy,
+  ...byPhone,
+  number: 0,
+  revision: 1,
+});
+for (const sealed of [copyKey, front]) {
+  for (let at = 0; at < 260; at += 1) {
+    assert.throws(() => checks.checkSealed(state, sealed.with(at, sealed[at] ^ 1)));
+  }
+  refuses(/^signature_invalid$/, () =>
+    checks.checkSealed(state, sealed.with(-1, sealed.at(-1) ^ 1)),
+  );
+  refuses(/^malformed$/, () => checks.checkSealed(state, sealed.slice(0, -1)));
+  // The list has gone on.
+  refuses(/^list_older$/, () => checks.checkSealed(four.state, sealed));
+  refuses(/^state_old$/, () => checks.checkSealed(new Uint8Array(), sealed));
+}
+
 const started = performance.now();
 for (let turn = 0; turn < 50; turn += 1) {
   checks.checkList(v.account, entries, v.time);

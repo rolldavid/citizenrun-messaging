@@ -233,7 +233,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
     let (mut ann, mut ben, mut queue) = accepted();
     // Somebody has a copy of everything Ben's phone holds.
     let mut copy = ben.again();
-    let entry = ben.core.list_replace(now()).unwrap().entry;
+    let entry = ben.core.list_replace(now()).unwrap().signed.entry;
     ben.core.list_accepted(&entry, now()).unwrap();
     ben.entries.push(entry);
     ann.learn(&ben);
@@ -298,7 +298,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
 fn a_change_that_names_a_list_not_known_here_waits_for_it() {
     let (mut ann, mut ben, mut queue) = accepted();
     let old = ben.again();
-    let entry = ben.core.list_replace(now()).unwrap().entry;
+    let entry = ben.core.list_replace(now()).unwrap().signed.entry;
     ben.core.list_accepted(&entry, now()).unwrap();
     ben.entries.push(entry);
     ann.learn(&ben);

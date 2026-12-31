@@ -345,14 +345,9 @@ enum Content {
         device: Uid,
         count: usize,
     },
-    OwnArchive {
-        device: Uid,
-        key: String,
-        credential: String,
-    },
 }
 
-const KINDS: [&str; 18] = [
+const KINDS: [&str; 17] = [
     "text",
     "shared",
     "remove",
@@ -370,7 +365,6 @@ const KINDS: [&str; 18] = [
     "own_draft",
     "own_history",
     "own_history_wanted",
-    "own_archive",
 ];
 
 /// A word that is not here comes from a later version, as a content that is not in `KINDS` does. It is
@@ -385,7 +379,6 @@ pub enum Meaning {
     RemoveUnmarked,
     Leave,
     Summary,
-    Archive,
     /// What a device may write before the others have told it everything.
     Newcomer,
 }
@@ -476,7 +469,6 @@ fn look_at(body: &[u8], files: usize, own: bool, group: bool) -> Result<(Meaning
         Content::Remove { mark: None, .. } => Meaning::RemoveUnmarked,
         Content::Leave => Meaning::Leave,
         Content::OwnSummary { .. } => Meaning::Summary,
-        Content::OwnArchive { .. } => Meaning::Archive,
         Content::OwnCleared { place, .. } if *place > COUNT_MAX || files > 0 => {
             return Err(Error::Malformed)
         }

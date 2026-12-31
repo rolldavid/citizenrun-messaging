@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { PROTECTED_BYTES_MAX } from '../../protected/types.ts';
-import type { ListAction, Uuid } from '../../protected/types.ts';
+import { addPasskey } from '../../protected/testing/passkeys.ts';
+import type { ArchivePiece, ListAction, Uuid } from '../../protected/types.ts';
 import { DAY_MS, NOW, later } from '../store/testing/world.ts';
 import {
   COPIES_ASIDE_MAX,
@@ -26,14 +27,28 @@ import {
   settleCopyPiece,
   writeCopyPieces,
 } from './copy.ts';
-import type { CopyIn, CopyReader } from './copy.ts';
+import type { CopyIn, CopyKey, CopyReader, PieceWithData } from './copy.ts';
 import { deviceLists, readDeviceList } from './devices.ts';
-import { entryHash, makeFake, readFake } from './testing/fake-checks.ts';
+import type { CheckedSealed, ProtectedHost } from './host.ts';
+import { entryHash, fakeChecks, makeFake, readFake } from './testing/fake-checks.ts';
 import type { Entry } from './testing/fake-checks.ts';
-import { SECONDS, firstPhone, host, phone, protectedDatabase } from './testing/world.ts';
+import {
+  SECONDS,
+  firstPhone,
+  host as testHost,
+  phone,
+  protectedDatabase,
+} from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
 
 const db = protectedDatabase();
+/** What these bytes are to the checks. Those of the core of tests are read as they are. */
+const told = new WeakMap<Uint8Array, CheckedSealed>();
+const checks: ProtectedHost['checks'] = {
+  ...fakeChecks,
+  checkSealed: (state, sealed) => told.get(sealed) ?? fakeChecks.checkSealed(state, sealed),
+};
+const host: ProtectedHost = { ...testHost, checks };
 const { addEntry, resetIdentity, replayEntry, startCopy } = deviceLists(host);
 /** As the database gives them back. */
 const IN_30_DAYS = new Date(NOW.getTime() + 30 * 24 * 60 * 60 * 1_000);
@@ -54,12 +69,40 @@ type Said = {
   passkey?: { credential: Uint8Array; sealed: Uint8Array } | null;
   by?: Uuid;
   gone?: Uuid;
+  /** The passkey that was touched: the one that goes, when nothing else is said. */
+  touchedBy?: Uuid | null;
   /** Of a device that signs for itself, or is let in. */
   session?: Uuid;
 };
+const copyOf = async ({ account }: Phone): Promise<Uuid> => {
+  const [copy] = await db().execute<{ id: Uuid }>(
+    sql`select id from chat_copies where account_id = ${account}::uuid and state = 'current'`,
+    'objects',
+  );
+  return copy?.id ?? randomUUID();
+};
+/** Tells the checks that this device sealed these keys, for the copy there is or for a new one. */
+async function tellKeys(one: Phone, given: CopyIn): Promise<void> {
+  if (given === null) {
+    return;
+  }
+  const { version, from, keys } = given;
+  const copy = from === 0 ? randomUUID() : await copyOf(one);
+  for (const { to, sealed } of keys) {
+    told.set(sealed, { is: 'key', copy, version, by: idOf(one), to, front: null });
+  }
+}
+async function tellPieces(one: Phone, by: Uuid, pieces: readonly PieceWithData[]): Promise<void> {
+  const copy = await copyOf(one);
+  for (const { number, revision, key: version, data } of pieces) {
+    told.set(data, { is: 'piece', copy, version, by, number, revision });
+  }
+}
 /** The next entry of somebody's list, as the core of tests would sign it, with what comes beside it. */
 async function sign(one: Phone, said: Said) {
   const { action, device, copy = null, passkey, by, gone, session } = said;
+  const { touchedBy = action === 'recovery_remove' && by === undefined ? device : null } = said;
+  await tellKeys(one, copy);
   const last = await lastOf(one.account);
   const entry = makeFake({
     ...last,
@@ -71,6 +114,7 @@ async function sign(one: Phone, said: Said) {
       action.startsWith('recovery_') && action !== 'recovery_replace' ? 'recovery' : 'ios',
     by: by ?? idOf(one),
     gone: gone ?? null,
+    touchedBy,
   } as Entry);
   return db().transaction((tx) =>
     addEntry(tx, {
@@ -95,21 +139,14 @@ const turned = (version: number, ...to: Uuid[]) => ({
   keys: keysFor(version, ...to),
 });
 const start = (one: Phone, keys = keysFor(1, idOf(one)), now = NOW) =>
-  db().transaction((tx) =>
-    startCopy(tx, {
-      accountId: one.account,
-      deviceId: idOf(one),
-      version: 1,
-      from: 0,
-      keys,
-      now,
-    }),
-  );
+  turn(one, { version: 1, from: 0, keys }, now);
 /** The keys of a copy that is there, without an entry. */
-const turn = (one: Phone, copy: ReturnType<typeof turned>) =>
-  db().transaction((tx) =>
-    startCopy(tx, { accountId: one.account, deviceId: idOf(one), ...copy, now: NOW }),
+const turn = async (one: Phone, copy: ReturnType<typeof turned>, now = NOW) => {
+  await tellKeys(one, copy);
+  return db().transaction((tx) =>
+    startCopy(tx, { accountId: one.account, deviceId: idOf(one), ...copy, now }),
   );
+};
 /** The copies somebody can open, each with what its newest key says. */
 const read = async (one: Phone, reader: CopyReader = { device: idOf(one) }, now = NOW) => {
   const copies = await readCopies(db(), { accountId: one.account, reader, now });
@@ -135,10 +172,13 @@ const piece = (number: number, revision: number, key: number, ...data: number[])
   key,
   data: bytes(...data),
 });
-const write = (one: Phone, ...pieces: ReturnType<typeof piece>[]) =>
-  db().transaction((tx) =>
-    writeCopyPieces(tx, { accountId: one.account, deviceId: idOf(one), pieces, now: NOW }),
+const write = (one: Phone, ...pieces: PieceWithData[]) => writeBy(one, idOf(one), pieces);
+const writeBy = async (one: Phone, deviceId: Uuid, pieces: readonly PieceWithData[]) => {
+  await tellPieces(one, deviceId, pieces);
+  return db().transaction((tx) =>
+    writeCopyPieces(tx, { checks, accountId: one.account, deviceId, pieces, now: NOW }),
   );
+};
 const hold = async (
   one: Phone,
   of: { number: number; revision?: number; key?: number; bytes?: number; device?: Uuid },
@@ -161,25 +201,29 @@ const hold = async (
   );
   return { ...held, object: `copy/${id}` };
 };
-const arrived = (
+const arrived = async (
   one: Phone,
-  of: { number: number; revision?: number; device?: Uuid },
-  front: ReturnType<typeof piece>,
-) =>
-  db().transaction((tx) =>
-    settleCopyPiece(tx, {
-      accountId: one.account,
-      deviceId: of.device ?? idOf(one),
-      number: of.number,
-      revision: of.revision ?? 1,
-      front,
-      now: NOW,
-    }),
-  );
+  of: { number: number; revision?: number; device?: Uuid; data?: Uint8Array },
+  front: PieceWithData,
+) => {
+  const { number, revision = 1, device: deviceId = idOf(one) } = of;
+  const by = { accountId: one.account, deviceId, number, revision };
+  const held = await readHeldCopyPiece(db(), by);
+  const data = of.data ?? new Uint8Array(held?.bytes ?? 0);
+  await tellPieces(one, deviceId, [{ number, revision, key: 1, data }, front]);
+  return db().transaction((tx) => settleCopyPiece(tx, { ...by, checks, data, front, now: NOW }));
+};
+const takeAway = async (one: Phone, numbers: number[], front: PieceWithData) => {
+  await tellPieces(one, idOf(one), [front]);
+  const by = { checks, accountId: one.account, deviceId: idOf(one) };
+  return db().transaction((tx) => removeCopyPieces(tx, { ...by, numbers, front, now: NOW }));
+};
 const drop = async (now: Date) =>
   (await db().transaction((tx) => dropCopies(tx, { now, limit: 100 }))).objectKeys;
 const reset = async (account: Uuid, copy?: (self: Uuid) => CopyIn): Promise<Phone> => {
   const anew = await phone(account);
+  const keys = copy?.(idOf(anew)) ?? null;
+  await tellKeys(anew, keys);
   const { entry } = await anew.core.lists.reset(SECONDS + 60);
   const done = await db().transaction((tx) =>
     resetIdentity(tx, {
@@ -187,7 +231,7 @@ const reset = async (account: Uuid, copy?: (self: Uuid) => CopyIn): Promise<Phon
       sessionId: anew.session,
       entry,
       signedInAt: NOW,
-      copy: copy?.(idOf(anew)) ?? null,
+      copy: keys,
       now: NOW,
     }),
   );
@@ -418,8 +462,7 @@ describe('the keys of a copy', () => {
     expect(await write(one, front)).toMatchObject(due);
     expect(await hold(one, { number: 1 })).toMatchObject(due);
     expect(await arrived(one, { number: 1 }, front)).toMatchObject(due);
-    const away = { accountId: one.account, deviceId: idOf(one), numbers: [1], front, now: NOW };
-    expect(await db().transaction((tx) => removeCopyPieces(tx, away))).toMatchObject(due);
+    expect(await takeAway(one, [1], front)).toMatchObject(due);
     expect(await turn(one, turned(2, idOf(one), key))).toEqual({ ok: true });
     expect(await read(one)).toMatchObject([{ version: 2, isDue: false }]);
     expect(await write(one, piece(0, 2, 2, 2))).toMatchObject({ ok: true });
@@ -736,14 +779,10 @@ describe('the pieces of a copy', () => {
     const gone = { number: 1, device: tablet };
     expect(await arrived(one, gone, front)).toMatchObject(no('device_not_active'));
     expect(await hold(one, { ...gone, key: 2 })).toMatchObject(no('device_not_active'));
-    const byTablet = { accountId: one.account, deviceId: tablet, pieces: [front], now: NOW };
-    const written = await db().transaction((tx) => writeCopyPieces(tx, byTablet));
-    expect(written).toMatchObject(no('device_not_active'));
+    expect(await writeBy(one, tablet, [front])).toMatchObject(no('device_not_active'));
     // Of another account it is none either.
     const eve = await firstPhone(db());
-    const byEve = { ...byTablet, deviceId: idOf(eve) };
-    const strange = await db().transaction((tx) => writeCopyPieces(tx, byEve));
-    expect(strange).toMatchObject(no('device_not_active'));
+    expect(await writeBy(one, idOf(eve), [front])).toMatchObject(no('device_not_active'));
 
     expect(await arrived(one, { number: 1 }, front)).toMatchObject(no('copy_moved'));
     expect(await write(one, piece(0, 2, 1, 2))).toMatchObject(no('copy_moved'));
@@ -755,20 +794,10 @@ describe('the pieces of a copy', () => {
     await write(one, ...[1, 2, 3].map((n) => piece(n, 1, 1, n, n)));
     const { object } = await hold(one, { number: 4 });
     expect(await arrived(one, { number: 4 }, piece(0, 2, 1, 2))).toMatchObject({ ok: true });
-    const takeAway = (numbers: number[], front: ReturnType<typeof piece>) =>
-      db().transaction((tx) =>
-        removeCopyPieces(tx, {
-          accountId: one.account,
-          deviceId: idOf(one),
-          numbers,
-          front,
-          now: NOW,
-        }),
-      );
-    expect(await takeAway([2, 4], piece(0, 2, 1, 9))).toMatchObject(no('copy_moved'));
+    expect(await takeAway(one, [2, 4], piece(0, 2, 1, 9))).toMatchObject(no('copy_moved'));
     const front = piece(0, 3, 1, 3);
-    expect(await takeAway([2, 4], front)).toEqual({ ok: true });
-    expect(await takeAway([2, 4], front)).toEqual({ ok: true });
+    expect(await takeAway(one, [2, 4], front)).toEqual({ ok: true });
+    expect(await takeAway(one, [2, 4], front)).toEqual({ ok: true });
     const [copy] = await read(one);
     expect(copy).toMatchObject({ highest: 4, revisions: { front: 3, highest: null } });
     const copyId = copy?.id ?? '';
@@ -827,6 +856,201 @@ describe('the pieces of a copy', () => {
     expect(await page(highest + 1, 4, 1)).toEqual([[4], true]);
     expect(await page(1, 4, 1_000)).toEqual([[], false]);
   });
+});
+
+describe('what no device of the list sealed', () => {
+  /** Somebody whose core made the copy, with a front piece of its own. */
+  async function made() {
+    const one = await firstPhone(db());
+    const { core, account: accountId, session: sessionId } = one;
+    const deviceId = idOf(one);
+    const by = { checks, accountId, deviceId, now: NOW };
+    const setup = await addPasskey(core, 1, SECONDS);
+    const { copy, passkey } = setup;
+    const { device, sealed } = passkey;
+    const given = { credential: bytes(9), sealed };
+    const enter = (keys: CopyIn) =>
+      db().transaction((tx) =>
+        addEntry(tx, {
+          accountId,
+          sessionId,
+          entry: setup.entry,
+          expected: 1,
+          copy: keys,
+          passkey: given,
+          now: NOW,
+        }),
+      );
+    const put = (...pieces: ArchivePiece[]) =>
+      db().transaction((tx) => {
+        const all = pieces.map(({ bytes: data, ...of }) => ({ ...of, data }));
+        return writeCopyPieces(tx, { ...by, pieces: all });
+      });
+    const keys = (of: NonNullable<CopyIn>) =>
+      db().transaction((tx) => startCopy(tx, { accountId, deviceId, ...of, now: NOW }));
+    const begun = async () => {
+      expect(await enter(copy)).toMatchObject({ ok: true });
+      await core.lists.accepted(setup.entry);
+      await core.recovery.seen(null, SECONDS);
+      const front = await core.recovery.front('one', SECONDS);
+      expect(await put(front)).toMatchObject({ ok: true });
+      await core.recovery.taken(front.revision);
+      return front;
+    };
+    if (copy === null) {
+      throw new Error('No key came with the passkey.');
+    }
+    return { one, core, by, copy, passkey: device, enter, put, keys, begun };
+  }
+  type Sealed = { is: string; by: Uuid; key: { copy: Uuid }; list: { number: number } };
+  /** The same bytes, with something else in them. */
+  const changed = (from: Uint8Array, is: string, change: (sealed: Sealed) => void): Uint8Array => {
+    const sealed = readFake<Sealed>(from, is);
+    change(sealed);
+    return makeFake(sealed);
+  };
+
+  it('is no key of the copy, and the entry it came with is not stored', async () => {
+    const { one, passkey, copy, enter } = await made();
+    const [mine, theirs] = copy.keys as [CopyKey, CopyKey];
+    const other = (change: (sealed: Sealed) => void) => ({
+      ...copy,
+      keys: [mine, { ...theirs, sealed: changed(theirs.sealed, 'copy_key', change) }],
+    });
+    for (const wrong of [
+      // Rubbish, for somebody else, by somebody else, under the list of before, of two copies.
+      { ...copy, keys: [mine, { ...theirs, sealed: bytes(1, 2, 3) }] },
+      { ...copy, keys: [mine, { ...theirs, sealed: mine.sealed }] },
+      other((sealed) => (sealed.by = randomUUID())),
+      other((sealed) => (sealed.by = passkey)),
+      other((sealed) => (sealed.list.number = 1)),
+      other((sealed) => (sealed.key.copy = randomUUID())),
+    ]) {
+      expect(await enter(wrong)).toEqual(no('copy_invalid'));
+    }
+    expect((await lastOf(one.account)).number).toBe(1);
+    expect(await enter(copy)).toMatchObject({ ok: true });
+    // The device that begins a copy names it.
+    const { key } = readFake<Sealed>(mine.sealed, 'copy_key');
+    expect(await read(one)).toMatchObject([{ id: key.copy }]);
+    // Nobody else begins one of that name.
+    const eve = await made();
+    const same = eve.copy.keys.map(({ to, sealed }) => ({
+      to,
+      sealed: changed(sealed, 'copy_key', (of) => (of.key.copy = key.copy)),
+    }));
+    expect(await eve.enter({ ...eve.copy, keys: same })).toEqual(no('copy_invalid'));
+  });
+
+  it('is no key after a front that is not there', async () => {
+    const { one, core, keys, begun } = await made();
+    const front = await begun();
+    const { copy } = await core.recovery.turn({ from: 1, front: front.bytes });
+    const hash = checks.hashOf(front.bytes);
+    const naming = (named: { revision: number; hash: string } | null) => ({
+      ...copy,
+      keys: copy.keys.map(({ to, sealed }) => ({
+        to,
+        sealed: changed(sealed, 'copy_key', ({ key }) => Object.assign(key, { front: named })),
+      })),
+    });
+    const { revision } = front;
+    for (const wrong of [
+      { revision: revision + 1, hash },
+      { revision, hash: checks.hashOf(bytes(1)) },
+    ]) {
+      expect(await keys(naming(wrong))).toEqual(no('copy_invalid'));
+    }
+    expect(await read(one)).toMatchObject([{ version: 1 }]);
+    expect(await keys(naming({ revision, hash }))).toEqual({ ok: true });
+    expect(await read(one)).toMatchObject([{ version: 2 }]);
+  });
+
+  it('is no piece, and one from before the list went on is sealed again', async () => {
+    const { one, core, by, put, begun } = await made();
+    await begun();
+    const first = await core.recovery.piece({ number: 1, revision: 1, lines: [] }, SECONDS);
+    const front = await core.recovery.front('two', SECONDS);
+    const wrong = changed(first.bytes, 'piece', (sealed) => (sealed.by = randomUUID()));
+    for (const pieces of [
+      [{ ...first, bytes: bytes(1, 2) }, front],
+      [{ ...first, bytes: wrong }, front],
+      // The place of one with the bytes of another.
+      [{ ...first, bytes: front.bytes }, front],
+      [first, { ...front, bytes: first.bytes }],
+    ]) {
+      expect(await put(...pieces)).toEqual({ ...no('copy_invalid'), state: null });
+    }
+    expect(await read(one)).toMatchObject([{ highest: 0, revisions: { front: 1 } }]);
+
+    // A large one is looked at when it arrived, and has to be as long as was said.
+    const place = { ...first, id: randomUUID(), objectKey: 'copy/large' };
+    const size = first.bytes.length;
+    const held = { ...by, ...place, bytes: size };
+    expect(await db().transaction((tx) => holdCopyPiece(tx, held))).toMatchObject({ ok: true });
+    const settle = (data: Uint8Array) =>
+      db().transaction((tx) => {
+        const given = { ...front, data: front.bytes };
+        return settleCopyPiece(tx, { ...by, number: 1, revision: 1, data, front: given });
+      });
+    for (const data of [new Uint8Array(size), wrong, first.bytes.slice(1)]) {
+      expect(await settle(data)).toMatchObject(no('copy_invalid'));
+    }
+
+    // Somebody comes onto the list meanwhile.
+    const { entry, passkey } = await addPasskey(core, 2, SECONDS);
+    const entered = await db().transaction((tx) =>
+      addEntry(tx, {
+        accountId: one.account,
+        sessionId: one.session,
+        entry,
+        expected: 2,
+        passkey: { credential: bytes(9, 2), sealed: passkey.sealed },
+        now: NOW,
+      }),
+    );
+    expect(entered).toMatchObject({ ok: true });
+    expect(await put(first, front)).toEqual({ ...no('list_changed'), state: null });
+    expect(await settle(first.bytes)).toEqual({ ...no('list_changed'), state: null });
+    await core.lists.accepted(entry);
+    const again = await core.recovery.piece({ number: 1, revision: 1, lines: [] }, SECONDS);
+    const next = await core.recovery.front('two', SECONDS);
+    expect(await put(again, next)).toMatchObject({ ok: true });
+  });
+
+  it('is found out also where the list left no state, or an old one', async () => {
+    const { one, core, put, begun } = await made();
+    await begun();
+    for (const [n, state] of [null, bytes(1)].entries()) {
+      const of = sql`account_id = ${one.account}::uuid`;
+      await db().execute(sql`update chat_identities set list_state = ${state} where ${of}`);
+      const lines = { number: n + 1, revision: 1, lines: [] };
+      const { bytes: sealed, ...place } = await core.recovery.piece(lines, SECONDS);
+      const wrong = changed(sealed, 'piece', (it) => (it.by = randomUUID()));
+      expect(await put({ ...place, bytes: wrong })).toMatchObject(no('copy_invalid'));
+      expect(await put({ ...place, bytes: sealed })).toMatchObject({ ok: true });
+      const [kept] = await db().execute<{ state: Uint8Array | null }>(
+        sql`select list_state as state from chat_identities where ${of}`,
+        'objects',
+      );
+      expect(readFake(kept?.state ?? bytes(), 'state of a list')).toMatchObject({
+        account: one.account,
+      });
+    }
+  });
+});
+
+it('a passkey goes only with the touch of one on the list', async () => {
+  const { one, key } = await withCopy();
+  const second = randomUUID();
+  await sign(one, { action: 'recovery_add', device: second, passkey: passkeyOf(2) });
+  const off = { action: 'recovery_remove', device: key } as const;
+  expect(await sign(one, { ...off, touchedBy: null })).toEqual(no('passkey_needed'));
+  expect(await read(one, byPasskey())).toHaveLength(1);
+  expect(await sign(one, { ...off, touchedBy: second })).toMatchObject({ ok: true });
+  // One that signs for itself was touched for it.
+  const self = { action: 'recovery_remove', device: second, by: second } as const;
+  expect(await sign(one, self)).toMatchObject({ ok: true });
 });
 
 it('after a restore of the database who went has no key of the copy any more', async () => {

@@ -81,8 +81,17 @@ export const PROTECTED_LIMITS = {
   filePieceBytes: 64 * KB,
   /** The largest file before it is encrypted. The application may allow less for a kind. */
   fileBytes: 250 * MB,
-  /** Lines of one piece, before they are encrypted. */
-  archivePieceBytes: 1 * MB,
+  /** Passkeys of one list that bring a device back. They count apart from the devices. */
+  recoveryKeysPerAccount: 5,
+  /** Lines of one piece of the copy, before they are encrypted. */
+  archivePieceBytes: 256 * KB,
+  /**
+   * The front of the copy as it is sent, sealed and signed: a page that is being closed can send no more than
+   * 64 KB, and base64 and the request come on top. A piece in its index takes 56 bytes.
+   */
+  archiveFrontBytes: 46 * KB,
+  /** So long the core keeps what a passkey gave, unless it was let go before. */
+  passkeyHeldSeconds: 120,
 } as const;
 
 /** The most bytes of each thing that travels. Whatever is larger is refused before it is read. */
@@ -107,7 +116,7 @@ export const PROTECTED_BYTES_MAX = {
   compareCode: 256,
   logProof: 256 * KB,
   recoveryKey: 8 * KB,
-  /** The key of the sealed copy for one device or passkey, with those before it. */
+  /** One key of the copy, sealed for one device or passkey: about 4 KB, and 32 bytes for each older version. */
   copyKey: 16 * KB,
   /** A piece of the copy in a request or an answer itself; a larger one is an object. */
   copyPiece: 64 * KB,
@@ -130,13 +139,14 @@ export const PROTECTED_FORMATS = {
   deviceProof: { number: 11, version: 1 },
   file: { number: 12, version: 1 },
   recoveryKey: { number: 13, version: 1 },
-  archivePiece: { number: 14, version: 1 },
+  archivePiece: { number: 14, version: 2 },
   record: { number: 15, version: 1 },
   logValue: { number: 16, version: 1 },
   linkOffer: { number: 17, version: 2 },
   rosterChange: { number: 19, version: 1 },
   logState: { number: 20, version: 1 },
   listHead: { number: 21, version: 1 },
+  copyKey: { number: 22, version: 1 },
 } as const;
 
 // ---------------------------------------------------------------------------------------------------
@@ -232,17 +242,20 @@ export type IncomingState =
   | 'unreadable'
   | 'missing';
 
+/** What a screen says of coming back with a passkey. */
 export type RecoveryState =
+  /** No passkey on the own list, and more than one device. */
   | 'off'
   | 'only_this_device'
   /**
-   * This device made the recovery key on the own list, and no passkey was seen to open the archive.
-   * Such a key alone may be taken away without the person: `remove`, then `create`.
+   * This device made every recovery key on the own list, and saw no passkey open the copy. Such a key alone
+   * may be taken away without the person: `remove`, then `create`.
    */
   | 'unfinished'
   | 'ready'
+  /** Nothing was written for `renewAfterSeconds`. */
   | 'stale'
-  /** The key on the list is another device's, and may be a good one. */
+  /** This device has no key of the copy, or an old one: `open` with the one the server has for it. */
   | 'unavailable_here';
 
 // ---------------------------------------------------------------------------------------------------
@@ -309,10 +322,24 @@ export const PROTECTED_ERRORS = [
   'log_proof_invalid',
   'log_split',
   'file_damaged',
+  /** It is not what a device of this list wrote, or was changed, or this passkey does not open it. */
   'archive_damaged',
+  /** The server gave an older state of the copy than this device or its key knows, or there is a newer one. */
+  'archive_older',
+  /** The front would be larger than `archiveFrontBytes`: texts have to move from it into a piece. */
+  'archive_full',
+  /**
+   * This device cannot open the key of the copy, or has none of now. Taking a device off works all the same.
+   */
+  'copy_key_unavailable',
   /** This passkey, browser or phone gives no secret for an archive. */
   'passkey_unsupported',
   'passkey_cancelled',
+  /**
+   * This device came onto the list a short time ago, so this takes the touch of a passkey that is on it, or
+   * some days. Nothing was signed. See `PasskeyTouch`.
+   */
+  'passkey_needed',
   /** The key of the system's store is gone or locked. */
   'keys_unavailable',
   'state_old',
@@ -338,8 +365,8 @@ export class ProtectedError extends Error {
 
 /**
  * A sealed record of the core. Its value is encrypted under a key that only the core reaches; the key
- * names what it belongs to: `device`, `contact/<account>`, `package/<part>`, `recovery` and
- * `chat/<chat>/<part>`. The core's own names are given back as they are.
+ * names what it belongs to: `device`, `contact/<account>`, `recalled/<account>`, `package/<part>`,
+ * `recovery` and `chat/<chat>/<part>`. The core's own names are given back as they are.
  */
 export type StateRecord = { key: string; value: Uint8Array };
 /** `null` takes the record away. */
@@ -360,6 +387,8 @@ export type ListAction =
   | 'add'
   | 'remove'
   | 'replace'
+  /** In a full list: one device goes and one that showed its code comes, in one entry. */
+  | 'swap'
   | 'recovery_add'
   | 'recovery_remove'
   /** A device that comes back with the passkey takes the place of another in a full list. */
@@ -377,8 +406,10 @@ export type ListEntryView = {
   deviceClass: DeviceClass;
   /** Who signed it: the device itself for `first` and `replace`. */
   by: Uuid;
-  /** Whose place was taken: for `recovery_replace` alone. */
+  /** Whose place was taken: for `swap` and `recovery_replace` alone. */
   gone: Uuid | null;
+  /** The recovery key whose passkey was touched for it, beside the device that signed. */
+  touchedBy: Uuid | null;
   time: UnixSeconds;
 };
 
@@ -439,6 +470,24 @@ export type LearnedList = Moved & { contact: ContactView; news: readonly ListEnt
 
 export type SignedEntry = Moved & { entry: Uint8Array; view: ListEntryView };
 
+/**
+ * The key of the copy, for the request that carries the entry. `from`: the version it follows, 0 for a copy
+ * that begins with it. When somebody goes there is a new version, with a key for everybody who stays. When
+ * somebody only comes, `version` is `from` and there is one key, for the one who comes.
+ */
+export type CopyKeys = {
+  version: number;
+  from: number;
+  /** `to`: a device or a recovery key of the list as it is after the entry. */
+  keys: readonly { to: Uuid; sealed: Uint8Array }[];
+};
+/**
+ * `copy` is null when this device has no key of the copy, or an old one, when it takes off itself, and when
+ * the last passkey goes. The entry goes to the server as it is. Unless there are keys with it, a copy is due
+ * after somebody went: the next device makes the key (`recovery.turn`) before it writes.
+ */
+export type EntryWithCopy = SignedEntry & { copy: CopyKeys | null };
+
 // ---------------------------------------------------------------------------------------------------
 // Linking a device
 
@@ -468,8 +517,12 @@ export type LinkApproval = Moved & {
   entry: Uint8Array;
   /** Only the device that showed the code can open it, and only one that saw the code can make it. */
   answer: Uint8Array;
-  /** The change that brings the new device into the own group. */
+  /**
+   * The change that brings the new device into the own group, and the one that goes out of it at a swap.
+   */
   ownChange: PreparedChange;
+  /** As in `EntryWithCopy`. When there is no copy yet, `recovery.begin` before makes one. */
+  copy: CopyKeys | null;
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -963,12 +1016,7 @@ export type ProtectedContent =
   /** Sent again after a break, with the last part that came. */
   | { t: 'own_history_wanted'; request: Uuid; device: Uuid; after: number | null }
   /** Packages of a new device, one for each chat, for the device that takes it in: `count` files. */
-  | ({ t: 'own_packages'; device: Uuid; count: number } & Stored)
-  /**
-   * What the other own devices write the archive to. A public key, not a secret. It counts for the
-   * recovery key it names alone, `device`, and a later one takes the place of an earlier one.
-   */
-  | { t: 'own_archive'; device: Uuid; key: Base64Url; credential: Base64Url };
+  | ({ t: 'own_packages'; device: Uuid; count: number } & Stored);
 
 /** A person who was ever protected, and what the screens show before anything is fetched. */
 export type OwnContactNote = {
@@ -982,11 +1030,20 @@ export type OwnContactNote = {
   name: string | null;
   picture: string | null;
 };
+/** The part of the note that the core holds a list against. */
+export type RecalledContact = Pick<
+  OwnContactNote,
+  'account' | 'identity' | 'listNumber' | 'listHash' | 'firstSeen' | 'comparedAt'
+>;
 export type OwnChatNote = {
   chat: Uuid;
   kind: ChatKind;
   period: number;
   isRequest: boolean;
+  /** As in `ChatBrief`: only the person's own yes ends it, also on a device that comes back. */
+  waitsForYes: boolean;
+  /** Who is in it, so that a device that comes back can name the chat before it is in it again. */
+  people: readonly Uuid[];
   readPlace: number;
   clearedAt: UnixSeconds | null;
   /** Null: not muted. 0: until the person says otherwise. */
@@ -1043,42 +1100,109 @@ export interface FileOpener {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Recovery
+// Recovery: the sealed copy of a person's chats, and the passkeys that bring a device back
 
 /**
- * Where the secret of a passkey comes from. On the web a page asks for it and hands it over; on a phone
- * the module asks by itself, so that no secret passes through JavaScript. `options` is the request of
- * WebAuthn as JSON without `extensions`: the module adds the salt.
+ * What a passkey gave. On the web a page asks for it and hands it over. On a phone the module asks
+ * (`PhoneCore.askPasskey`), keeps the secret, and names it here: it never passes through JavaScript.
  */
 export type PasskeySecret =
-  { type: 'prf'; credential: Base64Url; output: Uint8Array } | { type: 'ask'; options: string };
+  { type: 'prf'; credential: Base64Url; output: Uint8Array } | { type: 'asked'; id: Uuid };
 
 /** The salt both platforms ask the passkey with. */
 export const PASSKEY_PRF_SALT = 'protected-chat recovery v1';
 
-export type RecoverySetup = Moved & {
-  /** The recovery key as an entry of the device list. */
-  entry: Uint8Array;
+/**
+ * Stands for a passkey that was touched. It opens nothing by itself and is worth nothing outside this core.
+ * What stands behind it is in the memory alone: until `restore` was `accepted`, `letGo`, or
+ * `passkeyHeldSeconds` later. After that a call that names it is `passkey_cancelled`.
+ */
+export type HeldPasskey = Uuid;
+
+/**
+ * "With the touch of a passkey": its signing key signs the same entry beside the device. `held` is what was
+ * touched, `passkey` the `sealed` of its `SealedPasskey`, as the server has it.
+ *
+ * Who came first wins. A device takes off itself and every one that came after it, whenever it wants. For an
+ * earlier one, and for a passkey, it has to be on the list for `newDeviceNoticeSeconds`, or a passkey of the
+ * list is touched. A passkey is added by the first device of the list as well. Without that the call is
+ * `passkey_needed`.
+ */
+export type PasskeyTouch = { held: HeldPasskey; passkey: Uint8Array };
+
+/** What the server keeps of one passkey for as long as its key is on the list. */
+export type SealedPasskey = {
   /** The id of the recovery key on the list. */
   device: Uuid;
-  /** What the archive is written to: goes to the other own devices as `own_archive`, with `device`. */
-  key: Uint8Array;
-  /**
-   * The recovery key: random, and sealed for a key that only the passkey gives. The server keeps it
-   * beside the archive.
-   */
-  sealed: Uint8Array;
   credential: Base64Url;
+  /** The signing key of the recovery: random, made with the touch, and sealed for this passkey alone. */
+  sealed: Uint8Array;
 };
-export type ArchivePiece = Moved & { number: number; bytes: Uint8Array };
+export type RecoverySetup = EntryWithCopy & { passkey: SealedPasskey };
+
+/** A piece as the server takes it. Number 0 is the front. `key`: the version of the key it is sealed for. */
+export type ArchivePiece = Moved & {
+  number: number;
+  revision: number;
+  key: number;
+  bytes: Uint8Array;
+};
 export type ArchiveLine =
   | { a: 'contact'; note: OwnContactNote }
   | { a: 'chat'; note: OwnChatNote }
-  | { a: 'text'; line: HistoryLine }
-  | { a: 'removed'; chat: Uuid; message: Uuid };
+  | { a: 'text'; line: HistoryLine };
+
+/** What a front says. `data` is the client's, as it was written. */
+export type ArchiveFront = {
+  data: string;
+  revision: number;
+  /** The pieces that belong to it, the highest number first. */
+  pieces: readonly { number: number; revision: number }[];
+  /**
+   * A device of the list signed this one, and nobody can read it: `data` is empty, and `pieces` are those
+   * known before. The next front comes after it all the same, written from what this device has.
+   */
+  isDamaged: boolean;
+};
+
+export type RecoveryView = {
+  state: RecoveryState;
+  /** The recovery keys on the own list. */
+  passkeys: readonly {
+    device: Uuid;
+    since: UnixSeconds;
+    /** False alone for one that this device made without having seen its passkey open the copy. */
+    isChecked: boolean;
+  }[];
+  /**
+   * The copy as this device knows it. `isKeyOld`: somebody went from the list since, or it never counted.
+   * `front`: the revision of the newest front this device read or knows to be taken, null before that.
+   */
+  copy: { version: number; isKeyOld: boolean; front: number | null } | null;
+};
+
+/** What the server gives to whoever touches a passkey: the list and the copy that belong together. */
+export type GivenBack = {
+  /** The whole list. */
+  entries: readonly Uint8Array[];
+  /** `sealed` of `SealedPasskey`. */
+  passkey: Uint8Array;
+  /**
+   * The keys of the copy that were sealed for this passkey, the newest first, each with the version that the
+   * server names beside it. Empty when there is no copy. The newest that opens counts, so that one that a
+   * thief made for nobody hides nothing.
+   */
+  copies: readonly { version: number; sealed: Uint8Array }[];
+  /** The newest first. Empty when there is none. */
+  fronts: readonly Uint8Array[];
+};
+
 export type RecoveredDevice = Moved & {
   /** The new device's entry, signed by the recovery key. */
   entry: Uint8Array;
+  /** Null when the server had no copy, or has the entry already. */
+  copy: CopyKeys | null;
+  front: ArchiveFront | null;
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -1168,10 +1292,17 @@ export interface ProtectedCore {
     first(now: UnixSeconds): Promise<SignedEntry>;
     /** A new identity after all devices were lost. */
     reset(now: UnixSeconds): Promise<SignedEntry>;
-    remove(device: Uuid, now: UnixSeconds): Promise<SignedEntry>;
+    /**
+     * Of the copy: read its newest front first (`recovery.seen`), for the new key names it. A device that
+     * takes off itself makes no key, for it would know it: the next one does (`recovery.turn`).
+     */
+    remove(device: Uuid, now: UnixSeconds, touch?: PasskeyTouch | null): Promise<EntryWithCopy>;
     /** This device, whose keys lost their place, under new keys. */
-    replace(now: UnixSeconds): Promise<SignedEntry>;
-    /** The own entry stands: the server took it. */
+    replace(now: UnixSeconds): Promise<EntryWithCopy>;
+    /**
+     * The own entry stands: the server took it, and the keys of the copy that were made for it count. A
+     * device that came back with a passkey is `active` from here on.
+     */
     accepted(entry: Uint8Array): Promise<Moved & { list: ListView }>;
     /**
      * Gives up an entry this device signed, so that another one can be signed under its number. Only when it
@@ -1180,6 +1311,14 @@ export interface ProtectedCore {
      */
     release(entry: Uint8Array): Promise<Moved>;
     learn(input: LearnInput): Promise<LearnedList>;
+    /**
+     * What the copy or another own device says of people, before the first `learn` of any of them. Else a new
+     * device meets everybody for the first time, and a server could show it somebody else unnoticed. With
+     * it the list that comes is held against the word: another identity is a change with its line, a shorter
+     * list `list_older`, another one `list_fraud`. Whoever this device knows already stays as they are.
+     * `isFormer`: out of the copy of an identity this account had before. What was compared then is over.
+     */
+    recall(notes: readonly RecalledContact[], isFormer: boolean): Promise<Moved>;
     contact(account: Uuid, now: UnixSeconds): Promise<ContactView>;
     own(now: UnixSeconds): Promise<ListView | null>;
     /**
@@ -1200,8 +1339,17 @@ export interface ProtectedCore {
     show(now: UnixSeconds, entries: readonly Uint8Array[]): Promise<LinkCode>;
     /** The old device, from its devices screen alone. */
     read(text: string, offer: Uint8Array, now: UnixSeconds): Promise<LinkRequestView>;
-    /** After the person unlocked the phone. */
-    approve(request: Uuid, now: UnixSeconds): Promise<LinkApproval>;
+    /**
+     * After the person unlocked the phone. `gone`: the one device that goes for the new one. Only a full list
+     * allows it, and wants it: without it `approve` is `too_many_devices` there. Never this device itself.
+     * `touch` as for `lists.remove`, when `gone` came before this device.
+     */
+    approve(
+      request: Uuid,
+      now: UnixSeconds,
+      gone?: Uuid | null,
+      touch?: PasskeyTouch | null,
+    ): Promise<LinkApproval>;
     /** The new device. `entries` are the whole list, the own one included. */
     finish(
       input: {
@@ -1335,47 +1483,131 @@ export interface ProtectedCore {
   };
 
   readonly recovery: {
-    state(now: UnixSeconds): Promise<RecoveryState>;
-    /** One passkey, one archive: another passkey begins a new one. */
-    create(secret: PasskeySecret, now: UnixSeconds): Promise<RecoverySetup>;
-    /** Whether the passkey really opens the archive. "Ready" is shown only after it. */
-    check(secret: PasskeySecret, sealed: Uint8Array): Promise<Moved & { opens: boolean }>;
-    /** Two devices may write at once: the server takes one, and the other calls again. */
-    add(
-      lines: readonly ArchiveLine[],
-      /** One more than the pieces the server has. */
+    state(now: UnixSeconds): Promise<RecoveryView>;
+
+    /**
+     * Takes in what a passkey gave, once for all calls that follow. Two at a time, for a new passkey is added
+     * with the touch of one that is there: a third ends the first.
+     */
+    hold(
+      secret: PasskeySecret,
+      now: UnixSeconds,
+    ): Promise<{ held: HeldPasskey; credential: Base64Url }>;
+    letGo(held: HeldPasskey): Promise<void>;
+
+    /**
+     * Begins a copy, without a passkey. What was known of one before is dropped here. `copy` has a key for
+     * everybody on the list. It can go to the server alone, or with the next entry, which gives the keys
+     * again, with one for whoever comes.
+     */
+    begin(now: UnixSeconds): Promise<Moved & { copy: CopyKeys }>;
+    /**
+     * Puts a passkey on the list. Begins a copy when this device knows of none. With an old key of the copy
+     * it is `copy_key_unavailable`. `touch`: another passkey, one that is on the list already.
+     */
+    create(
+      held: HeldPasskey,
+      now: UnixSeconds,
+      touch?: PasskeyTouch | null,
+    ): Promise<RecoverySetup>;
+    /**
+     * Whether the passkey really opens everything, with the bytes as the server gives them back. "Ready" is
+     * shown only after it. With the same `held` as `create`, so there is no second touch. A device without
+     * the key of the copy, or with an older one, has it from here on.
+     */
+    check(
+      held: HeldPasskey,
+      given: { passkey: Uint8Array; copy: Uint8Array },
+      now: UnixSeconds,
+    ): Promise<Moved & { opens: boolean }>;
+    /**
+     * Takes one passkey off the list. With the last one the server sets the copy aside. `touch` may be the
+     * one of the very passkey that goes.
+     */
+    remove(device: Uuid, now: UnixSeconds, touch?: PasskeyTouch | null): Promise<EntryWithCopy>;
+
+    /**
+     * The key of the copy as the server has it for this device: after a linking, after another device has
+     * taken somebody off, and whenever the server names another version than `state`. It says as well that a
+     * copy this device began has been taken.
+     */
+    open(sealed: Uint8Array, now: UnixSeconds): Promise<Moved>;
+    /**
+     * The next version of the key for everybody on the list, without an entry: somebody went from the list and
+     * nobody has made one since (`isKeyOld`), or the newest does not open here. `from` is the version that the
+     * server has, `front` its newest front, null when there is none; what the front says is answered. The new
+     * key counts after `open` with the own one, once the server has taken it. When another device was faster
+     * the server refuses, and its key is opened in place of this one.
+     */
+    turn(given: {
+      from: number;
+      front: Uint8Array | null;
+    }): Promise<Moved & { copy: CopyKeys; front: ArchiveFront | null }>;
+
+    /**
+     * The front as the server has it, null when there is none yet. An active device reads it before it
+     * writes its first one, and whenever another device was faster.
+     */
+    seen(
+      front: Uint8Array | null,
+      now: UnixSeconds,
+    ): Promise<Moved & { front: ArchiveFront | null }>;
+    /**
+     * Any piece at any time, in any order. `archive_older`: the front names a later one. A later one than the
+     * front names counts as long as the device that wrote it is on the list. A piece of the former copy that
+     * `readFormer` opened is read as well.
+     */
+    read(
       number: number,
+      bytes: Uint8Array,
+    ): Promise<Moved & { revision: number; lines: readonly ArchiveLine[] }>;
+    /**
+     * A new piece, or a known one written again: `revision` is one more than the one before, 1 for the first.
+     * The next `front` names it, so it has to be with the server before that front, or go with it.
+     */
+    piece(
+      input: { number: number; revision: number; lines: readonly ArchiveLine[] },
       now: UnixSeconds,
     ): Promise<ArchivePiece>;
-    /** A device without any other one: opens the archive and signs itself in. */
+    /**
+     * The front with the client's own data, about 25 KB with 256 pieces. Asked again before `taken`, it has
+     * the same revision. `archive_older` before the one that is there was `seen`.
+     */
+    front(data: string, now: UnixSeconds): Promise<ArchivePiece>;
+    /** The server has taken the front of this revision, and with it every piece it names. */
+    taken(revision: number): Promise<Moved>;
+
+    /**
+     * A device without any other one comes back. Nothing is asked of the person again: until the server has
+     * taken the entry this may be called as often as needed, also with a longer list, and it gives the same
+     * entry. For another `gone` the first one is given up with `lists.release`, else it is `entry_pending`.
+     * `list_older`: the server gave a shorter list than the copy knows, and nothing was signed. When the key
+     * is due, this device makes the next one with its entry. After `lists.accepted` the device is `active`
+     * and reads the pieces, the newest first.
+     */
     restore(
-      secret: PasskeySecret,
-      given: {
-        entries: readonly Uint8Array[];
-        sealed: Uint8Array;
-        /**
-         * The last piece of the archive, null when there is none. It says up to which entry the list went:
-         * when the server gives a shorter one, `restore` throws `list_older` and signs nothing.
-         */
-        newest: Uint8Array | null;
+      held: HeldPasskey,
+      given: GivenBack & {
         /**
          * The one device the person gives up for this one. Only a full list allows it, and wants it:
          * without it `restore` throws `too_many_devices` there.
          */
-        gone?: Uuid;
+        gone?: Uuid | null;
       },
       now: UnixSeconds,
     ): Promise<RecoveredDevice>;
+
     /**
-     * From 1 on, in order. A piece that is refused is passed: its writer was no device of this
-     * account, or the bytes were changed. But `list_older` ends the restoring: the piece was written
-     * on a longer list than the one the server gave.
+     * After a fresh start: the copy of a former identity, to read and never to write. `entries` is the list
+     * of then, and neither `copies` nor `fronts` is empty. Kept in the memory alone, until `leaveFormer` or
+     * the core is closed.
      */
-    read(bytes: Uint8Array): Promise<Moved & { lines: readonly ArchiveLine[] }>;
-    /** After the last piece: the device is `active`. */
-    done(): Promise<Moved>;
-    /** The entry takes the recovery key off the list, and the server deletes the archive with it. */
-    remove(now: UnixSeconds): Promise<SignedEntry>;
+    readFormer(
+      held: HeldPasskey,
+      given: GivenBack,
+      now: UnixSeconds,
+    ): Promise<{ front: ArchiveFront }>;
+    leaveFormer(): Promise<void>;
   };
 
   readonly log: {
@@ -1435,6 +1667,13 @@ export type PhoneCore = {
    * keeps it out of every backup and sets the system's file protection on it: open after the first unlock.
    */
   storeDirectory(): Promise<string>;
+  /**
+   * One window for signing in and for the chats, before any core is open. `options` is the request of WebAuthn
+   * as JSON without `extensions`: the module adds the salt. `answer` is what the passkey says for signing in,
+   * as JSON, without the secret: that stays in the module, for one `recovery.hold` and
+   * `passkeyHeldSeconds` at most. `secret` is null when the passkey gave none; signing in works all the same.
+   */
+  askPasskey(options: string): Promise<{ answer: string; secret: PasskeySecret | null }>;
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -1477,11 +1716,16 @@ export const PROTECTED_SERVER_ERRORS = {
   copy_missing: 409,
   /** Another device was faster. The answer has a `CopyState`. */
   copy_moved: 409,
-  /** Not one key for each on the list, or one from somebody who goes. */
+  /**
+   * Not one key for each on the list, one from somebody who goes, or a key or piece that no device of the
+   * list signed for the place it is sent to.
+   */
   copy_invalid: 400,
   copy_full: 409,
   proof_invalid: 403,
   device_not_active: 403,
+  /** Only the touch of a passkey on the list takes one off. */
+  passkey_needed: 403,
   too_many_changes: 429,
   /** One renewal more than `renewalsPerDay`: `dropped`, and again on another day. */
   later: 429,
@@ -1753,15 +1997,18 @@ export type QueueAnswer = {
   rejoins: readonly (DeviceRef & { package: Base64Url })[];
 };
 
-/** The key of the sealed copy, once for each device and each passkey on the list. */
-export type CopyKeys = readonly { to: Uuid; sealed: Base64Url }[];
 /**
- * Beside an entry of the list, or alone. `version` is one after `from`: a key for everybody on the list. It is
+ * The key of the sealed copy, once for each device and each passkey on the list: beside an entry, or alone.
+ * `version` is one after `from`: a key for everybody on the list. It is
  * `from` itself: one for whoever comes with the entry. Whoever takes themselves off gives none. Where somebody
  * goes and no new version comes, the copy is due for one (`isDue`), and the next on the list turns the key
- * before a piece is written. 409 `copy_moved`: `from` is not the version of now.
+ * before a piece is written. 409 `copy_moved`: `from` is not the version of now, or it is another copy.
  */
-export type CopyBody = { version: number; from: number; keys: CopyKeys };
+export type CopyBody = {
+  version: number;
+  from: number;
+  keys: readonly { to: Uuid; sealed: Base64Url }[];
+};
 /** `key`: the version of the key it is sealed with. The front piece has the number 0. */
 export type CopyPieceRef = { number: number; revision: number; key: number };
 /** In the answer itself, or an object to fetch. */

@@ -6,6 +6,7 @@ export * from './copy.ts';
 export * from './devices.ts';
 export * from './ending.ts';
 export * from './host.ts';
+export * from './identities.ts';
 export * from './packages.ts';
 export * from './pairings.ts';
 export * from './people.ts';
