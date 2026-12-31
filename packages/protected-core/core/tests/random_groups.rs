@@ -65,6 +65,8 @@ struct Slot {
     /// The epoch it was made in, and for a change or a start the one it leads to.
     from: Option<usize>,
     to: usize,
+    /// At least so far on the chat is: whoever comes in by it is told no lower place.
+    place: u64,
     author: DeviceRef,
     bytes: Raw,
     message: Option<Uid>,
@@ -698,6 +700,7 @@ impl World {
             period,
             from: before.epoch,
             to,
+            place: prepared.place,
             author: own,
             bytes: Raw(Vec::new()),
             message: None,
@@ -763,6 +766,7 @@ impl World {
             period: book.period,
             from: book.epoch,
             to,
+            place: book.place + 1,
             author: self.devices[at].name,
             bytes: prepared.change,
             message: None,
@@ -877,6 +881,7 @@ impl World {
             period: book.period,
             from: book.epoch,
             to: book.epoch.unwrap(),
+            place: book.place + 1,
             author: device.name,
             bytes,
             message: Some(message),
@@ -1403,7 +1408,8 @@ impl World {
             (made.period, made.from, made.to)
         };
         let inviter = self.slots[slot].author;
-        let place = self.devices[at].book.place + 1;
+        let place = self.slots[slot].place;
+        let place = place.max(self.devices[at].book.place + 1);
         let people_before = self.people_of(at);
         let people = self.slots[slot].invitation.as_ref().unwrap();
         let people = protected_core::binding::Roster::read(&people.roster.0).unwrap();

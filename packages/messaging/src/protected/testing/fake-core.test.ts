@@ -919,6 +919,66 @@ describe('the core of tests', () => {
     });
   });
 
+  it('reads on only once its own start is answered, and loses no number by a refusal', async () => {
+    const { server, ann, ben, group } = await three();
+    ann.keep((await ann.core.chats.started(group, NOW)).writes);
+    await ann.learn(CAT);
+    const begin = (previousPlace: number, since: number, one = ann) =>
+      one.core.chats.start({
+        chat: group,
+        kind: 'group',
+        period: 2,
+        roster: [
+          { account: ANN, role: 'owner', since },
+          { account: BEN, role: 'member', since },
+          { account: CAT, role: 'member', since },
+        ],
+        packages: [],
+        previousPlace,
+        isAccepted: true,
+        invites: [ANN, BEN, CAT],
+        rolesGiven: [{ account: ANN, role: 'owner' }],
+        now: NOW,
+      });
+    await begin(1, 1);
+    const pending = { code: 'change_pending' };
+    server.begin(group);
+    const envelope = server.add(group, 'text', new Uint8Array(9), newId());
+    await expect(ann.core.chats.open(envelope, NOW)).rejects.toMatchObject(pending);
+    const page = await ann.core.chats.openPage([envelope], NOW);
+    expect(page).toMatchObject({ items: [], stopped: 'change_pending' });
+    for (const isLost of [true, false]) {
+      await expect(ann.core.chats.skip(group, 3, isLost, NOW)).rejects.toMatchObject(pending);
+    }
+    expect(await ann.core.chats.status(group, NOW)).toMatchObject({ state: 'starting', place: 2 });
+    // The server says no, and may have given the text to the others all the same.
+    const seal = {
+      chat: group,
+      message: newId(),
+      time: NOW,
+      replyTo: null,
+      content: say('in the new period'),
+      files: [],
+    };
+    const first = await ann.core.chats.seal(seal);
+    ann.keep((await ann.core.chats.dropped(group)).writes);
+    const again = await ann.core.chats.seal(seal);
+    expect(again.mark).toEqual(first.mark);
+    const queue = new Server();
+    queue.begin(group);
+    const { place, bytes, message } = queue.add(group, 'text', again.envelope, again.message);
+    const opened = { chat: group, period: 1, place, kind: 'text' as const, message, bytes };
+    expect((await ben.core.chats.open(opened, NOW)).item).toMatchObject({
+      type: 'text',
+      missingBefore: 0,
+    });
+
+    // Without a roster the server's numbers count, but none is higher than the place of the start.
+    for (const core of [ann, ben]) core.keep((await core.core.chats.forget(group)).writes);
+    await expect(begin(1, 3)).rejects.toMatchObject({ code: 'change_refused' });
+    await begin(1, 2);
+  });
+
   it('leaves whoever only wants to leave and is in the room out of what is due', async () => {
     const { ann, ben, group } = await three();
     ann.keep((await ann.core.chats.started(group, NOW)).writes);

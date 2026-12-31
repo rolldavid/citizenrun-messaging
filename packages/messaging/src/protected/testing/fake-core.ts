@@ -2031,6 +2031,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             const others = begun.binding.roster.filter((one) => one.account !== account);
             mustBeGiven(start.chat, others, [], start);
           }
+          checkNumbers(begun.binding, place);
           const { good: added, unusable } = readPackages(start.packages, start.now);
           const [bad] = start.kind === 'group' ? [] : unusable;
           if (bad !== undefined) return refuse(bad.error);
@@ -2139,8 +2140,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             chats.delete(chat);
             return { writes: [{ key: `chat/${chat}/group`, value: null }] };
           } else {
-            const { sent, absent, stopped } = found;
-            chats.set(chat, { ...found.before, sent, absent, stopped });
+            // The others may have read its texts after all: no number comes again. Here they are refused.
+            const { sent, running, absent, stopped, markKeys, onTheirWay } = found;
+            const refused = [...found.void, ...onTheirWay.map((sealed) => sealed.running)];
+            const kept = { sent, running, absent, stopped, markKeys, void: refused };
+            chats.set(chat, { ...found.before, ...kept });
           }
           return { writes: [chatRecord(chat)] };
         }),
@@ -2244,6 +2248,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       skip: (chat, toPlace, lostChange, now) =>
         call(() => {
           const found = chatOf(chat);
+          readsOn(found);
           found.place = Math.max(found.place, toPlace);
           if (lostChange && found.state !== 'out') {
             found.state = 'broken';
@@ -2257,8 +2262,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const found = chatOf(chat);
           if (asItIs !== null) {
             const isShown = offered.get(chat)?.hash === asItIs;
-            if (!isShown && !isLost(found)) return refuse('held');
-            found.takes = asItIs;
+            // While an own start waits, what comes is held against the chat as it counts until then.
+            const counts = found.before ?? found;
+            if (!isShown && !isLost(counts)) return refuse('held');
+            counts.takes = asItIs;
           }
           const [one] = newPackages(1, false, now);
           return {
@@ -2523,6 +2530,15 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   function settledOf(chat: StoredChat | undefined): StoredChat | undefined {
     return chat?.before ?? chat;
   }
+  /** What is behind an own start belongs to the new period, and a refusal would bring back what stood before. */
+  function readsOn({ state }: StoredChat): void {
+    if (state === 'starting') refuse('change_pending');
+  }
+  /** Each step up takes a place, so no number is higher than the place at which somebody comes in. */
+  function checkNumbers({ kind, roster }: ChatBinding, place: number): void {
+    const isMadeUp = ({ since }: RosterMember): boolean => since < 1 || since > place;
+    if (kind === 'group' && roster.some(isMadeUp)) refuse('change_refused');
+  }
   function isLost({ state }: StoredChat): boolean {
     return state === 'broken' || state === 'out';
   }
@@ -2544,6 +2560,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   /** Opens the next place of a chat. */
   function openNext(envelope: Envelope, now: UnixSeconds): Opened {
     const chat = chatOf(envelope.chat);
+    readsOn(chat);
     if (envelope.place !== chat.place + 1) {
       return refuse(envelope.place <= chat.place ? 'repeated' : 'text_mismatch');
     }
@@ -2646,9 +2663,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (old !== undefined && roster.some((person) => goesBack(old, person))) {
       refuse('change_refused');
     }
-    // Nobody has been in a group longer than another when it begins.
-    const isBegun = binding.kind === 'group' && binding.period === 1 && join.place === 1;
-    if (isBegun && roster.some(({ since }) => since !== 1)) refuse('change_refused');
+    checkNumbers(binding, join.place);
     if (old !== undefined) mustFollowInPeople(old, binding, tree.by.account);
     if (old !== undefined && expected.period !== old.binding.period) {
       mustFollow(old, expected.period);

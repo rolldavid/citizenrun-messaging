@@ -708,6 +708,15 @@ impl Chat {
         })
     }
 
+    /// Whether an own start still waits for the server. Whatever is behind it belongs to the new period, and
+    /// a refusal would bring back what stood before: somebody who was taken out in between, for one.
+    fn reads_on(&self) -> Result<()> {
+        match self.meta.state {
+            ChatState::Starting => Err(Error::ChangePending),
+            _ => Ok(()),
+        }
+    }
+
     fn set(&mut self, binding: Binding, roster: Roster) {
         self.meta.binding = Raw(binding.bytes());
         self.meta.roster = Raw(roster.bytes());
@@ -1432,6 +1441,7 @@ impl Core {
         }
 
         let place = input.previous_place.unwrap_or(0) + 1;
+        check_numbers(&binding, &roster, place)?;
         let old = settled.as_ref().map(|chat| chat.meta.clone());
         let before = settled.map(|chat| Before {
             meta: Box::new(chat.meta),
@@ -1625,11 +1635,7 @@ impl Core {
             chat.offered = None;
         }
         let unchecked = check_members(&self.known, &roster, &all)?;
-        // Nobody has been in a group longer than another when it begins. Whoever comes in later cannot tell.
-        let is_first = binding.kind == Kind::Group && binding.period == 1 && input.place == 1;
-        if is_first && roster.0.values().any(|person| person.since != 1) {
-            return Err(Error::ChangeRefused);
-        }
+        check_numbers(&binding, &roster, input.place)?;
         self.check_new_period(&binding, &roster, &by.name.account, Some(input.place))?;
         // Whoever is in the chat hears of every period. Only a device that lost its place may have missed some.
         if old.is_some_and(|c| {
@@ -1941,7 +1947,6 @@ impl Core {
         })
     }
 
-    /// The server took another change first, or refused this one.
     /// The server took another change or start first, or refused this one. After a start the chat is again
     /// what it was, and a chat that nobody had begun is none.
     pub fn chat_dropped(&mut self, id: &Id) -> Result<()> {
@@ -1951,6 +1956,13 @@ impl Core {
             let Some(before) = chat.meta.before.take() else {
                 return self.chat_forget(id);
             };
+            // Should the server have taken it after all, the others have read its texts: no number comes
+            // again, and a text that is sealed again keeps its mark. For this device they are refused.
+            let known = |sent: &Sent| before.meta.outbox.iter().any(|one| one.hash == sent.hash);
+            let new = chat.meta.outbox.iter().filter(|sent| !known(sent));
+            for message in new.map(|sent| sent.message).collect::<Vec<_>>() {
+                chat.refuse(message);
+            }
             only(&chat.provider, |name| settled.records.contains(name))?;
             chat.group = None;
             if before.meta.state != ChatState::Out {
@@ -1962,6 +1974,9 @@ impl Core {
             chat.meta = Meta {
                 // What was learned meanwhile stays, and no number is used twice.
                 sent: chat.meta.sent,
+                running: chat.meta.running,
+                total: chat.meta.total,
+                outbox: std::mem::take(&mut chat.meta.outbox),
                 absent: std::mem::take(&mut chat.meta.absent),
                 stopped: std::mem::take(&mut chat.meta.stopped),
                 ..*before.meta
@@ -2208,6 +2223,7 @@ impl Core {
     ) -> Result<Item> {
         let id = envelope.chat.0;
         let chat = self.chat(&id)?;
+        chat.reads_on()?;
         let known = chat.meta.place;
         if envelope.place <= known {
             Err(Error::Repeated)
@@ -2242,6 +2258,7 @@ impl Core {
     /// so, unless it has to be opened again.
     fn open_or_pass(&mut self, envelope: &Envelope, now: u64) -> Result<Item> {
         let id = envelope.chat.0;
+        self.chat(&id)?.reads_on()?;
         let place = envelope.place;
         let before = self.chat(&id)?.meta.clone();
         let is_next = place == before.place + 1;
@@ -2728,6 +2745,7 @@ impl Core {
         now: u64,
     ) -> Result<ChatBrief> {
         let chat = self.chat_mut(id)?;
+        chat.reads_on()?;
         let was_seen = chat.refused == Some(to) && to == chat.meta.place + 1;
         chat.meta.place = chat.meta.place.max(to);
         if lost_change && chat.group.is_some() {
@@ -2746,16 +2764,31 @@ impl Core {
         let chat = self.chat_mut(id)?;
         if takes.is_some() {
             let is_shown = chat.offered.as_ref().map(|offered| offered.hash) == takes;
-            if !(is_shown || matches!(chat.meta.state, ChatState::Broken | ChatState::Out)) {
+            // While an own start waits, what comes is held against the chat as it counts until then.
+            let counts = match &mut chat.meta.before {
+                Some(before) => &mut *before.meta,
+                None => &mut chat.meta,
+            };
+            if !(is_shown || matches!(counts.state, ChatState::Broken | ChatState::Out)) {
                 return Err(Error::Held);
             }
-            chat.meta.takes = takes;
+            counts.takes = takes;
         }
         let package = self.package(false, now)?;
         self.save_packages()?;
         self.save_chat(id)?;
         Ok(package)
     }
+}
+
+/// Each step up takes a place of the chat, so no number is higher than the place at which somebody comes in,
+/// and in the first one all are the same. A changed program could else name one from which nobody can count on.
+fn check_numbers(binding: &Binding, roster: &Roster, place: u64) -> Result<()> {
+    let is_made_up = |person: &Person| person.since == 0 || u64::from(person.since) > place;
+    if binding.kind == Kind::Group && roster.0.values().any(is_made_up) {
+        return Err(Error::ChangeRefused);
+    }
+    Ok(())
 }
 
 /// The roster a change leads to, when the change holds nothing it may not hold.
