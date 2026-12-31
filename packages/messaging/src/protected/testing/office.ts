@@ -358,6 +358,12 @@ export class Office implements OfficeOfTests {
     this.#keepPieces(invitation?.pieces ?? []);
     if (invitation?.tree.some((hash) => !this.pieces.has(hash))) refuse(409, 'tree_missing');
   }
+  /** Nobody is brought into a chat but the people the server has for it. */
+  #mustBelong({ people }: Chat, invitation: InvitationBody | null): void {
+    if (invitation?.devices.some(({ account }) => !people.has(account))) {
+      refuse(409, 'members_changed');
+    }
+  }
   #begin(chat: Chat, me: Session, body: StartBody): void {
     this.#hasTree(body.invitation);
     chat.period = body.period;
@@ -727,6 +733,7 @@ export class Office implements OfficeOfTests {
     'POST /chat-queues/{id}/changes': (me, { id, body }) => {
       const chat = this.#mine(me, id);
       this.#check(chat, me, body);
+      this.#mustBelong(chat, body.invitation);
       return { place: this.#change(chat, me, body) };
     },
     'POST /chat-queues/{id}/periods': (me, { id, body }) => {
@@ -735,6 +742,7 @@ export class Office implements OfficeOfTests {
       if (body.period !== chat.period + 1 || body.previousPlace !== this.#headOf(chat)) {
         refuse(409, 'period_over');
       }
+      this.#mustBelong(chat, body.invitation);
       this.#begin(chat, me, body);
       return this.#queue(chat, me);
     },
