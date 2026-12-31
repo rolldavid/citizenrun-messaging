@@ -163,6 +163,14 @@ describe('the shapes of protected chats', () => {
     }
   });
 
+  it('take a request for keys with the id under which it is asked again, or without one', () => {
+    const { ProtectedClaimBodySchema: body } = schemas;
+    const devices = [{ account: id, device: id }];
+    expect(body.safeParse({ chat: null, devices }).success).toBe(true);
+    expect(body.safeParse({ chat: null, devices, request: id }).success).toBe(true);
+    expect(body.safeParse({ chat: null, devices, request: 'again' }).success).toBe(false);
+  });
+
   it('name what a chat is about once', () => {
     const { ProtectedChatBodySchema: body } = schemas;
     const chat = { chat: id, start };
