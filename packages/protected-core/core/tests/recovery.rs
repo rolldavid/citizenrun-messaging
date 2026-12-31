@@ -1111,3 +1111,128 @@ fn all_public_keys_stand_on_the_list_and_each_of_them_once() {
     }
     assert_ne!(list.copy_key(&own), list.copy_key(&world.id(one).0));
 }
+
+// ------------------------------------------------------------- pieces the server did not take
+
+/// Two devices that both know piece 2 as its first revision.
+fn two_with_a_piece() -> (World, Uid, usize) {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.piece(0, 1, &text("one"));
+    world.piece(0, 2, &text("two"));
+    world.front(0, "first");
+    let (b, _) = world.comes(by, 9);
+    world.read(b, 2).unwrap();
+    (world, by, b)
+}
+/// Made, and never on the server.
+fn lost(world: &mut World, at: usize, number: u32, revision: u32) -> WrittenPiece {
+    let made = world.devices[at].recovery_piece(number, revision, &text("lost"), NOW);
+    world.again(at);
+    made.unwrap()
+}
+/// Whoever wants a piece that the front names gets it, in that very revision.
+fn has_all(world: &mut World, by: Uid) {
+    let named = |front: &FrontView| -> Vec<(u32, u32)> {
+        let pieces = front.pieces.iter();
+        pieces.map(|piece| (piece.number, piece.revision)).collect()
+    };
+    let there = world.pieces.iter().rev();
+    let there = there.map(|(number, piece)| (*number, piece.revision));
+    let there: Vec<_> = there.filter(|(number, _)| *number != 0).collect();
+    let (back, front) = world.comes(by, 9);
+    assert_eq!(named(&front.unwrap()), there);
+    for (number, _) in there {
+        world.read(back, number).unwrap();
+        world.read(0, number).unwrap();
+    }
+}
+
+#[test]
+fn a_front_names_no_piece_that_was_refused() {
+    let (mut world, by, b) = two_with_a_piece();
+    // Another one was faster, so the server refuses a known piece, a new one and the front, all together.
+    lost(&mut world, b, 2, 2);
+    lost(&mut world, b, 3, 1);
+    world.devices[b].recovery_front("lost", NOW).unwrap();
+    world.again(b);
+    world.piece(0, 1, &text("one more"));
+    world.front(0, "of the other");
+    world.seen(b).unwrap();
+    assert_eq!(world.read(b, 2).unwrap(), text("two"));
+    world.piece(b, 1, &text("goes on"));
+    world.front(b, "goes on");
+    world.seen(0).unwrap();
+    has_all(&mut world, by);
+    // The number and the revision are free.
+    world.piece(b, 2, &text("again"));
+    world.piece(b, 3, &text("three"));
+    world.front(b, "again");
+    world.seen(0).unwrap();
+    has_all(&mut world, by);
+}
+
+#[test]
+fn a_front_names_no_piece_that_was_refused_when_there_is_no_front_yet() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.seen(0).unwrap();
+    lost(&mut world, 0, 5, 1);
+    world.seen(0).unwrap();
+    world.piece(0, 1, &text("one"));
+    world.front(0, "first");
+    has_all(&mut world, by);
+}
+
+#[test]
+fn a_piece_that_arrived_without_an_answer_is_named_once_it_was_read() {
+    let (mut world, by, b) = two_with_a_piece();
+    let made = lost(&mut world, b, 2, 2);
+    world.pieces.insert(2, made);
+    world.seen(b).unwrap();
+    assert_eq!(world.read(b, 2).unwrap(), text("lost"));
+    world.front(b, "goes on");
+    world.seen(0).unwrap();
+    has_all(&mut world, by);
+}
+
+/// Too large for one request: the pieces go first, and the front after them.
+#[test]
+fn a_front_names_what_was_made_before_it_and_stays_good_until_a_newer_one() {
+    let (mut world, by, b) = two_with_a_piece();
+    let two = lost(&mut world, b, 2, 2);
+    let three = lost(&mut world, b, 3, 1);
+    let front = world.devices[b].recovery_front("both", NOW).unwrap();
+    // One more while the front is on its way, and a look at the front of before.
+    let four = lost(&mut world, b, 4, 1);
+    world.pieces.extend([(2, two), (3, three)]);
+    world.devices[b].recovery_taken(front.revision).unwrap();
+    world.pieces.insert(0, front.clone());
+    world.again(b);
+    world.seen(0).unwrap();
+    has_all(&mut world, by);
+    world.pieces.insert(4, four);
+    world.front(b, "with the fourth");
+    world.seen(0).unwrap();
+    has_all(&mut world, by);
+}
+
+/// What was read of another device is not hidden by an own later one that was refused.
+#[test]
+fn a_piece_that_was_read_stays_named_when_an_own_one_was_refused() {
+    let (mut world, by, b) = two_with_a_piece();
+    world.piece(0, 2, &text("of the other"));
+    world.read(b, 2).unwrap();
+    lost(&mut world, b, 2, 3);
+    world.seen(b).unwrap();
+    world.front(b, "goes on");
+    world.seen(0).unwrap();
+    has_all(&mut world, by);
+    // The same number and revision by both: the one that is there counts, without a look at the front.
+    lost(&mut world, b, 2, 3);
+    world.piece(0, 2, &text("faster"));
+    world.read(b, 2).unwrap();
+    world.front(b, "after that");
+    world.seen(0).unwrap();
+    has_all(&mut world, by);
+}

@@ -592,6 +592,54 @@ describe('with a stolen device on the list', () => {
     expect(all.front).toMatchObject({ data: 'all of it', pieces: [{ number: 2 }, { number: 1 }] });
   });
 
+  it('names no piece in a front that the server refused, and one that arrived once it is read', async () => {
+    const { world, phone, thief: other, by } = await robbed();
+    await world.opens(other);
+    await world.writes(phone, 2, [LINE]);
+    await world.front(phone, 'two');
+    const sees = (one: Phone) => one.does((core) => core.recovery.seen(world.bytes(0), now));
+    const made = (number: number, revision: number) =>
+      other.does((core) => core.recovery.piece({ number, revision, lines: [OTHER] }, now));
+    await sees(other);
+    await made(2, 2);
+    await made(3, 1);
+    // Another one was faster.
+    await world.writes(phone, 1, [LINE, OTHER]);
+    await world.front(phone, 'faster');
+    await sees(other);
+    await world.front(other, 'goes on');
+    const two = [
+      { number: 2, revision: 1 },
+      { number: 1, revision: 2 },
+    ];
+    expect((await sees(phone)).front).toMatchObject({ data: 'goes on', pieces: two });
+    expect(await world.read(phone, 2)).toMatchObject({ lines: [LINE] });
+    // This one did arrive, and its answer was lost.
+    world.pieces.set(3, await made(3, 1));
+    await sees(other);
+    await world.read(other, 3);
+    await world.front(other, 'with the third');
+    const { front, phone: back } = await world.comesBack(by.device, 1);
+    expect(front?.pieces).toEqual([{ number: 3, revision: 1 }, ...two]);
+    for (const number of [1, 2, 3]) await world.read(back, number);
+  });
+
+  it('names what was made before it in a front that goes after its pieces', async () => {
+    const { world, phone } = await robbed();
+    const seen = () => phone.does((core) => core.recovery.seen(world.bytes(0), now));
+    await seen();
+    await world.writes(phone, 2, [OTHER]);
+    const front = await phone.does((core) => core.recovery.front('both', now));
+    // A look at the one of before does it no harm.
+    await seen();
+    await phone.does((core) => core.recovery.taken(front.revision));
+    world.pieces.set(0, front);
+    expect((await seen()).front).toMatchObject({
+      data: 'both',
+      pieces: [{ number: 2 }, { number: 1 }],
+    });
+  });
+
   it('is ready by a front the server took, and by no other one', async () => {
     const { world, phone, by } = await robbed();
     const at = (day: number) => now + day * DAY;

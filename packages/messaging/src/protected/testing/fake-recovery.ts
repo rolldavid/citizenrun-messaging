@@ -66,8 +66,10 @@ type Shelf = {
   /** Who wrote it: the front of a device that has gone binds nobody. */
   by: Uuid | null;
   index: Index;
-  /** Pieces newer than what the front names. */
+  /** Pieces newer than what the front names, that were read. */
   ahead: Index;
+  /** Those this device made. The server may have refused them, so a look at the front forgets them. */
+  made: Index;
   /** The front this device wrote last, until the server has taken it. */
   written: { front: Named; index: Index; at: number } | null;
 };
@@ -138,6 +140,7 @@ const newShelf = (): Shelf => ({
   by: null,
   index: {},
   ahead: {},
+  made: {},
   written: null,
 });
 const versionOf = (key: Key): number => key.seeds.at(-1)?.version ?? 0;
@@ -329,11 +332,12 @@ function setFront(shelf: Shelf, front: Named, by: Uuid, given: Index): void {
   shelf.front = front;
   shelf.by = by;
   shelf.index = index;
-  shelf.ahead = Object.fromEntries(
-    Object.entries(shelf.ahead).filter(
-      ([number, is]) => (index[number]?.revision ?? 0) < is.revision,
-    ),
-  );
+  const newer = (of: Index): Index =>
+    Object.fromEntries(
+      Object.entries(of).filter(([number, is]) => (index[number]?.revision ?? 0) < is.revision),
+    );
+  shelf.ahead = newer(shelf.ahead);
+  shelf.made = newer(shelf.made);
   if (shelf.written !== null && shelf.written.front.revision <= front.revision) {
     shelf.written = null;
   }
@@ -374,6 +378,7 @@ function takeFront(
   if (piece.hasNoKey && !isTurning) return refuse('copy_key_unavailable');
   const index = piece.text === null ? shelf.index : piece.index;
   setFront(shelf, { revision: piece.revision, hash: piece.hash }, piece.by, index);
+  shelf.made = {};
   return piece.text;
 }
 type Doubts = { isBehind: boolean; isUnconfirmed: boolean };
@@ -396,6 +401,7 @@ function takeNone(entries: readonly Entry[], shelf: Shelf, key: Key): void {
   shelf.isKnown = true;
   shelf.front = null;
   shelf.by = null;
+  shelf.made = {};
 }
 function takePiece(shelf: Shelf, piece: OpenedPiece) {
   const { text } = piece;
@@ -1078,7 +1084,7 @@ export function fakeRecovery(host: RecoveryHost) {
         const { shelf } = copyNow();
         if (revision <= (shelf.index[number]?.revision ?? 0)) return refuse('archive_older');
         const { named, piece } = write(number, revision, {}, text, now);
-        shelf.ahead[number] = named;
+        shelf.made[number] = named;
         return { writes: [written()], ...piece };
       }),
     front: (data, now) =>
@@ -1089,7 +1095,9 @@ export function fakeRecovery(host: RecoveryHost) {
         if (!shelf.isKnown) return refuse('archive_older');
         const next = (shelf.front?.revision ?? 0) + 1;
         if (next > PROTECTED_LIMITS.turnMax) return refuse('archive_full');
-        const index = { ...shelf.index, ...shelf.ahead };
+        const index = { ...shelf.index };
+        addOlder(index, shelf.ahead);
+        addOlder(index, shelf.made);
         const { named, piece } = write(0, next, index, data, now);
         const bytes = FRONT_COSTS + PIECE_NAMED * Object.keys(index).length + sizeOf(data);
         if (bytes > PROTECTED_LIMITS.archiveFrontBytes) return refuse('archive_full');

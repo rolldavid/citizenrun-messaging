@@ -1178,7 +1178,7 @@ impl Core {
         let written = self.write(number, revision, lines.as_bytes(), now)?;
         let hash = Hex(self.crypto.hash(&written.bytes.0)?);
         let shelf = &mut self.copy_mut()?.shelf;
-        shelf.ahead.insert(number, Named { revision, hash });
+        shelf.made.insert(number, Named { revision, hash });
         self.save_recovery()?;
         Ok(written)
     }

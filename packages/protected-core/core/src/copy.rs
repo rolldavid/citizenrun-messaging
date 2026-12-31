@@ -897,8 +897,12 @@ pub struct Shelf {
     /// What that front names, and what an older one named that it leaves out: no device takes a piece out,
     /// and a thief's front could hide them all.
     pub index: Index,
-    /// Pieces newer than what it names: written here, or read.
+    /// Pieces newer than what it names, that were read.
     pub ahead: Index,
+    /// Pieces this device made, newer than what the front names. The server may have refused them, so a look
+    /// at the front forgets them, and whoever finds one there reads it.
+    #[serde(default)]
+    pub made: Index,
     /// The front this device wrote last, until the server has taken it.
     pub written: Option<(Named, Index)>,
     /// When it was written.
@@ -907,10 +911,11 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    /// The pieces the next front names.
+    /// The pieces the next front names. Of two with one revision the one that was read is there.
     pub fn named(&self) -> Index {
         let mut named = self.index.clone();
-        named.extend(self.ahead.iter().map(|(number, is)| (*number, *is)));
+        add_older(&mut named, &self.ahead);
+        add_older(&mut named, &self.made);
         named
     }
 
@@ -948,6 +953,7 @@ impl Shelf {
             None => (self.index.clone(), None),
         };
         self.set(piece.is, piece.by, index);
+        self.made.clear();
         Ok(data)
     }
 
@@ -957,6 +963,7 @@ impl Shelf {
             return Err(Error::ArchiveOlder);
         }
         (self.is_known, self.front, self.by) = (true, None, None);
+        self.made.clear();
         Ok(())
     }
 
@@ -980,8 +987,9 @@ impl Shelf {
         add_older(&mut index, &self.index);
         self.is_known = true;
         (self.front, self.by) = (Some(front), Some(by));
-        self.ahead
-            .retain(|number, is| index.get(number).is_none_or(|n| n.revision < is.revision));
+        for newer in [&mut self.ahead, &mut self.made] {
+            newer.retain(|number, is| index.get(number).is_none_or(|n| n.revision < is.revision));
+        }
         self.index = index;
         let written = self.written.as_ref();
         if written.is_some_and(|(is, _)| is.revision <= front.revision) {
