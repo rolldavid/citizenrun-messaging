@@ -16,6 +16,8 @@ export const CLIENT_PACE = {
    * waits for one is "not sent". Between them pass the waits of `retrySeconds`.
    */
   refusalsInARow: 3,
+  /** So often a change is refused as one of other keys before the chat begins a new period: the better part of a minute. */
+  otherKeysInARow: 6,
   /** After so long without another one they are forgotten. */
   refusalsLastSeconds: 24 * 3_600,
   /**

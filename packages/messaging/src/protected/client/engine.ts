@@ -3385,11 +3385,10 @@ export class Engine {
     const isOvertaken = (row.status?.place ?? 0) > behind || knownLists(row) !== lists;
     const isUnknown = refusal.reason === 'not_found' && this.#isGone(row);
     if (!prepared.isRenewal && !isOvertaken && !isUnknown) {
-      const { refusalsInARow } = CLIENT_PACE;
-      const isLast = (this.#refusalsOf(row)?.count ?? 0) + 1 >= refusalsInARow;
-      if (refusal.said !== 'epoch_over' || !isLast) {
-        await this.#cameToNothing(chat, refusal, drop);
-      }
+      const { otherKeysInARow } = CLIENT_PACE;
+      const isLast = (this.#refusalsOf(row)?.count ?? 0) + 1 >= otherKeysInARow;
+      if (refusal.said !== 'epoch_over') await this.#cameToNothing(chat, refusal, drop);
+      if (!isLast) await this.#cameToNothing(chat, refusal, drop, otherKeysInARow);
       // The server goes by other keys than this device, and has nothing more to read: it was set back, or a
       // change was kept back. As with a text, the chat begins a new period.
       await this.#kept.move(async (move) => {
@@ -3454,9 +3453,10 @@ export class Engine {
     chat: Uuid,
     { route, reason }: PostError,
     also: (move: Move) => Promise<void> = () => Promise.resolve(),
+    most: number = CLIENT_PACE.refusalsInARow,
   ): Promise<never> {
     this.lastRefusal = { chat, route, reason: reason ?? CHANGE_LOST };
-    const { retrySeconds, refusalsInARow } = CLIENT_PACE;
+    const { retrySeconds } = CLIENT_PACE;
     const [count, pause] = await this.#kept.move(async (move) => {
       await also(move);
       const row = move.chat(chat);
@@ -3471,12 +3471,15 @@ export class Engine {
         return [0, rest] as const;
       }
       const tries = ((row === null ? null : this.#refusalsOf(row))?.count ?? 0) + 1;
-      const wait = retrySeconds[Math.min(tries, retrySeconds.length) - 1] ?? 0;
+      // Not longer while the text still waits for it: the server may go by the same keys again at any time.
+      const step =
+        most > CLIENT_PACE.refusalsInARow ? Math.min(tries, CLIENT_PACE.refusalsInARow) : tries;
+      const wait = retrySeconds[Math.min(step, retrySeconds.length) - 1] ?? 0;
       move.changeChat(chat, { refusals: { count: tries, notBefore: this.#host.now() + wait } });
       return [tries, wait] as const;
     });
     if (pause === null) this.#wantRound();
-    if (count < refusalsInARow) throw new Waits('later', null, pause);
+    if (count < most) throw new Waits('later', null, pause);
     throw new PostError('refused', reason ?? CHANGE_LOST, null, route);
   }
   /** Of a chat the server lets not change nothing more is asked before the next text. */
