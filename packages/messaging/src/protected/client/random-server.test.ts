@@ -398,9 +398,35 @@ async function run(seed: number, story: string[]): Promise<void> {
       ? [...there.people.keys()].find((one) => one !== account)
       : undefined;
   };
+  /**
+   * Whose devices have the keys of a period beside this one's. A server that calls a stranger by the name of
+   * a friend gets a period with the friend in the stranger's chat: then the invitation says who is there.
+   */
+  const trulyWith = (chat: Uuid, period: number, account: Uuid): Uuid[] => {
+    const [, there] = [...office.chats, ...forgotten].find(([id]) => id === chat) ?? [];
+    const inside = there?.kind === 'dm' && there.period === period ? there.members : [];
+    const others = inside.filter((one) => one.account !== account).map((one) => one.account);
+    if (others.length > 0) return [...new Set(others)];
+    const person = trulyIn(chat, account);
+    return person === undefined ? [] : [person];
+  };
   const isOfStranger = (chat: Uuid | undefined, account: Uuid): boolean => {
     const person = trulyIn(chat, account);
     return person !== undefined && strangers.some((eve) => eve.account === person);
+  };
+  /**
+   * A yes to somebody this person did say yes to, in a chat the server gives to another one: by who has the
+   * keys of its period, and before there is any by whom the server has named.
+   */
+  const isSaidToFriend = (chat: Uuid | undefined, account: Uuid): boolean => {
+    const rows = world.devices
+      .filter((one) => one.account === account && !one.isOver)
+      .flatMap((one) => one.engine.kept.chats.get(chat ?? '') ?? []);
+    return rows.some((row) => {
+      const named = row.people.filter((one) => one !== account);
+      const others = row.status === null ? named : trulyWith(row.chat, row.status.period, account);
+      return others.length > 0 && others.every((one) => yes.has(yesOf(account, one)));
+    });
   };
   const host = office.host.bind(office);
   office.host = (session) => {
@@ -409,6 +435,7 @@ async function run(seed: number, story: string[]): Promise<void> {
     const isTold = (what: string, chat: Uuid | undefined): void => {
       const person = trulyIn(chat, account);
       if (what === 'accept' && unopened.has(`${account} in ${String(chat)}`)) return;
+      if (what === 'accept' && isSaidToFriend(chat, account)) return;
       if (person !== undefined && !yes.has(yesOf(account, person))) {
         unasked.push(`${what} for ${yesOf(account, person)}`);
       }
@@ -464,10 +491,13 @@ async function run(seed: number, story: string[]): Promise<void> {
     expect(unasked).toEqual([]);
     // No device ever takes a person for accepted whom its owner did not accept under that person's own name.
     const taken = [...who.engine.kept.chats.values()].flatMap((row) => {
-      const person = trulyIn(row.chat, who.account);
-      if (row.status === null || person === undefined) return [];
+      if (row.status === null) return [];
       const isTaken = row.isAccepted || !row.waitsForYes || row.status.state === 'active';
-      return isTaken && !yes.has(yesOf(who.account, person)) ? [yesOf(who.account, person)] : [];
+      return isTaken
+        ? trulyWith(row.chat, row.status.period, who.account)
+            .map((person) => yesOf(who.account, person))
+            .filter((said) => !yes.has(said))
+        : [];
     });
     expect(taken).toEqual([]);
   };
@@ -560,6 +590,15 @@ async function run(seed: number, story: string[]): Promise<void> {
     const all = (await shown(who)).texts.filter((one) => one.body !== '' && which(one));
     return all.length === 0 ? null : random.of(all);
   };
+  /** "Discard" was pressed, and there was no answer yet. */
+  const pressedDiscard = new Map<Uuid, { who: Device; body: string }>();
+  const isDiscarded = (who: Device, body: string): void => {
+    written.set(
+      who,
+      (written.get(who) ?? []).filter((one) => one !== body),
+    );
+    maybe.add(body);
+  };
   const DEEDS: Record<string, (who: Device) => Promise<void>> = {
     'takes a text back': async (who) => {
       const one = await some(who, ({ isOwn, state }) => isOwn && state === 'sent');
@@ -583,13 +622,14 @@ async function run(seed: number, story: string[]): Promise<void> {
     'discards a text': async (who) => {
       const isWaiting = ['ask_again', 'refused', 'waiting', 'not_sent', 'sending'];
       const one = await some(who, ({ isOwn, state }) => isOwn && isWaiting.includes(state));
-      if (one === null || !(await who.engine.discard(one.message))) return;
+      if (one === null) return;
+      // The page may end before it says whether the text is gone. Then its own screen says so.
+      pressedDiscard.set(one.message, { who, body: one.body });
+      const isGone = await who.engine.discard(one.message);
+      pressedDiscard.delete(one.message);
+      if (!isGone) return;
       did(`${server}: a text is discarded`);
-      written.set(
-        who,
-        (written.get(who) ?? []).filter((body) => body !== one.body),
-      );
-      maybe.add(one.body);
+      isDiscarded(who, one.body);
     },
     'deletes the conversation': async (who) => {
       const person = other(who);
@@ -1015,11 +1055,18 @@ async function run(seed: number, story: string[]): Promise<void> {
   expect(world.unforeseen).toEqual([]);
   // It does not go on asking for what is over.
   expect(asked).toBeLessThan(200);
+  for (const [message, { who, body }] of pressedDiscard) {
+    if (!(await shown(who)).texts.some((text) => text.message === message)) isDiscarded(who, body);
+  }
+  /** What waited for more than a day, and asks its author whether it is still to go. */
+  const asksAgain = new Map<Device, Set<string>>();
   /** What says "removed" on the screen of its author. */
   const removedOf = new Map<Device, Set<string>>();
   for (const who of both) {
     const own = (await shown(who)).texts.filter(({ isOwn }) => isOwn);
     const gone = own.filter(({ state }) => state === 'removed');
+    const asks = own.filter(({ state }) => state === 'ask_again');
+    asksAgain.set(who, new Set(asks.map(({ body }) => body)));
     removedOf.set(who, new Set(gone.map(({ message }) => message)));
   }
   const removedAt = (who: Device): Set<string> => removedOf.get(who) ?? new Set();
@@ -1048,7 +1095,10 @@ async function run(seed: number, story: string[]): Promise<void> {
       const isRemovedThere = (body: string): boolean =>
         (idsOf.get(body) ?? []).some((id) => removedAt(from).has(id));
       const isDue = (body: string): boolean =>
-        !takenBack.has(body) && excused.get(who)?.has(body) !== true && !isRemovedThere(body);
+        !takenBack.has(body) &&
+        excused.get(who)?.has(body) !== true &&
+        !isRemovedThere(body) &&
+        asksAgain.get(from)?.has(body) !== true;
       expect(
         (written.get(from) ?? []).filter((body) => isDue(body) && !theirs.includes(body)),
       ).toEqual([]);
