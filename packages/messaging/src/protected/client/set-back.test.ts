@@ -517,7 +517,8 @@ describe('a server that has only the older part of a chat', () => {
   );
 
   // Ben's device has read its own word in its place, and Ann was away until another text stood there.
-  it('has less of it, and a text deleted before is gone for the other one as well', async () => {
+  const gone = 'has less of it, and a text deleted before is gone for the other one as well';
+  it.each([false, true])(`${gone} (then he deleted the conversation: %s)`, async (isCleared) => {
     const { ann, ben, chat } = await pair();
     const { chats } = world.office;
     const message = await ben.write(chat, 'a mistake');
@@ -533,6 +534,7 @@ describe('a server that has only the older part of a chat', () => {
     await ben.write(chat, 'instead');
     await ben.write(chat, 'and this');
     world.office.hasFrames = true;
+    if (isCleared) await ben.engine.deleteChat(chat);
     await ann.restart();
     await hours(2, ann, ben);
     await ann.write(chat, 'an answer');

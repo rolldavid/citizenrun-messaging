@@ -580,10 +580,12 @@ export class Reader {
     { from, readOfOther, missedOfOther }: OpenedText,
   ): Promise<void> {
     if (readOfOther === null) return;
-    const place = await this.#theyHad(move, chat, readOfOther);
-    if (place === null) return;
     const known = missed[from.device];
+    // Null when that text was deleted here with its conversation, and all before it as well.
+    const there = await this.#theyHad(move, chat, readOfOther);
+    const place = there ?? known?.place ?? 0;
     const before = known ?? { count: 0, place };
+    if (there === null && missedOfOther <= before.count) return;
     if (missedOfOther > before.count) {
       const since = { ...(known === undefined ? {} : { after: known.place }), before: place };
       for (const { order, line } of await move.lines(chat, since)) {
@@ -593,7 +595,7 @@ export class Reader {
       }
       // A word that took a text back may be what they missed. It has no line of its own.
       const [last] = known === undefined ? [] : await this.#ownAt(move, chat, known.place);
-      if (known === undefined || place > known.place) {
+      if (known === undefined || there === null || place > known.place) {
         await this.#hasMissed(move, chat, last?.time ?? 0);
       }
     }
