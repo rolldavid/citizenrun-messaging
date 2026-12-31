@@ -538,7 +538,9 @@ export class Reader {
     const near = await move.lines(chat, { after: at - 0.1, before: at + 0.1 });
     const here = near.find(({ line }) => line.type === 'text' && line.place === at)?.line;
     if (here?.type === 'text' && !isNamed(here, message, mark)) return;
-    if (at > (move.chat(chat)?.answered ?? 0)) move.changeChat(chat, { answered: at });
+    // A place that is not before the text itself is one of a chat that has less since then.
+    const isBefore = at < text.place;
+    if (isBefore && at > (move.chat(chat)?.answered ?? 0)) move.changeChat(chat, { answered: at });
     await this.#theyHad(move, chat, authorRead);
   }
   /** Whatever was in doubt about this very text, they had it. Gives its place. */

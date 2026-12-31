@@ -458,6 +458,63 @@ describe('a server that has only the older part of a chat', () => {
     },
   );
 
+  // What Ben had answered before stood far down in the chat. It says nothing of what is written there now.
+  it.each([
+    ['has less again', 'ann'],
+    ['has less again', 'ben'],
+    ['loses it', 'ann'],
+    ['loses it', 'ben'],
+    ['stays so, and the other one has a new phone', 'ann'],
+    ['stays so, and the other one has a new phone', 'ben'],
+  ] as const)(
+    'has less of it, and then %s: no text of %s is called sent that nobody has',
+    async (then, name) => {
+      const { ann, ben, chat } = await pair();
+      const writer = name === 'ann' ? ann : ben;
+      let reader = name === 'ann' ? ben : ann;
+      const { chats } = world.office;
+      const before = structuredClone(chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      const again = structuredClone(before);
+      for (const word of ['a', 'b', 'c']) await writer.write(chat, word);
+      await world.pass(30);
+      await reader.write(chat, 'an answer');
+      await world.pass(30);
+      reader.kill();
+      chats.set(chat, before);
+      await hours(3, writer);
+      await writer.write(chat, 'after it');
+      await hours(2, writer);
+      expect(await writer.reads(chat)).toContain('me: after it');
+      if (then === 'has less again') chats.set(chat, again);
+      if (then === 'loses it') chats.delete(chat);
+      if (then === 'stays so, and the other one has a new phone') {
+        reader = await world.device(name === 'ann' ? 'ben' : 'ann', 'New phone');
+        await chatsOf(reader.engine).startFresh(null);
+      } else await reader.restart();
+      await hours(30, writer, reader);
+      // Whether somebody has another phone is asked when there is something to send.
+      await writer.write(writer.engine.kept.chatOf(chat), 'and another');
+      await hours(3, writer, reader);
+      const at = writer.engine.kept.chatOf(chat);
+      const thread = await chatsOf(writer.engine).thread({
+        chat: writer.shown(at),
+        before: null,
+        limit: 50,
+      });
+      const word = (thread?.lines ?? []).find(
+        (line) =>
+          line.type === 'text' && line.content?.t === 'text' && line.content.body === 'after it',
+      );
+      const all = await Promise.all(
+        (await chatsOf(reader.engine).list(null)).map((one) => reader.reads(one.chat)),
+      );
+      const isThere = all.flat().includes('other: after it');
+      const isSaid = word?.type === 'text' && (word.mayBeUnread || word.state !== 'sent');
+      expect(isThere || isSaid).toBe(true);
+    },
+  );
+
   it('is not asked without end when it says so and gives no other answer', async () => {
     let isLying = false;
     lyingServer(world, (_account, route, answer: { queues?: { head: number }[] }) =>

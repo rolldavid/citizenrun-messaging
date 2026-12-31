@@ -877,12 +877,18 @@ export class Engine {
       const behind = (await move.lines(chat, { after: end, before: UNPLACED })).filter(
         ({ line }) => line.place !== null,
       );
+      const movedTo = (at: number): number => end + (at + 1) / (2 * (behind.length + 1));
       for (const [at, { key, line }] of behind.entries()) {
-        const order = end + (at + 1) / (2 * (behind.length + 1));
+        const order = movedTo(at);
         move.put('texts', key, chat, order, { ...line, place: order });
       }
       const upTo = (at: number): number => Math.min(at, end);
-      const { last, newestOther } = now;
+      // What the other one had answered goes with the lines it counts. Of what comes there now it says nothing.
+      const withLines = (place: number): number => {
+        const last = behind.findLastIndex(({ order }) => order <= place);
+        return last < 0 ? upTo(place) : movedTo(last);
+      };
+      const { last, newestOther, answered, missed } = now;
       move.changeChat(chat, {
         status: { ...status, place: end },
         cleared: upTo(now.cleared),
@@ -891,6 +897,17 @@ export class Engine {
         last: last === null ? null : { ...last, place: upTo(last.place) },
         newestOther:
           newestOther === null ? null : { ...newestOther, place: upTo(newestOther.place) },
+        ...(answered === undefined ? {} : { answered: withLines(answered) }),
+        ...(missed === undefined
+          ? {}
+          : {
+              missed: Object.fromEntries(
+                Object.entries(missed).map(([device, { count, place: at }]) => [
+                  device,
+                  { count, place: withLines(at) },
+                ]),
+              ),
+            }),
       });
       await this.#goAgain(move, chat);
       await unsureAfterLoss(move, chat);
