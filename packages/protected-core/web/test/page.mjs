@@ -123,7 +123,7 @@ async function story() {
     ),
   );
   const first = await timed('seal', () => ann.write('Grüße aus dem Browser 🌍'));
-  await ann.keep(ann.core.chats.started(CHAT, now));
+  await ann.keep(ann.core.chats.started(CHAT, prepared.attempt, now));
   const { welcome, roster, tree, devices } = prepared.invitation;
   await timed('join', () =>
     ben.keep(

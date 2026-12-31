@@ -150,8 +150,8 @@ fn person(who: usize) -> Person {
         roles_given: Vec::new(),
         now: now(),
     };
-    first.chat_start(start).unwrap();
-    first.chat_started(&OWN.0, now()).unwrap();
+    let (begun, _) = first.chat_start(start).unwrap();
+    first.chat_started(&OWN.0, begun.attempt, now()).unwrap();
     let mut place = 1;
     for _ in 1..DEVICES {
         let mut new = link(&mut first, &mut entries, &mut place);
@@ -342,7 +342,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
     start.packages.remove(0);
     let mut ann = watched.remove(&ANN).unwrap();
     let (prepared, _) = ann.chat_start(start).unwrap();
-    ann.chat_started(&CHAT.0, now()).unwrap();
+    ann.chat_started(&CHAT.0, prepared.attempt, now()).unwrap();
     let invitation = prepared.invitation.unwrap();
     clock.lap(&format!(
         "a start with {} devices",

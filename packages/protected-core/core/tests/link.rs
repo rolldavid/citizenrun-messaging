@@ -38,24 +38,25 @@ fn first(account: Uid) -> (Core, Vec<Raw>) {
     let entry = core.list_first(now()).unwrap().entry;
     core.list_accepted(&entry, now()).unwrap();
     let role = Role::Owner;
-    core.chat_start(StartInput {
-        chat: OWN,
-        kind: Kind::Own,
-        period: 1,
-        roster: vec![RoleOf {
-            account,
-            role,
-            since: None,
-        }],
-        packages: Vec::new(),
-        previous_place: None,
-        is_accepted: false,
-        invites: Vec::new(),
-        roles_given: Vec::new(),
-        now: now(),
-    })
-    .unwrap();
-    core.chat_started(&OWN.0, now()).unwrap();
+    let (begun, _) = core
+        .chat_start(StartInput {
+            chat: OWN,
+            kind: Kind::Own,
+            period: 1,
+            roster: vec![RoleOf {
+                account,
+                role,
+                since: None,
+            }],
+            packages: Vec::new(),
+            previous_place: None,
+            is_accepted: false,
+            invites: Vec::new(),
+            roles_given: Vec::new(),
+            now: now(),
+        })
+        .unwrap();
+    core.chat_started(&OWN.0, begun.attempt, now()).unwrap();
     (core, vec![Raw(entry)])
 }
 
@@ -282,9 +283,10 @@ fn a_refused_entry_is_made_again_and_random_bytes_are_refused() {
     let mut new = device(ANN);
     let code = new.link_show(now()).unwrap();
     read(&mut old, &code).unwrap();
-    old.link_approve(&code.request.0, now()).unwrap();
+    let refused = old.link_approve(&code.request.0, now()).unwrap();
     // The server said no: something else came first.
-    old.chat_dropped(&OWN.0).unwrap();
+    old.chat_dropped(&OWN.0, refused.own_change.attempt)
+        .unwrap();
     old.link_approve(&code.request.0, now()).unwrap();
 
     let mut seed = 7u32;
@@ -622,7 +624,7 @@ fn an_approval_made_again_has_the_same_entry() {
     read(&mut old, &code).unwrap();
     read(&mut old, &other).unwrap();
     let one = old.link_approve(&code.request.0, now()).unwrap();
-    old.chat_dropped(&OWN.0).unwrap();
+    old.chat_dropped(&OWN.0, one.own_change.attempt).unwrap();
     let refused = old.link_approve(&other.request.0, now());
     assert_eq!(refused.err(), Some(Error::EntryPending));
     let again = old.link_approve(&code.request.0, now() + 5).unwrap();

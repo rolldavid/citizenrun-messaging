@@ -172,7 +172,7 @@ export class App {
     if (!made.ok) {
       throw new Error(`The start was refused: ${made.code}`);
     }
-    await core.chats.started(chat, SECONDS);
+    await core.chats.started(chat, prepared.attempt, SECONDS);
     this.joined.add(chat);
     return chat;
   }
@@ -216,7 +216,7 @@ export class App {
       writes.storeChange(tx, { queueId: chat, device, change, now: NOW }),
     );
     if (!stored.ok) {
-      await core.chats.dropped(chat);
+      await core.chats.dropped(chat, prepared.attempt);
       throw new Error(`The change was refused: ${stored.code}`);
     }
     await this.sync();

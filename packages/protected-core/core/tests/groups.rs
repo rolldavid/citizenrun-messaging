@@ -47,6 +47,8 @@ fn learn(core: &mut Core, account: Uid, entries: Vec<Raw>) {
 }
 
 struct World {
+    /// What each of them made last and waits for.
+    asked: BTreeMap<usize, Uid>,
     phones: Vec<Core>,
     /// The records of each, for a restart.
     kept: Vec<BTreeMap<String, Option<Raw>>>,
@@ -71,6 +73,7 @@ impl World {
             phones,
             entries,
             queue: Vec::new(),
+            asked: BTreeMap::new(),
         }
     }
     /// The first is the owner, and the group stands with the roles given.
@@ -143,7 +146,19 @@ impl World {
             now: now(),
         };
         let (prepared, _) = self.phones[by].chat_start(input).unwrap();
+        self.asked.insert(by, prepared.attempt);
         prepared.invitation.unwrap()
+    }
+    /// The server's answer to what this device made last.
+    fn started(&mut self, who: usize) {
+        let phone = &mut self.phones[who];
+        phone
+            .chat_started(&CHAT.0, self.asked[&who], now())
+            .unwrap();
+    }
+    fn dropped(&mut self, who: usize) {
+        let phone = &mut self.phones[who];
+        phone.chat_dropped(&CHAT.0, self.asked[&who]).unwrap();
     }
     /// How many records of the chat this device has stored.
     fn kept_of(&mut self, who: usize) -> usize {
@@ -170,7 +185,8 @@ impl World {
             now: now(),
         };
         let (prepared, _) = self.phones[by].chat_start(input).unwrap();
-        self.phones[by].chat_started(&CHAT.0, now()).unwrap();
+        self.asked.insert(by, prepared.attempt);
+        self.started(by);
         prepared.invitation.unwrap()
     }
     fn join(&mut self, who: usize, invitation: &Invitation, place: u64) -> Result<(), Error> {
@@ -858,6 +874,7 @@ fn those_who_renew_on_entering_make_the_changes_after_them_small() {
     roles[ANN] = Role::Owner;
     let mut world = World {
         kept: vec![],
+        asked: BTreeMap::new(),
         phones: Vec::new(),
         entries: Vec::new(),
         queue: Vec::new(),
@@ -965,8 +982,8 @@ impl World {
             roles_given: every_role(),
             now: now(),
         };
-        core.chat_start(input).unwrap();
-        core.chat_started(&CHAT.0, now()).unwrap();
+        let (begun, _) = core.chat_start(input).unwrap();
+        core.chat_started(&CHAT.0, begun.attempt, now()).unwrap();
         for epoch in 0..epoch {
             let envelope = Envelope {
                 chat: CHAT,
@@ -1289,7 +1306,8 @@ fn a_package_that_nobody_can_use_keeps_nobody_else_out() {
         now: now(),
     };
     let (prepared, _) = world.phones[ANN].chat_start(start).unwrap();
-    world.phones[ANN].chat_started(&CHAT.0, now()).unwrap();
+    world.asked.insert(ANN, prepared.attempt);
+    world.started(ANN);
     world.queue.push(None);
     world.join(BEN, &prepared.invitation.unwrap(), 1).unwrap();
     // Cat and Dan have to come in. That holds up no text: whoever comes later reads from then on.
@@ -1324,7 +1342,8 @@ fn a_package_that_nobody_can_use_keeps_nobody_else_out() {
     let with_foreign = add(vec![foreign, dans.clone()]);
     let with_foreign = world.phones[BEN].chat_change(with_foreign).unwrap();
     assert_eq!(with_foreign.unusable[0].error, "change_refused");
-    world.phones[BEN].chat_dropped(&CHAT.0).unwrap();
+    let refused = with_foreign.attempt;
+    world.phones[BEN].chat_dropped(&CHAT.0, refused).unwrap();
     let both = world.change(BEN, add(vec![cats.clone(), dans])).unwrap();
     let unusable = &both.unusable[0];
     assert_eq!((unusable.account, unusable.error), (id(CAT), "clock_wrong"));
@@ -1427,7 +1446,8 @@ fn a_text_of_a_phone_of_before_says_so() {
             now: now(),
         };
         let (prepared, _) = world.phones[ANN].chat_start(start).unwrap();
-        world.phones[ANN].chat_started(&CHAT.0, now()).unwrap();
+        world.asked.insert(ANN, prepared.attempt);
+        world.started(ANN);
         world.queue.push(None);
         prepared.invitation.unwrap()
     };
@@ -1816,8 +1836,9 @@ fn whoever_begins_a_period_goes_by_their_own_roster() {
     assert_eq!(wrong.err(), Some(Error::Held));
     ask(&mut world, Some(offered.hash)).unwrap();
     assert!(told(&mut world, ANN, &[Role::Owner; 4]).is_err());
-    told(&mut world, ANN, &more).unwrap();
-    world.phones[ANN].chat_dropped(&CHAT.0).unwrap();
+    let made = told(&mut world, ANN, &more).unwrap();
+    world.asked.insert(ANN, made.attempt);
+    world.dropped(ANN);
 
     let prepared = told(&mut world, ANN, &roles).unwrap();
     let invitation = prepared.invitation.unwrap();
@@ -1911,7 +1932,7 @@ fn a_start_the_server_refused_changes_nothing() {
     assert_eq!(world.status(BEN).brief.state, ChatState::Starting);
     // Also when the application ended before the answer came.
     world.restart(BEN);
-    world.phones[BEN].chat_dropped(&CHAT.0).unwrap();
+    world.dropped(BEN);
     world.restart(BEN);
     let again = world.status(BEN);
     assert_eq!(again.brief.state, ChatState::Active);
@@ -1973,7 +1994,7 @@ fn whoever_has_begun_a_period_reads_on_once_the_start_is_answered() {
     world.restart(ANN);
     waits(&mut world);
     // The answer was that it is taken, and only now Dan goes.
-    world.phones[ANN].chat_started(&CHAT.0, now()).unwrap();
+    world.started(ANN);
     assert!(matches!(world.next_of(ANN, 2), Ok(Item::Change { .. })));
     assert_eq!(world.role(ANN, DAN), None);
 
@@ -1985,7 +2006,7 @@ fn whoever_has_begun_a_period_reads_on_once_the_start_is_answered() {
     world.join_period(BEN, &begun, 2, 2).unwrap();
     world.rubbish();
     assert_eq!(world.next_of(ANN, 2).err(), Some(Error::ChangePending));
-    world.phones[ANN].chat_started(&CHAT.0, now()).unwrap();
+    world.started(ANN);
     assert!(matches!(world.next_of(ANN, 2), Ok(Item::Unreadable { .. })));
     assert_eq!(world.status(ANN).brief.state, ChatState::Broken);
     let next = world.begin(BEN, &GROUP, 3, 3);
@@ -2024,7 +2045,7 @@ fn a_start_that_was_taken_after_all_costs_no_text() {
             assert!(matches!(world.next_of(who, 2), Ok(Item::Text { .. })));
         }
     }
-    world.phones[ANN].chat_dropped(&CHAT.0).unwrap();
+    world.dropped(ANN);
     world.restart(ANN);
     // She takes it for refused, and so do her texts of it. Each keeps its mark when it is sealed again.
     assert_eq!(world.status(ANN).brief.period, 1);
@@ -2064,6 +2085,39 @@ fn a_start_that_was_taken_after_all_costs_no_text() {
     }
 }
 
+/// Each answer names what it answers. One that comes late is about something that is long decided.
+#[test]
+fn a_late_answer_changes_nothing() {
+    let mut world = World::group(&GROUP);
+    let first = world.phones[ANN].chat_change(nothing()).unwrap();
+    // Ben's came before it, and hers counts for nobody. She makes another, and that one is taken.
+    world.change(BEN, nothing()).unwrap();
+    world.read(ANN);
+    let second = world.change(ANN, nothing()).unwrap();
+    assert_ne!(first.attempt, second.attempt);
+    world.phones[ANN]
+        .chat_dropped(&CHAT.0, first.attempt)
+        .unwrap();
+    assert!(matches!(
+        world.next(ANN),
+        Ok(Item::Change { is_own: true, .. })
+    ));
+
+    world.begin_only(ANN, &GROUP, 2, 3);
+    let refused = world.asked[&ANN];
+    world.dropped(ANN);
+    world.begin_only(ANN, &GROUP, 2, 3);
+    world.restart(ANN);
+    let late = &mut world.phones[ANN];
+    late.chat_started(&CHAT.0, refused, now()).unwrap();
+    late.chat_dropped(&CHAT.0, refused).unwrap();
+    assert_eq!(world.status(ANN).brief.state, ChatState::Starting);
+    world.started(ANN);
+    world.dropped(ANN);
+    let brief = world.status(ANN).brief;
+    assert_eq!((brief.state, brief.period), (ChatState::Active, 2));
+}
+
 /// She has begun a period herself and is shown somebody else's meanwhile.
 #[test]
 fn a_yes_counts_also_while_an_own_start_waits() {
@@ -2080,7 +2134,7 @@ fn a_yes_counts_also_while_an_own_start_waits() {
             .unwrap();
         world.restart(ANN);
         if is_dropped {
-            world.phones[ANN].chat_dropped(&CHAT.0).unwrap();
+            world.dropped(ANN);
         }
         world.join_period(ANN, &theirs, 2, 2).unwrap();
         assert_eq!(world.role(ANN, CAT), Some(Role::Admin));

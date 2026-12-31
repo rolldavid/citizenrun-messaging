@@ -49,7 +49,7 @@ fn begin_again(
         roles_given: Vec::new(),
         now: now(),
     })?;
-    by.core.chat_started(&CHAT.0, now())?;
+    by.core.chat_started(&CHAT.0, prepared.attempt, now())?;
     by.keep();
     Ok(prepared)
 }
@@ -572,7 +572,9 @@ fn a_phone_whose_clock_is_wrong_by_up_to_two_days_can_be_written_to() {
             package: Raw(package),
         };
         let prepared = start(&mut ann, vec![package])?;
-        ann.core.chat_started(&CHAT.0, now()).unwrap();
+        ann.core
+            .chat_started(&CHAT.0, prepared.attempt, now())
+            .unwrap();
         ben.core.chat_join(join_input(&prepared, device)).unwrap();
         ben.core.chat_accept(&CHAT.0, now()).unwrap();
         let mut queue = Queue(vec![None]);
@@ -1275,6 +1277,7 @@ fn a_request_stays_one_when_the_device_was_taken_out_and_in_again() {
     ben = ben.again();
     assert_eq!(ben.state(), ChatState::Out);
     let prepared = PreparedStart {
+        attempt: change.attempt,
         chat: CHAT,
         period: 1,
         place: 0,

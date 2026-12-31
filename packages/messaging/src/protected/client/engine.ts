@@ -1047,7 +1047,7 @@ export class Engine {
     // It is not in the queue: another change came first, and this one never counts.
     await this.#kept.move(async (move) => {
       await this.#kept.open(chat);
-      move.took(await this.#core.chats.dropped(chat));
+      move.took(await this.#core.chats.dropped(chat, prepared.attempt));
       move.changeChat(chat, { pending: null });
     });
     return 'read_first';
@@ -1171,7 +1171,7 @@ export class Engine {
     return this.#kept.move(async (move) => {
       await this.#kept.open(chat);
       const now = this.#host.now();
-      const { status } = move.took(await this.#core.chats.started(chat, now));
+      const { status } = move.took(await this.#core.chats.started(chat, prepared.attempt, now));
       const row = move.chat(chat);
       if (row === null) return;
       this.#reader.joined(move, row, { ...status, place: prepared.place }, row.people, now);

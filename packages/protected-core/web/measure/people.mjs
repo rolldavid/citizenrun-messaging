@@ -83,8 +83,8 @@ function person(Device, count) {
     const queue = { chat, period: 1 };
     const roster = [{ account, role: 'owner' }];
     const start = { ...own, period: 1, roster, packages: [], previousPlace: null, now: now() };
-    first.call('chats.start', start);
-    first.call('chats.started', { chat, now: now() });
+    const { attempt } = first.call('chats.start', start).prepared;
+    first.call('chats.started', { chat, attempt, now: now() });
     let place = 1;
     for (let i = 1; i < count; i += 1) {
       const other = new Core(Device, account, 'ios');

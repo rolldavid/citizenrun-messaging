@@ -151,7 +151,7 @@ fn the_first_change_of_an_epoch_counts_and_the_other_is_dropped() {
         Some(Error::ChangePending)
     );
     queue.change(&first);
-    ben.core.chat_dropped(&CHAT.0).unwrap();
+    ben.core.chat_dropped(&CHAT.0, second.attempt).unwrap();
     assert_eq!(bodies(&ann.read(&queue)), ["change, own true"]);
     assert_eq!(bodies(&ben.read(&queue)), ["change, own false"]);
     queue.text(&ben.seal(2, "after it").unwrap());
@@ -278,6 +278,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
 
     let mut input = join_input(
         &PreparedStart {
+            attempt: change.attempt,
             chat: CHAT,
             period: 1,
             epoch: 0,
@@ -475,6 +476,7 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
 
     again.learn(&ann);
     let prepared = PreparedStart {
+        attempt: change.attempt,
         chat: CHAT,
         period: 1,
         place: 0,

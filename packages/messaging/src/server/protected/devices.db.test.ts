@@ -41,7 +41,7 @@ async function hand(one: Phone, signed: SignedEntry, expected: number, session =
 /** The own group, which the old device needs to let another one in. */
 async function withOwnGroup(one: Phone): Promise<void> {
   const chat = randomUUID();
-  await one.core.chats.start({
+  const { prepared } = await one.core.chats.start({
     chat,
     kind: 'own',
     period: 1,
@@ -50,7 +50,7 @@ async function withOwnGroup(one: Phone): Promise<void> {
     previousPlace: null,
     now: SECONDS,
   });
-  await one.core.chats.started(chat, SECONDS);
+  await one.core.chats.started(chat, prepared.attempt, SECONDS);
 }
 
 async function ask(two: Phone, now = NOW) {

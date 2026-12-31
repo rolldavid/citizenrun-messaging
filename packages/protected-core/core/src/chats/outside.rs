@@ -63,7 +63,7 @@ fn chat() -> (Core, Core, Core, PreparedStart) {
         now: now(),
     };
     let (prepared, _) = ann.chat_start(start).unwrap();
-    ann.chat_started(&CHAT.0, now()).unwrap();
+    ann.chat_started(&CHAT.0, prepared.attempt, now()).unwrap();
 
     (ann, ben, eve, prepared)
 }
@@ -491,8 +491,10 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
         now: now(),
     };
     let given = (1..4).map(|who| package(&mut phones[who])).collect();
-    phones[0].chat_start(start(4, given, 1)).unwrap();
-    phones[0].chat_started(&CHAT.0, now()).unwrap();
+    let (begun, _) = phones[0].chat_start(start(4, given, 1)).unwrap();
+    phones[0]
+        .chat_started(&CHAT.0, begun.attempt, now())
+        .unwrap();
     // New keys of hers fill the branches above her.
     let renewal = ChangeInput {
         chat: CHAT,
@@ -559,7 +561,7 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
             (named.account, named.error),
             (Uid(id_of([5; 16])), "change_refused")
         );
-        phones[0].chat_dropped(&CHAT.0).unwrap();
+        phones[0].chat_dropped(&CHAT.0, made.attempt).unwrap();
     }
 
     // Beside the package it was copied from nobody can say whose the key is, and neither comes in.

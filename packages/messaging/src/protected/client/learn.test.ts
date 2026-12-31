@@ -234,7 +234,7 @@ async function write(ada: ProtectedCore, ben: ProtectedCore, number: number, now
     previousPlace: null,
     now,
   });
-  await ada.chats.started(chat, now);
+  await ada.chats.started(chat, prepared.attempt, now);
   const { invitation } = prepared;
   if (invitation === null) throw new Error('nobody was let in');
   await ben.chats.join({

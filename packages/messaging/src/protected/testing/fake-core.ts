@@ -306,6 +306,8 @@ type StoredChat = {
   /** The last text that was read, own ones included. */
   lastText: OpenedText['authorRead'];
   pending: { change: Change; id: Uuid } | null;
+  /** What this device made last. An answer to anything else comes late. */
+  attempt: Uuid | null;
   /** People who said that they leave. */
   leaving: Uuid[];
   /** Listed devices without a package. */
@@ -1126,13 +1128,15 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       mustBeGiven(chatId, given, before, word);
     }
     const sent = chat.sent + 1;
-    chats.set(chatId, { ...chat, sent, pending: { change, id: change.id } });
+    const attempt = change.id;
+    chats.set(chatId, { ...chat, sent, attempt, pending: { change, id: attempt } });
     const people = after.binding.roster;
     const isNewPeople = changesOf(chat.binding.roster, people).length > 0;
     const invitation = invite(after, add);
     return {
       writes: [chatRecord(chatId)],
       prepared: {
+        attempt,
         chat: chatId,
         period: chat.binding.period,
         epoch: chat.epoch,
@@ -2018,6 +2022,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             heard: old?.heard ?? {},
             lastText: old?.lastText ?? null,
             pending: null,
+            attempt: id(),
             leaving: [],
             absent: [],
             stopped: [],
@@ -2058,6 +2063,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           return {
             writes: [chatRecord(start.chat)],
             prepared: {
+              attempt: chat.attempt ?? refuse('internal'),
               chat: start.chat,
               period: start.period,
               epoch: chat.epoch,
@@ -2072,10 +2078,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             status: briefOf(start.chat, start.now),
           };
         }),
-      started: (chat, now) =>
+      started: (chat, attempt, now) =>
         call(() => {
           const found = chatOf(chat);
-          if (found.state === 'starting') {
+          if (found.attempt === attempt && found.state === 'starting') {
             found.state = 'active';
             found.before = null;
           }
@@ -2131,9 +2137,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (stopped !== undefined) chatOf(of).stopped = [...stopped];
           return { writes: [chatRecord(of)], status: briefOf(of, now) };
         }),
-      dropped: (chat) =>
+      dropped: (chat, attempt) =>
         call(() => {
           const found = chatOf(chat);
+          if (found.attempt !== attempt) return { writes: [] };
           if (found.state !== 'starting') {
             found.pending = null;
           } else if (found.before === null) {
@@ -2689,6 +2696,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       heard: old?.heard ?? {},
       lastText: old?.lastText ?? null,
       pending: null,
+      attempt: null,
       // Who said that they leave still does, unless they have gone and come again since.
       leaving: (old?.leaving ?? []).filter((of) => {
         const [was, is] = [old?.binding.roster ?? [], roster].map((all) =>

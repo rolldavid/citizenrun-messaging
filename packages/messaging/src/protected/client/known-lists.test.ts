@@ -148,7 +148,7 @@ describe('what a device knows of a list', () => {
 /** A first device of Ada with her own group. */
 async function begun() {
   const { core, entry } = await first(ADA);
-  await core.chats.start({
+  const { prepared } = await core.chats.start({
     chat: OWN,
     kind: 'own',
     period: 1,
@@ -157,7 +157,7 @@ async function begun() {
     previousPlace: null,
     now,
   });
-  await core.chats.started(OWN, now);
+  await core.chats.started(OWN, prepared.attempt, now);
   return { core, entry };
 }
 /** Two devices of Ada, the newer one told everything. */

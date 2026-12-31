@@ -33,6 +33,17 @@ struct OfChat {
     now: u64,
 }
 #[derive(Deserialize)]
+struct StartedOne {
+    chat: Uid,
+    attempt: Uid,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct DroppedOne {
+    chat: Uid,
+    attempt: Uid,
+}
+#[derive(Deserialize)]
 struct StatusOf {
     chat: Uid,
     room: Option<BTreeSet<Uid>>,
@@ -285,8 +296,8 @@ impl Core {
                 Ok(json!({ "prepared": answer(prepared)?, "status": answer(status)? }))
             }
             "chats.started" => {
-                let of: OfChat = read(input)?;
-                moved(self.chat_started(&of.chat.0, of.now)?)
+                let of: StartedOne = read(input)?;
+                moved(self.chat_started(&of.chat.0, of.attempt, of.now)?)
             }
             "chats.join" => moved(self.chat_join(read::<JoinInput>(input)?)?),
             "chats.acceptRequest" => {
@@ -302,7 +313,8 @@ impl Core {
                 moved(self.chat_absent(&of.chat.0, of.devices, of.stopped, of.now)?)
             }
             "chats.dropped" => {
-                self.chat_dropped(&read::<ChatOnly>(input)?.chat.0)?;
+                let of: DroppedOne = read(input)?;
+                self.chat_dropped(&of.chat.0, of.attempt)?;
                 Ok(Value::Object(Map::new()))
             }
             "chats.seal" => answer(self.chat_seal(read::<SealInput>(input)?)?),

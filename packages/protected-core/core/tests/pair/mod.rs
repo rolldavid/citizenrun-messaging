@@ -259,7 +259,9 @@ pub fn pair() -> (Phone, Phone, Queue) {
     ben.learn(&ann);
     let package = ben.package();
     let prepared = start(&mut ann, vec![package.clone()]).unwrap();
-    ann.core.chat_started(&CHAT.0, now()).unwrap();
+    ann.core
+        .chat_started(&CHAT.0, prepared.attempt, now())
+        .unwrap();
     ann.keep();
     ben.core
         .chat_join(join_input(&prepared, package.device))

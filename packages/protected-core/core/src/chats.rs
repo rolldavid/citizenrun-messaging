@@ -98,6 +98,9 @@ struct Meta {
     last_text: Option<TextAt>,
     outbox: Vec<Sent>,
     pending: Option<Pending>,
+    /// The start or change of this device that was made last. An answer to another one comes late.
+    #[serde(default)]
+    attempt: Option<Uid>,
     leaving: Vec<Uid>,
     absent: Vec<DeviceRef>,
     stopped: Vec<Stopped>,
@@ -373,6 +376,8 @@ pub struct Invitation {
 }
 #[derive(Serialize)]
 pub struct PreparedStart {
+    /// Its name for `chat_started` and `chat_dropped`.
+    pub attempt: Uid,
     pub chat: Uid,
     pub period: u32,
     pub epoch: u64,
@@ -385,6 +390,8 @@ pub struct PreparedStart {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedChange {
+    /// Its name for `chat_dropped`.
+    pub attempt: Uid,
     pub chat: Uid,
     pub period: u32,
     pub epoch: u64,
@@ -706,6 +713,11 @@ impl Chat {
             meta: (*before.meta).clone(),
             records: before.records.iter().map(|name| name.0.clone()).collect(),
         })
+    }
+
+    /// Whether this is what the device made last in this chat.
+    fn is_last(&self, attempt: Uid) -> bool {
+        self.meta.attempt.is_none_or(|last| last == attempt)
     }
 
     /// Whether an own start still waits for the server. Whatever is behind it belongs to the new period, and
@@ -1447,7 +1459,9 @@ impl Core {
             meta: Box::new(chat.meta),
             records: chat.records.into_iter().map(Raw).collect(),
         });
+        let attempt = Uid(self.crypto.id()?);
         let meta = Meta {
+            attempt: Some(attempt),
             state: ChatState::Starting,
             place,
             renew_at: input.now + Self::renew_every(members.len()),
@@ -1479,6 +1493,7 @@ impl Core {
         let is_alone = input.kind == Kind::Group && invitation.is_none();
         let roster = is_alone.then(|| self.chat(&id).map(|chat| Raw(chat.roster.bytes())));
         let prepared = PreparedStart {
+            attempt,
             chat: input.chat,
             period: input.period,
             epoch,
@@ -1504,6 +1519,7 @@ impl Core {
             last_text: None,
             outbox: Vec::new(),
             pending: None,
+            attempt: None,
             leaving: Vec::new(),
             absent: Vec::new(),
             stopped: Vec::new(),
@@ -1548,10 +1564,10 @@ impl Core {
             .unwrap_or_default()
     }
 
-    /// The server took the start.
-    pub fn chat_started(&mut self, id: &Id, now: u64) -> Result<ChatBrief> {
+    /// The server took the start with this name. An answer to anything else changes nothing.
+    pub fn chat_started(&mut self, id: &Id, attempt: Uid, now: u64) -> Result<ChatBrief> {
         let chat = self.chat_mut(id)?;
-        if chat.meta.state == ChatState::Starting {
+        if chat.is_last(attempt) && chat.meta.state == ChatState::Starting {
             chat.meta.state = ChatState::Active;
             if let Some(before) = chat.meta.before.take() {
                 let gone: BTreeSet<Vec<u8>> = before.records.into_iter().map(|n| n.0).collect();
@@ -1916,9 +1932,11 @@ impl Core {
             chat.not_given = word.not_given(chat.roster.not_due(&after, &gone), &chat.roster);
             word.refusal(&chat.not_given, &chat.roster)?;
         }
+        let attempt = Uid(self.crypto.id()?);
         let chat_roster = chat.roster.clone();
         let send_number = chat.meta.sent + 1;
         chat.meta.sent = send_number;
+        chat.meta.attempt = Some(attempt);
         chat.meta.pending = Some(Pending {
             hash: Hex(hash),
             roster: Raw(after.bytes()),
@@ -1934,6 +1952,7 @@ impl Core {
         let is_role_new = !roster_views(&chat_roster, &after).is_empty();
         let roster = (invitation.is_none() && is_role_new).then(|| Raw(after.bytes()));
         Ok(PreparedChange {
+            attempt,
             chat: input.chat,
             period,
             epoch,
@@ -1948,9 +1967,13 @@ impl Core {
     }
 
     /// The server took another change or start first, or refused this one. After a start the chat is again
-    /// what it was, and a chat that nobody had begun is none.
-    pub fn chat_dropped(&mut self, id: &Id) -> Result<()> {
+    /// what it was, and a chat that nobody had begun is none. An answer to anything but `attempt` changes
+    /// nothing: thrown away for one that came late, a newer change could not be read when it arrives.
+    pub fn chat_dropped(&mut self, id: &Id, attempt: Uid) -> Result<()> {
         let chat = self.chat_mut(id)?;
+        if !chat.is_last(attempt) {
+            return Ok(());
+        }
         if chat.meta.state == ChatState::Starting {
             let settled = chat.settled()?;
             let Some(before) = chat.meta.before.take() else {

@@ -62,6 +62,8 @@ impl Random {
 struct Slot {
     what: What,
     period: u32,
+    /// The name under which the device that made it is told the answer.
+    attempt: Option<Uid>,
     /// The epoch it was made in, and for a change or a start the one it leads to.
     from: Option<usize>,
     to: usize,
@@ -387,8 +389,11 @@ impl World {
             roles_given: Vec::new(),
             now,
         };
-        device.core.chat_start(start).unwrap();
-        device.core.chat_started(&chat.0, now).unwrap();
+        let (begun, _) = device.core.chat_start(start).unwrap();
+        device
+            .core
+            .chat_started(&chat.0, begun.attempt, now)
+            .unwrap();
         device.keep();
         self.devices.push(device);
     }
@@ -697,6 +702,7 @@ impl World {
         self.epochs.push(Epoch::default());
         self.slots.push(Slot {
             what: What::Start,
+            attempt: Some(prepared.attempt),
             period,
             from: before.epoch,
             to,
@@ -763,6 +769,7 @@ impl World {
         let to = self.epochs.len();
         self.slots.push(Slot {
             what: What::Change { removed },
+            attempt: Some(prepared.attempt),
             period: book.period,
             from: book.epoch,
             to,
@@ -878,6 +885,7 @@ impl World {
                 running: book.running,
                 before: book.total - 1,
             },
+            attempt: None,
             period: book.period,
             from: book.epoch,
             to: book.epoch.unwrap(),
@@ -903,6 +911,7 @@ impl World {
             return;
         };
         let made = &self.slots[slot];
+        let attempt = made.attempt.unwrap_or(CHAT);
         let is_start = matches!(made.what, What::Start);
         // Whoever begins a period has read everything there is, else it is refused.
         let is_next = if is_start {
@@ -936,14 +945,14 @@ impl World {
         if is_start {
             let before = device.before_start.take();
             if says_yes {
-                device.core.chat_started(&CHAT.0, now).unwrap();
+                device.core.chat_started(&CHAT.0, attempt, now).unwrap();
                 device.keep();
                 // What came before it is over for this device.
                 device.book.queue.clear();
             } else {
                 // All is as it was, or none of the changes that wait in the queue could be read.
                 let queue = std::mem::take(&mut device.book.queue);
-                device.core.chat_dropped(&CHAT.0).unwrap();
+                device.core.chat_dropped(&CHAT.0, attempt).unwrap();
                 device.keep();
                 device.book = Book {
                     queue,
@@ -968,7 +977,7 @@ impl World {
             device.keep();
             self.count("texts refused");
         } else if device.book.pending == Some(slot) {
-            device.core.chat_dropped(&CHAT.0).unwrap();
+            device.core.chat_dropped(&CHAT.0, attempt).unwrap();
             device.book.pending = None;
             device.keep();
             self.count("changes refused");

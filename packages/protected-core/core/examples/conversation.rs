@@ -97,7 +97,7 @@ fn main() {
         now: now(),
     };
     let (prepared, _) = ann.chat_start(start).unwrap();
-    ann.chat_started(&CHAT.0, now()).unwrap();
+    ann.chat_started(&CHAT.0, prepared.attempt, now()).unwrap();
     let invitation = prepared.invitation.unwrap();
 
     let mut place = 1;

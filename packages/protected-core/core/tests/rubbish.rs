@@ -326,7 +326,11 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
             "packages": [{ "account": BEN, "device": device, "package": package }] }),
     );
     let of_chat = json!({ "chat": CHAT, "now": now() });
-    ann.ask("chats.started", of_chat.clone());
+    let attempt = &started["prepared"]["attempt"];
+    ann.ask(
+        "chats.started",
+        json!({ "chat": CHAT, "attempt": attempt, "now": now() }),
+    );
     let input = join(&started["prepared"], CHAT, "dm", 1, json!([ANN, BEN]));
     ben.ask("chats.join", input);
     ben.ask("chats.acceptRequest", of_chat.clone());
@@ -362,12 +366,16 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
 
     // A second device by its code.
     let roster = json!([{ "account": ANN, "role": "owner" }]);
-    ann.ask(
+    let begun = ann.ask(
         "chats.start",
         json!({ "chat": OWN, "kind": "own", "period": 1, "previousPlace": null, "now": now(),
             "roster": roster, "packages": [] }),
     );
-    ann.ask("chats.started", json!({ "chat": OWN, "now": now() }));
+    let attempt = &begun["prepared"]["attempt"];
+    ann.ask(
+        "chats.started",
+        json!({ "chat": OWN, "attempt": attempt, "now": now() }),
+    );
     let mut tablet = Phone::new(ANN);
     tablet.ask("begin", time.clone());
     let shown = tablet.ask("link.show", time.clone());

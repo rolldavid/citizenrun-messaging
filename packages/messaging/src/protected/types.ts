@@ -524,6 +524,8 @@ export type Invitation = {
  * it at its place in the queue.
  */
 export type PreparedChange = {
+  /** Its name for `dropped`. */
+  attempt: Uuid;
   chat: Uuid;
   period: number;
   /** The epoch it ends. */
@@ -551,9 +553,11 @@ export type UnusableDevice = DeviceRef & { error: ProtectedErrorCode };
 
 /**
  * A new chat or period. `seal` works at once, and the first text goes to the server in the same request.
- * After its yes `started` is called; after a no, `forget`.
+ * After its yes `started` is called; after a no, `dropped`.
  */
 export type PreparedStart = {
+  /** Its name for `started` and `dropped`. */
+  attempt: Uuid;
   chat: Uuid;
   period: number;
   /** The epoch it begins with. */
@@ -1188,8 +1192,12 @@ export interface ProtectedCore {
      * `askAgain` lets the same start through.
      */
     start(input: StartInput): Promise<Started>;
-    /** The server took the start. Until then the chat is what it was, whatever comes. */
-    started(chat: Uuid, now: UnixSeconds): Promise<Joined>;
+    /**
+     * The server took the start with this name. Until then the chat is what it was, and nothing behind that
+     * place is opened. An answer to anything but the last start or change of this device changes nothing,
+     * here and in `dropped`: it came late.
+     */
+    started(chat: Uuid, attempt: Uuid, now: UnixSeconds): Promise<Joined>;
     /**
      * `roster_differs`: `status` says in `offered` how. `list_older`: a list is missing. Said again after
      * all lists and stopped accounts were asked for it is final: either `offered` is there, or somebody in
@@ -1219,7 +1227,7 @@ export interface ProtectedCore {
      * The server took another change or start first, or refused this one. After a start the chat is again
      * what it was before; one that nobody had begun is gone.
      */
-    dropped(chat: Uuid): Promise<Moved>;
+    dropped(chat: Uuid, attempt: Uuid): Promise<Moved>;
     /**
      * The server said no to this text. Its running number is void: it is never used again, and the next
      * text names it inside its encryption, so that nobody is told of a missing one. Only after a definite
