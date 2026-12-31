@@ -48,6 +48,19 @@ async function lose(chat: Uuid): Promise<() => void> {
     world.office.chats.set(chat, before);
   };
 }
+/** The texts on a screen that say of themselves that they may not have been read. */
+async function unread(who: Device, chat: Uuid): Promise<unknown[]> {
+  const thread = await chatsOf(who.engine).thread({
+    chat: who.shown(chat),
+    before: null,
+    limit: 50,
+  });
+  return (thread?.lines ?? []).flatMap((line) =>
+    line.type === 'text' && line.mayBeUnread && line.content?.t === 'text'
+      ? [line.content.body]
+      : [],
+  );
+}
 /** What a device makes of everything the server has in a chat, one after the other as in a queue. */
 async function canRead(who: Device, chat: Uuid): Promise<string[]> {
   const read: string[] = [];
@@ -605,6 +618,32 @@ describe('a server that has only the older part of a chat', () => {
     const his = (await ann.reads(chat)).filter((line) => /: (meanwhile|after)$/u.test(line));
     expect(his).toEqual(['other: meanwhile', 'other: after']);
     expect(await ben.reads(chat)).toContain('me: after');
+  });
+  it('has less of it, and she first names a text whose place its author does not know', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    await ann.write(chat, 'three');
+    await hours(1, ann, ben);
+    const before = structuredClone(chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    ann.kill();
+    await ben.write(chat, 'lost');
+    chats.set(chat, before);
+    await ann.restart();
+    world.office.fault = (route, device) =>
+      device === ben.id && route === 'POST /chat-queues/{id}/texts' ? 'unanswered' : null;
+    await ben.write(chat, 'seen');
+    await ann.engine.look();
+    await ann.write(chat, 'an answer');
+    await ben.engine.look();
+    world.office.fault = () => null;
+    await hours(1, ann, ben);
+    await ben.write(chat, 'later');
+    await ann.engine.look();
+    await ann.write(chat, 'another');
+    await hours(1, ann, ben);
+    expect(await ann.reads(chat)).not.toContain('other: lost');
+    expect(await unread(ben, chat)).toContain('lost');
   });
   // The places these get were passed. Two wait together, and the third is written when they have gone.
   it('has less of it, and what is written then stands and goes on in the order it was written in', async () => {

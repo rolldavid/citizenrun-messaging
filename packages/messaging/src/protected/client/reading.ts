@@ -576,16 +576,24 @@ export class Reader {
    */
   async #hadReadOfOther(
     move: Move,
-    { chat, missed = {} }: ChatRow,
+    { chat, missed = {}, missedWords = {} }: ChatRow,
     { from, readOfOther, missedOfOther }: OpenedText,
   ): Promise<void> {
     if (readOfOther === null) return;
     const known = missed[from.device];
-    // Null when that text was deleted here with its conversation, and all before it as well.
-    const there = await this.#theyHad(move, chat, readOfOther);
-    const place = there ?? known?.place ?? 0;
+    const place = await this.#theyHad(move, chat, readOfOther);
+    const saidFor = Math.max(missedWords[from.device] ?? 0, known?.count ?? 0);
+    const sayAgain = async (): Promise<void> => {
+      if (missedOfOther <= saidFor) return;
+      // A word that took a text back may be what they missed. It has no line of its own.
+      const [last] = known === undefined ? [] : await this.#ownAt(move, chat, known.place);
+      await this.#hasMissed(move, chat, last?.time ?? 0);
+      const words = { ...missedWords, [from.device]: missedOfOther };
+      move.changeChat(chat, { missedWords: words });
+    };
+    // That text was deleted here with its conversation. Which others they missed, a later answer says.
+    if (place === null) return sayAgain();
     const before = known ?? { count: 0, place };
-    if (there === null && missedOfOther <= before.count) return;
     if (missedOfOther > before.count) {
       const since = { ...(known === undefined ? {} : { after: known.place }), before: place };
       for (const { order, line } of await move.lines(chat, since)) {
@@ -593,11 +601,7 @@ export class Reader {
         if (!isOwn || line.state !== 'sent' || line.isUnsure != null) continue;
         move.putText({ ...line, isUnsure: 'end' }, order);
       }
-      // A word that took a text back may be what they missed. It has no line of its own.
-      const [last] = known === undefined ? [] : await this.#ownAt(move, chat, known.place);
-      if (known === undefined || there === null || place > known.place) {
-        await this.#hasMissed(move, chat, last?.time ?? 0);
-      }
+      if (known === undefined || place > known.place) await sayAgain();
     }
     const now = {
       count: Math.max(before.count, missedOfOther),
