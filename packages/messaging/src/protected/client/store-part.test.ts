@@ -4,9 +4,11 @@ import { fromUtf8, toBase64Url, toUtf8 } from './bytes.ts';
 import { indexedDbStore, storeNumber } from './store-indexed-db.ts';
 import type { IdbDatabase, IdbHost } from './store-indexed-db.ts';
 import { askedEarly, askedParts } from './store-part.ts';
-import type { SecondKey, StorePart } from './store-part.ts';
+import type { PasskeyKey, SecondKey, StorePart } from './store-part.ts';
 import { STORE_VERSION, StoreError } from './store.ts';
 import type { DeviceStore, StoreChange } from './store.ts';
+import { ProtectedError } from '../types.ts';
+import type { StoreKey } from '../types.ts';
 
 // Its own types are those of a browser, which are not known here.
 const { IDBFactory, IDBKeyRange } = fakeIndexedDb as unknown as {
@@ -114,7 +116,11 @@ describe('a store with the server’s part', () => {
     for (const { bytes } of now.core) expect(Buffer.from(bytes).includes('core')).toBe(false);
     const [was, is] = [old.texts[0]?.bytes, now.texts[0]?.bytes];
     expect(is?.length).toBe((was?.length ?? 0) + 28);
-    expect(await storeNumber(host, NAME)).toEqual({ store: first?.store, version: 4 });
+    expect(await storeNumber(host, NAME)).toEqual({
+      store: first?.store,
+      version: 4,
+      passkeys: [],
+    });
 
     const again = await indexedDbStore(host, NAME, second);
     await isAllThere(again);
@@ -420,5 +426,98 @@ describe('what the server says of a part', () => {
     ]) {
       await expect(said(wrong)).rejects.toThrow('no_answer');
     }
+  });
+});
+
+describe('a store with a passkey', () => {
+  /** What stands for a passkey: whatever was sealed for another one, or under another name, is refused. */
+  const sealFor =
+    (devices: readonly string[], given: Uint8Array[] = []) =>
+    (name: string, key: Uint8Array): Promise<readonly StoreKey[]> => {
+      given.push(key);
+      const sealed = (device: string) => toUtf8(JSON.stringify([device, name, [...key]]));
+      return Promise.resolve(devices.map((device) => ({ device, sealed: sealed(device) })));
+    };
+  const touched = (mine: string): PasskeyKey => ({
+    open(name, sealed) {
+      const [device, of, key] = JSON.parse(fromUtf8(sealed)) as [string, string, number[]];
+      return device === mine && of === name
+        ? Promise.resolve(Uint8Array.from(key))
+        : Promise.reject(new ProtectedError('archive_damaged'));
+    },
+  });
+  const moved = async () => {
+    const host = browser();
+    await before(host);
+    const { second, says } = server();
+    return { host, second, says, store: await indexedDbStore(host, NAME, second) };
+  };
+
+  it('opens without the server, with each passkey of the list and no other', async () => {
+    const { host, says, second, store } = await moved();
+    const given: Uint8Array[] = [];
+    await store.forPasskeys?.(['one', 'two'], sealFor(['one', 'two'], given));
+    // It is not left in the memory.
+    expect(given.map((key) => [...key].some((byte) => byte !== 0))).toEqual([false]);
+    await store.close();
+    expect((await storeNumber(host, NAME))?.passkeys).toEqual(['one', 'two']);
+
+    says.answer = () => ({ state: 'aside' });
+    await expect(indexedDbStore(host, NAME, second)).rejects.toEqual(new StoreError('part_aside'));
+    for (const mine of ['one', 'two']) {
+      const opened = await indexedDbStore(host, NAME, touched(mine));
+      await isAllThere(opened);
+      await opened.write([put('texts', 'b', mine)]);
+      expect(await wordsOf(opened, 'texts', 'b')).toBe(mine);
+      // It has not the bytes of the key, so it seals them for nobody.
+      expect(opened.forPasskeys).toBeUndefined();
+      await opened.close();
+    }
+    const other = indexedDbStore(host, NAME, touched('three'));
+    await expect(other).rejects.toEqual(new StoreError('part_wrong'));
+    // The server gives its part again, and it opens as before.
+    says.answer = null;
+    const again = await indexedDbStore(host, NAME, second);
+    expect(await wordsOf(again, 'texts', 'b')).toBe('two');
+  });
+
+  it('writes when a passkey came or went, and forgets the one that went', async () => {
+    const { host, second, store } = await moved();
+    const given: Uint8Array[] = [];
+    await store.forPasskeys?.([], sealFor([], given));
+    expect(given).toHaveLength(0);
+    await store.forPasskeys?.(['one'], sealFor(['one'], given));
+    await store.forPasskeys?.(['one'], sealFor(['one'], given));
+    expect(given).toHaveLength(1);
+    await store.forPasskeys?.(['two'], sealFor(['one', 'two'], given));
+    await store.close();
+    const gone = indexedDbStore(host, NAME, touched('one'));
+    await expect(gone).rejects.toEqual(new StoreError('part_wrong'));
+    const last = await indexedDbStore(host, NAME, second);
+    await last.forPasskeys?.([], sealFor([], given));
+    expect(given).toHaveLength(2);
+    await last.close();
+    const none = indexedDbStore(host, NAME, touched('two'));
+    await expect(none).rejects.toEqual(new StoreError('part_missing'));
+    await isAllThere(await indexedDbStore(host, NAME, second));
+  });
+
+  it('keeps what a passkey says of itself apart from what is wrong with the store', async () => {
+    const { host, store } = await moved();
+    await store.forPasskeys?.(['one'], sealFor(['one']));
+    await store.close();
+    const over = new ProtectedError('passkey_cancelled');
+    const opened = indexedDbStore(host, NAME, { open: () => Promise.reject(over) });
+    await expect(opened).rejects.toBe(over);
+    await isAllThere(await indexedDbStore(host, NAME, touched('one')));
+  });
+
+  it('has nothing to do with a store that has not moved', async () => {
+    const host = browser();
+    await before(host);
+    const store = await indexedDbStore(host, NAME, touched('one'));
+    await isAllThere(store);
+    expect(store.forPasskeys).toBeUndefined();
+    expect((await files(host)).version).toBe(STORE_VERSION);
   });
 });

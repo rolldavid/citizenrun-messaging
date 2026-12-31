@@ -116,6 +116,13 @@ type SealedPasskey = {
   device: Uuid;
   secret: string;
 };
+type SealedStoreKey = {
+  is: 'store key';
+  account: Uuid;
+  name: string;
+  opensFor: string;
+  key: readonly number[];
+};
 type Former = { entries: Entry[]; key: Key; shelf: Shelf };
 
 const EMPTY: Stored = { copy: null, unchecked: [], left: [], isRestoring: false };
@@ -577,6 +584,7 @@ export function fakeRecovery(host: RecoveryHost) {
     return { named, piece: { number, revision, key: versionOf(copy.key), bytes } };
   };
 
+  const publicOf = (secret: string): string => fakeHash(`public ${secret}`);
   const openPasskey = (bytes: Uint8Array, secret: string): SealedPasskey => {
     const sealed = fromBytes<SealedPasskey>(bytes, 'recovery');
     const isOurs = sealed.account === account && sealed.secret === secret;
@@ -756,6 +764,7 @@ export function fakeRecovery(host: RecoveryHost) {
         const device = host.id();
         const made = host.signed({
           ...host.sign('recovery_add', device, 'recovery', now),
+          opensFor: publicOf(secret),
           touchedBy,
         });
         if (kept.copy === null) putCopy(newCopy(newKey(list().at(-1)?.number ?? 0), now));
@@ -771,6 +780,26 @@ export function fakeRecovery(host: RecoveryHost) {
         } satisfies SealedPasskey);
         const writes = [...made.writes, written()];
         return { ...made, writes, copy, passkey: { device, credential, sealed } };
+      }),
+    sealHere: (name, key) =>
+      call(() => {
+        host.mustBeActive();
+        if (key.length !== 32 || name.length > 256) return refuse('malformed');
+        const entries = list();
+        return passkeysOf(entries).flatMap(({ device }) => {
+          const opensFor = entries.find((entry) => entry.device === device)?.opensFor;
+          if (opensFor === undefined) return [];
+          const sealed = { is: 'store key', account, name, opensFor, key: [...key] } as const;
+          return [{ device, sealed: toBytes(sealed satisfies SealedStoreKey) }];
+        });
+      }),
+    openHere: (of, name, bytes, now) =>
+      call(() => {
+        const sealed = fromBytes<SealedStoreKey>(bytes, 'store key');
+        const { secret } = holds(of, now);
+        const isOurs = sealed.account === account && sealed.name === name;
+        if (!isOurs || sealed.opensFor !== publicOf(secret)) return refuse('archive_damaged');
+        return Uint8Array.from(sealed.key);
       }),
     check: (of, given, now) =>
       call(() => {

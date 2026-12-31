@@ -126,6 +126,8 @@ export const PROTECTED_BYTES_MAX = {
   recoveryKey: 8 * KB,
   /** One key of the copy, sealed for one device or passkey: about 4 KB, and 32 bytes for each older version. */
   copyKey: 16 * KB,
+  /** The key of a browser's store, sealed for one passkey. */
+  storeKey: 2 * KB,
   /** The longest words and ten files with the longest names, as JSON. */
   body: 24 * KB,
 } as const;
@@ -153,6 +155,7 @@ export const PROTECTED_FORMATS = {
   logState: { number: 20, version: 1 },
   listHead: { number: 21, version: 1 },
   copyKey: { number: 22, version: 1 },
+  storeKey: { number: 23, version: 1 },
 } as const;
 
 // ---------------------------------------------------------------------------------------------------
@@ -1185,6 +1188,8 @@ export type SealedPasskey = {
   /** The signing key of the recovery: random, made with the touch, and sealed for this passkey alone. */
   sealed: Uint8Array;
 };
+/** A key of the client's own store, sealed for one passkey of the list. */
+export type StoreKey = { device: Uuid; sealed: Uint8Array };
 export type RecoverySetup = EntryWithCopy & { passkey: SealedPasskey };
 
 /** A piece as the server takes it. Number 0 is the front. `key`: the version of the key it is sealed for. */
@@ -1588,6 +1593,23 @@ export interface ProtectedCore {
     remove(device: Uuid, now: UnixSeconds, touch?: PasskeyTouch | null): Promise<EntryWithCopy>;
 
     /**
+     * The 32 bytes of a key of the client's own store, sealed for every passkey of the own list. They stay in
+     * that store: with one of the passkeys it opens where the server does not give its part. `name` says
+     * which store it is.
+     */
+    sealHere(name: string, key: Uint8Array): Promise<readonly StoreKey[]>;
+    /**
+     * For a core of the same account with no records at all, for they may lie in the store that is closed.
+     * `archive_damaged`: another passkey, another store, or changed bytes.
+     */
+    openHere(
+      held: HeldPasskey,
+      name: string,
+      sealed: Uint8Array,
+      now: UnixSeconds,
+    ): Promise<Uint8Array>;
+
+    /**
      * The key of the copy as the server has it for this device: after a linking, after another device has
      * taken somebody off, and whenever the server names another version than `state`. It says as well that a
      * copy this device began has been taken, and whether the server took the keys that went with an entry: it
@@ -1900,6 +1922,16 @@ export type ProtectedTables = {
     device_id: Uuid;
     secrets: Uint8Array | null;
     taken_at: Date | null;
+  };
+  /** Of an application that gives its part of the keys of browsers, as the next one. */
+  chat_store_values: { account_id: Uuid; value: Uint8Array };
+  chat_stores: {
+    account_id: Uuid;
+    id: Uuid;
+    session_id: Uuid | null;
+    aside_at: Date | null;
+    aside_identity: Uint8Array | null;
+    asked_at: Date | null;
   };
   /** By SHA-384 of the bytes. Goes when no invitation names it and a day has passed. */
   chat_tree_pieces: { hash: Uint8Array; object_key: string; bytes: number; created_at: Date };

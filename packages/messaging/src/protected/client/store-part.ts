@@ -20,6 +20,11 @@ export interface SecondKey {
   ask(given: { store: string; version: number | null; isFirst: boolean }): Promise<StorePart>;
 }
 
+/** In place of the server's part, after a touch: `recovery.openHere` of a core that has no records. */
+export interface PasskeyKey {
+  open(name: string, sealed: Uint8Array): Promise<Uint8Array>;
+}
+
 /** An answer has a few hundred bytes. */
 const MOST_BYTES = 4_096;
 
@@ -56,7 +61,12 @@ export function askedEarly(
 ): SecondKey {
   let early: Promise<{ store: string; version: number; part: StorePart } | null> | null =
     storeNumber(host, name).then(
-      async (held) => held && { ...held, part: await second.ask({ ...held, isFirst: false }) },
+      async (held) =>
+        held && {
+          store: held.store,
+          version: held.version,
+          part: await second.ask({ store: held.store, version: held.version, isFirst: false }),
+        },
     );
   // It is looked at when the store opens.
   early.catch(() => undefined);

@@ -491,6 +491,33 @@ describe('the copy of the chats', () => {
     await expect(fresh.core.recovery.read(1, world.bytes(1))).rejects.toThrow();
   });
 
+  it('seals a key of the client for the passkeys, which open it with nothing else', async () => {
+    const { world, phone } = await World.begin();
+    const key = Uint8Array.from({ length: 32 }, (_, at) => at);
+    expect(await phone.core.recovery.sealHere('store', key)).toEqual([]);
+    const one = (await world.addPasskey(phone, 1)).passkey;
+    const two = (await world.addPasskey(phone, 2)).passkey;
+    const sealed = await phone.core.recovery.sealHere('store', key);
+    expect(sealed.map(({ device }) => device)).toEqual([one.device, two.device]);
+    const mine = sealed[0]?.sealed ?? new Uint8Array();
+    // A page whose store is closed: it has the account and nothing else.
+    const page = new Phone(ANN);
+    await page.start();
+    const held = await hold(page.core, 1, now);
+    expect(await page.core.recovery.openHere(held, 'store', mine, now)).toEqual(key);
+    const damaged = refused('archive_damaged');
+    const wrong = await hold(page.core, 2, now);
+    for (const [by, name] of [
+      [wrong, 'store'],
+      [held, 'another'],
+    ] as const) {
+      const opened = page.core.recovery.openHere(by, name, mine, now);
+      await expect(opened).rejects.toMatchObject(damaged);
+    }
+    const short = phone.core.recovery.sealHere('store', key.subarray(1));
+    await expect(short).rejects.toMatchObject(refused('malformed'));
+  });
+
   it('has room for five passkeys', async () => {
     const { world, phone } = await World.begin();
     for (const byte of [1, 2, 3, 4, 5]) await world.addPasskey(phone, byte);

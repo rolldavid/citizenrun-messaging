@@ -1,7 +1,9 @@
 import { STORE_VERSION, StoreError, TABLES } from './store.ts';
 import type { DeviceStore, StoreChange, StoreErrorCode, StoreRow } from './store.ts';
 import { sealedStore } from './store-sealed.ts';
-import type { SecondKey, StorePart } from './store-part.ts';
+import type { PasskeyKey, SecondKey, StorePart } from './store-part.ts';
+import { ProtectedError } from '../types.ts';
+import type { StoreKey, Uuid } from '../types.ts';
 import { makeWebKey, openWebKey, readWebKey, webSealer } from './web-sealer.ts';
 import type { WebCrypto, WebKey } from './web-sealer.ts';
 
@@ -66,6 +68,8 @@ const KEYS = 'keys';
 const THE_KEY = 'rows';
 /** The second key, sealed with the server's part, and the number under which the server knows it. */
 const SECOND = 'second';
+/** The second key, sealed for each passkey of the person's list. */
+const PASSKEYS = 'passkeys';
 /** That number, before the rows have moved. */
 const NEXT = 'next';
 const KEY_BYTES = 32;
@@ -123,40 +127,64 @@ function rowOf(value: unknown): StoreRow {
  * With `second` all rows are sealed once more, those of the core too, under a key that opens only with the
  * server's part: whoever has the browser and no session of the account opens nothing. The first key stays
  * as it was, so nothing the server does or gives makes them easier to open than without it.
+ *
+ * A passkey in place of the server's part opens what has moved, and changes nothing.
  */
 export async function indexedDbStore(
   host: IdbHost,
   name: string,
-  second?: SecondKey,
+  second?: SecondKey | PasskeyKey,
 ): Promise<DeviceStore> {
   const { crypto } = host;
   let database = await connect(host, name);
   let asking = second;
   try {
-    if (database.version === STORE_VERSION && second !== undefined) {
+    if (database.version === STORE_VERSION && second !== undefined && 'ask' in second) {
       const moved = await move(host, name, database, second);
       database = moved?.database ?? (await connect(host, name));
       // It has just come twice.
       if (moved !== null) asking = { ask: () => Promise.resolve(moved.given) };
     }
-    const { rows, keyOf } = openedRows(host, name, database);
+    const { rows, keyOf, putKey } = openedRows(host, name, database);
     const held = await secondOf(database);
-    const outer =
-      held === null
-        ? rows
-        : sealedStore(rows, webSealer(crypto, await secondKey(host, name, held, asking)), true);
-    return sealedStore(outer, webSealer(crypto, await keyOf()));
+    if (held === null) return sealedStore(rows, webSealer(crypto, await keyOf()));
+    const opened = await secondKey(host, name, held, asking);
+    const outer = sealedStore(rows, webSealer(crypto, opened.key), true);
+    const store = sealedStore(outer, webSealer(crypto, await keyOf()));
+    const { bytesOf } = opened;
+    if (bytesOf === null) return store;
+    return {
+      ...store,
+      async forPasskeys(passkeys, seal) {
+        const wanted = [...new Set(passkeys)].toSorted();
+        const there = held.passkeys.map(({ device }) => device).toSorted();
+        if (wanted.join() === there.join()) return;
+        const bytes = await bytesOf();
+        let sealed: readonly StoreKey[];
+        try {
+          sealed = wanted.length === 0 ? [] : await seal(partName(name, held), bytes);
+        } finally {
+          bytes.fill(0);
+        }
+        const kept = sealed.filter(({ device }) => wanted.includes(device));
+        await putKey({ key: PASSKEYS, sealed: kept });
+        held.passkeys = kept;
+      },
+    };
   } catch (error) {
     database.close();
     throw error;
   }
 }
 
-/** The number of a store whose rows have moved: with it the page asks for the server's part early. */
+/**
+ * The number of a store whose rows have moved: with it the page asks for the server's part early. And the
+ * passkeys that open it without that part.
+ */
 export async function storeNumber(
   host: Pick<IdbHost, 'factory'>,
   name: string,
-): Promise<{ store: string; version: number } | null> {
+): Promise<{ store: string; version: number; passkeys: readonly Uuid[] } | null> {
   let database: IdbDatabase;
   try {
     // A newer number on a store of before would make every page that has it open let go of it.
@@ -172,18 +200,23 @@ export async function storeNumber(
   }
   try {
     const held = await secondOf(database);
-    return held === null ? null : { store: held.store, version: held.version };
+    if (held === null) return null;
+    const { store, version, passkeys } = held;
+    return { store, version, passkeys: passkeys.map(({ device }) => device) };
   } finally {
     database.close();
   }
 }
 
-async function secondOf(database: IdbDatabase): Promise<Second | null> {
+async function secondOf(
+  database: IdbDatabase,
+): Promise<(Second & { passkeys: readonly StoreKey[] }) | null> {
   if (database.version === STORE_VERSION) return null;
   const store = database.transaction([KEYS], 'readonly').objectStore(KEYS);
   const held = (await settled(store.get(SECOND))) as Second | undefined;
   if (held === undefined) throw new StoreError('damaged');
-  return held;
+  const also = (await settled(store.get(PASSKEYS))) as { sealed: readonly StoreKey[] } | undefined;
+  return { ...held, passkeys: also?.sealed ?? [] };
 }
 
 /** What the second key is sealed as: never that of another store or of another version. */
@@ -195,9 +228,29 @@ const REFUSED = { aside: 'part_aside', over: 'part_over', none: 'part_missing' }
 async function secondKey(
   host: IdbHost,
   name: string,
-  { store, version, sealed }: Second,
-  second: SecondKey | undefined,
-): Promise<WebKey> {
+  held: Second & { passkeys: readonly StoreKey[] },
+  second: SecondKey | PasskeyKey | undefined,
+): Promise<{ key: WebKey; bytesOf: (() => Promise<Uint8Array>) | null }> {
+  const { crypto } = host;
+  const { store, version, sealed } = held;
+  const named = partName(name, held);
+  if (second !== undefined && 'open' in second) {
+    if (held.passkeys.length === 0) throw new StoreError('part_missing');
+    for (const one of held.passkeys) {
+      let bytes: Uint8Array;
+      try {
+        bytes = await second.open(named, one.sealed);
+      } catch (error) {
+        // It is sealed for another passkey. Anything else says nothing about the store.
+        if (error instanceof ProtectedError && error.code === 'archive_damaged') continue;
+        throw error;
+      }
+      const key = await readWebKey(crypto, bytes);
+      bytes.fill(0);
+      return { key, bytesOf: null };
+    }
+    throw new StoreError('part_wrong');
+  }
   let given: StorePart | undefined;
   try {
     given = await second?.ask({ store, version, isFirst: false });
@@ -207,8 +260,12 @@ async function secondKey(
   if (given === undefined) throw new StoreError('part_missing');
   if (given.state !== 'open') throw new StoreError(REFUSED[given.state]);
   try {
-    const by = await readWebKey(host.crypto, given.part, ['unwrapKey']);
-    return await openWebKey(host.crypto, { by, name: partName(name, { store, version }), sealed });
+    const by = await readWebKey(crypto, given.part, ['unwrapKey', 'decrypt']);
+    const bytesOf = async () => {
+      const [bytes] = await webSealer(crypto, by).open([{ name: named, bytes: sealed }]);
+      return bytes ?? new Uint8Array();
+    };
+    return { key: await openWebKey(crypto, { by, name: named, sealed }), bytesOf };
   } catch {
     throw new StoreError('part_wrong');
   }
@@ -367,7 +424,11 @@ function openedRows(
   host: IdbHost,
   name: string,
   database: IdbDatabase,
-): { rows: DeviceStore; keyOf: () => Promise<WebKey> } {
+): {
+  rows: DeviceStore;
+  keyOf: () => Promise<WebKey>;
+  putKey: (row: { key: string; sealed: unknown }) => Promise<void>;
+} {
   let isClosed = false;
   const close = (): void => {
     isClosed = true;
@@ -465,5 +526,8 @@ function openedRows(
       return Promise.resolve();
     },
   };
-  return { rows, keyOf };
+  const putKey = async (row: { key: string; sealed: unknown }): Promise<void> => {
+    await settled(transaction([KEYS], 'readwrite').objectStore(KEYS).put(row));
+  };
+  return { rows, keyOf, putKey };
 }

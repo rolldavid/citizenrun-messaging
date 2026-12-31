@@ -7,6 +7,8 @@
 // store of keys; in a browser by the browser itself, under a key that cannot be taken out. In a browser
 // that is used only for now, that key goes with the tab.
 
+import type { StoreKey, Uuid } from '../types.ts';
+
 export const TABLES = [
   /** Records of the core, sealed by it. Those of a chat stand in the group `chat/<chat>`. */
   'core',
@@ -87,6 +89,15 @@ export interface DeviceStore {
    * far as the system keeps its word.
    */
   write(changes: readonly StoreChange[]): Promise<void>;
+  /**
+   * Only of a store whose key has the server's part. With one of these passkeys of the own list, sealed for by
+   * `recovery.sealHere`, it opens without that part. Asked at each start and whenever a passkey came or went;
+   * it writes only when something changed, and forgets those that are not named.
+   */
+  readonly forPasskeys?: (
+    passkeys: readonly Uuid[],
+    seal: (name: string, key: Uint8Array) => Promise<readonly StoreKey[]>,
+  ) => Promise<void>;
   /** Takes everything away: the person has signed out. The store is closed after it. */
   erase(): Promise<void>;
   close(): Promise<void>;
