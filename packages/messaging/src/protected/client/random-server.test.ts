@@ -1165,16 +1165,18 @@ async function run(seed: number, story: string[]): Promise<void> {
   }
 }
 
+const keepsEveryRule = async (seed: number): Promise<void> => {
+  const story: string[] = [];
+  await run(seed, story).catch((error: unknown) => {
+    console.info([`seed ${String(seed)}`, ...story].join('\n'));
+    throw error;
+  });
+};
+
 describe('a server that lies at random, and is honest again', () => {
   it.each(Array.from({ length: COUNT }, (_, at) => FROM + at))(
     'keeps every rule: seed %s',
-    async (seed) => {
-      const story: string[] = [];
-      await run(seed, story).catch((error: unknown) => {
-        console.info([`seed ${String(seed)}`, ...story].join('\n'));
-        throw error;
-      });
-    },
+    keepsEveryRule,
     20_000,
   );
   it('really does what it says it does', () => {
@@ -1192,4 +1194,14 @@ describe('a server that lies at random, and is honest again', () => {
   it('says how often somebody had to press "Send again"', () => {
     console.info(`${String(pressed)} of ${String(COUNT)} runs needed "Send again"`);
   });
+});
+
+// Runs that broke a rule once, each with a server that is only bad. They come last: what the runs above
+// have to bring about is counted without them.
+describe('a run that broke a rule before', () => {
+  it.each([6001833, 6003474, 6007266, 6011964, 6014661])(
+    'keeps every rule now: seed %s',
+    keepsEveryRule,
+    20_000,
+  );
 });

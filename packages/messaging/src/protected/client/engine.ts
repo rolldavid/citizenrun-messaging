@@ -3882,7 +3882,10 @@ export class Engine {
     // an id of another day has a new one.
     const isBack = move.chat(from)?.previous === to;
     const isBefore = (one: OutgoingRow, two: OutgoingRow): boolean =>
-      isBack ? one.number < two.number : one.time < two.time;
+      isBack
+        ? one.number < two.number
+        : // Two of one second: their ids are in the order they were made in.
+          one.time < two.time || (one.time === two.time && one.message < two.message);
     for (const row of await move.waiting(from)) {
       while (rest[0] !== undefined && isBefore(rest[0], row)) all.push(...rest.splice(0, 1));
       all.push(row);
