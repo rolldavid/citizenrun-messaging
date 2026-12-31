@@ -1199,7 +1199,7 @@ describe('a server that lies at random, and is honest again', () => {
 // Runs that broke a rule once. They come last: what the runs above
 // have to bring about is counted without them.
 describe('a run that broke a rule before', () => {
-  it.each([6054, 6001833, 6003474, 6007266, 6011964, 6014661])(
+  it.each([6054, 7216, 6001833, 6003474, 6007249, 6007266, 6011964, 6014661])(
     'keeps every rule now: seed %s',
     keepsEveryRule,
     20_000,

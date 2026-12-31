@@ -1840,6 +1840,9 @@ export class Engine {
         row.status === null ? Math.max(placeOf(row), this.#heads.get(chat) ?? 0) : placeOf(row);
       await this.#reader.clear(move, chat, place, true);
       if (place === 0) return chat;
+      // Whose chat it is that never opened here, the server alone has said. To clear a stranger's is to
+      // decline them, and this person has deleted a conversation with somebody they know.
+      if (neverOpened(row) && !isAsked(row) && !row.isRequest) return chat;
       putErrand(move, { do: 'cleared', chat, place });
       await this.#tellCleared(move, chat, place);
       return chat;
