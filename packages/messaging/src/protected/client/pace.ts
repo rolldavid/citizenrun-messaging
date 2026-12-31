@@ -61,6 +61,11 @@ export const CLIENT_PACE = {
   /** Requests a day for the keys of one person's devices. The server gives no more. */
   keyRequestsPerDay: 3,
   /**
+   * One without an answer is asked again as the same request for so long, and is not counted again. The
+   * server keeps its answer a minute longer than this.
+   */
+  sameRequestSeconds: 14 * 60,
+  /**
    * Pauses before the second and the third one, when the person's devices had left no keys. The third
    * comes late in the day, so that a text still goes by itself before it is too old for that.
    */

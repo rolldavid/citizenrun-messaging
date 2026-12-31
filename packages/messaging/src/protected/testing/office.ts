@@ -154,6 +154,12 @@ export class Office implements OfficeOfTests {
   readonly chats = new Map<Uuid, Chat>();
   readonly pieces = new Map<Hash, string>();
   readonly pairings = new Map<Uuid, Pairing>();
+  /** Requests for keys that took some, or found none. */
+  readonly keyRequests: { by: Uuid; request: Uuid | null }[] = [];
+  readonly #claims = new Map<
+    string,
+    { at: UnixSeconds; answer: ProtectedRoutes['POST /chat-packages']['answer'] }
+  >();
   readonly #asked: { account: Uuid; route: string }[] = [];
   /** Waiting requests a list of chats names. The others come when there is room. */
   requestsNamed = 20;
@@ -610,6 +616,15 @@ export class Office implements OfficeOfTests {
       if (!body.devices.every(({ account }) => this.#mayBeAdded(me, body.chat, account))) {
         return refuse(404, 'not_found');
       }
+      const { chat, devices, request } = body;
+      const named = [
+        me.device(),
+        request,
+        chat,
+        ...devices.map(({ device }) => device).sort(),
+      ].join();
+      const before = this.#claims.get(named);
+      if (before !== undefined && this.now - before.at < 900) return before.answer;
       const packages = body.devices.flatMap(({ account, device }) => {
         const left = this.packages.get(device) ?? [];
         const taken = left.find(({ lastResort }) => !lastResort) ?? left[0];
@@ -617,6 +632,9 @@ export class Office implements OfficeOfTests {
         if (!taken.lastResort) left.splice(left.indexOf(taken), 1);
         return [{ account, device, package: taken.package }];
       });
+      // Like the real one, which counts and takes nothing for the same request.
+      this.keyRequests.push({ by: me.device(), request: request ?? null });
+      if (request !== undefined) this.#claims.set(named, { at: this.now, answer: { packages } });
       return { packages };
     },
     'POST /protected-chats': (me, { body }) => {

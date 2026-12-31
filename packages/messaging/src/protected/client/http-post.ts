@@ -463,11 +463,12 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
       }
       return { lists, broken };
     },
-    async packages(chat, devices) {
+    async packages(chat, devices, request) {
       const { packages } = await send('POST /chat-packages', {
         body: {
           chat,
           devices: devices.map(({ account, device }: DeviceRef) => ({ account, device })),
+          request,
         },
       });
       return rowsOf('POST /chat-packages', packages).map((one): DevicePackage => {

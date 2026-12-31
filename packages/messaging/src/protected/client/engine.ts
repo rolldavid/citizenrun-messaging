@@ -3059,32 +3059,41 @@ export class Engine {
     );
     const others = devices.filter(({ device }) => !kept.some((one) => one.device === device));
     if (others.length === 0) return kept;
-    const packages = [...kept, ...(await this.#askForKeys(chat, others, isBegin))];
     const since = kept.length > 0 && spare !== null ? spare.since : now;
-    if (was !== undefined) {
-      await this.#kept.still(was, (move) => {
-        move.changeChat(by, { spare: { packages, since } });
-        return Promise.resolve();
-      });
-    }
-    return packages;
+    const given = await this.#askForKeys({ by, chat, devices: others, isBegin }, (move, fresh) => {
+      const there = move.chat(by);
+      if (was === undefined || there === null || !isStill(was, there)) return;
+      move.changeChat(by, { spare: { packages: [...kept, ...fresh], since } });
+    });
+    return [...kept, ...given];
   }
   /**
    * Each question takes a key of a device away, and the server gives only so many a day. This device keeps
-   * count itself, also over a restart, and does not ask where nothing can come of it.
+   * count itself, also over a restart, and does not ask where nothing can come of it. One whose answer was
+   * lost is asked again as the same request, which takes nothing more. With the answer its id is over: the
+   * same keys would come again, and no key may go into two chats. `keep` runs in the step that ends it.
    */
   async #askForKeys(
-    chat: Uuid | null,
-    devices: readonly DeviceRef[],
-    isBegin: boolean,
+    ask: { by: Uuid; chat: Uuid | null; devices: readonly DeviceRef[]; isBegin: boolean },
+    keep: (move: Move, packages: readonly DevicePackage[]) => void,
   ): Promise<readonly DevicePackage[]> {
+    const { by, chat, isBegin } = ask;
+    const devices = [...ask.devices].sort((a, b) => (a.device < b.device ? -1 : 1));
     const { account } = this.#core.device;
     const { keyRequestsPerDay, emptyKeysSeconds } = CLIENT_PACE;
     const people = [...new Set(devices.map((one) => one.account))].filter((one) => one !== account);
     const now = this.#host.now();
     // Looked at and counted in one, before it is asked: the answer may be lost, and another chat with the
     // same person may ask at the same time.
-    await this.#kept.move(async (move) => {
+    const request = await this.#kept.move(async (move) => {
+      const before = (await move.get('notes', `${KEY_REQUEST}/${by}`)) as KeyRequest | null;
+      const age = now - (before?.at ?? 0);
+      const isSame =
+        before?.chat === chat &&
+        before.devices.join() === devices.map(({ device }) => device).join() &&
+        age >= 0 &&
+        age < CLIENT_PACE.sameRequestSeconds;
+      if (isSame) return before.request;
       for (const person of people) {
         const key = `${KEY_REQUESTS}/${person}`;
         const known = this.#requestsOf(await move.get('notes', key));
@@ -3099,9 +3108,14 @@ export class Engine {
         const asked: KeyRequests = { times: [...known.times, now], wasEmpty: false };
         move.put('notes', key, KEY_REQUESTS, 0, asked);
       }
+      const fresh = this.#host.newId();
+      const named = devices.map(({ device }) => device);
+      const asked: KeyRequest = { request: fresh, chat, devices: named, at: now };
+      move.put('notes', `${KEY_REQUEST}/${by}`, KEY_REQUEST, 0, asked);
+      return fresh;
     });
     try {
-      const given = await this.#post.packages(chat, devices);
+      const given = await this.#post.packages(chat, devices, request);
       // One for each device that was asked for. The core can use no device twice.
       const packages = devices.flatMap(
         (one) =>
@@ -3109,8 +3123,9 @@ export class Engine {
           [],
       );
       const empty = people.filter((person) => !packages.some((one) => one.account === person));
-      if (empty.length === 0) return packages;
       await this.#kept.move(async (move) => {
+        move.put('notes', `${KEY_REQUEST}/${by}`, KEY_REQUEST, 0, null);
+        keep(move, packages);
         for (const person of empty) {
           const key = `${KEY_REQUESTS}/${person}`;
           const { times } = this.#requestsOf(await move.get('notes', key));
@@ -3119,6 +3134,12 @@ export class Engine {
       });
       return packages;
     } catch (error) {
+      if (error instanceof PostError && !['no_answer', 'later'].includes(error.code)) {
+        await this.#kept.move((move) => {
+          move.put('notes', `${KEY_REQUEST}/${by}`, KEY_REQUEST, 0, null);
+          return Promise.resolve();
+        });
+      }
       if (!(error instanceof PostError) || error.code !== 'later' || stopsAll(error)) throw error;
       if (PAUSES.includes(error.reason)) throw error;
       // Another device of this person may have asked as well.
@@ -4168,6 +4189,14 @@ const DAY = 24 * 3_600;
 const RESTS = 'rests';
 const KEY_REQUESTS = 'key_requests';
 type KeyRequests = { times: readonly UnixSeconds[]; wasEmpty: boolean };
+/** The one of a chat that no answer has come to yet. */
+const KEY_REQUEST = 'key_request';
+type KeyRequest = {
+  request: Uuid;
+  chat: Uuid | null;
+  devices: readonly Uuid[];
+  at: UnixSeconds;
+};
 /** Whether a chat was begun by somebody this person has never accepted, as far as this device knows. */
 const isStranger = (row: ChatRow | undefined): boolean => {
   if (row === undefined) return true;

@@ -274,8 +274,15 @@ export interface Post {
     /** Whose list makes no sense, or is longer than any may be. */
     broken: readonly Uuid[];
   }>;
-  /** One package for each device. A device without any is left out. */
-  packages(chat: Uuid | null, devices: readonly DeviceRef[]): Promise<readonly DevicePackage[]>;
+  /**
+   * One package for each device. A device without any is left out. Asked again with the same `request`, for
+   * the same chat and devices, the server takes and counts nothing more for a quarter of an hour.
+   */
+  packages(
+    chat: Uuid | null,
+    devices: readonly DeviceRef[],
+    request: Uuid,
+  ): Promise<readonly DevicePackage[]>;
 
   // This account's own devices
   ownDevices(): Promise<OwnDevices>;
