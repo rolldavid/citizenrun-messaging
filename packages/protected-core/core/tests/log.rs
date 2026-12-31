@@ -519,6 +519,7 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
         }],
         previous_place: None,
         is_accepted: false,
+        invites: vec![BEN],
         now: now(),
     };
     let (prepared, _) = ann.core.chat_start(input).unwrap();
@@ -548,6 +549,7 @@ fn seal(from: &mut Phone, place: u64) -> Raw {
         message: Uid(id_of([place as u8; 16])),
         time: now(),
         reply_to: None,
+        reply_mark: None,
         content: json!({ "t": "text", "body": "hello", "files": [] }).to_string(),
         files: Vec::new(),
     });

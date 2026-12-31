@@ -33,7 +33,7 @@ fn text(items: &[Item]) -> Vec<String> {
     items.iter().map(text).collect()
 }
 fn status(core: &Core, envelopes: &[Envelope], now: u64) -> String {
-    let status = core.chat_status(&envelopes[0].chat.0, now).unwrap();
+    let status = core.chat_status(&envelopes[0].chat.0, None, now).unwrap();
     serde_json::to_string(&status).unwrap()
 }
 

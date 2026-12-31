@@ -136,7 +136,7 @@ struct Device {
     /// Made and not sent yet.
     outgoing: Option<usize>,
     /// What stood here before a start that the server has not answered.
-    before_start: Option<(BTreeMap<String, Raw>, Book)>,
+    before_start: Option<Book>,
     /// Taken out, or a stolen copy: it is given everything and may read nothing new.
     is_ghost: bool,
 }
@@ -215,9 +215,9 @@ impl Device {
         self.book.stand == Stand::In
     }
 }
-
-fn chat_text() -> String {
-    protected_core::wire::id_text(&CHAT.0)
+/// The people of these groups are all named by whoever acts.
+fn everybody() -> Vec<Uid> {
+    (0..PEOPLE).map(id).collect()
 }
 fn id(who: usize) -> Uid {
     Uid(id_of([who as u8 + 1; 16]))
@@ -375,6 +375,7 @@ impl World {
             packages: Vec::new(),
             previous_place: None,
             is_accepted: false,
+            invites: Vec::new(),
             now,
         };
         device.core.chat_start(start).unwrap();
@@ -440,6 +441,7 @@ impl World {
             message,
             time: now,
             reply_to: None,
+            reply_mark: None,
             content: json!({ "t": "own_summary", "contacts": 0, "chats": 0 }).to_string(),
             files: Vec::new(),
         });
@@ -472,12 +474,17 @@ impl World {
         }
         let chat = self.own_chat(who);
         let core = &mut self.devices[devices[0]].core;
-        let needed = core.chat_status(&chat.0, now).unwrap().needed.unwrap();
+        let needed = core
+            .chat_status(&chat.0, None, now)
+            .unwrap()
+            .needed
+            .unwrap();
         let change = core.chat_change(ChangeInput {
             chat,
             add: Vec::new(),
             remove: needed.remove,
             roster: needed.roster,
+            invites: Vec::new(),
             now,
         });
         let change = self.must("the own group without it", change).change;
@@ -524,7 +531,7 @@ impl World {
     // ----------------------------------------------------------------------------------- the group
 
     fn status(&self, at: usize) -> ChatStatus {
-        let status = self.devices[at].core.chat_status(&CHAT.0, self.now);
+        let status = self.devices[at].core.chat_status(&CHAT.0, None, self.now);
         self.must("the state is told", status)
     }
     /// The people of the chat as this device knows them: as what, since when and with which list.
@@ -646,6 +653,7 @@ impl World {
         let own = self.devices[at].name;
         let others: Vec<DeviceRef> = people
             .iter()
+            .filter(|(_, role)| *role != Role::Invited)
             .flat_map(|(who, _)| self.names_of(*who))
             .filter(|name| *name != own)
             .collect();
@@ -668,10 +676,10 @@ impl World {
             packages,
             previous_place: (period > 1).then_some(before.place),
             is_accepted: false,
+            invites: everybody(),
             now,
         };
         let device = &mut self.devices[at];
-        let records = device.records.clone();
         let started = device.core.chat_start(input);
         let (prepared, _) = self.must("a period is begun", started);
         let to = self.epochs.len();
@@ -698,7 +706,7 @@ impl World {
             pending: None,
             ..before.clone()
         };
-        device.before_start = Some((records, before));
+        device.before_start = Some(before);
         self.note(format!("{at} begins period {period} as epoch {to}"));
         self.still_leave(at, &people_before);
         self.sees(at);
@@ -788,6 +796,7 @@ impl World {
                 add,
                 remove: needed.remove,
                 roster: needed.roster,
+                invites: Vec::new(),
                 now,
             },
         );
@@ -835,6 +844,7 @@ impl World {
             message,
             time: self.now,
             reply_to: None,
+            reply_mark: None,
             content: content.to_string(),
             files: Vec::new(),
         });
@@ -916,15 +926,17 @@ impl World {
                 // What came before it is over for this device.
                 device.book.queue.clear();
             } else {
+                // All is as it was, or none of the changes that wait in the queue could be read.
                 let queue = std::mem::take(&mut device.book.queue);
-                let (records, book) = before.unwrap();
-                // Those of this chat alone: the lists and the own group have gone on.
-                let of_chat = |key: &String| key.starts_with(&format!("chat/{}/", chat_text()));
-                device.records.retain(|key, _| !of_chat(key));
-                let before = records.into_iter().filter(|(key, _)| of_chat(key));
-                device.records.extend(before);
-                device.book = Book { queue, ..book };
-                device.restart(now);
+                device.core.chat_dropped(&CHAT.0).unwrap();
+                device.keep();
+                device.book = Book {
+                    queue,
+                    ..before.unwrap()
+                };
+                if self.random.is(30) {
+                    device.restart(now);
+                }
                 self.count("starts refused");
             }
             return;
@@ -1276,7 +1288,7 @@ impl World {
                 });
             }
             (Some(Item::Unreadable { error, from, .. }), Some(HAS_LEFT)) => {
-                if (error, from) != ("has_left", Some(author)) {
+                if (error, from) != ("wants_to_leave", Some(author)) {
                     self.fail(&format!("{at} opens {slot} of somebody who left: {error}"));
                 }
                 // It came, so nothing is missing after it.
@@ -1619,12 +1631,29 @@ impl World {
             add: Vec::new(),
             remove: Vec::new(),
             roster: Vec::new(),
+            invites: everybody(),
             now: self.now,
         };
         match roles.get(&account) {
             None if mine != Role::Member && !self.stopped.contains_key(&who) => {
+                // Some are asked first, and have no device in the group until they have said yes.
+                let role = match self.random.is(40) {
+                    true => Role::Invited,
+                    false => Role::Member,
+                };
+                if role == Role::Member {
+                    let names = self.names_of(who);
+                    input.add = self.packages(&names);
+                }
+                input.roster.push(RoleChange {
+                    account,
+                    role: Some(role),
+                });
+            }
+            Some(Role::Invited) if self.random.is(60) => {
                 let names = self.names_of(who);
                 input.add = self.packages(&names);
+                input.invites = Vec::new();
                 input.roster.push(RoleChange {
                     account,
                     role: Some(Role::Member),
@@ -1719,6 +1748,7 @@ impl World {
                 }],
                 remove: vec![name],
                 roster: Vec::new(),
+                invites: Vec::new(),
                 now,
             },
         );

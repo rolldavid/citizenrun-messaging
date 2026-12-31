@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { Role, Uuid } from '../../protected/types.ts';
 import { DAY_MS, NOW, later, user, waiting } from '../store/testing/world.ts';
+import type { Tx } from '../store/database.ts';
 import type { RosterPerson } from './host.ts';
 import { holdQueue, noteAccountMoved, noteRoomMoved, readPeople, readQueue } from './queues.ts';
 import { bookAfter, followerByKeys, keepRoster } from './rosters.ts';
@@ -569,6 +570,18 @@ const cases = JSON.parse(
   }[];
 };
 
+const { histories } = JSON.parse(
+  readFileSync(new URL('../../../../protected-core/check/histories.json', import.meta.url), 'utf8'),
+) as {
+  histories: {
+    title: string;
+    /** `left`: who had gone out of the room before. */
+    steps: { by: Uuid; left: Uuid[]; people: Told[] }[];
+    gone: Uuid[];
+    heir: Uuid;
+  }[];
+};
+
 /** The people of a case with accounts of their own, in the same order of ids, and a chat for them. */
 async function placed(told: readonly Told[]) {
   const ids = [...new Set(told.map(({ account }) => account))].sort();
@@ -616,6 +629,53 @@ describe('the cases of the core', () => {
       return bookAfter(tx, { ...given, ...rest });
     });
     expect(kept?.toSorted(byAccount)).toEqual(own(after).toSorted(byAccount));
+  });
+
+  it.each(histories)('a history: $title', async ({ steps, gone, heir }) => {
+    const everybody = steps.flatMap(({ people: told }) => told);
+    const { as, room, chat } = await placed(everybody);
+    /** The room is as the change beside it says, before the change is there. */
+    const settle = async (tx: Tx, told: readonly Told[]) => {
+      await tx.execute(sql`delete from room_members where room_id = ${room}::uuid`);
+      await tx.execute(sql`delete from room_invitations where room_id = ${room}::uuid`);
+      const [owner] = told;
+      for (const { account, role } of told) {
+        await tx.execute(
+          role === 'invited'
+            ? sql`insert into room_invitations
+                    (id, room_id, group_name, inviter_id, invitee_id, silent, expires_at)
+                  values (gen_random_uuid(), ${room}::uuid, 'Fixture group',
+                          ${as(owner?.account ?? '')}::uuid, ${as(account)}::uuid, false,
+                          ${NOW.toISOString()}::timestamptz + interval '1 day')`
+            : sql`insert into room_members (room_id, user_id, entry, role)
+                  values (${room}::uuid, ${as(account)}::uuid, 'invite', ${role})`,
+        );
+      }
+    };
+    await db().transaction(async (tx) => {
+      const queue = { id: chat, roomId: room };
+      for (const [n, { by, people: told }] of steps.entries()) {
+        await settle(tx, told);
+        const sender = told.find(({ account }) => account === by)?.role;
+        const book = await bookAfter(tx, {
+          ...{ queue, account: as(by), added: [], removed: [], now: NOW, isStart: n === 0 },
+          sender: sender === 'invited' || sender === undefined ? null : sender,
+          // The numbers beside it are wrong, for the server reads none.
+          people: told.map((one) => ({ ...one, account: as(one.account), since: 99 })),
+        });
+        const right = told.map((one) => ({ ...one, account: as(one.account) }));
+        expect(book?.toSorted(byAccount), String(n)).toEqual(right.toSorted(byAccount));
+        await keepRoster(tx, chat, book ?? []);
+      }
+      const last = steps.at(-1)?.people ?? [];
+      await settle(
+        tx,
+        last.filter(({ account }) => !gone.includes(account)),
+      );
+      const owner = last.find(({ role }) => role === 'owner');
+      const next = await followerByKeys(tx, { roomId: room, ownerId: as(owner?.account ?? '') });
+      expect(next).toBe(as(heir));
+    });
   });
 
   it.each(cases.heirs)('who follows: $title', async ({ roster, gone, suspended, heir }) => {

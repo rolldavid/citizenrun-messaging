@@ -115,6 +115,7 @@ fn link(first: &mut Core, entries: &mut Vec<Raw>, place: &mut u64) -> Core {
         message: id(*place as usize),
         time: now(),
         reply_to: None,
+        reply_mark: None,
         content: json!({ "t": "own_summary", "contacts": 0, "chats": 0 }).to_string(),
         files: Vec::new(),
     });
@@ -145,6 +146,7 @@ fn person(who: usize) -> Person {
         packages: Vec::new(),
         previous_place: None,
         is_accepted: false,
+        invites: Vec::new(),
         now: now(),
     };
     first.chat_start(start).unwrap();
@@ -199,6 +201,7 @@ impl Reader {
             message: Uid(id_of([message; 16])),
             time: now(),
             reply_to: None,
+            reply_mark: None,
             content: json!({ "t": "text", "body": body, "files": [] }).to_string(),
             files: Vec::new(),
         });
@@ -221,12 +224,16 @@ impl Reader {
         writes.iter().map(bytes).sum()
     }
 }
+fn everybody() -> Vec<Uid> {
+    (0..=GROUP_PEOPLE).map(id).collect()
+}
 fn nothing() -> ChangeInput {
     ChangeInput {
         chat: CHAT,
         add: vec![],
         remove: vec![],
         roster: vec![],
+        invites: everybody(),
         now: now(),
     }
 }
@@ -319,6 +326,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
             .collect(),
         previous_place: None,
         is_accepted: false,
+        invites: everybody(),
         now: now(),
     };
     // The own device is in already.
@@ -413,7 +421,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
     eve.change(&more.change);
     let mut fay = take(FAY, &second, 3);
     clock.lap("read by two, and one enters");
-    let status = fay.core.chat_status(&CHAT.0, now()).unwrap();
+    let status = fay.core.chat_status(&CHAT.0, None, now()).unwrap();
     assert_eq!(status.binding.roster.len(), GROUP_PEOPLE);
     assert!(status.unchecked.is_empty());
 
@@ -452,13 +460,13 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
     for one in [&mut ann, &mut gone, &mut eve, &mut fay] {
         learn(&mut one.core, id(BEN), &longer);
     }
-    let status = ann.core.chat_status(&CHAT.0, now()).unwrap();
+    let status = ann.core.chat_status(&CHAT.0, None, now()).unwrap();
     assert!(status.needed.is_none(), "{:?}", status.needed);
     assert_eq!(status.brief.state, ChatState::Active);
     clock.lap("a device that does not fit");
 
     // Somebody is taken out with all devices and reads nothing more.
-    let status = ann.core.chat_status(&CHAT.0, now()).unwrap();
+    let status = ann.core.chat_status(&CHAT.0, None, now()).unwrap();
     let account = id(GONE);
     let out: Vec<DeviceRef> = devices_of(&entries[GONE], account);
     assert_eq!(out.len(), DEVICES);
@@ -480,7 +488,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
     ann.change(&removal.change);
     clock.lap("and read");
     // Now there is room for it.
-    let needed = ann.core.chat_status(&CHAT.0, now()).unwrap().needed;
+    let needed = ann.core.chat_status(&CHAT.0, None, now()).unwrap().needed;
     assert_eq!(needed.unwrap().add, [DeviceRef::from(fourth.name())]);
     for one in [&mut ben, &mut eve, &mut fay] {
         one.change(&removal.change);
@@ -506,7 +514,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
         one.reads(3, &text, "without them");
     }
     clock.lap("five have the text after it");
-    let brief = ben.core.chat_status(&CHAT.0, now()).unwrap();
+    let brief = ben.core.chat_status(&CHAT.0, None, now()).unwrap();
     assert_eq!(brief.binding.roster.len(), GROUP_PEOPLE - 1);
 }
 fn learn(core: &mut Core, account: Uid, entries: &[Raw]) {

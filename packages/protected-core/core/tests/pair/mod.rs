@@ -163,6 +163,7 @@ impl Phone {
             message: Uid(id_of([message; 16])),
             time: now(),
             reply_to: None,
+            reply_mark: None,
             content: json!({ "t": "text", "body": body, "files": [] }).to_string(),
             files: Vec::new(),
         });
@@ -188,6 +189,7 @@ impl Phone {
             add: vec![],
             remove: vec![],
             roster: vec![],
+            invites: Vec::new(),
             now: now(),
         };
         let change = self.core.chat_change(input).unwrap();
@@ -214,6 +216,7 @@ pub fn start(ann: &mut Phone, packages: Vec<DevicePackage>) -> Result<PreparedSt
         packages,
         previous_place: None,
         is_accepted: false,
+        invites: Vec::new(),
         now: now(),
     });
     ann.keep();

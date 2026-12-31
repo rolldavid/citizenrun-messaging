@@ -184,6 +184,38 @@ fn the_same_words_have_the_same_hash_and_others_another() {
     assert_eq!(hash(&ann.read(&queue)[0]), hash(&read[0]));
 }
 
+/// The server refuses a text of an epoch that is over. What answers it must find it all the same.
+#[test]
+fn a_text_sealed_again_keeps_its_mark() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    let mark_of = |item: &Item| match item {
+        Item::Text { mark, .. } => **mark.as_ref().unwrap(),
+        _ => panic!("no text"),
+    };
+    let late = ann.seal(1, "when?").unwrap();
+    queue.change(&ben.renew());
+    ann.read(&queue);
+    let again = ann.seal(1, "when?").unwrap();
+    assert_eq!(again.mark, late.mark);
+    assert_ne!(again.envelope.0, late.envelope.0);
+    // The same words once more are another text, and so are those of the other person.
+    let twice = ann.seal(2, "when?").unwrap();
+    let bens = {
+        ben.read(&queue);
+        ben.seal(1, "when?").unwrap()
+    };
+    queue.text(&again);
+    queue.text(&twice);
+    queue.text(&bens);
+    let all = [again.mark, twice.mark, bens.mark];
+    assert!(all[0] != all[1] && all[0] != all[2] && all[1] != all[2]);
+    for one in [&mut ann, &mut ben] {
+        let read = one.read(&queue);
+        let texts = read.iter().filter(|item| matches!(item, Item::Text { .. }));
+        assert_eq!(texts.map(mark_of).collect::<Vec<_>>(), all);
+    }
+}
+
 #[test]
 fn a_text_from_before_a_change_opens_for_nobody_after_it() {
     let (mut ann, mut ben, mut queue) = accepted();
@@ -209,7 +241,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
     assert_eq!(ann.seal(1, "held").err(), Some(Error::Held));
     let needed = ann
         .core
-        .chat_status(&CHAT.0, now())
+        .chat_status(&CHAT.0, None, now())
         .unwrap()
         .needed
         .unwrap();
@@ -223,6 +255,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
             add: vec![package.clone()],
             remove: needed.remove,
             roster: vec![],
+            invites: Vec::new(),
             now: now(),
         })
         .unwrap();
@@ -274,6 +307,7 @@ fn a_change_that_names_a_list_not_known_here_waits_for_it() {
         add,
         remove,
         roster: vec![],
+        invites: Vec::new(),
         now: now(),
     };
     queue.change(&ann.core.chat_change(input).unwrap());
@@ -418,7 +452,7 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
     assert_eq!(bodies(&ann.read(&queue)), ["on the train"]);
 
     // Ann writes nothing before the lost phone is out and the new one in.
-    let status = ann.core.chat_status(&CHAT.0, now()).unwrap();
+    let status = ann.core.chat_status(&CHAT.0, None, now()).unwrap();
     let needed = status.needed.unwrap();
     assert_eq!(needed.remove[0].device.0, ben.core.name().device);
     assert_eq!(needed.add[0].device.0, again.core.name().device);
@@ -428,6 +462,7 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
         add: vec![again.package()],
         remove: needed.remove,
         roster: vec![],
+        invites: Vec::new(),
         now: now(),
     });
     let change = change.unwrap();
@@ -471,7 +506,7 @@ fn a_lost_phone_goes_from_a_chat_of_two_before_the_new_one_can_come() {
     let change = ann.renew();
     queue.change(&change);
     ann.read(&queue);
-    let needed = ann.core.chat_status(&CHAT.0, now()).unwrap().needed;
+    let needed = ann.core.chat_status(&CHAT.0, None, now()).unwrap().needed;
     let needed = needed.unwrap();
     assert_eq!(needed.remove[0].device.0, ben.core.name().device);
     assert!(needed.add.is_empty() && needed.roster.is_empty());
@@ -480,13 +515,14 @@ fn a_lost_phone_goes_from_a_chat_of_two_before_the_new_one_can_come() {
         add: vec![],
         remove: needed.remove,
         roster: vec![],
+        invites: Vec::new(),
         now: now(),
     });
     let change = change.unwrap();
     ann.keep();
     queue.change(&change);
     ann.read(&queue);
-    let status = ann.core.chat_status(&CHAT.0, now()).unwrap();
+    let status = ann.core.chat_status(&CHAT.0, None, now()).unwrap();
     assert!(status.needed.is_none());
     assert_eq!(status.binding.roster.len(), 2);
 }
@@ -502,6 +538,7 @@ fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
         message: Uid(id_of([message; 16])),
         time: now(),
         reply_to: None,
+        reply_mark: None,
         content: json!({ "t": "text", "body": null, "files": [{
             "kind": "photo", "file": 0, "thumb": null, "name": null, "contentType": "image/webp",
             "bytes": 9, "width": 1, "height": 1, "durationMs": null
@@ -556,6 +593,7 @@ fn ten_files_with_their_small_pictures_and_the_longest_words_arrive() {
         message: Uid(id_of([message; 16])),
         time: now(),
         reply_to: None,
+        reply_mark: None,
         content: json!({
             "t": "text", "body": "🏛".repeat(2_000), "files": (0..count).map(note).collect::<Vec<_>>()
         })

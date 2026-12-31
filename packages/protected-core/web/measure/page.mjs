@@ -235,6 +235,7 @@ async function story() {
       roster,
       packages,
       previousPlace: null,
+      invites: present.map(({ account }) => account),
       now: now(),
     };
     const { prepared, ...moved } = await ann.core.chats.start(input);
@@ -299,6 +300,7 @@ async function story() {
     add: some.flatMap((one) => one.packages),
     remove: [],
     roster: some.map(({ account }) => ({ account, role: 'member' })),
+    invites: some.map(({ account }) => account),
   });
   // A full group first loses as many as are to come: the new device and then the fifty.
   if (SIZE + 51 > AT_MOST) await change('remove 51', goes(free.splice(-51)));

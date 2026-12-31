@@ -97,6 +97,7 @@ class History {
         role: account === ann.account ? 'owner' : 'member',
       })),
       packages: await this.packages(others),
+      invites: others.map(({ account }) => account),
     });
     await ann.core.chats.started(this.chat, this.now);
     this.inside.add(ann.account);
@@ -212,7 +213,7 @@ class History {
     const [room, keys] = [await this.roles(), await this.keys()];
     const had = new Map(keys.map(({ account, role }) => [account, role]));
     const own = had.get(by.account);
-    const { needed } = await by.core.chats.status(this.chat, this.now);
+    const { needed } = await by.core.chats.status(this.chat, this.now, [...room.keys()]);
     const roster = new Map((needed?.roster ?? []).map(({ account, role }) => [account, role]));
     for (const [account, role] of roster) {
       // Whoever wants to leave stays until the room does not have them any more, and so does the owner.
@@ -240,6 +241,8 @@ class History {
     const { prepared } = await by.core.chats.change({
       ...{ chat: this.chat, now: this.now, remove: goers.map(({ core }) => core.device) },
       add: await this.packages(comers),
+      // The person of the device lets each of them in by an own act.
+      invites: comers.map(({ account }) => account),
       roster: [...roster].map(([account, role]) => ({ account, role })),
     });
     const said = prepared.invitation?.roster ?? prepared.roster ?? new Uint8Array();

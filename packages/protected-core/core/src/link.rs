@@ -345,6 +345,7 @@ impl Core {
             }],
             remove: Vec::new(),
             roster: Vec::new(),
+            invites: Vec::new(),
             now,
         });
         self.known.own = Some(before);

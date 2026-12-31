@@ -125,7 +125,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         unload: async (chat) => {
           await ask('chats.unload', { chat });
         },
-        status: (chat, now) => value('chats.status', { chat, now }),
+        status: (chat, now, room = null) => value('chats.status', { chat, now, room }),
         start: (input) => ask('chats.start', input),
         started: (chat, now) => ask('chats.started', { chat, now }),
         join: (input) => ask('chats.join', input),

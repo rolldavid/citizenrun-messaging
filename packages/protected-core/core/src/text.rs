@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::crypto::Crypto;
 use crate::error::{Error, Result};
 use crate::json::{Hex, Uid};
 use crate::limits::{
@@ -56,10 +57,12 @@ pub struct TextAt {
 pub enum Seen {
     /// Version 1 of the format: the last place of any kind, which says nothing about the texts.
     Place(u64),
-    /// Version 2: the last text in the order of its device, its own ones included.
+    /// Since version 2: the last text in the order of its device, its own ones included.
     Text(Option<TextAt>),
 }
-const NEWEST: u16 = 2;
+const NEWEST: u16 = 3;
+/// Stands in front of what a mark is made of, and in front of nothing else.
+const MARK: &[u8] = b"ProtectedChat v1 mark of a text";
 
 pub struct Text {
     pub time: u64,
@@ -74,6 +77,10 @@ pub struct Text {
     pub log: Option<LogState>,
     pub files: Vec<FileKey>,
     pub body: Vec<u8>,
+    /// Random bytes of this message, the same when it is sealed again. None before version 3.
+    pub mark_key: Option<[u8; 32]>,
+    /// The mark of the text in `reply_to`.
+    pub reply_mark: Option<Hash>,
 }
 
 /// The part that stands beside the encryption as well, so that the server cannot call a text by
@@ -97,24 +104,57 @@ impl Text {
             .log
             .map(|log| Writer::default().u64(log.epoch).raw(&log.root.0).done());
         let seen = match self.seen {
-            Seen::Place(place) => (1, Writer::default().u64(place)),
+            Seen::Place(place) => Writer::default().u64(place),
             Seen::Text(text) => {
                 let text = text.map(|t| Writer::default().u64(t.place).raw(&t.message.0).done());
-                (NEWEST, Writer::default().opt(text.as_deref()))
+                Writer::default().opt(text.as_deref())
             }
         };
-        Writer::of_version(Format::Text, seen.0)
+        let version = match (self.seen, self.mark_key) {
+            (Seen::Place(_), _) => 1,
+            (Seen::Text(_), None) => 2,
+            (Seen::Text(_), Some(_)) => NEWEST,
+        };
+        let text = Writer::of_version(Format::Text, version)
             .u64(self.time)
             .opt(self.reply_to.as_ref().map(|r| r.as_slice()))
             .u32(self.running)
             .u32(self.before)
             .u32(self.own_list.0)
             .raw(&self.own_list.1)
-            .raw(&seen.1.done())
+            .raw(&seen.done())
             .opt(log.as_deref())
             .vec(&files.done())
+            .vec(&self.body);
+        match self.mark_key.filter(|_| version == NEWEST) {
+            Some(key) => text
+                .raw(&key)
+                .opt(self.reply_mark.as_ref().map(|mark| mark.as_slice()))
+                .done(),
+            None => text.done(),
+        }
+    }
+
+    /// What names this text beside its id wherever another one refers to it: its author, its id and all it
+    /// says. With the random bytes as the key nobody who has only the mark can guess the words.
+    pub fn mark(&self, crypto: &Crypto, author: &Id, message: &Id) -> Result<Option<Hash>> {
+        let Some(key) = &self.mark_key else {
+            return Ok(None);
+        };
+        let files = self
+            .files
+            .iter()
+            .fold(Writer::default(), |w, file| w.raw(&file.hash));
+        let named = Writer::default()
+            .vec(MARK)
+            .vec(author)
+            .vec(message)
+            .vec(self.reply_to.as_ref().map_or(&[], |id| id.as_slice()))
+            .vec(self.reply_mark.as_ref().map_or(&[], |mark| mark.as_slice()))
+            .vec(&files.done())
             .vec(&self.body)
-            .done()
+            .done();
+        crypto.mac(key, &named).map(Some)
     }
 
     /// What makes two texts the same: words, reply and files, and nothing that differs each time a text
@@ -133,7 +173,7 @@ impl Text {
 
     pub fn read(bytes: &[u8]) -> Result<Self> {
         let (mut r, version) = Reader::up_to(Format::Text, NEWEST, bytes, max::TEXT)?;
-        let text = Self {
+        let mut text = Self {
             time: r.count()?,
             reply_to: r.opt(Reader::id)?,
             running: r.u32()?,
@@ -157,9 +197,16 @@ impl Text {
             })?,
             files: r.list(KEYS_PER_TEXT, FileKey::read)?,
             body: r.vec()?.to_vec(),
+            mark_key: None,
+            reply_mark: None,
         };
+        if version == NEWEST {
+            text.mark_key = Some(r.array()?);
+            text.reply_mark = r.opt(Reader::array)?;
+        }
         r.end()?;
-        if text.before >= text.running {
+        let is_of_nothing = text.reply_mark.is_some() && text.reply_to.is_none();
+        if text.before >= text.running || is_of_nothing {
             return Err(Error::Malformed);
         }
         Ok(text)
@@ -206,6 +253,8 @@ enum Content {
     },
     Remove {
         message: Uid,
+        /// The mark of that text. A text before version 3 had none to name.
+        mark: Option<Hex<48>>,
     },
     GroupName {
         name: String,
@@ -294,6 +343,8 @@ const SHARED_KINDS: [&str; 3] = ["office", "person", "user"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Meaning {
     Plain,
+    /// Takes a text back and names it by its id alone.
+    RemoveUnmarked,
     Leave,
     Summary,
     Archive,
@@ -362,6 +413,7 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
             return Err(Error::TooNew)
         }
         Content::OwnHistory { .. } if files != 1 => return Err(Error::Malformed),
+        Content::Remove { mark: None, .. } => Meaning::RemoveUnmarked,
         Content::Leave => Meaning::Leave,
         Content::OwnSummary { .. } => Meaning::Summary,
         Content::OwnArchive { .. } => Meaning::Archive,
@@ -430,9 +482,64 @@ mod tests {
         mixed[3] = 1;
         assert!(Text::read(&mixed).is_err());
         assert_eq!(
-            Text::read(&[head(3), start, end].concat()).err(),
+            Text::read(&[head(4), start, end].concat()).err(),
             Some(Error::TooNew)
         );
+    }
+
+    /// The mark is HMAC with SHA-384, worked out by another program from the steps in the document.
+    #[test]
+    fn a_text_names_itself_and_the_one_it_answers_by_a_mark() {
+        let crypto = Crypto::default();
+        let mut text = Text {
+            time: 9,
+            reply_to: Some(id_of([3; 16])),
+            running: 2,
+            before: 1,
+            own_list: (3, [7; 48]),
+            seen: Seen::Text(None),
+            log: None,
+            files: Vec::new(),
+            body: b"words".to_vec(),
+            mark_key: Some([9; 32]),
+            reply_mark: Some([5; 48]),
+        };
+        let (author, message) = (id_of([1; 16]), id_of([2; 16]));
+        let mark = |text: &Text| text.mark(&crypto, &author, &message).unwrap();
+        let expected = "8d532ac0ec733bd5179dac19c66c2335699a6c2cefb13bab8241d6459b620f1db557c2ef7e19b43abb7780efbebc2edb";
+        let given = mark(&text).map(|mark| serde_json::to_value(Hex(mark)).unwrap());
+        assert_eq!(given, Some(expected.into()));
+        let bytes = text.bytes();
+        assert_eq!(bytes[..4], [0, 6, 0, 3]);
+        assert_eq!(
+            bytes[bytes.len() - 81..],
+            [&[9; 32][..], &[1], &[5; 48]].concat()
+        );
+        assert_eq!(mark(&Text::read(&bytes).unwrap()), mark(&text));
+
+        // Each part of it counts, and nothing that differs when it is sealed again.
+        let first = mark(&text);
+        text.running = 7;
+        text.time = 10;
+        assert_eq!(mark(&text), first);
+        for change in [
+            |t: &mut Text| t.body = b"other".to_vec(),
+            |t: &mut Text| t.reply_to = None,
+            |t: &mut Text| t.reply_mark = None,
+            |t: &mut Text| t.mark_key = Some([8; 32]),
+        ] {
+            let mut other = Text::read(&bytes).unwrap();
+            change(&mut other);
+            assert_ne!(mark(&other), first);
+        }
+        assert_ne!(text.mark(&crypto, &message, &message).unwrap(), first);
+        assert_ne!(text.mark(&crypto, &author, &author).unwrap(), first);
+        // A mark of no text at all, and a text of the version before, which has none.
+        text.reply_to = None;
+        assert_eq!(Text::read(&text.bytes()).err(), Some(Error::Malformed));
+        text.mark_key = None;
+        let old = Text::read(&text.bytes()).unwrap();
+        assert_eq!((mark(&old), old.reply_mark), (None, None));
     }
 
     #[test]

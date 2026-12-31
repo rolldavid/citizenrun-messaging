@@ -85,6 +85,7 @@ fn main() {
         }],
         previous_place: None,
         is_accepted: false,
+        invites: Vec::new(),
         now: now(),
     };
     let (prepared, _) = ann.chat_start(start).unwrap();
@@ -101,6 +102,7 @@ fn main() {
                     add: Vec::new(),
                     remove: Vec::new(),
                     roster: Vec::new(),
+                    invites: Vec::new(),
                     now: now(),
                 })
                 .unwrap()
@@ -128,6 +130,7 @@ fn main() {
                 message,
                 time: now(),
                 reply_to: None,
+                reply_mark: None,
                 content: json!({ "t": "text", "body": body, "files": [] }).to_string(),
                 files: Vec::new(),
             })
