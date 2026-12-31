@@ -83,8 +83,8 @@ export const PROTECTED_LIMITS = {
   fileBytes: 250 * MB,
   /** Passkeys of one list that bring a device back. They count apart from the devices. */
   recoveryKeysPerAccount: 5,
-  /** Lines of one piece of the copy, before they are encrypted. */
-  archivePieceBytes: 256 * KB,
+  /** Lines of one piece of the copy, before they are encrypted: room for many small pieces joined into one. */
+  archivePieceBytes: 512 * KB,
   /**
    * The front of the copy as it is sent, sealed and signed: a page that is being closed can send no more than
    * 64 KB, and base64 and the request come on top. A piece in its index takes 56 bytes.
@@ -349,7 +349,8 @@ export const PROTECTED_ERRORS = [
   /** The server gave an older state of the copy than this device or its key knows, or there is a newer one. */
   'archive_older',
   /**
-   * The front would be larger than `archiveFrontBytes`: texts have to move from it into a piece. From `turn`:
+   * The front would be larger than `archiveFrontBytes`: texts have to move from it into a piece, or a new piece
+   * has no room in its index and is given up with `found` and null. A known number has its room. From `turn`:
    * the key has had its last version, `copyVersions`. `begin` starts a new copy then.
    */
   'archive_full',
