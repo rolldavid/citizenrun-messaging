@@ -86,6 +86,66 @@ describe('an answer', () => {
   });
 });
 
+describe('a text that went a second time, in another chat', () => {
+  const lose = (): void => {
+    for (const [id, { kind }] of [...world.office.chats]) {
+      if (kind === 'dm') world.office.chats.delete(id);
+    }
+  };
+  const looks = async (...all: Device[]): Promise<void> => {
+    for (let round = 0; round < 4; round += 1) {
+      for (const one of all) {
+        await one.engine.look();
+        await world.pass(600);
+      }
+    }
+  };
+
+  it('is still the one an answer names', async () => {
+    const { ann, ben, chat } = await pair();
+    ben.kill();
+    const first = await ann.write(chat, 'first');
+    await world.pass(5);
+    let isAway = true;
+    world.office.fault = (_route, device) => (isAway && device === ann.id ? 'lost' : null);
+    const message = world.newMessage();
+    await ann.engine.send({ chat, message, replyTo: first, content: say('about the first') });
+    await world.settled();
+    lose();
+    isAway = false;
+    await looks(ann);
+    await ben.restart();
+    await looks(ben, ann);
+    const there = await ben.engine.begin(ann.account);
+    const answer = (await textsOf(ben, there)).find(
+      ({ content }) => bodyOf(content) === 'about the first',
+    );
+    expect(bodyOf(answer?.replyTo?.content)).toBe('first');
+  });
+
+  it('is taken back at the other one as well', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    world.office.fault = (route, device) =>
+      device === ben.id && route === 'POST /protected-chats' ? 'lost' : null;
+    const chat = await ben.engine.begin(ann.account);
+    const secret = await ben.write(chat, 'not this');
+    await ann.write(await ann.engine.begin(ben.account), 'hello');
+    await ben.engine.remove(chat, secret);
+    world.office.fault = () => null;
+    await looks(ben, ann);
+    await ben.engine.accept(await ben.engine.begin(ann.account));
+    await looks(ben, ann);
+    const [here, there] = [
+      await ben.engine.begin(ann.account),
+      await ann.engine.begin(ben.account),
+    ];
+    const isShown = async (who: Device, of: Uuid): Promise<boolean> =>
+      (await textsOf(who, of)).some(({ content }) => bodyOf(content) === 'not this');
+    expect(await isShown(ben, here)).toBe(false);
+    expect(await isShown(ann, there)).toBe(false);
+  });
+});
+
 describe('a chat that follows another one', () => {
   it('says what had been read in the one before', async () => {
     const { ann, ben, chat } = await pair();

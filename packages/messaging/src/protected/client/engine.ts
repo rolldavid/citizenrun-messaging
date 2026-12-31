@@ -1563,7 +1563,7 @@ export class Engine {
     const time = this.#host.now();
     if ((await move.outgoing(message)) !== null || (await move.ownText(message)) !== null) return;
     const writtenFor = input.writtenFor ?? this.#writtenForIn(move, chat);
-    const replyMark = replyTo === null ? null : await this.#markOf(move, chat, replyTo);
+    const replyMark = replyTo === null ? null : ((await this.#markOf(move, chat, replyTo)) ?? null);
     move.putOutgoing({
       chat,
       message,
@@ -1608,18 +1608,21 @@ export class Engine {
     );
   }
 
-  /** The mark of a text of this chat, of whoever wrote it unless it is an own one that is meant. */
+  /**
+   * The mark of a text of this chat, of whoever wrote it unless it is an own one that is meant. Null: its
+   * id is enough. Undefined: it is not here.
+   */
   async #markOf(
     move: Move,
     chat: Uuid,
     message: Uuid,
     people: readonly Uuid[] = move.chat(chat)?.people ?? [],
-  ): Promise<Hash | null> {
+  ): Promise<Hash | null | undefined> {
     for (const account of people) {
       const { row } = await move.textOf(chat, account, message);
       if (row !== null) return markOf(row);
     }
-    return null;
+    return undefined;
   }
 
   /** Of what is written now. To somebody nobody has named yet nothing is written. */
@@ -1828,7 +1831,7 @@ export class Engine {
         const word = waitsNew(chat, text.writtenFor, this.#host.newMessageId(), {
           t: 'remove',
           message: id,
-          mark: await this.#markOf(move, chat, id, self),
+          mark: (await this.#markOf(move, chat, id, self)) ?? null,
         });
         move.putOutgoing({ ...word, number, time: this.#host.now() });
         // Noted now: the server may lose the word with the chat before anybody has read it.
@@ -2637,20 +2640,21 @@ export class Engine {
     return 'went';
   }
 
-  /** What it answers or takes back is called what it is called now: that text was encrypted before this one. */
+  /**
+   * What it answers or takes back is called what it is called now: that text was encrypted before this one.
+   * What was noted when this one was written counts only where that text is not here any more.
+   */
   async #named(move: Move, row: OutgoingRow): Promise<OutgoingRow> {
     const { chat, replyTo, content } = row;
     if (content.t === 'remove') {
       const self = [this.#core.device.account];
       const known = await this.#markOf(move, chat, content.message, self);
-      const mark = known ?? content.mark ?? null;
+      const mark = known === undefined ? (content.mark ?? null) : known;
       return { ...row, content: { ...content, mark } };
     }
     if (replyTo === null) return row;
-    return {
-      ...row,
-      replyMark: (await this.#markOf(move, chat, replyTo)) ?? row.replyMark ?? null,
-    };
+    const known = await this.#markOf(move, chat, replyTo);
+    return { ...row, replyMark: known === undefined ? (row.replyMark ?? null) : known };
   }
 
   /** The one way out. Whatever has led here: it is encrypted for whom it was written, or not at all. */
