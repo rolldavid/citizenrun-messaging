@@ -3688,13 +3688,20 @@ export class Engine {
         isPair(one.people, people),
     );
     // One this device has stayed out of: it goes on there.
-    const aside = unopened.find((one) => one.notJoined !== null || this.#isShutOut(one));
+    const left = unopened.find((one) => one.notJoined !== null || this.#isShutOut(one));
+    // One it is in for the server alone, as when a chat is there again that was given up here. Whatever
+    // this device begins, the server names that one: it goes on there too, in a period of its own.
+    const back = unopened.find((one) => one.unopened === null && one.outside !== null);
+    if (left === undefined && back !== undefined && !(await this.#mayBeginAnew(back))) {
+      throw new Waits('not_in');
+    }
+    const aside = left ?? back;
     // One whose invitation may still open, tried or not. Beside it the server takes no other, and a key of
     // theirs would be lost. Where nobody has invited this device nothing would come of the waiting.
     const mayOpen = unopened.some((one) => one.unopened !== null || one.outside === null);
     if (aside === undefined && mayOpen) throw new Waits('later');
     // Nothing begins there by itself: whoever writes has said yes, and what goes once more nobody writes.
-    if (aside !== undefined && !aside.isAccepted) {
+    if (aside !== undefined && !aside.isAccepted && (left !== undefined || aside.isRequest)) {
       const waiting = (await this.#kept.outgoing(previous)).filter(({ state }) => !isStuck(state));
       if (waiting.every((one) => one.goesAgain !== undefined)) throw new Waits('later');
     }

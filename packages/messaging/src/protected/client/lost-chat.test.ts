@@ -1086,6 +1086,42 @@ describe('a chat whose beginning had no answer, and that the server loses as wel
     await isAllRead(other, who);
   });
 
+  it.each(['the one who was asked', 'the one who asked'])(
+    'is there again later, and %s goes on in it at once and without a pile of changes',
+    async (which) => {
+      const { ann, ben, chat } = await pair();
+      const [who, other] = which === 'the one who asked' ? [ann, ben] : [ben, ann];
+      const own = await chatWith(who, other);
+      lose();
+      deafAfterBeginning(who);
+      await who.engine.sync();
+      await who.write(own, 'three');
+      await world.pass(30);
+      await rounds(other);
+      await other.write(await chatWith(other, who), 'there');
+      const [again] = [...world.office.chats].filter(([, { kind }]) => kind === 'dm');
+      if (again === undefined) throw new Error('nothing was begun');
+      lose();
+      await other.write(chat, 'four');
+      world.office.fault = () => null;
+      await hours(2, who, other);
+      // Taken back a moment before: the word that says so goes once more after each loss.
+      const back = await who.write(await chatWith(who, other), 'not this');
+      await rounds(other);
+      await who.engine.remove(await chatWith(who, other), back);
+      lose();
+      world.office.chats.set(...again);
+      const before = again[1].envelopes.length;
+      await who.write(await chatWith(who, other), 'after');
+      await hours(1, who, other);
+      expect(await other.reads(await chatWith(other, who))).toContain('other: after');
+      await hours(24, who, other);
+      await isAllRead(who, other);
+      expect(await other.reads(await chatWith(other, who))).not.toContain('other: not this');
+      expect(world.office.chats.get(again[0])?.envelopes.length).toBeLessThan(before + 10);
+    },
+  );
+
   it('is the first one of two people', async () => {
     const [ann, ben] = [await world.device('ann'), await world.device('ben')];
     const chat = await ann.engine.begin(ben.account);
