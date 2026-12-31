@@ -154,6 +154,19 @@ export const CLIENT_PACE = {
   answerBytes: 4 * 1024 * 1024,
   /** An invitation into a chat of two people. An honest one is far smaller. */
   invitationBytes: 1024 * 1024,
+  /** So long after a change it goes into the sealed copy: others that follow go with it. */
+  copyAfterSeconds: 10,
+  /** Each device of the person waits so much longer than the one before it on the list: most often one writes. */
+  copyAfterOthersSeconds: 20,
+  /** New keys of the copy in a row, before the server is left alone for a while. */
+  copyTurnsInARow: 3,
+  /** Lines of a piece as JSON: sealed it still goes with a request itself. */
+  copyPieceBytes: 40 * 1024,
+  /** The server takes four with the front, and so many bytes together. */
+  copyPiecesPerWrite: 2,
+  copyWriteBytes: 128 * 1024,
+  copyLinesAtOnce: 200,
+  copyPiecesAtOnce: 10,
   /** Keys and fronts of the sealed copy, or a page of its pieces. */
   copyAnswerBytes: 8 * 1024 * 1024,
   /** Into a group, and an answer with envelopes, one of which may be a change of a large group. */

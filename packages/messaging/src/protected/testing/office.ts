@@ -93,8 +93,8 @@ export type SessionOfTests = {
   account: Uuid;
   session: Uuid;
   device: () => Uuid;
-  /** The passkey that this session has just proved, by its credential. */
-  passkey?: () => string | null;
+  /** The passkey that this session has proved, by its credential, and which touch of it that was. */
+  passkey?: () => { credential: string; touch: number } | null;
   onFrame: (frame: ProtectedFrame) => void;
 };
 type Session = SessionOfTests;
@@ -188,6 +188,8 @@ export class Office implements OfficeOfTests {
     },
   );
   hasCopies = true;
+  /** The touch with which each session has fetched its keys. */
+  readonly #touches = new Map<Uuid, number>();
   readonly #gate = new Gate();
   readonly #sessions = new Set<Session>();
   #version = 0;
@@ -436,9 +438,13 @@ export class Office implements OfficeOfTests {
       ? found
       : refuse(404, 'not_found');
   }
-  #readersOf(me: Session): CopyReader[] {
+  /** `isKey`: for that a touch counts once. */
+  #readersOf(me: Session, isKey: boolean): CopyReader[] {
     if (!this.hasCopies) refuse(503, 'protected_paused');
-    const credential = me.passkey?.() ?? null;
+    const proved = me.passkey?.() ?? null;
+    const isUsed = proved !== null && this.#touches.get(me.session) === proved.touch;
+    const credential = proved === null || (isKey && isUsed) ? null : proved.credential;
+    if (isKey && proved !== null) this.#touches.set(me.session, proved.touch);
     const isActive = this.devicesOf(me.account).includes(me.device()) && this.tied.has(me.device());
     if (credential === null && !isActive) refuse(403, 'device_not_active');
     return [
@@ -448,7 +454,7 @@ export class Office implements OfficeOfTests {
   }
   /** The one of them that opens that copy. */
   #readOf<T>(me: Session, work: (reader: CopyReader) => T): T {
-    const readers = this.#readersOf(me);
+    const readers = this.#readersOf(me, false);
     for (const reader of readers.slice(0, -1)) {
       try {
         return work(reader);
@@ -863,7 +869,7 @@ export class Office implements OfficeOfTests {
       found.bytes = null;
       return null;
     },
-    'GET /chat-copy': (me) => this.copies.routes.read(me.account, this.#readersOf(me)),
+    'GET /chat-copy': (me) => this.copies.routes.read(me.account, this.#readersOf(me, true)),
     'GET /chat-copy/keys': (me, { query }) =>
       this.#readOf(me, (reader) =>
         this.copies.routes.keys(me.account, reader, query['copy'] ?? '', Number(query['before'])),

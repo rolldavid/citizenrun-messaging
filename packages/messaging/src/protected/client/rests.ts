@@ -30,7 +30,9 @@ export type Failing =
   /** The server names the chat no more, and was asked whether it still has it. */
   | 'missing'
   /** The list of the own devices. It goes by the own chat, and says nothing of that chat's texts. */
-  | 'own_step';
+  | 'own_step'
+  /** The sealed copy, by the account. */
+  | 'copy';
 
 /**
  * Chats on which the server fails, or about which it says what makes no sense. Each rests by itself, a

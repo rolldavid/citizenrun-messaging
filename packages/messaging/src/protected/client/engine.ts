@@ -5,20 +5,25 @@ import type {
   ChatBrief,
   ChatStatus,
   Comparison,
+  CopyKeys,
   DevicePackage,
   DeviceRef,
   LinkRequestView,
   ListView,
   OpenCore,
   OpenedText,
+  PasskeySecret,
   PreparedChange,
   ProtectedContent,
   ProtectedCore,
   RosterMember,
+  SealedPasskey,
   SealedText,
   UnixSeconds,
   Uuid,
 } from '../types.ts';
+import { Archive } from './archive.ts';
+import type { ArchiveView } from './archive.ts';
 import { DeviceSetup } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
 import type { Errand } from './errands.ts';
@@ -152,6 +157,10 @@ export class Engine {
   readonly #reader: Reader;
   readonly #devices: DeviceSetup;
   readonly #errands: Errands;
+  readonly #archive: Archive;
+  /** The sealed copy is brought up to date, beside the rounds. */
+  #copying: Promise<void> | null = null;
+  #cancelCopy: (() => void) | null = null;
   readonly #onNews: (news: EngineNews) => void;
   /** Work on one chat never overlaps. */
   readonly #turns = new Map<Uuid, Promise<unknown>>();
@@ -191,6 +200,8 @@ export class Engine {
   /** Until when the server lets nobody but a device that has just come back change the list. */
   #changesFrom: UnixSeconds | null = null;
   #isClosed = false;
+  /** Where this device stands on the own list: the first one writes the copy, most often. */
+  #devicePlace = 0;
   #state: EngineState = 'ready';
   #told = 'false/false';
   /** For tests and for whoever looks for a fault. No screen shows it: a text has its own word. */
@@ -245,6 +256,7 @@ export class Engine {
       rests.filter(({ what, chat }) => what !== 'waiting' || kept.chats.has(chat)),
     );
     await engine.#fromTooOld();
+    await engine.#archive.begin();
     return engine;
   }
   /** Versions before took it for a no to the text that the server wanted a newer one, and asked the person. */
@@ -301,7 +313,7 @@ export class Engine {
     });
     this.rests = new Rests(
       now,
-      (chat) => isStranger(kept.chats.get(chat)),
+      (chat) => chat !== core.device.account && isStranger(kept.chats.get(chat)),
       (chat) => {
         const row = kept.chats.get(chat);
         return row !== undefined && row.kind !== 'own' && row.hasOutgoing;
@@ -310,6 +322,14 @@ export class Engine {
     kept.isNotOpened = (chat) => this.rests.isSaid(chat);
     kept.whyOf = (chat) => this.rests.whyOf(chat);
     this.#errands = new Errands(kept, post, this.rests);
+    this.#archive = new Archive({
+      ...{ core, kept, post, now },
+      newId: host.newId,
+      names: () => this.#deviceNames(),
+      onDue: () => {
+        this.#copyLater();
+      },
+    });
     kept.onStored = (chats) => {
       onNews({ type: 'chats', chats });
     };
@@ -409,9 +429,11 @@ export class Engine {
     this.#cancelRetry?.();
     this.#cancelReport?.();
     this.#cancelAsk?.();
+    this.#cancelCopy?.();
     this.#onRoundWanted?.();
     await this.#round;
     await this.#meeting;
+    await this.#copying;
     await Promise.all(this.#turns.values());
     await this.#kept.settled();
   }
@@ -659,11 +681,53 @@ export class Engine {
       this.#onRoundWanted = null;
     }
     this.#reportLater();
+    this.#copyLater();
     const pause = this.rests.nextAfter(begun);
     if (pause !== null) this.#roundIn(pause);
     if (this.#kept.isBroken) throw new ProtectedError('internal');
     const [refusal] = refusals;
     if (refusal !== undefined) throw refusal;
+  }
+
+  /**
+   * The sealed copy is brought up to date a little after something changed, and once after each opening. No text
+   * and no round waits for it.
+   */
+  #copyLater(): void {
+    const { account } = this.#core.device;
+    if (this.#isClosed || this.#copying !== null || this.#cancelCopy !== null) return;
+    if (this.#devices.state !== 'active' || this.rests.isResting('copy', account)) return;
+    const since = this.#archive.dueSince;
+    if (since === null && this.#archive.isLooked) return;
+    const place = Math.max(0, this.#devicePlace);
+    const wait = CLIENT_PACE.copyAfterSeconds + place * CLIENT_PACE.copyAfterOthersSeconds;
+    const left = Math.min(wait, (since ?? this.now()) + wait - this.now());
+    this.#cancelCopy = this.#host.later(Math.max(0, left), () => {
+      this.#cancelCopy = null;
+      void this.#copy();
+    });
+  }
+  #copy(): Promise<void> {
+    const { account } = this.#core.device;
+    // That it went well says nothing of the rounds: only what stops everything is told.
+    const run = async (): Promise<void> => {
+      if (!(await this.#devices.ready()) || this.#devices.isListForged) return;
+      const own = await this.#core.lists.own(this.now());
+      this.#devicePlace =
+        own?.devices.findIndex(({ device }) => device === this.#core.device.device) ?? 0;
+      await this.#byItself('copy', account, () => this.#archive.bringUpToDate());
+    };
+    this.#copying ??= run()
+      .catch((error: unknown) =>
+        this.#guarded(() => {
+          throw error;
+        }),
+      )
+      .finally(() => {
+        this.#copying = null;
+        if (this.#archive.dueSince !== null) this.#copyLater();
+      });
+    return this.#copying;
   }
 
   /** What chats have to tell the server, each in its turn. */
@@ -3004,11 +3068,11 @@ export class Engine {
   async connect(request: Uuid): Promise<void> {
     await this.#mayAddDevice();
     await this.#ownStep(async (move, own) => {
-      const { entry, answer, ownChange } = move.took(
+      const { entry, answer, ownChange, copy } = move.took(
         await this.#core.link.approve(request, this.now()),
       );
       const lists = move.chat(own)?.lists ?? 0;
-      return { do: 'let_in', request, entry, answer, ownChange, lists };
+      return { do: 'let_in', request, entry, answer, ownChange, copy, lists };
     });
     this.#wantRound();
     void this.sync();
@@ -3058,8 +3122,8 @@ export class Engine {
       true;
     try {
       await this.#ownStep(async (move) => {
-        const { entry } = move.took(await this.#core.lists.remove(device, this.now()));
-        return { do: 'remove', entry };
+        const { entry, copy } = move.took(await this.#core.lists.remove(device, this.now()));
+        return { do: 'remove', entry, copy };
       }, isThere);
       await wantsNoMore();
     } catch (error) {
@@ -3105,17 +3169,47 @@ export class Engine {
         if (!(error instanceof PostError)) throw error;
       });
     }
-    const names = await this.#kept.list('notes', NAMES);
-    const { device } = this.#core.device;
     return {
       list: await this.#core.lists.own(this.now()),
       lastSeen: this.#devices.lastSeen,
       leaving: await this.#leaving(),
-      names: new Map([
-        ...names.map(({ value }) => value as [Uuid, string]),
-        [device, this.#host.deviceName],
-      ]),
+      names: await this.#deviceNames(),
     };
+  }
+  async #deviceNames(): Promise<ReadonlyMap<Uuid, string>> {
+    const names = await this.#kept.list('notes', NAMES);
+    return new Map([
+      ...names.map(({ value }) => value as [Uuid, string]),
+      [this.#core.device.device, this.#host.deviceName],
+    ]);
+  }
+
+  // The sealed copy, and the passkeys that open it
+
+  /**
+   * Puts a passkey onto the list and sees it open the copy. The page has just proved it to the server, with this
+   * very touch. False: it did not open what the server gave back, and `checkPasskey` with another touch says
+   * whether it does. The secret is in the core alone, and not longer than this takes.
+   */
+  async addPasskey(secret: PasskeySecret): Promise<boolean> {
+    await this.#mayAddDevice();
+    const { held } = await this.#core.recovery.hold(secret, this.now());
+    try {
+      const added: { passkey: Uuid | null } = { passkey: null };
+      await this.#ownStep(async (move) => {
+        const made = move.took(await this.#core.recovery.create(held, this.now()));
+        added.passkey = made.passkey.device;
+        return { do: 'passkey', entry: made.entry, copy: made.copy, passkey: made.passkey };
+      });
+      return added.passkey !== null && (await this.#archive.check(held, added.passkey));
+    } finally {
+      await this.#core.recovery.letGo(held);
+      this.#wantRound();
+    }
+  }
+  /** What the application shows of the copy and the passkeys. */
+  copy(): Promise<ArchiveView> {
+    return this.#archive.view();
   }
 
   /**
@@ -3185,7 +3279,7 @@ export class Engine {
     for (let tries = 0; tries < CLIENT_PACE.triesInARow; tries += 1) {
       try {
         if (step.do === 'let_in') await this.#post.letIn(step.request, step);
-        else await this.#post.entry(step.entry, step.expected);
+        else await this.#post.entry(step.entry, step.expected, step);
       } catch (error) {
         if (!(error instanceof PostError)) throw error;
         if (error.code === 'refused') await this.#dropStep(own, step, true);
@@ -3209,11 +3303,11 @@ export class Engine {
       return await this.#kept.move(async (move) => {
         await this.#kept.open(own);
         move.took(await this.#core.chats.dropped(own, this.#attemptOf(step.ownChange)));
-        const { entry, answer, ownChange } = move.took(
+        const { entry, answer, ownChange, copy } = move.took(
           await this.#core.link.approve(step.request, this.now()),
         );
         const lists = move.chat(own)?.lists ?? 0;
-        const again = { ...step, entry, answer, ownChange, lists };
+        const again = { ...step, entry, answer, ownChange, copy, lists };
         move.put('notes', OWN_STEP, '', 0, again);
         return again;
       });
@@ -3255,10 +3349,8 @@ export class Engine {
       if (!(await isStep(move, step))) return;
       if (isNews) move.took(await this.#core.lists.accepted(step.entry));
       move.put('notes', OWN_STEP, '', 0, null);
-      if (step.do === 'remove') {
-        this.#bringUpToDate(move);
-        return;
-      }
+      if (step.do === 'remove') this.#bringUpToDate(move);
+      if (step.do !== 'let_in') return;
       // The new device waits for these words.
       const before = await this.#kept.outgoing(own);
       const number = before.at(-1)?.number ?? 0;
@@ -4882,8 +4974,11 @@ type SignedStep =
       answer: Uint8Array;
       ownChange: PreparedChange;
       lists: number;
+      /** Absent in one of a version before. */
+      copy?: CopyKeys | null;
     }
-  | { do: 'remove'; entry: Uint8Array };
+  | { do: 'remove'; entry: Uint8Array; copy?: CopyKeys | null }
+  | { do: 'passkey'; entry: Uint8Array; copy: CopyKeys | null; passkey: SealedPasskey };
 /** `expected`: the number of the entry before it. */
 type OwnStep = SignedStep & { expected: number };
 
