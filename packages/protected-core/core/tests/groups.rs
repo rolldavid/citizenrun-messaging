@@ -2312,6 +2312,20 @@ fn a_list_number_that_never_was_ends_the_period() {
     world.write(DAN, "hello").unwrap();
 }
 
+/// Her own text from the period before, which nobody in the new one can open, does not count as sent there.
+#[test]
+fn an_own_text_of_the_period_before_is_not_sent_in_the_next() {
+    let mut world = World::group(&GROUP);
+    world.write(ANN, "too late").unwrap();
+    let (_, message, bytes) = world.queue.pop().unwrap().unwrap();
+    let next = world.begin(BEN, &GROUP, 2, 1);
+    world.queue.push(None);
+    world.join_period(ANN, &next, 2, 2).unwrap();
+    world.queue.push(Some((EnvelopeKind::Text, message, bytes)));
+    let opened = world.next_of(ANN, 2);
+    assert!(!matches!(opened, Ok(Item::Text { .. })), "{opened:?}");
+}
+
 /// Cat has put a new phone in the place of her old one. Then a group begins, and Dan, who has never heard of
 /// her, comes into it. The server shows him and Ben her list without that last entry.
 struct OldPhone {

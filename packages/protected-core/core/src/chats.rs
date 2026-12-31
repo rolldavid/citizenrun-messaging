@@ -2492,6 +2492,12 @@ impl Core {
             .iter()
             .position(|s| s.message == message && s.hash == hash);
         if let Some(at) = sent {
+            // One of the period before is opened by nobody in this one, whatever the server says it is of.
+            match self.message(self.chat(id)?, &envelope.bytes.0, EnvelopeKind::Text) {
+                Ok(_) | Err(Error::WrongEpoch) => {}
+                Err(error) => return Err(error),
+            }
+            let chat = self.chat_mut(id)?;
             let sent = chat.meta.outbox.remove(at);
             return self.item(
                 id,
