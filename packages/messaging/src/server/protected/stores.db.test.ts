@@ -157,7 +157,7 @@ describe('the server’s part of the key of a browser', () => {
     const { storesPerAccount: few, storesKnownPerAccount: all } = PROTECTED_LIMITS;
     await db().execute(
       sql`insert into chat_stores (account_id, id)
-          select ${ann.account}::uuid, gen_random_uuid() from generate_series(${few + 2}, ${all})`,
+          select ${ann.account}::uuid, gen_random_uuid() from generate_series(${few + 2}::int, ${all}::int)`,
     );
     expect(await ask(ann, randomUUID(), { version: 2 })).toEqual({ state: 'none' });
     expect(await partOf(ann, store, { version: 2 })).toBe(part);
