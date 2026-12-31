@@ -27,10 +27,18 @@ export const CLIENT_PACE = {
   periodsLastSeconds: 7 * 24 * 3_600,
   /** Packages of a change that came to nothing go with the next try, but no longer than this. */
   sparePackagesSeconds: 7 * 24 * 3_600,
+  /**
+   * So long a beginning without an answer goes as it is, also when the server knows nothing of it: most
+   * often it has not come there, and each other one takes a key of theirs. Only where the server has lost
+   * a chat of the two before the first one is given up at once.
+   */
+  sameBeginningSeconds: 600,
   /** Steps of one chat in a row, far more than a server takes in a minute. Then others have their turn. */
   stepsInARow: 500,
   /** Cores that are opened anew without one move that went well between them. */
   coresInARow: 3,
+  /** The longest pause a server can name: it holds back nothing for longer without being asked again. */
+  namedPauseSeconds: 3_600,
   /** Waits before the next round after no answer came; the last one is repeated. */
   retrySeconds: [2, 5, 15, 60, 300],
   /** Chats, or parts of a request, in a row on which the server fails. Then it is ill itself. */

@@ -4,7 +4,7 @@ import { build, missingFiles } from './build.ts';
 
 it('packs every file that another one of the package needs, in a preview too', () => {
   // A build that lacks one throws.
-  const { files } = build('9999');
+  const { files } = build('9.9');
   expect(files.has('dist/protected/testing/fake-core.js')).toBe(true);
   expect([...files.keys()].filter((name) => name.includes('.test.'))).toEqual([]);
 });

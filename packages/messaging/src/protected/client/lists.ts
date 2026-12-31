@@ -23,6 +23,8 @@ export class Lists {
   readonly #now: () => UnixSeconds;
   /** Another device of this person changed the own list. */
   readonly #ownMoved: () => Promise<void>;
+  /** Somebody has other keys in this chat of two, perhaps those of before. */
+  readonly #hasOtherKeys: (move: Move, chat: Uuid) => Promise<void>;
   /** Whose newest list this device could not take the last time it asked. */
   readonly #refused = new Set<Uuid>();
   /** Those of them for whom the server failed, and gave no list at all. */
@@ -33,12 +35,14 @@ export class Lists {
     post: Post;
     now: () => UnixSeconds;
     ownMoved: () => Promise<void>;
+    hasOtherKeys: (move: Move, chat: Uuid) => Promise<void>;
   }) {
     this.#core = input.core;
     this.#kept = input.kept;
     this.#post = input.post;
     this.#now = input.now;
     this.#ownMoved = input.ownMoved;
+    this.#hasOtherKeys = input.hasOtherKeys;
   }
 
   /** The first of them whose list is waited for, and whether it is this device's clock that is wrong. */
@@ -79,9 +83,11 @@ export class Lists {
 
   /**
    * Reads what is new of a chat's people. Everything counts as new when `isAgain`. A list that cannot be
-   * taken is asked for again the next time.
+   * taken is asked for again the next time. `isBehind`: the server says they changed and has nothing newer
+   * than the number this device goes by, as after it was set back to an earlier day. Its number counts
+   * then, also a lower one. Of the lists themselves the core takes none that is older.
    */
-  async read(chat: Uuid, isAgain = false): Promise<Learned> {
+  async read(chat: Uuid, isAgain = false, isBehind = false): Promise<Learned> {
     const was = this.#kept.chats.get(chat);
     const since = isAgain ? 0 : (was?.lists ?? 0);
     const news = await this.#post.people(chat, since);
@@ -107,7 +113,8 @@ export class Lists {
     if (learned === 'known' && was !== undefined) {
       // Read for the people it had then. Of others nothing is known by it.
       await this.#kept.still(was, async (move, row) => {
-        if (row.lists > news.lists) return;
+        if (row.lists > news.lists && !isBehind) return;
+        if (isBehind) move.changeChat(chat, { newestLists: news.lists });
         move.changeChat(chat, { lists: news.lists, wantsChange: true });
         if (row.status === null || row.status.state === 'broken') return;
         const absent = news.people.flatMap(({ account, absent: devices }) =>
@@ -186,6 +193,7 @@ export class Lists {
       if (isPair) await unsureAfterKeys(move, chat, { was, now });
       const note: NoteRow = { type: 'new_keys', chat, place, at, by, was };
       move.put('texts', keyOfNote(note), chat, note.place, note);
+      if (isPair) await this.#hasOtherKeys(move, chat);
     }
   }
 

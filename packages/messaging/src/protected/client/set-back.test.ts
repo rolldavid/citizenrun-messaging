@@ -410,3 +410,51 @@ describe('what stands in a chat', () => {
     expect(await ben.reads(chat)).toContain('other: four');
   });
 });
+
+describe('a server that has only the older part of a chat', () => {
+  it.each([
+    [0, 1, 0],
+    [0, 3, 1],
+    [1, 0, 0],
+    [2, 2, 0],
+    [2, 2, 1],
+    [3, 1, 3],
+  ])(
+    'has %d and %d texts less, and %d are written there before they come',
+    async (hers, his, early) => {
+      const { ann, ben, chat } = await pair();
+      const before = structuredClone(world.office.chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      for (let text = 0; text < hers; text += 1) await ann.write(chat, `hers ${String(text)}`);
+      await world.pass(30);
+      for (let text = 0; text < his; text += 1) await ben.write(chat, `his ${String(text)}`);
+      await world.pass(30);
+      ben.kill();
+      world.office.chats.set(chat, before);
+      for (let text = 0; text < early; text += 1) await ann.write(chat, `early ${String(text)}`);
+      await world.pass(30);
+      await ben.restart();
+      await hours(8, ann, ben);
+      await ann.write(chat, 'last of hers');
+      await ben.write(chat, 'last of his');
+      await hours(8, ann, ben);
+      // Each reads what the other one wrote, or it is said there that it may not have been read.
+      const sureOf = async (who: Device): Promise<string[]> => {
+        const thread = await chatsOf(who.engine).thread({
+          chat: who.shown(chat),
+          before: null,
+          limit: 50,
+        });
+        return (thread?.lines ?? []).flatMap((line) => {
+          if (line.type !== 'text' || !line.isOwn || line.mayBeUnread) return [];
+          const body = line.content?.t === 'text' ? line.content.body : null;
+          return [`other: ${body ?? ''} ${line.state}`];
+        });
+      };
+      const as = (lines: string[]): string[] => lines.map((line) => `${line} sent`);
+      const [ofAnn, ofBen] = [await ann.reads(chat), await ben.reads(chat)];
+      expect(as(ofBen)).toEqual(expect.arrayContaining(await sureOf(ann)));
+      expect(as(ofAnn)).toEqual(expect.arrayContaining(await sureOf(ben)));
+    },
+  );
+});

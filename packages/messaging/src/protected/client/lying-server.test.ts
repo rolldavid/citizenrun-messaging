@@ -1272,3 +1272,36 @@ describe('at the door', () => {
     expect([await ann.reads(his), await ann.reads(hers)]).toEqual([first, second]);
   });
 });
+
+describe('a text the server has, and says it did not take', () => {
+  it('does not come back into a conversation that was deleted', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await ben.engine.sync();
+    await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
+    await world.pass(60);
+    let isTaken = false;
+    world.office.fault = (route, device) => {
+      if (device !== ann.id) return null;
+      // What stands in the chat is not to be had either, so nothing tells her that it came.
+      if (isTaken && route === 'POST /chat-queues/envelopes') return 'lost';
+      if (!route.endsWith('/texts')) return null;
+      if (isTaken) return new ServerRefusal(422, 'invalid_request', null);
+      isTaken = true;
+      return 'unanswered';
+    };
+    await ann.write(chat, 'two');
+    await world.pass(3_600);
+    await ann.engine.look();
+    expect((await ann.engine.kept.outgoing(chat))[0]).toMatchObject({ state: 'refused' });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
+    world.office.fault = () => null;
+    for (let i = 0; i < 3; i += 1) {
+      await ann.engine.look();
+      await world.pass(600);
+    }
+    expect(await ben.reads(chat)).toEqual(['other: one', 'other: two']);
+    expect(await ann.reads(chat)).toEqual([]);
+  });
+});

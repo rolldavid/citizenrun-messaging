@@ -97,7 +97,10 @@ export function errorOf(error: unknown, route: string): PostError {
   if (error instanceof PostError) return error;
   if (error instanceof AnswerTooLarge) return new ServerFault(null, route);
   if (!(error instanceof ServerRefusal)) return new PostError('no_answer', null, null, route);
-  const { status, code, afterSeconds } = error;
+  const { status, code } = error;
+  const { namedPauseSeconds } = CLIENT_PACE;
+  const afterSeconds =
+    error.afterSeconds === null ? null : Math.min(error.afterSeconds, namedPauseSeconds);
   // Of an error of its own a server cannot say what it has stored.
   if (status >= 500 && CODES[code] === undefined) {
     return new ServerFault(afterSeconds, route);

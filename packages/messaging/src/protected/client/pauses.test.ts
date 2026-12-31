@@ -139,7 +139,9 @@ describe('texts to people who have no device yet', () => {
     expect(await waiting(ann, chats)).toBe(4);
     world.office.asked();
     await world.pass(13 * 3_600);
-    expect(world.office.asked(ann.account).length).toBeLessThan(150);
+    const n = world.office.asked(ann.account).length;
+    console.info('N', n);
+    expect(n).toBeLessThan(150);
   });
 
   // They have a device now, and nobody told this one: it was away itself, or the server was.
@@ -202,4 +204,115 @@ describe('while the server takes no new chat', () => {
     const own = [...ann.engine.kept.chats.values()].find(({ kind }) => kind === 'own');
     expect(own).toMatchObject({ isNew: false, pending: null, status: { state: 'active' } });
   });
+
+  it('asks for the next chat of two less and less often, and keeps nothing of those that came to nothing', async () => {
+    const { ann, ben, chat } = await waits(0);
+    heals();
+    await world.pass(600);
+    // The server has lost the chat, and says of each new one that the other person has not said yes.
+    for (const [id, { kind }] of [...world.office.chats]) {
+      if (kind === 'dm') world.office.chats.delete(id);
+    }
+    world.office.fault = (route, device) =>
+      device === ben.id && route === 'POST /protected-chats'
+        ? new ServerRefusal(409, 'request_not_accepted')
+        : null;
+    await ben.engine.sync();
+    await ben.write(chat, 'four');
+    await world.pass(9 * 3_600);
+    world.office.asked();
+    await world.pass(13 * 3_600);
+    const starts = world.office
+      .asked(ben.account)
+      .filter((route) => route === 'POST /protected-chats');
+    expect(starts.length).toBeLessThan(15);
+    expect(ben.engine.rests.all.length).toBeLessThan(5);
+    heals();
+    await ben.engine.sync();
+    await world.pass(120);
+    expect((await ann.reads(chat)).at(-1)).toBe('other: four');
+  });
+});
+
+describe('what a server says that is not right', () => {
+  const pair = async (): Promise<{ ann: Device; ben: Device; chat: Uuid }> => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await ben.engine.sync();
+    await ben.engine.accept(chat);
+    await ben.write(chat, 'two');
+    await world.pass(60);
+    return { ann, ben, chat };
+  };
+
+  it('of a yes it does not hear, makes this device ask no more than a few times an hour', async () => {
+    const { ann, ben, chat } = await pair();
+    const back = await ben.write(chat, 'not this');
+    await world.pass(60);
+    await ben.engine.remove(chat, back);
+    await world.pass(60);
+    // The chat is gone, and no other one may begin: as if Ben had not said yes to Ann.
+    for (const [id, { kind }] of [...world.office.chats]) {
+      if (kind === 'dm') world.office.chats.delete(id);
+    }
+    world.office.fault = (route, device) =>
+      device === ben.id && route === 'POST /protected-chats'
+        ? new ServerRefusal(409, 'request_not_accepted')
+        : null;
+    // It was refused something else there before.
+    await ben.engine.kept.move((move) => {
+      move.changeChat(chat, { refusals: { count: 3, notBefore: world.office.now } });
+      return Promise.resolve();
+    });
+    world.office.asked();
+    await ben.write(chat, 'three');
+    await ben.write(chat, 'four');
+    await world.pass(3_600);
+    expect(world.office.asked(ben.account).length).toBeLessThan(150);
+    world.office.fault = () => null;
+    await world.pass(600);
+    await ann.engine.look();
+    const read = await ann.reads(await ann.engine.begin(ben.account));
+    expect(read).toEqual(expect.arrayContaining(['other: three', 'other: four']));
+    expect(read).not.toContain('other: not this');
+  });
+
+  it('holds a text back for an hour at most, whatever pause it names', async () => {
+    const { ann, ben, chat } = await pair();
+    let isOnce = false;
+    world.office.fault = (route, device) => {
+      if (isOnce || device !== ann.id || !route.endsWith('/texts')) return null;
+      isOnce = true;
+      return new ServerRefusal(429, 'rate_limited', 30 * 24 * 3_600);
+    };
+    await ann.write(chat, 'three');
+    await world.pass(3_700);
+    expect(await ben.reads(chat)).toContain('other: three');
+  });
+
+  it.each(['text', 'change'])(
+    'as a number of the lists that is too high, does not hold up a %s',
+    async (what) => {
+      const { ann, ben, chat } = await pair();
+      let reader = ben;
+      if (what === 'change') {
+        // Ben is on another device now, which a change takes in.
+        reader = await world.device('ben', 'New phone');
+        await reader.engine.startFresh();
+        await world.pass(60);
+      }
+      await ann.engine.kept.move((move) => {
+        move.changeChat(chat, { lists: 50, newestLists: 50 });
+        return Promise.resolve();
+      });
+      world.office.asked();
+      await ann.write(chat, 'three');
+      await world.pass(60);
+      const changes = world.office.asked(ann.account).filter((route) => route.endsWith('/changes'));
+      expect(changes.length > 0).toBe(what === 'change');
+      expect(await reader.reads(chat)).toContain('other: three');
+      expect(ann.chat(chat).lists).toBeLessThan(50);
+    },
+  );
 });

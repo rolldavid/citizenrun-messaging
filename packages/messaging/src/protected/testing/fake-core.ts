@@ -1272,8 +1272,11 @@ function fakeCore(
     if (!isMine(text.from) && text.running <= known && !isAnew) {
       return refuse('repeated');
     }
-    // The keys of an own text are used up as well once it was read back.
-    const isBack = !chat.onTheirWay.some(({ message }) => message === text.message);
+    // The keys of an own text are used up as well once it was read back. One that was given up is still
+    // read: the server may have had it all the same.
+    const isBack =
+      !chat.void.includes(text.running) &&
+      !chat.onTheirWay.some(({ message }) => message === text.message);
     if (text.from.device === me().device && isBack) {
       return refuse('repeated');
     }
@@ -1350,6 +1353,8 @@ function fakeCore(
     }
     const after = applied(chat, change);
     const isOwn = chat.pending?.id === change.id;
+    // The keys of an own change stand with it, and are gone once it was dropped.
+    if (!isOwn && isMine(change.by)) return refuse('change_refused');
     if (change.removed.some(isMine)) {
       // With the people as they are by then it compares when it is taken in again.
       const { roster } = after.binding;
