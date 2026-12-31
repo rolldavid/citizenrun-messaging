@@ -89,7 +89,7 @@ export type StartIn = {
   previousPlace: number | null;
   /** Null when there is no other device. */
   invitation: InvitationIn | null;
-  /** In a group without one: who is in it. Null: an older device did not say. */
+  /** In a group without one: who is in it. A period of a group without either is refused. */
   roster: Uint8Array | null;
   /** Stored with it, or neither of them. */
   text: TextIn | null;
@@ -739,6 +739,7 @@ export function protectedWrites(
     if (isGroup && (await isOverfull(tx, given))) {
       return no('too_large');
     }
+    // None: nobody comes and no role changes. A member's device may so take out a phone of somebody who left.
     const roster = isGroup ? (invitation?.roster ?? change.roster) : null;
     const by = { queue, account: accountId, sender: may.role, added, removed, now };
     const said = roster === null ? null : readPeopleIn(roster);
@@ -839,8 +840,9 @@ export function protectedWrites(
     const roster = isGroup ? (invitation?.roster ?? start.roster) : null;
     const by = { queue, account: device.accountId, sender: role, added, removed: [], now };
     const said = roster === null ? null : readPeopleIn(roster);
-    const people = await bookAfter(tx, { ...by, isStart: true, people: said });
-    if (roster !== null && people === null) {
+    const people = isGroup ? await bookAfter(tx, { ...by, isStart: true, people: said }) : null;
+    // A period says who is in it, also when a device begins it alone.
+    if (isGroup && people === null) {
       return no('members_changed');
     }
     const lacking = await refusedTree(tx, queue, invitation, now);

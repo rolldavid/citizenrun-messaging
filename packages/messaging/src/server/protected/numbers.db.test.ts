@@ -272,7 +272,10 @@ class History {
     // Whoever has the group may give roles, and once they left anybody may name who follows: then the
     // server cannot tell a true roster from a false one, and that person has the number too early.
     if (!room.has(owner) || owner === by.account || room.get(by.account) === 'owner') return;
-    const people = keys.map((person) => ({
+    // It may lack people of the room as well.
+    const isSaid = ({ account }: Kept): boolean =>
+      account === by.account || !room.has(account) || random(3) > 0;
+    const people = keys.filter(isSaid).map((person) => ({
       ...{ account: person.account, since: 1 + random(40) },
       role: (['owner', 'admin', 'member'] as const)[random(3)] ?? 'member',
     }));

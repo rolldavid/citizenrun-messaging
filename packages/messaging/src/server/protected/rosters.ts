@@ -62,22 +62,22 @@ async function readKnown(
   return new Map(rows.map((row) => [row.account, row]));
 }
 
-/** The accounts with a device inside a held group once these have come and gone. */
-async function insideAfter(
+/** The accounts with a device inside a held group, and whether one stays once these are gone. */
+async function readInside(
   tx: Tx,
   queueId: string,
-  added: readonly DeviceRef[],
   removed: readonly DeviceRef[],
-): Promise<Uuid[]> {
+): Promise<Map<Uuid, boolean>> {
   // index: chat_cursors_pkey, chat_devices_pkey
-  const stay = await tx.execute<{ id: string }>(
-    sql`select distinct d.account_id as id
+  const rows = await tx.execute<{ id: string; stays: boolean }>(
+    sql`select d.account_id as id,
+               bool_or(k.device_id <> all(${idArray(removed.map(({ device }) => device))})) as stays
         from chat_cursors k join chat_devices d on d.id = k.device_id
         where k.queue_id = ${queueId}::uuid and k.status = 'active'
-          and k.device_id <> all(${idArray(removed.map(({ device }) => device))})`,
+        group by d.account_id`,
     'objects',
   );
-  return [...stay.map(({ id }) => id), ...added.map(({ account }) => account)];
+  return new Map(rows.map(({ id, stays }) => [id, stays]));
 }
 
 /**
@@ -114,8 +114,13 @@ const isMember = (place: Role | null): boolean => place !== null && place !== 'i
  *
  * The book takes a role that the room has too, from whoever may give it by the rule of the devices: the
  * owner gives all of them, an admin brings newcomers in as members, and anybody makes an invited person a
- * member and names who follows an owner that left. Whoever leads may leave out somebody who has no device inside;
- * the others only who left the room. Holds nothing: the queue is held.
+ * member and names who follows an owner that left. Whoever is back in the group without a device inside, and
+ * in the room as a member, is one with an admin's change: were they an admin in the keys still, a true
+ * roster would say so.
+ *
+ * Somebody whom a roster lacks keeps their entry while they are in the room, for nobody loses a place by a
+ * roster that says nothing of them: the change is taken, and the book stays. Out go those who left the room,
+ * and somebody who is suspended if the sender may take them out in the keys. Holds nothing: the queue is held.
  */
 export async function bookAfter(
   tx: Tx,
@@ -139,9 +144,9 @@ export async function bookAfter(
     return null;
   }
   const known = await readKnown(tx, queue, [...named.keys()], now);
-  const inside = new Set(
-    isStart ? added.map((one) => one.account) : await insideAfter(tx, queue.id, added, removed),
-  );
+  const before = isStart ? new Map<Uuid, boolean>() : await readInside(tx, queue.id, removed);
+  const comers = new Set(added.map((one) => one.account));
+  const inside = new Set([...comers, ...[...before].flatMap(([id, stays]) => (stays ? [id] : []))]);
   const isNamed = (id: Uuid): boolean => (named.get(id)?.role ?? 'invited') !== 'invited';
   const isStep = isStart && added.length < PROTECTED_LIMITS.addPerChange;
   for (const [id, { place, role, isActive, isGone, canCome }] of known) {
@@ -158,8 +163,9 @@ export async function bookAfter(
   const isOwnerLeft = [...known.values()].some(
     ({ role, place }) => role === 'owner' && isMember(place),
   );
-  const mayGive = (gets: Role, { place, role }: Pick<Known, 'place' | 'role'>): boolean => {
-    const isNew = role === null || role === 'invited';
+  const mayGive = (gets: Role, { account: id, place, role }: Known): boolean => {
+    const isBack = !isStart && place === 'member' && comers.has(id) && !before.has(id);
+    const isNew = role === null || role === 'invited' || isBack;
     // An admin brings in as a member whom the room has made an admin meanwhile.
     if (gets === 'member' && isNew && isMember(place)) return isLed || role === 'invited';
     return (
@@ -169,12 +175,17 @@ export async function bookAfter(
   };
   const book: RosterPerson[] = [];
   const after: { account: Uuid; role: Role; counts: boolean }[] = [];
-  for (const [id, { place, role, since }] of known) {
+  for (const [id, one] of known) {
+    const { place, role, since, isActive } = one;
     if (role !== null && since !== null) book.push({ account: id, role, since });
     const said = named.get(id);
     if (said !== undefined) {
-      after.push({ account: id, role: said.role, counts: mayGive(said.role, { place, role }) });
-    } else if (role !== null && (isLed ? place === 'owner' : isMember(place))) {
+      after.push({ account: id, role: said.role, counts: mayGive(said.role, one) });
+    } else if (
+      role !== null &&
+      isMember(place) &&
+      (isActive || place === 'owner' || !(isOwner || (isLed && role === 'member')))
+    ) {
       after.push({ account: id, role, counts: false });
     }
   }

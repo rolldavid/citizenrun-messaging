@@ -423,6 +423,96 @@ describe('a roster that lies', () => {
     ]);
   });
 
+  describe('and lacks another admin', () => {
+    /** Ben has been an admin since 2 and Cat since 3: he follows Ann. */
+    const twoAdmins = async () => {
+      const all = await four();
+      const { ann, cat, room, chat } = all;
+      await setRole(room, cat, 'admin');
+      const [a, b, , d] = all.all as [RosterPerson, RosterPerson, RosterPerson, RosterPerson];
+      const c = as(cat, 'admin', 3);
+      expect(await claim(chat, ann, [a, b, c, d])).toMatchObject(ok);
+      return { ...all, all: [a, b, c, d], without: [a, c, d] };
+    };
+    const takeOffList = async (one: Phone) => {
+      const device = await deviceOf(db(), one);
+      await db().execute(
+        sql`update chat_devices set status = 'removed', removed_at = now(), session_id = null
+            where id = ${device.id}::uuid`,
+      );
+      await db().transaction((tx) => noteAccountMoved(tx, one.account));
+      return async () => {
+        await db().execute(
+          sql`update chat_devices set status = 'active', removed_at = null
+              where id = ${device.id}::uuid`,
+        );
+        await db().transaction((tx) => noteAccountMoved(tx, one.account));
+      };
+    };
+
+    it('whom a period left out keeps his place', async () => {
+      const { ann, ben, cat, dan, room, chat, all, without } = await twoAdmins();
+      expect(await begin(chat, cat, [ann, dan], all)).toMatchObject(ok);
+      expect(await claim(chat, cat, without)).toMatchObject(ok);
+      expect(await claim(chat, ann, all, { add: [ben] })).toMatchObject(ok);
+      expect(await book(chat, ben, cat)).toEqual(['admin 2', 'admin 3']);
+      expect(await next(room, ann)).toBe(ben.account);
+    });
+
+    it('who is changing his phone keeps his place, whatever he is said to be when he is back', async () => {
+      const { ann, ben, cat, dan, room, chat, all, without } = await twoAdmins();
+      const putBack = await takeOffList(ben);
+      expect(await claim(chat, dan, all, { remove: [ben] })).toMatchObject(ok);
+      expect(await claim(chat, cat, without)).toMatchObject(ok);
+      await putBack();
+      const lie = [...without, as(ben, 'member', 4)];
+      expect(await claim(chat, cat, lie, { add: [ben] })).toMatchObject(ok);
+      expect(await book(chat, ben, cat)).toEqual(['admin 2', 'admin 3']);
+      expect(await next(room, ann)).toBe(ben.account);
+    });
+
+    it('who is suspended keeps his place, unless the owner takes him out', async () => {
+      const { ann, ben, cat, chat, all, without } = await twoAdmins();
+      await setStatus(ben, 'suspended');
+      expect(await claim(chat, cat, without, { remove: [ben] })).toMatchObject(ok);
+      expect(await book(chat, ben, cat)).toEqual(['admin 2', 'admin 3']);
+      expect(await claim(chat, ann, without)).toMatchObject(ok);
+      expect(await book(chat, ben, cat)).toEqual([null, 'admin 3']);
+      await setStatus(ben, 'active');
+      const again = all.map((one) => (one.account === ben.account ? as(ben, 'admin', 4) : one));
+      expect(await claim(chat, ann, again, { add: [ben] })).toMatchObject(ok);
+      expect(await book(chat, ben, cat)).toEqual(['admin 4', 'admin 3']);
+    });
+
+    it('beside a start that takes a whole step keeps the place of everybody', async () => {
+      const { ann, ben, cat, room, chat, all } = await twoAdmins();
+      const more = await people(PROTECTED_LIMITS.addPerChange);
+      for (const one of more) await joinRoom(db(), room, one.account);
+      const few = [...all.slice(2, 3), ...more.map((one) => as(one, 'member', 4))];
+      expect(await begin(chat, cat, more, few)).toMatchObject(ok);
+      expect(await book(chat, ann, ben, cat)).toEqual(['owner 1', 'admin 2', 'admin 3']);
+      expect(await next(room, ann)).toBe(ben.account);
+    }, 60_000);
+
+    it('or has him as a member once he left and is back as one, gives him a new number', async () => {
+      const { ann, ben, cat, dan, room, chat, without } = await twoAdmins();
+      await leave(room, ben);
+      // A changed app takes his phone out and says nothing of the people.
+      const made = await changeOf(db(), chat, dan, { remove: [ref(ben)] });
+      const silent = { ...made, roster: null, invitation: null, isRenewal: false };
+      expect(await put(db(), chat, dan, silent)).toMatchObject(ok);
+      await db().execute(
+        sql`update room_members set status = 'active', ended_at = null
+            where room_id = ${room}::uuid and user_id = ${ben.account}::uuid`,
+      );
+      await db().transaction((tx) => noteRoomMoved(tx, room));
+      const back = [...without, as(ben, 'member', 4)];
+      expect(await claim(chat, cat, back, { add: [ben] })).toMatchObject(ok);
+      expect(await book(chat, ben, cat)).toEqual(['member 4', 'admin 3']);
+      expect(await next(room, ann)).toBe(cat.account);
+    });
+  });
+
   it('about somebody who left gives them nothing', async () => {
     const { ann, ben, cat, dan, room, chat, all } = await four();
     await setRole(room, ben, 'member');
@@ -522,13 +612,12 @@ describe('the roster of a new period', () => {
     expect((await since())[dan.account]).toBeNull();
   });
 
-  it('may lack somebody nobody can name, and says nothing when one device begins alone', async () => {
+  it('may lack somebody nobody can name, and stands beside one that a device begins alone', async () => {
     const [ann, ben] = (await people(2)) as [Phone, Phone];
     const { room, chat } = await group(db(), [ann, ben]);
     await joinRoom(db(), room, await user(db()));
     const both = [as(ann, 'owner'), as(ben, 'member')];
     expect(await begin(chat, ann, [ben], both)).toMatchObject(ok);
-    // An older device says nothing of who is in it when nobody is invited.
     const beginAlone = async (roster: Uint8Array | null) => {
       const queue = await readQueue(db(), chat);
       const next = {
@@ -543,7 +632,7 @@ describe('the roster of a new period', () => {
     expect(await beginAlone(rosterBytes(both))).toMatchObject(ok);
     expect(await book(chat, ann, ben)).toEqual(['owner 1', 'member 1']);
     await expect(beginAlone(rosterBytes(both.slice(0, 1)))).rejects.toThrow(ChatRefusedError);
-    expect(await beginAlone(null)).toMatchObject(ok);
+    await expect(beginAlone(null)).rejects.toThrow(ChatRefusedError);
     // The book keeps what it had, and a role that the room does not have is not written down.
     expect(await claim(chat, ann, [as(ann, 'owner'), as(ben, 'admin')], { add: [ben] })).toEqual(
       expect.objectContaining(ok),
