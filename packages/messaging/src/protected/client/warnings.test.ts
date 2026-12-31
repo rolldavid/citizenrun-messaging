@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { EnvelopeAnswer, ProtectedRoutes, Uuid } from '../types.ts';
+import { kit } from '../testing/kit.ts';
 import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
@@ -347,6 +348,49 @@ describe('a chat the server says it does not know any more', () => {
     }
     expect((await ann.reads(chat)).filter((line) => line === '(new_keys)')).toHaveLength(2);
     expect(await ben.reads(await ben.engine.begin(ann.account))).not.toContain('other: not this');
+  });
+
+  it('sends no text to keys that stand on another list than the one named, and says so', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const truth = world.office.people.get(ben.account);
+    if (truth === undefined) throw new Error('Ben has no list');
+    const entries = [...truth.entries];
+    const name = (list: string[], version: number): void => {
+      world.office.people.set(ben.account, { entries: list, version });
+      for (const { people } of world.office.chats.values()) {
+        if (people.has(ben.account)) people.set(ben.account, version);
+      }
+    };
+    // The server names Ben's device in a list of its own, and hands out what his own device has given.
+    const input = { account: ben.account, deviceClass: 'web', keep: 'session' } as const;
+    const server = await kit().cores(900)({ ...input, records: [], log: null });
+    await server.begin(world.office.now);
+    const { entry } = await server.lists.first(world.office.now);
+    const forged = kit().forged(entry, ben.account, ben.id);
+    name([Buffer.from(forged).toString('base64url')], 8_000);
+    const chat = await ann.engine.begin(ben.account);
+    const message = await ann.write(chat, 'hello');
+    const both = async (hours: number): Promise<void> => {
+      for (let hour = 0; hour < hours; hour += 1) {
+        await rounds(ann, ben);
+        await world.pass(3_600);
+      }
+    };
+    const line = async (): Promise<unknown> => {
+      const there = await thread(ann, await ann.engine.begin(ben.account));
+      return there?.lines.find((one) => one.type === 'text');
+    };
+    await both(6);
+    expect(await line()).toMatchObject({ message, state: 'refused' });
+    expect(await ben.reads(await ben.engine.begin(ann.account))).toEqual([]);
+    // With his own list again it goes when she sends it again, once she may ask for keys of his again.
+    name(entries, 9_000);
+    await both(6);
+    expect(await line()).toMatchObject({ message, state: 'refused' });
+    await chatsOf(ann.engine).sendAgain({ message });
+    expect(await line()).toMatchObject({ message, state: 'waiting' });
+    await both(24);
+    expect(await ben.reads(await ben.engine.begin(ann.account))).toEqual(['other: hello']);
   });
 
   it.each([false, true])('says that the keys are others, forgotten: %s', async (isForgotten) => {
