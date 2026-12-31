@@ -48,6 +48,7 @@ const STEPS: Record<ProtectedErrorCode, Step> = {
   passkey_unsupported: 'wait',
   passkey_cancelled: 'wait',
   passkey_needed: 'wait',
+  passkey_exists: 'wait',
   too_new: 'update',
   wrong_suite: 'update',
   list_fraud: 'stop',

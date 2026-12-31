@@ -74,6 +74,24 @@ describe('a core in the module of a phone', () => {
     expect(await phoneCore(core).askPasskey('{}')).toEqual(given);
   });
 
+  it('makes a passkey, and says whether it can give a secret', async () => {
+    const without = phoneCore(native().core);
+    await expect(without.makePasskey('{}')).rejects.toEqual(
+      new ProtectedError('passkey_unsupported'),
+    );
+    const { core: refusing } = native({
+      makePasskey: () => Promise.resolve({ error: 'passkey_exists' }),
+    });
+    await expect(phoneCore(refusing).makePasskey('{}')).rejects.toEqual(
+      new ProtectedError('passkey_exists'),
+    );
+    const given = { answer: '{"id":"YQ"}', secret: null, canGiveSecret: true };
+    const { core } = native({
+      makePasskey: () => Promise.resolve({ answer: JSON.stringify(given) }),
+    });
+    expect(await phoneCore(core).makePasskey('{}')).toEqual(given);
+  });
+
   it('gives the codes of the module on', async () => {
     const { core } = native({ open: () => Promise.resolve({ error: 'keys_unavailable' }) });
     const opened = phoneCore(core).open({

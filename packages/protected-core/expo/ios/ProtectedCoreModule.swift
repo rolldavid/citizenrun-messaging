@@ -10,6 +10,7 @@ public final class ProtectedCoreModule: Module {
   private let reach = Limited("protected-core-keys", seconds: 15)
   private var devices: [Int: (account: String, device: Device)] = [:]
   private var count = 0
+  private var secrets = PasskeySecrets()
 
   private func answer(_ work: () throws -> [String: Any]) -> [String: Any] {
     do {
@@ -26,41 +27,39 @@ public final class ProtectedCoreModule: Module {
     return found
   }
 
-  /// A call that names a passkey asks the system first. The queue is free while its window is open.
-  private func call(
-    _ handle: Int, _ name: String, _ input: String, _ done: @escaping ([String: Any]) -> Void
-  ) {
-    var request: PasskeyRequest?
-    let answered = answer {
-      let device = try find(handle).device
-      request = try PasskeyRequest(call: name, input: input)
-      return request == nil ? ["answer": try device.call(name, input)] : [:]
-    }
-    guard let request else { return done(answered) }
-    ask(request) { filled in
-      self.queue.async {
-        done(self.answer { ["answer": try self.find(handle).device.call(name, filled.get())] })
-      }
-    }
-  }
+  /// Seconds that go on while the phone sleeps, and that nobody sets.
+  private static var clock: Int { Int(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1_000_000_000) }
 
-  private func ask(_ request: PasskeyRequest, _ done: @escaping (Result<String, Error>) -> Void) {
-    guard #available(iOS 18.0, *) else {
-      return done(.failure(CodeError(code: "passkey_unsupported")))
-    }
+  /// Asks the person. The queue is free while the window of the system is open, and no device is needed.
+  private func ask(
+    _ promise: Promise, _ request: @escaping () throws -> PasskeyRequest
+  ) {
     Task { @MainActor in
       do {
+        let request = try request()
         guard let window = self.appContext?.utilities?.currentViewController()?.view.window else {
           // Before its first screen and after its last one the application has nobody to ask.
           throw CodeError(code: "passkey_cancelled")
         }
-        var (credential, output) = try await Passkey.ask(request, in: window)
-        defer { output.resetBytes(in: 0..<output.count) }
-        done(.success(try request.filled(credential: credential, output: output)))
+        let given = try await Passkey.answer(to: request, in: window)
+        self.queue.async { promise.resolve(self.answer { ["answer": try self.keep(given)] }) }
       } catch {
-        done(.failure(error))
+        promise.resolve(self.answer { throw error })
       }
     }
+  }
+
+  /// The secret stays here under a name, and JavaScript gets the name.
+  private func keep(_ given: PasskeyAnswer) throws -> String {
+    var given = given
+    defer { given.secret?.resetBytes(in: 0..<(given.secret?.count ?? 0)) }
+    let held = given.secret.flatMap {
+      secrets.keep(credential: given.credential, output: $0, now: Self.clock)
+    }
+    queue.asyncAfter(wallDeadline: .now() + .seconds(PasskeySecrets.seconds + 1)) { [weak self] in
+      self?.secrets.clean(now: Self.clock)
+    }
+    return try given.text(held: held)
   }
 
   public func definition() -> ModuleDefinition {
@@ -88,8 +87,20 @@ public final class ProtectedCoreModule: Module {
       }
     }.runOnQueue(waiting)
 
-    AsyncFunction("call") { (handle: Int, name: String, input: String, promise: Promise) -> Void in
-      self.call(handle, name, input) { promise.resolve($0) }
+    AsyncFunction("call") { (handle: Int, name: String, input: String) -> [String: Any] in
+      self.answer {
+        let device = try self.find(handle).device
+        let filled = try self.secrets.filled(call: name, input: input, now: Self.clock)
+        return ["answer": try device.call(name, filled ?? input)]
+      }
+    }.runOnQueue(queue)
+
+    AsyncFunction("askPasskey") { (options: String, promise: Promise) -> Void in
+      self.ask(promise) { try PasskeyRequest(asking: options) }
+    }.runOnQueue(queue)
+
+    AsyncFunction("makePasskey") { (options: String, promise: Promise) -> Void in
+      self.ask(promise) { try PasskeyRequest(making: options) }
     }.runOnQueue(queue)
 
     AsyncFunction("close") { (handle: Int) -> [String: Any] in
@@ -102,7 +113,10 @@ public final class ProtectedCoreModule: Module {
       self.answer {
         let account = try self.queue.sync { try self.find(handle).account }
         try self.reach.run { try Keys.delete(account) }
-        self.queue.sync { self.devices[handle] = nil }
+        self.queue.sync {
+          self.devices[handle] = nil
+          self.secrets.forget()
+        }
         return ["answer": ""]
       }
     }.runOnQueue(waiting)

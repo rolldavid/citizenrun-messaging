@@ -36,15 +36,18 @@ async function answerOf(promise, what) {
 
 /** No passkey is there: what counts is a code of ours, and that nothing of the system comes with it. */
 async function askPasskey(core, handle) {
-  const ask = (options) =>
-    core.call(
-      handle,
-      'recovery.hold',
-      JSON.stringify({ secret: { type: 'ask', options: JSON.stringify(options) }, now: NOW }),
-    );
+  const ask = (options) => core.askPasskey(JSON.stringify(options));
   step('a wrong question');
-  const wrong = await ask({ rpId: 'example.org' });
-  expect(`a question without its parts: ${wrong.error}`, wrong.error === 'malformed');
+  for (const { error } of [
+    await ask({ rpId: 'example.org' }),
+    await core.makePasskey(JSON.stringify({ challenge: 'AQID', rp: { id: 'example.org' } })),
+  ]) {
+    expect(`a question without its parts: ${error}`, error === 'malformed');
+  }
+  // What no window gave has no name here.
+  const secret = { type: 'asked', id: '00000000-0000-4000-8000-000000000001' };
+  const held = await core.call(handle, 'recovery.hold', JSON.stringify({ secret, now: NOW }));
+  expect(`a name nobody gave: ${held.error}`, held.error === 'passkey_cancelled');
   const options = { challenge: 'AQIDBAUGBwgJCgsMDQ4PEA', rpId: 'example.org' };
   // On a fast start the code runs before its screen is in front.
   for (let waited = 0; AppState.currentState !== 'active' && waited < 20; waited += 1)

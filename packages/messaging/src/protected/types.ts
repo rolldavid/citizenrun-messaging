@@ -333,6 +333,8 @@ export const PROTECTED_ERRORS = [
   /** This passkey, browser or phone gives no secret for an archive. */
   'passkey_unsupported',
   'passkey_cancelled',
+  /** A passkey that `excludeCredentials` names is on this phone: none was made. */
+  'passkey_exists',
   /**
    * This device came onto the list a short time ago, so this takes the touch of a passkey that is on it, or
    * some days. Nothing was signed. See `PasskeyTouch`.
@@ -1657,6 +1659,9 @@ export type ProofInput = {
 
 export type OpenCore = (input: OpenInput) => Promise<ProtectedCore>;
 
+/** `answer`: JSON of WebAuthn, made of its named fields alone. */
+export type PasskeyGiven = { answer: string; secret: PasskeySecret | null };
+
 /** What the module of the phones offers beside `open`. */
 export type PhoneCore = {
   open: OpenCore;
@@ -1671,7 +1676,12 @@ export type PhoneCore = {
    * as JSON, without the secret: that stays in the module, for one `recovery.hold` and
    * `passkeyHeldSeconds` at most. `secret` is null when the passkey gave none; signing in works all the same.
    */
-  askPasskey(options: string): Promise<{ answer: string; secret: PasskeySecret | null }>;
+  askPasskey(options: string): Promise<PasskeyGiven>;
+  /**
+   * The same for a new passkey, with the request to make one. `canGiveSecret`: the system says that it can.
+   * When `secret` is null all the same, `askPasskey` asks for it. False also when the system says nothing.
+   */
+  makePasskey(options: string): Promise<PasskeyGiven & { canGiveSecret: boolean }>;
 };
 
 // ---------------------------------------------------------------------------------------------------
