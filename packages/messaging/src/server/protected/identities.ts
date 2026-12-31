@@ -47,7 +47,7 @@ export const RETURN_SECONDS = 3_600;
  */
 export function waitAfterReturn(
   { returned }: Pick<Identity, 'returned'>,
-  device: Uuid,
+  device: Uuid | null,
   now: Date,
 ): number | null {
   if (returned === null || returned.device === device) {
