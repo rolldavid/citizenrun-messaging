@@ -257,7 +257,6 @@ create table chat_copy_keys (
   gone_at timestamptz,
   constraint chat_copy_keys_pkey primary key (copy_id, to_id, version)
 );
-create index chat_copy_keys_gone on chat_copy_keys (gone_at) where gone_at is not null;
 alter table chat_copy_keys alter column sealed set storage external;
 
 create table chat_passkey_keys (

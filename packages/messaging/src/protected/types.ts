@@ -2029,14 +2029,15 @@ export type CopyKeyAnswer = {
   version: number;
   to: Uuid;
   sealed: Base64Url;
+  /** When it goes, once its passkey is off the list or the account. Those of before stay until then. */
   until: string | null;
 };
 export type CopyAnswer = CopyState & {
   copy: Uuid;
   /**
    * The keys, sealed for `to`: the device that asks, or a signing key of the passkey. A device gets the one of
-   * now. A passkey gets all those of before too, the newest first, each until `until`, for a device of the
-   * list may have made the newest ones for nobody. A passkey that was taken off gets only those of before.
+   * now. A passkey gets all those of before too, the newest first, for a device of the list may have made
+   * the newest ones for nobody. A passkey that was taken off gets only those of before.
    */
   keys: readonly CopyKeyAnswer[];
   /** `GET /chat-copy/keys` has older ones. A device that comes back asks until there are no more. */

@@ -412,8 +412,10 @@ export function deviceLists(
     if (isRecovery && newest.action !== 'recovery_remove' && !(await isRecoveryOpen(tx))) {
       return { ok: false, code: 'protected_paused' };
     }
-    // A device alone takes off no passkey, or whoever holds one could shut the person out of the copy.
-    if (newest.action === 'recovery_remove' && !byRecovery && newest.touchedBy === null) {
+    // A device alone takes off no passkey but one that somebody added who came after it. Else whoever holds
+    // one could shut the person out of the copy.
+    const isFree = byRecovery || newest.addedLater === true || newest.touchedBy !== null;
+    if (newest.action === 'recovery_remove' && !isFree) {
       return { ok: false, code: 'passkey_touch_required' };
     }
     if (!isRightPasskey(newest, passkey) || (await isKnownPasskey(tx, list))) {

@@ -38,6 +38,8 @@ export type CheckedList = {
     gone: Uuid | null;
     /** The recovery key whose passkey was touched for it, beside the device that signed. */
     touchedBy: Uuid | null;
+    /** Of a passkey that is taken off: a device added it that came onto the list after the one that signs. */
+    addedLater?: boolean | undefined;
     time: number;
     /** The pairing it answers. */
     request: Uuid | null;

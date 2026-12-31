@@ -686,6 +686,31 @@ export async function replayOnCopy(
   await takeKeys(tx, { copyId: current.id, stay: idsOf(list), now });
 }
 
+/**
+ * After a restore of the database, once: every copy that counts is as old as the backup, so it is set aside
+ * and says so. The devices find none and write another one from what they have. `next`: null after the last.
+ */
+export async function leaveCopiesBehind(
+  tx: Tx,
+  { now, after, copies }: { now: Date; after: Uuid | null; copies: number },
+): Promise<{ next: Uuid | null; left: number }> {
+  // index: chat_copies_pkey
+  const rows = await tx.execute<{ id: Uuid; accountId: Uuid }>(
+    sql`select id, account_id as "accountId" from chat_copies
+        where state = 'current' and (${after}::uuid is null or id > ${after}::uuid)
+        order by id limit ${copies}`,
+    'objects',
+  );
+  for (const { accountId } of rows) {
+    await holdIdentity(tx, accountId);
+    const current = await holdCopy(tx, accountId);
+    if (current !== null) {
+      await setAside(tx, current, now);
+    }
+  }
+  return { next: rows.length < copies ? null : (rows.at(-1)?.id ?? null), left: rows.length };
+}
+
 export type PieceIn = { number: number; revision: number; key: number };
 /** How a write counts: the front piece, the newest one and new ones are how a copy grows. */
 export type Written = { ok: true; added: number; replaced: number; bytes: number };
@@ -1141,7 +1166,7 @@ export type StoredCopyKey = {
   version: number;
   to: Uuid;
   sealed: Uint8Array;
-  /** Another one has its place, and until when it is given. Null for the key of now. */
+  /** Its passkey went, and until when it is given. Null while that one is on the list. */
   until: Date | null;
 };
 export type StoredCopy = CopyState & {
@@ -1160,8 +1185,9 @@ export type StoredCopy = CopyState & {
 
 /**
  * The keys whoever asks may have: `c` the copy, `k` the key, `p` the passkey it was sealed to. A device gets
- * the key of now. A passkey also gets those of before and of a copy that was set aside, each for its weeks. A
- * removed one never gets the key of now while the copy counts, though it may be sealed to it.
+ * the key of now. A passkey also gets those of before, as long as it is on the list and some weeks more, and
+ * those of a copy that was set aside. One that went gets none that came after that while the copy counts,
+ * though it may be sealed to it.
  */
 function isTheirs(reader: CopyReader, now: Date): SQL {
   if ('device' in reader) {
@@ -1170,9 +1196,16 @@ function isTheirs(reader: CopyReader, now: Date): SQL {
   const since = sql`${at(now)} - make_interval(days => ${COPY_ASIDE_DAYS})`;
   return sql`(p.credential = ${bytesParam(reader.credential)}
     and (c.state = 'current' or c.aside_at > ${since})
-    and (k.gone_at > ${since}
-      or (k.gone_at is null and (c.state = 'aside' or ${!reader.isRemoved}::boolean))))`;
+    and case when k.gone_at is null then c.state = 'aside' or ${!reader.isRemoved}::boolean
+             else p.gone_at is null
+               or (p.gone_at > ${since} and (k.gone_at <= p.gone_at or c.state = 'aside')) end)`;
 }
+
+/** Whether somebody still has the key of this front piece of before. A device has none but that of now. */
+const hasKey = (piece: SQL): SQL =>
+  // index: chat_copy_keys_pkey
+  sql`exists (select 1 from chat_copy_keys k
+              where k.copy_id = ${piece}.copy_id and k.version = ${piece}.key_version)`;
 
 type KeyRow = Omit<StoredCopyKey, 'until'> & { until: PgInstant | null };
 const keyOf = ({ version, to, sealed, until }: KeyRow): StoredCopyKey => ({
@@ -1246,7 +1279,8 @@ export async function readKeysOfCopy(
   const rows = await db.execute<KeyRow & { place: number }>(
     sql`select version, "to", sealed, until, place from (
         select k.version, k.to_id as "to", k.sealed,
-               k.gone_at + make_interval(days => ${COPY_ASIDE_DAYS}) as until,
+               case when k.gone_at is not null
+                 then p.gone_at + make_interval(days => ${COPY_ASIDE_DAYS}) end as until,
                dense_rank() over (order by k.version desc)::int as place
         from chat_copies c join chat_copy_keys k on k.copy_id = c.id
         left join chat_passkey_keys p
@@ -1357,7 +1391,8 @@ export async function readCopyFronts(
                     where copy_id = ${copyId}::uuid and number = 0 and key_version <= ${upTo}
                       and ((state = 'stored' and ${before}::int is null) or (state = 'former'
                         and (${before}::int is null or key_version < ${before}::int)
-                        and replaced_at > ${at(now)} - make_interval(days => ${COPY_ASIDE_DAYS})))) p
+                        and (replaced_at > ${at(now)} - make_interval(days => ${COPY_ASIDE_DAYS})
+                          or ${hasKey(sql`chat_copy_pieces`)})))) p
              ) q
         where place <= 1 or sum <= ${bytes}
         order by place, revision desc`,
@@ -1386,22 +1421,26 @@ export async function dropCopies(
           select id from chat_copies where state = 'aside' and aside_at <= ${over}
           order by aside_at limit ${limit} for update skip locked)`,
   );
-  // index: chat_copy_keys_gone
-  const keys = await rows(
-    sql`delete from chat_copy_keys where (copy_id, to_id, version) in (
-          select copy_id, to_id, version from chat_copy_keys where gone_at <= ${over}
-          order by gone_at limit ${limit} for update skip locked)`,
-  );
-  // index: chat_passkey_keys_gone
+  // The keys of before go with the passkey they were sealed to.
+  // index: chat_passkey_keys_gone, chat_copies_current, chat_copies_aside, chat_copy_keys_pkey
   const passkeys = await rows(
-    sql`delete from chat_passkey_keys where (account_id, identity, key_id) in (
+    sql`with over as (
           select account_id, identity, key_id from chat_passkey_keys where gone_at <= ${over}
-          order by gone_at limit ${limit} for update skip locked)`,
+          order by gone_at limit ${limit} for update skip locked
+        ), keys as (
+          delete from chat_copy_keys k using over o, chat_copies c
+          where c.account_id = o.account_id and c.identity = o.identity
+            and c.state in ('current', 'aside')
+            and k.copy_id = c.id and k.to_id = o.key_id and k.gone_at is not null
+        )
+        delete from chat_passkey_keys p using over o
+        where p.account_id = o.account_id and p.identity = o.identity and p.key_id = o.key_id`,
   );
   // index: chat_copy_pieces_replaced
   const fronts = await rows(
     sql`delete from chat_copy_pieces where id in (
-          select id from chat_copy_pieces where state = 'former' and replaced_at <= ${over}
+          select id from chat_copy_pieces f where state = 'former' and replaced_at <= ${over}
+            and not ${hasKey(sql`f`)}
           order by replaced_at limit ${limit} for update skip locked)`,
   );
   // index: chat_copy_pieces_age
@@ -1422,7 +1461,7 @@ export async function dropCopies(
     'objects',
   );
   return {
-    rows: copies + keys + passkeys + fronts + held + gone.length,
+    rows: copies + passkeys + fronts + held + gone.length,
     objectKeys: gone.flatMap(({ objectKey }) => (objectKey === null ? [] : [objectKey])),
   };
 }

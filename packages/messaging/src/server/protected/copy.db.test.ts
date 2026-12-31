@@ -18,6 +18,7 @@ import {
   COPY_VERSIONS_MAX,
   dropCopies,
   holdCopyPiece,
+  leaveCopiesBehind,
   readCopies,
   readCopyPieces,
   readHeldCopyPiece,
@@ -49,8 +50,11 @@ const db = protectedDatabase();
 const told = new WeakMap<Uint8Array, CheckedSealed>();
 /** Devices of before that have named no key for the copy. */
 const withoutKey = new Set<Uuid>();
+/** Passkeys added by a device that came after the one that signs. */
+const addedLater = new Set<Uuid>();
 const known = (list: CheckedList): CheckedList => ({
   ...list,
+  newest: { ...list.newest, addedLater: addedLater.has(list.newest.device) },
   devices: list.devices.map((one) => ({ ...one, hasCopyKey: !withoutKey.has(one.device) })),
 });
 const checks: ProtectedHost['checks'] = {
@@ -431,7 +435,8 @@ describe('the keys of a copy', () => {
     const now = { version: 2, sealed: bytes(66), until: null };
     const before = { version: 1, sealed: bytes(1, 1), until: IN_30_DAYS };
     const [mine] = await read(one, byPasskey());
-    expect(mine).toMatchObject({ keys: [now, before] });
+    // The one of before has no end while the passkey is on the list.
+    expect(mine).toMatchObject({ keys: [now, { ...before, until: null }] });
     expect(await read(one)).toMatchObject([{ keys: [{ version: 2, until: null }] }]);
     // Each key has the last front that was written with it.
     const dataOf = async (upTo: number, at = NOW) =>
@@ -463,12 +468,31 @@ describe('the keys of a copy', () => {
       (await readCopyPieces(db(), { ...page, upTo })).pieces.map(({ number }) => number);
     expect([await numbers(2), await numbers(3)]).toEqual([[1], [2, 1]]);
 
-    // After their time the keys of before go, with their fronts.
+    // After their time the keys of the one that went go, with the fronts nobody else has a key for.
     await drop(IN_30_DAYS);
     const seen = await read(one, byPasskey(2));
-    expect(seen).toMatchObject([{ keys: [{ version: 3, until: null }], asideUntil: null }]);
-    expect(await dataOf(3)).toEqual([[3, bytes(9)]]);
-    expect(await db().$count(sql`chat_copy_keys where copy_id = ${copyId}::uuid`)).toBe(2);
+    expect(seen).toMatchObject([
+      { keys: [{ version: 3 }, { version: 2, until: null }], asideUntil: null },
+    ]);
+    expect(await dataOf(3, IN_30_DAYS)).toEqual([
+      [3, bytes(9)],
+      [2, bytes(8)],
+    ]);
+    expect(await signingOf(one, 1, IN_30_DAYS)).toEqual([]);
+    expect(await db().$count(sql`chat_copy_keys where copy_id = ${copyId}::uuid`)).toBe(3);
+  });
+
+  it('of before stay as long as the passkey is on the list, each with its front', async () => {
+    const { one, key } = await withCopy();
+    await turn(one, turned(2, idOf(one), key));
+    await write(one, piece(0, 2, 2, 8));
+    const late = new Date(IN_30_DAYS.getTime() * 2);
+    await drop(late);
+    const [mine] = await read(one, byPasskey(), late);
+    const before = { version: 1, sealed: bytes(1, 1), until: null };
+    expect(mine?.keys).toMatchObject([{ version: 2 }, before]);
+    const fronts = await frontsOf(mine?.id ?? '', 2, late);
+    expect(fronts.map(({ data }) => data)).toEqual([bytes(8), bytes(7)]);
   });
 
   it('come a few at a time until all are given, and so do the fronts of before', async () => {
@@ -711,13 +735,18 @@ describe('the keys of a copy', () => {
     // It is on the list still, so the next key is sealed to it too.
     expect(await turn(one, turned(2, idOf(one), key))).toEqual({ ok: true });
     expect(await read(one, byRemoved())).toMatchObject([{ keys: [before] }]);
+    // Nor does it get that one when another one has its place.
+    const later = new Date(NOW.getTime() + 1_000);
+    expect(await turn(one, turned(3, idOf(one), key), later)).toEqual({ ok: true });
+    expect(await read(one, byRemoved())).toMatchObject([{ keys: [before] }]);
+    expect((await read(one, byRemoved()))[0]?.keys).toHaveLength(1);
     expect(await read(one, byRemoved(), IN_30_DAYS)).toEqual([]);
 
     // Once the copy is set aside it opens that too.
-    await write(one, piece(0, 2, 2, 2));
+    await write(one, piece(0, 2, 3, 2));
     await sign(one, { action: 'recovery_remove', device: key });
     expect(await read(one, byRemoved())).toMatchObject([
-      { asideUntil: IN_30_DAYS, keys: [{ version: 2, until: null }, before] },
+      { asideUntil: IN_30_DAYS, keys: [{ version: 3, until: null }, { version: 2 }, before] },
     ]);
   });
 
@@ -1337,6 +1366,13 @@ it('a passkey goes only with the touch of one on the list', async () => {
   expect(await sign(one, { ...off, touchedBy: null })).toEqual(no('passkey_touch_required'));
   expect(await read(one, byPasskey())).toHaveLength(1);
   expect(await sign(one, { ...off, touchedBy: second })).toMatchObject({ ok: true });
+  // Without it one goes that somebody added who came later.
+  const third = randomUUID();
+  await sign(one, { action: 'recovery_add', device: third, passkey: passkeyOf(3) });
+  const later = { action: 'recovery_remove', device: third, touchedBy: null } as const;
+  expect(await sign(one, later)).toEqual(no('passkey_touch_required'));
+  addedLater.add(third);
+  expect(await sign(one, later)).toMatchObject({ ok: true });
   // One that signs for itself was touched for it.
   const self = { action: 'recovery_remove', device: second, by: second } as const;
   expect(await sign(one, self)).toMatchObject({ ok: true });
@@ -1371,4 +1407,32 @@ it('after a restore of the database who went has no key of the copy any more', a
   expect(await replay(less)).toBe('applied');
   expect(await read(one)).toEqual([]);
   expect(await read(one, byPasskey())).toHaveLength(1);
+});
+
+it('after a restore of the database every copy is set aside, and the devices write another one', async () => {
+  const all = [await withCopy(), await withCopy(), await withCopy()];
+  const before: (Uuid | undefined)[] = [];
+  for (const { one } of all) {
+    before.push((await read(one))[0]?.id);
+  }
+  let after: Uuid | null = null;
+  let left = 0;
+  do {
+    const page: Awaited<ReturnType<typeof leaveCopiesBehind>> = await db().transaction((tx) =>
+      leaveCopiesBehind(tx, { now: NOW, after, copies: 2 }),
+    );
+    left += page.left;
+    after = page.next;
+  } while (after !== null);
+  expect(left).toBeGreaterThanOrEqual(all.length);
+  for (const [n, { one, key }] of all.entries()) {
+    expect(await read(one)).toEqual([]);
+    // A passkey alone finds the one of the backup, which says that it is not the one that counts.
+    const old = { id: before[n], asideUntil: IN_30_DAYS };
+    expect(await read(one, byPasskey())).toMatchObject([old]);
+    expect(await write(one, piece(0, 2, 1, 8))).toMatchObject({ code: 'copy_moved', state: null });
+    expect(await turn(one, newCopy(idOf(one), key))).toEqual({ ok: true });
+    expect(await write(one, piece(1, 1, 1, 5), piece(0, 1, 1, 9))).toMatchObject({ ok: true });
+    expect(await read(one, byPasskey())).toMatchObject([{ asideUntil: null }, old]);
+  }
 });
