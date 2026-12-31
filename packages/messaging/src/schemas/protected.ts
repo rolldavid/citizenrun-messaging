@@ -231,6 +231,7 @@ export const ProtectedClaimBodySchema = named(
   z.strictObject({
     chat: id.nullable(),
     devices: z.array(DeviceRefSchema).min(1).max(PROTECTED_LIMITS.packagesPerCall),
+    request: id.optional(),
   }),
 );
 export const ProtectedClaimedSchema = named(

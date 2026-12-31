@@ -1506,7 +1506,16 @@ export type ProtectedRoutes = {
     answer: { lists: readonly DeviceListAnswer[] };
   };
   'POST /chat-packages': {
-    body: { chat: Uuid | null; devices: readonly DeviceRef[] };
+    body: {
+      chat: Uuid | null;
+      devices: readonly DeviceRef[];
+      /**
+       * A random id. The same device that asks again with it, for the same chat and the same devices, gets
+       * the same packages for fifteen minutes: nothing is taken or counted twice. A server from before
+       * this field refuses it.
+       */
+      request?: Uuid | undefined;
+    };
     answer: { packages: readonly (DeviceRef & { package: Base64Url })[] };
   };
   /** Pieces of a large tree ahead of the change that names them, about 1 MB a request. */
