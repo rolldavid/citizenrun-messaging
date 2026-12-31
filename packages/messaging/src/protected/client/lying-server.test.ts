@@ -1305,3 +1305,44 @@ describe('a text the server has, and says it did not take', () => {
     expect(await ann.reads(chat)).toEqual([]);
   });
 });
+
+describe('a yes that the server denies after it has lost the chat', () => {
+  it('costs a text that says so all the time, and goes when the person sends it again', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await ben.engine.sync();
+    await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
+    await ben.write(chat, 'two');
+    await world.pass(60);
+    for (const [id, { kind }] of [...world.office.chats]) {
+      if (kind === 'dm') world.office.chats.delete(id);
+    }
+    world.office.fault = (route, device) =>
+      device === ann.id && (route === 'POST /protected-chats' || route.endsWith('/texts'))
+        ? new ServerRefusal(409, 'request_not_accepted', null)
+        : null;
+    const message = await ann.write(chat, 'three');
+    const stands = async (): Promise<unknown> => {
+      const there = ann.shown(await ann.engine.begin(ben.account));
+      const thread = await chatsOf(ann.engine).thread({ chat: there, before: null, limit: 50 });
+      return thread?.lines.find((line) => line.type === 'text' && line.message === message);
+    };
+    for (let hour = 0; hour < 30; hour += 1) {
+      await world.pass(3_600);
+      await ann.engine.look();
+      expect(await stands()).toMatchObject({ isOwn: true, state: 'refused' });
+    }
+    world.office.fault = () => null;
+    // It does not go by itself, and does not stop saying so.
+    await world.pass(3_600);
+    expect(await stands()).toMatchObject({ state: 'refused' });
+    await chatsOf(ann.engine).sendAgain({ message });
+    for (let i = 0; i < 3; i += 1) {
+      await world.pass(600);
+      await ann.engine.look();
+      await ben.engine.look();
+    }
+    expect(await ben.reads(await ben.engine.begin(ann.account))).toContain('other: three');
+  });
+});
