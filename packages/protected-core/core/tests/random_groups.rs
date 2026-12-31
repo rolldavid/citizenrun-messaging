@@ -114,7 +114,8 @@ struct Book {
     epoch: Option<usize>,
     period: u32,
     place: u64,
-    heard: BTreeMap<DeviceRef, (u32, u32)>,
+    /// Its last number and its texts up to there, and whether it has come in since.
+    heard: BTreeMap<DeviceRef, (u32, u32, bool)>,
     read: BTreeSet<usize>,
     running: u32,
     total: u32,
@@ -724,6 +725,9 @@ impl World {
             pending: None,
             ..before.clone()
         };
+        for heard in device.book.heard.values_mut() {
+            heard.2 = true;
+        }
         device.before_start = Some(before);
         self.note(format!("{at} begins period {period} as epoch {to}"));
         self.still_leave(at, &people_before);
@@ -1258,7 +1262,7 @@ impl World {
             Some("of another epoch")
         } else if book.read.contains(&slot) {
             Some("read before")
-        } else if heard.is_some_and(|(last, _)| running <= last) {
+        } else if heard.is_some_and(|(last, _, is_anew)| running <= last && !is_anew) {
             Some("after a later one of its author")
         } else if book.leaving.contains(&author.account) {
             Some(HAS_LEFT)
@@ -1266,7 +1270,9 @@ impl World {
             None
         };
         let missing = match heard {
-            Some((_, total)) if !is_own => before.saturating_sub(total),
+            // It has forgotten the chat, and counts from the beginning.
+            Some((last, _, true)) if !is_own && running <= last => before,
+            Some((_, total, _)) if !is_own => before.saturating_sub(total),
             _ => 0,
         };
         let is_ghost = self.devices[at].is_ghost;
@@ -1299,7 +1305,7 @@ impl World {
                 if is_own {
                     book.sent.retain(|one| *one != slot);
                 } else {
-                    book.heard.insert(author, (running, before + 1));
+                    book.heard.insert(author, (running, before + 1, false));
                     book.read.insert(slot);
                 }
                 if leaves {
@@ -1317,7 +1323,7 @@ impl World {
                 }
                 // It came, so nothing is missing after it.
                 let book = &mut self.devices[at].book;
-                book.heard.insert(author, (running, before + 1));
+                book.heard.insert(author, (running, before + 1, false));
                 self.count(HAS_LEFT);
             }
             (Some(Item::Unreadable { .. }), Some(why)) => self.count(why),
@@ -1350,6 +1356,13 @@ impl World {
         let is_own = book.pending == Some(slot);
         // Who may go is judged by who said so, and this device may not have been given that.
         let has_heard = made.leaving.is_subset(&book.leaving);
+        let come = made.invitation.iter().flat_map(|one| &one.devices);
+        let come: Vec<DeviceRef> = come
+            .map(|one| DeviceRef {
+                account: one.account,
+                device: one.device,
+            })
+            .collect();
         let why_not = if lie != Lie::None {
             Some("a change that was altered")
         } else if !is_in {
@@ -1374,6 +1387,9 @@ impl World {
                 };
                 device.outgoing = None;
                 self.count("devices taken out");
+                if self.random.is(40) {
+                    self.forget(at);
+                }
             }
             (
                 Some(Item::Change {
@@ -1383,6 +1399,11 @@ impl World {
             ) if !takes_out && by == author && own == is_own => {
                 let device = &mut self.devices[at];
                 device.book.epoch = Some(to);
+                for one in &come {
+                    if let Some(heard) = device.book.heard.get_mut(one) {
+                        heard.2 = true;
+                    }
+                }
                 if device.book.pending.take().is_some() && !is_own {
                     // Another one was faster. What was made here is not sent any more.
                     device.outgoing = None;
@@ -1462,6 +1483,9 @@ impl World {
                         pending: None,
                         ..device.book.clone()
                     };
+                    for heard in self.devices[at].book.heard.values_mut() {
+                        heard.2 = true;
+                    }
                     self.note(format!("  and {at} is in epoch {to}"));
                     let is_new = people_before.is_empty();
                     let has_said_so = self.devices[at].book.takes.take() == Some(people);
@@ -1589,6 +1613,8 @@ impl World {
                     let copies = self
                         .of(who)
                         .iter()
+                        // Before its own start is answered it reads nothing more.
+                        .filter(|at| self.devices[**at].before_start.is_none())
                         .map(|at| self.devices[*at].copy(self.now))
                         .collect::<Vec<_>>();
                     self.unlink(who);
@@ -1612,7 +1638,9 @@ impl World {
                 }
             }
             95 => self.write(at, true),
-            96..=97 => self.ask_again(at),
+            96 => self.ask_again(at),
+            97 if self.random.is(50) => self.forget(at),
+            97 => self.ask_again(at),
             98 => {
                 self.says_yes(at);
                 if self.is_ready(at) || self.devices[at].book.stand == Stand::Broken {
@@ -1721,6 +1749,20 @@ impl World {
             _ => {}
         }
         self.change(at, input);
+    }
+    /// The person deletes the chat on this device, which counts from the beginning when it is in again.
+    fn forget(&mut self, at: usize) {
+        let device = &mut self.devices[at];
+        if device.book.stand == Stand::Outside || device.is_ghost || device.outgoing.is_some() {
+            return;
+        }
+        device.core.chat_forget(&CHAT.0).unwrap();
+        device.keep();
+        device.book = Book {
+            queue: std::mem::take(&mut device.book.queue),
+            ..Book::default()
+        };
+        self.count("chats forgotten");
     }
     /// A device that cannot follow is taken out and in again by somebody else.
     fn ask_again(&mut self, by: usize) {

@@ -1032,6 +1032,39 @@ describe('the core of tests', () => {
     await ben.read(group);
   });
 
+  it('reads whoever has forgotten the group and was taken in again', async () => {
+    const { server, ann, ben, cat, group } = await three();
+    await ann.taken(group);
+    await ann.learn(CAT);
+    await ben.learn(CAT);
+    await cat.learn(BEN);
+    for (const words of ['one', 'two', 'three']) await cat.send(group, say(words));
+    for (const one of [ann, ben]) await one.read(group);
+    cat.keep((await cat.core.chats.forget(group)).writes);
+    const [mine] = (await cat.core.packages.make(1, false, NOW)).packages;
+    const { prepared } = await ann.core.chats.change({
+      chat: group,
+      add: [{ ...cat.core.device, package: mine?.package ?? new Uint8Array() }],
+      remove: [cat.core.device].map(({ account, device: id }) => ({ account, device: id })),
+      roster: [],
+      now: NOW,
+    });
+    const { place } = server.add(group, 'change', prepared.change);
+    for (const one of [ann, ben]) await one.read(group);
+    const expected = { chat: group, kind: 'group' as const, period: 1, people: null };
+    const back = { ...cutFor(prepared.invitation, cat), place, expected, now: NOW };
+    cat.keep((await cat.core.chats.join(back)).writes);
+    cat.keep((await cat.core.chats.acceptRequest(group, NOW)).writes);
+    for (const words of ['four', 'five']) await cat.send(group, say(words));
+    const items = await ben.read(group);
+    expect(bodies(items)).toEqual(['four', 'five']);
+    for (const item of items) expect(item).toMatchObject({ missingBefore: 0 });
+    // To whom those two were not given they are missing, as before.
+    await cat.send(group, say('six'));
+    ann.keep((await ann.core.chats.skip(group, place + 2, false, NOW)).writes);
+    expect((await ann.read(group)).at(-1)).toMatchObject({ missingBefore: 2 });
+  });
+
   it('leaves whoever only wants to leave and is in the room out of what is due', async () => {
     const { ann, ben, group } = await three();
     await ann.taken(group);

@@ -2118,6 +2118,125 @@ fn a_late_answer_changes_nothing() {
     assert_eq!((brief.state, brief.period), (ChatState::Active, 2));
 }
 
+/// Whoever forgets a chat counts from the beginning when they are in again. The others know it from the keys.
+#[test]
+fn whoever_has_forgotten_a_group_and_comes_again_is_read() {
+    for (forgets, is_new_period) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut world = World::group(&GROUP);
+        for words in ["one", "two", "three"] {
+            world.write(DAN, words).unwrap();
+        }
+        for who in ALL {
+            world.read(who);
+        }
+        let of_dan = |role| {
+            vec![RoleChange {
+                account: id(DAN),
+                role,
+            }]
+        };
+        let out = ChangeInput {
+            remove: vec![world.device(DAN)],
+            roster: of_dan(None),
+            ..nothing()
+        };
+        world.change(ANN, out).unwrap();
+        for who in ALL {
+            world.read(who);
+        }
+        if forgets {
+            world.phones[DAN].chat_forget(&CHAT.0).unwrap();
+        }
+        let again = ChangeInput {
+            add: vec![world.package(DAN)],
+            roster: of_dan(Some(Role::Member)),
+            ..nothing()
+        };
+        let made = world.change(ANN, again).unwrap();
+        for who in [ANN, BEN, CAT] {
+            world.read(who);
+        }
+        world.join(DAN, &made.invitation.unwrap(), 6).unwrap();
+        let mut period = 1;
+        if is_new_period {
+            if forgets {
+                world.phones[DAN].chat_forget(&CHAT.0).unwrap();
+            }
+            let next = world.begin(ANN, &GROUP, 2, 6);
+            world.queue.push(None);
+            for who in [BEN, CAT, DAN] {
+                world.join_period(who, &next, 7, 2).unwrap();
+            }
+            period = 2;
+        }
+        for words in ["four", "five", "six", "seven"] {
+            world.write(DAN, words).unwrap();
+            for who in [ANN, BEN, CAT] {
+                let item = world.next_of(who, period).unwrap();
+                assert_eq!(body(&item), words);
+                assert!(matches!(
+                    item,
+                    Item::Text {
+                        missing_before: 0,
+                        ..
+                    }
+                ));
+            }
+        }
+        // One that is not given to somebody is missing to them as before.
+        world.write(DAN, "eight").unwrap();
+        world.phones[BEN]
+            .chat_skip(&CHAT.0, world.queue.len() as u64, false, now())
+            .unwrap();
+        world.write(DAN, "nine").unwrap();
+        let item = world.next_of(BEN, period).unwrap();
+        assert!(matches!(
+            item,
+            Item::Text {
+                missing_before: 1,
+                ..
+            }
+        ));
+    }
+}
+
+/// The first of his texts since he came back is lost on the way: the count says so all the same.
+#[test]
+fn what_is_lost_since_somebody_came_again_is_missing() {
+    let mut world = World::group(&GROUP);
+    for words in ["one", "two", "three"] {
+        world.write(DAN, words).unwrap();
+    }
+    for who in ALL {
+        world.read(who);
+    }
+    world.phones[DAN].chat_forget(&CHAT.0).unwrap();
+    let again = ChangeInput {
+        add: vec![world.package(DAN)],
+        remove: vec![world.device(DAN)],
+        ..nothing()
+    };
+    let made = world.change(ANN, again).unwrap();
+    for who in [ANN, BEN, CAT] {
+        world.read(who);
+    }
+    world.join(DAN, &made.invitation.unwrap(), 5).unwrap();
+    world.write(DAN, "lost").unwrap();
+    world.write(DAN, "here").unwrap();
+    world.phones[ANN]
+        .chat_skip(&CHAT.0, 6, false, now())
+        .unwrap();
+    let item = world.next(ANN).unwrap();
+    assert_eq!(body(&item), "here");
+    assert!(matches!(
+        item,
+        Item::Text {
+            missing_before: 1,
+            ..
+        }
+    ));
+}
+
 /// She has begun a period herself and is shown somebody else's meanwhile.
 #[test]
 fn a_yes_counts_also_while_an_own_start_waits() {

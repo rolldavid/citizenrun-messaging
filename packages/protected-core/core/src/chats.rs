@@ -66,6 +66,9 @@ struct Heard {
     running: u32,
     /// Its texts up to there, by its own count.
     total: u32,
+    /// It was brought in again since. If it has forgotten the chat meanwhile, it counts from the beginning.
+    #[serde(default)]
+    is_anew: bool,
 }
 
 /// An own text until its place is read: nobody can decrypt what they encrypted.
@@ -1546,7 +1549,15 @@ impl Core {
             sent: old.sent,
             running: old.running,
             total: old.total,
-            heard: old.heard,
+            // In a new period all are brought in again.
+            heard: old
+                .heard
+                .into_iter()
+                .map(|heard| Heard {
+                    is_anew: true,
+                    ..heard
+                })
+                .collect(),
             last_text: old.last_text,
             outbox: old.outbox,
             absent: old.absent,
@@ -2426,13 +2437,23 @@ impl Core {
         let from = DeviceRef::from(from);
         let (running, total) = (text.running, text.before + 1);
         let missing = match chat.meta.heard.iter_mut().find(|h| h.from == from) {
-            Some(heard) if running <= heard.running => return Err(Error::Repeated),
+            Some(heard) if running <= heard.running && !heard.is_anew => {
+                return Err(Error::Repeated)
+            }
             Some(heard) => {
-                let missing = text.before.saturating_sub(heard.total);
+                // Nothing can be a repeated one here: what was sealed before it came in opens with no key
+                // of the group as it is now.
+                let known = if running > heard.running {
+                    heard.total
+                } else {
+                    0
+                };
+                let missing = text.before.saturating_sub(known);
                 *heard = Heard {
                     from,
                     running,
                     total,
+                    is_anew: false,
                 };
                 missing
             }
@@ -2442,6 +2463,7 @@ impl Core {
                     from,
                     running,
                     total,
+                    is_anew: false,
                 });
                 0
             }
@@ -2671,6 +2693,9 @@ impl Core {
         chat.meta.stopped.retain(|one| stays(&one.account));
         let come: BTreeSet<DeviceRef> = names(&added).into_iter().collect();
         chat.meta.absent.retain(|one| !come.contains(one));
+        for heard in &mut chat.meta.heard {
+            heard.is_anew |= come.contains(&heard.from);
+        }
         chat.set(binding, roster);
         Ok(item)
     }

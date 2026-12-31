@@ -303,6 +303,8 @@ type StoredChat = {
   /** Numbers of texts the server said no to. Every text names them until one of those was read back. */
   void: number[];
   heard: Record<string, number>;
+  /** Devices that were brought in again since. Whichever forgot the chat counts from the beginning. */
+  anew: string[];
   /** The last text that was read, own ones included. */
   lastText: OpenedText['authorRead'];
   pending: { change: Change; id: Uuid } | null;
@@ -1031,6 +1033,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       binding: { ...chat.binding, roster: plain(people) },
       members,
       epoch: chat.epoch + 1,
+      anew: [...chat.anew, ...change.added.map(keyOf)],
     };
   };
 
@@ -1302,10 +1305,13 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       return refuse('not_a_member');
     }
     // Of somebody never heard before, nothing is known to be missing.
-    const heard = chat.heard[keyOf(text.from)] ?? text.running - 1;
-    if (!isMine(text.from) && text.running <= heard) {
+    const known = chat.heard[keyOf(text.from)] ?? text.running - 1;
+    const isAnew = text.running <= known && chat.anew.includes(keyOf(text.from));
+    if (!isMine(text.from) && text.running <= known && !isAnew) {
       return refuse('repeated');
     }
+    const heard = isAnew ? 0 : known;
+    chat.anew = chat.anew.filter((one) => one !== keyOf(text.from));
     // It has arrived, and does not count.
     if (text.from.device !== me().device && chat.leaving.includes(text.from.account)) {
       chat.heard[keyOf(text.from)] = Math.max(heard, text.running);
@@ -2020,6 +2026,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             markKeys: old?.markKeys ?? {},
             void: old?.void ?? [],
             heard: old?.heard ?? {},
+            anew: Object.keys(old?.heard ?? {}),
             lastText: old?.lastText ?? null,
             pending: null,
             attempt: id(),
@@ -2694,6 +2701,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       markKeys: old?.markKeys ?? {},
       void: old?.void ?? [],
       heard: old?.heard ?? {},
+      anew: Object.keys(old?.heard ?? {}),
       lastText: old?.lastText ?? null,
       pending: null,
       attempt: null,
