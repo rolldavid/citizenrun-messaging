@@ -731,7 +731,11 @@ export type OfferedPeriod = {
   /**
    * Of whom the group went by a longer list (`from`) than this period does (`to`), which nobody can show here.
    * `devices` were not in the group and come in with the period: the person may have taken them off. Of an own
-   * start they are those that would come in. Empty in every ordinary case.
+   * start they are those that would come in. The list is empty in every ordinary case.
+   *
+   * An entry may name no device, also when nothing else differs: nobody comes back then, and the longer list
+   * may have held a newer device of theirs that is missing now. It is asked about like every other one.
+   * Without a yes the period is refused and the chat does not go on.
    */
   fallsBack: readonly {
     account: Uuid;

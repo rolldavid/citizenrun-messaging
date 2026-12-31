@@ -251,7 +251,7 @@ pub struct FallsBack {
     pub from: u32,
     pub to: u32,
     /// Their devices that come in with it and were not in the group here. The longer list may have taken
-    /// them off.
+    /// them off. There may be none: the person is asked all the same.
     pub devices: Vec<DeviceRef>,
 }
 /// A device whose package brought nobody in, and why.

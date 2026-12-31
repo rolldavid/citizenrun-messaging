@@ -2558,7 +2558,9 @@ fn a_yes_brings_back_no_device_that_was_not_named() {
     case.dan_hears_of_her();
     let without = case.begins(BEN, &AS_BEFORE, 2, false);
     let offered = case.dan_is_asked(&without, 2);
+    // Nobody comes back, nobody goes and nothing else differs. He is asked all the same.
     assert!(offered.falls_back[0].devices.is_empty());
+    assert!(!offered.is_behind && offered.changes.is_empty());
     case.dan_says_yes(&offered);
     let with = case.begins(BEN, &AS_BEFORE, 3, true);
     let other = case.dan_is_asked(&with, 3);
