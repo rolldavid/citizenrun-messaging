@@ -102,7 +102,8 @@ type SealedKey = {
   by: Uuid;
   list: { number: number; hash: string };
   keyHash: string;
-  key: Pick<Key, 'copy' | 'at' | 'front' | 'seeds'>;
+  /** `beside`: what is in doubt goes along, the last heard at the end. */
+  key: Pick<Key, 'copy' | 'at' | 'front' | 'seeds' | 'beside'>;
 };
 type Piece = {
   is: 'piece';
@@ -203,6 +204,10 @@ function joined(
     denied: [...new Set([...known.denied, ...contradicts(key, known)])].filter(isOpen),
     answered,
   };
+  // First what goes along, and then what its maker believes, which is the last to be pushed out.
+  const isDoubted = ({ version, seed }: Seed): boolean =>
+    !known.sure.includes(version) && seedOf(known, version) !== seed;
+  all.beside = besideWith(known.beside, key.beside.filter(isDoubted));
   for (const one of key.seeds) {
     const there = seedOf(known, one.version);
     if (there === undefined) all.seeds.push({ ...one });
@@ -225,10 +230,25 @@ function putFirst(key: Key, one: Seed): void {
   key.beside = besideWith(beside, [{ ...place }]);
   place.seed = one.seed;
 }
-const besideWith = (known: readonly Seed[], more: readonly Seed[]): Seed[] => [
-  ...known,
-  ...more.filter((one) => !known.some((other) => isSame(one, other))),
-];
+/** The last ones heard of each version stay, one for each other device, and one said again was heard again. */
+function besideWith(known: readonly Seed[], more: readonly Seed[]): Seed[] {
+  let all = [...known];
+  for (const one of more) {
+    all = all.filter((other) => !isSame(one, other));
+    const ofIt = all.filter(({ version }) => version === one.version);
+    if (ofIt.length >= BESIDE) all = all.filter((other) => other !== ofIt[0]);
+    all.push({ ...one });
+  }
+  return all;
+}
+const BESIDE = PROTECTED_LIMITS.devicesPerAccount - 1;
+/** All seeds in one sealed key: with all its versions there is room for 64 more. */
+const SEEDS = PROTECTED_LIMITS.copyVersions + 64;
+/** Whatever is in doubt goes along, and the last heard when there is no room for all. */
+function inDoubt({ beside, sure, seeds }: Key): Seed[] {
+  const all = beside.filter(({ version }) => !sure.includes(version));
+  return all.slice(Math.max(0, all.length - (SEEDS - seeds.length)));
+}
 /**
  * This seed opened a piece. `came`: when whoever wrote that came onto the list. It counts once, and then again
  * only for somebody who came earlier. Whether it took the place of another one, so that the key has to be
@@ -244,14 +264,16 @@ function proved(key: Key, one: Seed, came: number): boolean {
 }
 /**
  * Of all keys that a passkey opened, which may contradict each other. `named`: the hash of each version by a
- * key of that very version. About one that nobody names, whoever came first on the list is believed.
+ * key of that very version. About one that nobody names, whoever came first on the list is believed, and
+ * what the others say, or goes along with their keys, is tried on its pieces.
  */
 function ofAll(
   entries: readonly Entry[],
   opened: readonly { key: Key; by: Uuid }[],
   named: ReadonlyMap<number, string>,
 ): { key: Key; isDue: boolean } | null {
-  const newest = opened.toSorted((a, b) => versionOf(a.key) - versionOf(b.key)).at(-1)?.key;
+  const inTurn = opened.toSorted((a, b) => versionOf(a.key) - versionOf(b.key));
+  const newest = inTurn.at(-1)?.key;
   if (newest === undefined) return null;
   const ranked = opened.toSorted(
     (a, b) => cameAt(entries, a.by) - cameAt(entries, b.by) || versionOf(b.key) - versionOf(a.key),
@@ -276,10 +298,14 @@ function ofAll(
       }
     } else if (there === undefined) {
       all.seeds.push({ ...one });
-    } else if (there !== seed) {
-      all.beside = besideWith(all.beside, [one]);
     }
   }
+  const isOther = ({ version, seed }: Seed): boolean => {
+    const there = seedOf(all, version);
+    return !all.sure.includes(version) && there !== undefined && there !== seed;
+  };
+  const heard = inTurn.flatMap(({ key }) => [...key.beside, ...key.seeds]);
+  all.beside = besideWith([], heard.filter(isOther));
   all.seeds = inOrder(all.seeds);
   const isDue = newest.seeds.some(({ version, seed }) => seedOf(all, version) !== seed);
   return { key: all, isDue };
@@ -423,7 +449,7 @@ function readKey(entries: readonly Entry[], to: Uuid, account: Uuid, bytes: Uint
 function keyIn({ key, keyHash, by }: SealedKey): Key {
   const newest = key.seeds.at(-1);
   if (newest === undefined || fakeHash(newest.seed) !== keyHash) return refuse('archive_damaged');
-  return { ...key, by, sure: [newest.version], told: {}, denied: [], answered: [], beside: [] };
+  return { ...key, by, sure: [newest.version], told: {}, denied: [], answered: [] };
 }
 /** Null: a device of the list, or the server, gave something that holds nothing. */
 function readable<T>(read: () => T): T | null {
@@ -594,6 +620,7 @@ export function fakeRecovery(host: RecoveryHost) {
     // With new keys of its own this device signs with those.
     const by = last.action === 'replace' && last.by === own().device ? last.device : own().device;
     const { copy, at, front, seeds } = key;
+    const beside = inDoubt(key);
     const keyHash = fakeHash(seeds.at(-1)?.seed ?? refuse('internal'));
     return to.map((one) => ({
       to: one,
@@ -605,7 +632,7 @@ export function fakeRecovery(host: RecoveryHost) {
         by,
         list: { number: last.number, hash: entryHash(last) },
         keyHash,
-        key: { copy, at, front, seeds },
+        key: { copy, at, front, seeds, beside },
       } satisfies SealedKey),
     }));
   };

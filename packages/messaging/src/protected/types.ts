@@ -146,7 +146,7 @@ export const PROTECTED_FORMATS = {
   rosterChange: { number: 19, version: 1 },
   logState: { number: 20, version: 1 },
   listHead: { number: 21, version: 1 },
-  copyKey: { number: 22, version: 1 },
+  copyKey: { number: 22, version: 2 },
 } as const;
 
 // ---------------------------------------------------------------------------------------------------
