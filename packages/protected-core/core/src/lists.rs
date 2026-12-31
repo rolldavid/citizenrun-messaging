@@ -328,6 +328,10 @@ pub struct Listed {
     pub contract: u16,
     /// Whether an entry of the list names its key for the copy.
     pub has_copy: bool,
+    /// The number of the entry with which it came. New keys do not make it a later one.
+    pub came: u32,
+    /// The same of whoever signed for it.
+    pub by_came: u32,
 }
 
 /// What the next entry of a list is checked against, and all of it: who is on the list, where it stands,
@@ -348,7 +352,7 @@ pub struct Head {
 }
 
 /// Goes up with every change of what `Head` holds or of the rules for an entry.
-const HEAD_VERSION: u16 = 3;
+const HEAD_VERSION: u16 = 4;
 
 impl Head {
     pub fn number(&self) -> u32 {
@@ -402,7 +406,7 @@ impl Head {
             hash,
             time: entry.time,
             is_ranked: false,
-            devices: vec![listed(&entry, entry.time)],
+            devices: vec![listed(&entry, entry.time, (1, 1))],
             came: vec![(entry.device, crypto.hash(&entry.key)?)],
         };
         Ok((head, entry))
@@ -431,8 +435,8 @@ impl Head {
         if !shape {
             return Err(Error::ListInvalid);
         }
-        // A recovery key brings a device back and takes itself out. In a full list the one that comes
-        // back takes the place of another. It does nothing else.
+        // A recovery key brings a device back, also in the place of another, and takes itself out. It
+        // does nothing else.
         let recovery = by.class == Class::Recovery;
         // The last places are for taking somebody out and for coming back.
         if self.number as usize >= LIST_ENTRIES - LIST_RESERVE && entry.action.brings() && !recovery
@@ -469,6 +473,11 @@ impl Head {
             }
             _ => return Err(Error::ListInvalid),
         }
+        // One that nothing can be sealed for would stand in the way of whoever turns the key of the copy.
+        let mut named = entry.copy.iter().chain(&entry.signer_copy);
+        if !named.all(|key| crypto.can_seal_for(key)) {
+            return Err(Error::ListInvalid);
+        }
         let time = self.time.max(entry.time);
         let mut devices = self.devices.clone();
         moved(&mut devices, &entry, time);
@@ -493,13 +502,10 @@ impl Head {
         let known = self.device(&entry.device);
         let is_new = !self.came.iter().any(|(id, _)| *id == entry.device);
         let is_device = entry.class != Class::Recovery;
-        // One device for another, and only where there is no room.
+        // One device for another.
         let is_in_its_place = || {
             let goes = entry.gone.and_then(|gone| self.device(&gone));
-            is_new
-                && is_device
-                && self.is_full()
-                && goes.is_some_and(|d| d.class != Class::Recovery)
+            is_new && is_device && goes.is_some_and(|d| d.class != Class::Recovery)
         };
         // There is one way to write each entry: a key the list has is not named again.
         let names_own = entry.expects.is_some() && self.wants_copy_of(by, entry.action);
@@ -520,7 +526,12 @@ impl Head {
             Action::First => false,
             Action::Add => is_new && is_device,
             Action::Replace => is_new && !recovery && entry.class == by.class,
-            Action::Swap => !recovery && entry.gone != Some(by.device) && is_in_its_place(),
+            // Only where there is no room.
+            Action::Swap => {
+                !recovery && self.is_full() && entry.gone != Some(by.device) && is_in_its_place()
+            }
+            // Also where there is room: a thief on the list came before whoever comes back, and would take
+            // it off again.
             Action::RecoveryReplace => recovery && is_in_its_place(),
             Action::Remove => {
                 !recovery && known.is_some_and(|d| d.class != Class::Recovery && d.key == entry.key)
@@ -534,8 +545,9 @@ impl Head {
     }
 
     /// Whether a device may do this without the touch of a passkey. It may take off itself and whoever came
-    /// after it. For all else it has been on the list for some time: the order is in the entries and cannot
-    /// be forged, a clock can.
+    /// after it, and the passkeys that such a device added. The first device adds one. For all else but a
+    /// passkey it has been on the list for some time: the order is in the entries and cannot be forged, a
+    /// clock can.
     fn is_free(&self, by: &Listed, entry: &Entry) -> bool {
         let time = self.time.max(entry.time);
         let place = |id: &Id| self.devices.iter().position(|d| d.device == *id);
@@ -543,17 +555,24 @@ impl Head {
         let is_old = time.saturating_sub(by.since) >= NEW_DEVICE_NOTICE;
         // Somebody who is not there is refused for that.
         let is_not_after = |id: &Id| place(id).is_none_or(|place| Some(place) >= own);
-        is_old
-            || match entry.action {
-                Action::Remove => is_not_after(&entry.device),
-                Action::Swap => entry.gone.is_some_and(|gone| is_not_after(&gone)),
-                Action::RecoveryAdd => self
-                    .chatting()
-                    .next()
-                    .is_some_and(|d| d.device == by.device),
-                Action::RecoveryRemove => false,
-                _ => true,
-            }
+        match entry.action {
+            Action::Remove => is_old || is_not_after(&entry.device),
+            Action::Swap => is_old || entry.gone.is_some_and(|gone| is_not_after(&gone)),
+            Action::RecoveryAdd => is_old || by.came == 1,
+            Action::RecoveryRemove => self.is_added_later(entry),
+            _ => true,
+        }
+    }
+    /// Whether an entry takes a passkey off that a device added which came after the one that signs. That
+    /// device may have gone since.
+    pub fn is_added_later(&self, entry: &Entry) -> bool {
+        let of = |id: &Id| self.device(id);
+        entry.action == Action::RecoveryRemove
+            && of(&entry.by)
+                .zip(of(&entry.device))
+                .is_some_and(|(by, passkey)| {
+                    by.class != Class::Recovery && passkey.by_came > by.came
+                })
     }
     /// The same before anything is signed.
     pub fn needs_touch(&self, by: &Listed, entry: &Entry) -> bool {
@@ -579,6 +598,8 @@ impl Head {
                 .raw(&d.by)
                 .u16(d.contract)
                 .u8(d.has_copy.into())
+                .u32(d.came)
+                .u32(d.by_came)
         });
         let came = self
             .came
@@ -633,6 +654,8 @@ impl Head {
                     by: r.id()?,
                     contract: r.u16()?,
                     has_copy: flag(r)?,
+                    came: r.u32()?,
+                    by_came: r.u32()?,
                 })
             })?,
             came: r.list(LIST_ENTRIES, |r| Ok((r.id()?, r.array()?)))?,
@@ -778,6 +801,20 @@ impl List {
         last.map_or(0, |(entry, _)| entry.number)
     }
 
+    /// The number of the entry with which a device came. New keys do not make it a later one.
+    pub fn came_at(&self, device: &Id) -> Option<u32> {
+        let (mut id, mut at) = (*device, None);
+        for (entry, _) in self.entries.iter().rev() {
+            if entry.action.brings() && entry.device == id {
+                at = Some(entry.number);
+                if entry.action == Action::Replace {
+                    id = entry.by;
+                }
+            }
+        }
+        at
+    }
+
     /// The devices as they were at a number.
     pub fn at(&self, number: u32) -> Option<Vec<Listed>> {
         if number == 0 || number > self.number() {
@@ -801,7 +838,7 @@ fn moved(devices: &mut Vec<Listed>, entry: &Entry, time: u64) {
         Action::Replace => {
             let mut own = devices.iter_mut().filter(|d| d.device == entry.by);
             if let Some(own) = own.next() {
-                *own = listed(entry, own.since);
+                *own = listed(entry, own.since, (own.came, own.by_came));
             }
             return;
         }
@@ -813,11 +850,13 @@ fn moved(devices: &mut Vec<Listed>, entry: &Entry, time: u64) {
         signer.into_iter().for_each(|d| d.has_copy = true);
     }
     if entry.action.brings() {
-        devices.push(listed(entry, time));
+        let by = devices.iter().find(|d| d.device == entry.by);
+        let by_came = by.map_or(entry.number, |by| by.came);
+        devices.push(listed(entry, time, (entry.number, by_came)));
     }
 }
 
-fn listed(entry: &Entry, since: u64) -> Listed {
+fn listed(entry: &Entry, since: u64, (came, by_came): (u32, u32)) -> Listed {
     Listed {
         device: entry.device,
         class: entry.class,
@@ -826,6 +865,8 @@ fn listed(entry: &Entry, since: u64) -> Listed {
         by: entry.by,
         contract: entry.contract,
         has_copy: entry.copy.is_some(),
+        came,
+        by_came,
     }
 }
 

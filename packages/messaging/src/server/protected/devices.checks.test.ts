@@ -7,6 +7,8 @@ import type * as Built from '../../../../protected-core/check/node/index.mjs';
 import type { Uuid } from '../../protected/types.ts';
 import { NOW, later } from '../store/testing/world.ts';
 import { bytesParam } from './bytes.ts';
+import { readCopies } from './copy.ts';
+import type { CopyIn } from './copy.ts';
 import { deviceLists, readDeviceList, readDevices } from './devices.ts';
 import type { ProtectedHost, SignatureChecks } from './host.ts';
 import { keyPackages } from './packages.ts';
@@ -34,6 +36,12 @@ type Vectors = {
   /** A second longer than any device makes them. */
   longPackage: string;
   proof: { session: Uuid; value: string; signature: string };
+  /** The recovery key of the passkey that the phone added. */
+  recovery: Uuid;
+  /** The phone, the tablet by an entry that names no key for the copy, then a passkey, with the keys. */
+  listOfBefore: { entries: [string, string, string]; copyKeys: [string, string] };
+  /** After the first two entries: the tablet adds a passkey, and either of them takes it off, untouched. */
+  passkeyOfTablet: { time: number; entry: string; offByPhone: string; offByTablet: string };
 };
 const vectors = JSON.parse(readFileSync(at('vectors.json'), 'utf8')) as Vectors;
 const bytes = (hex: string): Uint8Array => Uint8Array.from(Buffer.from(hex, 'hex'));
@@ -74,15 +82,15 @@ const STATES_KEPT = ['this', 'earlier', 'none'] as const;
 const ofEarlier = (state: Uint8Array): Uint8Array => state.with(7, 1);
 
 /** The tablet as it stands after the second entry, with the key that the real check reads there. */
-async function placeTablet(kept: StateKept = 'this'): Promise<void> {
-  const { identity, hash, newest, state } = built.checkList(account, [first, second], AT);
+async function placeTablet(kept: StateKept = 'this', by = second): Promise<void> {
+  const { identity, hash, newest, state } = built.checkList(account, [first, by], AT);
   expect(newest.device).toBe(tablet);
   const left = { this: state, earlier: ofEarlier(state), none: null }[kept];
   const hex = (value: string) => sql`${Buffer.from(value, 'hex')}::bytea`;
   await db().transaction(async (tx) => {
     await tx.execute(
       sql`insert into chat_device_lists (account_id, identity, number, hash, entry)
-          values (${account}::uuid, ${hex(identity)}, 2, ${hex(hash)}, ${Buffer.from(second)}::bytea)`,
+          values (${account}::uuid, ${hex(identity)}, 2, ${hex(hash)}, ${Buffer.from(by)}::bytea)`,
     );
     await tx.execute(
       sql`update chat_identities
@@ -129,6 +137,43 @@ describe('with real signatures', () => {
     expect(await names()).toEqual([phone]);
     const list = await readDeviceList(db(), { accountId: account });
     expect(built.checkList(account, list?.entries ?? [], AT).number).toBe(3);
+  });
+
+  it('a passkey goes without a touch when a later device added it, and not otherwise', async () => {
+    const { entry, offByPhone, offByTablet } = vectors.passkeyOfTablet;
+    const passkey = { credential: Uint8Array.of(1), sealed: Uint8Array.of(2) };
+    await placeTablet();
+    const add = { accountId: account, sessionId: tabletSession, entry: bytes(entry), expected: 2 };
+    expect(
+      await db().transaction((tx) => addEntry(tx, { ...add, copy: null, passkey, now: NOW })),
+    ).toEqual({ ok: true, number: 3 });
+    // The tablet has added it itself, so it needs the touch.
+    expect(await hand(bytes(offByTablet), 3, tabletSession)).toEqual(no('list_invalid'));
+    expect(await hand(bytes(offByPhone), 3)).toEqual({ ok: true, number: 4 });
+  });
+
+  it('a device whose entry named no key for the copy keeps nobody from beginning one', async () => {
+    const { entries, copyKeys } = vectors.listOfBefore;
+    const [, before, third] = entries.map(bytes) as [Uint8Array, Uint8Array, Uint8Array];
+    await placeTablet('this', before);
+    const [forPhone, forPasskey] = copyKeys.map(bytes) as [Uint8Array, Uint8Array];
+    const copy: CopyIn = {
+      version: 1,
+      from: 0,
+      keys: [
+        { to: phone, sealed: forPhone },
+        { to: vectors.recovery, sealed: forPasskey },
+      ],
+    };
+    const passkey = { credential: Uint8Array.of(1), sealed: Uint8Array.of(2) };
+    const input = { accountId: account, sessionId: phoneSession, entry: third, expected: 2 };
+    expect(
+      await db().transaction((tx) => addEntry(tx, { ...input, copy, passkey, now: NOW })),
+    ).toEqual({ ok: true, number: 3 });
+    const of = (device: Uuid) =>
+      readCopies(db(), { accountId: account, reader: { device }, now: NOW });
+    expect(await of(phone)).toMatchObject([{ version: 1, keys: [{ to: phone }] }]);
+    expect(await of(tablet)).toEqual([]);
   });
 
   it('one more entry says the same with what the check before has left, an older one or none', async () => {

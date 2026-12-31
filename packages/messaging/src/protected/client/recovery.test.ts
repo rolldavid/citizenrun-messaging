@@ -243,6 +243,7 @@ describe('the copy of the chats', () => {
     expect(back.front).toEqual({
       data: 'the chats',
       isDamaged: false,
+      isBehind: false,
       revision: 1,
       pieces: [
         { number: 2, revision: 1 },
@@ -333,8 +334,14 @@ describe('the copy of the chats', () => {
     expect((await stateOf(second)).copy).toMatchObject({ version: 2, isKeyOld: true });
     expect(await world.turns(second)).toBeNull();
     expect(world.version).toBe(3);
+    // The first device came before the one that made it, and turns it once more. It ends there.
     await world.opens(phone);
-    expect((await stateOf(phone)).copy).toMatchObject({ version: 3, isKeyOld: false });
+    expect((await stateOf(phone)).copy).toMatchObject({ version: 3, isKeyOld: true });
+    await world.turns(phone);
+    await world.opens(second);
+    for (const one of [phone, second]) {
+      expect((await stateOf(one)).copy).toMatchObject({ version: 4, isKeyOld: false });
+    }
   });
 
   it('gets no key from a device that goes by itself, and one from the next', async () => {
@@ -358,14 +365,17 @@ describe('the copy of the chats', () => {
       refused('archive_older'),
     );
     await world.opens(phone);
-    await phone.does((core) => core.recovery.seen(world.bytes(0), now));
+    await expect(phone.core.recovery.seen(world.bytes(0), now)).rejects.toMatchObject(
+      refused('copy_key_unavailable'),
+    );
+    expect(await world.turns(phone)).toMatchObject({ data: 'after', isBehind: false });
     expect(await world.read(phone, 2)).toMatchObject({ lines: [OTHER] });
     // Whoever comes back while a key is due makes it with the entry.
     const last = await second.does((core) => core.lists.remove(second.id, now));
     await world.take(last.entry, last.copy);
     const { phone: back, front } = await world.comesBack(device, 1);
     expect(front?.data).toBe('after');
-    expect(world.version).toBe(3);
+    expect(world.version).toBe(4);
     expect((await stateOf(back)).state).toBe('ready');
   });
 
@@ -379,7 +389,8 @@ describe('the copy of the chats', () => {
     const others = { ...copy, keys: [{ to: device, sealed: keyFor(copy, phone.id) }] };
     world.takeKeys(others);
     const { phone: back, front } = await world.comesBack(device, 1);
-    expect(front?.data).toBe('the chats');
+    // The person is told that something newer did not open.
+    expect(front).toMatchObject({ data: 'the chats', isDamaged: false, isBehind: true });
     expect(world.version).toBe(3);
     await world.writes(back, 2, [OTHER]);
     await world.opens(phone);
@@ -470,6 +481,7 @@ describe('the copy of the chats', () => {
     expect(read.front).toEqual({
       data: 'of then',
       isDamaged: false,
+      isBehind: false,
       revision: 1,
       pieces: [{ number: 1, revision: 1 }],
     });
@@ -486,21 +498,105 @@ describe('the copy of the chats', () => {
     expect((await stateOf(phone)).passkeys).toHaveLength(5);
   });
 
-  it('lets one in for one that goes, only where there is no room', async () => {
+  it('lets one in for one that goes, and a full list wants that', async () => {
     const { world, phone } = await World.begin();
     const { device } = (await world.addPasskey(phone, 1)).passkey;
-    for (let count = 1; count < 5; count += 1) {
-      await expect(world.comesBack(device, 1, phone.id)).rejects.toMatchObject(
-        refused('list_invalid'),
-      );
-      await world.comesBack(device, 1);
-    }
+    for (let count = 1; count < 5; count += 1) await world.comesBack(device, 1);
     await expect(world.comesBack(device, 1)).rejects.toMatchObject(refused('too_many_devices'));
     const { phone: back } = await world.comesBack(device, 1, phone.id);
     expect(world.version).toBe(2);
     expect(world.phones).toHaveLength(5);
     expect(world.phones).not.toContain(phone);
     expect((await stateOf(back)).state).toBe('ready');
+  });
+});
+
+// A thief's device came onto the list with the passkey, and the server takes what holds and nothing else.
+describe('with a stolen device on the list', () => {
+  const robbed = async () => {
+    const { world, phone } = await World.begin();
+    const { passkey: by } = await world.addPasskey(phone, 1);
+    await world.writes(phone, 1, [LINE]);
+    await world.front(phone, 'the chats');
+    const { phone: thief } = await world.comesBack(by.device, 1);
+    return { world, phone, by, thief };
+  };
+
+  it('sends it away in the entry that brings a new one, though there is room', async () => {
+    const { world, phone, by, thief } = await robbed();
+    const { phone: back, front } = await world.comesBack(by.device, 1, thief.id);
+    expect(front).toMatchObject({ data: 'the chats', isDamaged: false, isBehind: false });
+    expect(world.version).toBe(2);
+    expect(world.phones).not.toContain(thief);
+    expect(world.phones).toContain(phone);
+    expect((await stateOf(back)).state).toBe('ready');
+  });
+
+  it('writes no text for a key that a later device made', async () => {
+    const { world, phone, thief } = await robbed();
+    await world.turns(thief);
+    await world.opens(phone);
+    expect((await stateOf(phone)).copy).toMatchObject({ version: 2, isKeyOld: true });
+    await expect(phone.core.recovery.front('', now)).rejects.toMatchObject(
+      refused('copy_key_unavailable'),
+    );
+    await world.turns(phone);
+    await world.writes(phone, 2, [OTHER]);
+    // The later one takes it as it is.
+    await world.opens(thief);
+    expect((await stateOf(thief)).copy).toMatchObject({ version: 3, isKeyOld: false });
+  });
+
+  it('goes back to the key of before when the server took the entry alone', async () => {
+    for (const opens of [true, false]) {
+      const { world, phone, thief } = await robbed();
+      const made = await phone.does((core) => core.lists.remove(thief.id, now));
+      expect(made.copy).toMatchObject({ version: 2 });
+      await world.take(made.entry, null);
+      if (opens) await world.opens(phone);
+      expect(await world.turns(phone)).toMatchObject({ data: 'the chats' });
+      expect(world.version).toBe(2);
+      await world.writes(phone, 2, [OTHER]);
+      expect(await world.read(phone, 1)).toMatchObject({ lines: [LINE] });
+    }
+  });
+
+  it('writes a front again under a number of one that went with it', async () => {
+    const { world, phone, by, thief } = await robbed();
+    const { phone: second } = await world.comesBack(by.device, 1);
+    const before = world.pieces.get(0);
+    if (before === undefined) throw new Error('there is a front');
+    await thief.does((core) => core.recovery.seen(before.bytes, now));
+    await world.front(thief, 'false');
+    await second.does((core) => core.recovery.seen(world.bytes(0), now));
+    const made = await phone.does((core) => core.lists.remove(thief.id, now));
+    await world.take(made.entry, made.copy);
+    await world.opens(second);
+    // The key names the front of before, and the server goes back to it.
+    world.pieces.set(0, before);
+    const { front } = await second.does((core) => core.recovery.seen(before.bytes, now));
+    expect(front).toMatchObject({ data: 'the chats', revision: 1 });
+    await world.front(second, 'new');
+    expect(world.pieces.get(0)?.revision).toBe(2);
+    const seen = await phone.does((core) => core.recovery.seen(world.bytes(0), now));
+    expect(seen.front?.data).toBe('new');
+  });
+
+  it('takes its passkeys off without a touch, and never those of a device before', async () => {
+    const { world, phone, by, thief } = await robbed();
+    const touched = await touch(thief.core, 1, by, now);
+    const added = thief.keep(await addPasskey(thief.core, 2, now, touched));
+    await world.take(added.entry, added.copy);
+    const years = now + 1_000 * DAY;
+    const needed = refused('passkey_needed');
+    await expect(thief.core.recovery.remove(by.device, years)).rejects.toMatchObject(needed);
+    await expect(phone.core.recovery.remove(by.device, years)).rejects.toMatchObject(needed);
+    const away = await phone.does((core) => core.lists.remove(thief.id, now));
+    await world.take(away.entry, away.copy);
+    const off = await phone.does((core) => core.recovery.remove(added.passkey.device, now));
+    expect(off.view).toMatchObject({ action: 'recovery_remove', touchedBy: null });
+    await world.take(off.entry, off.copy);
+    expect((await stateOf(phone)).passkeys.map(({ device }) => device)).toEqual([by.device]);
   });
 });
 

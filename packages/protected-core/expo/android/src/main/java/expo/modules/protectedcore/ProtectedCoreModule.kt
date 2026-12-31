@@ -1,5 +1,7 @@
 package expo.modules.protectedcore
 
+import android.app.Activity
+import android.os.SystemClock
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
@@ -8,6 +10,8 @@ import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -19,6 +23,10 @@ class ProtectedCoreModule : Module() {
 
   private val devices = HashMap<Int, Opened>()
   private var count = 0
+
+  /** Of the line, like the devices. */
+  private val secrets = PasskeySecrets()
+  private val files by lazy { Files(context.cacheDir) }
 
   private val context get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
   private val keys by lazy { Keys(File(context.noBackupFilesDir, "protected-keys")) }
@@ -41,6 +49,25 @@ class ProtectedCoreModule : Module() {
     } catch (_: Throwable) {
       mapOf("error" to "internal")
     }
+
+  /** Goes on while the phone sleeps, and nobody sets it. */
+  private fun now() = SystemClock.elapsedRealtime()
+
+  /** Before its first screen and after its last one the application has nobody to ask. */
+  private fun screen(): Activity =
+    appContext.currentActivity ?: throw CodeException("passkey_cancelled")
+
+  /** The secret stays here under a name, and JavaScript gets the name. */
+  private fun kept(given: PasskeyAnswer): Map<String, Any> {
+    val held = given.secret?.let { secrets.keep(it, now()) }
+    if (held != null) {
+      appContext.backgroundCoroutineScope.launch(line) {
+        delay(PasskeySecrets.MILLIS + 1_000)
+        secrets.clean(now())
+      }
+    }
+    return mapOf("answer" to given.text(held))
+  }
 
   private fun find(handle: Int) = devices[handle] ?: throw CodeException("internal")
 
@@ -67,20 +94,20 @@ class ProtectedCoreModule : Module() {
         }
       }
 
-    // A call that names a passkey asks the system first.
     AsyncFunction("call") Coroutine { handle: Int, name: String, input: String ->
       answer {
-        find(handle)
-        val request = PasskeyRequest.of(name, input)
-        val whole = if (request == null) {
-          input
-        } else {
-          // Before its first screen and after its last one the application has nobody to ask.
-          val activity = appContext.currentActivity ?: throw CodeException("passkey_cancelled")
-          Passkey.ask(request, activity)
-        }
-        mapOf("answer" to find(handle).device.call(name, whole))
+        val device = find(handle).device
+        mapOf("answer" to device.call(name, secrets.filled(name, input, now()) ?: input))
       }
+    }
+
+    // No device is needed for these two, and the line is free while the window of the system is open.
+    AsyncFunction("askPasskey") Coroutine { options: String ->
+      answer { kept(Passkey.ask(PasskeyRequest.asking(options), screen())) }
+    }
+
+    AsyncFunction("makePasskey") Coroutine { options: String ->
+      answer { kept(Passkey.make(PasskeyRequest.making(options), screen())) }
     }
 
     AsyncFunction("close") Coroutine { handle: Int ->
@@ -96,6 +123,8 @@ class ProtectedCoreModule : Module() {
         val account = find(handle).account
         reach.run { keys.delete(account) }
         devices.remove(handle)?.device?.close()
+        secrets.forget()
+        runCatching { files.empty() }
         mapOf("answer" to "")
       }
     }
@@ -108,10 +137,20 @@ class ProtectedCoreModule : Module() {
       }
     }
 
+    AsyncFunction("filesDirectory") Coroutine { ->
+      answer { mapOf("answer" to files.directory().path) }
+    }
+
+    // What an application left that was ended goes before anybody asks for a file.
+    OnCreate {
+      thread.execute { runCatching { files.directory() } }
+    }
+
     OnDestroy {
       thread.execute {
         devices.values.forEach { it.device.close() }
         devices.clear()
+        secrets.forget()
       }
       thread.shutdown()
       reach.close()

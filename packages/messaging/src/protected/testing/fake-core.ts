@@ -561,7 +561,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       if (entry.number > listEntries - listReserve && !isForAll) return refuse('list_full');
       const time = Math.max(...own.entries.map((one) => one.time), entry.time);
       if (signer !== undefined && entry.touchedBy === null) {
-        if (!isFree(devices, signer, entry, time)) refuse('passkey_needed');
+        if (!isFree(own.entries, devices, signer, entry, time)) refuse('passkey_needed');
       }
       devicesOf([...own.entries, entry]);
       own.signed = entry;
@@ -2300,6 +2300,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             cancel: () => undefined,
           };
         }),
+      onDisk: null,
     },
 
     recovery: recovery.calls,

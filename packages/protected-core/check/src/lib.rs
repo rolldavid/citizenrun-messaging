@@ -6,7 +6,7 @@ use protected_core::copy::{self, Sealing};
 use protected_core::crypto::Crypto;
 use protected_core::error::{Error, Result};
 use protected_core::limits::{COUNT_MAX, LIST_AHEAD_HERE, LIST_ENTRIES};
-use protected_core::lists::{hash_of, not_ahead, Entry, Head};
+use protected_core::lists::{claims, hash_of, not_ahead, Entry, Head};
 use protected_core::names::{read_package, Name};
 use protected_core::proof::DeviceProof;
 use protected_core::wire::{hex, id_from, id_text};
@@ -24,6 +24,8 @@ struct EntryView {
     by: String,
     gone: Option<String>,
     touched_by: Option<String>,
+    /// Of a passkey that is taken off: whether a device added it that came after the one that signs.
+    added_later: bool,
     time: u64,
     request: Option<String>,
     signature_key: String,
@@ -35,6 +37,8 @@ struct DeviceView {
     device: String,
     device_class: protected_core::lists::Class,
     signature_key: String,
+    /// Whether the list names its key for the copy. Nobody can seal one for a device without.
+    has_copy_key: bool,
 }
 
 #[derive(Serialize)]
@@ -56,6 +60,7 @@ struct FrontView {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SealedView {
     is: &'static str,
     copy: String,
@@ -63,6 +68,8 @@ struct SealedView {
     by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     front: Option<FrontView>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,7 +93,13 @@ fn json(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|_| Error::Internal)
 }
 
-fn view(crypto: &Crypto, head: &Head, newest: &Entry) -> Result<String> {
+/// The next entry, and whether it takes a passkey off that a later device added: that alone needs no touch.
+fn after(crypto: &Crypto, head: &mut Head, bytes: &[u8]) -> Result<(Entry, bool)> {
+    let added_later = claims(bytes).is_ok_and(|(entry, _)| head.is_added_later(&entry));
+    Ok((head.next(crypto, bytes)?, added_later))
+}
+
+fn view(crypto: &Crypto, head: &Head, (newest, added_later): &(Entry, bool)) -> Result<String> {
     json(&ListView {
         account: id_text(&head.account),
         identity: hex(&head.identity),
@@ -99,6 +112,7 @@ fn view(crypto: &Crypto, head: &Head, newest: &Entry) -> Result<String> {
                 device: id_text(&d.device),
                 device_class: d.class,
                 signature_key: hex(&d.key),
+                has_copy_key: d.has_copy,
             })
             .collect(),
         newest: EntryView {
@@ -110,6 +124,7 @@ fn view(crypto: &Crypto, head: &Head, newest: &Entry) -> Result<String> {
             by: id_text(&newest.by),
             gone: newest.gone.as_ref().map(id_text),
             touched_by: newest.touch.as_ref().map(id_text),
+            added_later: *added_later,
             time: newest.time,
             request: newest.request.as_ref().map(id_text),
             signature_key: hex(&newest.key),
@@ -142,11 +157,12 @@ pub fn check_list(
         if entries.0.len() > LIST_ENTRIES {
             return Err(Error::ListFull);
         }
-        let (mut head, mut newest) = Head::begin(&crypto, account, first)?;
-        not_ahead(newest.time, now, LIST_AHEAD_HERE)?;
+        let (mut head, newest) = Head::begin(&crypto, account, first)?;
+        let mut newest = (newest, false);
+        not_ahead(newest.0.time, now, LIST_AHEAD_HERE)?;
         for entry in rest {
-            newest = head.next(&crypto, entry)?;
-            not_ahead(newest.time, now, LIST_AHEAD_HERE)?;
+            newest = after(&crypto, &mut head, entry)?;
+            not_ahead(newest.0.time, now, LIST_AHEAD_HERE)?;
         }
         view(&crypto, &head, &newest)
     })())
@@ -177,8 +193,8 @@ pub fn check_next(
         }
         let mut newest = None;
         for entry in &entries.0 {
-            let entry = head.next(&crypto, entry)?;
-            not_ahead(entry.time, now, LIST_AHEAD_HERE)?;
+            let entry = after(&crypto, &mut head, entry)?;
+            not_ahead(entry.0.time, now, LIST_AHEAD_HERE)?;
             newest = Some(entry);
         }
         view(&crypto, &head, &newest.ok_or(Error::ListInvalid)?)
@@ -192,9 +208,13 @@ pub fn check_sealed(state: &[u8], bytes: &[u8]) -> std::result::Result<String, J
     js((|| {
         let crypto = Crypto::default();
         let found = copy::check(&crypto, &Head::read(&crypto, state)?, bytes)?;
-        let (to, front, number, revision) = match found.what {
-            Sealing::Key { to, front } => (Some(id_text(&to)), front, None, None),
-            Sealing::Piece { number, revision } => (None, None, Some(number), Some(revision)),
+        let (to, key_hash, front, number, revision) = match found.what {
+            Sealing::Key {
+                to,
+                key_hash,
+                front,
+            } => (Some(id_text(&to)), Some(hex(&key_hash)), front, None, None),
+            Sealing::Piece { number, revision } => (None, None, None, Some(number), Some(revision)),
         };
         json(&SealedView {
             is: if to.is_some() { "key" } else { "piece" },
@@ -202,6 +222,7 @@ pub fn check_sealed(state: &[u8], bytes: &[u8]) -> std::result::Result<String, J
             version: found.version,
             by: id_text(&found.by),
             to,
+            key_hash,
             front: front.map(|front| FrontView {
                 revision: front.revision,
                 hash: hex(&front.hash.0),

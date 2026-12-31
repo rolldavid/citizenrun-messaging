@@ -1,10 +1,10 @@
 //! The name of a device in its MLS credential, and the check of a package against it.
 
-use openmls::prelude::tls_codec::DeserializeBytes;
+use openmls::prelude::tls_codec::{DeserializeBytes, Serialize};
 use openmls::prelude::{
     BasicCredential, Ciphersuite, Credential, CredentialType, ExtensionType, KeyPackage,
-    KeyPackageVerifyError, LeafNodeLifetimePolicy, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
-    ProposalType, ProtocolVersion,
+    KeyPackageVerifyError, LeafNode, LeafNodeLifetimePolicy, MlsMessageBodyIn, MlsMessageIn,
+    OpenMlsProvider, ProposalType, ProtocolVersion,
 };
 
 use crate::binding::{EXTENSION, ROSTER_CHANGE};
@@ -47,6 +47,14 @@ impl Name {
     }
 }
 
+/// Whether anything can be sealed for the key of this leaf. Every change seals something for each leaf, so one
+/// with a key that is none would stop them all.
+pub fn takes_sealed(crypto: &Crypto, leaf: &LeafNode) -> Result<bool> {
+    let key = leaf.encryption_key().tls_serialize_detached();
+    let key = key.map_err(|_| Error::Malformed)?;
+    Ok(crypto.can_seal_for(Reader::plain(&key).vec()?))
+}
+
 /// A package whose own signatures hold and that is good at `now`, and the name and key it claims.
 pub fn read_package(crypto: &Crypto, bytes: &[u8], now: u64) -> Result<(KeyPackage, Name)> {
     if bytes.len() > max::PACKAGE {
@@ -87,6 +95,11 @@ pub fn read_package(crypto: &Crypto, bytes: &[u8], now: u64) -> Result<(KeyPacka
             .contains(&ProposalType::Custom(ROSTER_CHANGE))
         || !able.credentials().contains(&CredentialType::Basic)
     {
+        return Err(Error::Malformed);
+    }
+    // Nobody else could be taken in or out with it.
+    let is_open = crypto.can_seal_for(package.hpke_init_key().as_slice());
+    if !is_open || !takes_sealed(crypto, package.leaf_node())? {
         return Err(Error::Malformed);
     }
     let name = Name::read(package.leaf_node().credential())?;

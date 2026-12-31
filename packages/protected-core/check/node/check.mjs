@@ -39,11 +39,24 @@ for (const at of [0, 9, 200, 2000, 5000]) {
 // A device that comes in says which list it expects, or that it does not know. Before, it said nothing.
 for (const add of [v.earlierAdd, v.unknownAdd]) {
   const list = checks.checkList(v.account, [entries[0], bytes(add)], v.time);
-  assert.deepEqual(list.devices, two.devices);
+  const named = add === v.unknownAdd;
+  assert.deepEqual(
+    list.devices,
+    two.devices.map((device) => ({ ...device, hasCopyKey: named })),
+  );
   assert.notEqual(list.hash, two.hash);
 }
 refuses(/^list_invalid$/, () =>
   checks.checkList(v.account, [entries[0], bytes(v.addOfAnother)], v.time),
+);
+
+// A key that nothing can be sealed for would keep everybody on the list.
+refuses(/^list_invalid$/, () =>
+  checks.checkList(v.account, [entries[0], bytes(v.uselessAdd)], v.time),
+);
+assert.deepEqual(
+  two.devices.map((device) => device.hasCopyKey),
+  [true, true],
 );
 
 // One entry after the other, from what was kept beside the one before, says the same as the whole list.
@@ -240,7 +253,9 @@ refuses(/^list_invalid$/, () => after(v.withTouch.slice(0, -2 * 2_422)));
 const [copyKey, front] = [v.copyKey, v.front].map(bytes);
 const { copy, ...sealedKey } = checks.checkSealed(state, copyKey);
 const byPhone = { version: 1, by: v.phone };
-assert.deepEqual(sealedKey, { is: 'key', ...byPhone, to: v.tablet, front: null });
+const { keyHash } = sealedKey;
+assert.match(keyHash, /^[0-9a-f]{96}$/);
+assert.deepEqual(sealedKey, { is: 'key', ...byPhone, to: v.tablet, keyHash, front: null });
 assert.deepEqual(checks.checkSealed(state, front), {
   is: 'piece',
   copy,
@@ -260,6 +275,42 @@ for (const sealed of [copyKey, front]) {
   refuses(/^list_older$/, () => checks.checkSealed(four.state, sealed));
   refuses(/^state_old$/, () => checks.checkSealed(new Uint8Array(), sealed));
 }
+
+// A list from before the passkeys: only the phone, which added one, has a key for the copy, and the passkey.
+const ofBefore = v.listOfBefore.entries.map(bytes);
+bothWays(v.account, ofBefore);
+const before = checks.checkList(v.account, ofBefore, v.time);
+assert.deepEqual(
+  before.devices.map(({ device, hasCopyKey }) => [device, hasCopyKey]),
+  [
+    [v.phone, true],
+    [v.tablet, false],
+    [v.recovery, true],
+  ],
+);
+const its = v.listOfBefore.copyKeys.map((key) => checks.checkSealed(before.state, bytes(key)));
+assert.deepEqual(
+  its.map(({ to }) => to),
+  [v.phone, v.recovery],
+);
+assert.equal(its[0].keyHash, its[1].keyHash);
+assert.equal(its[0].copy, its[1].copy);
+assert.notEqual(its[0].keyHash, keyHash);
+
+// A passkey that a later device added goes without a touch, and no other one, however old the device is.
+const { passkeyOfTablet } = v;
+const five = [...entries.slice(0, 2), bytes(passkeyOfTablet.entry)];
+const off = [passkeyOfTablet.offByPhone, passkeyOfTablet.offByTablet].map(bytes);
+const { newest: taken } = checks.checkList(v.account, [...five, off[0]], passkeyOfTablet.time);
+assert.deepEqual(
+  [taken.action, taken.touchedBy, taken.addedLater],
+  ['recovery_remove', null, true],
+);
+refuses(/^list_invalid$/, () =>
+  checks.checkList(v.account, [...five, off[1]], passkeyOfTablet.time),
+);
+for (const one of off) bothWays(v.account, [...five, one], passkeyOfTablet.time);
+assert.equal(three.newest.addedLater, false);
 
 const started = performance.now();
 for (let turn = 0; turn < 50; turn += 1) {

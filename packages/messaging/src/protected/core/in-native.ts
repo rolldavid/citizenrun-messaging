@@ -1,4 +1,4 @@
-import type { OpenCore, PasskeySecret, PhoneCore } from '../types.ts';
+import type { OpenCore, PhoneCore } from '../types.ts';
 import { ProtectedError } from '../types.ts';
 import { failure, openBy } from './by-call.ts';
 import type { CoreDoor } from './by-call.ts';
@@ -11,8 +11,11 @@ export type NativeCore = {
   close: (handle: number) => Promise<Given>;
   erase: (handle: number) => Promise<Given>;
   storeDirectory: () => Promise<Given>;
-  /** `answer` holds the two parts of `PhoneCore.askPasskey` as JSON. */
+  /** With the folders `sealed` and `opened`. A module of before has none. */
+  filesDirectory?: () => Promise<Given>;
+  /** `answer` holds what `PhoneCore` gives for these two, as JSON. A module of before has neither. */
   askPasskey?: (options: string) => Promise<Given>;
+  makePasskey?: (options: string) => Promise<Given>;
 };
 
 const answerOf = ({ answer, error }: Given): string => {
@@ -25,6 +28,7 @@ function doorOf(native: NativeCore): CoreDoor {
   // From the moment somebody asked for it. The system may erase the keys long after the module gave up
   // waiting, and what was sealed in between could never be opened.
   let isErasing = false;
+  const directory = native.filesDirectory;
   const mustHaveKeys = () => {
     if (isErasing) throw new Error('keys_unavailable');
   };
@@ -49,7 +53,15 @@ function doorOf(native: NativeCore): CoreDoor {
       isErasing = true;
       answerOf(await native.erase(handle));
     },
+    ...(directory && { filesDirectory: async () => answerOf(await directory()) }),
   };
+}
+
+async function window<T>(given: Promise<Given> | undefined): Promise<T> {
+  if (given === undefined) throw new ProtectedError('passkey_unsupported');
+  const { answer, error } = await given;
+  if (answer === undefined) throw failure(new Error(error ?? 'internal'));
+  return JSON.parse(answer) as T;
 }
 
 /** The core of a phone. Its keys stay in the module; what comes through here are sealed records. */
@@ -62,12 +74,7 @@ export function phoneCore(native: NativeCore): PhoneCore {
       if (answer === undefined) throw new ProtectedError('internal');
       return answer;
     },
-    async askPasskey(options) {
-      // A module of before cannot do it.
-      if (native.askPasskey === undefined) throw new ProtectedError('passkey_unsupported');
-      const { answer, error } = await native.askPasskey(options);
-      if (answer === undefined) throw failure(new Error(error ?? 'internal'));
-      return JSON.parse(answer) as { answer: string; secret: PasskeySecret | null };
-    },
+    askPasskey: (options) => window(native.askPasskey?.(options)),
+    makePasskey: (options) => window(native.makePasskey?.(options)),
   };
 }
