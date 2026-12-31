@@ -13,7 +13,7 @@ struct PasskeyAnswer {
   let clientData: Data
   let said: Said
   /// Goes to the core and to nobody else.
-  var secret: Data?
+  let secret: PasskeySecret?
   /// Whether the system says that this passkey can give one.
   let canGiveSecret: Bool
 

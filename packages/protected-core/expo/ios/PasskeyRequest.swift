@@ -16,33 +16,29 @@ struct PasskeyRequest {
   let site: String
   /// Asking: those that may answer, and any of the site when there are none. Making: those there already.
   let credentials: [Data]
-  let verification: String
   /// Nil when a passkey that is there is asked.
   let person: Person?
 
   init(asking options: String) throws {
     let given = try Self.object(options)
     try self.init(
-      given, site: given["rpId"], credentials: given["allowCredentials"],
-      verification: given["userVerification"], person: nil)
+      given, site: given["rpId"], credentials: given["allowCredentials"], person: nil)
   }
 
   init(making options: String) throws {
     let given = try Self.object(options)
     let site = given["rp"] as? [String: Any]
-    let chosen = given["authenticatorSelection"] as? [String: Any]
     guard let user = given["user"] as? [String: Any],
       let id = (user["id"] as? String).flatMap(Base64Url.bytes), !id.isEmpty,
       let name = user["name"] as? String, !name.isEmpty
     else { throw CodeError(code: "malformed") }
     try self.init(
       given, site: site?["id"], credentials: given["excludeCredentials"],
-      verification: chosen?["userVerification"],
       person: Person(id: id, name: name, displayName: user["displayName"] as? String))
   }
 
   private init(
-    _ given: [String: Any], site: Any?, credentials: Any?, verification: Any?, person: Person?
+    _ given: [String: Any], site: Any?, credentials: Any?, person: Person?
   ) throws {
     guard let challenge = (given["challenge"] as? String).flatMap(Base64Url.bytes), !challenge.isEmpty,
       let site = site as? String, !site.isEmpty
@@ -55,7 +51,6 @@ struct PasskeyRequest {
     }
     self.challenge = challenge
     self.site = site
-    self.verification = verification as? String ?? "required"
     self.person = person
   }
 

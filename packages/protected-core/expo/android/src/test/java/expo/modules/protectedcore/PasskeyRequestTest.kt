@@ -51,6 +51,20 @@ class PasskeyRequestTest {
   }
 
   @Test
+  fun alwaysAsksForThePersonAndNotForThePhoneAlone() {
+    val verification = "userVerification"
+    val chosen = ""","authenticatorSelection":{"$verification":"discouraged","residentKey":"required"}}"""
+    for (options in listOf(asking, asking.dropLast(1) + ""","$verification":"discouraged"}""")) {
+      assertEquals("required", JSONObject(PasskeyRequest.asking(options)).getString(verification))
+    }
+    for (options in listOf(making, making.dropLast(1) + chosen)) {
+      val asked = JSONObject(PasskeyRequest.making(options)).getJSONObject("authenticatorSelection")
+      assertEquals("required", asked.getString(verification))
+      if (options != making) assertEquals("required", asked.getString("residentKey"))
+    }
+  }
+
+  @Test
   fun refusesAQuestionWithoutItsParts() {
     val wrong = listOf(
       "", "[]", "{}", """{"challenge":"","rpId":"example.org"}""", """{"challenge":"AQ"}""",

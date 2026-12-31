@@ -30,11 +30,11 @@ let secret = Data((0..<32).map { 200 + $0 })
   static func requests() throws {
     let asked = try PasskeyRequest(asking: asking)
     expect(asked.challenge == Data([251, 255]) && asked.site == "example.org", "challenge and site")
-    expect(asked.credentials == [Data([1, 2])] && asked.verification == "required", "credentials")
+    expect(asked.credentials == [Data([1, 2])], "credentials")
     expect(asked.person == nil, "nobody new")
     let made = try PasskeyRequest(making: making)
     expect(made.challenge == Data([251, 255]) && made.site == "example.org", "challenge and site")
-    expect(made.credentials == [Data([3])] && made.verification == "preferred", "those there already")
+    expect(made.credentials == [Data([3])], "those there already")
     expect(made.person == .init(id: Data([1, 2]), name: "ann", displayName: "Ann"), "the person")
     for wrong in [
       "", "[]", "{}", #"{"challenge":"","rpId":"example.org"}"#, #"{"challenge":"AQ","rpId":""}"#,
@@ -59,7 +59,7 @@ let secret = Data((0..<32).map { 200 + $0 })
     let parts = PasskeyAnswer.Said.asked(
       authenticatorData: Data([2]), signature: Data([3]), person: Data([4]))
     let asked = PasskeyAnswer(
-      credential: id, attachment: "platform", clientData: Data([1]), said: parts, secret: secret,
+      credential: id, attachment: "platform", clientData: Data([1]), said: parts, secret: PasskeySecret(secret),
       canGiveSecret: true)
     let held = "00000000-0000-4000-8000-000000000001"
     let text = try asked.text(held: held)
@@ -77,7 +77,7 @@ let secret = Data((0..<32).map { 200 + $0 })
 
     let made = PasskeyAnswer(
       credential: id, attachment: nil, clientData: Data([1]), said: .made(attestation: Data([5])),
-      secret: secret, canGiveSecret: true)
+      secret: PasskeySecret(secret), canGiveSecret: true)
     let whole = try made.text(held: nil)
     let of = object(whole)
     expect(of["secret"] is NSNull && of["canGiveSecret"] as? Bool == true && of.count == 3, "no secret")
@@ -103,7 +103,7 @@ let secret = Data((0..<32).map { 200 + $0 })
       #"{"secret":{"type":"\#(type)","id":"\#(id)"},"now":1800000000}"#
     }
     var kept = PasskeySecrets()
-    let one = kept.keep(credential: Data([255, 254]), output: secret, now: 10)!
+    let one = kept.keep(credential: Data([255, 254]), output: PasskeySecret(secret), now: 10)!
     expect(try kept.filled(call: "begin", input: input(one), now: 10) == nil, "another call")
     expect(try kept.filled(call: "recovery.hold", input: "{", now: 10) == nil, "the core refuses it")
     expect(
@@ -123,13 +123,24 @@ let secret = Data((0..<32).map { 200 + $0 })
       code { _ = try kept.filled(call: "recovery.hold", input: input(id), now: now) }
     }
     expect(take(one, at: 130) == "passkey_cancelled", "once")
-    let two = kept.keep(credential: Data([1]), output: secret, now: 10)!
+    let two = kept.keep(credential: Data([1]), output: PasskeySecret(secret), now: 10)!
     expect(take(two, at: 131) == "passkey_cancelled", "two minutes")
-    let three = (0..<3).map { _ in kept.keep(credential: Data([1]), output: secret, now: 10)! }
+    let three = (0..<3).map { _ in kept.keep(credential: Data([1]), output: PasskeySecret(secret), now: 10)! }
     expect(take(three[0], at: 10) == "passkey_cancelled", "two of them")
     expect(take(three[1], at: 10) == nil, "the one before the last")
     kept.forget()
     expect(take(three[2], at: 10) == "passkey_cancelled", "forgotten")
-    expect(kept.keep(credential: Data([1]), output: Data(count: 31), now: 0) == nil, "another length")
+    expect(kept.keep(credential: Data([1]), output: PasskeySecret(Data(count: 31)), now: 0) == nil, "another length")
+
+    // Wiped where it lies, by whoever is the last to hold it, while others hold it too.
+    let given = PasskeySecret(Data(secret.map { $0 }))
+    _ = kept.keep(credential: Data([1]), output: given, now: 10)!
+    given.bytes.withUnsafeBytes { before in
+      expect(before.contains { $0 != 0 }, "there")
+    }
+    let place = given.bytes.withUnsafeBytes { $0.baseAddress! }
+    kept.forget()
+    expect(given.bytes == Data(count: 32), "wiped")
+    expect(given.bytes.withUnsafeBytes { $0.baseAddress! } == place, "and it is no copy that was")
   }
 }
