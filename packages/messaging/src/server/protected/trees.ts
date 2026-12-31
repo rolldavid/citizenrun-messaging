@@ -10,8 +10,11 @@ import type { ProtectedHost } from './host.ts';
 // bytes, so that a change stores the few it alters. Whoever joins checks the whole against the welcome:
 // a piece that is not what it should be keeps somebody out and lets nobody in.
 
-/** Pieces up to this stand in the table; larger ones go to the store of objects. */
-export const TREE_PIECE_INLINE_BYTES = 32 * 1024;
+/**
+ * Pieces up to this stand in the table; larger ones go to the store of objects. The ten devices of two
+ * people are one piece of some 62 KB, so a chat of two never needs that store.
+ */
+export const TREE_PIECE_INLINE_BYTES = 128 * 1024;
 /**
  * The whole tree of a chat of two people, or of the own devices. It has ten devices at most, so a real
  * one is far smaller.
