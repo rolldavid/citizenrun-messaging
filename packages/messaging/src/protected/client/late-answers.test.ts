@@ -320,14 +320,18 @@ describe('an answer that comes late', () => {
   });
 
   // A table whose requests never happen would find nothing, and say so to nobody.
-  it.each(Object.keys(ROUTES))('is one that was really asked for: %s', async (route) => {
-    const some = ALL.filter((one) => one.route === route && one.end === 'held, done');
-    let isMade = false;
-    for (const one of some) {
-      isMade ||= await run(one);
-      if (isMade) break;
-    }
-    expect(isMade).toBe(true);
-    // It looks through one course after the other until it meets one, which takes long on a busy machine.
-  }, 90_000);
+  it.each(Object.keys(ROUTES))(
+    'is one that was really asked for: %s',
+    async (route) => {
+      const some = ALL.filter((one) => one.route === route && one.end === 'held, done');
+      let isMade = false;
+      for (const one of some) {
+        isMade ||= await run(one);
+        if (isMade) break;
+      }
+      expect(isMade).toBe(true);
+      // It looks through one course after the other until it meets one, which takes long on a busy machine.
+    },
+    90_000,
+  );
 });
