@@ -19,7 +19,15 @@ import { isCount, isFetched, isList, isPeople, isQueue, isRaw, nameIn } from './
 import { fromBase64Url, toBase64Url } from './bytes.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError, SIGNED_OUT, ServerFault } from './post.ts';
-import type { Arrived, ChatNews, OutgoingText, PersonsLists, Post, PostErrorCode } from './post.ts';
+import type {
+  Arrived,
+  ChatNews,
+  OutgoingText,
+  PersonOfChat,
+  PersonsLists,
+  Post,
+  PostErrorCode,
+} from './post.ts';
 
 /** One request as the application sends it, with the session of the person. */
 export type PostRequest = {
@@ -123,6 +131,14 @@ const sizeOf = (value: unknown): number => (typeof value === 'string' ? value.le
 /** Requests about everything this device has. */
 const BASE = ['/chat-queues', '/chat-devices'];
 const secondsOf = (time: string): UnixSeconds => Math.floor(Date.parse(time) / 1_000);
+/** A server of before says "closed" of both and nothing else: a suspension ends, so that is what it counts as. */
+const stoppedAs = (person: {
+  isClosed: boolean;
+  isSuspended?: boolean | undefined;
+}): PersonOfChat['stopped'] => {
+  if (person.isClosed && person.isSuspended === false) return 'closed';
+  return person.isClosed || person.isSuspended === true ? 'suspended' : null;
+};
 const proofOf = (proof: LogProofAnswer | null): LogProof | null =>
   proof === null
     ? null
@@ -431,8 +447,10 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
       if (answer === null) return null;
       if (!isPeople(answer)) throw new ServerFault(null, route);
       const people = answer.people.flatMap(
-        ({ account, role, identity, listNumber: number, devices, absent, isClosed }) =>
-          role === 'invited' ? [] : [{ account, identity, number, devices, absent, isClosed }],
+        ({ account, role, identity, listNumber: number, devices, absent, ...person }) =>
+          role === 'invited'
+            ? []
+            : [{ account, identity, number, devices, absent, stopped: stoppedAs(person) }],
       );
       return { lists: answer.lists, people };
     },

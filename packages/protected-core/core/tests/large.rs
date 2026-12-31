@@ -93,6 +93,41 @@ struct Person {
     entries: Vec<Raw>,
     packages: Vec<DevicePackage>,
 }
+/// One more device of a person comes in by its code. `place` is the last one in the own group.
+fn link(first: &mut Core, entries: &mut Vec<Raw>, place: &mut u64) -> Core {
+    let mut new = device(Uid(first.name().account));
+    let code = new.link_show(entries, now()).unwrap();
+    first.link_read(&code.text, &code.offer.0, now()).unwrap();
+    let approval = first
+        .link_approve(&code.request.0, None, None, now())
+        .unwrap();
+    entries.push(Raw(approval.entry.entry));
+    let entry = &entries[entries.len() - 1].0;
+    first.list_accepted(entry, now()).unwrap();
+    *place += 1;
+    let change = approval.own_change.change;
+    let change = own(*place, EnvelopeKind::Change, None, change);
+    first.chat_open(change, now()).unwrap();
+    let invitation = approval.own_change.invitation.unwrap();
+    let input = join_input(&invitation, 0, *place, (OWN, Kind::Own));
+    new.link_finish(entries, &approval.answer, input).unwrap();
+    // A new device takes part once it was told everything.
+    let summary = first.chat_seal(SealInput {
+        chat: OWN,
+        message: id(*place as usize),
+        time: now(),
+        reply_to: None,
+        reply_mark: None,
+        content: json!({ "t": "own_summary", "contacts": 0, "chats": 0 }).to_string(),
+        files: Vec::new(),
+    });
+    *place += 1;
+    let (kind, message) = (EnvelopeKind::Text, Some(id(*place as usize - 1)));
+    let summary = own(*place, kind, message, summary.unwrap().envelope);
+    first.chat_open(copy_of(&summary), now()).unwrap();
+    new.chat_open(summary, now()).unwrap();
+    new
+}
 /// Somebody with several devices, each of which came in by its code.
 fn person(who: usize) -> Person {
     let account = id(who);
@@ -108,43 +143,20 @@ fn person(who: usize) -> Person {
         roster: vec![RoleOf {
             account,
             role: Role::Owner,
+            since: None,
         }],
         packages: Vec::new(),
         previous_place: None,
+        is_accepted: false,
+        invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
-    first.chat_start(start).unwrap();
-    first.chat_started(&OWN.0, now()).unwrap();
+    let (begun, _) = first.chat_start(start).unwrap();
+    first.chat_started(&OWN.0, begun.attempt, now()).unwrap();
     let mut place = 1;
     for _ in 1..DEVICES {
-        let mut new = device(account);
-        let code = new.link_show(now()).unwrap();
-        first.link_read(&code.text, &code.offer.0, now()).unwrap();
-        let approval = first.link_approve(&code.request.0, now()).unwrap();
-        entries.push(Raw(approval.entry.entry));
-        let entry = &entries[entries.len() - 1].0;
-        first.list_accepted(entry, now()).unwrap();
-        place += 1;
-        let change = approval.own_change.change;
-        let change = own(place, EnvelopeKind::Change, None, change);
-        first.chat_open(change, now()).unwrap();
-        let invitation = approval.own_change.invitation.unwrap();
-        let input = join_input(&invitation, 0, place, (OWN, Kind::Own));
-        new.link_finish(&entries, &approval.answer, input).unwrap();
-        // A new device takes part once it was told everything.
-        let summary = first.chat_seal(SealInput {
-            chat: OWN,
-            message: id(place as usize),
-            time: now(),
-            reply_to: None,
-            content: json!({ "t": "own_summary", "contacts": 0, "chats": 0 }).to_string(),
-            files: Vec::new(),
-        });
-        place += 1;
-        let (kind, message) = (EnvelopeKind::Text, Some(id(place as usize - 1)));
-        let summary = own(place, kind, message, summary.unwrap().envelope);
-        first.chat_open(copy_of(&summary), now()).unwrap();
-        new.chat_open(summary, now()).unwrap();
+        let mut new = link(&mut first, &mut entries, &mut place);
         packages.push(package(&mut new));
     }
     Person {
@@ -192,6 +204,7 @@ impl Reader {
             message: Uid(id_of([message; 16])),
             time: now(),
             reply_to: None,
+            reply_mark: None,
             content: json!({ "t": "text", "body": body, "files": [] }).to_string(),
             files: Vec::new(),
         });
@@ -214,12 +227,23 @@ impl Reader {
         writes.iter().map(bytes).sum()
     }
 }
+fn everybody() -> Vec<Uid> {
+    (0..=GROUP_PEOPLE).map(id).collect()
+}
+/// These people give every role themselves.
+fn every_role() -> Vec<RoleGiven> {
+    let roles = [Role::Owner, Role::Admin, Role::Member, Role::Invited];
+    let of = |account| roles.map(|role| RoleGiven { account, role });
+    everybody().into_iter().flat_map(of).collect()
+}
 fn nothing() -> ChangeInput {
     ChangeInput {
         chat: CHAT,
         add: vec![],
         remove: vec![],
         roster: vec![],
+        invites: everybody(),
+        roles_given: every_role(),
         now: now(),
     }
 }
@@ -228,6 +252,7 @@ fn join(mut core: Core, invitation: &Invitation, place: u64) -> Reader {
     let ours = invitation.devices.iter().position(|d| d.device.0 == device);
     let input = join_input(invitation, ours.unwrap(), place, (CHAT, Kind::Group));
     core.chat_join(input).unwrap();
+    core.chat_accept(&CHAT.0, now()).unwrap();
     Reader { core, place }
 }
 fn weigh(invitation: &Invitation, pieces_before: Option<&Invitation>) {
@@ -298,6 +323,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
         } else {
             Role::Member
         },
+        since: None,
     };
     let mut start = StartInput {
         chat: CHAT,
@@ -309,13 +335,16 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
             .flat_map(std::mem::take)
             .collect(),
         previous_place: None,
+        is_accepted: false,
+        invites: everybody(),
+        roles_given: every_role(),
         now: now(),
     };
     // The own device is in already.
     start.packages.remove(0);
     let mut ann = watched.remove(&ANN).unwrap();
     let (prepared, _) = ann.chat_start(start).unwrap();
-    ann.chat_started(&CHAT.0, now()).unwrap();
+    ann.chat_started(&CHAT.0, prepared.attempt, now()).unwrap();
     let invitation = prepared.invitation.unwrap();
     clock.lap(&format!(
         "a start with {} devices",
@@ -403,7 +432,7 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
     eve.change(&more.change);
     let mut fay = take(FAY, &second, 3);
     clock.lap("read by two, and one enters");
-    let status = fay.core.chat_status(&CHAT.0, now()).unwrap();
+    let status = fay.core.chat_status(&CHAT.0, None, now()).unwrap();
     assert_eq!(status.binding.roster.len(), GROUP_PEOPLE);
     assert!(status.unchecked.is_empty());
 
@@ -434,8 +463,21 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
     }
     clock.lap("another text");
 
+    // Ben gets a fourth device. There is no place for it, and nobody is held up for that.
+    let mut longer = entries[BEN].clone();
+    let mut last = 2 * DEVICES as u64 - 1;
+    let mut fourth = link(&mut ben.core, &mut longer, &mut last);
+    // Everybody learns the longer list: the next change names it.
+    for one in [&mut ann, &mut gone, &mut eve, &mut fay] {
+        learn(&mut one.core, id(BEN), &longer);
+    }
+    let status = ann.core.chat_status(&CHAT.0, None, now()).unwrap();
+    assert!(status.needed.is_none(), "{:?}", status.needed);
+    assert_eq!(status.brief.state, ChatState::Active);
+    clock.lap("a device that does not fit");
+
     // Somebody is taken out with all devices and reads nothing more.
-    let status = ann.core.chat_status(&CHAT.0, now()).unwrap();
+    let status = ann.core.chat_status(&CHAT.0, None, now()).unwrap();
     let account = id(GONE);
     let out: Vec<DeviceRef> = devices_of(&entries[GONE], account);
     assert_eq!(out.len(), DEVICES);
@@ -456,18 +498,45 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
     assert!(removal.change.0.len() <= max::CHANGE);
     ann.change(&removal.change);
     clock.lap("and read");
+    // Now there is room for it.
+    let needed = ann.core.chat_status(&CHAT.0, None, now()).unwrap().needed;
+    assert_eq!(needed.unwrap().add, [DeviceRef::from(fourth.name())]);
     for one in [&mut ben, &mut eve, &mut fay] {
         one.change(&removal.change);
     }
     let item = gone.change(&removal.change);
     assert!(matches!(item, Item::Out { .. }), "{item:?}");
+    let input = ChangeInput {
+        add: vec![package(&mut fourth)],
+        ..nothing()
+    };
+    let comes = eve.change_with(input).unwrap();
+    for one in [&mut ann, &mut ben, &mut eve, &mut fay] {
+        one.change(&comes.change);
+    }
+    let place = eve.place;
+    for who in [ANN, EVE] {
+        learn(&mut fourth, id(who), &entries[who]);
+    }
+    let mut fourth = join(fourth, &comes.invitation.unwrap(), place);
+    clock.lap("the waiting device comes in");
     let text = eve.say(3, "without them");
-    for one in [&mut ann, &mut ben, &mut fay] {
+    for one in [&mut ann, &mut ben, &mut fay, &mut fourth] {
         one.reads(3, &text, "without them");
     }
-    clock.lap("four read the text after it");
-    let brief = ben.core.chat_status(&CHAT.0, now()).unwrap();
+    clock.lap("five have the text after it");
+    let brief = ben.core.chat_status(&CHAT.0, None, now()).unwrap();
     assert_eq!(brief.binding.roster.len(), GROUP_PEOPLE - 1);
+}
+fn learn(core: &mut Core, account: Uid, entries: &[Raw]) {
+    let input = LearnInput {
+        account,
+        entries: entries.to_vec(),
+        proof: None,
+        handle: None,
+        now: now(),
+    };
+    core.learn(input).unwrap();
 }
 fn copy(one: &DevicePackage) -> DevicePackage {
     DevicePackage {

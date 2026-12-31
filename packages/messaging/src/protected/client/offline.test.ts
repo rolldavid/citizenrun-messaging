@@ -19,7 +19,14 @@ const OFFICE = '00000000-0000-4000-8000-0000000000aa';
 const say = (body: string): ProtectedContent => ({ t: 'text', body, files: [] });
 const CONTENTS: Record<string, ProtectedContent> = {
   words: say('from the train'),
-  'something shared': { t: 'shared', body: 'from the train', kind: 'office', id: OFFICE },
+  'something shared': {
+    t: 'shared',
+    body: 'from the train',
+    kind: 'office',
+    id: OFFICE,
+    title: null,
+    slug: null,
+  },
 };
 const texts = async (who: Device, chat: Uuid): Promise<string[]> =>
   (await who.reads(chat)).filter((line) => line.includes('from the train'));

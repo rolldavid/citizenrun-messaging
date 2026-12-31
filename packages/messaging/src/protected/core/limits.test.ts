@@ -60,10 +60,19 @@ const SAME: Record<string, number> = {
   OWN_ENTRY_IN_LOG: LIMITS.ownEntryInLogSeconds,
   LOG_STATE_FRESH: LIMITS.logStateFreshSeconds,
   FILES_PER_TEXT: LIMITS.filesPerText,
+  KEYS_PER_TEXT: 2 * LIMITS.filesPerText,
+  TEXT_SIGNS: LIMITS.textCharacters,
+  TITLE_SIGNS: LIMITS.sharedTitleCharacters,
+  SLUG: LIMITS.sharedSlugCharacters,
   DEVICE_NAME: LIMITS.deviceNameCharacters,
   FILE_PIECE: LIMITS.filePieceBytes,
   FILE_BYTES: LIMITS.fileBytes,
   ARCHIVE_LINES: LIMITS.archivePieceBytes,
+  ARCHIVE_FRONT: LIMITS.archiveFrontBytes,
+  COPY_VERSIONS: LIMITS.copyVersions,
+  COPY_COUNT_MAX: LIMITS.turnMax,
+  RECOVERY_KEYS: LIMITS.recoveryKeysPerAccount,
+  PASSKEY_HELD: LIMITS.passkeyHeldSeconds,
   LIST_HEAD: BYTES.listHead,
   LIST_ENTRY: BYTES.listEntry,
   PACKAGE: BYTES.package,
@@ -80,6 +89,7 @@ const SAME: Record<string, number> = {
   COMPARE_CODE: BYTES.compareCode,
   LOG_PROOF: BYTES.logProof,
   RECOVERY_KEY: BYTES.recoveryKey,
+  COPY_KEY: BYTES.copyKey,
   BODY: BYTES.body,
 };
 /** Nobody outside the core goes by these. A new one is put here or above, never left out. */
@@ -88,6 +98,7 @@ const OF_THE_CORE = [
   'DAY',
   'ARCHIVE_PIECE',
   'ARCHIVE_STALE',
+  'COPY_PUBLIC',
   'LIST_AHEAD',
   'LIST_AHEAD_HERE',
   'FILES_AT_ONCE',
@@ -96,7 +107,9 @@ const OF_THE_CORE = [
   'LOG_STATES',
   'NAMED_STATES',
   'OUTBOX',
+  'PACKAGE_BEGINS_BEFORE',
   'PADDING',
+  'RELEASED',
 ];
 
 describe('the limits of the core', () => {

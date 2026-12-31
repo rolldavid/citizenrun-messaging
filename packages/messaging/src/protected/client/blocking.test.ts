@@ -206,4 +206,31 @@ describe('the last word about somebody holds', () => {
     await later(ann);
     expect(stands()).toEqual([isBlocked, isBlocked]);
   });
+
+  it.each(['lost', 'unanswered'] as const)(
+    'stands when an older "Unblock" is answered after it, and its own answer was %s',
+    async (fault) => {
+      const { ann, chats, here, stands } = await pair();
+      await here(true);
+      await world.settled();
+      // "Unblock" on the page of the person. Its answer takes long.
+      const person = world.account('ben');
+      const pressed = await chats.beforeBlock(null);
+      const name = `${ann.account} ${person}`;
+      world.office.blocks.delete(name);
+      world.office.fault = (route) => (route === BLOCK ? fault : null);
+      await chats.report({ id: world.newId(), person });
+      await world.settled();
+      world.office.fault = () => null;
+      await chats.heardBlock({ person, isBlocked: false, pressed });
+      await later(ann);
+      expect(stands()).toEqual([true, true]);
+      // One that is pressed after it counts.
+      const again = await chats.beforeBlock(null);
+      world.office.blocks.delete(name);
+      await chats.heardBlock({ person, isBlocked: false, pressed: again });
+      await later(ann);
+      expect(stands()).toEqual([false, false]);
+    },
+  );
 });

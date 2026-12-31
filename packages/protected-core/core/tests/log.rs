@@ -222,9 +222,15 @@ impl Phone {
             credential: "Y3JlZGVudGlhbA".into(),
             output: Raw(vec![9; 32]),
         };
-        let made = self.core.recovery_create(&passkey, now()).unwrap();
-        self.core.list_accepted(&made.entry, now()).unwrap();
-        self.entries.push(Raw(made.entry));
+        let made = {
+            let held = self.core.recovery_hold(&passkey, now()).unwrap().0;
+            self.core.recovery_create(&held, None, now())
+        }
+        .unwrap();
+        self.core
+            .list_accepted(&made.made.signed.entry, now())
+            .unwrap();
+        self.entries.push(Raw(made.made.signed.entry));
     }
 }
 
@@ -497,7 +503,11 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
     ben.learn(&ann, Some(server.lookup(&account(ANN), ann.value(1))))
         .unwrap();
     let (package, _, _) = ben.core.packages(1, false, now()).unwrap().remove(0);
-    let role = |account, role| RoleOf { account, role };
+    let role = |account, role| RoleOf {
+        account,
+        role,
+        since: None,
+    };
     let lead = if kind == Kind::Group {
         Role::Owner
     } else {
@@ -514,10 +524,15 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
             package: Raw(package),
         }],
         previous_place: None,
+        is_accepted: false,
+        invites: vec![BEN],
+        roles_given: Vec::new(),
         now: now(),
     };
     let (prepared, _) = ann.core.chat_start(input).unwrap();
-    ann.core.chat_started(&CHAT.0, now()).unwrap();
+    ann.core
+        .chat_started(&CHAT.0, prepared.attempt, now())
+        .unwrap();
     let invitation = prepared.invitation.unwrap();
     let join = JoinInput {
         welcome: invitation.welcome.clone(),
@@ -534,6 +549,7 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
         now: now(),
     };
     ben.core.chat_join(join).unwrap();
+    ben.core.chat_accept(&CHAT.0, now()).unwrap();
     (ann, ben)
 }
 fn seal(from: &mut Phone, place: u64) -> Raw {
@@ -542,6 +558,7 @@ fn seal(from: &mut Phone, place: u64) -> Raw {
         message: Uid(id_of([place as u8; 16])),
         time: now(),
         reply_to: None,
+        reply_mark: None,
         content: json!({ "t": "text", "body": "hello", "files": [] }).to_string(),
         files: Vec::new(),
     });

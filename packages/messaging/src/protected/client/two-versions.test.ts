@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ProtectedRoutes } from '../types.ts';
 import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
-import { toBase64Url } from './bytes.ts';
+import { readFake, toBytes } from '../testing/fake-lists.ts';
+import { fromBase64Url, toBase64Url } from './bytes.ts';
 import { chatsOf } from './chats.ts';
 
 // The list of a person's own devices exists in two versions, each signed by a device of theirs. Whoever has
@@ -57,10 +58,11 @@ async function forged() {
   const { request } = await chatsOf(ann.engine).readCode({ text });
   await chatsOf(ann.engine).connect({ request });
   await world.pass(60);
-  // The same step signed at two times is two steps, and only one of them was ever taken.
-  const { entry } = await ann.engine.core.lists.remove(web.id, world.office.now + 5);
-  other = toBase64Url(entry);
   await chatsOf(ann.engine).removeDevice({ device: web.id });
+  // The same step signed at two times is two steps, and only one of them was ever taken.
+  const taken = world.office.people.get(ann.account)?.entries.at(-1) ?? '';
+  const entry = readFake(fromBase64Url(taken) ?? new Uint8Array());
+  other = toBase64Url(toBytes({ ...entry, time: world.office.now + 5 }));
   await world.pass(60);
   // Ben goes by the one that was taken.
   await ben.engine.sync();

@@ -11,11 +11,27 @@ const isCount = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const isText = (value: unknown, most: number): value is string =>
   typeof value === 'string' && value.length <= most;
+/** Counted in code points, as the core counts them. */
+const isLine = (value: unknown, most: number): value is string =>
+  isText(value, 2 * most) && Array.from(value).length <= most;
+/** Signs that change the direction could show other words than are there. */
+const isTitle = (value: unknown): value is string =>
+  isLine(value, PROTECTED_LIMITS.sharedTitleCharacters) &&
+  value !== '' &&
+  !/[\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value);
+/** Never more than one part of an address. */
+const isSlug = (value: unknown): value is string =>
+  isText(value, PROTECTED_LIMITS.sharedSlugCharacters) &&
+  /^[a-z0-9._-]+$/.test(value) &&
+  value !== '.' &&
+  value !== '..';
 const isId = (value: unknown): value is Uuid =>
   typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 
 const BODY = PROTECTED_LIMITS.textCharacters;
 const NAME = 255;
+/** More than any hash is long. */
+const HASH = 255;
 const DEVICE_NAME = 120;
 
 function fileOf(value: unknown, handles: number): ProtectedFile | null {
@@ -89,7 +105,7 @@ export function readContent(value: unknown, handles: number): ProtectedContent |
   switch (t) {
     case 'text': {
       const { files } = value;
-      if (!(body === null || isText(body, BODY)) || !Array.isArray(files)) return null;
+      if (!(body === null || isLine(body, BODY)) || !Array.isArray(files)) return null;
       const read = files.map((file) => fileOf(file, handles));
       const known = read.filter((file) => file !== null);
       if (known.length !== read.length || known.length > PROTECTED_LIMITS.filesPerText) return null;
@@ -97,14 +113,19 @@ export function readContent(value: unknown, handles: number): ProtectedContent |
     }
     case 'shared': {
       const { kind, id } = value;
-      if (!(body === null || isText(body, BODY)) || !isId(id)) return null;
-      return kind === 'office' || kind === 'person' ? { t, body, kind, id } : null;
+      // A text without them is whole: earlier versions wrote none.
+      const [title, slug] = [value.title ?? null, value.slug ?? null];
+      if (!(body === null || isLine(body, BODY)) || !isId(id)) return null;
+      if (!(title === null || isTitle(title)) || !(slug === null || isSlug(slug))) return null;
+      return kind === 'office' || kind === 'person' || kind === 'user'
+        ? { t, body, kind, id, title, slug }
+        : null;
     }
     case 'help':
-      return isText(body, BODY) ? { t, body } : null;
+      return isLine(body, BODY) ? { t, body } : null;
     case 'remove': {
-      const { message } = value;
-      return isId(message) ? { t, message } : null;
+      const { message, mark = null } = value;
+      return isId(message) && (mark === null || isText(mark, HASH)) ? { t, message, mark } : null;
     }
     case 'group_name': {
       const { name } = value;

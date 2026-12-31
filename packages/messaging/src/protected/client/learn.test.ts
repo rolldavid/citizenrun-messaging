@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import type { ContactView, ProtectedCore, ProtectedError, Uuid } from '../types.ts';
+import type { ContactView, ProtectedCore, ProtectedError, SealedPasskey, Uuid } from '../types.ts';
 import { kit } from '../testing/kit.ts';
+import { addPasskey, touch } from '../testing/passkeys.ts';
 
 // Whatever a server answers about somebody's list, in whatever order: random sequences of true, cut,
 // forged, former and doubled lists beside a model that is much simpler than the cores. Both cores run the
@@ -42,15 +43,23 @@ async function identity(account: Uuid, of: number, length = LENGTH): Promise<Ide
   const one = (await core.lists.first(start)).entry;
   await core.lists.accepted(one);
   chain.push(await entry(one));
+  let passkey: SealedPasskey | null = null;
   while (chain.length < length) {
-    twins.push(await entry((await core.lists.replace(start)).entry, true));
-    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
-    const next =
-      chain.length % 2 === 1
-        ? await core.recovery.create(secret, start)
-        : await core.recovery.remove(start);
-    await core.lists.accepted(next.entry);
-    chain.push(await entry(next.entry));
+    const twin = (await core.lists.replace(start)).entry;
+    twins.push(await entry(twin, true));
+    // Given up, and kept all the same by whoever it was sent to.
+    await core.lists.release(twin);
+    let next: Uint8Array;
+    if (passkey === null) {
+      const setup = await addPasskey(core, 1, start);
+      ({ entry: next, passkey } = setup);
+    } else {
+      const by = await touch(core, 1, passkey, start);
+      next = (await core.recovery.remove(passkey.device, start, by)).entry;
+      passkey = null;
+    }
+    await core.lists.accepted(next);
+    chain.push(await entry(next));
   }
   return { core, chain, twins };
 }
@@ -231,7 +240,7 @@ async function write(ada: ProtectedCore, ben: ProtectedCore, number: number, now
     previousPlace: null,
     now,
   });
-  await ada.chats.started(chat, now);
+  await ada.chats.started(chat, prepared.attempt, now);
   const { invitation } = prepared;
   if (invitation === null) throw new Error('nobody was let in');
   await ben.chats.join({
@@ -346,14 +355,12 @@ describe('any sequence of answers', () => {
         steps.push(named('honest', answer));
         await tell(own.core, ADA, model, answer, now);
         expect((await own.core.begin(now)).state).toBe(isLost ? 'replaced' : 'active');
-        const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
-        const next = own.core.recovery.create(secret, now);
+        const next = addPasskey(own.core, 2, now);
         if (isLost) await expect(next).rejects.toMatchObject({ code: 'device_not_active' });
         else if (isDoubled) await expect(next).rejects.toMatchObject({ code: 'own_list_fraud' });
         else {
-          // It has one already. Everything a device signs is open to it again.
-          await expect(next).rejects.toMatchObject({ code: 'list_invalid' });
-          const { entry } = await own.core.recovery.remove(now);
+          // Everything a device signs is open to it again.
+          const { entry } = await next;
           expect((await own.core.lists.accepted(entry)).list.number).toBe(LENGTH + 1);
         }
       } catch (error) {

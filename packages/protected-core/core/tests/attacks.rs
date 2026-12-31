@@ -6,13 +6,13 @@ use openmls_basic_credential::SignatureKeyPair;
 use pair::*;
 use protected_core::binding::{Kind, Role};
 use protected_core::chats::*;
-use protected_core::core::{ContactState, ContactView, Core, LearnInput};
+use protected_core::core::{ContactState, ContactView, Core, LearnInput, RecallNote};
 use protected_core::crypto::Crypto;
 use protected_core::error::Error;
-use protected_core::json::{Raw, Uid};
+use protected_core::json::{Hex, Raw, Uid};
 use protected_core::limits::TURN_MAX;
 use protected_core::lists::{Action, Class, Entry};
-use protected_core::recovery::PasskeySecret;
+use protected_core::recovery::{EntryWithCopy, PasskeySecret, Touch};
 use protected_core::state::DeviceState;
 use protected_core::wire::{id_of, Id};
 use serde_json::{json, Value};
@@ -35,6 +35,7 @@ fn begin_again(
     let role = |account| RoleOf {
         account,
         role: Role::Member,
+        since: None,
     };
     let (prepared, _) = by.core.chat_start(StartInput {
         chat: CHAT,
@@ -43,9 +44,12 @@ fn begin_again(
         roster: vec![role(ANN), role(BEN)],
         packages: vec![other.package()],
         previous_place: Some(after),
+        is_accepted: false,
+        invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     })?;
-    by.core.chat_started(&CHAT.0, now())?;
+    by.core.chat_started(&CHAT.0, prepared.attempt, now())?;
     by.keep();
     Ok(prepared)
 }
@@ -217,16 +221,38 @@ fn a_period_follows_the_one_before_and_the_last_one_ends_nothing_by_an_overflow(
     assert!(begin_again(&mut last, &mut ben, largest, 4).is_err());
 }
 
+/// And takes it off again.
+fn without_passkey(ben: &mut Phone, (output, sealed): (u8, Raw)) -> Result<EntryWithCopy, Error> {
+    let passkeys = ben.core.recovery_state(now()).unwrap().passkeys;
+    let secret = PasskeySecret::Prf {
+        credential: String::new(),
+        output: Raw(vec![output; 32]),
+    };
+    let touch = Touch {
+        held: Uid(ben.core.recovery_hold(&secret, now()).unwrap().0),
+        passkey: sealed,
+    };
+    ben.core
+        .recovery_remove(&passkeys[0].device.0, Some(&touch), now())
+}
+
 /// Ben's phone gets another entry on his list: a recovery key.
-fn longer_list(ben: &mut Phone, output: u8) {
+fn longer_list(ben: &mut Phone, output: u8) -> (u8, Raw) {
     let passkey = PasskeySecret::Prf {
         credential: "Y3JlZGVudGlhbA".into(),
         output: Raw(vec![output; 32]),
     };
-    let made = ben.core.recovery_create(&passkey, now()).unwrap();
-    ben.core.list_accepted(&made.entry, now()).unwrap();
-    ben.entries.push(made.entry);
+    let made = {
+        let held = ben.core.recovery_hold(&passkey, now()).unwrap().0;
+        ben.core.recovery_create(&held, None, now())
+    }
+    .unwrap();
+    ben.core
+        .list_accepted(&made.made.signed.entry, now())
+        .unwrap();
+    ben.entries.push(made.made.signed.entry);
     ben.keep();
+    (output, made.passkey.sealed)
 }
 
 /// A lost laptop and a server that helps it: the keys are true, but the chat has long gone on without them.
@@ -334,7 +360,11 @@ fn a_new_period_changes_neither_the_kind_nor_the_people_of_a_chat_of_two() {
     let mut eve = Phone::new(Uid(id_of([0xee; 16])));
     let mut ann = ann.again();
     ann.learn(&eve);
-    let role = |account, role| RoleOf { account, role };
+    let role = |account, role| RoleOf {
+        account,
+        role,
+        since: None,
+    };
     let start = |kind, roster: Vec<RoleOf>, package| StartInput {
         chat: CHAT,
         kind,
@@ -342,6 +372,9 @@ fn a_new_period_changes_neither_the_kind_nor_the_people_of_a_chat_of_two() {
         roster,
         packages: vec![package],
         previous_place: Some(1),
+        is_accepted: false,
+        invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
     let eves = Uid(eve.core.account());
@@ -396,7 +429,7 @@ fn a_text_says_which_text_its_author_had_read_last() {
     for text in [&keep, &sell, &yes] {
         anns.text(text);
     }
-    let first = json!({ "place": 2, "message": keep.message });
+    let first = json!({ "place": 2, "message": keep.message, "mark": keep.mark });
     assert_eq!(author_read(&mut ann, anns.at(2)), Value::Null);
     assert_eq!(author_read(&mut ann, anns.at(3)), Value::Null);
     // The question about selling stands above the answer, and Ben had not read it.
@@ -418,8 +451,150 @@ fn a_text_says_which_text_its_author_had_read_last() {
     on.text(&ann.seal(4, "So I keep it").unwrap());
     let mut next = on.at(7);
     next.period = 2;
-    let last = json!({ "place": 4, "message": yes.message });
+    let last = json!({ "place": 4, "message": yes.message, "mark": yes.mark });
     assert_eq!(author_read(&mut ben, next), last);
+}
+
+/// What a text says its author had read of the other person, and how many of theirs were missing.
+fn of_other(item: &Item) -> (Option<(Uid, Option<Hex<48>>)>, u32) {
+    let Item::Text {
+        read_of_other,
+        missed_of_other,
+        ..
+    } = item
+    else {
+        panic!("{item:?}")
+    };
+    let read = read_of_other.as_ref().map(|read| (read.message, read.mark));
+    (read, *missed_of_other)
+}
+
+/// The last text an author has read is often their own, and says nothing of a hole before it.
+#[test]
+fn a_text_says_what_its_author_has_read_of_the_other_person_and_how_much_was_missing() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    let first = ann.seal(1, "one").unwrap();
+    ann.seal(2, "two, which the server keeps back").unwrap();
+    let third = ann.seal(3, "three").unwrap();
+    queue.text(&first);
+    ann.read(&queue);
+    ben.read(&queue);
+    queue.text(&ben.seal(11, "I have one").unwrap());
+    queue.text(&third);
+    let ben_reads = ben.read(&queue);
+    assert_eq!(of_other(&ben_reads[1]), (None, 0));
+    ann.read(&queue);
+    // Read back or not, his own text is not what he has read of her.
+    queue.text(&ben.seal(12, "What have you sold?").unwrap());
+    ben.read(&queue);
+    let mut ben = ben.again();
+    queue.text(&ben.seal(13, "Tell me").unwrap());
+    let said = ann.read(&queue);
+    for item in &said {
+        assert_eq!(of_other(item), (Some((third.message, Some(third.mark))), 1));
+    }
+    let answer = ann.seal(4, "The house").unwrap();
+    queue.text(&answer);
+    ann.read(&queue);
+    ben.read(&queue);
+
+    // A new period forgets none of it.
+    let after = queue.0.len() as u64;
+    let prepared = begin_again(&mut ann, &mut ben, 2, after).unwrap();
+    ben.core.chat_skip(&CHAT.0, after, true, now()).unwrap();
+    join_again(&mut ben, &prepared, 2, after + 1).unwrap();
+    queue.0.push(None);
+    queue.text(&ben.seal(14, "All right").unwrap());
+    let mut next = queue.at(after + 2);
+    next.period = 2;
+    let (item, _) = ann.core.chat_open(next, now()).unwrap();
+    let all = (Some((answer.message, Some(answer.mark))), 1);
+    assert_eq!(of_other(&item), all);
+
+    // Nor does another chat of the two that takes the place of this one.
+    let role = |account| RoleOf {
+        account,
+        role: Role::Member,
+        since: None,
+    };
+    let other = Uid(id_of([0xc4; 16]));
+    let start = |chat, package| StartInput {
+        chat,
+        kind: Kind::Dm,
+        period: 1,
+        roster: vec![role(ANN), role(BEN)],
+        packages: vec![package],
+        previous_place: None,
+        is_accepted: true,
+        invites: Vec::new(),
+        roles_given: Vec::new(),
+        now: now(),
+    };
+    let package = ann.package();
+    let (prepared, _) = ben.core.chat_start(start(other, package)).unwrap();
+    ben.core
+        .chat_started(&other.0, prepared.attempt, now())
+        .unwrap();
+    let mut input = join_input(&prepared, Uid(ann.core.name().device));
+    input.expected.chat = other;
+    ann.core.chat_join(input).unwrap();
+    ann.core.chat_accept(&other.0, now()).unwrap();
+    let follow = |phone: &mut Phone, chat: Uid, previous: Uid| {
+        let of = json!({ "chat": chat, "previous": previous, "now": now() });
+        phone.core.call("chats.follows", of).map(|_| ())
+    };
+    follow(&mut ben, other, CHAT).unwrap();
+    follow(&mut ben, other, CHAT).unwrap();
+    let seal = |phone: &mut Phone, message: u8| {
+        let sealed = phone.core.chat_seal(SealInput {
+            chat: other,
+            message: Uid(id_of([message; 16])),
+            time: now(),
+            reply_to: None,
+            reply_mark: None,
+            content: json!({ "t": "text", "body": "on", "files": [] }).to_string(),
+            files: Vec::new(),
+        });
+        sealed.unwrap()
+    };
+    let open = |phone: &mut Phone, place: u64, sealed: &SealedText| {
+        let envelope = Envelope {
+            chat: other,
+            period: 1,
+            place,
+            kind: EnvelopeKind::Text,
+            message: Some(sealed.message),
+            bytes: sealed.envelope.clone(),
+        };
+        phone.core.chat_open(envelope, now()).unwrap().0
+    };
+    let new = seal(&mut ben, 15);
+    let item = open(&mut ann, 2, &new);
+    assert_eq!(of_other(&item), all);
+    let Item::Text { author_read, .. } = item else {
+        panic!()
+    };
+    let read = author_read.unwrap();
+    let last = (0, answer.message, Some(answer.mark));
+    assert_eq!((read.place, read.message, read.mark), last);
+    // Once something was read there, it goes by that.
+    follow(&mut ann, other, CHAT).unwrap();
+    let back = open(&mut ben, 2, &new);
+    assert_eq!(of_other(&back), all);
+    follow(&mut ben, other, CHAT).unwrap();
+    let item = open(&mut ann, 3, &seal(&mut ben, 16));
+    let Item::Text { author_read, .. } = &item else {
+        panic!()
+    };
+    assert_eq!(author_read.as_ref().map(|read| read.place), Some(2));
+    assert_eq!(of_other(&item), all);
+
+    // Only another chat of the same two.
+    let wrong = Some(Error::BindingMismatch);
+    assert_eq!(follow(&mut ben, other, other).err(), wrong);
+    let closed = Some(Error::ChatNotOpen);
+    assert_eq!(follow(&mut ben, other, CAT).err(), closed);
+    assert_eq!(follow(&mut ben, CAT, CHAT).err(), closed);
 }
 
 #[test]
@@ -546,6 +721,49 @@ fn rubbish_as_a_change_ends_the_period_and_nothing_else() {
 }
 
 #[test]
+fn a_phone_whose_clock_is_wrong_by_up_to_two_days_can_be_written_to() {
+    // The clock of whoever makes the package, against that of whoever uses it.
+    let made_at = |time: u64| {
+        let (mut ann, mut ben) = (Phone::new(ANN), Phone::new(BEN));
+        ann.learn(&ben);
+        ben.learn(&ann);
+        let (package, _, _) = ben.core.packages(1, false, time).unwrap().remove(0);
+        ben.keep();
+        let device = Uid(ben.core.name().device);
+        let package = DevicePackage {
+            account: BEN,
+            device,
+            package: Raw(package),
+        };
+        let prepared = start(&mut ann, vec![package])?;
+        ann.core
+            .chat_started(&CHAT.0, prepared.attempt, now())
+            .unwrap();
+        ben.core.chat_join(join_input(&prepared, device)).unwrap();
+        ben.core.chat_accept(&CHAT.0, now()).unwrap();
+        let mut queue = Queue(vec![None]);
+        queue.text(&ann.seal(1, "to a wrong clock").unwrap());
+        Ok::<_, Error>(bodies(&ben.read(&queue)))
+    };
+    let some_hours = 5 * 3_600 + 36 * 60;
+    let clocks = [
+        now(),
+        now() + some_hours,
+        now() + DAY,
+        now() + 2 * DAY - 60,
+        now() - some_hours,
+        now() - DAY,
+    ];
+    for time in clocks {
+        assert_eq!(made_at(time).unwrap(), ["to a wrong clock"], "{time}");
+    }
+    // The end does not move. A clock that is further off is told apart from a package that is not good.
+    for time in [now() + 2 * DAY + 60, now() + 400 * DAY, now() - 84 * DAY] {
+        assert_eq!(made_at(time), Err(Error::ClockWrong), "{time}");
+    }
+}
+
+#[test]
 fn an_old_package_does_not_get_in() {
     let (mut ann, mut ben) = (Phone::new(ANN), Phone::new(BEN));
     ann.learn(&ben);
@@ -560,7 +778,13 @@ fn an_old_package_does_not_get_in() {
         device,
         package: Raw(bytes),
     };
-    assert!(start(&mut ann, vec![package(old)]).is_err());
+    // Whether a package is good is looked at before its time.
+    let mut spoiled = old.clone();
+    *spoiled.last_mut().unwrap() ^= 1;
+    let refused = start(&mut ann, vec![package(spoiled)]);
+    assert_eq!(refused.err(), Some(Error::SignatureInvalid));
+    let refused = start(&mut ann, vec![package(old)]);
+    assert_eq!(refused.err(), Some(Error::ClockWrong));
     let mut fresh = ben.package().package.0;
     let good = fresh.clone();
     // Bytes 6 and 7 name the suite. The others are real ones, with and without a post-quantum part.
@@ -657,9 +881,16 @@ fn two_true_entries_under_one_number_end_the_trust_in_a_list() {
                 credential: "Y3JlZGVudGlhbA".into(),
                 output: Raw(vec![output; 32]),
             };
-            let made = phone.core.recovery_create(&passkey, now()).unwrap();
-            phone.core.list_accepted(&made.entry, now()).unwrap();
-            phone.entries.push(made.entry);
+            let made = {
+                let held = phone.core.recovery_hold(&passkey, now()).unwrap().0;
+                phone.core.recovery_create(&held, None, now())
+            }
+            .unwrap();
+            phone
+                .core
+                .list_accepted(&made.made.signed.entry, now())
+                .unwrap();
+            phone.entries.push(made.made.signed.entry);
         }
         ann.learn(&ben);
         let trusted = ann.core.contact(&BEN.0, now());
@@ -703,15 +934,108 @@ fn told(ann: &mut Phone, entries: &[&Vec<u8>], at: u64) -> Result<ContactView, E
     learned.map(|learned| learned.contact)
 }
 
+/// A new device knows nobody. What the copy says of a person counts there before the server shows them.
+#[test]
+fn a_restored_device_holds_what_it_is_shown_against_what_the_copy_says() {
+    let (mut ann, mut ben, _) = accepted();
+    longer_list(&mut ben, 1);
+    ann.learn(&ben);
+    let code = ann.core.number(&BEN.0, now()).unwrap().code;
+    assert!(ann.core.compare(&BEN.0, &code, now()).unwrap().0);
+    let known = ann.core.contact(&BEN.0, now());
+    let list = known.list.clone().unwrap();
+    let note = |number: u32, hash| RecallNote {
+        account: BEN,
+        identity: list.identity,
+        list_number: number,
+        list_hash: hash,
+        first_seen: 1_000,
+        compared_at: Some(2_000),
+    };
+    let whole = || note(2, list.hash);
+    let fresh = |notes: Vec<RecallNote>, is_former| {
+        let mut new = Phone::new(ANN);
+        new.core.recall(notes, is_former).unwrap();
+        new.keep();
+        new.again()
+    };
+    let all: Vec<_> = ben.entries.iter().collect();
+
+    let mut new = fresh(vec![whole()], false);
+    assert_eq!(new.core.contact(&BEN.0, now()).state, ContactState::None);
+    let false_one = Phone::new(BEN).entries[0].clone();
+    let mut fooled = new.again();
+    // The list it had, and longer ones of it. A shorter one says nothing.
+    assert_eq!(told(&mut new, &all[..1], now()), Err(Error::ListOlder));
+    let seen = told(&mut new, &all, now()).unwrap();
+    assert_eq!(
+        (seen.first_seen, seen.identity_changed_at),
+        (Some(1_000), None)
+    );
+    let compared = seen.compared.clone().unwrap();
+    assert!(compared.still_true && compared.at == 2_000);
+    assert_eq!(new.again().core.contact(&BEN.0, now()), seen);
+    assert!(new.store.keys().all(|key| !key.starts_with("recalled/")));
+    // Somebody it has met stays as it knows them.
+    let other = RecallNote {
+        first_seen: 1,
+        ..whole()
+    };
+    new.core.recall(vec![other], false).unwrap();
+    assert_eq!(new.core.contact(&BEN.0, now()), seen);
+
+    // Somebody else in Ben's place is a change with its line, and not a first meeting.
+    let seen = told(&mut fooled, &[&false_one], now()).unwrap();
+    assert_eq!(seen.identity_changed_at, Some(now()));
+    assert!(!seen.compared.unwrap().still_true);
+    let back = told(&mut fooled, &all, now()).unwrap();
+    assert_eq!(back.list.unwrap(), list);
+    assert_eq!(back.identity_changed_at, Some(now()));
+
+    // Another list under the same number.
+    let mut new = fresh(vec![note(2, Hex([7; 48]))], false);
+    assert_eq!(told(&mut new, &all, now()), Err(Error::ListFraud));
+    // Of two words about one identity the longer list counts, in either order.
+    for notes in [
+        [whole(), note(1, Hex([7; 48]))],
+        [note(1, Hex([7; 48])), whole()],
+    ] {
+        let mut new = fresh(notes.into(), false);
+        assert!(told(&mut new, &all, now()).is_ok());
+    }
+    // What was compared with an identity of before is over with it.
+    let mut new = fresh(vec![whole()], true);
+    let seen = told(&mut new, &all, now()).unwrap();
+    assert_eq!(seen.first_seen, Some(1_000));
+    assert!(!seen.compared.unwrap().still_true);
+    // Of no use, and refused as a whole.
+    let zero = vec![whole(), note(0, list.hash)];
+    let mut new = Phone::new(ANN);
+    assert_eq!(new.core.recall(zero, false), Err(Error::Malformed));
+    let seen = told(&mut new, &all, now()).unwrap();
+    assert!(seen.first_seen.unwrap() > 1_000);
+    // A word that cannot be read is as good as a change.
+    let mut new = fresh(vec![whole()], false);
+    let key = new.store.keys().find(|key| key.starts_with("recalled/"));
+    let key = key.unwrap().clone();
+    new.store.get_mut(&key).unwrap()[40] ^= 1;
+    let mut new = new.again();
+    new.core.begin(now()).unwrap();
+    new.keep();
+    assert!(!new.store.contains_key(&key));
+    let seen = told(&mut new.again(), &all, now()).unwrap();
+    assert!(seen.identity_changed_at.is_some());
+}
+
 /// Ben takes his stolen laptop off. The thief and the server want it back on the list Ann goes by.
 #[test]
 fn nothing_that_comes_in_makes_a_device_forget_what_it_knows_of_a_list() {
     let (mut ann, mut ben, _) = accepted();
     let mut thief = ben.again();
-    longer_list(&mut ben, 1);
+    let passkey = longer_list(&mut ben, 1);
     longer_list(&mut thief, 2);
     let shorter = ben.entries.clone();
-    let gone = ben.core.recovery_remove(now()).unwrap().entry;
+    let gone = without_passkey(&mut ben, passkey).unwrap().signed.entry;
     ben.core.list_accepted(&gone, now()).unwrap();
     ben.entries.push(gone);
     ann.learn(&ben);
@@ -771,9 +1095,9 @@ fn nothing_that_comes_in_makes_a_device_forget_what_it_knows_of_a_list() {
 fn a_former_identity_comes_back_as_a_change_and_with_all_that_was_known() {
     let (mut ann, mut ben, _) = accepted();
     let mut thief = ben.again();
-    longer_list(&mut ben, 1);
+    let passkey = longer_list(&mut ben, 1);
     longer_list(&mut thief, 2);
-    let gone = ben.core.recovery_remove(now()).unwrap().entry;
+    let gone = without_passkey(&mut ben, passkey).unwrap().signed.entry;
     ben.core.list_accepted(&gone, now()).unwrap();
     ben.entries.push(gone);
     ann.learn(&ben);
@@ -787,8 +1111,9 @@ fn a_former_identity_comes_back_as_a_change_and_with_all_that_was_known() {
         let mut ann = ann.again();
         for at in 0..turn {
             let false_one = Phone::new(BEN).entries[0].clone();
-            let seen = told(&mut ann, &[&false_one], now() + at).unwrap();
-            assert_eq!(seen.identity_changed_at, Some(now() + at));
+            let time = now() + at;
+            let seen = told(&mut ann, &[&false_one], time).unwrap();
+            assert_eq!(seen.identity_changed_at, Some(time));
         }
         let false_one = ann.core.contact(&BEN.0, now());
         // Two true lists of one identity: that one does not come back, and nothing else changes.
@@ -848,6 +1173,10 @@ fn an_answer_brings_one_new_identity_and_nobody_is_shut_out_by_many() {
             request: None,
             contract: 1,
             gone: None,
+            expects: None,
+            copy: None,
+            signer_copy: None,
+            touch: None,
         };
         entry.sign(&crypto, &keys, None).unwrap()
     };
@@ -904,7 +1233,7 @@ fn a_device_comes_back_to_its_own_list() {
     }
     // Taken off its own list in the meantime, it is removed and not replaced.
     let mut lost = ben.again();
-    let gone = ben.again().core.list_replace(now()).unwrap().entry;
+    let gone = ben.again().core.list_replace(now()).unwrap().signed.entry;
     let mut longer = all.clone();
     longer.push(&gone);
     told(&mut lost, &[&Phone::new(BEN).entries[0].clone()], now()).unwrap();
@@ -941,6 +1270,10 @@ fn false_first(account: Uid, device: Id) -> (Raw, SignatureKeyPair) {
         request: None,
         contract: 1,
         gone: None,
+        expects: None,
+        copy: None,
+        signer_copy: None,
+        touch: None,
     };
     (Raw(entry.sign(&crypto, &keys, None).unwrap()), keys)
 }
@@ -970,10 +1303,14 @@ fn a_false_list_with_the_own_id_in_it_is_a_foreign_one_as_well() {
             output: Raw(vec![1; 32]),
         };
         let signed = [
-            ben.core.list_remove(device, now()).err(),
+            ben.core.list_remove(device, None, now()).err(),
             ben.core.list_replace(now()).err(),
-            ben.core.recovery_create(&secret, now()).err(),
-            ben.core.recovery_remove(now()).err(),
+            {
+                let held = ben.core.recovery_hold(&secret, now()).unwrap().0;
+                ben.core.recovery_create(&held, None, now())
+            }
+            .err(),
+            ben.core.recovery_remove(&device, None, now()).err(),
         ];
         assert_eq!(signed, [Some(Error::DeviceNotActive); 4]);
         assert_eq!(told(&mut ben, &all[..1], now()), Err(Error::ListOlder));
@@ -986,7 +1323,7 @@ fn a_false_list_with_the_own_id_in_it_is_a_foreign_one_as_well() {
     assert_eq!(bodies(&ann.read(&queue)), ["still here"]);
 
     // Taken off its own list in the meantime, with its id in the false one: it is removed.
-    let gone = ben.again().core.list_replace(now()).unwrap().entry;
+    let gone = ben.again().core.list_replace(now()).unwrap().signed.entry;
     let longer: Vec<_> = all.iter().copied().chain([&gone]).collect();
     told(&mut ben, &[&false_first(BEN, id).0 .0], now()).unwrap();
     assert_eq!(ben.core.state(), DeviceState::Replaced);
@@ -1038,6 +1375,10 @@ fn a_reset_on_a_false_list_ends_the_true_one_as_well() {
     assert_eq!(ben.core.state(), DeviceState::Active);
 }
 
+fn all_of(phone: &Phone) -> Vec<Raw> {
+    phone.entries.iter().cloned().map(Raw).collect()
+}
+
 /// The own list as well: the server gives a device the list of before, or two of them.
 #[test]
 fn a_device_does_not_forget_its_own_list_either() {
@@ -1056,6 +1397,7 @@ fn a_device_does_not_forget_its_own_list_either() {
     assert_eq!(ben.core.own_list(now()).unwrap(), own);
     assert!(ben.core.list_accepted(false_one, now()).is_err());
     assert_eq!(ben.core.own_list(now()).unwrap(), own);
+    assert_eq!(ben.core.list_own_from(0), all_of(&ben));
     // Somebody with its keys signs another entry: this is found and stays.
     let seen = told(&mut ben, &[&one, &thief.entries[1]], now()).unwrap();
     assert_eq!(seen.state, ContactState::Fraud);
@@ -1065,16 +1407,22 @@ fn a_device_does_not_forget_its_own_list_either() {
         assert_eq!(phone.core.contact(&BEN.0, now()).state, ContactState::Fraud);
         assert_eq!(phone.core.own_list(now()).unwrap(), own);
     }
+    // Nor is anything of it given back to a server that has lost entries.
+    assert!(ben.core.list_own_from(0).is_empty());
     // Nothing more is built on a list there are two of. Writing goes on.
     let passkey = PasskeySecret::Prf {
         credential: "Y3JlZGVudGlhbA".into(),
         output: Raw(vec![7; 32]),
     };
-    let made = ben.core.recovery_create(&passkey, now()).map(|_| ());
+    let made = {
+        let held = ben.core.recovery_hold(&passkey, now()).unwrap().0;
+        ben.core.recovery_create(&held, None, now())
+    }
+    .map(|_| ());
     assert_eq!(made, Err(Error::OwnListFraud));
     let mut other = Core::open(BEN.0, Class::Web, key(), Vec::new(), None).unwrap();
     other.begin(now()).unwrap();
-    let code = other.link_show(now()).unwrap();
+    let code = other.link_show(&all_of(&ben), now()).unwrap();
     let read = ben.core.link_read(&code.text, &code.offer.0, now());
     assert_eq!(read.map(|_| ()), Err(Error::OwnListFraud));
     assert_eq!(ben.core.state(), DeviceState::Active);
@@ -1098,7 +1446,12 @@ fn an_entry_from_days_ahead_waits_and_accuses_nobody() {
         credential: "Y3JlZGVudGlhbA".into(),
         output: Raw(vec![1; 32]),
     };
-    let made = ben.core.recovery_create(&passkey, late).unwrap().entry;
+    let made = {
+        let held = ben.core.recovery_hold(&passkey, late).unwrap().0;
+        ben.core.recovery_create(&held, None, late)
+    }
+    .unwrap();
+    let (made, sealed) = (made.made.signed.entry, made.passkey.sealed);
     ben.core.list_accepted(&made, late).unwrap();
     let one = ben.entries[0].clone();
     let all = [&one, &made];
@@ -1126,7 +1479,7 @@ fn an_entry_from_days_ahead_waits_and_accuses_nobody() {
     );
     assert_eq!(cat.core.contact(&BEN.0, now()).state, ContactState::None);
     // The own list goes on when the own clock is behind again.
-    ben.core.recovery_remove(now()).unwrap();
+    without_passkey(&mut ben, (1, sealed)).unwrap();
 }
 
 fn a_change() -> ChangeInput {
@@ -1135,6 +1488,8 @@ fn a_change() -> ChangeInput {
         add: vec![],
         remove: vec![],
         roster: vec![],
+        invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     }
 }
@@ -1207,43 +1562,37 @@ fn a_request_stays_one_when_the_device_was_taken_out_and_in_again() {
     ben = ben.again();
     assert_eq!(ben.state(), ChatState::Out);
     let prepared = PreparedStart {
+        attempt: change.attempt,
         chat: CHAT,
         period: 1,
         place: 0,
         epoch: 0,
         invitation: change.invitation,
+        roster: None,
+        unusable: vec![],
     };
     join_again(&mut ben, &prepared, 1, 2).unwrap();
     is_asked(&mut ben);
 }
 
+/// The other devices of Ben would take a start of his own for his yes.
 #[test]
-fn a_request_stays_one_through_a_period_of_the_own_device() {
+fn a_chat_that_waits_for_a_yes_begins_nothing() {
     let (mut ann, mut ben, _) = pair();
-    loses_a_change(&mut ben, 2);
-    let role = |account| RoleOf {
-        account,
-        role: Role::Member,
-    };
-    let (prepared, _) = ben
-        .core
-        .chat_start(StartInput {
-            chat: CHAT,
-            kind: Kind::Dm,
-            period: 2,
-            roster: vec![role(ANN), role(BEN)],
-            packages: vec![ann.package()],
-            previous_place: Some(2),
-            now: now(),
-        })
-        .unwrap();
-    ben.keep();
-    // Not even with the start.
-    assert_eq!(ben.seal(90, "from nobody").err(), Some(Error::Held));
-    ben.core.chat_started(&CHAT.0, now()).unwrap();
-    ben.keep();
+    // Neither where it stands, nor after a loss, nor once the device is out.
+    let refused = begin_again(&mut ben, &mut ann, 2, 1);
+    assert_eq!(refused.err(), Some(Error::Held));
     is_asked(&mut ben);
-    // For Ann, who began it all, the chat goes on.
+    loses_a_change(&mut ben, 2);
+    let refused = begin_again(&mut ben, &mut ann, 2, 2);
+    assert_eq!(refused.err(), Some(Error::Held));
+    ben = ben.again();
+    assert_eq!(ben.state(), ChatState::Broken);
+    // With the yes it goes, and Ann, who began it all, goes on.
+    ben.core.chat_accept(&CHAT.0, now()).unwrap();
+    let prepared = begin_again(&mut ben, &mut ann, 2, 2).unwrap();
+    ben = ben.again();
+    ben.seal(1, "hello").unwrap();
     let brief = join_again(&mut ann, &prepared, 2, 3).unwrap();
     assert_eq!(brief.state, ChatState::Active);
 }
@@ -1274,4 +1623,110 @@ fn a_yes_counts_in_a_chat_that_has_to_begin_anew_first() {
     let brief = join_again(&mut ben, &prepared, 2, 3).unwrap();
     assert_eq!(brief.state, ChatState::Active);
     ben.seal(1, "hello").unwrap();
+}
+
+/// Texts of Ann with a change of hers in the middle, as the server gives them.
+fn a_page(ann: &mut Phone, queue: &mut Queue) -> Vec<Envelope> {
+    let from = queue.0.len() as u64;
+    for number in 1..=4 {
+        queue.text(&ann.seal(number, "before the change").unwrap());
+        ann.read(queue);
+    }
+    queue.change(&ann.renew());
+    ann.read(queue);
+    for number in 5..=7 {
+        queue.text(&ann.seal(number, "after the change").unwrap());
+    }
+    (from + 1..=queue.0.len() as u64)
+        .map(|place| queue.at(place))
+        .collect()
+}
+
+#[test]
+fn a_page_is_read_like_its_envelopes_one_by_one_wherever_the_application_ends() {
+    let (mut ann, ben, mut queue) = accepted();
+    let page = a_page(&mut ann, &mut queue);
+    assert_eq!(ben.reads_like_singles(&page), 8);
+}
+
+/// The server spoils one place: the first, one in the middle, that of the change, or the last.
+#[test]
+fn a_refused_envelope_costs_no_other_one_of_its_page() {
+    let (mut ann, ben, mut queue) = accepted();
+    let good = a_page(&mut ann, &mut queue);
+    let spoil: [&dyn Fn(&mut Envelope); 5] = [
+        &|one| one.bytes.0[200] ^= 1,
+        &|one| one.bytes.0.truncate(9),
+        &|one| one.period = 2,
+        &|one| one.message = one.message.map(|_| CHAT),
+        // The text of another place, which comes once more in its own.
+        &|one| (one.bytes, one.message) = (good[6].bytes.clone(), good[6].message),
+    ];
+    for at in 0..good.len() {
+        for spoil in spoil {
+            let (mut ann, mut queue) = (ann.again(), Queue(queue.0.clone()));
+            let mut page: Vec<Envelope> = (2..=9).map(|place| queue.at(place)).collect();
+            spoil(&mut page[at]);
+            let was = &good[at];
+            if (&page[at].bytes, page[at].message, page[at].period) == (&was.bytes, was.message, 1)
+            {
+                continue;
+            }
+            assert_eq!(ben.reads_like_singles(&page), 8, "spoiled at {at}");
+            // The others came through, and the chat goes on with the next one.
+            let mut ben = ben.again();
+            let read = ben.core.chat_open_page(&page, now()).unwrap();
+            ben.keep();
+            ann.read(&queue);
+            let is_text = |item: &&Item| matches!(item, Item::Text { .. });
+            let texts = read.items.iter().filter(is_text).count();
+            if at == 4 {
+                assert_eq!((texts, read.status.state), (4, ChatState::Broken));
+                continue;
+            }
+            assert_eq!(texts, 6);
+            let mut ben = ben.again();
+            queue.text(&ann.seal(9, "and on").unwrap());
+            assert_eq!(bodies(&ben.read(&queue)), ["and on"]);
+        }
+    }
+}
+
+/// A list that is missing stops the page there: what came before counts, and it goes on once it is known.
+#[test]
+fn a_page_stops_where_a_list_is_missing() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    queue.text(&ann.seal(1, "from the first phone").unwrap());
+    ann.read(&queue);
+    longer_list(&mut ann, 1);
+    let change = ann.renew();
+    queue.change(&change);
+    ann.read(&queue);
+    queue.text(&ann.seal(2, "with a longer list").unwrap());
+    let page: Vec<Envelope> = (2..=4).map(|place| queue.at(place)).collect();
+    assert_eq!(ben.reads_like_singles(&page), 1);
+    let read = ben.core.chat_open_page(&page, now()).unwrap();
+    ben.keep();
+    assert_eq!(read.stopped, Some(Error::ListOlder));
+    assert_eq!(bodies(&read.items), ["from the first phone"]);
+    ben.learn(&ann);
+    let rest = ben.core.chat_open_page(&page[1..], now()).unwrap();
+    assert_eq!((rest.items.len(), rest.stopped), (2, None));
+}
+
+#[test]
+fn a_page_holds_one_chat_and_at_least_one_envelope() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    let mut page = a_page(&mut ann, &mut queue);
+    page[3].chat = CAT;
+    let refused = |read: Result<OpenedPage, Error>| read.map(|_| ()).unwrap_err();
+    assert_eq!(
+        refused(ben.core.chat_open_page(&page, now())),
+        Error::Malformed
+    );
+    assert_eq!(
+        refused(ben.core.chat_open_page(&[], now())),
+        Error::Malformed
+    );
+    assert_eq!(bodies(&ben.read(&queue)).len(), 8);
 }

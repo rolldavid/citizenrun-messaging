@@ -152,6 +152,66 @@ impl Roster {
             .map(|(account, _)| *account)
     }
 
+    /// Whether somebody may be named as the one who follows. They may have said meanwhile that they leave
+    /// too, and whoever named them, a phone of their own for one, had not read it: everybody before them in
+    /// the line has to be gone.
+    fn may_follow(&self, account: &Id, gone: &BTreeSet<Id>) -> bool {
+        let others = gone.iter().filter(|one| *one != account);
+        self.heir(gone) == Some(*account) || self.heir(&others.copied().collect()) == Some(*account)
+    }
+
+    /// What a person is shown of a group and says yes to: who is in it, as what, and since which change.
+    pub fn people_hash(&self, crypto: &Crypto) -> Result<Hash> {
+        let mut shown = self.clone();
+        for person in shown.0.values_mut() {
+            person.list = None;
+        }
+        crypto.hash(&shown.bytes())
+    }
+
+    /// Whether everybody in `after` has the number that a change from here gives: whoever is new or has
+    /// another role the next one, and all others the one they had. It decides who follows an owner.
+    pub fn numbers_follow(&self, after: &Self) -> bool {
+        let next = self.next_since();
+        let all = &mut after.0.iter();
+        all.all(|(account, person)| person.since == self.since_or(next, account, person.role))
+    }
+    /// The number of somebody whom a change from here gives this role.
+    pub fn since_with(&self, account: &Id, role: Role) -> u32 {
+        self.since_or(self.next_since(), account, role)
+    }
+    fn since_or(&self, next: u32, account: &Id, role: Role) -> u32 {
+        let same = self.0.get(account).filter(|old| old.role == role);
+        same.map_or(next, |old| old.since)
+    }
+
+    /// Who leads: the owner who is not gone, else the one who follows.
+    pub fn leader(&self, gone: &BTreeSet<Id>) -> Option<Id> {
+        let owners = self.0.iter();
+        let owners = owners.filter(|(one, p)| p.role == Role::Owner && !gone.contains(*one));
+        let first = owners.min_by_key(|(one, person)| (person.since, **one));
+        first.map(|(one, _)| *one).or_else(|| self.heir(gone))
+    }
+
+    /// Whoever is new in `after`, or in a role that is not due to them. A device does that on the word of its
+    /// own person alone. The server's word is enough for the rest: somebody invited comes in, and the one who
+    /// follows the owner leads.
+    pub fn not_due(&self, after: &Self, gone: &BTreeSet<Id>) -> Vec<(Id, Role)> {
+        let heir = self.heir(gone);
+        let is_due = |account: &Id, role: Role| {
+            let before = self.0.get(account).map(|old| old.role);
+            let joins = before == Some(Role::Invited) && role == Role::Member;
+            let follows = role == Role::Owner && heir == Some(*account);
+            before == Some(role) || joins || follows
+        };
+        let all = after
+            .0
+            .iter()
+            .map(|(account, person)| (*account, person.role));
+        all.filter(|(account, role)| !is_due(account, *role))
+            .collect()
+    }
+
     /// The number a change gives to everybody whose role it changes.
     pub fn next_since(&self) -> u32 {
         let last = self.0.values().map(|p| p.since).max();
@@ -276,8 +336,9 @@ pub fn is_listed(devices: &[crate::lists::Listed], leaf: &Leaf) -> bool {
         .any(|d| d.class != Class::Recovery && d.device == leaf.name.device && d.key == leaf.key)
 }
 
-/// Everybody in the group belongs there. Answers with the people whose list is not known here yet: of
-/// them nothing is shown before it is.
+/// Everybody in the group belongs there. Answers with the people of whom no list is known here yet: of
+/// them nothing is shown before it is. Of whom one is known, it has to be the list the roster names:
+/// `ListOlder` until it is learned, and for good when somebody has put another device under that name.
 pub fn check_members(lists: &impl Lists, roster: &Roster, leaves: &[Leaf]) -> Result<BTreeSet<Id>> {
     if leaves.len() > GROUP_DEVICES {
         return Err(Error::TooManyDevices);
@@ -293,7 +354,7 @@ pub fn check_members(lists: &impl Lists, roster: &Roster, leaves: &[Leaf]) -> Re
             Ok(devices) => {
                 known.insert(*account, devices);
             }
-            Err(Error::ListOlder) => {
+            Err(Error::ListOlder) if lists.list(account).is_none() => {
                 unchecked.insert(*account);
             }
             Err(other) => return Err(other),
@@ -351,8 +412,8 @@ pub fn check_people(
     let mut role = before.0.get(by).ok_or(Error::ChangeRefused)?.role;
     let left: BTreeSet<Id> = gone.leaving.iter().copied().collect();
     // Once every owner has said that they leave, anybody may name the one who follows.
-    let heir = before.heir(&left);
-    if role != Role::Owner && role_after(by) == Some(Role::Owner) && heir != Some(*by) {
+    let is_named = role_after(by) == Some(Role::Owner);
+    if role != Role::Owner && is_named && !before.may_follow(by, &left) {
         // That the last owner's account is closed is the server's word, and nobody but the one who
         // follows acts on it. A device that has not heard of it asks the server first.
         let all = left.iter().chain(gone.closed.iter()).copied().collect();
@@ -367,7 +428,7 @@ pub fn check_people(
         None => kind == Kind::Group && may_place(person),
         Some(old) => {
             let joins = old.role == Role::Invited && person.role == Role::Member;
-            let follows = person.role == Role::Owner && heir == Some(*account);
+            let follows = person.role == Role::Owner && before.may_follow(account, &left);
             old.role == person.role || joins || follows || may_all
         }
     };
@@ -414,21 +475,13 @@ pub fn check_change(lists: &impl Lists, change: &Change<'_>) -> Result<()> {
             stopped: &[],
         },
     )?;
+    if !before.numbers_follow(after) {
+        return refused;
+    }
     for (account, person) in &after.0 {
         let Some(old) = before.0.get(account) else {
-            if person.since != before.next_since() {
-                return refused;
-            }
             continue;
         };
-        let since = if old.role == person.role {
-            old.since
-        } else {
-            before.next_since()
-        };
-        if person.since != since {
-            return refused;
-        }
         match (old.list, person.list) {
             (Some((identity, number)), Some((now, next))) if identity == now => {
                 if next < number {
@@ -455,7 +508,7 @@ pub fn check_change(lists: &impl Lists, change: &Change<'_>) -> Result<()> {
     let touched: BTreeSet<Id> = after
         .0
         .iter()
-        .filter(|(account, person)| before.0.get(*account) != Some(person))
+        .filter(|(account, person)| before.0.get(*account).map(|old| old.list) != Some(person.list))
         .map(|(account, _)| *account)
         .chain(
             added

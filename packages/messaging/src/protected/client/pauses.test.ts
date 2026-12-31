@@ -13,8 +13,8 @@ afterEach(() => {
   world = new World();
 });
 
-/** The server fails on Ann's texts for three hours. One waits. */
-async function waits(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
+/** The server fails on Ann's texts for some hours. One waits. */
+async function waits(hours = 3): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
   const [ann, ben] = [await world.device('ann'), await world.device('ben')];
   const chat = await ann.engine.begin(ben.account);
   await ann.write(chat, 'one');
@@ -25,7 +25,7 @@ async function waits(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
   world.office.fault = (route, device) =>
     device === ann.id && route.endsWith('/texts') ? 'lost' : null;
   await ann.write(chat, 'three');
-  await world.pass(3 * 3_600);
+  await world.pass(hours * 3_600);
   // Until its next pause has just begun.
   world.office.asked();
   while (texts(ann) === 0) await world.pass(10);
@@ -38,13 +38,36 @@ const heals = (): void => {
 };
 
 describe('a pause of a chat with a text that waits', () => {
-  it('is never longer than five minutes', async () => {
-    const { ann, ben, chat } = await waits();
-    await world.pass(3_600);
-    expect(texts(ann)).toBeLessThan(15);
+  it.each([
+    ['five minutes in the first two hours', 0.5, 300],
+    ['half an hour after them', 3, 1_800],
+    ['two hours after a third of a day', 12, 7_200],
+  ])('is never longer than %s', async (_name, hours, longest) => {
+    const { ann, ben, chat } = await waits(hours);
+    await world.pass(longest * 3);
+    expect(texts(ann)).toBeGreaterThan(1);
+    expect(texts(ann)).toBeLessThan(5);
     heals();
-    await world.pass(300);
+    await world.pass(longest);
     expect(await ben.reads(chat)).toContain('other: three');
+  });
+
+  it('costs few requests a day, also with several chats and after a restart', async () => {
+    const { ann } = await waits(0.5);
+    const routes = ['/texts', '/protected-chats'];
+    world.office.fault = (route, device) =>
+      device === ann.id && routes.some((one) => route.endsWith(one)) ? 'lost' : null;
+    for (const name of ['cat', 'dan', 'eve']) {
+      await ann.write(await ann.engine.begin((await world.device(name)).account), 'hello');
+    }
+    await world.pass(8 * 3_600);
+    const waiting = [...ann.engine.kept.chats.values()].filter((one) => one.hasOutgoing);
+    expect(waiting).toHaveLength(4);
+    await ann.restart();
+    await world.pass(3_600);
+    world.office.asked();
+    await world.pass(24 * 3_600);
+    expect(world.office.asked(ann.account).length).toBeLessThan(150);
   });
 
   it.each([

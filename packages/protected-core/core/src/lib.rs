@@ -5,10 +5,15 @@
 //! of the messaging package names each and describes every format. Nobody outside has examined this.
 #![forbid(unsafe_code)]
 
+/// The tests inside share the world of those outside.
+#[cfg(test)]
+extern crate self as protected_core;
+
 pub mod binding;
 mod books;
 pub mod call;
 pub mod chats;
+pub mod copy;
 pub mod core;
 pub mod crypto;
 pub mod error;

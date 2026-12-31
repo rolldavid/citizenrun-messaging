@@ -23,7 +23,7 @@ import type {
   WaitReason,
 } from './rows.ts';
 import type { Why } from './rests.ts';
-import { isAsked, isDeclined, onScreen } from './rows.ts';
+import { hasMark, isAsked, isDeclined, keyOfText, onScreen } from './rows.ts';
 
 // What a screen draws of the protected chats: plain data, times in seconds, no key and no handle of the
 // core. Words, names and pictures of people are the application's.
@@ -434,6 +434,24 @@ async function seenUpTo(kept: Kept, { chat, otherRead }: ChatRow): Promise<numbe
   const read = otherRead === null ? null : ((await kept.get('texts', otherRead)) as Line | null);
   return read?.chat === chat ? read.place : null;
 }
+/** The text that is answered, by its id and its mark. Null when it is not here. */
+async function answeredBy(
+  kept: Kept,
+  { chat, replyMark }: TextRow,
+  message: Uuid,
+  page: ReadonlyMap<Uuid, TextRow>,
+): Promise<TextRow | null> {
+  const { kind = 'group', people = [] } = kept.chats.get(chat) ?? {};
+  const isIt = (text: TextRow | null): text is TextRow =>
+    text?.chat === chat && (replyMark === undefined || hasMark(text, replyMark, kind));
+  const near = page.get(message) ?? null;
+  if (isIt(near)) return near;
+  for (const key of [message, ...people.map((one) => keyOfText(chat, one, message))]) {
+    const text = (await kept.get('texts', key)) as TextRow | null;
+    if (isIt(text)) return text;
+  }
+  return null;
+}
 async function textView(
   kept: Kept,
   order: number,
@@ -461,9 +479,7 @@ async function textView(
     (row.isUnsure !== 'place' || (kept.chats.get(chat)?.status?.place ?? 0) > order);
   let replyTo: Extract<LineView, { type: 'text' }>['replyTo'] = null;
   if (row.replyTo !== null && !isHidden) {
-    const known =
-      page.get(row.replyTo) ?? ((await kept.get('texts', row.replyTo)) as TextRow | null);
-    const answered = known?.chat === chat ? known : null;
+    const answered = await answeredBy(kept, row, row.replyTo, page);
     const by = answered?.from.account ?? null;
     replyTo = {
       message: row.replyTo,

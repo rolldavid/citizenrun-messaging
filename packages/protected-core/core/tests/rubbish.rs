@@ -10,7 +10,7 @@ use protected_core::error::Error;
 use protected_core::json::{Hex, Raw, Uid};
 use protected_core::limits::{COUNT_MAX, TURN_MAX};
 use protected_core::lists::Class;
-use protected_core::text::{read_content, LogState, Seen, Text, TextAt};
+use protected_core::text::{read_content, LogState, Marked, Seen, Text, TextAt};
 use protected_core::tree::{cut_tree, cut_welcome, whole_tree};
 use protected_core::wire::id_of;
 use serde_json::{json, Value};
@@ -161,6 +161,8 @@ struct Phone {
     /// How many changed inputs were refused, and how many went through all the same.
     refused: u32,
     taken: u32,
+    /// What a passkey gave. Each copy holds it under a name of its own.
+    secret: Option<Value>,
 }
 impl Phone {
     fn new(account: &'static str) -> Self {
@@ -173,6 +175,7 @@ impl Phone {
             refused: 0,
             taken: 0,
             passing: Vec::new(),
+            secret: None,
         }
     }
     fn copy(&self) -> Core {
@@ -182,21 +185,45 @@ impl Phone {
         }
         copy
     }
+    fn hold(&mut self, secret: &Value) -> Value {
+        self.secret = Some(secret.clone());
+        self.ask("recovery.hold", secret.clone())["value"]["held"].clone()
+    }
+    /// A copy, and the same input for it.
+    fn copy_for(&self, input: &Value) -> (Core, Value) {
+        let (mut copy, mut input) = (self.copy(), input.clone());
+        if input.get("held").is_some() {
+            let secret = self.secret.clone().unwrap();
+            let held = copy.call("recovery.hold", secret).unwrap();
+            input["held"] = held["value"]["held"].clone();
+        }
+        if input["touch"].is_object() {
+            let secret = self.secret.clone().unwrap();
+            let held = copy.call("recovery.hold", secret).unwrap();
+            input["touch"]["held"] = held["value"]["held"].clone();
+        }
+        (copy, input)
+    }
     fn ask(&mut self, name: &str, input: Value) -> Value {
-        let mut copy = self.copy();
+        let (mut copy, mut of_copy) = self.copy_for(&input);
         for n in 0..VARIANTS {
-            let spoiled = spoil(&input, &mut self.noise);
-            if copy.call(name, spoiled).is_ok() {
-                self.taken += 1;
-                copy = self.copy();
-            } else {
-                self.refused += 1;
+            let spoiled = spoil(&of_copy, &mut self.noise);
+            let is_other_time = spoiled.get("now") != input.get("now");
+            let answer = copy.call(name, spoiled);
+            match &answer {
+                Ok(_) => self.taken += 1,
+                Err(_) => self.refused += 1,
+            }
+            // What a passkey gave is gone as soon as its time is said to be over.
+            let is_over = is_other_time && answer == Err(Error::PasskeyCancelled);
+            if answer.is_ok() || is_over {
+                (copy, of_copy) = self.copy_for(&input);
             }
             // A wrong piece ends its file. Else: once nothing but refusals came before it, the true call does what it did.
             if n % 50 == 49 && name != "files.piece" {
-                let answer = copy.call(name, input.clone());
+                let answer = copy.call(name, of_copy.clone());
                 assert!(answer.is_ok(), "{name}: {answer:?}");
-                copy = self.copy();
+                (copy, of_copy) = self.copy_for(&input);
             }
         }
         if name.starts_with("files.") || name == "link.read" {
@@ -221,12 +248,18 @@ impl Phone {
         )
     }
     fn open(&mut self, chat: &str, place: u64, kind: &str, message: Option<u8>, bytes: &Value) {
-        let answer = self.ask(
-            "chats.open",
-            json!({ "envelope": { "chat": chat, "period": 1, "place": place, "kind": kind,
-                "message": message.map(|m| Uid(id_of([m; 16]))), "bytes": bytes }, "now": now() }),
-        );
-        assert_ne!(answer["item"]["type"], "unreadable", "{answer}");
+        let message = message.map(|m| Uid(id_of([m; 16])));
+        let envelope = json!({ "chat": chat, "period": 1, "place": place, "kind": kind,
+            "message": message, "bytes": bytes });
+        // By turns alone and as a page.
+        let item = if place.is_multiple_of(2) {
+            let input = json!({ "envelopes": [envelope], "now": now() });
+            self.ask("chats.openPage", input)["items"][0].clone()
+        } else {
+            let input = json!({ "envelope": envelope, "now": now() });
+            self.ask("chats.open", input)["item"].clone()
+        };
+        assert!(item["type"] != "unreadable" && item.is_object(), "{item}");
     }
 }
 fn open(account: &str, store: &BTreeMap<String, Vec<u8>>) -> Core {
@@ -297,6 +330,13 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
         phone.ask("lists.contact", json!({ "account": account, "now": now() }));
     }
     ann.ask("lists.own", time.clone());
+    let note = json!({ "account": CHAT, "identity": "07".repeat(48), "listNumber": 3,
+        "listHash": "08".repeat(48), "firstSeen": 5, "comparedAt": 6 });
+    ann.ask(
+        "lists.recall",
+        json!({ "notes": [note], "isFormer": false }),
+    );
+    ann.ask("lists.ownFrom", json!({ "after": 0 }));
     let number = ann.ask("numbers.make", json!({ "account": BEN, "now": now() }));
     let code = &number["value"]["code"];
     assert!(code.is_string());
@@ -319,7 +359,11 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
             "packages": [{ "account": BEN, "device": device, "package": package }] }),
     );
     let of_chat = json!({ "chat": CHAT, "now": now() });
-    ann.ask("chats.started", of_chat.clone());
+    let attempt = &started["prepared"]["attempt"];
+    ann.ask(
+        "chats.started",
+        json!({ "chat": CHAT, "attempt": attempt, "now": now() }),
+    );
     let input = join(&started["prepared"], CHAT, "dm", 1, json!([ANN, BEN]));
     ben.ask("chats.join", input);
     ben.ask("chats.acceptRequest", of_chat.clone());
@@ -355,15 +399,20 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
 
     // A second device by its code.
     let roster = json!([{ "account": ANN, "role": "owner" }]);
-    ann.ask(
+    let begun = ann.ask(
         "chats.start",
         json!({ "chat": OWN, "kind": "own", "period": 1, "previousPlace": null, "now": now(),
             "roster": roster, "packages": [] }),
     );
-    ann.ask("chats.started", json!({ "chat": OWN, "now": now() }));
+    let attempt = &begun["prepared"]["attempt"];
+    ann.ask(
+        "chats.started",
+        json!({ "chat": OWN, "attempt": attempt, "now": now() }),
+    );
     let mut tablet = Phone::new(ANN);
     tablet.ask("begin", time.clone());
-    let shown = tablet.ask("link.show", time.clone());
+    let entries = ann.ask("lists.ownFrom", json!({ "after": 0 }))["value"].clone();
+    let shown = tablet.ask("link.show", json!({ "entries": entries, "now": now() }));
     ann.ask(
         "link.read",
         json!({ "text": shown["text"], "offer": shown["offer"], "now": now() }),
@@ -384,33 +433,74 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
     let summary = ann.seal(OWN, 2, summary)["envelope"].clone();
     tablet.open(OWN, 3, "text", Some(2), &summary);
 
-    // The archive and the way back.
+    // The copy and the way back.
     let secret = json!({ "type": "prf", "credential": "AAAA", "output": raw(vec![9; 32]) });
-    let recovery = ben.ask("recovery.create", json!({ "secret": secret, "now": now() }));
+    let hold = json!({ "secret": secret, "now": now() });
+    let begun = ann.ask("recovery.begin", time.clone())["copy"].clone();
+    let held = ben.hold(&hold);
+    let recovery = ben.ask("recovery.create", json!({ "held": held, "now": now() }));
     ben.ask("lists.accepted", json!({ "entry": recovery["entry"] }));
-    let sealed = &recovery["sealed"];
+    let passkey = &recovery["passkey"]["sealed"];
+    let for_key = |copy: &Value, device: &Value| -> Value {
+        let keys = copy["keys"].as_array().unwrap();
+        keys.iter().find(|one| one["to"] == *device).unwrap()["sealed"].clone()
+    };
+    let copy = for_key(&recovery["copy"], &recovery["passkey"]["device"]);
     let check = ben.ask(
         "recovery.check",
-        json!({ "secret": secret, "sealed": sealed }),
+        json!({ "held": held, "passkey": passkey, "copy": copy, "now": now() }),
     );
     assert_eq!(check["opens"], true);
-    let lines = json!([{ "chat": CHAT, "message": Uid(id_of([1; 16])), "from": { "account": ANN, "device": ANN },
-        "time": now(), "replyTo": null, "content": text("hello"), "files": [] }]);
+    let lines = json!([{ "a": "text", "chat": CHAT, "content": text("hello") }]).to_string();
     let piece = ben.ask(
-        "recovery.add",
-        json!({ "lines": lines.to_string(), "number": 1, "now": now() }),
+        "recovery.piece",
+        json!({ "lines": lines, "number": 1, "revision": 1, "now": now() }),
     );
+    let front = ben.ask("recovery.front", json!({ "data": "all", "now": now() }));
+    ben.ask("recovery.taken", json!({ "revision": 1 }));
+    ben.ask("recovery.seen", json!({ "front": front["bytes"] }));
     let mut back = Phone::new(BEN);
     back.ask("begin", time.clone());
     let entries = json!([first[1], recovery["entry"]]);
-    let restored = back.ask(
-        "recovery.restore",
-        json!({ "secret": secret, "entries": entries, "sealed": sealed, "now": now() }),
-    );
+    let given = |held: &Value| {
+        json!({ "held": held, "entries": entries, "passkey": passkey, "copies": [{ "version": 1, "sealed": copy }],
+            "fronts": [front["bytes"]], "gone": null, "now": now() })
+    };
+    let held = back.hold(&hold);
+    let restored = back.ask("recovery.restore", given(&held));
     back.ask("lists.accepted", json!({ "entry": restored["entry"] }));
-    back.ask("recovery.read", json!({ "bytes": piece["bytes"] }));
-    back.ask("recovery.done", json!({}));
+    ben.ask("lists.accepted", json!({ "entry": restored["entry"] }));
+    back.ask(
+        "recovery.read",
+        json!({ "number": 1, "bytes": piece["bytes"] }),
+    );
     ben.ask("recovery.state", time.clone());
+    let own = ann.ask("lists.own", time.clone())["value"]["devices"].clone();
+    let sealed = for_key(&begun, &own[0]["device"]);
+    ann.ask("recovery.open", json!({ "sealed": sealed, "now": now() }));
+    // Of an identity that is over.
+    let mut fresh = Phone::new(BEN);
+    fresh.ask("begin", time.clone());
+    let entry = fresh.ask("lists.first", time.clone())["entry"].clone();
+    fresh.ask("lists.accepted", json!({ "entry": entry }));
+    let held = fresh.hold(&hold);
+    fresh.ask("recovery.readFormer", given(&held));
+    fresh.ask("recovery.leaveFormer", json!({}));
+    let held = fresh.hold(&hold);
+    fresh.ask("recovery.letGo", json!({ "held": held }));
+    let device = &recovery["passkey"]["device"];
+    ben.ask(
+        "recovery.turn",
+        json!({ "from": 1, "front": front["bytes"] }),
+    );
+    let held = ben.hold(&hold);
+    let touch = json!({ "held": held, "passkey": passkey });
+    let removed = ben.ask(
+        "recovery.remove",
+        json!({ "device": device, "touch": touch, "now": now() }),
+    );
+    assert!(removed["copy"].is_null());
+    ben.ask("lists.accepted", json!({ "entry": removed["entry"] }));
 
     // The rest.
     let kept = json!({ "records": [{ "key": "app/one", "value": raw(b"kept".to_vec()) }] });
@@ -431,7 +521,7 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
     ann.ask("chats.forget", json!({ "chat": CHAT }));
     ben.ask("lists.replace", time);
 
-    let phones = [ann, ben, tablet, back];
+    let phones = [ann, ben, tablet, back, fresh];
     let refused: u32 = phones.iter().map(|phone| phone.refused).sum();
     let taken: u32 = phones.iter().map(|phone| phone.taken).sum();
     println!("{refused} changed inputs refused, {taken} taken");
@@ -490,6 +580,7 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         seen: Seen::Text(Some(TextAt {
             place: COUNT_MAX,
             message: Uid(id_of([4; 16])),
+            mark: Some(Hex([6; 48])),
         })),
         log: Some(LogState {
             epoch: TURN_MAX,
@@ -497,12 +588,21 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         }),
         files: Vec::new(),
         body: text("words").to_string().into_bytes(),
+        mark_key: Some([7; 32]),
+        reply_mark: Some([8; 48]),
+        read_of_other: Some(Marked {
+            message: Uid(id_of([4; 16])),
+            mark: Some(Hex([6; 48])),
+        }),
+        missed_of_other: u32::MAX,
     };
     let good = [text.bytes(), roster.bytes(), binding.bytes(), change];
-    // A text of the version before, which stays as it is.
+    // Texts of the versions before, which stay as they are.
+    text.mark_key = None;
+    let second = text.bytes();
     text.seen = Seen::Place(COUNT_MAX);
-    let good = [good.as_slice(), &[text.bytes()]].concat();
-    assert!(Text::read(&good[4]).is_ok());
+    let good = [good.as_slice(), &[second, text.bytes()]].concat();
+    assert!(Text::read(&good[4]).is_ok() && Text::read(&good[5]).is_ok());
     assert!(Text::read(&good[0]).is_ok() && Roster::read(&good[1]).is_ok());
     assert!(Binding::read(&good[2]).is_ok());
     // What no chat, clock or log can have.
@@ -513,6 +613,7 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
             t.seen = Seen::Text(Some(TextAt {
                 place: COUNT_MAX + 1,
                 message: Uid(id_of([4; 16])),
+                mark: None,
             }))
         },
         |t: &mut Text| t.log.as_mut().unwrap().epoch += 1,
@@ -574,5 +675,5 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
 fn text_with_files() -> Value {
     json!({ "t": "text", "body": null, "files": [{ "kind": "photo", "file": 0, "thumb": null,
         "name": null, "contentType": "image/webp", "bytes": 9, "width": 1, "height": 1,
-        "durationMs": null }] })
+        "durationMs": null }], "stored": [BEN] })
 }

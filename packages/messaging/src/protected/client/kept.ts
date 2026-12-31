@@ -11,7 +11,7 @@ import type {
   StateRecord,
 } from '../types.ts';
 import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from './bytes.ts';
-import { UNPLACED, isSameEnvelope, isSamePending, isStill, keyOfNote } from './rows.ts';
+import { UNPLACED, isSameEnvelope, isSamePending, isStill, keyOfNote, keyOfText } from './rows.ts';
 import type { OutgoingChange } from './post.ts';
 import type { ChatRow, Line, LineStand, OutgoingRow, TextRow } from './rows.ts';
 import { CLIENT_PACE } from './pace.ts';
@@ -194,7 +194,7 @@ export class Move {
     const first = (await this.get('texts', message)) as TextRow | null;
     if (first === null) return { key: message, row: null };
     if (first.chat === chat && first.from.account === account) return { key: message, row: first };
-    const key = `${chat}/${account}/${message}`;
+    const key = keyOfText(chat, account, message);
     return { key, row: (await this.get('texts', key)) as TextRow | null };
   }
   /** No line stands in a chat its author is not in, nor one this person has written for somebody else. */
@@ -369,6 +369,20 @@ export class Kept {
       this.#now(),
     );
     this.#open.add(chat);
+  }
+  /**
+   * Tells the core that a chat goes on where another one of the same two people ended, so that the first
+   * text there says what this device had read here. Only within a move, and with both in the core.
+   */
+  async follows(move: Move, chat: Uuid, previous: Uuid): Promise<void> {
+    await this.open(chat);
+    await this.open(previous);
+    try {
+      move.took(await this.core.chats.follows(chat, previous, this.#now()));
+    } catch (error) {
+      // It says less to the other one then, and nothing that is not so.
+      if (!(error instanceof ProtectedError) || error.code !== 'binding_mismatch') throw error;
+    }
   }
   /** The core's records of a chat as they are stored. Only within a move, before the core is asked. */
   async recordsOf(chat: Uuid): Promise<StateRecord[]> {

@@ -45,6 +45,8 @@ export type Rest = {
   until: UnixSeconds;
   /** How long it was to be when it began. A clock that jumps makes no rest longer. */
   pause: number;
+  /** When the first of these rests began. */
+  since?: UnixSeconds;
   /** Of a chat that waits. */
   why?: Why;
   /** The server has said how long. Nothing here ends it before. */
@@ -81,10 +83,23 @@ export class Rests {
     this.#isStranger = isStranger;
     this.#hasText = hasText;
   }
-  #restOf(chat: Uuid, tries: number): number {
+  #restOf(chat: Uuid, tries: number, since: UnixSeconds): number {
     if (this.#isStranger(chat)) return stepOf(CLIENT_PACE.strangerRestSeconds, tries);
     const pause = stepOf(CLIENT_PACE.restSeconds, tries);
-    return this.#hasText(chat) ? Math.min(pause, CLIENT_PACE.longestWithTextSeconds) : pause;
+    return this.#hasText(chat) ? this.#withText(pause, since) : pause;
+  }
+  /** While a text waits: short at first, and longer once it has been tried for hours. */
+  #withText(pause: number, since: UnixSeconds): number {
+    const { restsWithText } = CLIENT_PACE;
+    const [first] = restsWithText;
+    const passed = this.#now() - since;
+    const longest = restsWithText.findLast(({ afterSeconds }) => afterSeconds <= passed) ?? first;
+    return pause < first.seconds ? pause : longest.seconds;
+  }
+  /** One noted by a clock that was ahead counts from now. */
+  #sinceOf(key: string): UnixSeconds {
+    const now = this.#now();
+    return Math.min(this.#all.get(key)?.since ?? now, now);
   }
   /** What was noted before the application was closed. Whom the person knows is tried again at once. */
   begin(all: readonly Rest[]): void {
@@ -102,8 +117,9 @@ export class Rests {
   failed(what: Failing, chat: Uuid): Rest {
     const key = `${what}/${chat}`;
     const tries = this.#triesOf(key);
-    const pause = this.#restOf(chat, tries);
-    return this.#rest({ chat, what, tries: tries + 1, until: this.#now() + pause, pause });
+    const since = this.#sinceOf(key);
+    const pause = this.#restOf(chat, tries, since);
+    return this.#rest({ chat, what, tries: tries + 1, until: this.#now() + pause, pause, since });
   }
   /**
    * The server has no time for it now. That is no fault: it is tried again when the server says, and not
@@ -122,13 +138,16 @@ export class Rests {
     const isFound =
       before?.reason === 'no_protected_device' && why.reason !== 'no_protected_device';
     const tries = isFound ? 0 : this.#triesOf(`waiting/${chat}`);
+    const since = isFound ? this.#now() : this.#sinceOf(`waiting/${chat}`);
     const step =
-      why.reason === 'later' ? stepOf(CLIENT_PACE.retrySeconds, tries) : this.#restOf(chat, tries);
+      why.reason === 'later'
+        ? this.#withText(stepOf(CLIENT_PACE.retrySeconds, tries), since)
+        : this.#restOf(chat, tries, since);
     const pause = Math.max(atLeast ?? 0, step);
     const isSame = before?.reason === why.reason && before.account === why.account;
-    const since = isSame ? before.since : this.#now();
+    const whySince = isSame ? before.since : this.#now();
     const until = this.#now() + pause;
-    const rest = { chat, tries: tries + 1, until, pause, why: { ...why, since } };
+    const rest = { chat, tries: tries + 1, until, pause, since, why: { ...why, since: whySince } };
     return this.#rest({ what: 'waiting', ...rest });
   }
   /** The person looks at the application, or there is a connection again: every chat is tried now. */

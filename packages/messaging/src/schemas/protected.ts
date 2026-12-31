@@ -345,6 +345,7 @@ export const ProtectedPeopleSchema = named(
           devices: z.array(id),
           absent: z.array(id),
           isClosed: z.boolean(),
+          isSuspended: z.boolean().optional(),
         }),
       ),
     })

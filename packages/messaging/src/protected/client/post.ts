@@ -204,8 +204,11 @@ export type PersonOfChat = {
   devices: readonly Uuid[];
   /** Listed devices without a package. Texts go on without them. */
   absent: readonly Uuid[];
-  /** Suspended or closed: an owner's or admin's device takes the person out. */
-  isClosed: boolean;
+  /**
+   * An owner's or admin's device takes the person out. A closed owner is followed by the next in line, and a
+   * suspended one stays the owner.
+   */
+  stopped: 'closed' | 'suspended' | null;
 };
 export interface Post {
   /** Every chat of this device. */

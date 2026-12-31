@@ -10,6 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::copy::Seed;
 use crate::crypto::{Crypto, Key};
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
@@ -80,8 +81,17 @@ pub struct DeviceRecord {
     pub keys: Keys,
     /// Fresh keys for `replace`, or of a new identity, until the server has taken the entry.
     pub next: Option<(Uid, Keys)>,
+    /// What the key of the copy is sealed for, and the one that comes with the fresh keys. None in a store of
+    /// an older core, which gets one when it is opened.
+    #[serde(default)]
+    pub copy: Option<Seed>,
+    #[serde(default)]
+    pub next_copy: Option<Seed>,
     /// The code this device shows while it waits to be taken in.
     pub link: Option<crate::link::Shown>,
+    /// The identity of the list it signed for with that code or one before. It signs for no other.
+    #[serde(default)]
+    pub expects: Option<Hex<48>>,
     pub entries: Vec<Raw>,
     pub states: Vec<LogState>,
     /// What others named and this device never saw: one word for each person in each chat.
@@ -112,9 +122,34 @@ pub struct DeviceRecord {
     /// Two true entries under one number of the own list were seen.
     #[serde(default)]
     pub fraud: bool,
-    /// The newest word on the archive, for a recovery key that is not on the list this device knows.
+    /// The entry this device signed last. Until the list has come as far, no other one is signed.
     #[serde(default)]
-    pub archive: Option<crate::recovery::Said>,
+    pub signed: Option<SignedOnce>,
+    /// Entries that were given up, by their hashes, the newest last. The server may have kept them.
+    #[serde(default)]
+    pub released: Vec<Hex<48>>,
+    /// One of them stands in the two versions of the own list. That can explain them, and excludes no thief.
+    #[serde(default)]
+    pub is_own_second: bool,
+}
+
+impl DeviceRecord {
+    pub fn copy_public(&self, crypto: &Crypto) -> Result<Vec<u8>> {
+        let seed = self.copy.as_ref().ok_or(Error::Internal)?;
+        Ok(seed.pair(crypto)?.public)
+    }
+    pub fn copy_private(&self, crypto: &Crypto) -> Result<Zeroizing<Vec<u8>>> {
+        let seed = self.copy.as_ref().ok_or(Error::Internal)?;
+        Ok(Zeroizing::new(seed.pair(crypto)?.private.to_vec()))
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SignedOnce {
+    pub identity: Hex<48>,
+    pub number: u32,
+    pub hash: Hex<48>,
+    pub entry: Raw,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -130,6 +165,16 @@ pub struct ContactRecord {
     /// Identities before those: the end of each list alone.
     #[serde(default)]
     pub past: Vec<Past>,
+}
+/// What another own device, or the copy, says of a person this device never met. The first list that comes is
+/// held against it.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Recalled {
+    pub identity: Hex<48>,
+    pub number: u32,
+    pub hash: Hex<48>,
+    pub first_seen: u64,
+    pub compared: Option<Compared>,
 }
 /// An identity of before, whose entries are not kept. The hash of the newest one covers all of them, so a
 /// list that is shown again can be held against it.

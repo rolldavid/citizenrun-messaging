@@ -36,6 +36,29 @@ for (const at of [0, 9, 200, 2000, 5000]) {
   );
 }
 
+// A device that comes in says which list it expects, or that it does not know. Before, it said nothing.
+for (const add of [v.earlierAdd, v.unknownAdd]) {
+  const list = checks.checkList(v.account, [entries[0], bytes(add)], v.time);
+  const named = add === v.unknownAdd;
+  assert.deepEqual(
+    list.devices,
+    two.devices.map((device) => ({ ...device, hasCopyKey: named })),
+  );
+  assert.notEqual(list.hash, two.hash);
+}
+refuses(/^list_invalid$/, () =>
+  checks.checkList(v.account, [entries[0], bytes(v.addOfAnother)], v.time),
+);
+
+// A key that nothing can be sealed for would keep everybody on the list.
+refuses(/^list_invalid$/, () =>
+  checks.checkList(v.account, [entries[0], bytes(v.uselessAdd)], v.time),
+);
+assert.deepEqual(
+  two.devices.map((device) => device.hasCopyKey),
+  [true, true],
+);
+
 // One entry after the other, from what was kept beside the one before, says the same as the whole list.
 const answerOf = (work) => {
   try {
@@ -162,10 +185,52 @@ for (const now of [undefined, Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY, 2 *
 
 const key = bytes(v.phoneKey);
 const device = { account: v.account, device: v.phone, signatureKey: key };
-checks.checkPackage(device, bytes(v.package));
-refuses(/^not_a_member$/, () =>
-  checks.checkPackage({ ...device, device: v.tablet }, bytes(v.package)),
+const given = (text, now = v.time, from = device) => checks.checkPackage(from, bytes(text), now);
+const [begins, ends] = [v.time - 2 * DAY, v.time + 84 * DAY];
+for (const now of [begins, v.time, ends - 1]) given(v.package, now);
+for (const now of [0, begins - 1, ends, ends + 1_000 * DAY]) {
+  refuses(/^clock_wrong$/, () => given(v.package, now));
+}
+refuses(/^malformed$/, () => given(v.longPackage));
+// It lacks what our groups demand: whoever takes it into a change loses the whole change.
+refuses(/^malformed$/, () => given(v.barePackage));
+// As the core once made them: an hour ahead was all, and it is still.
+for (const ahead of [0, 1_200, 3_600]) given(v.earlierPackage, v.time - ahead);
+for (const ahead of [3_601, 20 * 3_600, 25 * 3_600]) {
+  refuses(/^clock_wrong$/, () => given(v.earlierPackage, v.time - ahead));
+  given(v.package, v.time - ahead);
+}
+refuses(/^not_a_member$/, () => given(v.package, v.time, { ...device, device: v.tablet }));
+// A signature that does not hold is no matter of the clock.
+refuses(/^signature_invalid$/, () =>
+  given(
+    v.package.replace(/.$/, (last) => (last === '0' ? '1' : '0')),
+    ends,
+  ),
 );
+for (const now of [undefined, Number.NaN, -1, 1.5]) {
+  refuses(/^malformed$/, () => checks.checkPackage(device, bytes(v.package), now));
+}
+
+assert.equal(given(v.package).expiresAt, v.time + 84 * 86_400);
+
+// Who is in a group and as what, from the roster beside an invitation.
+const r = JSON.parse(readFileSync(new URL('../rosters.json', import.meta.url), 'utf8'));
+assert.deepEqual(checks.readRoster(bytes(r.roster)), { people: r.people });
+assert.deepEqual(
+  r.people.map(({ role }) => role),
+  ['owner', 'admin', 'member', 'invited', 'invited'],
+);
+const everybody = checks.readRoster(bytes(r.full)).people;
+assert.equal(new Set(everybody.map(({ account }) => account)).size, 1_000);
+for (const { what, code, roster } of r.refused) {
+  assert.deepEqual(
+    answerOf(() => checks.readRoster(bytes(roster))),
+    { code },
+    what,
+  );
+}
+refuses(/^malformed$/, () => checks.readRoster(new Uint8Array(2 ** 20)));
 
 const proof = bytes(v.proof.signature);
 const value = bytes(v.proof.value);
@@ -175,6 +240,77 @@ refuses(/^signature_invalid$/, () =>
   checks.checkProof({ ...device, device: v.tablet }, v.proof.session, value, proof),
 );
 refuses(/^malformed$/, () => checks.checkProof(device, v.proof.session, proof, proof));
+
+// The first day of the tablet: only the touch of the passkey lets it take the phone off.
+const four = checks.checkNext(v.account, two, state, [bytes(v.addPasskey)], v.time);
+assert.equal(four.newest.touchedBy, null);
+const after = (entry) => checks.checkNext(v.account, four, four.state, [bytes(entry)], v.time);
+refuses(/^list_invalid$/, () => after(v.withoutTouch));
+assert.equal(after(v.withTouch).newest.touchedBy, v.recovery);
+refuses(/^list_invalid$/, () => after(v.withTouch.slice(0, -2 * 2_422)));
+
+// The copy of the chats, of which the server opens nothing.
+const [copyKey, front] = [v.copyKey, v.front].map(bytes);
+const { copy, ...sealedKey } = checks.checkSealed(state, copyKey);
+const byPhone = { version: 1, by: v.phone };
+const { keyHash } = sealedKey;
+assert.match(keyHash, /^[0-9a-f]{96}$/);
+assert.deepEqual(sealedKey, { is: 'key', ...byPhone, to: v.tablet, keyHash, front: null });
+assert.deepEqual(checks.checkSealed(state, front), {
+  is: 'piece',
+  copy,
+  ...byPhone,
+  number: 0,
+  revision: 1,
+});
+for (const sealed of [copyKey, front]) {
+  for (let at = 0; at < 260; at += 1) {
+    assert.throws(() => checks.checkSealed(state, sealed.with(at, sealed[at] ^ 1)));
+  }
+  refuses(/^signature_invalid$/, () =>
+    checks.checkSealed(state, sealed.with(-1, sealed.at(-1) ^ 1)),
+  );
+  refuses(/^malformed$/, () => checks.checkSealed(state, sealed.slice(0, -1)));
+  // The list has gone on.
+  refuses(/^list_older$/, () => checks.checkSealed(four.state, sealed));
+  refuses(/^state_old$/, () => checks.checkSealed(new Uint8Array(), sealed));
+}
+
+// A list from before the passkeys: only the phone, which added one, has a key for the copy, and the passkey.
+const ofBefore = v.listOfBefore.entries.map(bytes);
+bothWays(v.account, ofBefore);
+const before = checks.checkList(v.account, ofBefore, v.time);
+assert.deepEqual(
+  before.devices.map(({ device, hasCopyKey }) => [device, hasCopyKey]),
+  [
+    [v.phone, true],
+    [v.tablet, false],
+    [v.recovery, true],
+  ],
+);
+const its = v.listOfBefore.copyKeys.map((key) => checks.checkSealed(before.state, bytes(key)));
+assert.deepEqual(
+  its.map(({ to }) => to),
+  [v.phone, v.recovery],
+);
+assert.equal(its[0].keyHash, its[1].keyHash);
+assert.equal(its[0].copy, its[1].copy);
+assert.notEqual(its[0].keyHash, keyHash);
+
+// A passkey that a later device added goes without a touch, and no other one, however old the device is.
+const { passkeyOfTablet } = v;
+const five = [...entries.slice(0, 2), bytes(passkeyOfTablet.entry)];
+const off = [passkeyOfTablet.offByPhone, passkeyOfTablet.offByTablet].map(bytes);
+const { newest: taken } = checks.checkList(v.account, [...five, off[0]], passkeyOfTablet.time);
+assert.deepEqual(
+  [taken.action, taken.touchedBy, taken.addedLater],
+  ['recovery_remove', null, true],
+);
+refuses(/^list_invalid$/, () =>
+  checks.checkList(v.account, [...five, off[1]], passkeyOfTablet.time),
+);
+for (const one of off) bothWays(v.account, [...five, one], passkeyOfTablet.time);
+assert.equal(three.newest.addedLater, false);
 
 const started = performance.now();
 for (let turn = 0; turn < 50; turn += 1) {

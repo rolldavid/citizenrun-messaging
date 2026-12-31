@@ -90,6 +90,7 @@ const PEOPLE = shapedAs({
       devices: listOf(isId),
       absent: listOf(isId),
       isClosed: isYesOrNo,
+      isSuspended: (value) => value === undefined || isYesOrNo(value),
     }),
   ),
 });

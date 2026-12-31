@@ -323,13 +323,36 @@ describe('a text its author took back', () => {
       expect(await read(ben, ann)).toContain('other: (removed)');
     },
   );
+  it.each([true, false])(
+    'is gone for the other one, though the word was refused before the chat was lost: they write first %s',
+    async (isBen) => {
+      const { ann, ben, chat } = await pair();
+      const three = await ann.write(chat, 'three');
+      await rounds(ben);
+      world.office.fault = (route, device) =>
+        device === ann.id && route.endsWith('/texts') ? new ServerRefusal(404, 'not_found') : null;
+      await ann.engine.remove(chat, three);
+      await hours(12, ann);
+      const waiting = await ann.engine.kept.outgoing(chat);
+      expect(waiting.map(({ content, state }) => [content.t, state])).toEqual([
+        ['remove', 'refused'],
+      ]);
+      world.office.fault = () => null;
+      lose();
+      await (isBen ? ben : ann).write(chat, 'hello');
+      await hours(3, ann, ben);
+      expect(await read(ben, ann)).not.toContain('other: three');
+      expect(await ann.engine.kept.outgoing(await chatWith(ann, ben))).toEqual([]);
+    },
+  );
   it('is gone under every id it was sent with', async () => {
     const { ann, ben, chat } = await pair();
     const pin = await ann.write(chat, 'my PIN is 1234');
     await rounds(ben);
     await world.pass(21 * HOUR);
     lose();
-    await ben.write(chat, 'hello');
+    // Ben says nothing, so nobody knows that he has it.
+    await ann.write(chat, 'hello');
     await hours(3, ann, ben);
     await ann.engine.sendAgain(pin);
     await hours(1, ann, ben);
@@ -823,15 +846,24 @@ describe('a text that another one crossed', () => {
     },
   );
   it('says that it may not have been read when it is of another day', async () => {
-    const { ann, ben, chat } = await crossed();
-    await world.pass(21 * HOUR);
-    lose();
-    await ben.write(chat, 'hello');
-    await hours(3, ann, ben);
-    const page = { chat: ann.shown(chat), before: null, limit: 30 };
-    const lines = (await chatsOf(ann.engine).thread(page))?.lines ?? [];
-    const own = lines.filter((line) => line.type === 'text' && line.isOwn);
-    expect(own.map((line) => line.type === 'text' && line.mayBeUnread)).toEqual([false, true]);
+    const unread = async (hasRead: boolean) => {
+      const { ann, ben, chat } = await crossed();
+      if (!hasRead) ben.kill();
+      await world.pass(21 * HOUR);
+      lose();
+      if (!hasRead) await ben.restart();
+      const has = (await read(ben, ann)).some((line) => line.includes('NOT'));
+      await ben.write(chat, 'hello');
+      await hours(3, ann, ben);
+      const page = { chat: ann.shown(chat), before: null, limit: 30 };
+      const lines = (await chatsOf(ann.engine).thread(page))?.lines ?? [];
+      const own = lines.filter((line) => line.type === 'text' && line.isOwn);
+      return { has, doubts: own.map((line) => line.type === 'text' && line.mayBeUnread) };
+    };
+    expect(await unread(false)).toEqual({ has: false, doubts: [false, true] });
+    world = new World();
+    // What he had read he says, also in the chat that follows.
+    expect(await unread(true)).toEqual({ has: true, doubts: [false, false] });
   });
   it('counts as read when the next text of the other one says so', async () => {
     const { ann, ben, chat } = await crossed();

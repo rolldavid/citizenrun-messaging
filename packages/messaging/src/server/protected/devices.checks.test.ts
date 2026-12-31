@@ -29,6 +29,8 @@ type Vectors = {
   /** First entries of others' devices, whose ids are no uuids. */
   strange: string[];
   package: string;
+  /** A second longer than any device makes them. */
+  longPackage: string;
   proof: { session: Uuid; value: string; signature: string };
 };
 const vectors = JSON.parse(readFileSync(at('vectors.json'), 'utf8')) as Vectors;
@@ -42,8 +44,8 @@ const checks: SignatureChecks = {
   checkProof: (device, session, value, signature) => {
     built.checkProof(device, session, value, signature);
   },
-  checkPackage: (device, given) => {
-    built.checkPackage(device, given);
+  checkPackage: (device, given, now) => {
+    built.checkPackage(device, given, now);
   },
   hashOf: (given) => createHash('sha384').update(given).digest('hex'),
 };
@@ -171,14 +173,15 @@ describe('with real signatures', () => {
 
   it('a package is taken from the device that made it alone', async () => {
     await placeTablet();
-    const store = async (sessionId: string, given: Uint8Array) => {
-      const packages = [{ package: given, lastResort: true, expiresAt: later(1000) }];
+    const store = async (sessionId: string, given: Uint8Array, now = NOW) => {
+      const expiresAt = new Date(now.getTime() + 1000);
+      const packages = [{ package: given, lastResort: true, expiresAt }];
       return db().transaction(async (tx) => {
         const device = await holdDeviceOfSession(tx, { accountId: account, sessionId });
         if (device === null) {
           throw new Error('This session is no device.');
         }
-        return storePackages(tx, { device, packages, now: NOW });
+        return storePackages(tx, { device, packages, now });
       });
     };
     const made = bytes(vectors.package);
@@ -186,6 +189,11 @@ describe('with real signatures', () => {
     changed[made.length - 1] = (changed[made.length - 1] ?? 0) ^ 1;
     expect(await store(phoneSession, changed)).toEqual(no('package_invalid'));
     expect(await store(tabletSession, made)).toEqual(no('package_invalid'));
+    expect(await store(phoneSession, bytes(vectors.longPackage))).toEqual(no('package_invalid'));
+    const days = (count: number) => new Date(NOW.getTime() + count * 86_400_000);
+    for (const now of [days(-100), days(100)]) {
+      expect(await store(phoneSession, made, now)).toEqual(no('clock_wrong'));
+    }
     expect(await store(phoneSession, made)).toEqual({ ok: true, left: 0 });
   });
 });

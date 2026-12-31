@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { FAKE_MARK, fakeHash } from '../../../protected/testing/fake-core.ts';
+import { FAKE_MARK, fakeHash, isInTime } from '../../../protected/testing/fake-core.ts';
 import { PROTECTED_LIMITS, ProtectedError } from '../../../protected/types.ts';
 import type { DeviceClass, Hash, ListAction, Uuid } from '../../../protected/types.ts';
 import type { CheckedList, SignatureChecks } from '../host.ts';
@@ -18,6 +18,7 @@ export type Entry = {
   deviceClass: DeviceClass;
   by: Uuid;
   gone: Uuid | null;
+  touchedBy: Uuid | null;
   time: number;
   request?: Uuid;
 };
@@ -95,7 +96,8 @@ function readOn(
   }
   for (const bytes of entries) {
     const entry = readFake<Entry>(bytes, 'entry');
-    const ids = [entry.account, entry.device, entry.by, entry.gone, entry.request ?? null];
+    const ids = [entry.account, entry.device, entry.by, entry.gone, entry.touchedBy];
+    ids.push(entry.request ?? null);
     if (ids.some((id) => id !== null && !ID.test(id))) {
       return refuse();
     }
@@ -118,13 +120,16 @@ function readOn(
     if (entry.number > listEntries || isKept) {
       throw new ProtectedError('list_full');
     }
-    const isTaken = action === 'recovery_replace';
-    if (action === 'remove' || action === 'recovery_remove' || action === 'replace' || isTaken) {
-      const goes = isTaken ? entry.gone : action === 'replace' ? entry.by : device;
+    const isTaken = action === 'recovery_replace' || action === 'swap';
+    const listed = { device, deviceClass, signatureKey: fakeKey(device) };
+    if (action === 'remove' || action === 'recovery_remove' || isTaken) {
+      const goes = isTaken ? entry.gone : device;
       devices = devices.filter((one) => one.device !== goes);
     }
-    if (action !== 'remove' && action !== 'recovery_remove') {
-      devices = [...devices, { device, deviceClass, signatureKey: fakeKey(device) }];
+    if (action === 'replace') {
+      devices = devices.map((one) => (one.device === entry.by ? listed : one));
+    } else if (action !== 'remove' && action !== 'recovery_remove') {
+      devices = [...devices, listed];
     }
     if (entry.time > now + 86_400) throw new ProtectedError('list_ahead');
     last = entry;
@@ -132,7 +137,7 @@ function readOn(
   if (last === null) {
     return refuse();
   }
-  const { identity, number, action, device, deviceClass, by, gone, time } = last;
+  const { identity, number, action, device, deviceClass, by, gone, touchedBy, time } = last;
   const newest = {
     number,
     hash: entryHash(last),
@@ -141,6 +146,7 @@ function readOn(
     deviceClass,
     by,
     gone,
+    touchedBy,
     time,
     request: last.request ?? null,
     signatureKey: fakeKey(device),
@@ -164,10 +170,14 @@ export const fakeChecks: SignatureChecks = {
       refuse();
     }
   },
-  checkPackage: (owner, bytes) => {
-    const given = readFake<{ is: 'package'; account: Uuid; device: Uuid }>(bytes, 'package');
+  checkPackage: (owner, bytes, now) => {
+    const given = readFake<{ is: 'package'; account: Uuid; device: Uuid; expiresAt: number }>(
+      bytes,
+      'package',
+    );
     if (given.account !== owner.account || given.device !== owner.device) {
       refuse();
     }
+    if (!isInTime(given.expiresAt, now)) throw new ProtectedError('clock_wrong');
   },
 };

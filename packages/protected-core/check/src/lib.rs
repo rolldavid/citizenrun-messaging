@@ -1,10 +1,12 @@
 //! The checks of a server: device lists, proofs of a device and packages. Everything here is
 //! public. There is no call that makes a key, signs or decrypts.
 
+use protected_core::binding::{Role, Roster};
+use protected_core::copy::{self, Sealing};
 use protected_core::crypto::Crypto;
 use protected_core::error::{Error, Result};
 use protected_core::limits::{COUNT_MAX, LIST_AHEAD_HERE, LIST_ENTRIES};
-use protected_core::lists::{hash_of, not_ahead, Entry, Head};
+use protected_core::lists::{claims, hash_of, not_ahead, Entry, Head};
 use protected_core::names::{read_package, Name};
 use protected_core::proof::DeviceProof;
 use protected_core::wire::{hex, id_from, id_text};
@@ -21,6 +23,9 @@ struct EntryView {
     device_class: protected_core::lists::Class,
     by: String,
     gone: Option<String>,
+    touched_by: Option<String>,
+    /// Of a passkey that is taken off: whether a device added it that came after the one that signs.
+    added_later: bool,
     time: u64,
     request: Option<String>,
     signature_key: String,
@@ -32,6 +37,8 @@ struct DeviceView {
     device: String,
     device_class: protected_core::lists::Class,
     signature_key: String,
+    /// Whether the list names its key for the copy. Nobody can seal one for a device without.
+    has_copy_key: bool,
 }
 
 #[derive(Serialize)]
@@ -46,6 +53,38 @@ struct ListView {
     state: String,
 }
 
+#[derive(Serialize)]
+struct FrontView {
+    revision: u32,
+    hash: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SealedView {
+    is: &'static str,
+    copy: String,
+    version: u32,
+    by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    front: Option<FrontView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct PersonView {
+    account: String,
+    role: Role,
+    since: u32,
+}
+
 fn js<T>(result: Result<T>) -> std::result::Result<T, JsError> {
     result.map_err(|error| JsError::new(error.code()))
 }
@@ -54,7 +93,13 @@ fn json(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|_| Error::Internal)
 }
 
-fn view(crypto: &Crypto, head: &Head, newest: &Entry) -> Result<String> {
+/// The next entry, and whether it takes a passkey off that a later device added: that alone needs no touch.
+fn after(crypto: &Crypto, head: &mut Head, bytes: &[u8]) -> Result<(Entry, bool)> {
+    let added_later = claims(bytes).is_ok_and(|(entry, _)| head.is_added_later(&entry));
+    Ok((head.next(crypto, bytes)?, added_later))
+}
+
+fn view(crypto: &Crypto, head: &Head, (newest, added_later): &(Entry, bool)) -> Result<String> {
     json(&ListView {
         account: id_text(&head.account),
         identity: hex(&head.identity),
@@ -67,6 +112,7 @@ fn view(crypto: &Crypto, head: &Head, newest: &Entry) -> Result<String> {
                 device: id_text(&d.device),
                 device_class: d.class,
                 signature_key: hex(&d.key),
+                has_copy_key: d.has_copy,
             })
             .collect(),
         newest: EntryView {
@@ -77,6 +123,8 @@ fn view(crypto: &Crypto, head: &Head, newest: &Entry) -> Result<String> {
             device_class: newest.class,
             by: id_text(&newest.by),
             gone: newest.gone.as_ref().map(id_text),
+            touched_by: newest.touch.as_ref().map(id_text),
+            added_later: *added_later,
             time: newest.time,
             request: newest.request.as_ref().map(id_text),
             signature_key: hex(&newest.key),
@@ -109,11 +157,12 @@ pub fn check_list(
         if entries.0.len() > LIST_ENTRIES {
             return Err(Error::ListFull);
         }
-        let (mut head, mut newest) = Head::begin(&crypto, account, first)?;
-        not_ahead(newest.time, now, LIST_AHEAD_HERE)?;
+        let (mut head, newest) = Head::begin(&crypto, account, first)?;
+        let mut newest = (newest, false);
+        not_ahead(newest.0.time, now, LIST_AHEAD_HERE)?;
         for entry in rest {
-            newest = head.next(&crypto, entry)?;
-            not_ahead(newest.time, now, LIST_AHEAD_HERE)?;
+            newest = after(&crypto, &mut head, entry)?;
+            not_ahead(newest.0.time, now, LIST_AHEAD_HERE)?;
         }
         view(&crypto, &head, &newest)
     })())
@@ -144,8 +193,8 @@ pub fn check_next(
         }
         let mut newest = None;
         for entry in &entries.0 {
-            let entry = head.next(&crypto, entry)?;
-            not_ahead(entry.time, now, LIST_AHEAD_HERE)?;
+            let entry = after(&crypto, &mut head, entry)?;
+            not_ahead(entry.0.time, now, LIST_AHEAD_HERE)?;
             newest = Some(entry);
         }
         view(&crypto, &head, &newest.ok_or(Error::ListInvalid)?)
@@ -153,6 +202,37 @@ pub fn check_next(
 }
 
 /// Throws when the signature is not that of this device for this value, account and session.
+/// A sealed key of the copy, a piece of it, or its front, against the list as `state` has it.
+#[wasm_bindgen(js_name = checkSealed)]
+pub fn check_sealed(state: &[u8], bytes: &[u8]) -> std::result::Result<String, JsError> {
+    js((|| {
+        let crypto = Crypto::default();
+        let found = copy::check(&crypto, &Head::read(&crypto, state)?, bytes)?;
+        let (to, key_hash, front, number, revision) = match found.what {
+            Sealing::Key {
+                to,
+                key_hash,
+                front,
+            } => (Some(id_text(&to)), Some(hex(&key_hash)), front, None, None),
+            Sealing::Piece { number, revision } => (None, None, None, Some(number), Some(revision)),
+        };
+        json(&SealedView {
+            is: if to.is_some() { "key" } else { "piece" },
+            copy: id_text(&found.copy),
+            version: found.version,
+            by: id_text(&found.by),
+            to,
+            key_hash,
+            front: front.map(|front| FrontView {
+                revision: front.revision,
+                hash: hex(&front.hash.0),
+            }),
+            number,
+            revision,
+        })
+    })())
+}
+
 #[wasm_bindgen(js_name = checkProof)]
 pub fn check_proof(
     account: &str,
@@ -175,25 +255,40 @@ pub fn check_proof(
     })())
 }
 
-/// Throws when a package is not one of this device.
+/// When a package ends. Throws when it is not one of this device, or not good by the clock of the server.
 #[wasm_bindgen(js_name = checkPackage)]
 pub fn check_package(
     account: &str,
     device: &str,
     signature_key: &[u8],
     package: &[u8],
-) -> std::result::Result<(), JsError> {
+    now: f64,
+) -> std::result::Result<f64, JsError> {
     js((|| {
-        let (package, name) = read_package(&Crypto::default(), package)?;
+        let (package, name) = read_package(&Crypto::default(), package, seconds(now)?)?;
         let ours = name.account == id_from(account)?
             && name.device == id_from(device)?
             && package.leaf_node().signature_key().as_slice() == signature_key;
         if ours {
-            Ok(())
+            Ok(package.life_time().not_after() as f64)
         } else {
             Err(Error::NotAMember)
         }
     })())
+}
+
+/// Who is in a group, as what and since which change, as a roster says, by account id. Whether it is the
+/// roster of that group only a device can tell: its hash stands in the keys, encrypted.
+#[wasm_bindgen(js_name = readRoster)]
+pub fn read_roster(roster: &[u8]) -> std::result::Result<String, JsError> {
+    js(Roster::read(roster).and_then(|roster| {
+        let people = roster.0.iter().map(|(account, person)| PersonView {
+            account: id_text(account),
+            role: person.role,
+            since: person.since,
+        });
+        json(&people.collect::<Vec<_>>())
+    }))
 }
 
 /// The hash of an entry, for the log. It does not check the entry.

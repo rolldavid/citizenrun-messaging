@@ -38,36 +38,52 @@ async function hasPackage(tx: Tx, deviceId: string, now: Date): Promise<boolean>
   return row !== undefined;
 }
 
+/** `clock_wrong`: good, but its time has not begun or is over, so the clock of its maker is wrong. */
+export type PackageRefusal = 'package_invalid' | 'clock_wrong';
+
+/** Whatever else is thrown is a no as well, a failure of the module among it. */
+export function packageRefusal(
+  checks: ProtectedHost['checks'],
+  owner: Parameters<ProtectedHost['checks']['checkPackage']>[0],
+  bytes: Uint8Array,
+  now: Date,
+): PackageRefusal | null {
+  try {
+    checks.checkPackage(owner, bytes, Math.floor(now.getTime() / 1_000));
+    return null;
+  } catch (error) {
+    const isClock = error instanceof Error && 'code' in error && error.code === 'clock_wrong';
+    return isClock ? 'clock_wrong' : 'package_invalid';
+  }
+}
+
 export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'newId'>) {
   /** Stores what the device sent. The newest `packagesPerDevice` stay, and the newest last resort one. */
   async function storePackages(
     tx: Tx,
     input: { device: ActiveDevice; packages: readonly NewPackage[]; now: Date },
-  ): Promise<{ ok: true; left: number } | { ok: false; code: 'package_invalid' }> {
+  ): Promise<{ ok: true; left: number } | { ok: false; code: PackageRefusal }> {
     const { device, packages, now } = input;
     const latest = after(now, PROTECTED_LIMITS.packageLastsSeconds + CLOCK_AHEAD_SECONDS);
     const single = packages.filter(({ lastResort }) => !lastResort);
     if (
       single.length > PROTECTED_LIMITS.packagesPerDevice ||
       packages.length - single.length > 1 ||
-      packages.some(
-        ({ package: bytes, expiresAt }) =>
-          bytes.length > PROTECTED_BYTES_MAX.package || expiresAt <= now || expiresAt > latest,
-      )
+      packages.some(({ package: bytes }) => bytes.length > PROTECTED_BYTES_MAX.package)
     ) {
       return { ok: false, code: 'package_invalid' };
+    }
+    if (packages.some(({ expiresAt }) => expiresAt <= now || expiresAt > latest)) {
+      return { ok: false, code: 'clock_wrong' };
     }
     const owner = {
       account: device.accountId,
       device: device.id,
       signatureKey: device.signatureKey,
     };
-    try {
-      for (const { package: bytes } of packages) {
-        host.checks.checkPackage(owner, bytes);
-      }
-    } catch {
-      return { ok: false, code: 'package_invalid' };
+    for (const { package: bytes } of packages) {
+      const refusal = packageRefusal(host.checks, owner, bytes, now);
+      if (refusal !== null) return { ok: false, code: refusal };
     }
     const before = await hasPackage(tx, device.id, now);
     for (const { package: bytes, lastResort, expiresAt } of packages) {
