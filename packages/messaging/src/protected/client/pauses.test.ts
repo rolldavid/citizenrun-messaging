@@ -231,3 +231,54 @@ describe('while the server takes no new chat', () => {
     expect((await ann.reads(chat)).at(-1)).toBe('other: four');
   });
 });
+
+describe('what a server says that is not right', () => {
+  const pair = async (): Promise<{ ann: Device; ben: Device; chat: Uuid }> => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await ben.engine.sync();
+    await ben.engine.accept(chat);
+    await ben.write(chat, 'two');
+    await world.pass(60);
+    return { ann, ben, chat };
+  };
+
+  it('holds a text back for an hour at most, whatever pause it names', async () => {
+    const { ann, ben, chat } = await pair();
+    let isOnce = false;
+    world.office.fault = (route, device) => {
+      if (isOnce || device !== ann.id || !route.endsWith('/texts')) return null;
+      isOnce = true;
+      return new ServerRefusal(429, 'rate_limited', 30 * 24 * 3_600);
+    };
+    await ann.write(chat, 'three');
+    await world.pass(3_700);
+    expect(await ben.reads(chat)).toContain('other: three');
+  });
+
+  it.each(['text', 'change'])(
+    'as a number of the lists that is too high, does not hold up a %s',
+    async (what) => {
+      const { ann, ben, chat } = await pair();
+      let reader = ben;
+      if (what === 'change') {
+        // Ben is on another device now, which a change takes in.
+        reader = await world.device('ben', 'New phone');
+        await reader.engine.startFresh();
+        await world.pass(60);
+      }
+      await ann.engine.kept.move((move) => {
+        move.changeChat(chat, { lists: 50, newestLists: 50 });
+        return Promise.resolve();
+      });
+      world.office.asked();
+      await ann.write(chat, 'three');
+      await world.pass(60);
+      const changes = world.office.asked(ann.account).filter((route) => route.endsWith('/changes'));
+      expect(changes.length > 0).toBe(what === 'change');
+      expect(await reader.reads(chat)).toContain('other: three');
+      expect(ann.chat(chat).lists).toBeLessThan(50);
+    },
+  );
+});

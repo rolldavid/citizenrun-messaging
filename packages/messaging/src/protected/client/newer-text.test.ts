@@ -181,18 +181,18 @@ describe('a text of a newer version', () => {
     await ben.engine.sync();
     await ben.engine.accept(chat);
     await has(ann, newer);
-    let isBefore = false;
+    const moment = { came: false };
     world.office.onItsWay = async (route, device, isAnswer) => {
-      if (isBefore || isAnswer || device !== ben.id || !route.endsWith('/changes')) return;
-      isBefore = true;
+      if (moment.came || isAnswer || device !== ben.id || !route.endsWith('/changes')) return;
+      moment.came = true;
       await ann.write(chat, 'two');
       if (fault !== null) world.office.fault = (of) => (of === route ? fault : null);
     };
     await ben.write(chat, 'three');
     // Its keys are renewed once the first text is away.
-    for (let hour = 0; hour < 48 && !isBefore; hour += 1) await hours(1, ben);
+    for (let hour = 0; hour < 48 && !moment.came; hour += 1) await hours(1, ben);
     world.office.fault = () => null;
-    expect(isBefore).toBe(true);
+    expect(moment.came).toBe(true);
     await hours(1, ben, ann);
     await ann.write(chat, 'four');
     await hours(2, ann, ben);

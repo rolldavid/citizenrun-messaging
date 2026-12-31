@@ -37,6 +37,8 @@ export const CLIENT_PACE = {
   stepsInARow: 500,
   /** Cores that are opened anew without one move that went well between them. */
   coresInARow: 3,
+  /** The longest pause a server can name: it holds back nothing for longer without being asked again. */
+  namedPauseSeconds: 3_600,
   /** Waits before the next round after no answer came; the last one is repeated. */
   retrySeconds: [2, 5, 15, 60, 300],
   /** Chats, or parts of a request, in a row on which the server fails. Then it is ill itself. */

@@ -2597,6 +2597,7 @@ export class Engine {
         const before = this.#standsOf(chat);
         await this.#sentBack(sent);
         await this.#readFirst(chat);
+        await this.#nothingNewer(chat, error, sealed.lists);
         // Nothing here is another thing than it was, so the same question gets the same answer.
         if (this.#standsOf(chat) !== before) return 'read_first';
         const isOver = error.said === 'epoch_over' || error.said === 'period_over';
@@ -3206,6 +3207,7 @@ export class Engine {
       ]);
       this.#reportLater();
     } else await this.#readFirst(chat);
+    await this.#nothingNewer(chat, refusal, lists);
     const row = this.#kept.chats.get(chat);
     if (row === undefined || !isSamePending(row.pending, pending)) {
       this.#stands.delete(chat);
@@ -3224,7 +3226,7 @@ export class Engine {
       move.changeChat(chat, { pending: null });
     };
     // Something new to go by: the change is made anew at once.
-    const isOvertaken = (row.status?.place ?? 0) > behind || knownLists(row) > lists;
+    const isOvertaken = (row.status?.place ?? 0) > behind || knownLists(row) !== lists;
     const isUnknown = refusal.reason === 'not_found' && this.#isGone(row);
     if (!prepared.isRenewal && !isOvertaken && !isUnknown) {
       await this.#cameToNothing(chat, refusal, drop);
@@ -3238,6 +3240,12 @@ export class Engine {
       this.#noRenewalBefore.set(chat, this.#host.now() + renewalPutOffSeconds);
     }
     return 'read_first';
+  }
+
+  /** The server says that a list changed, and nothing newer came than what it was asked with. */
+  async #nothingNewer(chat: Uuid, { said }: PostError, lists: number): Promise<void> {
+    if (said !== 'list_changed' || this.#kept.chats.get(chat)?.lists !== lists) return;
+    await this.#lists.read(chat, true, true);
   }
 
   /**
