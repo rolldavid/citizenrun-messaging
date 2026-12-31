@@ -167,6 +167,43 @@ describe('a text of a newer version', () => {
     },
   );
 
+  it.each([
+    ['', null],
+    [', whose answer is lost', 'unanswered' as const],
+  ])('before a change of this device%s: the change counts after the update', async (_, fault) => {
+    const old = (device: Device): void => {
+      device.openCore = older ?? null;
+    };
+    const ann = await world.device('ann', undefined, old);
+    const ben = await world.device('ben', undefined, old);
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await ben.engine.sync();
+    await ben.engine.accept(chat);
+    await has(ann, newer);
+    let isBefore = false;
+    world.office.onItsWay = async (route, device, isAnswer) => {
+      if (isBefore || isAnswer || device !== ben.id || !route.endsWith('/changes')) return;
+      isBefore = true;
+      await ann.write(chat, 'two');
+      if (fault !== null) world.office.fault = (of) => (of === route ? fault : null);
+    };
+    await ben.write(chat, 'three');
+    // Its keys are renewed once the first text is away.
+    for (let hour = 0; hour < 48 && !isBefore; hour += 1) await hours(1, ben);
+    world.office.fault = () => null;
+    expect(isBefore).toBe(true);
+    await hours(1, ben, ann);
+    await ann.write(chat, 'four');
+    await hours(2, ann, ben);
+    expect(await standsStill(ben)).toBe(true);
+    await has(ben, newer);
+    await hours(3, ben, ann);
+    const all = ['other: one', 'me: three', 'other: two', 'other: four'];
+    expect(await ben.reads(chat)).toEqual(all);
+    expect(await ann.reads(chat)).toEqual(['me: one', 'other: three', 'me: two', 'me: four']);
+  });
+
   it('in one chat does not hold up another one', async () => {
     const { ann, ben, chat } = await pair();
     await ann.write(chat, 'four');

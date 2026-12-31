@@ -1351,6 +1351,8 @@ function fakeCore(
     }
     const after = applied(chat, change);
     const isOwn = chat.pending?.id === change.id;
+    // The keys of an own change stand with it, and are gone once it was dropped.
+    if (!isOwn && isMine(change.by)) return refuse('change_refused');
     if (change.removed.some(isMine)) {
       // With the people as they are by then it compares when it is taken in again.
       const { roster } = after.binding;

@@ -3211,6 +3211,11 @@ export class Engine {
       this.#stands.delete(chat);
       return 'went';
     }
+    // It may stand further on, where nothing was read yet: behind a text of a newer version, which is read
+    // after the update, or behind more than is fetched at once. Then it has counted for the others.
+    const read = row.status?.place ?? 0;
+    if (row.trouble === 'update' && (place ?? Infinity) > read) throw new Waits('update');
+    if (place !== null && place > read && (this.#heads.get(chat) ?? 0) > read) return 'read_first';
     // It is not in the queue: another change came first, and this one never counts.
     const drop = async (move: Move): Promise<void> => {
       if (!isSamePending(move.chat(chat)?.pending ?? null, pending)) return;
