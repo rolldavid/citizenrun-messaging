@@ -115,6 +115,8 @@ export type SetAside =
   | 'older_lists';
 
 type Done = 'went' | 'read_first' | 'nothing_left';
+/** Nothing was begun, for something changed meanwhile: that counts as a try, and those have an end. */
+const tryOf = (isBegun: boolean): Done => (isBegun ? 'went' : 'read_first');
 type BlockedWord = { person: Uuid; isBlocked: boolean };
 
 /** Ends the work on a chat for now, with the reason its texts wait for. */
@@ -1890,8 +1892,8 @@ export class Engine {
       return 'read_first';
     }
     const next = await this.#firstWaiting(chat);
-    // It was discarded meanwhile. The no was not about the one behind it, which is tried by itself.
-    if (meant !== undefined && next !== undefined && meant.message !== next.message) return 'went';
+    // It was discarded or written meanwhile. The no was not about this one, which is tried by itself.
+    if (next !== undefined && meant?.message !== next.message) return 'went';
     if (next !== undefined && reason === NOT_ACCEPTED && !this.#isEnough(row))
       throw new Waits('later');
     if (next !== undefined && reason === 'not_found' && this.#isGone(row)) {
@@ -1981,28 +1983,24 @@ export class Engine {
       if (row.kind === 'own') {
         const isMine = row.isNew || (await this.#mayBeginAnew(row));
         if (!isMine) return 'nothing_left';
-        await this.#begin(row, null);
-        return 'went';
+        return tryOf(await this.#begin(row, null));
       }
       if (next === undefined) {
         // The others write to keys this device does not have. Somebody it has said yes to need not wait.
         const isLeftOut = row.unopened !== null && row.notJoined !== null && row.isAccepted;
         if (!isLeftOut || !(await this.#mayBeginAnew(row))) return 'nothing_left';
         this.#mustPauseForPeriod(row);
-        await this.#begin(row, null);
-        return 'went';
+        return tryOf(await this.#begin(row, null));
       }
       if (await this.#isNotToday(next)) return 'went';
       if (!row.isNew && !(await this.#mayBeginAnew(row))) throw new Waits('not_in');
-      await this.#begin(row, next);
-      return 'went';
+      return tryOf(await this.#begin(row, next));
     }
     if (row.status.state === 'broken') {
       // In a group others are still in it: one of them takes this device in again.
       if (row.kind === 'group') throw new Waits('not_in');
       this.#mustPauseForPeriod(row);
-      await this.#begin(row, null);
-      return 'went';
+      return tryOf(await this.#begin(row, null));
     }
     if (next !== undefined && (await this.#isNotToday(next))) return 'went';
     if (next?.sealed === null && (await this.#beginningBefore(row, next)) !== null) {
@@ -2022,7 +2020,7 @@ export class Engine {
     // The server was asked. What it says next goes by the chat as it stands now.
     const now = this.#kept.chats.get(chat);
     if (now?.status == null || !isStill(row, now) || now.trouble !== null || now.pending !== null) {
-      return 'went';
+      return 'read_first';
     }
     if (next?.sealed?.isBack === true) {
       const { period, epoch, isChangeNeeded } = now.status;
@@ -3184,7 +3182,7 @@ export class Engine {
   }
 
   /** A chat of two is over: its next text begins another one, which follows it once the server has it. */
-  async #beginAnew(previous: Uuid, next: OutgoingRow): Promise<'went'> {
+  async #beginAnew(previous: Uuid, next: OutgoingRow): Promise<Done> {
     // The server hears of a decline first. Else it would name the old chat, and is asked again.
     await this.#errands.run();
     const before = this.#kept.chats.get(previous);
@@ -3201,12 +3199,15 @@ export class Engine {
         one.status === null &&
         isPair(one.people, people),
     );
+    // What was begun in it has no answer yet, and nothing else begins before.
+    if (aside?.pending != null) throw new Waits('later');
     if (aside?.isRequest === true) await this.#post.accept(aside.chat, aside.conversation);
     const from = aside ?? { ...begunHere(this.#host.newId()), people };
     const { chat } = from;
     try {
       // The next step looks again at what there is.
-      if (!(await this.#inTurn(chat, () => this.#begin(from, next, previous)))) return 'went';
+      const isBegun = await this.#inTurn(chat, () => this.#begin(from, next, previous));
+      if (!isBegun) return 'read_first';
     } catch (error) {
       const isNo = error instanceof PostError && error.reason === 'not_found';
       if (aside === undefined || !isNo) throw error;

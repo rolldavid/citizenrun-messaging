@@ -288,6 +288,83 @@ describe('while an answer is on its way', () => {
   });
 });
 
+describe('how often a device asks', () => {
+  it('is a few times an hour while what it began in a second chat with somebody has no answer', async () => {
+    let isLying = false;
+    let anns: Uuid | null = null;
+    let other: object | null = null;
+    lyingServer(world, (account, route, answer: object) => {
+      if (!route.endsWith('/invitation')) return answer;
+      if (account !== anns) other ??= answer;
+      else if (isLying) return { ...other, place: (answer as { place: number }).place };
+      return answer;
+    });
+    const [ann, ben, eve] = [
+      await world.device('ann'),
+      await world.device('ben'),
+      await world.device('eve'),
+    ];
+    anns = ann.account;
+    const rounds = async (count: number, seconds: number): Promise<void> => {
+      for (let round = 0; round < count; round += 1) {
+        for (const who of [ben, ann]) {
+          void who.engine.look();
+          await world.settled();
+        }
+        await world.pass(seconds);
+      }
+    };
+    // An invitation that belongs to a chat of two others.
+    await eve.write(await eve.engine.begin(ben.account), 'for ben');
+    await rounds(1, 1);
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await rounds(1, 60);
+    await ben.engine.accept(chat);
+    await ben.write(chat, 'two');
+    await rounds(2, 60);
+    // The server loses the chat. She does not get into the one he begins then.
+    isLying = true;
+    for (const [id, { kind, people }] of [...world.office.chats]) {
+      if (kind === 'dm' && people.has(ann.account)) world.office.chats.delete(id);
+    }
+    await ben.write(chat, 'three');
+    await rounds(6, 600);
+    const second = [...world.office.chats.values()].find(
+      ({ kind, people }) => kind === 'dm' && people.has(ann.account),
+    );
+    if (second === undefined) throw new Error('He has begun one.');
+    world.office.fault = (route, device) =>
+      device === ann.id && /periods$|protected-chats$/u.test(route) ? 'lost' : null;
+    await ann.engine.accept(second.chat).catch(() => undefined);
+    await ann.write(second.chat, 'there');
+    expect(ann.chat(second.chat).pending).not.toBeNull();
+    world.office.asked();
+    await ann.write(chat, 'here');
+    expect(world.office.asked(ann.account).length).toBeLessThan(20);
+    for (let hour = 0; hour < 6; hour += 1) {
+      await world.pass(HOUR);
+      expect(world.office.asked(ann.account).length).toBeLessThan(60);
+    }
+    world.office.fault = () => null;
+    isLying = false;
+    await rounds(12, HOUR);
+    const his = await chatsOf(ben.engine).list(null);
+    const texts = (await Promise.all(his.map((one) => ben.reads(one.chat)))).flat();
+    expect(texts).toContain('other: here');
+    // The one in the second chat has come to nothing too often: its author is told, and can try again.
+    const thread = await chatsOf(ann.engine).thread({
+      chat: ann.shown(second.chat),
+      before: null,
+      limit: 50,
+    });
+    const there = thread?.lines.find(
+      (line) => line.type === 'text' && line.content?.t === 'text' && line.content.body === 'there',
+    );
+    expect(there).toMatchObject({ state: 'refused', refusal: 'change_lost' });
+  });
+});
+
 // The three ways to write what was decided before the server was asked, each by itself.
 describe('a step for something that is another one by now', () => {
   const nobody = '00000000-0000-4000-8000-0000000000ff';
