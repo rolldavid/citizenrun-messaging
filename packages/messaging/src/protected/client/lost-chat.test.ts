@@ -1033,3 +1033,90 @@ describe('"Delete message" pressed while the text is on its way to another chat'
     expect(await shownTo(ben, ann)).not.toContain('a secret');
   });
 });
+
+describe('a chat whose beginning had no answer, and that the server loses as well', () => {
+  /** What the other one can read of all that stands as sent at its author. */
+  const isAllRead = async (author: Device, reader: Device): Promise<void> => {
+    const [here, there] = [await chatWith(author, reader), await chatWith(reader, author)];
+    const read = await reader.reads(there);
+    for (const line of await author.reads(here)) {
+      if (!line.startsWith('me: ')) continue;
+      expect(line).not.toMatch(/ \.\.\.$/u);
+      expect(read).toContain(line.replace('me: ', 'other: '));
+    }
+  };
+  /** The server takes the next beginning, and this device hears nothing more of it. */
+  const deafAfterBeginning = (who: Device): void => {
+    let isAway = false;
+    world.office.fault = (route, device) => {
+      if (device !== who.id) return null;
+      if (isAway) return 'lost';
+      if (route !== 'POST /protected-chats') return null;
+      isAway = true;
+      return 'unanswered';
+    };
+  };
+
+  it.each([
+    ['the one who was asked', 0],
+    ['the one who was asked', 1],
+    ['the one who was asked', 3],
+    ['the one who asked', 0],
+    ['the one who asked', 1],
+    ['the one who asked', 3],
+  ])('%s begins it anew, after %d texts of the other one', async (which, count) => {
+    const { ann, ben, chat } = await pair();
+    const [who, other] = which === 'the one who asked' ? [ann, ben] : [ben, ann];
+    lose();
+    deafAfterBeginning(who);
+    await who.engine.sync();
+    await who.write(chat, 'three');
+    await world.pass(30);
+    await rounds(other);
+    const there = await chatWith(other, who);
+    for (let text = 0; text < count; text += 1) await other.write(there, `there ${String(text)}`);
+    await world.pass(30);
+    lose();
+    world.office.fault = () => null;
+    await hours(1, who, other);
+    await who.write(await chatWith(who, other), 'last of the one');
+    await other.write(await chatWith(other, who), 'last of the other');
+    await hours(6, who, other);
+    await isAllRead(who, other);
+    await isAllRead(other, who);
+  });
+
+  it('is the first one of two people', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    deafAfterBeginning(ann);
+    await ann.write(chat, 'one');
+    await world.pass(30);
+    await rounds(ben);
+    lose();
+    world.office.fault = () => null;
+    await hours(1, ann, ben);
+    const there = await chatWith(ben, ann);
+    await ben.engine.accept(there);
+    await ben.write(there, 'two');
+    await ann.write(chat, 'three');
+    await hours(3, ann, ben);
+    await isAllRead(ann, ben);
+    await isAllRead(ben, ann);
+    expect(await ann.reads(chat)).toEqual(['me: one', 'other: two', 'me: three']);
+  });
+
+  it('keeps its id, and takes no more keys, when the server has it', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    deafAfterBeginning(ann);
+    await ann.write(chat, 'one');
+    await world.pass(30);
+    world.office.fault = () => null;
+    world.office.asked();
+    await hours(1, ann, ben);
+    expect(world.office.asked().filter((route) => route.includes('packages'))).toEqual([]);
+    expect(world.office.chats.has(chat)).toBe(true);
+    expect(await ann.reads(chat)).toEqual(['me: one']);
+  });
+});

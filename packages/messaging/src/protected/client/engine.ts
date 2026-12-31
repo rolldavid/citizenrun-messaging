@@ -3904,6 +3904,11 @@ export class Engine {
     const { chat } = row;
     const { place, period } = pending.prepared;
     if (pending.isLeft === true) return this.#lostStart(row, pending);
+    const isUnknown =
+      pending.isUnanswered &&
+      row.status === null &&
+      (await this.#arrivedIn(chat, place - 1)) === undefined;
+    if (isUnknown && (await this.#beginElsewhere(row, pending))) return 'went';
     let news: ChatNews;
     try {
       news = await this.#post.start(chat, pending);
@@ -3999,6 +4004,62 @@ export class Engine {
     });
   }
 
+  /**
+   * A beginning had no answer, and the server knows no such chat: it never came there, or the server has
+   * lost it since. The others may have read it by then, and what comes under the same id once more they
+   * pass over: it would stand as sent and nobody would ever read it. So it begins under another id, with
+   * keys that went into no chat. False: there are none now, or the server goes on with another chat of the
+   * two and will name it, and the same beginning goes once more.
+   */
+  async #beginElsewhere(
+    row: ChatRow,
+    pending: Extract<OutgoingChange, { way: 'start' | 'period' }>,
+  ): Promise<boolean> {
+    const { chat, previous, kind } = row;
+    const by = previous ?? chat;
+    const { account } = this.#core.device;
+    const people = kind === 'own' ? [account] : row.people;
+    const hasOther = [...this.#kept.chats.values()].some(
+      (one) =>
+        one.chat !== chat &&
+        one.chat !== previous &&
+        !one.isNew &&
+        !one.isOver &&
+        !this.#unnamed.has(one.chat) &&
+        kind === 'dm' &&
+        isPair(one.people, row.people),
+    );
+    if (hasOther) return false;
+    const devices = await this.#devicesOf(people);
+    const isFor = (packages: readonly DevicePackage[]): boolean =>
+      people.every(
+        (person) => person === account || packages.some((one) => one.account === person),
+      );
+    if (devices.length > 0) {
+      const ask = { by, chat: null, devices, emptyPauses: [] };
+      try {
+        const given = await this.#askForKeys(ask, (move, packages) => {
+          if (move.chat(by) === null || !isFor(packages)) return;
+          move.changeChat(by, { spare: { packages, since: this.#host.now() } });
+        });
+        if (!isFor(given)) return false;
+      } catch (error) {
+        if (error instanceof Waits) return false;
+        throw error;
+      }
+    }
+    const isForgotten = await this.#forget(chat, pending, null, async (move) => {
+      if (previous !== null) return;
+      const now = move.chat(chat);
+      if (now === null) return;
+      const next = this.#host.newId();
+      move.putChat({ ...now, chat: next });
+      await this.#moveTexts(move, chat, next);
+    });
+    if (isForgotten && previous !== null) await this.#giveBack(chat, previous);
+    this.#wantRound();
+    return true;
+  }
   /** The place this device wanted for its new period is taken, perhaps by itself. */
   async #lostStart(
     row: ChatRow,
@@ -4327,6 +4388,7 @@ export class Engine {
     chat: Uuid,
     pending: Extract<OutgoingChange, { way: 'start' | 'period' }>,
     reason: string | null,
+    also: (move: Move) => Promise<void> = () => Promise.resolve(),
   ): Promise<boolean> {
     const refused = reason === null ? null : (pending.text?.message ?? null);
     return this.#kept.stillPending(chat, pending, async (move) => {
@@ -4353,6 +4415,7 @@ export class Engine {
           refusal: isRefused ? reason : row.refusal,
         });
       }
+      await also(move);
     });
   }
 
