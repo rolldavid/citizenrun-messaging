@@ -69,7 +69,7 @@ type Shelf = {
   /** Pieces newer than what the front names. */
   ahead: Index;
   /** The front this device wrote last, until the server has taken it. */
-  written: { front: Named; index: Index } | null;
+  written: { front: Named; index: Index; at: number } | null;
 };
 type Copy = {
   key: Key;
@@ -83,6 +83,7 @@ type Copy = {
   /** What to go back to while the server has not shown the key made here. Null: it has. */
   before: { copy: Copy | null } | null;
   shelf: Shelf;
+  /** The time of the front that the server has, and 0 when nobody can read that one. */
   writtenAt: number;
 };
 type Stored = {
@@ -486,7 +487,8 @@ function openPiece(
     hash: fakeHash(bytes.join()),
     isHere: isStillOn(entries, piece),
     text: opens === undefined ? null : piece.text,
-    hasNoKey: opens === undefined && hasNoKey,
+    // The key there is may be a later one that leaves the version of a front out: then none is on the way.
+    hasNoKey: opens === undefined && hasNoKey && !(number === 0 && piece.key < versionOf(key)),
     opens: opens ?? null,
   };
 }
@@ -716,7 +718,7 @@ export function fakeRecovery(host: RecoveryHost) {
     const shelf = newShelf();
     const newest = given.copies[0]?.version ?? 0;
     if (given.copies.length === 0) {
-      const none = { key: null, newest, isSplit: false, shelf, front: null };
+      const none = { key: null, newest, isSplit: false, shelf, front: null, writtenAt: null };
       return given.fronts.length === 0 ? none : refuse('malformed');
     }
     const sealedKeys = given.copies.flatMap(
@@ -781,7 +783,8 @@ export function fakeRecovery(host: RecoveryHost) {
     key.front = shelf.front;
     const front =
       now === undefined && !isBehind ? null : frontOf(shelf, data?.text ?? null, doubts);
-    return { key, newest, isSplit, shelf, front };
+    const time = now?.text === null ? 0 : now?.time;
+    return { key, newest, isSplit, shelf, front, writtenAt: time ?? null };
   };
   /**
    * False: it contradicts what is sure. It is taken in all the same, so that the next one lacks nothing, and
@@ -851,7 +854,9 @@ export function fakeRecovery(host: RecoveryHost) {
           }
           if (!passkeys.some(({ isChecked }) => isChecked)) return 'unfinished';
           if (isKeyOld) return 'unavailable_here';
-          return now - copy.writtenAt > PROTECTED_LIMITS.renewAfterSeconds ? 'stale' : 'ready';
+          // Also one of a time that is far ahead, by a clock that was wrong.
+          const isStale = Math.abs(now - copy.writtenAt) > PROTECTED_LIMITS.renewAfterSeconds;
+          return isStale ? 'stale' : 'ready';
         };
         return {
           state: stateOf(),
@@ -1018,7 +1023,7 @@ export function fakeRecovery(host: RecoveryHost) {
             const isBehind = isMissing || doubts.isBehind;
             front = frontOf(shelf, text, { ...doubts, isBehind });
             learnFrom(copy, piece);
-            copy.writtenAt = piece.time;
+            copy.writtenAt = text === null ? 0 : piece.time;
           }
           const at = entries.at(-1)?.number ?? 0;
           const named = piece === null ? bindingOf(shelf, entries) : shelf.front;
@@ -1040,7 +1045,7 @@ export function fakeRecovery(host: RecoveryHost) {
         const doubts = doubtsOf(list(), copy, piece, copy.newest);
         const data = takeFront(list(), copy.shelf, copy.key.front, piece, false);
         learnFrom(copy, piece);
-        copy.writtenAt = piece.time;
+        copy.writtenAt = data === null ? 0 : piece.time;
         return { writes: [written()], front: frontOf(copy.shelf, data, doubts) };
       }),
     read: (number, bytes) =>
@@ -1088,15 +1093,16 @@ export function fakeRecovery(host: RecoveryHost) {
         const { named, piece } = write(0, next, index, data, now);
         const bytes = FRONT_COSTS + PIECE_NAMED * Object.keys(index).length + sizeOf(data);
         if (bytes > PROTECTED_LIMITS.archiveFrontBytes) return refuse('archive_full');
-        shelf.written = { front: named, index };
-        copy.writtenAt = now;
+        shelf.written = { front: named, index, at: now };
         return { writes: [written()], ...piece };
       }),
     taken: (revision) =>
       call(() => {
-        const { shelf } = kept.copy ?? refuse('copy_key_unavailable');
+        const copy = kept.copy ?? refuse('copy_key_unavailable');
+        const { shelf } = copy;
         if (shelf.front?.revision === revision) return { writes: [] };
         if (shelf.written?.front.revision !== revision) return refuse('archive_older');
+        copy.writtenAt = shelf.written.at;
         setFront(shelf, shelf.written.front, own().device, shelf.written.index);
         confirmKey();
         return { writes: [written()] };
@@ -1116,7 +1122,7 @@ export function fakeRecovery(host: RecoveryHost) {
           if (now_ === undefined) return refuse('list_older');
           if (entryHash(now_) !== entryHash(one)) return refuse('list_fraud');
         }
-        const { key, newest, isSplit, shelf, front } = openAll(entries, sealed, given);
+        const { key, newest, isSplit, shelf, front, writtenAt } = openAll(entries, sealed, given);
         const next = kept.copy?.next ?? null;
         const gone = given.gone ?? null;
         const taken = entries.find((entry) => entry.device === device);
@@ -1129,7 +1135,8 @@ export function fakeRecovery(host: RecoveryHost) {
           entry = pending ?? undefined;
         }
         host.waitsOn(entries);
-        putCopy(key && { ...newCopy(key, now), newest, next, isSplit, isTaken: true, shelf });
+        const made = key && newCopy(key, writtenAt ?? now);
+        putCopy(made && { ...made, newest, next, isSplit, isTaken: true, shelf });
         kept.isRestoring = true;
         entry ??= {
           ...host.sign(gone === null ? 'add' : 'recovery_replace', device, host.deviceClass, now),
@@ -1139,8 +1146,9 @@ export function fakeRecovery(host: RecoveryHost) {
         if (isTaken) {
           return { writes: [written()], entry: toBytes(entry), copy: null, front };
         }
-        const made = withCopy(host.signed(entry));
-        return { writes: [...made.writes, written()], entry: made.entry, copy: made.copy, front };
+        const signed = withCopy(host.signed(entry));
+        const writes = [...signed.writes, written()];
+        return { writes, entry: signed.entry, copy: signed.copy, front };
       }),
     readFormer: (of, given, now) =>
       call(() => {

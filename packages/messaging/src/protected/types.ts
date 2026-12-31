@@ -252,8 +252,9 @@ export type RecoveryState =
    * may be taken away without the person: `remove`, then `create`.
    */
   | 'unfinished'
+  /** The front that the server has would open. One that it did not take counts for nothing. */
   | 'ready'
-  /** Nothing was written for `renewAfterSeconds`. */
+  /** That front is older than `renewAfterSeconds`, or nobody can read it: write one. */
   | 'stale'
   /** This device has no key of the copy, or an old one: `open` with the one the server has for it. */
   | 'unavailable_here';

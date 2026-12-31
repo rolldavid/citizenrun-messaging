@@ -549,6 +549,61 @@ describe('with a stolen device on the list', () => {
     expect((await stateOf(thief)).copy).toMatchObject({ version: 3, isKeyOld: false });
   });
 
+  it('goes on without a version that the server spoiled for one device', async () => {
+    const { world, phone, by, thief: other } = await robbed();
+    const third = (await world.comesBack(by.device, 1)).phone;
+    for (const one of [phone, other, third]) await world.opens(one);
+    // Nobody but the third one gets the key it makes, and the front is written under that.
+    await world.turns(third);
+    await world.writes(third, 2, [OTHER]);
+    await world.front(third, 'of the third');
+    const spoiled = world.keyOf(phone.id).slice();
+    spoiled[spoiled.length - 1] = (spoiled.at(-1) ?? 0) ^ 1;
+    world.keys.set(phone.id, [{ version: world.version, sealed: spoiled }]);
+    expect((await world.opens(phone)).opens).toBe(false);
+    expect(await world.turns(phone)).toMatchObject({ isDamaged: true });
+    // The other one was away. It says so, and writes on.
+    await world.opens(other);
+    expect((await stateOf(other)).copy).toMatchObject({ isKeyOld: false });
+    const front = world.bytes(0);
+    const seen = await other.does((core) => core.recovery.seen(front, now));
+    expect(seen.front).toMatchObject({ isDamaged: true, pieces: [{ number: 1 }] });
+    expect((await stateOf(other)).state).toBe('stale');
+    // A piece is not given up: whoever has the version may still bring it.
+    const waits = refused('copy_key_unavailable');
+    await expect(world.read(other, 2)).rejects.toMatchObject(waits);
+    await world.front(other, 'goes on');
+    expect((await stateOf(other)).state).toBe('ready');
+    // Whoever has that version brings back what was written under it.
+    await world.opens(third);
+    await world.turns(third);
+    await world.opens(other);
+    await world.turns(other);
+    await world.opens(third);
+    await third.does((core) => core.recovery.seen(world.bytes(0), now));
+    await world.front(third, 'all of it');
+    const all = await other.does((core) => core.recovery.seen(world.bytes(0), now));
+    expect(all.front).toMatchObject({ data: 'all of it', pieces: [{ number: 2 }, { number: 1 }] });
+  });
+
+  it('is ready by a front the server took, and by no other one', async () => {
+    const { world, phone, by } = await robbed();
+    const at = (day: number) => now + day * DAY;
+    let revision = 0;
+    for (const day of [1, 7, 14, 15]) {
+      const made = await phone.does((core) => core.recovery.front('refused', at(day)));
+      ({ revision } = made);
+      expect((await stateOf(phone, at(day))).state).toBe(day > 14 ? 'stale' : 'ready');
+    }
+    await phone.does((core) => core.recovery.taken(revision));
+    expect((await stateOf(phone, at(29))).state).toBe('ready');
+    expect((await stateOf(phone, at(30))).state).toBe('stale');
+    // Whoever comes back goes by the time of the front there is.
+    const { phone: back } = await world.comesBack(by.device, 1);
+    expect((await stateOf(back, at(14))).state).toBe('ready');
+    expect((await stateOf(back, at(15))).state).toBe('stale');
+  });
+
   it('goes back to the key of before when the server took the entry alone', async () => {
     for (const opens of [true, false]) {
       const { world, phone, thief } = await robbed();

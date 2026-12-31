@@ -486,6 +486,9 @@ impl CopyKey {
         }?;
         let mut plain = Err(match seed {
             Some(_) => Error::ArchiveDamaged,
+            // The key there is, is a later one and leaves this version out, so none is on the way. Whoever
+            // waited for it would write no front any more.
+            None if number == FRONT && key < self.version() => Error::ArchiveDamaged,
             None => Error::CopyKeyUnavailable,
         });
         let beside = self.beside.iter().filter(|(version, _)| *version == key);
@@ -898,6 +901,9 @@ pub struct Shelf {
     pub ahead: Index,
     /// The front this device wrote last, until the server has taken it.
     pub written: Option<(Named, Index)>,
+    /// When it was written.
+    #[serde(default)]
+    pub written_at: u64,
 }
 
 impl Shelf {

@@ -88,6 +88,7 @@ pub struct Copy {
     #[serde(default)]
     before: Before,
     shelf: Shelf,
+    /// The time of the front that the server has, and 0 when nobody can read that one.
     written_at: u64,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -282,6 +283,13 @@ struct Found {
     is_split: bool,
     shelf: Shelf,
     front: Option<FrontView>,
+    /// None: the server has no front.
+    written_at: Option<u64>,
+}
+/// What counts of the time of a front: nothing when nobody can read it, for a copy is ready when the server has
+/// one that would open.
+fn opened_at<T>(time: u64, front: &Option<T>) -> u64 {
+    front.as_ref().map_or(0, |_| time)
 }
 fn came_at(list: &List, device: &Id) -> u32 {
     list.came_at(device).unwrap_or(u32::MAX)
@@ -524,7 +532,8 @@ impl Core {
         let passkeys: Vec<PasskeyView> = passkeys.collect();
         let copy = self.recovery.copy.as_ref();
         let is_key_old = !copy.is_some_and(|copy| copy.is_taken) || self.copy_now().is_err();
-        let is_stale = |copy: &Copy| now.saturating_sub(copy.written_at) > ARCHIVE_STALE;
+        // Also one of a time that is far ahead, by a clock that was wrong.
+        let is_stale = |copy: &Copy| now.abs_diff(copy.written_at) > ARCHIVE_STALE;
         let state = if passkeys.is_empty() {
             if list.chatting().count() > 1 {
                 RecoveryState::Off
@@ -922,11 +931,12 @@ impl Core {
                     taken = copy.shelf.take_front(&own, &without, piece, is_due);
                     is_behind = true;
                 }
-                let mut view = copy.shelf.view(taken?);
+                let data = taken?;
+                copy.written_at = opened_at(time, &data);
+                let mut view = copy.shelf.view(data);
                 view.is_behind = is_behind;
                 view.is_unconfirmed = is_unconfirmed && !is_behind;
                 copy.learn_from(&own, &by, opens);
-                copy.written_at = time;
                 Some(view)
             }
         };
@@ -1077,7 +1087,7 @@ impl Core {
                 let (is_behind, is_unconfirmed) = copy.doubts(&own, &piece, copy.newest);
                 let data = copy.shelf.take_front(&own, &copy.key, piece, false)?;
                 copy.learn_from(&own, &by, opens);
-                copy.written_at = time;
+                copy.written_at = opened_at(time, &data);
                 Some(FrontView {
                     is_behind,
                     is_unconfirmed,
@@ -1193,14 +1203,15 @@ impl Core {
         let hash = Hex(self.crypto.hash(&written.bytes.0)?);
         let copy = self.copy_mut()?;
         copy.shelf.written = Some((Named { revision, hash }, named));
-        copy.written_at = now;
+        copy.shelf.written_at = now;
         self.save_recovery()?;
         Ok(written)
     }
 
     pub fn recovery_taken(&mut self, revision: u32) -> Result<()> {
         let by = self.device.device;
-        let shelf = &mut self.copy_mut()?.shelf;
+        let copy = self.copy_mut()?;
+        let shelf = &mut copy.shelf;
         // Said twice.
         if shelf.front.is_some_and(|is| is.revision == revision) {
             return Ok(());
@@ -1208,6 +1219,7 @@ impl Core {
         let written = shelf.written.take_if(|(is, _)| is.revision == revision);
         let (front, index) = written.ok_or(Error::ArchiveOlder)?;
         shelf.set(front, by, index);
+        copy.written_at = shelf.written_at;
         self.confirm_key();
         self.save_recovery()
     }
@@ -1281,7 +1293,7 @@ impl Core {
             is_split: found.is_split,
             is_taken: true,
             shelf: found.shelf,
-            ..Copy::new(key, now)
+            ..Copy::new(key, found.written_at.unwrap_or(now))
         });
         self.put_copy(copy);
         self.recovery.is_restoring = true;
@@ -1414,6 +1426,8 @@ impl Core {
             || data.as_ref().map(|(is, _)| *is) != shelf.front
             || hints.iter().any(is_missing);
         let is_unconfirmed = gone.is_some() && !is_behind;
+        let newest_front = now.as_ref();
+        let written_at = newest_front.map(|piece| opened_at(piece.time, &piece.front()));
         key.front = shelf.front;
         let front = (shelf.front.is_some() || is_behind).then(|| FrontView {
             is_behind,
@@ -1426,6 +1440,7 @@ impl Core {
             is_split,
             shelf,
             front,
+            written_at,
         })
     }
 
