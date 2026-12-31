@@ -589,6 +589,14 @@ describe('with a stolen device on the list', () => {
     // A piece is not given up: whoever has the version may still bring it.
     const waits = refused('copy_key_unavailable');
     await expect(world.read(other, 2)).rejects.toMatchObject(waits);
+    // The check of a passkey brings a key too, and that one might open the front.
+    const { passkey, copies } = world.given(by.device);
+    const given = { passkey, copy: copies[0]?.sealed ?? new Uint8Array() };
+    const held = await hold(other.core, 1, now);
+    expect(other.keep(await other.core.recovery.check(held, given, now)).opens).toBe(true);
+    const older = refused('archive_older');
+    await expect(other.core.recovery.front('unseen', now)).rejects.toMatchObject(older);
+    await other.does((core) => core.recovery.seen(front, now));
     await world.front(other, 'goes on');
     expect((await stateOf(other)).state).toBe('ready');
     // Whoever has that version brings back what was written under it.

@@ -1548,6 +1548,14 @@ fn a_front_under_a_version_that_was_left_out_stops_nobody() {
         let early = world.devices[honest].recovery_front("new", NOW).err();
         assert_eq!(early, Some(Error::ArchiveOlder));
         world.seen(honest).unwrap();
+        // So it does when the key came by the check of a passkey.
+        let (core, two) = (&mut world.devices[honest], &world.keys[&by]);
+        let held = hold(core, 9);
+        let opens = core.recovery_check(&held, &world.passkeys[&by], two, NOW);
+        assert_eq!(opens, Ok(true));
+        let early = core.recovery_front("new", NOW).err();
+        assert_eq!(early, Some(Error::ArchiveOlder));
+        world.seen(honest).unwrap();
         if newest(&world, by) != given[2] {
             given.push(newest(&world, by));
         }

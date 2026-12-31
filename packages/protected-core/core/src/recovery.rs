@@ -1018,10 +1018,6 @@ impl Core {
             return Ok(false);
         };
         let opens = self.take_key(key)?;
-        // This key may open the front that nothing here could read. What it names would be left out.
-        if let Some(copy) = self.recovery.copy.as_mut().filter(|_| opens) {
-            copy.shelf.is_known &= copy.written_at > 0 || copy.shelf.front.is_none();
-        }
         self.save_recovery()?;
         Ok(opens)
     }
@@ -1068,6 +1064,10 @@ impl Core {
                 }
                 copy.is_split |= contradicts;
                 copy.next = None;
+                // It may open the front that nothing here could read. What that names would be left out.
+                if !contradicts {
+                    copy.shelf.is_known &= copy.written_at > 0 || copy.shelf.front.is_none();
+                }
                 if shows_own {
                     self.confirm_key();
                 }

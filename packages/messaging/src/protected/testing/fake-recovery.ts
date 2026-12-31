@@ -867,6 +867,10 @@ export function fakeRecovery(host: RecoveryHost) {
       if (isLater) copy.isSplit = isOfLater || !isWhole;
       if (next.isFalse) copy.isSplit = true;
       copy.next = null;
+      // It may open the front that nothing here could read. What that names would be left out.
+      if (!next.isFalse && copy.writtenAt === 0 && copy.shelf.front !== null) {
+        copy.shelf.isKnown = false;
+      }
       if (showsOwn) confirmKey();
       return !next.isFalse;
     }
@@ -1022,15 +1026,7 @@ export function fakeRecovery(host: RecoveryHost) {
               (version === newest.version && read.keyHash !== fakeHash(newest.seed)));
           if (isInstead) undoKey();
           const key = readable(() => keyIn(read));
-          if (key !== null) {
-            const opens = takeKey(key);
-            // This key may open the front that nothing here could read. What it names would be left out.
-            const of = opens ? kept.copy : null;
-            if (of !== null && of.writtenAt === 0 && of.shelf.front !== null) {
-              of.shelf.isKnown = false;
-            }
-            return { opens, writes: [written()] };
-          }
+          if (key !== null) return { opens: takeKey(key), writes: [written()] };
           const { copy } = kept;
           if (copy !== null) {
             close(copy, copy.key.copy === read.key.copy ? version : copy.newest);
