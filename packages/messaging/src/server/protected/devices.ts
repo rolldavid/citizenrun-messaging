@@ -527,10 +527,17 @@ export function deviceLists(
     return { ok: true };
   }
 
-  /** A copy that begins without an entry: `beginCopy`, while recovery is open and the list stands still. */
+  /** Keys of the copy without an entry: `beginCopy`, while recovery is open and the list stands still. */
   async function startCopy(
     tx: Tx,
-    input: { accountId: Uuid; deviceId: Uuid; keys: readonly CopyKey[]; now: Date },
+    input: {
+      accountId: Uuid;
+      deviceId: Uuid;
+      version: number;
+      from: number;
+      keys: readonly CopyKey[];
+      now: Date;
+    },
   ): Promise<
     { ok: true } | { ok: false; code: CopyRefusal | 'device_not_active' | 'protected_paused' }
   > {

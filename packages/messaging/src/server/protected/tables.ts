@@ -267,20 +267,28 @@ export const chatCopies = pgTable('chat_copies', {
   version: integer('version').notNull(),
   highest: integer('highest').notNull().default(0),
   bytes: bigint('bytes', { mode: 'number' }).notNull().default(0),
+  turnDue: boolean('turn_due').notNull().default(false),
   createdAt: time('created_at').notNull().defaultNow(),
   updatedAt: time('updated_at').notNull().defaultNow(),
   asideAt: time('aside_at'),
 });
 
-/** The key of a copy, sealed for each device and each passkey. */
+/** The key of a copy, sealed for each device and each passkey, and for some weeks the passkeys' ones of before. */
 export const chatCopyKeys = pgTable(
   'chat_copy_keys',
   {
     copyId: uuid('copy_id').notNull(),
     toId: uuid('to_id').notNull(),
+    version: integer('version').notNull(),
     sealed: bytea('sealed').notNull(),
+    goneAt: time('gone_at'),
   },
-  (table) => [primaryKey({ name: 'chat_copy_keys_pkey', columns: [table.copyId, table.toId] })],
+  (table) => [
+    primaryKey({
+      name: 'chat_copy_keys_pkey',
+      columns: [table.copyId, table.toId, table.version],
+    }),
+  ],
 );
 
 /** The signing keys of passkeys, each sealed with the passkey itself. */
@@ -317,6 +325,7 @@ export const chatCopyPieces = pgTable(
     data: bytea('data'),
     objectKey: text('object_key'),
     createdAt: time('created_at').notNull().defaultNow(),
+    replacedAt: time('replaced_at'),
   },
   (table) => [unique('chat_copy_pieces_object_key_key').on(table.objectKey)],
 );

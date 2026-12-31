@@ -165,7 +165,7 @@ const copyTurn = {
     .min(1)
     .max(COPY_KEYS),
 };
-const copyBody = z.union([z.literal('aside'), z.strictObject(copyTurn)]).optional();
+const copyBody = z.strictObject(copyTurn).optional();
 const passkeyBody = z
   .strictObject({
     credential: some(CREDENTIAL_BYTES),
@@ -214,10 +214,19 @@ const CopyPieceSchema = named(
 const copyState = {
   version: place,
   highest: count,
+  isDue: z.boolean(),
   revisions: z.object({ front: place.nullable(), highest: place.nullable() }),
 };
-/** Beside `copy_moved`. */
+/** Beside `copy_moved` and `copy_missing`. */
 export const ProtectedCopyStateSchema = named('ProtectedCopyState', z.object(copyState));
+const CopyKeySchema = named(
+  'ProtectedCopyKey',
+  z.object({ version: place, to: id, sealed: answered, until: InstantSchema.nullable() }),
+);
+export const ProtectedCopyKeysSchema = named(
+  'ProtectedCopyKeys',
+  z.object({ keys: z.array(CopyKeySchema), more: z.boolean() }),
+);
 export const ProtectedCopiesSchema = named(
   'ProtectedCopies',
   z.object({
@@ -225,10 +234,10 @@ export const ProtectedCopiesSchema = named(
       z.object({
         ...copyState,
         copy: id,
-        to: id,
-        sealed: answered,
+        keys: z.array(CopyKeySchema),
+        moreKeys: z.boolean(),
         signingKey: answered.nullable(),
-        front: CopyPieceSchema.nullable(),
+        fronts: z.array(CopyPieceSchema),
         updatedAt: InstantSchema,
         asideUntil: InstantSchema.nullable(),
         entries: z.array(answered).nullable(),

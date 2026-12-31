@@ -230,6 +230,8 @@ create table chat_copies (
   version integer not null,
   highest integer not null default 0,
   bytes bigint not null default 0,
+  -- Somebody left who knows the key: nothing is written before there is another one.
+  turn_due boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   aside_at timestamptz,
@@ -245,9 +247,14 @@ create table chat_copy_keys (
   copy_id uuid not null references chat_copies (id) on delete cascade,
   -- A device or the key of a passkey on the list.
   to_id uuid not null,
+  -- Of the key, which goes on with everybody who leaves the list.
+  version integer not null,
   sealed bytea not null,
-  constraint chat_copy_keys_pkey primary key (copy_id, to_id)
+  -- Another one has its place. Only that of a passkey stays then, for some weeks.
+  gone_at timestamptz,
+  constraint chat_copy_keys_pkey primary key (copy_id, to_id, version)
 );
+create index chat_copy_keys_gone on chat_copy_keys (gone_at) where gone_at is not null;
 alter table chat_copy_keys alter column sealed set storage external;
 
 create table chat_passkey_keys (
@@ -280,7 +287,10 @@ create table chat_copy_pieces (
   data bytea,
   object_key text unique,
   created_at timestamptz not null default now(),
-  constraint chat_copy_pieces_state_check check (state in ('held', 'stored', 'gone')),
+  -- Of a front piece: when one under another key took its place.
+  replaced_at timestamptz,
+  constraint chat_copy_pieces_state_check check (state in ('held', 'stored', 'former', 'gone')),
+  constraint chat_copy_pieces_former_check check (state <> 'former' or replaced_at is not null),
   constraint chat_copy_pieces_where_check check ((data is null) <> (object_key is null)),
   constraint chat_copy_pieces_device_check check ((state = 'held') = (device_id is not null)),
   constraint chat_copy_pieces_size_check check (number >= 0 and revision >= 1 and bytes > 0)
@@ -288,6 +298,8 @@ create table chat_copy_pieces (
 alter table chat_copy_pieces alter column data set storage external;
 create unique index chat_copy_pieces_number on chat_copy_pieces (copy_id, number) where state = 'stored';
 create unique index chat_copy_pieces_held on chat_copy_pieces (copy_id, number, device_id) where state = 'held';
+create index chat_copy_pieces_former on chat_copy_pieces (copy_id, key_version) where state = 'former';
+create index chat_copy_pieces_replaced on chat_copy_pieces (replaced_at) where state = 'former';
 create index chat_copy_pieces_copy on chat_copy_pieces (copy_id);
 create index chat_copy_pieces_age on chat_copy_pieces (created_at) where state = 'held';
 create index chat_copy_pieces_gone on chat_copy_pieces (id) where copy_id is null;

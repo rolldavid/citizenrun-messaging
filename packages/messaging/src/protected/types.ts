@@ -1473,11 +1473,11 @@ export const PROTECTED_SERVER_ERRORS = {
   chat_protected: 409,
   /** Names the pieces the server does not have. */
   tree_missing: 409,
-  /** Whoever goes from the list may not keep the key of the sealed copy: a new one is needed. */
+  /** The sealed copy needs a new key before a piece is written: somebody went. The answer has a `CopyState`. */
   copy_missing: 409,
   /** Another device was faster. The answer has a `CopyState`. */
   copy_moved: 409,
-  /** Not one key for each on the list. */
+  /** Not one key for each on the list, or one from somebody who goes. */
   copy_invalid: 400,
   copy_full: 409,
   proof_invalid: 403,
@@ -1756,11 +1756,12 @@ export type QueueAnswer = {
 /** The key of the sealed copy, once for each device and each passkey on the list. */
 export type CopyKeys = readonly { to: Uuid; sealed: Base64Url }[];
 /**
- * Beside an entry of the list. Whoever goes needs a new `version`, one after `from`, with a key for everybody
- * who stays; who comes may get theirs under the same one. `aside`: this device cannot open the key, so the
- * copy is set aside for thirty days. Left out, where a new version is needed: 409 `copy_missing`.
+ * Beside an entry of the list, or alone. `version` is one after `from`: a key for everybody on the list. It is
+ * `from` itself: one for whoever comes with the entry. Whoever takes themselves off gives none. Where somebody
+ * goes and no new version comes, the copy is due for one (`isDue`), and the next on the list turns the key
+ * before a piece is written. 409 `copy_moved`: `from` is not the version of now.
  */
-export type CopyBody = { version: number; from: number; keys: CopyKeys } | 'aside';
+export type CopyBody = { version: number; from: number; keys: CopyKeys };
 /** `key`: the version of the key it is sealed with. The front piece has the number 0. */
 export type CopyPieceRef = { number: number; revision: number; key: number };
 /** In the answer itself, or an object to fetch. */
@@ -1772,17 +1773,31 @@ export type CopyPieceAnswer = CopyPieceRef & {
 export type CopyState = {
   version: number;
   highest: number;
+  /** Nothing is written before there is a new key: 409 `copy_missing` with a `CopyState`. */
+  isDue: boolean;
   /** Null: there is none, or it was taken away. */
   revisions: { front: number | null; highest: number | null };
 };
-export type CopyAnswer = CopyState & {
-  copy: Uuid;
-  /** The key, for `to`: the device that asks, or the passkey. */
+export type CopyKeyAnswer = {
+  version: number;
   to: Uuid;
   sealed: Base64Url;
+  until: string | null;
+};
+export type CopyAnswer = CopyState & {
+  copy: Uuid;
+  /**
+   * The keys, sealed for `to`: the device that asks, or the passkey. A device gets the one of now. A passkey
+   * gets those of before too, the newest first, each until `until`: whoever finds that the first one opens
+   * nothing takes the next. A passkey that was taken off gets only those of before.
+   */
+  keys: readonly CopyKeyAnswer[];
+  /** `GET /chat-copy/keys` has older ones. */
+  moreKeys: boolean;
   /** The passkey's signing key, sealed with it. Null for a device. */
   signingKey: Base64Url | null;
-  front: CopyPieceAnswer | null;
+  /** The front pieces they open, the newest first: that of now, and the last one under each key of before. */
+  fronts: readonly CopyPieceAnswer[];
   updatedAt: string;
   /** Set aside, and to be opened until then. Null for the one that counts. */
   asideUntil: string | null;
@@ -2014,8 +2029,16 @@ export type ProtectedRoutes = {
    * alone, for a session that has just proved a passkey also those that were set aside. None: an empty list.
    */
   'GET /chat-copy': { answer: { copies: readonly CopyAnswer[] } };
-  /** Begins one without an entry, while there is none: a key for everybody on the list. */
-  'POST /chat-copy': { body: { version: number; from: number; keys: CopyKeys }; answer: null };
+  /** The keys of one, those below the version `before`. */
+  'GET /chat-copy/keys': {
+    query: { copy: Uuid; before: number };
+    answer: { keys: readonly CopyKeyAnswer[]; more: boolean };
+  };
+  /**
+   * Without an entry, a key for everybody on the list: version 1 from 0 begins a copy while there is none,
+   * and the next version turns the key. Else 409 `copy_moved`.
+   */
+  'POST /chat-copy': { body: CopyBody; answer: null };
   /**
    * Small pieces, all of them or none. `revision` is one more than that of the piece whose place it takes.
    * 409 `copy_moved` with a `CopyState`: another device was faster.
