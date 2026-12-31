@@ -91,6 +91,11 @@ export type ChatRow = {
   orderDiffersAt: number | null;
   /** Deleted up to that place: nothing from before it is kept or shown again. */
   cleared: number;
+  /**
+   * Deleted before it was ever opened here: `cleared` is where the server said that it ended. The first answer
+   * with what stands in it says so again, and what comes behind that is new.
+   */
+  isClearedUnopened?: boolean;
   /** Deleted up to there on another device of this person. It is done once this one has read so far. */
   clearTo: number | null;
   /** Nothing was written since: it is in no list. */

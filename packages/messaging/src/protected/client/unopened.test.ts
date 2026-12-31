@@ -172,6 +172,26 @@ describe('a chat whose invitation never opens', () => {
     },
   );
 
+  it('hides nothing that comes after it was deleted, however far the server said that it goes', async () => {
+    const { ann, ben, chat, lies } = await foreign();
+    await ben.engine.accept(chat);
+    await world.settled();
+    ben.engine.heard(chat, 30);
+    await world.settled();
+    await chatsOf(ben.engine).deleteChat({ chat: ben.shown(chat) });
+    await world.settled();
+    lies.to = '';
+    await ben.write(chat, 'from ben');
+    await hours(3, ann, ben);
+    expect(await ann.reads(chat)).toContain('other: from ben');
+    await ann.write(chat, 'from ann');
+    await hours(3, ann, ben);
+    expect(world.office.chats.get(chat)?.envelopes.length).toBeLessThan(30);
+    const seen = await ben.reads(chat);
+    expect(seen).toContain('other: from ann');
+    expect(seen).not.toContain('other: one');
+  });
+
   it('goes on in another chat when that one is lost before it was ever open', async () => {
     const { ann, ben, chat, lies } = await foreign();
     // He is about to begin the next period when the server loses the chat.

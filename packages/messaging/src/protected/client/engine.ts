@@ -1076,7 +1076,10 @@ export class Engine {
         this.#knowHead(chat, head);
         const before = this.#kept.chats.get(chat)?.status?.place;
         await this.#byItself('reading', chat, () =>
-          this.#inTurn(chat, () => this.#read(chat, arrived)),
+          this.#inTurn(chat, async () => {
+            await this.#clearedTo(chat, head);
+            await this.#read(chat, arrived);
+          }),
         );
         const hasMoved = this.#kept.chats.get(chat)?.status?.place !== before;
         // Something came: what this person wrote there may go now.
@@ -1087,6 +1090,22 @@ export class Engine {
     this.#wantRound();
   }
 
+  /**
+   * Where a chat ends that was deleted before it opened here: the place that was named then may have been too
+   * high, and what is written up to it now would stay out of sight without a word.
+   */
+  async #clearedTo(chat: Uuid, head: number): Promise<void> {
+    if (this.#kept.chats.get(chat)?.isClearedUnopened !== true) return;
+    await this.#kept.move((move) => {
+      const row = move.chat(chat);
+      if (row?.isClearedUnopened !== true) return Promise.resolve();
+      move.changeChat(chat, {
+        cleared: Math.min(row.cleared, Math.max(head, placeOf(row))),
+        isClearedUnopened: false,
+      });
+      return Promise.resolve();
+    });
+  }
   /** Reads one chat as far as it goes, and does what it asks for on the way. */
   async #read(chat: Uuid, arrived: readonly Arrived[]): Promise<void> {
     let tried: number | null = null;
@@ -1910,6 +1929,9 @@ export class Engine {
       const place =
         row.status === null ? Math.max(placeOf(row), this.#heads.get(chat) ?? 0) : placeOf(row);
       await this.#reader.clear(move, chat, place, true);
+      if (row.status === null && place > placeOf(row)) {
+        move.changeChat(chat, { isClearedUnopened: true });
+      }
       if (row.trouble === 'update') {
         const hiddenTo = Math.max(place + 1, this.#heads.get(chat) ?? 0);
         move.changeChat(chat, { hiddenTo });
