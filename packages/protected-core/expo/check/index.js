@@ -1,12 +1,15 @@
 import { registerRootComponent, requireNativeModule } from 'expo';
 import { createElement, useEffect, useState } from 'react';
 import { AppState, Text } from 'react-native';
+import { openMany, tryChats } from './chats.js';
 
-// Tries the module on a real system: a device opens, is found again with its records, and is erased.
+// Tries the module on a real system: a device opens, is found again with its records, and is erased; then
+// some people write to each other.
 // The result goes to the log of the system in one line that run-ios.sh and run-android.sh look for.
 
 const ANN = '00000000-0000-4000-8000-000000000001';
 const NOW = Math.floor(Date.now() / 1000);
+const MANY = 50;
 
 function expect(what, isRight) {
   if (!isRight) throw new Error(what);
@@ -80,6 +83,24 @@ async function openAt(core, open, what) {
   throw new Error(`${what}: keys_unavailable`);
 }
 
+/** The module as chats.js wants it. */
+function doorsOf(core) {
+  const given = async (promise) => {
+    const { answer, error, handle } = await promise;
+    if (error !== undefined) throw new Error(error);
+    return { answer, handle };
+  };
+  return async (...input) => {
+    const { answer: id, handle } = await given(core.open(...input));
+    return {
+      id,
+      call: async (name, words) => (await given(core.call(handle, name, words))).answer,
+      close: () => given(core.close(handle)),
+      erase: () => given(core.erase(handle)),
+    };
+  };
+}
+
 async function run() {
   globalThis.console.error('protected-core-started');
   globalThis.setInterval(
@@ -127,7 +148,14 @@ async function run() {
   await answerOf(core.close(passing.handle), 'close');
   const { answer: folder } = await answerOf(core.storeDirectory(), 'storeDirectory');
   expect('a folder', folder.startsWith('/') && folder.endsWith('/protected'));
-  return `ok, begin took ${took} ms, without a passkey: ${passkey}`;
+
+  const tried = await within(90, tryChats(doorsOf(core), step));
+  expect(`people write to each other: ${tried?.error}`, tried === undefined);
+  step(`${MANY} chats`);
+  const { times, bytes, error } = await within(90, openMany(doorsOf(core), MANY));
+  expect(`${MANY} chats: ${error}`, error === undefined);
+  const many = `${MANY} chats of ${bytes} bytes: ${JSON.stringify(times)} ms`;
+  return `ok, begin took ${took} ms, without a passkey: ${passkey}, ${many}`;
 }
 
 async function report() {

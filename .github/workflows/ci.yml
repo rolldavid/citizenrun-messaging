@@ -108,6 +108,7 @@ jobs:
       - run: sh build.sh web
       - run: node check/node/check.mjs
       - run: node web/test/keys.mjs
+      - run: node web/test/chats.mjs
       - run: pnpm -w test:checks
         env:
           MESSAGING_TEST_SERVER: postgresql://postgres@localhost:5432/postgres
