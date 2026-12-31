@@ -1694,13 +1694,19 @@ export class Engine {
   /** Takes an own text away, here and on every device, once the server has the word of it. */
   async remove(from: Named, message: Uuid): Promise<void> {
     const chat = await this.#kept.move(async (move) => {
-      const chat = this.#kept.chatOf(idOf(from));
-      this.#mustBeAs(from, move.chat(chat));
+      const named = this.#kept.chatOf(idOf(from));
+      this.#mustBeAs(from, move.chat(named));
       const text = await move.ownText(message);
-      if (text?.chat !== chat || text.content === null || text.writtenFor === null) return null;
+      if (text === null || text.content === null || text.writtenFor === null) return null;
+      // It may have gone over into the next chat of the same two people since the screen was drawn.
+      const { chat } = text;
+      if (chat !== named && !hasSamePeople(move, named, chat)) return null;
       const waiting = await move.waiting(chat);
-      if (text.state === 'sending' && (await move.outgoing(message))?.goesAgain === undefined)
-        return null;
+      // On its way, it may stand on the screen as sent: the server had lost it. The word goes behind it. One
+      // that never left this device is discarded, and not taken back.
+      const onItsWay = await move.outgoing(message);
+      const hasLeft = onItsWay?.sealed != null || onItsWay?.goesAgain !== undefined;
+      if (text.state === 'sending' && !hasLeft) return null;
       // Under every id it was sent with: each may be a text the other one has.
       const ids = [message];
       const lines = await move.lines(chat);

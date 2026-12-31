@@ -849,3 +849,72 @@ describe('a text that another one crossed', () => {
     expect(sent).toBe(0);
   });
 });
+
+describe('"Delete message" pressed while the text is on its way to another chat', () => {
+  const shownTo = async (who: Device, other: Device): Promise<string[]> => {
+    const thread = await chatsOf(who.engine).thread({
+      chat: who.shown(await chatWith(who, other)),
+      before: null,
+      limit: 50,
+    });
+    return (thread?.lines ?? []).flatMap((line) =>
+      line.type === 'text' && line.content?.t === 'text' ? [line.content.body ?? ''] : [],
+    );
+  };
+  it.each(Array.from({ length: 24 }, (_, at) => at * 6))(
+    'takes it back all the same: %i steps into the round',
+    async (steps) => {
+      const { ann, ben, chat } = await pair();
+      const secret = await ann.write(chat, 'a secret');
+      await rounds(ben);
+      lose();
+      const shown = ann.shown(chat);
+      const round = ann.write(chat, 'next');
+      for (let step = 0; step < steps; step += 1) await Promise.resolve();
+      await ann.engine.remove(shown, secret);
+      await round;
+      await hours(4, ann, ben);
+      expect(await shownTo(ann, ben)).not.toContain('a secret');
+      expect(await shownTo(ben, ann)).not.toContain('a secret');
+      expect(await shownTo(ben, ann)).toContain('next');
+    },
+  );
+  it('takes it back when the server has the lost chat again', async () => {
+    let between = 0;
+    for (let steps = 0; steps < 400; steps += 10) {
+      world = new World();
+      const { ann, ben, chat } = await pair();
+      const secret = await ann.write(chat, 'a secret');
+      await rounds(ben, ann);
+      const before = world.office.chats.get(chat);
+      if (before === undefined) throw new Error('The server has no such chat.');
+      lose();
+      await ann.write(chat, 'next');
+      await hours(3, ann, ben);
+      lose();
+      world.office.chats.set(chat, before);
+      const round = ann.engine.sync();
+      for (let step = 0; step < steps; step += 1) await Promise.resolve();
+      const { chats, moved } = ann.engine.kept;
+      const isBetween = chats.has(chat) && !moved.has(chat) && ann.chat(chat).last === null;
+      if (isBetween) between += 1;
+      await ann.engine.remove(ann.shown(chat), secret);
+      await round;
+      await hours(4, ann, ben);
+      expect(await shownTo(ann, ben)).not.toContain('a secret');
+      expect(await shownTo(ben, ann)).not.toContain('a secret');
+    }
+    expect(between).toBeGreaterThan(0);
+  });
+  it('takes back one the first try of which has no answer', async () => {
+    const { ann, ben, chat } = await pair();
+    world.office.fault = (route) =>
+      route === 'POST /chat-queues/{id}/texts' ? 'unanswered' : null;
+    const secret = await ann.write(chat, 'a secret');
+    await ann.engine.remove(ann.shown(chat), secret);
+    world.office.fault = () => null;
+    await hours(4, ann, ben);
+    expect(await shownTo(ann, ben)).not.toContain('a secret');
+    expect(await shownTo(ben, ann)).not.toContain('a secret');
+  });
+});
