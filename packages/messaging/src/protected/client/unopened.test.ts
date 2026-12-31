@@ -100,6 +100,24 @@ describe('a chat whose invitation never opens', () => {
     expect(await ben.reads(chat)).toContain('other: from ann');
   });
 
+  it('begins nothing by itself, and one period once this person writes', async () => {
+    const { ann, ben, chat, lies } = await usedKeys();
+    // Her new chat asks him, and does not open. His own text of before waits, and takes no key of hers.
+    await hours(3, ann, ben);
+    const keys = 'POST /chat-packages';
+    const periods = 'POST /chat-queues/{id}/periods';
+    const byItself = world.office.asked(ben.account);
+    expect(byItself.filter((route) => route === keys || route === periods)).toEqual([]);
+    lies.on = false;
+    await ben.write(chat, 'from ben');
+    await hours(3, ann, ben);
+    // It begins behind the newest text that stands there: the server takes the first try.
+    const asked = world.office.asked(ben.account);
+    expect(asked.filter((route) => route === periods)).toHaveLength(1);
+    expect(asked.filter((route) => route === keys)).toHaveLength(1);
+    expect(await ann.reads(chat)).toContain('other: from ben');
+  });
+
   it('goes on when no answer came to the period this person began, and the old invitation is still named', async () => {
     const { ann, ben, chat, lies } = await foreign();
     await ben.engine.accept(chat);

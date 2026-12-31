@@ -2038,7 +2038,7 @@ export class Engine {
     if (this.#isShutOut(row) && !row.waitsForYes) {
       await this.#kept.still(row, (move, now) => {
         const isShutOut = this.#isShutOut(now) && !now.waitsForYes;
-        if (isShutOut) move.changeChat(chat, throughNextPeriod(now));
+        if (isShutOut) move.changeChat(chat, this.#throughNextPeriod(now));
         return Promise.resolve();
       });
       return 'went';
@@ -3003,6 +3003,21 @@ export class Engine {
     const isOut = kind === 'dm' && status === null && trouble === 'not_in' && unopened !== null;
     return isOut && this.rests.isSaid(chat);
   }
+  /**
+   * The way into a chat whose invitation does not open: a period of this device's own after that one, and
+   * after whatever the server has named behind it since.
+   */
+  #throughNextPeriod(row: ChatRow): Partial<ChatRow> {
+    const { chat, notJoined, unopened, passedInvitation } = row;
+    const known = row.outside ?? unopened;
+    const place = Math.max(known?.place ?? 0, this.#heads.get(chat) ?? 0);
+    return {
+      trouble: null,
+      outside: known === null ? null : { ...known, place },
+      notJoined: Math.max(notJoined ?? 0, unopened?.period ?? 0),
+      passedInvitation: Math.max(passedInvitation ?? 0, unopened?.place ?? 0),
+    };
+  }
   #mustPause(chat: Uuid): void {
     const notBefore = this.#kept.chats.get(chat)?.refusals?.notBefore ?? 0;
     const pause = pauseUntil(notBefore, this.#host.now(), Math.max(...CLIENT_PACE.retrySeconds));
@@ -3239,7 +3254,7 @@ export class Engine {
   #asFollowing(row: ChatRow, previous: Uuid): ChatRow {
     return {
       ...row,
-      ...(this.#isShutOut(row) ? throughNextPeriod(row) : {}),
+      ...(this.#isShutOut(row) ? this.#throughNextPeriod(row) : {}),
       // Whoever writes there without having been asked has said yes.
       isAccepted: row.isAccepted || !row.isNew,
       isRequest: false,
@@ -3274,17 +3289,26 @@ export class Engine {
     const before = this.#kept.chats.get(previous);
     if (before?.isOver !== true || this.#isFollowed(previous)) return 'went';
     const { people } = before;
-    // One this device has stayed out of is the one the server knows for these two. It goes on there, unless
-    // that one is this very chat, or is gone as well.
-    const aside = [...this.#kept.chats.values()].find(
+    // The one the server knows for these two and this device is not in, unless it is this very chat, or is
+    // gone as well.
+    const unopened = [...this.#kept.chats.values()].filter(
       (one) =>
         one.chat !== previous &&
+        !one.isNew &&
         !one.isOver &&
         !this.#unnamed.has(one.chat) &&
-        (one.notJoined !== null || this.#isShutOut(one)) &&
         one.status === null &&
         isPair(one.people, people),
     );
+    // One this device has stayed out of: it goes on there.
+    const aside = unopened.find((one) => one.notJoined !== null || this.#isShutOut(one));
+    // One that may still open. Beside it the server takes no other, and a key of theirs would be lost.
+    if (aside === undefined && unopened.length > 0) throw new Waits('later');
+    // Nothing begins there by itself: whoever writes has said yes, and what goes once more nobody writes.
+    if (aside !== undefined && !aside.isAccepted) {
+      const waiting = (await this.#kept.outgoing(previous)).filter(({ state }) => !isStuck(state));
+      if (waiting.every((one) => one.goesAgain !== undefined)) throw new Waits('later');
+    }
     // What was begun in it has no answer yet, and nothing else begins before.
     if (aside?.pending != null) throw new Waits('later');
     if (aside?.isRequest === true) await this.#post.accept(aside.chat, aside.conversation);
@@ -4124,13 +4148,6 @@ const isStranger = (row: ChatRow | undefined): boolean => {
   const { waitsForYes, hasOutgoing, previous } = row;
   return waitsForYes && !hasOutgoing && previous === null;
 };
-/** The way into a chat whose invitation does not open: a period of this device's own after that one. */
-const throughNextPeriod = ({ outside, notJoined, unopened, passedInvitation }: ChatRow) => ({
-  trouble: null,
-  outside: outside ?? unopened,
-  notJoined: Math.max(notJoined ?? 0, unopened?.period ?? 0),
-  passedInvitation: Math.max(passedInvitation ?? 0, unopened?.place ?? 0),
-});
 /** The texts whose author has taken them back, and the word of it still waits. */
 const takenBack = (waiting: readonly OutgoingRow[]): ReadonlySet<Uuid> =>
   new Set(waiting.flatMap(({ content }) => (content.t === 'remove' ? [content.message] : [])));
