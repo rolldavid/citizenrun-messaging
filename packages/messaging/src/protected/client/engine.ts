@@ -2809,7 +2809,10 @@ export class Engine {
     const halt = await this.#kept.move(async (move) => {
       await this.#kept.open(chat);
       const text = await move.ownText(row.message);
-      if (text === null) move.dropOutgoing(row.message);
+      if (text === null) {
+        move.dropOutgoing(row.message);
+        this.#reader.told(move, chat, row.message, place);
+      }
       // The place counts in this chat alone.
       else if (text.chat !== chat) return null;
       else this.#reader.placed(move, text, place);

@@ -36,6 +36,8 @@ import { unsureAfterEnd } from './unsure.ts';
 
 /** Own texts that were deleted before it was known whether they had arrived. */
 const DROPPED = 'dropped';
+const TOLD = 'told';
+const keyOfTold = (chat: Uuid, message: Uuid): string => `told/${chat}/${message}`;
 const keyOfDropped = (message: Uuid): string => `dropped/${message}`;
 /** A text this person has deleted with its chat. Its author's device may send it once more. */
 /** Where a text without a place stands. */
@@ -222,20 +224,27 @@ export class Reader {
     { place, at }: Pick<Arrived, 'place' | 'at'>,
   ): Promise<boolean> {
     const text = await move.ownText(message);
-    const told = text?.place ?? 0;
+    const word = text === null ? await move.get('notes', keyOfTold(chat, message)) : null;
+    const told = text?.place ?? (typeof word === 'number' ? word : 0);
     const isOwn = text?.chat === chat && text.from.device === this.#core.device.device;
-    if (text === null || !isOwn || told <= 0 || told >= place) return false;
-    this.placed(move, text, place);
+    if ((text !== null && !isOwn) || told <= 0 || told >= place) return false;
+    if (text === null) this.told(move, chat, message, place);
+    else this.placed(move, text, place);
     this.#note(move, {
       type: 'missing',
       chat,
       place: told,
       at,
       texts: 1,
-      since: text.time,
+      since: text?.time ?? null,
       message: null,
     });
     return true;
+  }
+
+  /** Where the server said that a word stands which has no line of its own, as one that takes a text back. */
+  told(move: Move, chat: Uuid, message: Uuid, place: number): void {
+    move.put('notes', keyOfTold(chat, message), TOLD, this.#now(), place);
   }
 
   /** A place this device cannot read, whatever it does. A change there ends the period. */
@@ -616,6 +625,9 @@ export class Reader {
     const before = this.#now() - CLIENT_PACE.deletedKnownSeconds;
     for (const { key, order } of await this.#kept.list('notes', DELETED, { before })) {
       move.put('notes', key, DELETED, order, null);
+    }
+    for (const { key, order } of await this.#kept.list('notes', TOLD, { before })) {
+      move.put('notes', key, TOLD, order, null);
     }
     // Those of a version before have no time, and stay.
     for (const { key, order } of await this.#kept.list('notes', DROPPED, { after: 0, before })) {
