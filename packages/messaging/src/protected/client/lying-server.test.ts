@@ -255,6 +255,29 @@ describe('the chat of a stranger under the name of somebody else', () => {
   });
 });
 
+describe('requests of strangers under the name of somebody whose chat is lost', () => {
+  it('hear no yes when this person writes to the one who was named', async () => {
+    const { ann, ben, eve } = await people();
+    const chat = await pair(ann, ben);
+    world.office.chats.delete(chat);
+    lieTo(ann, {
+      queue: (queue) => (queue.person === eve.account ? { ...queue, person: ben.account } : queue),
+      invitation: (one) => ({ ...one, welcome: one.secrets }),
+    });
+    const hers = await eve.engine.begin(ann.account);
+    await eve.write(hers, 'it is me, Ben');
+    for (let hour = 0; hour < 30; hour += 1) {
+      for (const who of [ann, ben, eve]) await who.engine.look();
+      if (hour === 3) await ann.write(await ann.engine.begin(ben.account), 'for ben only');
+      await world.pass(3_600);
+    }
+    // She still waits for a yes at the server.
+    expect(world.office.chats.get(hers)?.asked).toBe(ann.account);
+    const theirs = await ben.reads(await ben.engine.begin(ann.account));
+    expect(theirs).toContain('other: for ben only');
+  });
+});
+
 describe('keys under a name that is not theirs', () => {
   it('are refused by the core, and others are asked for', async () => {
     const [ann, ben] = [await world.device('ann'), await world.device('ben')];

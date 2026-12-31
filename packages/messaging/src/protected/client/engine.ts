@@ -3494,10 +3494,15 @@ export class Engine {
     }
     // What was begun in it has no answer yet, and nothing else begins before.
     if (aside?.pending != null) throw new Waits('later');
-    if (aside?.isRequest === true) await this.#post.accept(aside.chat, aside.conversation);
     const from = aside ?? { ...begunHere(this.#host.newId()), people };
     const { chat } = from;
     try {
+      if (aside?.isRequest === true) {
+        // The yes is for the one this text is written to, and for nobody the server calls by that name.
+        const person = this.#otherOf(before);
+        if (person !== null) await this.#mustBeNamedThere(chat, person);
+        await this.#post.accept(chat, aside.conversation);
+      }
       // The next step looks again at what there is.
       const isBegun = await this.#inTurn(chat, () => this.#begin(from, next, previous));
       if (!isBegun) return 'read_first';
