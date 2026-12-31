@@ -2581,7 +2581,8 @@ export class Engine {
     await this.#hasArrived(row);
     return true;
   }
-  #hasArrived(was: OutgoingRow): Promise<void> {
+  /** `isPassed`: its place is one that this device had read something else in. */
+  #hasArrived(was: OutgoingRow, isPassed = false): Promise<void> {
     return this.#kept.move(async (move) => {
       const { message } = was;
       const now = await move.outgoing(message);
@@ -2596,7 +2597,21 @@ export class Engine {
         // never have read it. While it was on its way it was not said again.
         const period = move.chat(now.chat)?.status?.period;
         const isOver = period !== undefined && period !== was.sealed?.period;
-        if (now.content.t === 'remove' && isOver) await this.#sayAgain(move, now.chat);
+        if (now.content.t !== 'remove') return;
+        // The server may have given the word a place that was passed already, as after it was set back. Whoever
+        // had read something else there does not read it, this device included: so it is said once more.
+        const { message: gone, mark = null } = now.content;
+        await this.#reader.remove(move, now.chat, gone, move.device.account, mark);
+        const { chat, writtenFor, content, saidAgain = 0 } = now;
+        if (isOver) await this.#sayAgain(move, chat);
+        else if (isPassed && saidAgain < CLIENT_PACE.refusalsInARow) {
+          const word = waitsNew(chat, writtenFor, this.#host.newMessageId(), content);
+          const last = (await move.waiting(chat)).at(-1)?.number ?? 0;
+          const time = this.#host.now();
+          move.putOutgoing({ ...word, time, number: last + 1, saidAgain: saidAgain + 1 });
+          move.changeChat(chat, { hasOutgoing: true });
+          this.#wantRound();
+        }
         return;
       }
       if (text.stood?.chat === text.chat && move.chat(text.chat)?.isOver === true) {
@@ -2821,7 +2836,7 @@ export class Engine {
       if (!isEmpty) {
         // Something stands before it that was not read yet, or that place was read and held another thing.
         // Where the text stands the queue will tell.
-        await this.#hasArrived(row);
+        await this.#hasArrived(row, place <= known);
         this.#wantRound();
         return;
       }

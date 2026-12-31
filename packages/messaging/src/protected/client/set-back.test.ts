@@ -515,6 +515,33 @@ describe('a server that has only the older part of a chat', () => {
     },
   );
 
+  // The word that takes it back comes to a place that this device had passed: nobody reads it there again.
+  it.each([true, false])(
+    'has less of it, and a text deleted then is gone for both (the other one had read it: %s)',
+    async (isRead) => {
+      const { ann, ben, chat } = await pair();
+      const { chats } = world.office;
+      const before = structuredClone(chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      if (!isRead) ben.kill();
+      const message = await ann.write(chat, 'a mistake');
+      await world.pass(60);
+      expect(await ann.reads(chat)).toContain('me: a mistake');
+      world.office.hasFrames = false;
+      chats.set(chat, before);
+      await ann.engine.remove(chat, message);
+      await world.pass(60);
+      world.office.hasFrames = true;
+      if (!isRead) await ben.restart();
+      await hours(12, ann, ben);
+      await ann.write(chat, 'afterwards');
+      await hours(12, ann, ben);
+      const isShown = (line: string): boolean => line.includes('a mistake');
+      expect((await ann.reads(chat)).filter(isShown)).toEqual([]);
+      expect((await ben.reads(chat)).filter(isShown)).toEqual([]);
+      expect(await ben.reads(chat)).toContain('other: afterwards');
+    },
+  );
   it('is not asked without end when it says so and gives no other answer', async () => {
     let isLying = false;
     lyingServer(world, (_account, route, answer: { queues?: { head: number }[] }) =>
