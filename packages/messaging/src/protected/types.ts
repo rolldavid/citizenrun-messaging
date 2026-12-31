@@ -1995,7 +1995,6 @@ export type ProtectedTables = {
     taken_at: Date | null;
   };
   /** Of an application that gives its part of the keys of browsers, as the next one. */
-  chat_store_values: { account_id: Uuid; value: Uint8Array };
   chat_stores: {
     account_id: Uuid;
     id: Uuid;

@@ -1,11 +1,5 @@
 -- The tables of an application that gives its part of the keys of browsers.
 
-create table chat_store_values (
-  account_id uuid primary key references users (id) on delete cascade,
-  value bytea not null,
-  constraint chat_store_values_value_check check (octet_length(value) = 32)
-);
-
 create table chat_stores (
   account_id uuid not null references users (id) on delete cascade,
   id uuid not null,

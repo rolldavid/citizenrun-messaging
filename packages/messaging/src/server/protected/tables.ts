@@ -399,12 +399,6 @@ export const PROTECTED_STORE_TABLES = [
   chatWelcomes,
 ] as const;
 
-/** A random value of an account, part of what every store's part is worked out from. It goes with it. */
-export const chatStoreValues = pgTable('chat_store_values', {
-  accountId: uuid('account_id').primaryKey(),
-  value: bytea('value').notNull(),
-});
-
 /**
  * One for each browser with private chats whose key has the server's part. `aside_at`: another browser or
  * phone has signed out everywhere since. The row stays when that is over, so that the part is given to
@@ -426,4 +420,4 @@ export const chatStores = pgTable(
 );
 
 /** Apart from the others: only an application that gives such parts has them. */
-export const PROTECTED_PART_TABLES = [chatStoreValues, chatStores] as const;
+export const PROTECTED_PART_TABLES = [chatStores] as const;

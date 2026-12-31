@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import { PROTECTED_LIMITS } from '../../protected/types.ts';
@@ -106,13 +106,15 @@ describe('the server’s part of the key of a browser', () => {
     expect(new Set([part, ...others]).size).toBe(5);
   });
 
-  it('is worked out from a value of the account that nobody else knows', async () => {
-    const ann = await firstPhone(db());
-    const store = randomUUID();
-    const part = await partOf(ann, store);
-    // An account that was deleted and begins again.
-    await db().execute(sql`delete from chat_store_values where account_id = ${ann.account}::uuid`);
-    expect(await partOf(ann, store, { version: 2 })).not.toBe(part);
+  it('is worked out from the key of the server, the account and the store, and nothing else', async () => {
+    const [account, store] = [randomUUID(), randomUUID()];
+    await db().execute(sql`insert into users (id) values (${account}::uuid)`);
+    const bytes = (id: Uuid) => Buffer.from(id.replaceAll('-', ''), 'hex');
+    const part = createHmac('sha256', values[1] ?? '')
+      .update('private chats, part of a store, 2\0')
+      .update(Buffer.concat([bytes(account), bytes(store)]))
+      .digest('hex');
+    expect(await partOf({ account, session: randomUUID() }, store)).toBe(part);
   });
 
   it('is the same for two pages that ask at once for the first one of an account', async () => {
@@ -126,8 +128,7 @@ describe('the server’s part of the key of a browser', () => {
     const ann = await firstPhone(db());
     const part = await partOf(ann, randomUUID());
     const [row] = await db().execute<{ all: string }>(
-      sql`select (select string_agg(v::text, '') from chat_store_values v)
-              || (select string_agg(s::text, '') from chat_stores s) as all`,
+      sql`select string_agg(s::text, '') as all from chat_stores s`,
       'objects',
     );
     expect(row?.all).toContain(ann.account);
@@ -284,6 +285,22 @@ describe('ending one session from another device', () => {
 });
 
 describe('after a restore', () => {
+  it('gives the same part again from a backup of before the first store of an account', async () => {
+    const ann = await firstPhone(db());
+    const store = randomUUID();
+    const before = await db().execute<{ id: Uuid }>(
+      sql`select id from chat_stores where account_id = ${ann.account}::uuid`,
+      'objects',
+    );
+    expect(before).toEqual([]);
+    const part = await partOf(ann, store);
+    // All that the server keeps of it, and nothing but its keys comes back.
+    for (const table of PROTECTED_PART_TABLES) {
+      await db().execute(sql`delete from ${table} where account_id = ${ann.account}::uuid`);
+    }
+    expect(await partOf(signedIn(ann), store, { version: 2 })).toBe(part);
+  });
+
   it('gives the same part again, also to a store the backup does not have', async () => {
     const ann = await firstPhone(db());
     const [old, late] = [randomUUID(), randomUUID()];
@@ -364,9 +381,7 @@ describe('the tables of the parts', () => {
     await partOf(ann, randomUUID());
     await db().execute(sql`delete from users where id = ${ann.account}::uuid`);
     const [left] = await db().execute<{ count: number }>(
-      sql`select ((select count(*) from chat_stores where account_id = ${ann.account}::uuid)
-                + (select count(*) from chat_store_values where account_id = ${ann.account}::uuid)
-                 )::int as count`,
+      sql`select count(*)::int as count from chat_stores where account_id = ${ann.account}::uuid`,
       'objects',
     );
     expect(left?.count).toBe(0);

@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { Uuid } from '../../protected/types.ts';
@@ -8,8 +8,9 @@ import { after, bytesOfHex, bytesParam } from './bytes.ts';
 import { holdDeviceOfSession } from './sessions.ts';
 
 // The server's part of the key of a browser's store. It opens nothing by itself: the other key lies in the
-// browser and cannot be taken out of it. It is worked out each time and stored nowhere, neither here nor
-// there, so whoever has the browser needs a live session of the account as well.
+// browser and cannot be taken out of it. It is worked out each time from the key of the server, the account
+// and the store, and stored nowhere, neither here nor there: whoever has the browser needs a live session of
+// the account as well, and after a restore of the database the part is the same.
 //
 // "Log out everywhere" sets the stores of the other browsers aside instead of having them deleted: for
 // thirty days a device of the list opens them again, and a mere sign-in does not. An end that nobody chose
@@ -28,17 +29,15 @@ export type GivenPart =
   { state: 'open'; version: number; part: Uint8Array } | { state: 'aside' | 'over' | 'none' };
 
 const KEY_BYTES = 32;
-const VALUE_BYTES = 32;
-/** Every field after it has a fixed length, so that no two inputs are the same bytes. */
-const LABEL = 'private chats, part of a store, 1\0';
+/** Both ids after it are 16 bytes, so that no two pairs are the same input. */
+const LABEL = 'private chats, part of a store, 2\0';
 
 const idBytes = (id: Uuid): Uint8Array => bytesOfHex(id.replaceAll('-', '').toLowerCase());
 
-function partOf(key: Uint8Array, account: Uuid, value: Uint8Array, store: Uuid): Uint8Array {
+function partOf(key: Uint8Array, account: Uuid, store: Uuid): Uint8Array {
   return createHmac('sha256', key)
     .update(LABEL)
     .update(idBytes(account))
-    .update(value)
     .update(idBytes(store))
     .digest();
 }
@@ -106,8 +105,7 @@ export async function givePart(
         where account_id = ${accountId}::uuid and id = ${store}::uuid and aside_at is null
           and session_id is distinct from ${sessionId}::uuid`,
   );
-  const value = await valueOf(tx, accountId);
-  return { state: 'open', version, part: partOf(key, accountId, value, store) };
+  return { state: 'open', version, part: partOf(key, accountId, store) };
 }
 
 async function hasRoom(tx: Tx, accountId: Uuid, most: number): Promise<boolean> {
@@ -117,28 +115,6 @@ async function hasRoom(tx: Tx, accountId: Uuid, most: number): Promise<boolean> 
     'objects',
   );
   return (row?.count ?? 0) < most;
-}
-
-/** Made with the first store of an account. Two that come at once get the same one. */
-async function valueOf(tx: Tx, accountId: Uuid): Promise<Uint8Array> {
-  const read = async () => {
-    // index: chat_store_values_pkey
-    const [row] = await tx.execute<{ value: Uint8Array }>(
-      sql`select value from chat_store_values where account_id = ${accountId}::uuid`,
-      'objects',
-    );
-    return row?.value;
-  };
-  const found = await read();
-  if (found !== undefined) return found;
-  await tx.execute<never>(
-    sql`insert into chat_store_values (account_id, value)
-        values (${accountId}::uuid, ${bytesParam(randomBytes(VALUE_BYTES))})
-        on conflict (account_id) do nothing`,
-  );
-  const made = await read();
-  if (made === undefined) throw new Error('The value of an account was not stored.');
-  return made;
 }
 
 /**
