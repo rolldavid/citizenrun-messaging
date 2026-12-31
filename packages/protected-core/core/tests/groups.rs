@@ -742,6 +742,48 @@ fn whoever_follows_an_owner_may_have_said_meanwhile_that_they_leave_too() {
     assert_eq!(body(&world.read(DAN)), "two of us");
 }
 
+/// One after the other they leave, each before the change is in that names them or the one before. Whoever
+/// stays has the group in the end and may do with it what an owner may.
+#[test]
+fn whoever_stays_last_has_the_group() {
+    let mut world = World::group(&GROUP);
+    world.say(ANN, json!({ "t": "leave" })).unwrap();
+    for who in [BEN, CAT, DAN] {
+        world.read(who);
+    }
+    world.needed(DAN).unwrap();
+    let change = world.queue.pop().unwrap();
+    for who in [BEN, CAT] {
+        world.say(who, json!({ "t": "leave" })).unwrap();
+    }
+    world.queue.push(change);
+    for who in [BEN, CAT, DAN] {
+        world.read(who);
+        assert_eq!(world.role(who, BEN), Some(Role::Owner));
+    }
+    // Ben has it by the keys, and as long as the room names him nobody takes it from him.
+    let room: BTreeSet<Uid> = [BEN, CAT, DAN].map(id).into();
+    let status = |room| world.phones[DAN].chat_status(&CHAT.0, room, now());
+    assert_eq!(status(Some(&room)).unwrap().needed, None);
+    let last = world.needed(DAN).unwrap();
+    assert_eq!(last.removed.len(), 2);
+    world.read(DAN);
+    assert_eq!(world.role(DAN, DAN), Some(Role::Owner));
+    assert_eq!(world.status(DAN).devices.len(), 1);
+    // He takes Cat in again, as an admin.
+    let input = ChangeInput {
+        add: vec![world.package(CAT)],
+        roster: vec![RoleChange {
+            account: id(CAT),
+            role: Some(Role::Admin),
+        }],
+        ..nothing()
+    };
+    world.change(DAN, input).unwrap();
+    world.read(DAN);
+    assert_eq!(world.role(DAN, CAT), Some(Role::Admin));
+}
+
 /// Ben leads only once his change is in. Until then somebody whose account is stopped waits, and the change
 /// that makes him the owner must not be held up by them.
 #[test]

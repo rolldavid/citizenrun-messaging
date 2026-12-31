@@ -152,7 +152,7 @@ fn that_somebody_leaves_makes_nobody_an_owner_out_of_turn() {
     let roles = [Role::Owner, Role::Member, Role::Admin, Role::Member];
     let people = [ann, ben, cat, dan].into_iter().zip(roles);
     let before = Roster(people.map(|(id, role)| (id, person(role, 1))).collect());
-    let named = |who: Id, leaving: &[Id]| {
+    let named_by = |by: Id, who: Id, leaving: &[Id]| {
         let mut after = before.clone();
         after.0.insert(who, person(Role::Owner, 2));
         let gone = Gone {
@@ -160,8 +160,9 @@ fn that_somebody_leaves_makes_nobody_an_owner_out_of_turn() {
             closed: &[],
             stopped: &[],
         };
-        check_people(Kind::Group, &before, &after, &dan, &gone)
+        check_people(Kind::Group, &before, &after, &by, &gone)
     };
+    let named = |who: Id, leaving: &[Id]| named_by(dan, who, leaving);
     for (who, leaving) in [
         (cat, &[ann][..]),
         (cat, &[ann, cat]),
@@ -170,6 +171,8 @@ fn that_somebody_leaves_makes_nobody_an_owner_out_of_turn() {
         (ben, &[ann, cat, ben]),
     ] {
         assert_eq!(named(who, leaving), Ok(()));
+        // Also with one phone, while the word was said on another one.
+        assert_eq!(named_by(who, who, leaving), Ok(()));
     }
     for (who, leaving) in [
         (cat, &[][..]),

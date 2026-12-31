@@ -1010,12 +1010,16 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const before = chat.binding.roster;
     const role = roleOf(before, by);
     const follows = heirOf(chat, [...chat.leaving, ...closedIn(chat)]) === by;
-    const heir = heirOf(chat, chat.leaving);
+    // Whoever named them may not have read that they leave too, a phone of their own for one.
+    const mayFollow = (one: Uuid) => {
+      const others = chat.leaving.filter((left) => left !== one);
+      return [heirOf(chat, chat.leaving), heirOf(chat, others)].includes(one);
+    };
     // Whoever has not heard that the owner's account is closed asks the server first.
-    if (role !== 'owner' && roleOf(people, by) === 'owner' && heir !== by && !follows) {
+    if (role !== 'owner' && roleOf(people, by) === 'owner' && !mayFollow(by) && !follows) {
       return 'list_older';
     }
-    const mayAll = role === 'owner' || (follows && heir !== by);
+    const mayAll = role === 'owner' || (follows && !mayFollow(by));
     const leads = (one: Role | null) => one === 'owner' || one === 'admin';
     const mayPlace = (one: Role | null) => mayAll || (role === 'admin' && !leads(one));
     const isRight = changesOf(before, people).every((change) => {
@@ -1027,10 +1031,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       }
       if (old === null) return mayPlace(change.role);
       const isJoining = old === 'invited' && change.role === 'member';
-      // Whoever named them may not have read that they leave too.
-      const others = chat.leaving.filter((one) => one !== change.account);
-      const mayFollow = [heir, heirOf(chat, others)].includes(change.account);
-      return mayAll || isJoining || (change.role === 'owner' && mayFollow);
+      return mayAll || isJoining || (change.role === 'owner' && mayFollow(change.account));
     });
     const next = nextSince(before);
     const isNumbered = people.every(({ account: of, role: now, since }) => {
