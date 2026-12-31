@@ -3366,7 +3366,24 @@ export class Engine {
     const isOvertaken = (row.status?.place ?? 0) > behind || knownLists(row) !== lists;
     const isUnknown = refusal.reason === 'not_found' && this.#isGone(row);
     if (!prepared.isRenewal && !isOvertaken && !isUnknown) {
-      await this.#cameToNothing(chat, refusal, drop);
+      const { refusalsInARow } = CLIENT_PACE;
+      const isLast = (this.#refusalsOf(row)?.count ?? 0) + 1 >= refusalsInARow;
+      if (refusal.said !== 'epoch_over' || !isLast) {
+        await this.#cameToNothing(chat, refusal, drop);
+      }
+      // The server goes by other keys than this device, and has nothing more to read: it was set back, or a
+      // change was kept back. As with a text, the chat begins a new period.
+      await this.#kept.move(async (move) => {
+        await drop(move);
+        const status = move.chat(chat)?.status;
+        if (status == null) return;
+        await this.#kept.open(chat);
+        const broken = move.took(
+          await this.#core.chats.skip(chat, status.place, true, this.#host.now()),
+        );
+        move.changeChat(chat, { status: broken.status, refusals: null });
+      });
+      return 'went';
     }
     await this.#kept.move(drop);
     if (isUnknown) throw refusal;

@@ -18,6 +18,7 @@ afterEach(() => {
   expect(world.unforeseen).toEqual([]);
 });
 
+const DAY = 86_400;
 async function pair(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
   const [ann, ben] = [await world.device('ann'), await world.device('ben')];
   const chat = await ann.engine.begin(ben.account);
@@ -515,6 +516,42 @@ describe('a server that has only the older part of a chat', () => {
     },
   );
 
+  // As many places as before, and Ben is a change of keys ahead of the server and of Ann.
+  const both = 'has less of it, and the other one wrote since: both read each other again';
+  it.each([false, true])(`${both} (his devices are others now: %s)`, async (isAnother) => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const epochOf = (): number => chats.get(chat)?.epoch ?? 0;
+    const at = epochOf();
+    const before = structuredClone(chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    ann.kill();
+    for (let day = 0; day < 40 && epochOf() === at; day += 1) {
+      await world.pass(DAY);
+      await ben.engine.look();
+      await world.settled();
+    }
+    expect(epochOf()).toBeGreaterThan(at);
+    const lost = (chats.get(chat)?.envelopes.length ?? 0) - before.envelopes.length;
+    chats.set(chat, before);
+    await ann.restart();
+    world.office.hasFrames = false;
+    for (let one = 0; one <= lost; one += 1) await ann.write(chat, `from her ${String(one)}`);
+    await world.settled();
+    world.office.hasFrames = true;
+    if (isAnother) {
+      const web = await world.device('ben', 'Browser');
+      const { text } = await chatsOf(web.engine).showCode(null);
+      const { request } = await chatsOf(ben.engine).readCode({ text });
+      await chatsOf(ben.engine).connect({ request });
+    }
+    await ben.write(chat, 'from him');
+    await hours(12, ann, ben);
+    await ann.write(chat, 'and on');
+    await hours(12, ann, ben);
+    expect(await ann.reads(chat)).toContain('other: from him');
+    expect(await ben.reads(chat)).toContain('other: and on');
+  });
   // The word that takes it back comes to a place that this device had passed: nobody reads it there again.
   it.each([true, false])(
     'has less of it, and a text deleted then is gone for both (the other one had read it: %s)',
