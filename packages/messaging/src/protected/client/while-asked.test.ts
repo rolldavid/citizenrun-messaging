@@ -497,7 +497,8 @@ describe('how often a device asks', () => {
     const his = await chatsOf(ben.engine).list(null);
     const texts = (await Promise.all(his.map((one) => ben.reads(one.chat)))).flat();
     expect(texts).toContain('other: here');
-    // The one in the second chat has come to nothing too often: its author is told, and can try again.
+    // The one in the second chat gets there as well, and only so it stands as sent.
+    expect(texts).toContain('other: there');
     const thread = await chatsOf(ann.engine).thread({
       chat: ann.shown(second.chat),
       before: null,
@@ -506,7 +507,7 @@ describe('how often a device asks', () => {
     const there = thread?.lines.find(
       (line) => line.type === 'text' && line.content?.t === 'text' && line.content.body === 'there',
     );
-    expect(there).toMatchObject({ state: 'refused', refusal: 'change_lost' });
+    expect(there).toMatchObject({ state: 'sent', mayBeUnread: false });
   });
 });
 

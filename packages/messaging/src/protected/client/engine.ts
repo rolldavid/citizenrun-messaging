@@ -3314,8 +3314,10 @@ export class Engine {
     );
     // One this device has stayed out of: it goes on there.
     const aside = unopened.find((one) => one.notJoined !== null || this.#isShutOut(one));
-    // One that may still open. Beside it the server takes no other, and a key of theirs would be lost.
-    if (aside === undefined && unopened.length > 0) throw new Waits('later');
+    // One whose invitation may still open. Beside it the server takes no other, and a key of theirs would be
+    // lost. Without an invitation nothing would come of the waiting.
+    if (aside === undefined && unopened.some((one) => one.unopened !== null))
+      throw new Waits('later');
     // Nothing begins there by itself: whoever writes has said yes, and what goes once more nobody writes.
     if (aside !== undefined && !aside.isAccepted) {
       const waiting = (await this.#kept.outgoing(previous)).filter(({ state }) => !isStuck(state));
