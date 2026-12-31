@@ -1564,6 +1564,29 @@ describe('the hour after somebody came back with a passkey', () => {
     expect(await turn(one, keys, at(3_600))).toEqual({ ok: true });
   });
 
+  it('holds up a fresh start too, but for the session of whoever came back', async () => {
+    const { one, key } = await withCopy();
+    const mine = await back(one, key);
+    /** A fresh start by somebody who has just signed in, in this session. */
+    const anew = async (sessionId: Uuid, now: Date) => {
+      const device = await phone(one.account);
+      const { entry } = await device.core.lists.reset(SECONDS + 60);
+      const input = { accountId: one.account, sessionId, entry, signedInAt: now, now };
+      return db().transaction((tx) => resetIdentity(tx, input));
+    };
+    const [mailbox, again] = [randomUUID(), randomUUID()];
+    expect(await anew(mailbox, at(40))).toEqual(waits(3_560));
+    expect(await anew(one.session, at(40))).toEqual(waits(3_560));
+    expect(await onList(one)).toEqual([idOf(one), mine.device].sort());
+
+    // The person at the device that came back begins anew, and the hour goes on for the new list.
+    expect(await anew(mine.session, at(60))).toEqual({ ok: true });
+    expect(await onList(one)).toHaveLength(1);
+    expect(await anew(again, at(90))).toEqual(waits(3_510));
+    expect(await anew(mine.session, at(100))).toEqual({ ok: true });
+    expect(await anew(again, at(3_600))).toEqual({ ok: true });
+  });
+
   it('goes on for the same device with new keys', async () => {
     const { one, key } = await withCopy();
     const mine = await back(one, key);
@@ -1595,5 +1618,27 @@ describe('the hour after somebody came back with a passkey', () => {
     const off = { action: 'remove', device } as const;
     expect(await signNow(one, { ...off, now: at(1_200) })).toEqual(waits(2_400));
     expect(await signNow(one, { ...off, now: at(3_600) })).toMatchObject({ ok: true });
+  });
+
+  it('goes on for the new list after a restore too', async () => {
+    const { one, key } = await withCopy();
+    await back(one, key);
+    const anew = await phone(one.account);
+    const { entry } = await anew.core.lists.reset(SECONDS + 60);
+    const { identity } = readFake<Entry>(entry, 'entry');
+    const replayed = await db().transaction((tx) =>
+      replayEntry(tx, {
+        ...{ accountId: one.account, identity, number: 1, entry },
+        ...{ at: at(60), now: at(1_200) },
+      }),
+    );
+    expect(replayed).toBe('applied');
+    const next = await phone(one.account);
+    const again = await next.core.lists.reset(SECONDS + 60);
+    const input = { accountId: one.account, sessionId: randomUUID(), entry: again.entry };
+    const now = at(1_200);
+    expect(
+      await db().transaction((tx) => resetIdentity(tx, { ...input, signedInAt: now, now })),
+    ).toEqual(waits(2_400));
   });
 });

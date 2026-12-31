@@ -19,7 +19,13 @@ import {
 } from './copy.ts';
 import type { CopyIn, CopyKey, CopyRefusal, PasskeyIn } from './copy.ts';
 import type { CheckedList, ProtectedHost } from './host.ts';
-import { holdIdentity, readEntries, sealedUnder, waitAfterReturn } from './identities.ts';
+import {
+  holdIdentity,
+  readEntries,
+  RETURN_SECONDS,
+  sealedUnder,
+  waitAfterReturn,
+} from './identities.ts';
 import type { Identity } from './identities.ts';
 import { holdQueuesOf, noteAccountMoved } from './queues.ts';
 
@@ -264,12 +270,25 @@ export function deviceLists(
     const { list, entry, sessionId, now, leavesSessions = false } = input;
     const accountId = list.account;
     // index: chat_identities_current
-    await tx.execute<never>(
+    const [before] = await tx.execute<{ returned: PgInstant | null }>(
       sql`update chat_identities set state = 'replaced'
-          where account_id = ${accountId}::uuid and state = 'current'`,
+          where account_id = ${accountId}::uuid and state = 'current'
+          returning returned_at as returned`,
+      'objects',
     );
     if (!(await insertIdentity(tx, list, now))) {
       return false;
+    }
+    const since = before?.returned ?? null;
+    const returned = since === null ? null : toDate(since);
+    if (returned !== null && now.getTime() - returned.getTime() < RETURN_SECONDS * 1000) {
+      // In that hour only whoever came back begins anew, and the rest of it goes on for the new list.
+      // index: chat_identities_pkey
+      await tx.execute<never>(
+        sql`update chat_identities
+            set returned_id = ${list.newest.device}::uuid, returned_at = ${at(returned)}
+            where account_id = ${accountId}::uuid and identity = ${hex(list.identity)}`,
+      );
     }
     await insertEntry(tx, list, entry, now);
     await removeDevices(tx, {
@@ -488,12 +507,13 @@ export function deviceLists(
           | 'protected_paused'
           | CopyRefusal;
       }
+    | WaitAfterReturn
   > {
     const { accountId, sessionId, entry, signedInAt, copy = null, now } = input;
     if (now.getTime() - signedInAt.getTime() > SIGN_IN_SECONDS * 1000) {
       return { ok: false, code: 'sign_in_again' };
     }
-    await holdIdentity(tx, accountId);
+    const current = await holdIdentity(tx, accountId);
     const list = await checkedWith(tx, accountId, null, entry, now);
     if (typeof list === 'string') {
       return { ok: false, code: list === 'list_ahead' ? list : 'list_invalid' };
@@ -506,6 +526,11 @@ export function deviceLists(
     );
     if (known !== undefined) {
       return { ok: false, code: 'list_changed' };
+    }
+    // Whoever only has a sign-in would else put the device that came back off with a new list.
+    const seconds = current === null ? null : waitAfterReturn(current, null, now);
+    if (seconds !== null && !(await isSessionOfReturned(tx, current, sessionId))) {
+      return { ok: false, code: 'wait_after_return', seconds };
     }
     const isOpen = await isRecoveryOpen(tx);
     const check = sealedUnder(host.checks, list);
@@ -630,6 +655,21 @@ export class DeviceIdTakenError extends Error {
   constructor() {
     super('The device id is taken.');
   }
+}
+
+/** Whether this is the session of the device that came back last. The same session may begin with a new device. */
+async function isSessionOfReturned(
+  tx: Tx,
+  current: Pick<Identity, 'returned'> | null,
+  sessionId: string,
+): Promise<boolean> {
+  // index: chat_devices_pkey
+  const rows = await tx.execute<{ one: number }>(
+    sql`select 1 as one from chat_devices
+        where id = ${current?.returned?.device ?? null}::uuid and session_id = ${sessionId}::uuid`,
+    'objects',
+  );
+  return rows.length > 0;
 }
 
 /** What an entry does to who came back last. New keys for that device are the same device. */
