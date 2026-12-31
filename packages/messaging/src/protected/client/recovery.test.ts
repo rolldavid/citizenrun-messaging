@@ -616,6 +616,14 @@ describe('with a stolen device on the list', () => {
     // A piece is not given up: whoever has the version may still bring it.
     const waits = refused('copy_key_unavailable');
     await expect(world.read(other, 2)).rejects.toMatchObject(waits);
+    // The check of a passkey brings a key too, and that one might open the front.
+    const { passkey, copies } = world.given(by.device);
+    const given = { passkey, copy: copies[0]?.sealed ?? new Uint8Array() };
+    const held = await hold(other.core, 1, now);
+    expect(other.keep(await other.core.recovery.check(held, given, now)).opens).toBe(true);
+    const older = refused('archive_older');
+    await expect(other.core.recovery.front('unseen', now)).rejects.toMatchObject(older);
+    await other.does((core) => core.recovery.seen(front, now));
     await world.front(other, 'goes on');
     expect((await stateOf(other)).state).toBe('ready');
     // Whoever has that version brings back what was written under it.
@@ -675,6 +683,44 @@ describe('with a stolen device on the list', () => {
     const { front, phone: back } = await world.comesBack(by.device, 1);
     expect(front?.pieces).toEqual([{ number: 3, revision: 1 }, ...two]);
     for (const number of [1, 2, 3]) await world.read(back, number);
+  });
+
+  it('does not know what became of a piece after a new key, with a front or without one', async () => {
+    for (const hasFront of [true, false]) {
+      const { world, phone } = await World.begin();
+      await world.addPasskey(phone, 1);
+      await phone.does((core) => core.recovery.seen(null, now));
+      if (hasFront) await world.front(phone, 'the chats');
+      const { recovery } = phone.core;
+      phone.keep(await recovery.piece({ number: 1, revision: 1, lines: [LINE] }, now));
+      const front = hasFront ? world.bytes(0) : null;
+      phone.keep(await recovery.turn({ from: world.version, front }));
+      expect((await recovery.state(now)).copy?.inDoubt).toEqual([1]);
+    }
+  });
+
+  it('keeps a piece that was made since the doubt about its number', async () => {
+    const { world, phone } = await robbed();
+    await phone.does((core) => core.recovery.seen(world.bytes(0), now));
+    const make = async (revision: number) =>
+      phone.keep(await phone.core.recovery.piece({ number: 2, revision, lines: [OTHER] }, now));
+    const sees = async () => phone.keep(await phone.core.recovery.seen(world.bytes(0), now));
+    const goes = async (revision: number, arrives: boolean) => {
+      const first = await make(revision);
+      await sees();
+      if (arrives) world.pieces.set(2, first);
+      // The next one is made before the client asks what became of the first.
+      const next = await make(first.revision + Number(arrives));
+      phone.keep(await phone.core.recovery.found(2, arrives ? first.bytes : null));
+      const front = phone.keep(await phone.core.recovery.front('goes on', now));
+      phone.keep(await phone.core.recovery.taken(front.revision));
+      world.pieces.set(2, next).set(0, front);
+      const { pieces } = (await sees()).front ?? {};
+      expect(pieces?.[0]).toEqual({ number: 2, revision: next.revision });
+      expect(await world.read(phone, 2)).toMatchObject({ revision: next.revision });
+    };
+    await goes(1, false);
+    await goes(2, true);
   });
 
   it('names what was made before it in a front that goes after its pieces', async () => {

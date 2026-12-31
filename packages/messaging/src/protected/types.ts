@@ -1655,7 +1655,8 @@ export interface ProtectedCore {
      * next key. When `opens` is false, or `isKeyOld` stands in `state` after it, `turn` comes next.
      *
      * After it the client looks at the front (`seen`). When nobody here could read the last one, `front` is
-     * `archive_older` until then, for with this key it may open and name pieces that nothing here knows of.
+     * `archive_older` until then, for with this key it may open and name pieces that nothing here knows of. So
+     * it is after a `check` that brought the key.
      */
     open(sealed: Uint8Array, now: UnixSeconds): Promise<Moved & { opens: boolean }>;
     /**

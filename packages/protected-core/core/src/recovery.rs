@@ -1083,10 +1083,6 @@ impl Core {
             return Ok(false);
         };
         let opens = self.take_key(key)?;
-        // This key may open the front that nothing here could read. What it names would be left out.
-        if let Some(copy) = self.recovery.copy.as_mut().filter(|_| opens) {
-            copy.shelf.is_known &= copy.written_at > 0 || copy.shelf.front.is_none();
-        }
         self.save_recovery()?;
         Ok(opens)
     }
@@ -1133,6 +1129,10 @@ impl Core {
                 }
                 copy.is_split |= contradicts;
                 copy.next = None;
+                // It may open the front that nothing here could read. What that names would be left out.
+                if !contradicts {
+                    copy.shelf.is_known &= copy.written_at > 0 || copy.shelf.front.is_none();
+                }
                 if shows_own {
                     self.confirm_key();
                 }
@@ -1270,7 +1270,9 @@ impl Core {
             return Err(Error::Malformed);
         }
         let shelf = &self.copy_mut()?.shelf;
-        if !shelf.doubts.contains_key(&number) && !shelf.made.contains_key(&number) {
+        // Asked before the read, for that may end the doubt itself.
+        let was_in_doubt = shelf.doubts.contains_key(&number);
+        if !was_in_doubt && !shelf.made.contains_key(&number) {
             return Ok(());
         }
         // The very one, one made before it under the same revision, or one of another device.
@@ -1279,7 +1281,7 @@ impl Core {
             Ok(_) | Err(Error::ArchiveOlder | Error::CopyKeyUnavailable) => {}
             Err(error) => return Err(error),
         }
-        self.copy_mut()?.shelf.settle(number);
+        self.copy_mut()?.shelf.settle(number, was_in_doubt);
         self.save_recovery()
     }
 
