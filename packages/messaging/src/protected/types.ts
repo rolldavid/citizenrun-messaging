@@ -707,9 +707,10 @@ export type ChatStatus = ChatBrief & {
 };
 
 /**
- * A period of a group with people or roles that do not follow from those known here. It may be true, when
- * this device missed changes (`isBehind`), or somebody took the group over. The person is shown who leads
- * and who is in it, and says yes with `askAgain`, or leaves it.
+ * A period of a group that does not follow from what is known here. It may be true, when this device missed
+ * changes (`isBehind`), or somebody took the group over, or the server keeps back what somebody's list says
+ * (`fallsBack`). The person is shown who leads, who is in it and whose list falls back, and says yes with
+ * `askAgain`, or leaves it. The yes counts for exactly what is in here, and for no other period.
  */
 export type OfferedPeriod = {
   period: number;
@@ -725,7 +726,23 @@ export type OfferedPeriod = {
   leadsByKeys: Uuid | null;
   /** Against what this device knows. `role` null: somebody who is not in it any more. */
   changes: readonly { account: Uuid; role: Role | null }[];
+  /** This device missed changes. */
   isBehind: boolean;
+  /**
+   * Of whom the group went by a longer list (`from`) than this period does (`to`), which nobody can show here.
+   * `devices` were not in the group and come in with the period: the person may have taken them off. Of an own
+   * start they are those that would come in. The list is empty in every ordinary case.
+   *
+   * An entry may name no device, also when nothing else differs: nobody comes back then, and the longer list
+   * may have held a newer device of theirs that is missing now. It is asked about like every other one.
+   * Without a yes the period is refused and the chat does not go on.
+   */
+  fallsBack: readonly {
+    account: Uuid;
+    from: number;
+    to: number;
+    devices: readonly DeviceRef[];
+  }[];
 };
 
 export type SealInput = {
@@ -886,8 +903,15 @@ export type ProtectedFile = {
   durationMs: number | null;
 };
 
+/**
+ * The server's id of each stored file, in the order of the handles that go with the content; `POST
+ * /chat-files/links` takes them. `seal` refuses another number than there are handles (`malformed`). A text of
+ * somebody else is given out all the same: its words are shown, and its files as damaged. None: no handles.
+ */
+export type Stored = { stored?: readonly Uuid[] };
+
 export type ProtectedContent =
-  | { t: 'text'; body: string | null; files: readonly ProtectedFile[] }
+  | ({ t: 'text'; body: string | null; files: readonly ProtectedFile[] } & Stored)
   /** `user`: the profile of a member. Where a press leads is built from kind, slug and id alone. */
   | {
       t: 'shared';
@@ -931,11 +955,11 @@ export type ProtectedContent =
   | { t: 'own_cleared'; chat: Uuid; place: number }
   | { t: 'own_draft'; chat: Uuid; body: string | null; time: UnixSeconds }
   /** History for a new device, the newest first: a file of `HistoryLine`s, one JSON object a line. */
-  | { t: 'own_history'; request: Uuid; part: number; parts: number }
+  | ({ t: 'own_history'; request: Uuid; part: number; parts: number } & Stored)
   /** Sent again after a break, with the last part that came. */
   | { t: 'own_history_wanted'; request: Uuid; device: Uuid; after: number | null }
   /** Packages of a new device, one for each chat, for the device that takes it in: `count` files. */
-  | { t: 'own_packages'; device: Uuid; count: number }
+  | ({ t: 'own_packages'; device: Uuid; count: number } & Stored)
   /**
    * What the other own devices write the archive to. A public key, not a secret. It counts for the
    * recovery key it names alone, `device`, and a later one takes the place of an earlier one.
@@ -1164,11 +1188,12 @@ export interface ProtectedCore {
 
   readonly link: {
     /**
-     * The new device. `list`: the identity of the account's list, as the server names it, which this device
-     * signs with the rest, so that its words count on no other list. Null when the server names none. When
-     * it names a false one, the old device says `link_mismatch`.
+     * The new device. `entries`: the account's list as the server gives it, never empty. This device signs
+     * for that list, and its words count on no other. When the server gives a false one, the old device says
+     * `link_mismatch`. A device that has shown a code for one list shows none for another (`link_mismatch`
+     * here): it begins anew, with a core opened without records, which has another name and other keys.
      */
-    show(now: UnixSeconds, list?: Hash | null): Promise<LinkCode>;
+    show(now: UnixSeconds, entries: readonly Uint8Array[]): Promise<LinkCode>;
     /** The old device, from its devices screen alone. */
     read(text: string, offer: Uint8Array, now: UnixSeconds): Promise<LinkRequestView>;
     /** After the person unlocked the phone. */

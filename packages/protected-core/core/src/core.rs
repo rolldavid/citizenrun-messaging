@@ -298,6 +298,7 @@ impl Core {
                 state: DeviceState::New,
                 keys: Keys::of(&crypto.new_keys()?)?,
                 next: None,
+                expects: None,
                 entries: Vec::new(),
                 states: Vec::new(),
                 unsettled: Vec::new(),

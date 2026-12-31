@@ -82,6 +82,9 @@ pub struct DeviceRecord {
     pub next: Option<(Uid, Keys)>,
     /// The code this device shows while it waits to be taken in.
     pub link: Option<crate::link::Shown>,
+    /// The identity of the list it signed for with that code or one before. It signs for no other.
+    #[serde(default)]
+    pub expects: Option<Hex<48>>,
     pub entries: Vec<Raw>,
     pub states: Vec<LogState>,
     /// What others named and this device never saw: one word for each person in each chat.

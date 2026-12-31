@@ -65,7 +65,8 @@ class Phone {
   }
   write(body, notes = [], files = []) {
     const message = crypto.randomUUID();
-    const content = { t: 'text', body, files: notes };
+    const stored = files.map(() => crypto.randomUUID());
+    const content = { t: 'text', body, files: notes, stored };
     const input = { chat: CHAT, message, time: now, replyTo: null, content, files };
     return this.keep(this.core.chats.seal(input));
   }

@@ -378,9 +378,8 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
     );
     let mut tablet = Phone::new(ANN);
     tablet.ask("begin", time.clone());
-    let list = ann.ask("lists.own", time.clone())["value"]["identity"].clone();
-    assert!(list.is_string());
-    let shown = tablet.ask("link.show", json!({ "list": list, "now": now() }));
+    let entries = ann.ask("lists.ownFrom", json!({ "after": 0 }))["value"].clone();
+    let shown = tablet.ask("link.show", json!({ "entries": entries, "now": now() }));
     ann.ask(
         "link.read",
         json!({ "text": shown["text"], "offer": shown["offer"], "now": now() }),
@@ -602,5 +601,5 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
 fn text_with_files() -> Value {
     json!({ "t": "text", "body": null, "files": [{ "kind": "photo", "file": 0, "thumb": null,
         "name": null, "contentType": "image/webp", "bytes": 9, "width": 1, "height": 1,
-        "durationMs": null }] })
+        "durationMs": null }], "stored": [BEN] })
 }

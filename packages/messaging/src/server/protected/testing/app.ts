@@ -326,7 +326,8 @@ export class App {
   async link(deviceClass: Exclude<DeviceClass, 'recovery'> = 'web'): Promise<App> {
     const { core } = this.me;
     const other = await phone(this.account, deviceClass);
-    const code = await other.core.link.show(SECONDS);
+    const list = await readDeviceList(this.db, { accountId: this.account });
+    const code = await other.core.link.show(SECONDS, list?.entries ?? []);
     const { request, offer } = code;
     const pairing = { accountId: this.account, request, now: NOW };
     await this.db.transaction((tx) =>

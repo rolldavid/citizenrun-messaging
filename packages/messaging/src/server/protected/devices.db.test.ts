@@ -63,7 +63,8 @@ async function withOwnGroup(one: Phone): Promise<void> {
 }
 
 async function ask(two: Phone, now = NOW) {
-  const code = await two.core.link.show(SECONDS);
+  const list = await readDeviceList(db(), { accountId: two.account });
+  const code = await two.core.link.show(SECONDS, list?.entries ?? []);
   const opened = await db().transaction((tx) =>
     openPairing(tx, {
       accountId: two.account,

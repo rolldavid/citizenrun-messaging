@@ -308,7 +308,7 @@ export async function group(db: Db, people: readonly Phone[]) {
 /** The same account with a second device. How it comes onto the list has tests of its own. */
 export async function secondPhone(db: Db, one: Phone): Promise<Phone> {
   const other = await phone(one.account, 'web');
-  const code = await other.core.link.show(SECONDS);
+  const code = await other.core.link.show(SECONDS, await one.core.lists.ownFrom(0));
   await one.core.link.read(code.text, code.offer, SECONDS);
   await one.core.chats.start({
     chat: randomUUID(),

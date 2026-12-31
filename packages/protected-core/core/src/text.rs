@@ -409,6 +409,22 @@ fn is_slug(slug: &str) -> bool {
 
 /// The words, checked for their shape and for the kind of chat they stand in.
 pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result<Meaning> {
+    look_at(body, files, own, group).map(|(meaning, _)| meaning)
+}
+
+/// The same for own words: they name the stored file of each handle, or nobody could fetch it. Of somebody
+/// else's another number is no reason to keep back the words.
+pub fn written_content(body: &[u8], files: usize, own: bool, group: bool) -> Result<Meaning> {
+    let (meaning, stored) = look_at(body, files, own, group)?;
+    if stored == files {
+        Ok(meaning)
+    } else {
+        Err(Error::Malformed)
+    }
+}
+
+/// What the words mean, and how many stored files they name.
+fn look_at(body: &[u8], files: usize, own: bool, group: bool) -> Result<(Meaning, usize)> {
     if body.len() > max::BODY || files > KEYS_PER_TEXT {
         return Err(Error::Malformed);
     }
@@ -424,6 +440,12 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
         return Err(Error::Malformed);
     }
     let content = Content::deserialize(&value).map_err(|_| Error::Malformed)?;
+    let stored = value.get("stored").map(Vec::<Uid>::deserialize);
+    let stored = stored.transpose().map_err(|_| Error::Malformed)?;
+    let stored = stored.map_or(0, |ids| ids.len());
+    if stored > KEYS_PER_TEXT {
+        return Err(Error::Malformed);
+    }
     let meaning = match &content {
         Content::Text { body, files: notes } => {
             let inside = notes
@@ -468,7 +490,7 @@ pub fn read_content(body: &[u8], files: usize, own: bool, group: bool) -> Result
         }
         _ => Meaning::Plain,
     };
-    Ok(meaning)
+    Ok((meaning, stored))
 }
 
 #[cfg(test)]
@@ -718,14 +740,49 @@ mod tests {
             "a".repeat(255)
         );
         let files = [&*file; 10].join(",");
+        let stored = vec![format!("\"{id}\""); 20].join(",");
         let word = format!(
-            r#"{{"t":"text","body":"{}","files":[{files}]}}"#,
+            r#"{{"t":"text","body":"{}","files":[{files}],"stored":[{stored}]}}"#,
             "🏛".repeat(2_000)
         );
         assert_eq!(
-            read_content(word.as_bytes(), 20, false, false),
+            written_content(word.as_bytes(), 20, false, false),
             Ok(Meaning::Plain)
         );
+    }
+
+    #[test]
+    fn each_handle_has_the_id_of_its_stored_file() {
+        let id = "01010101-0101-4101-8101-010101010101";
+        let text = |more: &str| format!(r#"{{"t":"text","body":"a","files":[]{more}}}"#);
+        let part = |more: &str| {
+            format!(r#"{{"t":"own_history","request":"{id}","part":1,"parts":1{more}}}"#)
+        };
+        let ids = |count: usize| {
+            let ids = vec![format!("\"{id}\""); count];
+            format!(",\"stored\":[{}]", ids.join(","))
+        };
+        let read = |word: &str, files, own| read_content(word.as_bytes(), files, own, false);
+        let write = |word: &str, files, own| written_content(word.as_bytes(), files, own, false);
+        // Whoever writes names one for each handle, whatever the content is.
+        for (more, files) in [(ids(2), 2), (ids(0), 0), (String::new(), 0)] {
+            assert_eq!(write(&text(&more), files, false), Ok(Meaning::Plain));
+        }
+        assert_eq!(write(&part(&ids(1)), 1, true), Ok(Meaning::Plain));
+        // Another number is refused there, and whoever reads it still gets the words.
+        for (more, files) in [(ids(1), 2), (ids(3), 2), (String::new(), 1), (ids(1), 0)] {
+            let text = text(&more);
+            assert_eq!(write(&text, files, false), Err(Error::Malformed));
+            assert_eq!(read(&text, files, false), Ok(Meaning::Plain));
+        }
+        assert_eq!(write(&part(""), 1, true), Err(Error::Malformed));
+        for broken in ["null", "7", "\"a\"", "[7]", "[\"a\"]", &format!("\"{id}\"")] {
+            let text = text(&format!(",\"stored\":{broken}"));
+            assert_eq!(read(&text, 1, false), Err(Error::Malformed), "{broken}");
+        }
+        // No more than there can be handles.
+        assert_eq!(read(&text(&ids(20)), 20, false), Ok(Meaning::Plain));
+        assert_eq!(read(&text(&ids(21)), 20, false), Err(Error::Malformed));
     }
 
     #[test]

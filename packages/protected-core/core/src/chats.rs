@@ -15,13 +15,16 @@ use crate::binding::{
     Leaf, Lists, Person, Role, Roster, EXTENSION, ROSTER_CHANGE,
 };
 use crate::core::{Core, Record};
+use crate::crypto::Crypto;
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
 use crate::limits::*;
 use crate::lists::{Class, List};
 use crate::names::{Name, SUITE};
 use crate::state::{DeviceState, NamedState, Saved};
-use crate::text::{open_part, read_content, LogState, Marked, Meaning, Seen, Text, TextAt};
+use crate::text::{
+    open_part, read_content, written_content, LogState, Marked, Meaning, Seen, Text, TextAt,
+};
 use crate::tree::{cut_tree, cut_welcome, whole_tree, whole_welcome};
 use crate::wire::{id_text, within, Hash, Id, Writer, SUITE_NUMBER};
 
@@ -114,7 +117,7 @@ struct Meta {
     stopped: Vec<Stopped>,
     /// A change was lost on the way here: the roster may be older than the group's.
     is_behind: bool,
-    /// The people and roles that somebody was shown and takes, although they do not follow from the roster.
+    /// What somebody was shown of a period and takes, although it does not follow from the roster.
     #[serde(default)]
     takes: Option<Hex<48>>,
     /// Somebody else began this chat of two or put the person into this group, and the person has not said
@@ -140,6 +143,39 @@ struct Settled {
 }
 
 impl Meta {
+    /// Of an own start that does not count, or not yet: the chat as it was `before`, with what was learned
+    /// since. Should the server have taken the start after all, the others have read its texts. So no number
+    /// comes again, and a text that is sealed again keeps its mark. For this device they are refused.
+    fn as_if_refused(&self, before: &Self) -> Self {
+        let mut meta = Self {
+            sent: self.sent,
+            running: self.running,
+            total: self.total,
+            outbox: self.outbox.clone(),
+            absent: self.absent.clone(),
+            stopped: self.stopped.clone(),
+            ..before.clone()
+        };
+        let is_new = |sent: &&Sent| !before.outbox.iter().any(|one| one.hash == sent.hash);
+        let new: Vec<Uid> = self
+            .outbox
+            .iter()
+            .filter(is_new)
+            .map(|s| s.message)
+            .collect();
+        for message in new {
+            meta.refuse(message);
+        }
+        meta
+    }
+    /// The server said no to this text. False when there was none that waited.
+    fn refuse(&mut self, message: Uid) -> bool {
+        let sent = self.outbox.iter_mut();
+        let sent = sent.filter(|s| s.message == message && !s.refused);
+        let refused = sent.map(|sent| sent.refused = true).count() as u32;
+        self.total -= refused;
+        refused > 0
+    }
     /// The state without what somebody has to do first.
     fn state(&self) -> ChatState {
         match self.state {
@@ -203,6 +239,20 @@ pub struct Offered {
     pub changes: Vec<RoleView>,
     /// This device missed changes, so all of it may have come about in the ordinary way.
     pub is_behind: bool,
+    /// Of whom the group went by a longer list than this period does. Nobody can say here whether that list
+    /// is kept back or never was.
+    pub falls_back: Vec<FallsBack>,
+}
+/// Somebody whose list falls back with a period, and what may come with that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FallsBack {
+    pub account: Uid,
+    /// The number the group went by, and that of the period.
+    pub from: u32,
+    pub to: u32,
+    /// Their devices that come in with it and were not in the group here. The longer list may have taken
+    /// them off. There may be none: the person is asked all the same.
+    pub devices: Vec<DeviceRef>,
 }
 /// A device whose package brought nobody in, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -502,7 +552,7 @@ pub struct ChatStatus {
     pub not_given: Vec<RoleGiven>,
     pub has_web_device: bool,
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RoleView {
     pub account: Uid,
     pub role: Option<Role>,
@@ -596,25 +646,51 @@ fn binding_of(extensions: &Extensions<GroupContext>) -> Result<Binding> {
     }
 }
 
+/// How many devices and people a chat has room for.
+#[derive(Clone, Copy)]
+struct Room {
+    devices: usize,
+    people: usize,
+}
+impl Room {
+    fn of(kind: Kind) -> Self {
+        match kind {
+            Kind::Group => Self {
+                devices: GROUP_DEVICES,
+                people: GROUP_PEOPLE,
+            },
+            Kind::Dm | Kind::Own => Self {
+                devices: usize::MAX,
+                people: 0,
+            },
+        }
+    }
+}
+
 /// Of the devices that are missing in a group those that still fit beside `stays`. Whose person has the
-/// fewest devices there comes first, so that nobody is left without one for somebody else's third. The
-/// others hold nobody up: they come in when there is room. Nobody can bring in one that is `absent`, so
-/// it takes no place from another.
+/// fewest devices there comes first, so that nobody is left without one for somebody else's third. For
+/// everybody who can still come one place stays free: a second or later device takes none of those, for
+/// nothing is taken from anybody afterwards. The others hold nobody up: they come in when there is room.
+/// Nobody can bring in one that is `absent`, so it takes no place from another.
 fn fitting(
     mut add: Vec<DeviceRef>,
     absent: &[DeviceRef],
     stays: &BTreeSet<Name>,
-    most: usize,
+    most: Room,
 ) -> Vec<DeviceRef> {
     add.retain(|one| !absent.contains(one));
-    let room = most.saturating_sub(stays.len());
-    if add.len() <= room {
-        return add;
-    }
     let mut has: BTreeMap<Id, usize> = BTreeMap::new();
     for name in stays {
         *has.entry(name.account).or_default() += 1;
     }
+    let come: BTreeSet<Id> = add.iter().map(|one| one.account.0).collect();
+    let first = come.iter().filter(|who| !has.contains_key(*who)).count();
+    let kept_free = most.people.saturating_sub(has.len() + first);
+    let room = most.devices.saturating_sub(stays.len());
+    if add.len() <= room.saturating_sub(kept_free) {
+        return add;
+    }
+    let room = room.min(first.max(room.saturating_sub(kept_free)));
     let mut ranked: Vec<(usize, DeviceRef)> = Vec::with_capacity(add.len());
     for one in add.drain(..) {
         let count = has.entry(one.account.0).or_default();
@@ -627,14 +703,16 @@ fn fitting(
     ranked.into_iter().map(|(_, one)| one).collect()
 }
 
-/// The newcomers of a new period that fit beside the device that begins it, by the same rule. Whoever is left
-/// out is so in every group that is full, and no reason to refuse all others.
-fn that_fit<T>(mut added: Vec<(T, Name)>, own: Name, most: usize) -> Vec<(T, Name)> {
-    let mut all: Vec<DeviceRef> = added.iter().map(|(_, name)| (*name).into()).collect();
+/// The newcomers of a new period or a change that fit beside the devices that are in, by the same rule. Whoever
+/// is left out is so in every group that is full, and no reason to refuse all others. A device that comes back
+/// with the change that takes it out keeps its place: `stays` names it.
+fn that_fit<T>(mut added: Vec<(T, Name)>, stays: &BTreeSet<Name>, most: Room) -> Vec<(T, Name)> {
+    let new = added.iter().filter(|(_, name)| !stays.contains(name));
+    let mut all: Vec<DeviceRef> = new.map(|(_, name)| (*name).into()).collect();
     all.sort();
-    let fit = fitting(all, &[], &BTreeSet::from([own]), most);
+    let fit = fitting(all, &[], stays, most);
     let fit: BTreeSet<DeviceRef> = fit.into_iter().collect();
-    added.retain(|(_, name)| fit.contains(&(*name).into()));
+    added.retain(|(_, name)| stays.contains(name) || fit.contains(&(*name).into()));
     added
 }
 
@@ -733,9 +811,24 @@ impl Chat {
         Ok(Settled {
             binding: Binding::read(&before.meta.binding.0).map_err(damaged)?,
             roster: Roster::read(&before.meta.roster.0).map_err(damaged)?,
-            meta: (*before.meta).clone(),
+            meta: self.meta.as_if_refused(&before.meta),
             records: before.records.iter().map(|name| name.0.clone()).collect(),
         })
+    }
+
+    /// The devices of the group as it counts: none once this one was taken out of it.
+    fn settled_devices(&self, settled: &Settled) -> Result<BTreeSet<DeviceRef>> {
+        let members = if self.meta.before.is_none() {
+            self.members()?
+        } else {
+            let id = group_id(&settled.binding.chat, settled.binding.period);
+            let group = MlsGroup::load(self.provider.storage(), &id).map_err(failed)?;
+            group.map_or(Ok(Vec::new()), |group| leaves(group.members()))?
+        };
+        Ok(members
+            .into_iter()
+            .map(|(_, leaf)| leaf.name.into())
+            .collect())
     }
 
     /// Whether this is what the device made last in this chat.
@@ -761,14 +854,7 @@ impl Chat {
 
     /// An own text that the server refused no longer counts. True when there was one.
     fn refuse(&mut self, message: Uid) -> bool {
-        let sent = self
-            .meta
-            .outbox
-            .iter_mut()
-            .filter(|s| s.message == message && !s.refused);
-        let refused = sent.map(|sent| sent.refused = true).count() as u32;
-        self.meta.total -= refused;
-        refused > 0
+        self.meta.refuse(message)
     }
 }
 
@@ -1038,10 +1124,7 @@ impl Core {
             .difference(&stays)
             .map(|name| DeviceRef::from(*name))
             .collect();
-        let most = match chat.binding.kind {
-            Kind::Group => GROUP_DEVICES,
-            Kind::Dm | Kind::Own => usize::MAX,
-        };
+        let most = Room::of(chat.binding.kind);
         due.add = fitting(due.add, &chat.meta.absent, &stays, most);
         due.remove = members
             .iter()
@@ -1469,10 +1552,8 @@ impl Core {
         if input.kind != Kind::Group && !unusable.is_empty() {
             return Err(self.why_unusable(&input.packages, input.now));
         }
-        let added = match input.kind {
-            Kind::Group => that_fit(added, self.name(), GROUP_DEVICES),
-            Kind::Dm | Kind::Own => added,
-        };
+        let stays = BTreeSet::from([self.name()]);
+        let added = that_fit(added, &stays, Room::of(input.kind));
         let is_reached = added.iter().any(|(_, name)| name.account != own.account);
         if input.kind == Kind::Dm && !is_reached {
             return Err(Error::Held);
@@ -1717,7 +1798,8 @@ impl Core {
         }
         let unchecked = check_members(&self.known, &roster, &all)?;
         check_numbers(&binding, &roster, input.place)?;
-        self.check_new_period(&binding, &roster, &by.name.account, Some(input.place))?;
+        let coming = Some((input.place, &all[..]));
+        let has_said_so = self.check_new_period(&binding, &roster, &by.name.account, coming)?;
         // Whoever is in the chat hears of every period. Only a device that lost its place may have missed some.
         if old.is_some_and(|c| {
             let next = u64::from(c.binding.period) + 1;
@@ -1741,7 +1823,8 @@ impl Core {
         // Somebody new asks first. A chat that is known goes on as it was, and so do the own devices. Whoever
         // was out of a group as a person is asked anew.
         let is_by_others = binding.kind != Kind::Own && by.name.account != own.account;
-        let is_put_in = is_by_others && self.is_put_in_anew(&binding, &roster, &own.account)?;
+        let is_put_in =
+            is_by_others && !has_said_so && self.is_put_in_anew(&binding, &roster, &own.account)?;
         let waits_for_yes = old
             .as_ref()
             .map_or(is_by_others, |old| old.waits_for_yes || is_put_in);
@@ -1772,15 +1855,14 @@ impl Core {
         self.brief(&id, input.now)
     }
 
-    /// Whether the person was out of this group since this device last knew it. Not when they were shown these
-    /// very people, themselves among them, and said yes.
+    /// Whether the person was out of this group since this device last knew it. Not asked when they were shown
+    /// these very people, themselves among them, and said yes.
     fn is_put_in_anew(&self, binding: &Binding, roster: &Roster, own: &Id) -> Result<bool> {
         let Some(chat) = self.chats.get(&binding.chat) else {
             return Ok(false);
         };
         let chat = chat.settled()?;
-        let has_said_so = chat.meta.takes == Some(Hex(roster.people_hash(&self.crypto)?));
-        if binding.kind != Kind::Group || has_said_so {
+        if binding.kind != Kind::Group {
             return Ok(false);
         }
         let Some((before, now)) = chat.roster.0.get(own).zip(roster.0.get(own)) else {
@@ -1878,6 +1960,20 @@ impl Core {
                 .iter()
                 .find(|(_, leaf)| leaf.name == Name::from(*one));
             removed.push(found.ok_or(Error::NotAMember)?.clone());
+        }
+        let is_there = |(_, leaf): &&(LeafNodeIndex, Leaf)| {
+            added.iter().any(|(_, name)| *name == leaf.name)
+                || !removed.iter().any(|(_, gone)| gone.name == leaf.name)
+        };
+        let there = members.iter().filter(is_there);
+        let there = there.map(|(_, leaf)| leaf.name).collect();
+        let added = that_fit(added, &there, Room::of(chat.binding.kind));
+        if added.is_empty()
+            && !input.add.is_empty()
+            && removed.is_empty()
+            && input.roster.is_empty()
+        {
+            return Err(Error::TooManyDevices);
         }
         let mut after = chat.roster.clone();
         for RoleChange { account, role } in &input.roster {
@@ -2044,34 +2140,18 @@ impl Core {
         }
         if chat.meta.state == ChatState::Starting {
             let settled = chat.settled()?;
-            let Some(before) = chat.meta.before.take() else {
+            if chat.meta.before.is_none() {
                 return self.chat_forget(id);
-            };
-            // Should the server have taken it after all, the others have read its texts: no number comes
-            // again, and a text that is sealed again keeps its mark. For this device they are refused.
-            let known = |sent: &Sent| before.meta.outbox.iter().any(|one| one.hash == sent.hash);
-            let new = chat.meta.outbox.iter().filter(|sent| !known(sent));
-            for message in new.map(|sent| sent.message).collect::<Vec<_>>() {
-                chat.refuse(message);
             }
             only(&chat.provider, |name| settled.records.contains(name))?;
             chat.group = None;
-            if before.meta.state != ChatState::Out {
+            if settled.meta.state != ChatState::Out {
                 let name = group_id(id, settled.binding.period);
                 let group = MlsGroup::load(chat.provider.storage(), &name).map_err(failed)?;
                 chat.group = Some(group.ok_or(Error::Internal)?);
             }
             (chat.binding, chat.roster) = (settled.binding, settled.roster);
-            chat.meta = Meta {
-                // What was learned meanwhile stays, and no number is used twice.
-                sent: chat.meta.sent,
-                running: chat.meta.running,
-                total: chat.meta.total,
-                outbox: std::mem::take(&mut chat.meta.outbox),
-                absent: std::mem::take(&mut chat.meta.absent),
-                stopped: std::mem::take(&mut chat.meta.stopped),
-                ..*before.meta
-            };
+            chat.meta = settled.meta;
             return self.save_chat(id);
         }
         if chat.meta.pending.take().is_some() {
@@ -2115,7 +2195,7 @@ impl Core {
         let kind = self.chat(&id)?.binding.kind;
         let files = self.file_keys(&input.files)?;
         let body = input.content.clone().into_bytes();
-        let meaning = read_content(
+        let meaning = written_content(
             &body,
             input.files.len(),
             kind == Kind::Own,
@@ -2459,6 +2539,12 @@ impl Core {
             .iter()
             .position(|s| s.message == message && s.hash == hash);
         if let Some(at) = sent {
+            // One of the period before is opened by nobody in this one, whatever the server says it is of.
+            match self.message(self.chat(id)?, &envelope.bytes.0, EnvelopeKind::Text) {
+                Ok(_) | Err(Error::WrongEpoch) => {}
+                Err(error) => return Err(error),
+            }
+            let chat = self.chat_mut(id)?;
             let sent = chat.meta.outbox.remove(at);
             return self.item(
                 id,
@@ -2792,16 +2878,18 @@ impl Core {
     /// again. Whoever knows the roster of the period before holds the new one against it: a new period gives
     /// nobody a role, but for the changes that are due. The server's word is not enough for that.
     /// The same for an own start, which has no place yet: who is in the group and as what is the server's
-    /// word there as well.
+    /// word there as well. `coming`: the place, and the devices in it; none for an own start. Answers whether
+    /// it passes by the person's yes.
     fn check_new_period(
         &mut self,
         new: &Binding,
         roster: &Roster,
         by: &Id,
-        at: Option<u64>,
-    ) -> Result<()> {
+        coming: Option<(u64, &[Leaf])>,
+    ) -> Result<bool> {
+        let at = coming.map(|(place, _)| place);
         let Some(here) = self.chats.get(&new.chat) else {
-            return Ok(());
+            return Ok(false);
         };
         let chat = here.settled()?;
         let was_beyond = self.is_beyond(chat.binding.kind, &chat.roster);
@@ -2813,6 +2901,9 @@ impl Core {
             .keys()
             .filter_map(|account| Some((*account, end(account)?)))
             .collect();
+        let members = here.settled_devices(&chat)?;
+        let falls_back =
+            self.falls_back(&chat.roster, roster, &members, coming.map(|(_, all)| all));
         let here = self.chats.get_mut(&new.chat).ok_or(Error::Internal)?;
         let meta = &chat.meta;
         // The lists a chat goes by never go back. Not measured by the newest list there is: a start that
@@ -2832,11 +2923,7 @@ impl Core {
             return Err(Error::ChangeRefused);
         }
         if new.kind != Kind::Group {
-            return Ok(());
-        }
-        let hash = Hex(roster.people_hash(&self.crypto)?);
-        if meta.takes == Some(hash) {
-            return Ok(());
+            return Ok(false);
         }
         // Somebody who was in it with another identity, and of whom nothing is known here.
         let is_other = |(account, person): (&Id, &Person)| {
@@ -2847,6 +2934,10 @@ impl Core {
         };
         if roster.0.iter().any(is_other) {
             return Err(Error::ListOlder);
+        }
+        let hash = Hex(hash_of_shown(&self.crypto, roster, &falls_back)?);
+        if meta.takes == Some(hash) {
+            return Ok(true);
         }
         let leaving: Vec<Id> = meta.leaving.iter().map(|a| a.0).collect();
         let stopped: Vec<Id> = meta.stopped.iter().map(|s| s.account.0).collect();
@@ -2859,7 +2950,7 @@ impl Core {
         let is_quiet = at.is_some() || chat.roster.not_due(roster, &left).is_empty();
         let checked = match check_people(new.kind, &chat.roster, roster, by, &gone) {
             Ok(()) if is_quiet && !was_beyond && chat.roster.numbers_follow(roster) => {
-                return Ok(())
+                return Ok(false)
             }
             Err(Error::ListOlder) => Error::ListOlder,
             Ok(()) | Err(_) => Error::RosterDiffers,
@@ -2881,9 +2972,54 @@ impl Core {
             leads_as_offered: roster.leader(&BTreeSet::new()).map(Uid),
             leads_by_keys: chat.roster.leader(&left).map(Uid),
             changes: roster_views(&chat.roster, roster),
-            is_behind: meta.is_behind || was_beyond,
+            is_behind: meta.is_behind,
+            falls_back,
         });
         Err(checked)
+    }
+
+    /// Of whom `after` names a shorter list than `before`, which is only let through when nobody can show the
+    /// longer one here. `members`: the devices that were in the group. `coming`: those of the new period; for
+    /// an own start all that are on the list, for each of them could come in.
+    fn falls_back(
+        &self,
+        before: &Roster,
+        after: &Roster,
+        members: &BTreeSet<DeviceRef>,
+        coming: Option<&[Leaf]>,
+    ) -> Vec<FallsBack> {
+        let shorter = after.0.iter().filter_map(|(account, person)| {
+            let (identity, to) = person.list?;
+            let (named, from) = before.0.get(account)?.list?;
+            (named == identity && to < from).then_some((account, from, to))
+        });
+        let devices_of = |account: &Id| -> BTreeSet<DeviceRef> {
+            match (coming, self.known.list(account)) {
+                (Some(all), _) => all
+                    .iter()
+                    .filter(|leaf| leaf.name.account == *account)
+                    .map(|leaf| leaf.name.into())
+                    .collect(),
+                (None, Some(list)) => list
+                    .devices
+                    .iter()
+                    .filter(|one| one.class != Class::Recovery)
+                    .map(|one| DeviceRef {
+                        account: Uid(*account),
+                        device: Uid(one.device),
+                    })
+                    .collect(),
+                (None, None) => BTreeSet::new(),
+            }
+        };
+        shorter
+            .map(|(account, from, to)| FallsBack {
+                account: Uid(*account),
+                from,
+                to,
+                devices: devices_of(account).difference(members).copied().collect(),
+            })
+            .collect()
     }
 
     pub fn chat_skip(
@@ -2955,6 +3091,24 @@ impl Core {
         self.save_chat(id)?;
         Ok(package)
     }
+}
+
+/// What the person was shown of a period and says yes to: who is in it as what, and whose list falls back with
+/// which devices. A yes counts for exactly that.
+fn hash_of_shown(crypto: &Crypto, roster: &Roster, falls_back: &[FallsBack]) -> Result<Hash> {
+    let people = roster.people_hash(crypto)?;
+    if falls_back.is_empty() {
+        return Ok(people);
+    }
+    let all = falls_back.iter().fold(Writer::default(), |w, one| {
+        let devices = one.devices.iter();
+        let devices = devices.fold(Writer::default(), |w, device| w.raw(&device.device.0));
+        w.raw(&one.account.0)
+            .u32(one.from)
+            .u32(one.to)
+            .vec(&devices.done())
+    });
+    crypto.hash(&Writer::default().raw(&people).vec(&all.done()).done())
 }
 
 /// Each step up takes a place of the chat, so no number is higher than the place at which somebody comes in,
@@ -3032,7 +3186,10 @@ mod tests {
         let stays = BTreeSet::from([name(1, 11), name(1, 12), name(2, 21)]);
         let missing = [(1, 13), (2, 22), (2, 23), (3, 31), (3, 32)];
         let missing: Vec<DeviceRef> = missing.map(|(a, d)| name(a, d).into()).to_vec();
-        let named = |most: usize| -> Vec<DeviceRef> { fitting(missing.clone(), &[], &stays, most) };
+        // Nobody else can come.
+        let room = |devices: usize| Room { devices, people: 3 };
+        let named =
+            |most: usize| -> Vec<DeviceRef> { fitting(missing.clone(), &[], &stays, room(most)) };
         let of = |names: &[(u8, u8)]| -> Vec<DeviceRef> {
             names.iter().map(|(a, d)| name(*a, *d).into()).collect()
         };
@@ -3042,14 +3199,14 @@ mod tests {
         assert!(named(3).is_empty() && named(2).is_empty());
         // One without a package does not block the last place.
         let absent = of(&[(3, 31)]);
-        let named = fitting(missing.clone(), &absent, &stays, 4);
+        let named = fitting(missing.clone(), &absent, &stays, room(4));
         assert_eq!(named, of(&[(3, 32)]));
 
         // At a start the same rule: of the packages those that fit beside the first device, in their order.
         let given = [(3, 33), (1, 12), (3, 31), (2, 21), (1, 13), (3, 32)];
         let start = |most: usize| -> Vec<(u8, u8)> {
             let given = given.map(|(a, d)| ((a, d), name(a, d))).to_vec();
-            let fit = that_fit(given, name(1, 11), most);
+            let fit = that_fit(given, &BTreeSet::from([name(1, 11)]), room(most));
             fit.into_iter().map(|(which, _)| which).collect()
         };
         assert_eq!(start(7), given);
@@ -3057,5 +3214,50 @@ mod tests {
         assert_eq!(start(5), [(1, 12), (3, 31), (2, 21), (3, 32)]);
         assert_eq!(start(3), [(3, 31), (2, 21)]);
         assert!(start(1).is_empty());
+    }
+
+    /// Who comes later finds a place, whatever came before, and nobody goes for that.
+    #[test]
+    fn somebody_new_gets_a_first_device_into_a_group_with_many_devices() {
+        let id = |number: usize| {
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&number.to_be_bytes());
+            crate::wire::id_of(bytes)
+        };
+        let name = |who: usize, device: usize| Name {
+            account: id(who),
+            device: id(device),
+        };
+        let five = |who: usize| (0..5).map(move |device| ((), name(who, device)));
+        let most = Room::of(Kind::Group);
+        // 600 people with five devices each begin, and 400 more come one after the other.
+        let first = BTreeSet::from([name(0, 0)]);
+        let begin = (0..600).flat_map(five).skip(1).collect();
+        let mut there = that_fit(begin, &first, most);
+        there.push(((), name(0, 0)));
+        assert_eq!(there.len(), 2_600);
+        let mut there: BTreeSet<Name> = there.into_iter().map(|(_, name)| name).collect();
+        for who in 600..1_000 {
+            let missing = five(who).map(|(_, name)| name.into()).collect();
+            let named = fitting(missing, &[], &there, most);
+            let came = that_fit(five(who).collect(), &there, most);
+            assert!(named.len() == 1 && came.len() == 1, "{who}: {}", came.len());
+            there.extend(came.into_iter().map(|(_, name)| name));
+        }
+        assert_eq!(there.len(), 3_000);
+        assert!((0..600).all(|who| there.iter().filter(|one| one.account == id(who)).count() >= 4));
+        // One that comes back with the same change is in, and the place of one that goes is free for others.
+        assert_eq!(that_fit(vec![((), name(0, 0))], &there, most).len(), 1);
+        let missing: Vec<DeviceRef> = (0..1_000)
+            .flat_map(five)
+            .filter(|(_, name)| !there.contains(name))
+            .map(|(_, name)| name.into())
+            .collect();
+        assert!(fitting(missing.clone(), &[], &there, most).is_empty());
+        there.remove(&name(0, 0));
+        assert_eq!(fitting(missing, &[], &there, most).len(), 1);
+        // A thousand with three each fill it, as before.
+        let all = (0..1_000).flat_map(five).skip(1).collect();
+        assert_eq!(that_fit(all, &first, most).len(), 2_999);
     }
 }

@@ -173,7 +173,7 @@ export class DeviceSetup {
       throw new ProtectedError('device_not_active');
     }
     const { request, text, offer, expiresAt } = await this.#kept.move(async (move) => {
-      const code = move.took(await this.#core.link.show(this.#now()));
+      const code = move.took(await this.#core.link.show(this.#now(), this.entries));
       move.put('notes', 'code', '', 0, code.request);
       return code;
     });

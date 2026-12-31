@@ -38,7 +38,7 @@ pub struct Offer {
     pub answer_key: Vec<u8>,
     pub expires_at: u64,
     pub contract: u16,
-    /// The list the device expects to come onto, or `NO_LIST`.
+    /// The list the device expects to come onto. Programs of before put `NO_LIST` here.
     pub expects: Hash,
     /// The signature that goes into the entry.
     pub comer: Vec<u8>,
@@ -220,16 +220,20 @@ pub struct LinkApproval {
 }
 
 impl Core {
-    /// The new device. Another call makes another code and ends the one before. `list`: the identity of the
-    /// account's list as the server names it. The word of a server that names a false one lets nobody in.
-    pub fn link_show(&mut self, list: Option<Hash>, now: u64) -> Result<LinkCode> {
+    /// The new device. Another call makes another code and ends the one before. `entries`: the account's list
+    /// as the server gives it. This device signs for that list alone: a server that gives a false one lets
+    /// nobody in, and once it has signed for one, a code for another needs a device begun anew.
+    pub fn link_show(&mut self, entries: &[Raw], now: u64) -> Result<LinkCode> {
         if !matches!(self.device.state, DeviceState::New | DeviceState::Linking) {
             return Err(Error::DeviceNotActive);
+        }
+        let expects = List::new_here(&self.crypto, self.known.account, entries, now)?.identity;
+        if self.device.state == DeviceState::Linking && self.device.expects != Some(Hex(expects)) {
+            return Err(Error::LinkMismatch);
         }
         let keys = self.device.keys.pair()?;
         let name = self.name();
         let request = self.crypto.id()?;
-        let expects = list.unwrap_or(NO_LIST);
         self.packages = OpenMlsRustCrypto::default();
         let package = self.package(false, now)?;
         let answer = self.crypto.new_hpke_keys()?;
@@ -258,6 +262,7 @@ impl Core {
             expires_at: offer.expires_at,
         });
         self.device.state = DeviceState::Linking;
+        self.device.expects = Some(Hex(expects));
         self.save_packages()?;
         self.save_device()?;
         Ok(LinkCode {
@@ -297,6 +302,7 @@ impl Core {
         if offer.request != code.request || offer.name.account != self.known.account {
             return Err(Error::LinkMismatch);
         }
+        // Programs from before the list was given to a new device name none.
         if ![NO_LIST, self.own()?.identity].contains(&offer.expects) {
             return Err(Error::LinkMismatch);
         }
@@ -534,7 +540,8 @@ mod tests {
     #[test]
     fn the_secret_of_a_code_that_was_shown_goes_with_its_time_and_with_a_new_beginning() {
         let mut core = device();
-        core.link_show(None, *NOW).unwrap();
+        let entries = [Raw(device().list_first(*NOW).unwrap().entry)];
+        core.link_show(&entries, *NOW).unwrap();
         assert!(on_disk(&mut core));
         core.begin(*NOW + LINK_ANSWER_SECONDS).unwrap();
         assert!(core.device.link.is_some());
@@ -542,7 +549,7 @@ mod tests {
         assert!(core.device.link.is_none() && !on_disk(&mut core));
         assert_eq!(core.state(), DeviceState::Linking);
 
-        core.link_show(None, *NOW).unwrap();
+        core.link_show(&entries, *NOW).unwrap();
         let entry = core.list_reset(*NOW).unwrap().entry;
         core.list_accepted(&entry, *NOW).unwrap();
         assert!(core.device.link.is_none() && !on_disk(&mut core));
@@ -554,7 +561,7 @@ mod tests {
         let entry = old.list_first(*NOW).unwrap().entry;
         old.list_accepted(&entry, *NOW).unwrap();
         let mut new = device();
-        let code = new.link_show(None, *NOW).unwrap();
+        let code = new.link_show(&old.list_own_from(0), *NOW).unwrap();
         let read = |old: &mut Core| {
             old.link_read(&code.text, &code.offer.0, *NOW).unwrap();
             assert_eq!(old.requests.len(), 1);

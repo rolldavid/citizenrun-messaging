@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use protected_core::binding::{Kind, Role};
+use protected_core::binding::{Kind, Person, Role, Roster};
 use protected_core::chats::*;
 use protected_core::core::{Core, LearnInput, Record};
 use protected_core::error::Error;
@@ -250,6 +250,8 @@ struct World {
     head: usize,
     period: u32,
     stopped: BTreeMap<usize, bool>,
+    /// Periods begun past a closed account, about which everybody else is asked too.
+    asked_about: BTreeSet<usize>,
     counts: BTreeMap<&'static str, usize>,
     trace: Vec<String>,
     texts: usize,
@@ -281,6 +283,7 @@ impl World {
             head: 0,
             period: 0,
             stopped: BTreeMap::new(),
+            asked_about: BTreeSet::new(),
             counts: BTreeMap::new(),
             trace: Vec::new(),
             texts: 0,
@@ -427,7 +430,7 @@ impl World {
         }
         let (now, chat) = (self.now, self.own_chat(who));
         let mut new = Device::new(who, now);
-        let code = new.core.link_show(None, now).unwrap();
+        let code = new.core.link_show(&self.lists[who], now).unwrap();
         let old = &mut self.devices[devices[0]];
         old.core.link_read(&code.text, &code.offer.0, now).unwrap();
         let approval = old.core.link_approve(&code.request.0, now);
@@ -677,7 +680,7 @@ impl World {
         let (now, period) = (self.now, self.devices[at].book.period + 1);
         let before = self.devices[at].book.clone();
         let people_before = self.people_of(at);
-        let input = StartInput {
+        let input = || StartInput {
             chat: CHAT,
             kind: Kind::Group,
             period,
@@ -689,7 +692,7 @@ impl World {
                     since: None,
                 })
                 .collect(),
-            packages,
+            packages: packages.clone(),
             previous_place: (period > 1).then_some(before.place),
             is_accepted: false,
             invites: everybody(),
@@ -697,7 +700,20 @@ impl World {
             now,
         };
         let device = &mut self.devices[at];
-        let started = device.core.chat_start(input);
+        let mut started = device.core.chat_start(input());
+        if matches!(started, Err(Error::RosterDiffers)) && self.has_closed_heir(at) {
+            // That an account is closed is the server's word: its person is shown who leads, and says yes.
+            let hash = self.status(at).offered.unwrap().hash;
+            let core = &mut self.devices[at].core;
+            core.chat_ask_again(&CHAT.0, Some(hash), now).unwrap();
+            started = core.chat_start(input());
+            self.asked_about.insert(self.slots.len());
+            self.count("starts past a closed account");
+        }
+        if started.is_err() {
+            self.note(format!("{at} may not begin with {people:?}"));
+            self.explain(at);
+        }
         let (prepared, _) = self.must("a period is begun", started);
         let to = self.epochs.len();
         self.epochs.push(Epoch::default());
@@ -901,8 +917,9 @@ impl World {
             leaving: BTreeSet::new(),
         });
         self.note(format!(
-            "{at} writes {slot} in epoch {}",
-            self.slots[slot].to
+            "{at} writes {slot} in epoch {}{}",
+            self.slots[slot].to,
+            if leaves { ", that they leave" } else { "" }
         ));
         self.count("texts written");
     }
@@ -1452,7 +1469,9 @@ impl World {
             let book = &self.devices[at].book;
             let is_lost = matches!(book.stand, Stand::Broken | Stand::Out);
             // Another roster was known where it was begun, or somebody's word that they leave.
-            let is_other = book.epoch != from || !self.slots[slot].leaving.is_subset(&book.leaving);
+            let is_other = book.epoch != from
+                || !self.slots[slot].leaving.is_subset(&book.leaving)
+                || self.asked_about.contains(&slot);
             if let Err(error) = &joined {
                 self.trace.push(format!("  {at} is not let in: {error:?}"));
             }
@@ -1519,6 +1538,12 @@ impl World {
                     yes.unwrap();
                     device.keep();
                     device.book.takes = Some(offered.hash.0.to_vec());
+                }
+                // Somebody is not in it any more, and nobody has told this device that their account is stopped.
+                // It asks once, before it asks its person.
+                Err(Error::RosterDiffers) if asked == 0 && !self.stopped.is_empty() => {
+                    self.count("people who were missing until it was asked why");
+                    self.learn_all(at);
                 }
                 // Somebody in it has had two other identities since, and this device knows the last alone.
                 Err(Error::ListOlder) if asked > 0 && self.names_somebody_gone(at, slot) => {
@@ -1618,7 +1643,10 @@ impl World {
                         .map(|at| self.devices[*at].copy(self.now))
                         .collect::<Vec<_>>();
                     self.unlink(who);
-                    self.devices.extend(copies.into_iter().take(1));
+                    for copy in copies.into_iter().take(1) {
+                        self.note(format!("  {} is a stolen copy", self.devices.len()));
+                        self.devices.push(copy);
+                    }
                 }
             }
             93 => {
@@ -1738,8 +1766,11 @@ impl World {
                         })
                         .collect();
                     // Somebody has copied one of these phones before.
-                    if let Some(copied) = self.of(who).first() {
-                        let copy = self.devices[*copied].copy(self.now);
+                    let copied = self.of(who).first().map(|at| &self.devices[*at]);
+                    // Before its own start is answered it reads nothing more.
+                    if let Some(copied) = copied.filter(|one| one.before_start.is_none()) {
+                        let copy = copied.copy(self.now);
+                        self.note(format!("  {} is a stolen copy", self.devices.len()));
                         self.devices.push(copy);
                     }
                 }
@@ -1823,6 +1854,29 @@ impl World {
             },
         );
     }
+    /// People and roles as this device has them.
+    fn keys_of(&self, at: usize) -> Roster {
+        let people = self.status(at).binding.roster;
+        let person = |one: &RosterView| Person {
+            role: one.role,
+            since: one.since,
+            list: None,
+        };
+        Roster(people.iter().map(|p| (p.account.0, person(p))).collect())
+    }
+    /// Who has said that they leave, and with the closed accounts beside them.
+    fn gone_for(&self, at: usize, with_closed: bool) -> BTreeSet<[u8; 16]> {
+        let left = self.devices[at].book.leaving.iter().map(|of| of.0);
+        let closed = self.stopped.iter().filter(|(_, is_closed)| **is_closed);
+        let closed = closed.filter(|_| with_closed).map(|(who, _)| id(*who).0);
+        left.chain(closed).collect()
+    }
+    /// By the keys another one leads than by the server's word.
+    fn has_closed_heir(&self, at: usize) -> bool {
+        let keys = self.keys_of(at);
+        let [without, with] = [false, true].map(|closed| keys.leader(&self.gone_for(at, closed)));
+        without != with
+    }
     fn begin_again(&mut self, at: usize) {
         if self.devices[at].is_ghost || self.is_stopped(at) || self.devices[at].outgoing.is_some() {
             return;
@@ -1840,6 +1894,15 @@ impl World {
                 Some(role) => drop(roster.insert(account, role)),
                 None => drop(roster.remove(&account)),
             }
+        }
+        // A period names the people of the room. Whose account is closed is not in it, and the one who
+        // follows by the keys has it then.
+        let closed =
+            |account: &Uid| self.stopped.get(&usize::from(account.0[0] - 1)) == Some(&true);
+        roster.retain(|account, _| !closed(account));
+        if !roster.values().any(|role| *role == Role::Owner) {
+            let heir = self.keys_of(at).heir(&self.gone_for(at, true)).unwrap();
+            roster.insert(Uid(heir), Role::Owner);
         }
         let people: Vec<(usize, Role)> = roster
             .into_iter()
@@ -1875,6 +1938,13 @@ impl World {
                 .into_iter()
                 .filter(|at| !self.is_stopped(*at))
                 .collect();
+            // Something was sent in this very round: that is read first.
+            if live
+                .iter()
+                .any(|at| !self.devices[*at].book.queue.is_empty())
+            {
+                continue;
+            }
             let Some(first) = live.iter().copied().find(|at| stands(self, *at)) else {
                 // Nobody can follow the server's book any more: whoever came furthest begins again.
                 let can = |at: &usize| {

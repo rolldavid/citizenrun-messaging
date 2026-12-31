@@ -152,6 +152,14 @@ impl Roster {
             .map(|(account, _)| *account)
     }
 
+    /// Whether somebody may be named as the one who follows. They may have said meanwhile that they leave
+    /// too, and whoever named them, a phone of their own for one, had not read it: everybody before them in
+    /// the line has to be gone.
+    fn may_follow(&self, account: &Id, gone: &BTreeSet<Id>) -> bool {
+        let others = gone.iter().filter(|one| *one != account);
+        self.heir(gone) == Some(*account) || self.heir(&others.copied().collect()) == Some(*account)
+    }
+
     /// What a person is shown of a group and says yes to: who is in it, as what, and since which change.
     pub fn people_hash(&self, crypto: &Crypto) -> Result<Hash> {
         let mut shown = self.clone();
@@ -404,8 +412,8 @@ pub fn check_people(
     let mut role = before.0.get(by).ok_or(Error::ChangeRefused)?.role;
     let left: BTreeSet<Id> = gone.leaving.iter().copied().collect();
     // Once every owner has said that they leave, anybody may name the one who follows.
-    let heir = before.heir(&left);
-    if role != Role::Owner && role_after(by) == Some(Role::Owner) && heir != Some(*by) {
+    let is_named = role_after(by) == Some(Role::Owner);
+    if role != Role::Owner && is_named && !before.may_follow(by, &left) {
         // That the last owner's account is closed is the server's word, and nobody but the one who
         // follows acts on it. A device that has not heard of it asks the server first.
         let all = left.iter().chain(gone.closed.iter()).copied().collect();
@@ -420,7 +428,7 @@ pub fn check_people(
         None => kind == Kind::Group && may_place(person),
         Some(old) => {
             let joins = old.role == Role::Invited && person.role == Role::Member;
-            let follows = person.role == Role::Owner && heir == Some(*account);
+            let follows = person.role == Role::Owner && before.may_follow(account, &left);
             old.role == person.role || joins || follows || may_all
         }
     };

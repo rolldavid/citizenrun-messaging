@@ -45,7 +45,7 @@ async function withOwnGroup(one: Phone): Promise<void> {
 /** Another device of the person comes onto the list. */
 async function letIn(one: Phone): Promise<Phone> {
   const other = await phone(one.account, 'web');
-  const code = await other.core.link.show(SECONDS);
+  const code = await other.core.link.show(SECONDS, await one.core.lists.ownFrom(0));
   const of = { accountId: one.account, now: NOW };
   await db().transaction((tx) =>
     openPairing(tx, {
@@ -218,7 +218,8 @@ describe('what may be used once', () => {
   it('goes, and the last resort stays', async () => {
     const one = await person(db());
     const device = await deviceOf(db(), one);
-    const code = await one.core.link.show(SECONDS);
+    const other = await phone(one.account, 'web');
+    const code = await other.core.link.show(SECONDS, await one.core.lists.ownFrom(0));
     const of = { accountId: one.account, sessionId: one.session, now: NOW };
     await db().transaction(async (tx) => {
       await openPairing(tx, { ...of, request: code.request, offer: code.offer });

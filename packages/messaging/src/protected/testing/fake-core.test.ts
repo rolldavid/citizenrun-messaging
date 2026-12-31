@@ -216,6 +216,7 @@ function entryOf(bytes: Uint8Array): { identity: string; number: number; hash: s
   return { ...entry, hash: fakeHash(text) };
 }
 
+const refOf = ({ core: { device: is } }: Device) => ({ account: is.account, device: is.device });
 const bodies = (items: Awaited<ReturnType<Device['read']>>): (string | null)[] =>
   items
     .filter((item): item is OpenedText => item.type === 'text')
@@ -365,10 +366,14 @@ it('names of the missing devices those that fit, one of each person first', () =
   const [ann, ben, ben2] = [of(ANN, '13'), of(BEN, '22'), of(BEN, '23')];
   const [cat, cat2] = [of(CAT, '31'), of(CAT, '32')];
   const missing = [cat2, ann, ben2, ben, cat];
-  expect(fittingDevices(missing, stay, 8)).toEqual(missing);
-  expect(fittingDevices(missing, stay, 6)).toEqual([cat, ben, cat2]);
-  expect(fittingDevices(missing, stay, 4)).toEqual([cat]);
-  expect(fittingDevices(missing, stay, 2)).toEqual([]);
+  expect(fittingDevices(missing, stay, 8, 3)).toEqual(missing);
+  expect(fittingDevices(missing, stay, 6, 3)).toEqual([cat, ben, cat2]);
+  expect(fittingDevices(missing, stay, 4, 3)).toEqual([cat]);
+  expect(fittingDevices(missing, stay, 2, 3)).toEqual([]);
+  // Two more people can come: a place stays free for each, and only first devices take it.
+  expect(fittingDevices(missing, stay, 8, 5)).toEqual([cat, ben, cat2]);
+  expect(fittingDevices(missing, stay, 6, 5)).toEqual([cat]);
+  expect(fittingDevices([ann, ben], stay, 5, 5)).toEqual([]);
 });
 
 describe('the core of tests', () => {
@@ -580,12 +585,18 @@ describe('the core of tests', () => {
     const { ann, ben, server } = await pair();
     await ben.core.chats.acceptRequest(CHAT, NOW);
     const tablet = await device(server, ANN);
-    // The server names the list the tablet is to expect. A false one lets nobody in.
-    const ofAnother = await tablet.core.link.show(NOW, (await ben.core.lists.own(NOW))?.identity);
+    // The server gives a list of its own: that lets nobody in, and this device signs for no other one.
+    const deceived = await device(server, ANN);
+    const forger = await device(server, ANN);
+    const { entry: ofForger } = await forger.core.lists.first(NOW);
+    const ofAnother = await deceived.core.link.show(NOW, [ofForger]);
+    const isMismatch = { code: 'link_mismatch' };
     const refused = ann.core.link.read(ofAnother.text, ofAnother.offer, NOW);
-    await expect(refused).rejects.toMatchObject({ code: 'link_mismatch' });
-    const { identity = null } = (await ann.core.lists.own(NOW)) ?? {};
-    const code = await tablet.core.link.show(NOW, identity);
+    await expect(refused).rejects.toMatchObject(isMismatch);
+    const entries = server.entries.get(ANN) ?? [];
+    await expect(deceived.core.link.show(NOW, entries)).rejects.toMatchObject(isMismatch);
+    await expect(tablet.core.link.show(NOW, [])).rejects.toMatchObject({ code: 'list_invalid' });
+    const code = await tablet.core.link.show(NOW, entries);
     await expect(ben.core.link.read(code.text, code.offer, NOW)).rejects.toMatchObject({
       code: 'link_mismatch',
     });
@@ -930,6 +941,7 @@ describe('the core of tests', () => {
       by: ANN,
       changes: [{ account: BEN, role: 'admin' }],
       isBehind: false,
+      fallsBack: [],
       leadsAsOffered: ANN,
       leadsByKeys: ANN,
     });
@@ -1049,6 +1061,9 @@ describe('the core of tests', () => {
       files: [],
     };
     const first = await ann.core.chats.seal(seal);
+    // Nor does one more start in the place of the first.
+    await begin(1, 1);
+    expect((await ann.core.chats.seal(seal)).mark).toEqual(first.mark);
     await ann.refused(group);
     const again = await ann.core.chats.seal(seal);
     expect(again.mark).toEqual(first.mark);
@@ -1137,54 +1152,64 @@ describe('the core of tests', () => {
     expect((await ann.read(group)).at(-1)).toMatchObject({ missingBefore: 2 });
   });
 
-  it('waits for no list that somebody made up', async () => {
-    const { server, ann, ben, cat, group } = await three();
-    await ann.taken(group);
-    const known = server.entries.get(CAT) ?? [];
-    await cat.publish((await cat.core.recovery.create(PASSKEY, NOW)).entry);
-    await ann.learn(CAT);
-    // To everybody else it is as if that entry had never been.
-    const whole = server.entries.get(CAT) ?? [];
-    server.entries.set(CAT, known);
-    const begin = async (by: Device, to: Device, period: number) => {
-      const [one] = (await to.core.packages.make(1, false, NOW)).packages;
-      const { prepared } = await by.begin({
-        chat: group,
-        kind: 'group',
-        period,
-        roster: [
-          { account: ANN, role: 'owner' },
-          { account: BEN, role: 'member' },
-          { account: CAT, role: 'member' },
-        ],
-        packages: [{ ...to.core.device, package: one?.package ?? new Uint8Array() }],
-        previousPlace: period - 1,
-        now: NOW,
-      });
-      return to.core.chats.join({
-        ...cutFor(prepared.invitation, to),
-        place: period,
-        expected: { chat: group, kind: 'group', period, people: null },
-        now: NOW,
-      });
-    };
-    const { status } = await begin(ann, ben, 2);
-    expect(status).toMatchObject({ state: 'held', waitsFor: [{ reason: 'lists_missing' }] });
-    await ben.learn(CAT);
-    const beyond = await ben.core.chats.status(group, NOW);
-    expect(beyond).toMatchObject({ state: 'broken', waitsFor: [], unchecked: [CAT] });
-    await expect(ben.send(group, say('hello?'))).rejects.toMatchObject({ code: 'list_older' });
-    // What is true goes behind that. He is asked, and it is his way out.
-    await ann.taken(group);
-    const start = begin(ben, ann, 3);
-    await expect(start).rejects.toMatchObject({ code: 'roster_differs' });
-    const { offered } = await ben.core.chats.status(group, NOW);
-    expect(offered).toMatchObject({ by: BEN, isBehind: true, changes: [] });
-    // The server had only kept it back: then all is well.
-    server.entries.set(CAT, whole);
-    await ben.learn(CAT);
-    expect((await ben.core.chats.status(group, NOW)).state).toBe('active');
-  });
+  it.each([false, true])(
+    'waits for no list that somebody made up, her phone in it: %s',
+    async (isIn) => {
+      const { server, ann, ben, cat, group } = await three();
+      await ann.taken(group);
+      const known = server.entries.get(CAT) ?? [];
+      await cat.publish((await cat.core.recovery.create(PASSKEY, NOW)).entry);
+      await ann.learn(CAT);
+      // To everybody else it is as if that entry had never been.
+      const whole = server.entries.get(CAT) ?? [];
+      server.entries.set(CAT, known);
+      const begin = async (by: Device, to: Device, period: number, others: Device[] = []) => {
+        const packages = [];
+        for (const { core } of [to, ...others]) {
+          const [one] = (await core.packages.make(1, false, NOW)).packages;
+          packages.push({ ...core.device, package: one?.package ?? new Uint8Array() });
+        }
+        const { prepared } = await by.begin({
+          chat: group,
+          kind: 'group',
+          period,
+          roster: [
+            { account: ANN, role: 'owner' },
+            { account: BEN, role: 'member' },
+            { account: CAT, role: 'member' },
+          ],
+          packages,
+          previousPlace: period - 1,
+          now: NOW,
+        });
+        return to.core.chats.join({
+          ...cutFor(prepared.invitation, to),
+          place: period,
+          expected: { chat: group, kind: 'group', period, people: null },
+          now: NOW,
+        });
+      };
+      const { status } = await begin(ann, ben, 2, isIn ? [cat] : []);
+      expect(status).toMatchObject({ state: 'held', waitsFor: [{ reason: 'lists_missing' }] });
+      await ben.learn(CAT);
+      const beyond = await ben.core.chats.status(group, NOW);
+      expect(beyond).toMatchObject({ state: 'broken', waitsFor: [], unchecked: [CAT] });
+      await expect(ben.send(group, say('hello?'))).rejects.toMatchObject({ code: 'list_older' });
+      // What is true goes behind that. He is asked, and it is his way out.
+      await ann.taken(group);
+      const start = begin(ben, ann, 3);
+      await expect(start).rejects.toMatchObject({ code: 'roster_differs' });
+      const { offered } = await ben.core.chats.status(group, NOW);
+      // He has missed no change: Cat's list falls back. Her phone comes in with it, unless it was in the group.
+      // He is asked either way.
+      const fallsBack = [{ account: CAT, from: 2, to: 1, devices: isIn ? [] : [refOf(cat)] }];
+      expect(offered).toMatchObject({ by: BEN, isBehind: false, changes: [], fallsBack });
+      // The server had only kept it back: then all is well.
+      server.entries.set(CAT, whole);
+      await ben.learn(CAT);
+      expect((await ben.core.chats.status(group, NOW)).state).toBe('active');
+    },
+  );
 
   it('leaves whoever only wants to leave and is in the room out of what is due', async () => {
     const { ann, ben, group } = await three();
@@ -1511,10 +1536,39 @@ describe('the core of tests', () => {
     expect(state).toBe('active');
   });
 
+  it('whoever is named to follow an owner may have said meanwhile that they leave too', async () => {
+    const { ann, ben, cat, group, server } = await three();
+    await ben.learn(CAT);
+    await cat.learn(BEN);
+    await ann.send(group, { t: 'leave' });
+    await ben.read(group);
+    await cat.read(group);
+    const change = async (by: Device) => {
+      const { needed } = await by.core.chats.status(group, NOW);
+      const { remove = [], roster = [] } = needed ?? {};
+      const made = await by.core.chats.change({ chat: group, add: [], remove, roster, now: NOW });
+      by.keep(made.writes);
+      return made.prepared.change;
+    };
+    const named = await change(cat);
+    await ben.send(group, { t: 'leave' });
+    server.add(group, 'change', named);
+    for (const one of [ben, cat]) {
+      await one.read(group);
+      const { binding, state } = await one.core.chats.status(group, NOW);
+      expect(state).toBe('active');
+      expect(binding.roster.find(({ account }) => account === BEN)?.role).toBe('owner');
+    }
+    server.add(group, 'change', await change(cat));
+    await cat.read(group);
+    const { binding } = await cat.core.chats.status(group, NOW);
+    expect(binding.roster).toMatchObject([{ account: CAT, role: 'owner' }]);
+  });
+
   it('goes on without a device that left no package, and takes it in once it has', async () => {
     const { ann, ben, server } = await pair();
     const second = await device(server, BEN);
-    const code = await second.core.link.show(NOW);
+    const code = await second.core.link.show(NOW, server.entries.get(BEN) ?? []);
     const { request } = await ben.core.link.read(code.text, code.offer, NOW);
     await ben.publish((await ben.core.link.approve(request, NOW)).entry);
     await ann.learn(BEN);
@@ -1793,7 +1847,7 @@ describe('the core of tests', () => {
       code: 'list_full',
     });
     const phone = await device(server, ANN);
-    const code = await phone.core.link.show(NOW);
+    const code = await phone.core.link.show(NOW, await ann.core.lists.ownFrom(0));
     const seen = await ann.core.link.read(code.text, code.offer, NOW);
     await expect(ann.core.link.approve(seen.request, NOW)).rejects.toMatchObject({
       code: 'list_full',
@@ -1810,8 +1864,14 @@ describe('the core of tests', () => {
       await sealer.piece(Uint8Array.from([4, 5])),
     ];
     const { handle } = await sealer.finish();
-    await ann.send(CHAT, say('a file'), [handle]);
+    // Each handle has the id of its stored file beside it, or nobody could fetch it.
+    await expect(ann.send(CHAT, say('a file'), [handle])).rejects.toMatchObject({
+      code: 'malformed',
+    });
+    const content = { t: 'text', body: 'a file', files: [], stored: [newId()] } as const;
+    await ann.send(CHAT, content, [handle]);
     const item = (await ben.read(CHAT))[0];
+    expect(item).toMatchObject({ content });
     const received = item?.type === 'text' ? item.files[0] : undefined;
     const opener = await ben.core.files.open(received ?? new Uint8Array());
     for (const piece of pieces) {
