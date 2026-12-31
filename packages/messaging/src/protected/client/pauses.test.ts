@@ -3,6 +3,7 @@ import type { Uuid } from '../types.ts';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
+import { ServerRefusal } from './http-post.ts';
 
 // The pauses of a chat on which the server fails grow, and end early when something says that it is worth
 // another try. Nobody waits long for a text because of a fault that is over.
@@ -38,37 +39,17 @@ const heals = (): void => {
 };
 
 describe('a pause of a chat with a text that waits', () => {
-  it.each([
-    ['five minutes in the first two hours', 0.5, 300],
-    ['half an hour after them', 3, 1_800],
-    ['two hours after a third of a day', 12, 7_200],
-  ])('is never longer than %s', async (_name, hours, longest) => {
-    const { ann, ben, chat } = await waits(hours);
-    await world.pass(longest * 3);
-    expect(texts(ann)).toBeGreaterThan(1);
-    expect(texts(ann)).toBeLessThan(5);
-    heals();
-    await world.pass(longest);
-    expect(await ben.reads(chat)).toContain('other: three');
-  });
-
-  it('costs few requests a day, also with several chats and after a restart', async () => {
-    const { ann } = await waits(0.5);
-    const routes = ['/texts', '/protected-chats'];
-    world.office.fault = (route, device) =>
-      device === ann.id && routes.some((one) => route.endsWith(one)) ? 'lost' : null;
-    for (const name of ['cat', 'dan', 'eve']) {
-      await ann.write(await ann.engine.begin((await world.device(name)).account), 'hello');
-    }
-    await world.pass(8 * 3_600);
-    const waiting = [...ann.engine.kept.chats.values()].filter((one) => one.hasOutgoing);
-    expect(waiting).toHaveLength(4);
-    await ann.restart();
-    await world.pass(3_600);
-    world.office.asked();
-    await world.pass(24 * 3_600);
-    expect(world.office.asked(ann.account).length).toBeLessThan(150);
-  });
+  it.each([0.5, 3, 12])(
+    'is never longer than five minutes while the server fails on it, after %s hours',
+    async (hours) => {
+      const { ann, ben, chat } = await waits(hours);
+      await world.pass(3_600);
+      expect(texts(ann)).toBeLessThan(15);
+      heals();
+      await world.pass(300);
+      expect(await ben.reads(chat)).toContain('other: three');
+    },
+  );
 
   it.each([
     [
@@ -114,6 +95,95 @@ describe('a pause of a chat with a text that waits', () => {
       await world.pass(1);
     }
     expect(texts(ann)).toBeLessThan(6);
+  });
+});
+
+/** Ann has written to people who have no device, some hours ago. */
+async function writesTo(names: string[], hours: number): Promise<{ ann: Device; chats: Uuid[] }> {
+  const ann = await world.device('ann');
+  const chats: Uuid[] = [];
+  for (const name of names) {
+    const chat = await ann.engine.begin(world.account(name));
+    await ann.write(chat, 'hello');
+    chats.push(chat);
+  }
+  await world.pass(hours * 3_600);
+  world.office.asked();
+  return { ann, chats };
+}
+const waiting = async ({ engine }: Device, chats: Uuid[]): Promise<number> => {
+  const all = await Promise.all(chats.map((one) => engine.kept.outgoing(engine.kept.chatOf(one))));
+  return all.flat().length;
+};
+
+describe('texts to people who have no device yet', () => {
+  it.each([
+    ['five minutes in the first two hours', 0.5, 300],
+    ['half an hour after them', 3, 1_800],
+    ['two hours after a third of a day', 12, 7_200],
+  ])('are tried again after %s', async (_name, hours, longest) => {
+    const { ann, chats } = await writesTo(['ben'], hours);
+    await world.pass(longest * 3);
+    const asked = world.office.asked(ann.account);
+    expect(asked.filter((route) => route === 'POST /chat-identities').length).toBeGreaterThan(1);
+    expect(asked.filter((route) => route === 'POST /chat-identities').length).toBeLessThan(9);
+    await world.device('ben');
+    await world.pass(longest + 30);
+    expect(await waiting(ann, chats)).toBe(0);
+  });
+
+  it('cost few requests a day, also after a restart', async () => {
+    const { ann, chats } = await writesTo(['ben', 'cat', 'dan', 'eve'], 9);
+    await ann.restart();
+    await world.pass(3_600);
+    expect(await waiting(ann, chats)).toBe(4);
+    world.office.asked();
+    await world.pass(13 * 3_600);
+    expect(world.office.asked(ann.account).length).toBeLessThan(150);
+  });
+
+  // They have a device now, and nobody told this one: it was away itself, or the server was.
+  it.each([
+    ['no request gets through', 'lost'],
+    ['no answer comes', 'unanswered'],
+    ['the server fails on everything', new ServerRefusal(500, 'internal')],
+    ['the server has no time', new ServerRefusal(503, 'later')],
+  ] as const)('all go soon after it is over that %s', async (_name, fault) => {
+    const names = ['ben', 'cat', 'dan'];
+    const { ann, chats } = await writesTo(names, 12);
+    world.office.fault = (_route, device) => (device === ann.id ? fault : null);
+    // Longer than a pause: it is tried in vain, and the next pause has begun.
+    await world.pass(3 * 3_600);
+    for (const name of names) await world.device(name);
+    heals();
+    await world.pass(310);
+    expect(await waiting(ann, chats)).toBe(0);
+  });
+
+  it.each([0, 20])(
+    'all go at once when the application says that it is in front or connected again, %s seconds after it said so before',
+    async (seconds) => {
+      const names = ['ben', 'cat', 'dan'];
+      const { ann, chats } = await writesTo(names, 12);
+      if (seconds > 0) await chatsOf(ann.engine).sync(null);
+      await world.pass(seconds);
+      for (const name of names) await world.device(name);
+      await chatsOf(ann.engine).sync(null);
+      await world.pass(seconds > 0 ? 65 : 5);
+      expect(await waiting(ann, chats)).toBe(0);
+    },
+  );
+
+  it('make no device ask without end by a connection that comes and goes', async () => {
+    const { ann } = await writesTo(['ben', 'cat', 'dan'], 12);
+    for (let minute = 0; minute < 120; minute += 1) {
+      world.office.fault = (_route, device) =>
+        device === ann.id && minute % 2 === 0 ? 'lost' : null;
+      await world.pass(60);
+    }
+    const lists = world.office.asked(ann.account).filter((one) => one === 'POST /chat-identities');
+    // Once in five minutes for each of the three.
+    expect(lists.length).toBeLessThan(3 * 24 * 2 + 10);
   });
 });
 

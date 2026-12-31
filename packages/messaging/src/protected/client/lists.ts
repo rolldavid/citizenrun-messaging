@@ -25,6 +25,8 @@ export class Lists {
   readonly #ownMoved: () => Promise<void>;
   /** Whose newest list this device could not take the last time it asked. */
   readonly #refused = new Set<Uuid>();
+  /** Those of them for whom the server failed, and gave no list at all. */
+  readonly #unanswered = new Set<Uuid>();
   constructor(input: {
     core: ProtectedCore;
     kept: Kept;
@@ -47,6 +49,15 @@ export class Lists {
       reason: isAhead && this.#kept.isClockWrong ? 'clock_wrong' : 'lists_missing',
       account,
     };
+  }
+
+  /** The server failed on the list of this person: that may be over at any time. */
+  isUnanswered(account: Uuid): boolean {
+    return this.#unanswered.has(account);
+  }
+  #noAnswerFor(account: Uuid): void {
+    this.#refused.add(account);
+    this.#unanswered.add(account);
   }
 
   async #known(account: Uuid): Promise<KnownList> {
@@ -136,7 +147,7 @@ export class Lists {
       // Whose list cannot be read is not written to for now. Nobody else has to wait for it.
       const broken = first.flatMap((answer) => answer.broken);
       for (const account of [...[...alone, ...left].map((one) => one.account), ...broken]) {
-        this.#refused.add(account);
+        this.#noAnswerFor(account);
         worst = held(worst);
       }
       for (const person of first.flatMap(({ lists }) => lists)) {
@@ -149,7 +160,7 @@ export class Lists {
       if (doubtful.length === 0) continue;
       const again = await this.#post.lists(doubtful);
       for (const account of again.broken) {
-        this.#refused.add(account);
+        this.#noAnswerFor(account);
         worst = held(worst);
       }
       for (const person of again.lists) {
@@ -179,6 +190,7 @@ export class Lists {
   }
 
   #take(person: PersonsLists): Promise<Learned> {
+    this.#unanswered.delete(person.account);
     return this.#kept.move(async (move) => {
       try {
         const now = this.#now();

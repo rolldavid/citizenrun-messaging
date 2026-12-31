@@ -174,6 +174,8 @@ export class Engine {
   #faultsInARow = 0;
   /** The last list of the chats came. What fails since then is not the server as a whole. */
   #isWell = false;
+  /** Nothing came of a round for want of the server or the network, and no answer has come since. */
+  #wasAway = false;
   #cancelRetry: (() => void) | null = null;
   #retryAt: UnixSeconds = 0;
   #cancelReport: (() => void) | null = null;
@@ -483,6 +485,8 @@ export class Engine {
       try {
         const { chats: all, broken, isWhole, hasMoreRequests } = await this.#post.chats();
         this.#isWell = true;
+        // They are tried in this very round.
+        this.#isAnswered();
         for (const { chat } of all) {
           this.rests.went('row', chat);
           if (this.rests.went('missing', chat)) this.#noteRest('missing', chat, null);
@@ -501,6 +505,7 @@ export class Engine {
       } catch (error) {
         if (!(error instanceof ServerFault)) throw error;
         this.#isWell = false;
+        this.#wasAway = true;
         refusals.push(error);
       }
     });
@@ -1068,6 +1073,7 @@ export class Engine {
       }
       for (const { chat } of came.alone) failed(chat);
       const { given: answers } = came;
+      if (answers.length > 0 && this.#isAnswered()) this.#wantRound();
       const notAsked = new Set(came.left.map(({ chat }) => chat));
       const hasMore = answers.some(({ more }) => more);
       const given = answers.flatMap((answer) => answer.chats);
@@ -2086,7 +2092,9 @@ export class Engine {
     }
     const before = this.rests.whyOf(chat);
     const why = { reason, account, stood: this.#standsOf(chat) };
-    this.#noteRest('waiting', chat, this.rests.waits(chat, why, afterSeconds));
+    const isUnanswered = account !== null && this.#lists.isUnanswered(account);
+    const isForOther = !isUnanswered && !OF_SERVER.includes(reason);
+    this.#noteRest('waiting', chat, this.rests.waits(chat, why, afterSeconds, isForOther));
     if (this.rests.whyOf(chat)?.since !== before?.since) this.#kept.onStored([chat]);
     this.#roundIn(this.rests.nextAfter(this.#host.now()) ?? 0);
   }
@@ -2635,6 +2643,7 @@ export class Engine {
   async #stored(chat: Uuid, place: number, row: OutgoingRow, sealed: OutgoingText): Promise<void> {
     // It goes on: when the server wants a pause now, it is a short one again.
     this.#failures = 0;
+    if (this.#isAnswered()) this.#wantRound();
     const before = this.#kept.chats.get(chat)?.read;
     const known = this.#kept.chats.get(chat)?.status?.place ?? 0;
     const text = (await this.#kept.get('texts', row.message)) as TextRow | null;
@@ -4419,6 +4428,7 @@ export class Engine {
       if (pause !== null) this.#roundIn(pause);
     } catch (error) {
       if (error instanceof PostError) {
+        if (error.code === 'no_answer' || error.code === 'later') this.#wasAway = true;
         const isDevice = error.code === 'state_old' || error.code === 'device_gone';
         const isNo = error.code === 'refused';
         if (isNo) this.lastRefusal = { chat: null, route: error.route, reason: error.reason };
@@ -4461,6 +4471,12 @@ export class Engine {
     this.#state = state;
     this.#told = told;
     this.#onNews({ type: 'state', state });
+  }
+  /** The first answer after the server or the network was away: whatever waits is tried now. */
+  #isAnswered(): boolean {
+    if (!this.#wasAway) return false;
+    this.#wasAway = false;
+    return this.rests.back();
   }
   #retryLater(afterSeconds: number | null): void {
     const { retrySeconds } = CLIENT_PACE;
@@ -4623,6 +4639,8 @@ const asUnusable = (error: unknown): never => {
   if (!(error instanceof ProtectedError) || stepAfter(error.code) !== 'pass') throw error;
   throw new Unusable(error.code);
 };
+/** It is the server or the network that keeps a text waiting, and not the person it is for. */
+const OF_SERVER: readonly WaitReason[] = ['offline', 'later', 'paused'];
 /** What only a chat that is there can bring. */
 const IN_THE_CHAT: readonly WaitReason[] = ['not_in', 'no_protected_device', 'lists_missing'];
 /** In its group. Whoever was taken out can be brought in again, also at a place that was passed since. */
