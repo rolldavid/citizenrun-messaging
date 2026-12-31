@@ -1065,6 +1065,37 @@ describe('at the door', () => {
     expect(await other.reads(to?.chat ?? '')).toContain('other: for you');
   });
 
+  it('a chat takes nothing over from one with somebody else, whatever its row says it follows', async () => {
+    const { ann, ben, his } = await two();
+    await ben.write(his, 'from ben');
+    await ann.engine.look();
+    await ann.write(his, 'to ben');
+    const before = await ann.reads(his);
+    expect(before).toEqual(expect.arrayContaining(['other: from ben', 'me: to ben']));
+    const dora = await world.device('dora');
+    // The answer to her beginning is on its way when the row comes to say that it follows his.
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'POST /protected-chats' ? 'unanswered' : null;
+    const doras = await ann.engine.begin(dora.account);
+    await ann.write(doras, 'to dora');
+    expect(ann.chat(doras).pending).not.toBeNull();
+    await ann.engine.kept.move((move) => {
+      move.changeChat(his, { isOver: true });
+      move.changeChat(doras, { previous: his });
+      return Promise.resolve();
+    });
+    world.office.fault = () => null;
+    for (let hour = 0; hour < 3; hour += 1) {
+      await ann.engine.look();
+      await world.pass(3_600);
+    }
+    expect(ann.chat(doras).previous).toBeNull();
+    expect(ann.chat(doras).pending === null).toBe(true);
+    expect(await ann.reads(doras)).toEqual(['me: to dora']);
+    expect(await ann.reads(his)).toEqual(before);
+    expect(ann.engine.kept.chatOf(his)).toBe(his);
+  });
+
   it('an id is a chat or leads to one, and never both', async () => {
     const { ann, ben, eve, his, hers } = await two();
     const { kept } = ann.engine;
