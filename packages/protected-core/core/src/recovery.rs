@@ -58,6 +58,17 @@ pub struct RecoveryRecord {
     /// Came back with a passkey, and the server has not said yet that it took the entry.
     is_restoring: bool,
 }
+impl RecoveryRecord {
+    pub fn is_empty(&self) -> bool {
+        let Self {
+            copy,
+            unchecked,
+            left,
+            is_restoring,
+        } = self;
+        copy.is_none() && unchecked.is_empty() && left.is_empty() && !is_restoring
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Copy {
     key: CopyKey,
@@ -402,7 +413,13 @@ impl Shelf {
 }
 
 impl Core {
-    fn save_recovery(&mut self) -> Result<()> {
+    /// Nothing is stored while there is nothing to say, for an older core cannot read this record and opens
+    /// nothing beside it. One that was there goes.
+    pub(crate) fn save_recovery(&mut self) -> Result<()> {
+        if self.recovery.is_empty() {
+            self.writes.insert("recovery".to_owned(), None);
+            return Ok(());
+        }
         let record = std::mem::take(&mut self.recovery);
         let saved = self.save("recovery", &record);
         self.recovery = record;
