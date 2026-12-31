@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 import { PROTECTED_LIMITS } from '../types.ts';
-import type { PasskeySecret, ProtectedCore, SealedText, StateWrite, Uuid } from '../types.ts';
+import type { ProtectedCore, StateWrite, Uuid } from '../types.ts';
 import { kit } from '../testing/kit.ts';
-import { toBase64Url } from './bytes.ts';
+import { addPasskey, checkPasskey, hold, keyFor } from '../testing/passkeys.ts';
 
 // What a device knows of a list stays, whatever a server puts together. Both cores keep to it: the one of
 // the tests here, the real one in `test:checks`.
@@ -116,14 +116,11 @@ describe('what a device knows of a list', () => {
     const { core: ben, entry: one } = await first(BEN);
     const other = (await ben.lists.replace(now)).entry;
     await ben.lists.release(other);
-    await ben.lists.accepted((await ben.recovery.create(passkey(1), now)).entry);
+    await ben.lists.accepted((await addPasskey(ben, 1, now)).entry);
     expect((await learn(ben, BEN, [one, other])).state).toBe('fraud');
     expect((await ben.begin(now)).state).toBe('active');
     const code = await (await device(BEN)).link.show(now, [one]);
-    for (const refusal of [
-      ben.recovery.create(passkey(2), now),
-      ben.link.read(code.text, code.offer, now),
-    ]) {
+    for (const refusal of [addPasskey(ben, 2, now), ben.link.read(code.text, code.offer, now)]) {
       await expect(refusal).rejects.toMatchObject(refused('own_list_fraud'));
     }
   });
@@ -185,11 +182,6 @@ async function two() {
   const given = { entries: [entry, added], answer, join };
   return { old, fresh, code, given, entries: [entry, added] };
 }
-const passkey = (byte: number): PasskeySecret => ({
-  type: 'prf',
-  credential: 'YQ',
-  output: new Uint8Array(32).fill(byte),
-});
 
 describe('two devices of one person', () => {
   it('have twenty minutes from the code to the answer', async () => {
@@ -214,7 +206,7 @@ describe('two devices of one person', () => {
     const { core: server, entry } = await begun();
     const used = server.link.read(code.text, code.offer, now);
     await expect(used).rejects.toMatchObject(refused('link_mismatch'));
-    const added = (await server.recovery.create(passkey(2), now)).entry;
+    const added = (await addPasskey(server, 2, now)).entry;
     await server.lists.accepted(added);
     await fresh.link.finish(given, now);
     const message = '00000000-0000-4000-8000-000000000013';
@@ -233,58 +225,13 @@ describe('two devices of one person', () => {
       for (const signing of [
         fresh.lists.replace(now),
         fresh.lists.remove((await server.lists.own(now))?.devices[0]?.device ?? OWN, now),
-        fresh.recovery.create(passkey(1), now),
+        addPasskey(fresh, 1, now),
       ]) {
         await expect(signing).rejects.toMatchObject(refused('device_not_active'));
       }
       await learn(fresh, ADA, entries);
       expect((await fresh.begin(now)).state).toBe(state);
     }
-  });
-
-  it('write the archive for the recovery key that stands on the list, and for no other', async () => {
-    const { old, fresh, given, entries } = await two();
-    await fresh.link.finish(given, now);
-    let place = 2;
-    const seal = async (content: Parameters<ProtectedCore['chats']['seal']>[0]['content']) => {
-      place += 1;
-      const message = `00000000-0000-4000-8000-0000000000${String(10 + place)}`;
-      const text = { chat: OWN, message, time: now, replyTo: null, content, files: [] };
-      return { sealed: await old.chats.seal(text), place, message };
-    };
-    const open = ({ sealed, ...at }: { sealed: SealedText; place: number; message: Uuid }) =>
-      fresh.chats.open({ chat: OWN, period: 1, kind: 'text', bytes: sealed.envelope, ...at }, now);
-    await open(await seal({ t: 'own_summary', contacts: 0, chats: 0 }));
-    const word = ({ device: of, key, credential }: Awaited<ReturnType<typeof create>>) =>
-      seal({ t: 'own_archive', device: of, key: toBase64Url(key), credential });
-    const create = async (byte: number) => {
-      const setup = await old.recovery.create(passkey(byte), now);
-      await old.lists.accepted(setup.entry);
-      entries.push(setup.entry);
-      return setup;
-    };
-    const one = await create(1);
-    const said = await word(one);
-    const away = (await old.recovery.remove(now)).entry;
-    await old.lists.accepted(away);
-    entries.push(away);
-    const second = await create(2);
-    const saidAgain = await word(second);
-
-    // The tablet was off all the time: first it learns the list, then it reads the two words.
-    await learn(fresh, ADA, entries);
-    await open(said);
-    expect(await fresh.recovery.state(now)).toBe('unavailable_here');
-    await expect(fresh.recovery.add([], 1, now)).rejects.toMatchObject(refused('archive_damaged'));
-    await open(saidAgain);
-    expect(await fresh.recovery.state(now)).toBe('ready');
-    const line = { a: 'removed', chat: OWN, message: OWN } as const;
-    const { bytes } = await fresh.recovery.add([line], 1, now);
-    const back = await device(ADA);
-    const cut = { entries: entries.slice(0, -1), sealed: second.sealed, newest: bytes };
-    await expect(back.recovery.restore(passkey(2), cut, now)).rejects.toThrow();
-    await back.recovery.restore(passkey(2), { entries, sealed: second.sealed, newest: bytes }, now);
-    expect((await back.recovery.read(bytes)).lines).toEqual([line]);
   });
 });
 
@@ -322,7 +269,7 @@ describe('a recovery key whose entry was sent when the application was closed', 
     kept(await core.begin(now));
     const { entry } = kept(await core.lists.first(now));
     kept(await core.lists.accepted(entry));
-    const half = kept(await core.recovery.create(passkey(1), now));
+    const half = kept(await addPasskey(core, 1, now));
 
     // The server has taken it, and its answer came too late for this process.
     const again = await start();
@@ -336,80 +283,87 @@ describe('a recovery key whose entry was sent when the application was closed', 
       }),
     );
     expect(contact.list?.hasRecoveryKey).toBe(true);
-    expect(await again.recovery.state(now)).toBe('unfinished');
-    await expect(again.recovery.create(passkey(1), now)).rejects.toMatchObject(
-      refused('list_invalid'),
-    );
-    const away = kept(await again.recovery.remove(now));
+    expect(await again.recovery.state(now)).toMatchObject({ state: 'unfinished' });
+    const away = kept(await again.recovery.remove(half.passkey.device, now));
     kept(await again.lists.accepted(away.entry));
-    const whole = kept(await again.recovery.create(passkey(1), now));
-    expect(whole.device).not.toBe(half.device);
+    const whole = kept(await addPasskey(again, 1, now));
+    expect(whole.passkey.device).not.toBe(half.passkey.device);
     kept(await again.lists.accepted(whole.entry));
-    expect(kept(await again.recovery.check(passkey(1), whole.sealed)).opens).toBe(true);
-    expect(await (await start()).recovery.state(now)).toBe('ready');
+    expect(kept(await checkPasskey(again, 1, whole, now)).opens).toBe(true);
+    expect(await (await start()).recovery.state(now)).toMatchObject({ state: 'ready' });
   });
 
   it('is never confused with a whole one of another own device', async () => {
     const { old, fresh, entries } = await both();
-    const half = (await old.recovery.create(passkey(1), now)).entry;
+    const { entry: half, passkey: one } = await addPasskey(old, 1, now);
     await old.lists.accepted(half);
-    expect(await old.recovery.state(now)).toBe('unfinished');
+    expect(await old.recovery.state(now)).toMatchObject({ state: 'unfinished' });
     // The tablet does not know whether it was finished, and takes it away for its own person.
     await learn(fresh, ADA, [...entries, half]);
-    expect(await fresh.recovery.state(now)).toBe('unavailable_here');
-    const away = (await fresh.recovery.remove(now)).entry;
+    expect(await fresh.recovery.state(now)).toMatchObject({ state: 'unavailable_here' });
+    const away = (await fresh.recovery.remove(one.device, now)).entry;
     await fresh.lists.accepted(away);
-    const whole = await fresh.recovery.create(passkey(2), now);
+    const whole = await addPasskey(fresh, 2, now);
     await fresh.lists.accepted(whole.entry);
-    expect((await fresh.recovery.check(passkey(2), whole.sealed)).opens).toBe(true);
-    expect(await fresh.recovery.state(now)).toBe('ready');
+    expect((await checkPasskey(fresh, 2, whole, now)).opens).toBe(true);
+    expect(await fresh.recovery.state(now)).toMatchObject({ state: 'ready' });
     await learn(old, ADA, [...entries, half, away, whole.entry]);
-    expect(await old.recovery.state(now)).toBe('unavailable_here');
+    expect(await old.recovery.state(now)).toMatchObject({ state: 'unavailable_here' });
   });
 });
 
 describe('the recovery key of a device', () => {
   it('is not forgotten while the server shows a foreign list', async () => {
     const { old, entries } = await both();
-    const setup = await old.recovery.create(passkey(1), now);
+    const setup = await addPasskey(old, 1, now);
     const { entry: foreign } = await first(ADA);
     const awayAndBack = async (list: Uint8Array[]) => {
       await learn(old, ADA, [foreign]);
       expect((await old.begin(now)).state).toBe('replaced');
       for (const asked of [
-        old.recovery.add([], 1, now),
-        old.recovery.check(passkey(1), setup.sealed),
+        old.recovery.piece({ number: 1, revision: 1, lines: [] }, now),
+        checkPasskey(old, 1, setup, now),
       ]) {
         await expect(asked).rejects.toMatchObject(refused('device_not_active'));
       }
-      expect(await old.recovery.state(now)).toBe('only_this_device');
+      expect(await old.recovery.state(now)).toMatchObject({ passkeys: [] });
       await learn(old, ADA, list);
     };
     await awayAndBack(entries);
     await old.lists.accepted(setup.entry);
     const list = [...entries, setup.entry];
     await awayAndBack(list);
-    expect(await old.recovery.state(now)).toBe('unfinished');
-    expect((await old.recovery.check(passkey(1), setup.sealed)).opens).toBe(true);
+    expect(await old.recovery.state(now)).toMatchObject({ state: 'unfinished' });
+    expect((await checkPasskey(old, 1, setup, now)).opens).toBe(true);
     await awayAndBack(list);
-    expect(await old.recovery.state(now)).toBe('ready');
-    expect((await old.recovery.add([], 1, now)).number).toBe(1);
+    expect(await old.recovery.state(now)).toMatchObject({ state: 'ready' });
+    expect(await old.recovery.piece({ number: 1, revision: 1, lines: [] }, now)).toMatchObject({
+      number: 1,
+      revision: 1,
+      key: 1,
+    });
   });
 
   it('is whole once it has brought another device back', async () => {
     const { old, entries } = await both();
-    const { entry, sealed } = await old.recovery.create(passkey(1), now);
+    const setup = await addPasskey(old, 1, now);
+    const { entry, passkey: given } = setup;
     await old.lists.accepted(entry);
     const list = [...entries, entry];
     const back = await device(ADA);
+    const copy = keyFor(setup.copy, given.device);
     const own = (
-      await back.recovery.restore(passkey(1), { entries: list, sealed, newest: null }, now)
+      await back.recovery.restore(
+        await hold(back, 1, now),
+        { entries: list, passkey: given.sealed, copy, front: null },
+        now,
+      )
     ).entry;
     // The server keeps the sealed key from the device that made it.
     await learn(old, ADA, list);
-    expect(await old.recovery.state(now)).toBe('unfinished');
+    expect(await old.recovery.state(now)).toMatchObject({ state: 'unfinished' });
     await learn(old, ADA, [...list, own]);
-    expect(await old.recovery.state(now)).toBe('ready');
+    expect(await old.recovery.state(now)).toMatchObject({ state: 'ready' });
   });
 });
 
@@ -438,10 +392,10 @@ describe('an entry a device has signed', () => {
 
   it('is the only one for its number, also after the application was closed', async () => {
     const { core, start, keep } = await kept();
-    const one = keep(await core.recovery.create(passkey(1), now));
+    const one = keep(await addPasskey(core, 1, now));
     const again = await start();
     for (const next of [
-      () => again.recovery.create(passkey(1), now + 9),
+      () => addPasskey(again, 1, now + 9),
       () => again.lists.replace(now + 9),
       () => again.lists.remove(again.device.device, now + 9),
     ]) {
@@ -449,18 +403,18 @@ describe('an entry a device has signed', () => {
     }
     // What was stored goes out again, and counts.
     keep(await again.lists.accepted(one.entry));
-    expect(keep(await again.recovery.check(passkey(1), one.sealed)).opens).toBe(true);
-    expect((await again.recovery.remove(now)).view.number).toBe(3);
+    expect(keep(await checkPasskey(again, 1, one, now)).opens).toBe(true);
+    expect((await again.recovery.remove(one.passkey.device, now)).view.number).toBe(3);
   });
 
   it('is given up by name when the server has refused it and the person asks again', async () => {
     const { core, entry, start, keep } = await kept();
-    const one = keep(await core.recovery.create(passkey(1), now));
+    const one = keep(await addPasskey(core, 1, now));
     await expect(core.lists.release(entry)).rejects.toMatchObject(refused('list_invalid'));
     keep(await core.lists.release(one.entry));
     const again = await start();
     keep(await again.lists.release(one.entry));
-    const two = keep(await again.recovery.create(passkey(1), now + 9));
+    const two = keep(await addPasskey(again, 1, now + 9));
     expect(two.entry).not.toEqual(one.entry);
     keep(await again.lists.accepted(two.entry));
     expect(await again.lists.contact(ADA, now)).toMatchObject({ isOwnSecond: false });
@@ -474,11 +428,11 @@ describe('an entry a device has signed', () => {
 
   it('is over when another device was faster', async () => {
     const { old, fresh, entries } = await both();
-    const mine = await old.recovery.create(passkey(1), now);
+    const mine = await addPasskey(old, 1, now);
     const theirs = (await fresh.lists.replace(now)).entry;
     await learn(old, ADA, [...entries, theirs]);
     await expect(old.lists.accepted(mine.entry)).rejects.toThrow();
-    const next = (await old.recovery.create(passkey(1), now)).entry;
+    const next = (await addPasskey(old, 1, now)).entry;
     expect((await old.lists.accepted(next)).list.number).toBe(4);
   });
 });

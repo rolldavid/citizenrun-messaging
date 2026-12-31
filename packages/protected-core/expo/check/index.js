@@ -39,7 +39,7 @@ async function askPasskey(core, handle) {
   const ask = (options) =>
     core.call(
       handle,
-      'recovery.create',
+      'recovery.hold',
       JSON.stringify({ secret: { type: 'ask', options: JSON.stringify(options) }, now: NOW }),
     );
   step('a wrong question');

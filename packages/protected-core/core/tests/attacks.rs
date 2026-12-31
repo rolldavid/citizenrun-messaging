@@ -6,13 +6,13 @@ use openmls_basic_credential::SignatureKeyPair;
 use pair::*;
 use protected_core::binding::{Kind, Role};
 use protected_core::chats::*;
-use protected_core::core::{ContactState, ContactView, Core, LearnInput};
+use protected_core::core::{ContactState, ContactView, Core, LearnInput, RecallNote};
 use protected_core::crypto::Crypto;
 use protected_core::error::Error;
 use protected_core::json::{Hex, Raw, Uid};
 use protected_core::limits::TURN_MAX;
 use protected_core::lists::{Action, Class, Entry};
-use protected_core::recovery::PasskeySecret;
+use protected_core::recovery::{EntryWithCopy, PasskeySecret};
 use protected_core::state::DeviceState;
 use protected_core::wire::{id_of, Id};
 use serde_json::{json, Value};
@@ -221,15 +221,27 @@ fn a_period_follows_the_one_before_and_the_last_one_ends_nothing_by_an_overflow(
     assert!(begin_again(&mut last, &mut ben, largest, 4).is_err());
 }
 
+/// And takes it off again.
+fn without_passkey(ben: &mut Phone) -> Result<EntryWithCopy, Error> {
+    let passkeys = ben.core.recovery_state(now()).unwrap().passkeys;
+    ben.core.recovery_remove(&passkeys[0].device.0, now())
+}
+
 /// Ben's phone gets another entry on his list: a recovery key.
 fn longer_list(ben: &mut Phone, output: u8) {
     let passkey = PasskeySecret::Prf {
         credential: "Y3JlZGVudGlhbA".into(),
         output: Raw(vec![output; 32]),
     };
-    let made = ben.core.recovery_create(&passkey, now()).unwrap();
-    ben.core.list_accepted(&made.entry, now()).unwrap();
-    ben.entries.push(made.entry);
+    let made = {
+        let held = ben.core.recovery_hold(&passkey, now()).unwrap().0;
+        ben.core.recovery_create(&held, now())
+    }
+    .unwrap();
+    ben.core
+        .list_accepted(&made.made.signed.entry, now())
+        .unwrap();
+    ben.entries.push(made.made.signed.entry);
     ben.keep();
 }
 
@@ -859,9 +871,16 @@ fn two_true_entries_under_one_number_end_the_trust_in_a_list() {
                 credential: "Y3JlZGVudGlhbA".into(),
                 output: Raw(vec![output; 32]),
             };
-            let made = phone.core.recovery_create(&passkey, now()).unwrap();
-            phone.core.list_accepted(&made.entry, now()).unwrap();
-            phone.entries.push(made.entry);
+            let made = {
+                let held = phone.core.recovery_hold(&passkey, now()).unwrap().0;
+                phone.core.recovery_create(&held, now())
+            }
+            .unwrap();
+            phone
+                .core
+                .list_accepted(&made.made.signed.entry, now())
+                .unwrap();
+            phone.entries.push(made.made.signed.entry);
         }
         ann.learn(&ben);
         let trusted = ann.core.contact(&BEN.0, now());
@@ -905,6 +924,99 @@ fn told(ann: &mut Phone, entries: &[&Vec<u8>], at: u64) -> Result<ContactView, E
     learned.map(|learned| learned.contact)
 }
 
+/// A new device knows nobody. What the copy says of a person counts there before the server shows them.
+#[test]
+fn a_restored_device_holds_what_it_is_shown_against_what_the_copy_says() {
+    let (mut ann, mut ben, _) = accepted();
+    longer_list(&mut ben, 1);
+    ann.learn(&ben);
+    let code = ann.core.number(&BEN.0, now()).unwrap().code;
+    assert!(ann.core.compare(&BEN.0, &code, now()).unwrap().0);
+    let known = ann.core.contact(&BEN.0, now());
+    let list = known.list.clone().unwrap();
+    let note = |number: u32, hash| RecallNote {
+        account: BEN,
+        identity: list.identity,
+        list_number: number,
+        list_hash: hash,
+        first_seen: 1_000,
+        compared_at: Some(2_000),
+    };
+    let whole = || note(2, list.hash);
+    let fresh = |notes: Vec<RecallNote>, is_former| {
+        let mut new = Phone::new(ANN);
+        new.core.recall(notes, is_former).unwrap();
+        new.keep();
+        new.again()
+    };
+    let all: Vec<_> = ben.entries.iter().collect();
+
+    let mut new = fresh(vec![whole()], false);
+    assert_eq!(new.core.contact(&BEN.0, now()).state, ContactState::None);
+    let false_one = Phone::new(BEN).entries[0].clone();
+    let mut fooled = new.again();
+    // The list it had, and longer ones of it. A shorter one says nothing.
+    assert_eq!(told(&mut new, &all[..1], now()), Err(Error::ListOlder));
+    let seen = told(&mut new, &all, now()).unwrap();
+    assert_eq!(
+        (seen.first_seen, seen.identity_changed_at),
+        (Some(1_000), None)
+    );
+    let compared = seen.compared.clone().unwrap();
+    assert!(compared.still_true && compared.at == 2_000);
+    assert_eq!(new.again().core.contact(&BEN.0, now()), seen);
+    assert!(new.store.keys().all(|key| !key.starts_with("recalled/")));
+    // Somebody it has met stays as it knows them.
+    let other = RecallNote {
+        first_seen: 1,
+        ..whole()
+    };
+    new.core.recall(vec![other], false).unwrap();
+    assert_eq!(new.core.contact(&BEN.0, now()), seen);
+
+    // Somebody else in Ben's place is a change with its line, and not a first meeting.
+    let seen = told(&mut fooled, &[&false_one], now()).unwrap();
+    assert_eq!(seen.identity_changed_at, Some(now()));
+    assert!(!seen.compared.unwrap().still_true);
+    let back = told(&mut fooled, &all, now()).unwrap();
+    assert_eq!(back.list.unwrap(), list);
+    assert_eq!(back.identity_changed_at, Some(now()));
+
+    // Another list under the same number.
+    let mut new = fresh(vec![note(2, Hex([7; 48]))], false);
+    assert_eq!(told(&mut new, &all, now()), Err(Error::ListFraud));
+    // Of two words about one identity the longer list counts, in either order.
+    for notes in [
+        [whole(), note(1, Hex([7; 48]))],
+        [note(1, Hex([7; 48])), whole()],
+    ] {
+        let mut new = fresh(notes.into(), false);
+        assert!(told(&mut new, &all, now()).is_ok());
+    }
+    // What was compared with an identity of before is over with it.
+    let mut new = fresh(vec![whole()], true);
+    let seen = told(&mut new, &all, now()).unwrap();
+    assert_eq!(seen.first_seen, Some(1_000));
+    assert!(!seen.compared.unwrap().still_true);
+    // Of no use, and refused as a whole.
+    let zero = vec![whole(), note(0, list.hash)];
+    let mut new = Phone::new(ANN);
+    assert_eq!(new.core.recall(zero, false), Err(Error::Malformed));
+    let seen = told(&mut new, &all, now()).unwrap();
+    assert!(seen.first_seen.unwrap() > 1_000);
+    // A word that cannot be read is as good as a change.
+    let mut new = fresh(vec![whole()], false);
+    let key = new.store.keys().find(|key| key.starts_with("recalled/"));
+    let key = key.unwrap().clone();
+    new.store.get_mut(&key).unwrap()[40] ^= 1;
+    let mut new = new.again();
+    new.core.begin(now()).unwrap();
+    new.keep();
+    assert!(!new.store.contains_key(&key));
+    let seen = told(&mut new.again(), &all, now()).unwrap();
+    assert!(seen.identity_changed_at.is_some());
+}
+
 /// Ben takes his stolen laptop off. The thief and the server want it back on the list Ann goes by.
 #[test]
 fn nothing_that_comes_in_makes_a_device_forget_what_it_knows_of_a_list() {
@@ -913,7 +1025,7 @@ fn nothing_that_comes_in_makes_a_device_forget_what_it_knows_of_a_list() {
     longer_list(&mut ben, 1);
     longer_list(&mut thief, 2);
     let shorter = ben.entries.clone();
-    let gone = ben.core.recovery_remove(now()).unwrap().entry;
+    let gone = without_passkey(&mut ben).unwrap().signed.entry;
     ben.core.list_accepted(&gone, now()).unwrap();
     ben.entries.push(gone);
     ann.learn(&ben);
@@ -975,7 +1087,7 @@ fn a_former_identity_comes_back_as_a_change_and_with_all_that_was_known() {
     let mut thief = ben.again();
     longer_list(&mut ben, 1);
     longer_list(&mut thief, 2);
-    let gone = ben.core.recovery_remove(now()).unwrap().entry;
+    let gone = without_passkey(&mut ben).unwrap().signed.entry;
     ben.core.list_accepted(&gone, now()).unwrap();
     ben.entries.push(gone);
     ann.learn(&ben);
@@ -1052,6 +1164,8 @@ fn an_answer_brings_one_new_identity_and_nobody_is_shut_out_by_many() {
             contract: 1,
             gone: None,
             expects: None,
+            copy: None,
+            signer_copy: None,
         };
         entry.sign(&crypto, &keys, None).unwrap()
     };
@@ -1108,7 +1222,7 @@ fn a_device_comes_back_to_its_own_list() {
     }
     // Taken off its own list in the meantime, it is removed and not replaced.
     let mut lost = ben.again();
-    let gone = ben.again().core.list_replace(now()).unwrap().entry;
+    let gone = ben.again().core.list_replace(now()).unwrap().signed.entry;
     let mut longer = all.clone();
     longer.push(&gone);
     told(&mut lost, &[&Phone::new(BEN).entries[0].clone()], now()).unwrap();
@@ -1146,6 +1260,8 @@ fn false_first(account: Uid, device: Id) -> (Raw, SignatureKeyPair) {
         contract: 1,
         gone: None,
         expects: None,
+        copy: None,
+        signer_copy: None,
     };
     (Raw(entry.sign(&crypto, &keys, None).unwrap()), keys)
 }
@@ -1177,8 +1293,12 @@ fn a_false_list_with_the_own_id_in_it_is_a_foreign_one_as_well() {
         let signed = [
             ben.core.list_remove(device, now()).err(),
             ben.core.list_replace(now()).err(),
-            ben.core.recovery_create(&secret, now()).err(),
-            ben.core.recovery_remove(now()).err(),
+            {
+                let held = ben.core.recovery_hold(&secret, now()).unwrap().0;
+                ben.core.recovery_create(&held, now())
+            }
+            .err(),
+            ben.core.recovery_remove(&device, now()).err(),
         ];
         assert_eq!(signed, [Some(Error::DeviceNotActive); 4]);
         assert_eq!(told(&mut ben, &all[..1], now()), Err(Error::ListOlder));
@@ -1191,7 +1311,7 @@ fn a_false_list_with_the_own_id_in_it_is_a_foreign_one_as_well() {
     assert_eq!(bodies(&ann.read(&queue)), ["still here"]);
 
     // Taken off its own list in the meantime, with its id in the false one: it is removed.
-    let gone = ben.again().core.list_replace(now()).unwrap().entry;
+    let gone = ben.again().core.list_replace(now()).unwrap().signed.entry;
     let longer: Vec<_> = all.iter().copied().chain([&gone]).collect();
     told(&mut ben, &[&false_first(BEN, id).0 .0], now()).unwrap();
     assert_eq!(ben.core.state(), DeviceState::Replaced);
@@ -1282,7 +1402,11 @@ fn a_device_does_not_forget_its_own_list_either() {
         credential: "Y3JlZGVudGlhbA".into(),
         output: Raw(vec![7; 32]),
     };
-    let made = ben.core.recovery_create(&passkey, now()).map(|_| ());
+    let made = {
+        let held = ben.core.recovery_hold(&passkey, now()).unwrap().0;
+        ben.core.recovery_create(&held, now())
+    }
+    .map(|_| ());
     assert_eq!(made, Err(Error::OwnListFraud));
     let mut other = Core::open(BEN.0, Class::Web, key(), Vec::new(), None).unwrap();
     other.begin(now()).unwrap();
@@ -1310,7 +1434,14 @@ fn an_entry_from_days_ahead_waits_and_accuses_nobody() {
         credential: "Y3JlZGVudGlhbA".into(),
         output: Raw(vec![1; 32]),
     };
-    let made = ben.core.recovery_create(&passkey, late).unwrap().entry;
+    let made = {
+        let held = ben.core.recovery_hold(&passkey, late).unwrap().0;
+        ben.core.recovery_create(&held, late)
+    }
+    .unwrap()
+    .made
+    .signed
+    .entry;
     ben.core.list_accepted(&made, late).unwrap();
     let one = ben.entries[0].clone();
     let all = [&one, &made];
@@ -1338,7 +1469,7 @@ fn an_entry_from_days_ahead_waits_and_accuses_nobody() {
     );
     assert_eq!(cat.core.contact(&BEN.0, now()).state, ContactState::None);
     // The own list goes on when the own clock is behind again.
-    ben.core.recovery_remove(now()).unwrap();
+    without_passkey(&mut ben).unwrap();
 }
 
 fn a_change() -> ChangeInput {

@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::Crypto;
 use crate::error::{Error, Result};
 use crate::limits::{
-    max, CONTRACT_VERSION, DAY, DEVICES_PER_ACCOUNT, LIST_AHEAD, LIST_ENTRIES, LIST_RESERVE,
+    max, CONTRACT_VERSION, COPY_PUBLIC, DAY, DEVICES_PER_ACCOUNT, LIST_AHEAD, LIST_ENTRIES,
+    LIST_RESERVE, RECOVERY_KEYS,
 };
 use crate::wire::{is_proper, Format, Hash, Id, Reader, Writer};
 use openmls_basic_credential::SignatureKeyPair;
@@ -34,7 +35,7 @@ macro_rules! coded {
 pub(crate) use coded;
 
 coded!(Class { Ios = 1, Android = 2, Web = 3, Recovery = 4, });
-coded!(Action { First = 1, Add = 2, Remove = 3, Replace = 4, RecoveryAdd = 5, RecoveryRemove = 6, RecoveryReplace = 7, });
+coded!(Action { First = 1, Add = 2, Remove = 3, Replace = 4, RecoveryAdd = 5, RecoveryRemove = 6, RecoveryReplace = 7, Swap = 8, });
 
 impl Action {
     pub fn brings(self) -> bool {
@@ -43,6 +44,14 @@ impl Action {
     /// Whether the device that comes in signs beside the one that lets it in.
     fn has_comer(self) -> bool {
         self.brings() && self != Action::First
+    }
+    /// Whether somebody goes with it.
+    pub fn takes_off(self) -> bool {
+        !matches!(self, Action::First | Action::Add | Action::RecoveryAdd)
+    }
+    /// Whether it names the one whose place is taken.
+    fn names_gone(self) -> bool {
+        matches!(self, Action::RecoveryReplace | Action::Swap)
     }
 }
 
@@ -61,11 +70,16 @@ pub struct Entry {
     pub time: u64,
     pub request: Option<Id>,
     pub contract: u16,
-    /// The device whose place is taken. Only `RecoveryReplace` has it.
+    /// The device whose place is taken. Only `RecoveryReplace` and `Swap` have it.
     pub gone: Option<Id>,
     /// Which list the device that comes in expects, by its own signature: this very one, or `NO_LIST`. None
     /// in an entry of version 1, where it did not say, and in one with which nobody comes in.
     pub expects: Option<Hash>,
+    /// The public key that the key of the copy is sealed for, of whoever comes in. Every entry of version 2
+    /// has it.
+    pub copy: Option<Vec<u8>>,
+    /// The same of the device that signs, when it stays and the list does not have it yet.
+    pub signer_copy: Option<Vec<u8>>,
 }
 
 impl Entry {
@@ -93,7 +107,11 @@ impl Entry {
             None => content,
         };
         match self.expects {
-            Some(expects) => content.raw(&expects).done(),
+            Some(expects) => content
+                .raw(&expects)
+                .vec(self.copy.as_deref().unwrap_or_default())
+                .opt_vec(self.signer_copy.as_deref())
+                .done(),
             None => content.done(),
         }
     }
@@ -116,8 +134,10 @@ impl Entry {
             contract: r.u16()?,
             gone: None,
             expects: None,
+            copy: None,
+            signer_copy: None,
         };
-        if entry.action == Action::RecoveryReplace {
+        if entry.action.names_gone() {
             entry.gone = Some(r.array()?);
         }
         if version == WITH_COMER {
@@ -125,6 +145,8 @@ impl Entry {
                 return Err(Error::Malformed);
             }
             entry.expects = Some(r.array()?);
+            entry.copy = Some(copy_key(r.vec()?)?);
+            entry.signer_copy = r.opt(|r| copy_key(r.vec()?))?;
         }
         r.end()?;
         // Whoever signs may write anything, and these go on to other people's servers and screens.
@@ -157,7 +179,7 @@ impl Entry {
                         self.class,
                         self.request,
                         &self.key,
-                        self.expects,
+                        self.expects.zip(self.copy.as_deref()),
                     ),
                 )
             })
@@ -182,26 +204,33 @@ impl Entry {
     }
 }
 
-/// What a device signs to come onto a list: who it is, the request it answers and which list it expects,
-/// so that its words count on no other. The place in the list is not known to it yet. Without `expects` they
-/// are those of an entry of version 1, which no device signs any more.
+fn copy_key(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() != COPY_PUBLIC {
+        return Err(Error::Malformed);
+    }
+    Ok(bytes.to_vec())
+}
+
+/// What a device signs to come onto a list: who it is, the request it answers, which list it expects, so that
+/// its words count on no other, and its key for the copy. The place in the list is not known to it yet.
+/// Without `says` they are those of an entry of version 1, which no device signs any more.
 pub fn comer_content(
     account: Id,
     device: Id,
     class: Class,
     request: Option<Id>,
     key: &[u8],
-    expects: Option<Hash>,
+    says: Option<(Hash, &[u8])>,
 ) -> Vec<u8> {
-    let version = if expects.is_some() { WITH_COMER } else { 1 };
+    let version = if says.is_some() { WITH_COMER } else { 1 };
     let words = Writer::of_version(Format::ListEntry, version)
         .raw(&account)
         .raw(&device)
         .u8(class as u8)
         .opt(request.as_ref().map(|r| r.as_slice()))
         .vec(key);
-    match expects {
-        Some(expects) => words.raw(&expects).done(),
+    match says {
+        Some((expects, copy)) => words.raw(&expects).vec(copy).done(),
         None => words.done(),
     }
 }
@@ -212,8 +241,10 @@ pub struct Comer<'a> {
     pub signature: &'a [u8],
     pub request: Option<Id>,
     pub expects: Hash,
+    pub copy: &'a [u8],
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn sign_comer(
     crypto: &Crypto,
     keys: &SignatureKeyPair,
@@ -222,9 +253,10 @@ pub fn sign_comer(
     class: Class,
     request: Option<Id>,
     expects: Hash,
+    copy: &[u8],
 ) -> Result<Vec<u8>> {
-    let expects = Some(expects);
-    let words = comer_content(account, device, class, request, keys.public(), expects);
+    let says = Some((expects, copy));
+    let words = comer_content(account, device, class, request, keys.public(), says);
     crypto.sign(keys, COMER, &words)
 }
 
@@ -258,6 +290,8 @@ pub struct Listed {
     pub since: u64,
     pub by: Id,
     pub contract: u16,
+    /// Whether an entry of the list names its key for the copy.
+    pub has_copy: bool,
 }
 
 /// What the next entry of a list is checked against, and all of it: who is on the list, where it stands,
@@ -276,7 +310,7 @@ pub struct Head {
 }
 
 /// Goes up with every change of what `Head` holds or of the rules for an entry.
-const HEAD_VERSION: u16 = 2;
+const HEAD_VERSION: u16 = 3;
 
 impl Head {
     pub fn number(&self) -> u32 {
@@ -288,9 +322,13 @@ impl Head {
     pub fn device(&self, id: &Id) -> Option<&Listed> {
         self.devices.iter().find(|d| &d.device == id)
     }
-    /// Without the recovery key, which is in no chat.
+    /// Without the recovery keys, which are in no chat.
     pub fn chatting(&self) -> impl Iterator<Item = &Listed> {
         self.devices.iter().filter(|d| d.class != Class::Recovery)
+    }
+
+    pub fn recovery(&self) -> impl Iterator<Item = &Listed> {
+        self.devices.iter().filter(|d| d.class == Class::Recovery)
     }
 
     pub fn is_full(&self) -> bool {
@@ -354,7 +392,7 @@ impl Head {
         if !shape {
             return Err(Error::ListInvalid);
         }
-        // The recovery key brings a device back and takes itself out. In a full list the one that comes
+        // A recovery key brings a device back and takes itself out. In a full list the one that comes
         // back takes the place of another. It does nothing else.
         let recovery = by.class == Class::Recovery;
         // The last places are for taking somebody out and for coming back.
@@ -362,37 +400,13 @@ impl Head {
         {
             return Err(Error::ListFull);
         }
-        let known = self.device(&entry.device);
         let key = crypto.hash(&entry.key)?;
-        let used = self.came.iter().any(|(id, _)| *id == entry.device);
-        let allowed = match entry.action {
-            Action::First => false,
-            Action::Add => !used && entry.class != Class::Recovery,
-            Action::Replace => !used && !recovery && entry.class == by.class,
-            Action::Remove => {
-                !recovery && known.is_some_and(|d| d.class != Class::Recovery && d.key == entry.key)
-            }
-            Action::RecoveryAdd => {
-                !used
-                    && !recovery
-                    && entry.class == Class::Recovery
-                    && !self.devices.iter().any(|d| d.class == Class::Recovery)
-            }
-            Action::RecoveryReplace => {
-                let goes = entry.gone.and_then(|gone| self.device(&gone));
-                recovery
-                    && !used
-                    && entry.class != Class::Recovery
-                    && goes.is_some_and(|d| d.class != Class::Recovery)
-                    && self.is_full()
-            }
-            Action::RecoveryRemove => {
-                known.is_some_and(|d| d.class == Class::Recovery && d.key == entry.key)
-            }
-        };
         let is_known_key = self.came.iter().any(|(_, other)| *other == key);
-        if !allowed || (entry.action.brings() && is_known_key) {
+        if !self.may(by, &entry) || (entry.action.brings() && is_known_key) {
             return Err(Error::ListInvalid);
+        }
+        if entry.action == Action::RecoveryAdd && self.recovery().count() >= RECOVERY_KEYS {
+            return Err(Error::TooManyDevices);
         }
         crypto.verify(&by.key, SIGNER, signed.content, signed.signer)?;
         if entry.action.brings() {
@@ -402,7 +416,7 @@ impl Head {
                 entry.class,
                 entry.request,
                 &entry.key,
-                entry.expects,
+                entry.expects.zip(entry.copy.as_deref()),
             );
             crypto.verify(&entry.key, COMER, &comer, signed.comer)?;
         } else if !signed.comer.is_empty() {
@@ -424,6 +438,50 @@ impl Head {
         Ok(entry)
     }
 
+    /// What a device or a recovery key of the list may do to it.
+    fn may(&self, by: &Listed, entry: &Entry) -> bool {
+        let recovery = by.class == Class::Recovery;
+        let known = self.device(&entry.device);
+        let is_new = !self.came.iter().any(|(id, _)| *id == entry.device);
+        let is_device = entry.class != Class::Recovery;
+        // One device for another, and only where there is no room.
+        let is_in_its_place = || {
+            let goes = entry.gone.and_then(|gone| self.device(&gone));
+            is_new
+                && is_device
+                && self.is_full()
+                && goes.is_some_and(|d| d.class != Class::Recovery)
+        };
+        // There is one way to write each entry: a key the list has is not named again.
+        let names_own = entry.expects.is_some() && self.wants_copy_of(by, entry.action);
+        if entry.signer_copy.is_some() != names_own {
+            return false;
+        }
+        match entry.action {
+            Action::First => false,
+            Action::Add => is_new && is_device,
+            Action::Replace => is_new && !recovery && entry.class == by.class,
+            Action::Swap => !recovery && entry.gone != Some(by.device) && is_in_its_place(),
+            Action::RecoveryReplace => recovery && is_in_its_place(),
+            Action::Remove => {
+                !recovery && known.is_some_and(|d| d.class != Class::Recovery && d.key == entry.key)
+            }
+            Action::RecoveryAdd => is_new && !recovery && !is_device,
+            Action::RecoveryRemove => {
+                (!recovery || entry.device == by.device)
+                    && known.is_some_and(|d| d.class == Class::Recovery && d.key == entry.key)
+            }
+        }
+    }
+
+    /// Whether an entry of this device has to name its own key for the copy as well.
+    pub fn wants_copy_of(&self, by: &Listed, action: Action) -> bool {
+        action.has_comer()
+            && action != Action::Replace
+            && by.class != Class::Recovery
+            && !by.has_copy
+    }
+
     /// For whoever keeps it beside the newest entry. All of it is public. The hash at the end finds
     /// damage and nothing else: whoever can write the bytes can write it too.
     pub fn bytes(&self, crypto: &Crypto) -> Result<Vec<u8>> {
@@ -434,6 +492,7 @@ impl Head {
                 .u64(d.since)
                 .raw(&d.by)
                 .u16(d.contract)
+                .u8(d.has_copy.into())
         });
         let came = self
             .came
@@ -477,7 +536,7 @@ impl Head {
             number: r.u32()?,
             hash: r.array()?,
             time: r.count()?,
-            devices: r.list(DEVICES_PER_ACCOUNT + 1, |r| {
+            devices: r.list(DEVICES_PER_ACCOUNT + RECOVERY_KEYS, |r| {
                 Ok(Listed {
                     device: r.id()?,
                     class: Class::read(r.u8()?)?,
@@ -485,6 +544,11 @@ impl Head {
                     since: r.count()?,
                     by: r.id()?,
                     contract: r.u16()?,
+                    has_copy: match r.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(Error::Malformed),
+                    },
                 })
             })?,
             came: r.list(LIST_ENTRIES, |r| Ok((r.id()?, r.array()?)))?,
@@ -602,6 +666,22 @@ impl List {
         })
     }
 
+    /// The key for the copy that a device or a passkey has named.
+    pub fn copy_key(&self, device: &Id) -> Option<&[u8]> {
+        self.entries.iter().find_map(|(entry, _)| {
+            let of_signer = entry.signer_copy.as_ref().filter(|_| entry.by == *device);
+            let of_comer = entry.copy.as_ref().filter(|_| entry.device == *device);
+            of_signer.or(of_comer).map(Vec::as_slice)
+        })
+    }
+
+    /// The number of the last entry with which somebody went, or 0.
+    pub fn left_at(&self) -> u32 {
+        let mut entries = self.entries.iter().rev();
+        let last = entries.find(|(entry, _)| entry.action.takes_off());
+        last.map_or(0, |(entry, _)| entry.number)
+    }
+
     /// The devices as they were at a number.
     pub fn at(&self, number: u32) -> Option<Vec<Listed>> {
         if number == 0 || number > self.number() {
@@ -620,8 +700,12 @@ fn moved(devices: &mut Vec<Listed>, entry: &Entry) {
     match entry.action {
         Action::Remove | Action::RecoveryRemove => devices.retain(|d| d.device != entry.device),
         Action::Replace => devices.retain(|d| d.device != entry.by),
-        Action::RecoveryReplace => devices.retain(|d| Some(d.device) != entry.gone),
+        Action::RecoveryReplace | Action::Swap => devices.retain(|d| Some(d.device) != entry.gone),
         _ => {}
+    }
+    if entry.signer_copy.is_some() {
+        let signer = devices.iter_mut().find(|d| d.device == entry.by);
+        signer.into_iter().for_each(|d| d.has_copy = true);
     }
     if entry.action.brings() {
         devices.push(listed(entry));
@@ -636,6 +720,7 @@ fn listed(entry: &Entry) -> Listed {
         since: entry.time,
         by: entry.by,
         contract: entry.contract,
+        has_copy: entry.copy.is_some(),
     }
 }
 

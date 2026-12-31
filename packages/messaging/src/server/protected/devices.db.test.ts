@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import type { SignedEntry } from '../../protected/types.ts';
+import { addPasskey, hold, keyFor } from '../../protected/testing/passkeys.ts';
+import type { RecoverySetup, SignedEntry } from '../../protected/types.ts';
 import { databaseProblems } from '../store/check.ts';
 import { DAY_MS, MINUTE_MS, NOW, later, toldOf, user, waiting } from '../store/testing/world.ts';
 import { deviceSignIns, holdDeviceOfSession, issueProofValue, noteDeviceSeen } from './sessions.ts';
@@ -316,10 +317,15 @@ describe('a device that goes', () => {
 });
 
 describe('the recovery key', () => {
+  const givenBack = ({ passkey: { device, sealed }, copy }: RecoverySetup) => ({
+    passkey: sealed,
+    copy: keyFor(copy, device),
+    front: null,
+  });
+
   it('stands on the list and is no device, and lets a new device in without another one', async () => {
     const one = await firstPhone(db());
-    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
-    const setup = await one.core.recovery.create(secret, SECONDS);
+    const setup = await addPasskey(one.core, 1, SECONDS);
     expect(await hand(one, { ...setup, view: undefined as never }, 1)).toEqual({
       ok: true,
       number: 2,
@@ -328,8 +334,8 @@ describe('the recovery key', () => {
     const list = await readDeviceList(db(), { accountId: one.account });
     const lost = await phone(one.account, 'android');
     const back = await lost.core.recovery.restore(
-      secret,
-      { entries: list?.entries ?? [], sealed: setup.sealed, newest: null },
+      await hold(lost.core, 1, SECONDS),
+      { ...givenBack(setup), entries: list?.entries ?? [] },
       SECONDS,
     );
     expect(await hand(lost, { ...back, view: undefined as never }, 2)).toEqual({
@@ -343,19 +349,21 @@ describe('the recovery key', () => {
 
   it('lets a device into a full list in the place of one other, which goes with its session', async () => {
     const one = await firstPhone(db());
-    const secret = { type: 'prf', credential: 'YQ', output: new Uint8Array(32) } as const;
-    const setup = await one.core.recovery.create(secret, SECONDS);
+    const setup = await addPasskey(one.core, 1, SECONDS);
     await hand(one, { ...setup, view: undefined as never }, 1);
     const back = async (number: number, gone?: string) => {
       const list = await readDeviceList(db(), { accountId: one.account });
       const comer = await phone(one.account);
       const given = {
+        ...givenBack(setup),
         entries: list?.entries ?? [],
-        sealed: setup.sealed,
-        newest: null,
         ...(gone === undefined ? {} : { gone }),
       };
-      const restored = await comer.core.recovery.restore(secret, given, SECONDS);
+      const restored = await comer.core.recovery.restore(
+        await hold(comer.core, 1, SECONDS),
+        given,
+        SECONDS,
+      );
       const taken = await hand(comer, { ...restored, view: undefined as never }, number);
       expect(taken).toEqual({ ok: true, number: number + 1 });
       return comer;

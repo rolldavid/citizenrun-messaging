@@ -3,7 +3,11 @@
 
 pub const CONTRACT_VERSION: u16 = 1;
 pub const DEVICES_PER_ACCOUNT: usize = 5;
-/// Entries of one identity. The last ones are for taking devices out and for the recovery key.
+/// Passkeys on one list. They count apart from the devices.
+pub const RECOVERY_KEYS: usize = 5;
+/// The public key of HPKE in the suite: of ML-KEM-768 and of X25519.
+pub const COPY_PUBLIC: usize = 1_216;
+/// Entries of one identity. The last ones are for taking devices out and for a recovery key.
 pub const LIST_ENTRIES: usize = 256;
 pub const LIST_RESERVE: usize = 16;
 /// The largest period of a chat and the largest epoch of a group or a log. At a change a minute one
@@ -30,6 +34,8 @@ pub const PACKAGES_AT_ONCE: usize = 100;
 pub const OWN_ENTRY_IN_LOG: u64 = 2 * DAY;
 pub const LOG_STATE_FRESH: u64 = 6 * 3_600;
 pub const ARCHIVE_STALE: u64 = 14 * DAY;
+/// So long the core keeps what a passkey gave.
+pub const PASSKEY_HELD: u64 = 120;
 /// The signs of a text, as Unicode counts them: an emoji is one and has four bytes.
 pub const TEXT_SIGNS: usize = 2_000;
 pub const TITLE_SIGNS: usize = 200;
@@ -68,9 +74,13 @@ pub mod max {
     pub const COMPARE_CODE: usize = 256;
     pub const LOG_PROOF: usize = 256 * KB;
     pub const RECOVERY_KEY: usize = 8 * KB;
-    /// Plain lines of one piece of the archive, and the whole piece.
-    pub const ARCHIVE_LINES: usize = 1024 * KB;
+    /// The key of the copy, sealed for one, with all the older ones in it.
+    pub const COPY_KEY: usize = 16 * KB;
+    /// Plain lines of one piece of the copy, and the whole piece.
+    pub const ARCHIVE_LINES: usize = 256 * KB;
     pub const ARCHIVE_PIECE: usize = ARCHIVE_LINES + 16 * KB;
+    /// The whole front. A page that is being closed sends no more than 64 KB, and base64 comes on top.
+    pub const ARCHIVE_FRONT: usize = 46 * KB;
     /// The longest words and ten files with the longest names, as JSON.
     pub const BODY: usize = 24 * KB;
 }

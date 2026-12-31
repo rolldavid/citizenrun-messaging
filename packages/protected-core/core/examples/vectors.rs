@@ -6,7 +6,7 @@ use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use protected_core::binding::{EXTENSION, ROSTER_CHANGE};
 use protected_core::crypto::Crypto;
-use protected_core::limits::{PACKAGE_BEGINS_BEFORE, PACKAGE_LASTS};
+use protected_core::limits::{COPY_PUBLIC, PACKAGE_BEGINS_BEFORE, PACKAGE_LASTS};
 use protected_core::lists::{Action, Class, Entry, List, NO_LIST};
 use protected_core::names::{Name, SUITE};
 use protected_core::proof::DeviceProof;
@@ -38,6 +38,8 @@ fn main() {
         contract: 1,
         gone: None,
         expects: None,
+        copy: None,
+        signer_copy: None,
     };
     let first = entry(None, Action::First, phone, Class::Ios, &keys)
         .sign(&c, &keys, None)
@@ -52,6 +54,9 @@ fn main() {
     let identity = list.identity;
     let mut kinds = [None, Some(NO_LIST), Some(identity), Some([7; 48])].map(|expects| {
         add.expects = expects;
+        // What the key of the copy is sealed for, of both: the list looks at the length alone.
+        add.copy = expects.map(|_| vec![2; COPY_PUBLIC]);
+        add.signer_copy = expects.map(|_| vec![1; COPY_PUBLIC]);
         add.sign(&c, &keys, Some(&other)).unwrap()
     });
     let add = std::mem::take(&mut kinds[2]);

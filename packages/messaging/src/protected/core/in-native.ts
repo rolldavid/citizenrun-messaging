@@ -1,6 +1,6 @@
-import type { OpenCore, PhoneCore } from '../types.ts';
+import type { OpenCore, PasskeySecret, PhoneCore } from '../types.ts';
 import { ProtectedError } from '../types.ts';
-import { openBy } from './by-call.ts';
+import { failure, openBy } from './by-call.ts';
 import type { CoreDoor } from './by-call.ts';
 
 type Given = { answer?: string; error?: string; handle?: number };
@@ -11,6 +11,8 @@ export type NativeCore = {
   close: (handle: number) => Promise<Given>;
   erase: (handle: number) => Promise<Given>;
   storeDirectory: () => Promise<Given>;
+  /** `answer` holds the two parts of `PhoneCore.askPasskey` as JSON. */
+  askPasskey?: (options: string) => Promise<Given>;
 };
 
 const answerOf = ({ answer, error }: Given): string => {
@@ -59,6 +61,13 @@ export function phoneCore(native: NativeCore): PhoneCore {
       const { answer } = await native.storeDirectory();
       if (answer === undefined) throw new ProtectedError('internal');
       return answer;
+    },
+    async askPasskey(options) {
+      // A module of before cannot do it.
+      if (native.askPasskey === undefined) throw new ProtectedError('passkey_unsupported');
+      const { answer, error } = await native.askPasskey(options);
+      if (answer === undefined) throw failure(new Error(error ?? 'internal'));
+      return JSON.parse(answer) as { answer: string; secret: PasskeySecret | null };
     },
   };
 }

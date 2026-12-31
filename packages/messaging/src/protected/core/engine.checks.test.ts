@@ -8,5 +8,6 @@ useKit(realKit);
 await import('../client/engine.test.ts');
 await import('../client/chats.test.ts');
 await import('../client/known-lists.test.ts');
+await import('../client/recovery.test.ts');
 await import('../client/learn.test.ts');
 await import('../client/false-identity.test.ts');

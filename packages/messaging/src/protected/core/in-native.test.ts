@@ -26,6 +26,10 @@ function native(answers: Partial<NativeCore> = {}) {
       return Promise.resolve({ answer: '' });
     },
     storeDirectory: () => Promise.resolve({ answer: '/files/protected' }),
+    askPasskey(options) {
+      asked.push(['askPasskey', options]);
+      return Promise.resolve({ error: 'passkey_cancelled' });
+    },
     ...answers,
   };
   return { core, asked };
@@ -50,6 +54,24 @@ describe('a core in the module of a phone', () => {
       ['open', ANN, false, false],
     ]);
     expect(await phone.storeDirectory()).toBe('/files/protected');
+  });
+
+  it('asks a passkey once for signing in and for the chats', async () => {
+    const refusing = native();
+    await expect(phoneCore(refusing.core).askPasskey('{}')).rejects.toEqual(
+      new ProtectedError('passkey_cancelled'),
+    );
+    expect(refusing.asked).toEqual([['askPasskey', '{}']]);
+    const before = native().core;
+    delete before.askPasskey;
+    await expect(phoneCore(before).askPasskey('{}')).rejects.toEqual(
+      new ProtectedError('passkey_unsupported'),
+    );
+    const given = { answer: '{"id":"YQ"}', secret: { type: 'asked', id: ANN } };
+    const { core } = native({
+      askPasskey: () => Promise.resolve({ answer: JSON.stringify(given) }),
+    });
+    expect(await phoneCore(core).askPasskey('{}')).toEqual(given);
   });
 
   it('gives the codes of the module on', async () => {

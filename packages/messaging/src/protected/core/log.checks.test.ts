@@ -1,3 +1,4 @@
+import { addPasskey } from '../testing/passkeys.ts';
 import { Buffer } from 'node:buffer';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runLog } from '../../../../key-log/src/server/writer.ts';
@@ -29,11 +30,6 @@ const ANN = '0a000000-0000-4000-8000-00000000000a';
 const BEN = '0b000000-0000-4000-8000-00000000000b';
 const DAY = 86_400;
 const NOW = START;
-const PASSKEY = {
-  type: 'prf',
-  credential: 'Y3JlZGVudGlhbA',
-  output: new Uint8Array(32).fill(9),
-} as const;
 const nameOf = (account: Uuid): LogName => ({ type: 'account', account });
 const inLog = ({ identity, number, hash }: ListEntryView): LogValue => ({
   type: 'account',
@@ -125,7 +121,7 @@ describe('the real core and the real log', () => {
     ).rejects.toMatchObject({ code: 'log_proof_invalid' });
 
     // Ben's list grows. The server may not keep that back once the log has it.
-    const second = await ben.core.recovery.create(PASSKEY, log.clock.now);
+    const second = await addPasskey(ben.core, 1, log.clock.now);
     await ben.core.lists.accepted(second.entry);
     const { list } = await ben.core.lists.contact(BEN, NOW);
     const { identity, number, hash } = there(list);

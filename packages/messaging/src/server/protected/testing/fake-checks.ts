@@ -67,7 +67,7 @@ const checkList: SignatureChecks['checkList'] = (account, entries, now) => {
       return refuse();
     }
     const { device, deviceClass, action } = entry;
-    const isTaken = action === 'recovery_replace';
+    const isTaken = action === 'recovery_replace' || action === 'swap';
     if (action === 'remove' || action === 'recovery_remove' || action === 'replace' || isTaken) {
       const goes = isTaken ? entry.gone : action === 'replace' ? entry.by : device;
       devices = devices.filter((one) => one.device !== goes);

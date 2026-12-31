@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::binding::Kind;
-use crate::chats::{ChangeInput, ChatBrief, DevicePackage, JoinInput, PreparedChange};
+use crate::chats::{ChangeInput, ChatBrief, DevicePackage, DeviceRef, JoinInput, PreparedChange};
 use crate::core::{Core, ListView, SignedEntry};
 use crate::crypto::{Crypto, Key, Sealed};
 use crate::error::{Error, Result};
@@ -18,6 +18,7 @@ use crate::json::{base64, unbase64, Hex, Raw, Uid};
 use crate::limits::{max, CONTRACT_VERSION, LINK_ANSWER_SECONDS, LINK_SECONDS};
 use crate::lists::{claims, comer_content, sign_comer, Action, Class, Comer, List, COMER, NO_LIST};
 use crate::names::{read_package, Name};
+use crate::recovery::{CopyKeys, EntryWithCopy};
 use crate::state::DeviceState;
 use crate::wire::{Format, Hash, Id, Reader, Writer};
 
@@ -40,6 +41,8 @@ pub struct Offer {
     pub contract: u16,
     /// The list the device expects to come onto. Programs of before put `NO_LIST` here.
     pub expects: Hash,
+    /// What the key of the copy is sealed for.
+    pub copy: Vec<u8>,
     /// The signature that goes into the entry.
     pub comer: Vec<u8>,
 }
@@ -56,6 +59,7 @@ impl Offer {
             .u64(self.expires_at)
             .u16(self.contract)
             .raw(&self.expects)
+            .vec(&self.copy)
             .vec(&self.comer)
             .done()
     }
@@ -80,6 +84,7 @@ impl Offer {
             expires_at: r.count()?,
             contract: r.u16()?,
             expects: r.array()?,
+            copy: r.vec()?.to_vec(),
             comer: r.vec()?.to_vec(),
         };
         r.end()?;
@@ -93,7 +98,7 @@ impl Offer {
             offer.class,
             Some(offer.request),
             &offer.key,
-            Some(offer.expects),
+            Some((offer.expects, &offer.copy)),
         );
         crypto.verify(&offer.key, COMER, &content, &offer.comer)?;
         let (package, name) = read_package(crypto, &offer.package, now)?;
@@ -217,6 +222,7 @@ pub struct LinkApproval {
     pub entry: SignedEntry,
     pub answer: Vec<u8>,
     pub own_change: PreparedChange,
+    pub copy: Option<CopyKeys>,
 }
 
 impl Core {
@@ -237,6 +243,7 @@ impl Core {
         self.packages = OpenMlsRustCrypto::default();
         let package = self.package(false, now)?;
         let answer = self.crypto.new_hpke_keys()?;
+        let copy = self.device.copy_public(&self.crypto)?;
         let offer = Offer {
             request,
             name,
@@ -247,7 +254,8 @@ impl Core {
             expires_at: now + LINK_SECONDS,
             contract: CONTRACT_VERSION,
             expects,
-            comer: self.sign_comer_for(&keys, request, expects)?,
+            comer: self.sign_comer_for(&keys, request, expects, &copy)?,
+            copy,
         };
         let bytes = offer.bytes();
         let code = Code {
@@ -277,6 +285,7 @@ impl Core {
         keys: &SignatureKeyPair,
         request: Id,
         expects: Hash,
+        copy: &[u8],
     ) -> Result<Vec<u8>> {
         let Name { account, device } = self.name();
         sign_comer(
@@ -287,6 +296,7 @@ impl Core {
             self.class,
             Some(request),
             expects,
+            copy,
         )
     }
 
@@ -322,8 +332,14 @@ impl Core {
     }
 
     /// After the person has unlocked the device and said yes. It may be called again when another change of
-    /// the own group was faster: the entry is the same one then, and only the change is new.
-    pub fn link_approve(&mut self, request: &Id, now: u64) -> Result<LinkApproval> {
+    /// the own group was faster: the entry is the same one then, and only the change is new. `gone`: who goes
+    /// for the new one, in a full list alone.
+    pub fn link_approve(
+        &mut self,
+        request: &Id,
+        gone: Option<Id>,
+        now: u64,
+    ) -> Result<LinkApproval> {
         self.must_be_active()?;
         self.must_be_one_list()?;
         let (offer, secret) = self
@@ -341,15 +357,24 @@ impl Core {
             .map(|(id, _)| Uid(*id))
             .ok_or(Error::ChatNotOpen)?;
         let own_list = self.own()?;
+        match gone {
+            None if own_list.is_full() => return Err(Error::TooManyDevices),
+            Some(_) if !own_list.is_full() => return Err(Error::ListInvalid),
+            _ => {}
+        }
         let signed = self.entry_pending(own_list).map(|s| s.entry.0.clone());
         let is_same = |entry: &Vec<u8>| {
             let claim = claims(entry);
-            claim.is_ok_and(|(entry, _)| entry.request == Some(offer.request))
+            claim.is_ok_and(|(e, _)| e.request == Some(offer.request) && e.gone == gone)
         };
         let entry = match signed.filter(is_same) {
             Some(entry) => self.signed(entry)?,
-            None => self.sign_own(
-                Action::Add,
+            None => self.sign_in_place(
+                if gone.is_some() {
+                    Action::Swap
+                } else {
+                    Action::Add
+                },
                 offer.name.device,
                 offer.class,
                 &offer.key,
@@ -357,7 +382,9 @@ impl Core {
                     signature: &offer.comer,
                     request: Some(offer.request),
                     expects: offer.expects,
+                    copy: &offer.copy,
                 }),
+                gone,
                 now,
             )?,
         };
@@ -369,6 +396,10 @@ impl Core {
         let hash = after.hash();
         let identity = after.identity;
         self.known.own = Some(after);
+        let goes = |device| DeviceRef {
+            account: Uid(offer.name.account),
+            device: Uid(device),
+        };
         let change = self.chat_change(ChangeInput {
             chat: own,
             add: vec![DevicePackage {
@@ -376,7 +407,7 @@ impl Core {
                 device: Uid(offer.name.device),
                 package: Raw(offer.package.clone()),
             }],
-            remove: Vec::new(),
+            remove: gone.into_iter().map(goes).collect(),
             roster: Vec::new(),
             invites: Vec::new(),
             roles_given: Vec::new(),
@@ -412,11 +443,15 @@ impl Core {
             .vec(&sealed.kem)
             .vec(&sealed.sealed)
             .done();
-        self.note_signed(&entry.entry)?;
+        let EntryWithCopy {
+            signed: entry,
+            copy,
+        } = self.with_copy(entry)?;
         Ok(LinkApproval {
             entry,
             answer,
             own_change,
+            copy,
         })
     }
 
@@ -581,6 +616,7 @@ mod tests {
             signature: &offer.comer,
             request: Some(offer.request),
             expects: offer.expects,
+            copy: &offer.copy,
         });
         let name = offer.name.device;
         let entry = old.sign_own(Action::Add, name, offer.class, &offer.key, comer, *NOW);

@@ -28,6 +28,7 @@ import {
   nextSince,
   readFake,
 } from './fake-core.ts';
+import { addPasskey } from './passkeys.ts';
 
 const ANN = '00000000-0000-4000-8000-00000000000a';
 const BEN = '00000000-0000-4000-8000-00000000000b';
@@ -879,7 +880,7 @@ describe('the core of tests', () => {
       };
     };
     const late = await begin(ann, 2);
-    await ann.publish((await ann.core.recovery.create(PASSKEY, NOW)).entry);
+    await ann.publish((await addPasskey(ann.core, 1, NOW)).entry);
     await ben.learn(ANN);
     const newer = await begin(ann, 3);
     await expect(ben.core.chats.join(newer)).rejects.toMatchObject({ code: 'wrong_period' });
@@ -1157,7 +1158,7 @@ describe('the core of tests', () => {
       const { server, ann, ben, cat, group } = await three();
       await ann.taken(group);
       const known = server.entries.get(CAT) ?? [];
-      await cat.publish((await cat.core.recovery.create(PASSKEY, NOW)).entry);
+      await cat.publish((await addPasskey(cat.core, 1, NOW)).entry);
       await ann.learn(CAT);
       // To everybody else it is as if that entry had never been.
       const whole = server.entries.get(CAT) ?? [];
@@ -1699,7 +1700,7 @@ describe('the core of tests', () => {
     const { lists } = ann.core;
     expect(await lists.ownFrom(1)).toEqual([]);
     const [first] = await lists.ownFrom(0);
-    const second = (await ann.core.recovery.create(PASSKEY, NOW)).entry;
+    const second = (await addPasskey(ann.core, 1, NOW)).entry;
     // What is signed and not yet taken is no part of the list.
     expect(await lists.ownFrom(1)).toEqual([]);
     ann.keep((await lists.accepted(second)).writes);
@@ -1827,7 +1828,7 @@ describe('the core of tests', () => {
     const { matches, contact } = await ann.core.numbers.scan(BEN, two.code, NOW);
     expect(matches).toBe(true);
     expect(contact.compared?.stillTrue).toBe(true);
-    await ben.publish((await ben.core.recovery.create(PASSKEY, NOW)).entry);
+    await ben.publish((await addPasskey(ben.core, 1, NOW)).entry);
     await ann.learn(BEN);
     expect((await ann.core.lists.contact(BEN, NOW)).compared?.stillTrue).toBe(true);
   });
@@ -1870,43 +1871,4 @@ describe('the core of tests', () => {
     const own = [...ann.store].map(([key, value]) => ({ key, value }));
     await expect(ann.core.openRecord(own)).rejects.toMatchObject({ code: 'malformed' });
   });
-
-  it('an archive opens with its passkey alone and signs a new device in', async () => {
-    const { ann, server } = await pair();
-    const setup = await ann.core.recovery.create(PASSKEY, NOW);
-    await ann.publish(setup.entry);
-    const line = {
-      a: 'removed',
-      chat: CHAT,
-      message: newId(),
-    } as const;
-    const piece = await ann.core.recovery.add([line], 1, NOW);
-    const phone = await device(server, ANN);
-    const given = {
-      entries: server.entries.get(ANN) ?? [],
-      sealed: setup.sealed,
-      newest: piece.bytes,
-    };
-    expect(await ann.core.recovery.check(PASSKEY, setup.sealed)).toMatchObject({ opens: true });
-    const wrong = { ...PASSKEY, output: Uint8Array.from([9]) };
-    await expect(phone.core.recovery.restore(wrong, given, NOW)).rejects.toMatchObject({
-      code: 'archive_damaged',
-    });
-    const back = await phone.core.recovery.restore(PASSKEY, given, NOW);
-    await phone.publish(back.entry);
-    expect((await phone.core.recovery.read(piece.bytes)).lines).toEqual([line]);
-    // The same piece under a later number is not taken twice.
-    await expect(phone.core.recovery.read(piece.bytes)).rejects.toMatchObject({
-      code: 'archive_damaged',
-    });
-    await phone.core.recovery.done();
-    expect((await phone.core.begin(NOW)).state).toBe('active');
-    expect((await phone.core.lists.own(NOW))?.devices).toHaveLength(2);
-  });
 });
-
-const PASSKEY = {
-  type: 'prf',
-  credential: 'YQ',
-  output: Uint8Array.from([1, 2, 3]),
-} as const;
