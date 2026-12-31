@@ -1670,6 +1670,10 @@ export interface ProtectedCore {
     /**
      * The front as the server has it, null when there is none yet. An active device reads it before it
      * writes its first one, and whenever another device was faster.
+     *
+     * It forgets every piece this device made that this front does not name, for the server may have refused
+     * it. So `read` each one that was sent since the last `taken` again, as the server has it: what is there
+     * counts from then on. One that is not read again is missing in the next front, and nothing says so.
      */
     seen(
       front: Uint8Array | null,
@@ -1686,7 +1690,8 @@ export interface ProtectedCore {
     ): Promise<Moved & { revision: number; lines: readonly ArchiveLine[] }>;
     /**
      * A new piece, or a known one written again: `revision` is one more than the one before, 1 for the first.
-     * The next `front` names it, so it has to be with the server before that front, or go with it.
+     * The next `front` names it, so it has to be with the server before that front, or go with it. Without an
+     * answer, or after a refusal: `seen` first, then `read`, and only then another `front`.
      */
     piece(
       input: { number: number; revision: number; lines: readonly ArchiveLine[] },

@@ -297,6 +297,7 @@ fn no_number_of_false_seeds_pushes_the_right_one_out() {
             }
             world.open(later).unwrap();
             world.seen(later).unwrap();
+            world.read(later, 2).unwrap();
             world.front(later, "new");
             let fronts = [front(&world)];
             let Comes {
@@ -961,6 +962,8 @@ fn the_fronts_of_a_thief_who_went_keep_nobody_from_writing() {
     world.open(honest).unwrap();
     let seen = world.seen(honest).unwrap().unwrap();
     assert_eq!((&seen.data[..], seen.revision), ("true", 1));
+    // It was taken, and the front of now does not name it.
+    world.read(honest, 2).unwrap();
     world.front(honest, "new");
     assert_eq!(world.pieces[&FRONT].revision, 2);
     // Now that one binds, and nobody goes back behind it.
