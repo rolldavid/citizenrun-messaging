@@ -939,6 +939,31 @@ describe('"Delete message" pressed while the text is on its way to another chat'
     }
     expect(between).toBeGreaterThan(0);
   });
+  it.each([1, 30])(
+    'takes back a first text also when the other one begins the next chat, accepted after %s hours',
+    async (later) => {
+      const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+      const chat = await ann.engine.begin(ben.account);
+      const secret = await ann.write(chat, 'a secret');
+      await rounds(ben);
+      expect(await shownTo(ben, ann)).toContain('a secret');
+      await ben.engine.accept(chat);
+      // The server has the word of it, and Ben has not fetched it when the chat is lost.
+      world.office.fault = (_route, device) => (device === ben.id ? 'lost' : null);
+      await ann.engine.remove(ann.shown(chat), secret);
+      await world.settled();
+      expect(await ann.engine.kept.outgoing(chat)).toEqual([]);
+      world.office.fault = () => null;
+      lose();
+      await ben.write(await chatWith(ben, ann), 'who is this?');
+      await hours(later, ann, ben);
+      await ann.engine.accept(await chatWith(ann, ben));
+      await hours(4, ann, ben);
+      expect(await shownTo(ann, ben)).toContain('who is this?');
+      expect(await shownTo(ann, ben)).not.toContain('a secret');
+      expect(await shownTo(ben, ann)).not.toContain('a secret');
+    },
+  );
   it('takes back one the first try of which has no answer', async () => {
     const { ann, ben, chat } = await pair();
     world.office.fault = (route) =>

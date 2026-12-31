@@ -1415,7 +1415,7 @@ export class Engine {
           ({ status } = move.took(await this.#core.chats.acceptRequest(chat, now)));
         }
         await this.#reader.joined(move, known, status, inside, now);
-        if (known.status !== null) await this.#sayAgain(move, chat);
+        await this.#sayAgain(move, chat);
         await this.#reader.clearDue(move, chat);
       });
       return null;
@@ -1675,6 +1675,8 @@ export class Engine {
       // Now the other one may see how far this person has read.
       const message = await this.#newestSeen(move, chat, 0);
       if (message !== null) this.#reader.hasRead(move, chat, message);
+      // And hears what was taken back in a chat before this one, if the server has lost that.
+      await this.#sayAgain(move, chat);
       return chat;
     });
     void this.#guarded(async () => {
@@ -3545,7 +3547,7 @@ export class Engine {
     await unsureAfterEnd(move, from);
     const goesAgain = await this.#goAgain(move, from);
     const before = move.chat(to);
-    const isBack = before?.status != null && before.isAccepted;
+    const hasKeys = before?.status != null;
     const lines = await move.lines(from);
     const notes = [...lines, ...(await move.lines(to))].flatMap(({ line }) =>
       line.type === 'text' ? [] : [line],
@@ -3647,9 +3649,9 @@ export class Engine {
     const isUnread = old.unread > 0 && readPlace <= 0;
     await this.#countUnread(move, to, isUnread ? old.readPlace - above : readPlace);
     await this.#moveTexts(move, from, to, above);
-    // Nobody had answered in the later one, and the two go on in one where they know each other: what was
-    // taken back in the later one is said here.
-    if (isBack && !goesAgain) await this.#sayAgain(move, to);
+    // What was taken back is said in the one that goes on, if nobody was known well enough before: as when
+    // nobody had answered in the one that is over, or in the later one.
+    if (hasKeys && !goesAgain) await this.#sayAgain(move, to);
   }
   /** The server did not take the chat that was to follow: its text stands in the old one, as before. */
   #giveBack(chat: Uuid, previous: Uuid): Promise<void> {
