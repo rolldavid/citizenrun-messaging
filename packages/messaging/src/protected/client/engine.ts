@@ -852,9 +852,9 @@ export class Engine {
   }
   /** This device goes on where it stood. Its numbers have to go on as well: others count them. */
   #cameBack(move: Move, chat: Uuid, people: readonly Uuid[]): void {
-    const { status, waitsForYes } = move.comesBack(chat);
+    const { status, waitsForYes, change: pending = null } = move.comesBack(chat);
     const isAccepted = status !== null && !waitsForYes;
-    move.putChat({ ...newChat(chat, 'dm'), people, status, isAccepted, waitsForYes });
+    move.putChat({ ...newChat(chat, 'dm'), people, status, isAccepted, waitsForYes, pending });
   }
   /**
    * A chat that never opened here was taken for one with somebody, and the chat with that person followed

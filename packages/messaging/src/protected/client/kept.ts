@@ -112,10 +112,12 @@ export class Move {
   /** Whoever still asks for the first chat gets the second. `up`: so far its lines were moved up there. */
   leaveFor(from: Uuid, to: Uuid, up = 0): void {
     const row = this.chat(from);
-    const { status = null, waitsForYes = true } = row ?? {};
+    const { status = null, waitsForYes = true, pending = null } = row ?? {};
     const isUnproven = row !== null && neverOpened(row);
     this.dropChat(from);
-    this.lead(from, { to, up, status, waitsForYes, isUnproven });
+    // The core still has the change that was under way, and makes no other one before it has an answer.
+    const change = pending?.way === 'change' ? pending : null;
+    this.lead(from, { to, up, status, waitsForYes, isUnproven, change });
   }
   lead(from: Uuid, followed: Followed): void {
     if (this.chat(from) !== null) throw new Error('This id is one of a chat.');
@@ -129,7 +131,7 @@ export class Move {
    * The server goes on with a chat another one had followed. Its id is that of a chat again, and what led
    * to it leads to the other one. Gives where this device stood in it: the core has kept that.
    */
-  comesBack(chat: Uuid): Pick<Followed, 'status' | 'waitsForYes'> {
+  comesBack(chat: Uuid): Pick<Followed, 'status' | 'waitsForYes' | 'change'> {
     const followed = this.leadOf(chat);
     if (followed === null) return { status: null, waitsForYes: true };
     this.moved.set(chat, null);
@@ -242,6 +244,8 @@ export type Followed = {
   waitsForYes: boolean;
   /** It never opened here: only the server had said whose it was. */
   isUnproven: boolean;
+  /** The change of this device that had no answer yet. */
+  change?: OutgoingChange | null;
 };
 
 export class Kept {

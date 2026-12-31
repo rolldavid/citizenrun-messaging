@@ -78,6 +78,49 @@ async function canRead(who: Device, chat: Uuid): Promise<string[]> {
 }
 
 describe('a chat the server goes on with again', () => {
+  it.each([
+    ['lost', false],
+    ['lost', true],
+    ['unanswered', false],
+    ['unanswered', true],
+  ] as const)(
+    'takes texts when a change was under way as it was lost: %s, opened again: %s',
+    async (fault, isRestarted) => {
+      const { ann, ben, chat } = await pair();
+      const web = await world.device('ann', 'Browser');
+      const { text } = await chatsOf(web.engine).showCode(null);
+      const { request } = await chatsOf(ann.engine).readCode({ text });
+      // Whatever Ben writes next needs a change first, and no answer to it comes. Ann's never arrive.
+      let isBenWell = false;
+      let hasAsked = false;
+      world.office.fault = (route, device) => {
+        if (route === 'POST /chat-queues/{id}/changes' && device !== ben.id) return 'lost';
+        if (isBenWell || device !== ben.id) return null;
+        hasAsked ||= route === 'POST /chat-queues/{id}/changes';
+        if (route === 'POST /chat-queues/envelopes' && hasAsked) return 'lost';
+        return route === 'POST /chat-queues/{id}/changes' ? fault : null;
+      };
+      await chatsOf(ann.engine).connect({ request });
+      await world.pass(60);
+      await ben.write(chat, 'three');
+      await world.settled();
+      expect(ben.chat(chat).pending?.way).toBe('change');
+      const comesBack = await lose(chat);
+      isBenWell = true;
+      await ann.write(chat, 'in between');
+      await hours(3, ann, ben);
+      expect(await ben.reads(await ben.engine.begin(ann.account))).toContain('other: in between');
+      if (isRestarted) await ben.restart();
+      comesBack();
+      await hours(3, ann, ben);
+      await ben.write(await ben.engine.begin(ann.account), 'an answer');
+      await hours(3, ann, ben);
+      const theirs = await ann.reads(await ann.engine.begin(ben.account));
+      expect(theirs.filter((line) => line === 'other: an answer')).toHaveLength(1);
+      expect(theirs.filter((line) => line === 'other: three')).toHaveLength(1);
+    },
+  );
+
   it('is closed to a device that was removed meanwhile', async () => {
     const { ann, ben, chat } = await pair();
     const web = await world.device('ben', 'Browser');
