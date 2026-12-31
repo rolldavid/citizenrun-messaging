@@ -1361,6 +1361,13 @@ fn a_look_at_the_front_brings_the_doubt_without_a_new_start() {
         assert_eq!(core.recovery_found(0, None), Err(Error::Malformed));
         core.recovery_found(7, None).unwrap();
         assert!(core.recovery_front("", NOW).is_ok());
+        // Who makes the next key looks as well.
+        core.recovery_piece(7, 1, &text("lost"), NOW).unwrap();
+        core.recovery_turn(1, front.as_deref()).unwrap();
+        let view = core.recovery_state(NOW).unwrap().copy.unwrap();
+        assert_eq!(view.in_doubt, [7]);
+        core.recovery_found(7, None).unwrap();
+        core.recovery_seen(front.as_deref()).unwrap();
         // The server refused one before anybody looked, or said yes to it.
         core.recovery_piece(7, 1, &text("lost"), NOW).unwrap();
         core.recovery_found(7, None).unwrap();

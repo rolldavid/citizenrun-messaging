@@ -1063,7 +1063,9 @@ export function fakeRecovery(host: RecoveryHost) {
             from !== versionOf(copy.key);
           const { shelf } = copy;
           let front: ArchiveFront | null = null;
-          if (piece !== null) {
+          if (piece === null) {
+            doubt(shelf);
+          } else {
             const doubts = doubtsOf(entries, copy, piece, from);
             const take = (hint: Named | null) => takeFront(entries, shelf, hint, piece, isDue);
             // What the key says of a later one was wrong, or the server keeps that one back.

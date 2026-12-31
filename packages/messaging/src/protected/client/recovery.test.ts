@@ -658,6 +658,20 @@ describe('with a stolen device on the list', () => {
     for (const number of [1, 2, 3]) await world.read(back, number);
   });
 
+  it('does not know what became of a piece after a new key, with a front or without one', async () => {
+    for (const hasFront of [true, false]) {
+      const { world, phone } = await World.begin();
+      await world.addPasskey(phone, 1);
+      await phone.does((core) => core.recovery.seen(null, now));
+      if (hasFront) await world.front(phone, 'the chats');
+      const { recovery } = phone.core;
+      phone.keep(await recovery.piece({ number: 1, revision: 1, lines: [LINE] }, now));
+      const front = hasFront ? world.bytes(0) : null;
+      phone.keep(await recovery.turn({ from: world.version, front }));
+      expect((await recovery.state(now)).copy?.inDoubt).toEqual([1]);
+    }
+  });
+
   it('keeps a piece that was made since the doubt about its number', async () => {
     const { world, phone } = await robbed();
     await phone.does((core) => core.recovery.seen(world.bytes(0), now));
