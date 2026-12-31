@@ -9,11 +9,15 @@ import { chatsOf } from './chats.ts';
 // Its keys are gone, so this device stands in the group and reads nothing. That is not the end of the chat.
 
 type Packages = ProtectedRoutes['POST /chat-packages']['answer'];
+type Envelopes = ProtectedRoutes['POST /chat-queues/envelopes']['answer'];
 const HOUR = 3_600;
+/** One more way in which the server of `foreign` answers. */
+let lowers = (_account: Uuid, _route: string, answer: unknown): unknown => answer;
 let world = new World();
 afterEach(() => {
   expect(world.unforeseen).toEqual([]);
   world = new World();
+  lowers = (_account, _route, answer) => answer;
 });
 
 /** The server says that Ann has lost a change, though there was none: she begins the next period. */
@@ -64,7 +68,7 @@ async function foreign(): Promise<{ ann: Device; ben: Device; chat: Uuid; lies: 
   const lies = { to: '' };
   const others: object[] = [];
   lyingServer(world, (account, route, answer) => {
-    if (!route.endsWith('/invitation')) return answer;
+    if (!route.endsWith('/invitation')) return lowers(account, route, answer);
     if (account === lies.to) return { ...others[0], place: (answer as { place: number }).place };
     others.push(answer);
     return answer;
@@ -190,6 +194,42 @@ describe('a chat whose invitation never opens', () => {
     const seen = await ben.reads(chat);
     expect(seen).toContain('other: from ann');
     expect(seen).not.toContain('other: one');
+  });
+
+  it('keeps the end it was deleted at, when one answer names a lower one and the server the true one', async () => {
+    const { ann, ben, chat, lies } = await foreign();
+    await ben.engine.accept(chat);
+    await ann.write(chat, 'two');
+    await ann.write(chat, 'three');
+    await world.settled();
+    const end = world.office.chats.get(chat)?.envelopes.at(-1)?.place ?? 0;
+    ben.engine.heard(chat, end);
+    await world.settled();
+    await chatsOf(ben.engine).deleteChat({ chat: ben.shown(chat) });
+    await world.settled();
+    const { cleared } = ben.chat(chat);
+    expect(cleared).toBeGreaterThanOrEqual(end);
+    lies.to = '';
+    // The first answer with what stands there names a lower end. A frame has named the true one since.
+    let isLow = true;
+    lowers = (account, route, answer) => {
+      if (!isLow || account !== ben.account || route !== 'POST /chat-queues/envelopes')
+        return answer;
+      const { queues, more } = answer as Envelopes;
+      isLow = queues.length === 0;
+      if (isLow) return answer;
+      ben.engine.heard(chat, end);
+      return { queues: queues.map((one) => ({ ...one, envelopes: [], head: 1 })), more };
+    };
+    await ben.write(chat, 'from ben');
+    await hours(3, ann, ben);
+    expect(isLow).toBe(false);
+    expect(ben.chat(chat).cleared).toBeGreaterThanOrEqual(end);
+    await ann.write(chat, 'from ann');
+    await hours(2, ann, ben);
+    const seen = await ben.reads(chat);
+    expect(seen).toContain('other: from ann');
+    for (const words of ['one', 'two', 'three']) expect(seen).not.toContain(`other: ${words}`);
   });
 
   it('goes on in another chat when that one is lost before it was ever open', async () => {

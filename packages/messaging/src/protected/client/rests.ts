@@ -45,7 +45,7 @@ export type Rest = {
   until: UnixSeconds;
   /** How long it was to be when it began. A clock that jumps makes no rest longer. */
   pause: number;
-  /** When the first of these rests began. */
+  /** Since when a chat waits for the other person, with a server that answers. */
   since?: UnixSeconds;
   /** Of a chat that waits. */
   why?: Why;
@@ -70,6 +70,7 @@ export class Rests {
   readonly #hasText: (chat: Uuid) => boolean;
   /** When a rest was last ended early, for each chat. */
   readonly #woken = new Map<Uuid, UnixSeconds>();
+  #wasBackAt: UnixSeconds | null = null;
   /**
    * `isStranger`: this person has not accepted whoever began that chat. `hasText`: something this person
    * wrote waits there.
@@ -83,18 +84,19 @@ export class Rests {
     this.#isStranger = isStranger;
     this.#hasText = hasText;
   }
-  #restOf(chat: Uuid, tries: number, since: UnixSeconds): number {
+  #restOf(chat: Uuid, tries: number): number {
     if (this.#isStranger(chat)) return stepOf(CLIENT_PACE.strangerRestSeconds, tries);
     const pause = stepOf(CLIENT_PACE.restSeconds, tries);
-    return this.#hasText(chat) ? this.#withText(pause, since) : pause;
+    return this.#hasText(chat) ? Math.min(pause, CLIENT_PACE.longestWithTextSeconds) : pause;
   }
-  /** While a text waits: short at first, and longer once it has been tried for hours. */
-  #withText(pause: number, since: UnixSeconds): number {
-    const { restsWithText } = CLIENT_PACE;
-    const [first] = restsWithText;
+  /** While the other person has nothing yet: short at first, and longer once it has been tried for hours. */
+  #forOther(chat: Uuid, pause: number, since: UnixSeconds): number {
+    const { restsForOther } = CLIENT_PACE;
+    const [first] = restsForOther;
+    if (pause < first.seconds || this.#isStranger(chat)) return pause;
     const passed = this.#now() - since;
-    const longest = restsWithText.findLast(({ afterSeconds }) => afterSeconds <= passed) ?? first;
-    return pause < first.seconds ? pause : longest.seconds;
+    const longest = restsForOther.findLast(({ afterSeconds }) => afterSeconds <= passed) ?? first;
+    return Math.max(pause, longest.seconds);
   }
   /** One noted by a clock that was ahead counts from now. */
   #sinceOf(key: string): UnixSeconds {
@@ -117,9 +119,8 @@ export class Rests {
   failed(what: Failing, chat: Uuid): Rest {
     const key = `${what}/${chat}`;
     const tries = this.#triesOf(key);
-    const since = this.#sinceOf(key);
-    const pause = this.#restOf(chat, tries, since);
-    return this.#rest({ chat, what, tries: tries + 1, until: this.#now() + pause, pause, since });
+    const pause = this.#restOf(chat, tries);
+    return this.#rest({ chat, what, tries: tries + 1, until: this.#now() + pause, pause });
   }
   /**
    * The server has no time for it now. That is no fault: it is tried again when the server says, and not
@@ -131,46 +132,74 @@ export class Rests {
     const until = this.#now() + pause;
     return this.#rest({ chat, what, tries: tries + 1, until, pause, isSaid: seconds !== null });
   }
-  /** The texts of a chat wait. `atLeast`: what is known of the time before which nothing changes. */
-  waits(chat: Uuid, why: Omit<Why, 'since'>, atLeast: number | null): Rest {
+  /**
+   * The texts of a chat wait. `atLeast`: what is known of the time before which nothing changes. `isForOther`: the
+   * server answers, and the other person has nothing yet.
+   */
+  waits(chat: Uuid, why: Omit<Why, 'since'>, atLeast: number | null, isForOther: boolean): Rest {
     const before = this.whyOf(chat);
     // The person has a device now, and is never without one again: that can end a wait only once.
     const isFound =
       before?.reason === 'no_protected_device' && why.reason !== 'no_protected_device';
     const tries = isFound ? 0 : this.#triesOf(`waiting/${chat}`);
     const since = isFound ? this.#now() : this.#sinceOf(`waiting/${chat}`);
-    const step =
-      why.reason === 'later'
-        ? this.#withText(stepOf(CLIENT_PACE.retrySeconds, tries), since)
-        : this.#restOf(chat, tries, since);
+    const short =
+      why.reason === 'later' ? stepOf(CLIENT_PACE.retrySeconds, tries) : this.#restOf(chat, tries);
+    const step = isForOther ? this.#forOther(chat, short, since) : short;
     const pause = Math.max(atLeast ?? 0, step);
     const isSame = before?.reason === why.reason && before.account === why.account;
     const whySince = isSame ? before.since : this.#now();
     const until = this.#now() + pause;
-    const rest = { chat, tries: tries + 1, until, pause, since, why: { ...why, since: whySince } };
-    return this.#rest({ what: 'waiting', ...rest });
+    const rest = { chat, tries: tries + 1, until, pause, why: { ...why, since: whySince } };
+    return this.#rest({ what: 'waiting', ...rest, ...(isForOther ? { since } : {}) });
   }
   /** The person looks at the application, or there is a connection again: every chat is tried now. */
   look(): void {
     for (const chat of new Set([...this.#all.values()].map((rest) => rest.chat))) this.wake(chat);
   }
-  /**
-   * Something says that it is worth another try. The rests of that chat end, once in a while: nobody makes
-   * this device ask without end by it. The next rest is no shorter than it would have been. False when
-   * nothing of the chat rests, or it was tried a moment ago.
-   */
-  wake(chat: Uuid): boolean {
+  /** The server or the network was away, and answers again. False when nothing is to be tried by it. */
+  back(): boolean {
     const now = this.#now();
-    const last = this.#woken.get(chat);
-    const isRecent = last !== undefined && last <= now && now - last < CLIENT_PACE.wakeAgainSeconds;
-    if (isRecent || this.#isStranger(chat)) return false;
+    const last = this.#wasBackAt;
+    const isRecent = last !== null && last <= now && now - last < CLIENT_PACE.backAgainSeconds;
+    const at = isRecent ? last + CLIENT_PACE.backAgainSeconds : now;
+    if (!isRecent) this.#wasBackAt = now;
+    let hasRested = false;
+    for (const chat of new Set([...this.#all.values()].map((rest) => rest.chat))) {
+      if (!this.#isStranger(chat) && this.#endAt(chat, at)) hasRested = true;
+    }
+    return hasRested && !isRecent;
+  }
+  /** Nothing of that chat rests longer than until then. */
+  #endAt(chat: Uuid, at: UnixSeconds): boolean {
     let hasRested = false;
     for (const rest of this.#all.values()) {
       if (rest.chat !== chat || rest.isSaid === true || rest.what === 'row') continue;
-      if (pauseUntil(rest.until, now, rest.pause) === 0) continue;
-      rest.until = now;
+      if (this.#now() + pauseUntil(rest.until, this.#now(), rest.pause) <= at) continue;
+      rest.until = at;
       hasRested = true;
     }
+    return hasRested;
+  }
+  /**
+   * Something says that it is worth another try. The rests of that chat end, once in a while: nobody makes
+   * this device ask without end by it. The next rest is no shorter than it would have been. False when
+   * nothing of the chat rests. It is false as well when it was tried a moment ago: then it is tried again as
+   * soon as that is a while ago.
+   */
+  wake(chat: Uuid): boolean {
+    if (this.#isStranger(chat)) return false;
+    const now = this.#now();
+    const last = this.#woken.get(chat);
+    const { wakeAgainSeconds } = CLIENT_PACE;
+    // It lies ahead when it was put off by this very function, and no further than that.
+    const isAhead = last !== undefined && last > now && last - now <= wakeAgainSeconds;
+    if (last !== undefined && (isAhead || (last <= now && now - last < wakeAgainSeconds))) {
+      const next = isAhead ? last : last + wakeAgainSeconds;
+      if (this.#endAt(chat, next)) this.#woken.set(chat, next);
+      return false;
+    }
+    const hasRested = this.#endAt(chat, now);
     if (hasRested) this.#woken.set(chat, now);
     return hasRested;
   }

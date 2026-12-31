@@ -345,6 +345,31 @@ describe('a text its author took back', () => {
       expect(await ann.engine.kept.outgoing(await chatWith(ann, ben))).toEqual([]);
     },
   );
+  it.each([true, false])(
+    'stays when its author let the word go that was refused, also after the chat was lost: they write first %s',
+    async (isBen) => {
+      const { ann, ben, chat } = await pair();
+      const three = await ann.write(chat, 'three');
+      await rounds(ben);
+      world.office.fault = (route, device) =>
+        device === ann.id && route.endsWith('/texts') ? new ServerRefusal(404, 'not_found') : null;
+      await ann.engine.remove(chat, three);
+      await hours(12, ann);
+      const [word] = await ann.engine.kept.outgoing(chat);
+      expect(word?.content.t).toBe('remove');
+      expect(await chatsOf(ann.engine).discard({ message: word?.message ?? '' })).toBe(true);
+      world.office.fault = () => null;
+      lose();
+      await (isBen ? ben : ann).write(chat, 'hello');
+      await hours(3, ann, ben);
+      expect(await read(ann, ben)).toContain('me: three');
+      expect(await read(ben, ann)).toContain('other: three');
+      // Pressed once more, it is gone for both.
+      await ann.engine.remove(await chatWith(ann, ben), three);
+      await hours(2, ann, ben);
+      expect(await read(ben, ann)).not.toContain('other: three');
+    },
+  );
   it('is gone under every id it was sent with', async () => {
     const { ann, ben, chat } = await pair();
     const pin = await ann.write(chat, 'my PIN is 1234');

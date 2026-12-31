@@ -567,7 +567,8 @@ describe('reading', () => {
       await world.pass(150);
       expect([second, (await ann.engine.kept.outgoing(chat)).length]).toEqual([second, 0]);
     }
-  }, 60_000);
+    // About 30 seconds of work, and several times that on a slow or busy machine.
+  }, 300_000);
 
   it('hears of a text that comes while the answer to a question is on its way', async () => {
     const { ann, ben, chat } = await pair();

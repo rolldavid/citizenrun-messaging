@@ -33,7 +33,7 @@ import { LiveCore } from './live-core.ts';
 import { LOG_KEYS } from './log-keys.ts';
 import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
-import { PAUSES, PostError, ServerFault, stopsAll } from './post.ts';
+import { PAUSES, PostError, ServerFault, TOO_OLD, stopsAll } from './post.ts';
 import { Rests, inParts, pauseUntil } from './rests.ts';
 import type { Failing, InParts, Rest } from './rests.ts';
 import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './post.ts';
@@ -159,6 +159,11 @@ export class Engine {
   /** Who had no device, and when they were last looked for. */
   readonly #lookedFor = new Map<Uuid, UnixSeconds>();
   readonly #heads = new Map<Uuid, number>();
+  /**
+   * The same of a chat that was deleted before it opened here: only what was named since the question that is to
+   * tell where it truly ends.
+   */
+  readonly #headsSince = new Map<Uuid, number>();
   /** Chats this very application cannot read any further. The next one that is opened tries again. */
   readonly #needUpdate = new Set<Uuid>();
   readonly #heardOf = new Set<Uuid>();
@@ -174,6 +179,8 @@ export class Engine {
   #faultsInARow = 0;
   /** The last list of the chats came. What fails since then is not the server as a whole. */
   #isWell = false;
+  /** Nothing came of a round for want of the server or the network, and no answer has come since. */
+  #wasAway = false;
   #cancelRetry: (() => void) | null = null;
   #retryAt: UnixSeconds = 0;
   #cancelReport: (() => void) | null = null;
@@ -224,7 +231,22 @@ export class Engine {
     await kept.begin();
     const engine = new Engine(host, core, kept, input.onNews);
     engine.rests.begin((await kept.list('notes', RESTS)).map(({ value }) => value as Rest));
+    await engine.#fromTooOld();
     return engine;
+  }
+  /** Versions before took it for a no to the text that the server wanted a newer one, and asked the person. */
+  async #fromTooOld(): Promise<void> {
+    for (const { chat, hasOutgoing } of this.#kept.chats.values()) {
+      if (!hasOutgoing) continue;
+      const isLeft = (row: OutgoingRow) => row.state === 'refused' && row.refusal === TOO_OLD;
+      if (!(await this.#kept.outgoing(chat)).some(isLeft)) continue;
+      await this.#kept.move(async (move) => {
+        for (const row of (await this.#kept.outgoing(chat)).filter(isLeft)) {
+          move.putOutgoing({ ...row, state: 'not_sent', refusal: null });
+        }
+        move.changeChat(chat, { refusals: null });
+      });
+    }
   }
 
   private constructor(
@@ -359,6 +381,8 @@ export class Engine {
   /** An answer may be older than a frame that came while it was on its way. */
   #knowHead(chat: Uuid, head: number): void {
     this.#heads.set(chat, Math.max(head, this.#heads.get(chat) ?? 0));
+    const since = this.#headsSince.get(chat);
+    if (since !== undefined) this.#headsSince.set(chat, Math.max(head, since));
   }
   #listen(): void {
     if (this.#isListening || this.#isClosed) return;
@@ -483,6 +507,8 @@ export class Engine {
       try {
         const { chats: all, broken, isWhole, hasMoreRequests } = await this.#post.chats();
         this.#isWell = true;
+        // They are tried in this very round.
+        this.#isAnswered();
         for (const { chat } of all) {
           this.rests.went('row', chat);
           if (this.rests.went('missing', chat)) this.#noteRest('missing', chat, null);
@@ -501,6 +527,7 @@ export class Engine {
       } catch (error) {
         if (!(error instanceof ServerFault)) throw error;
         this.#isWell = false;
+        this.#wasAway = true;
         refusals.push(error);
       }
     });
@@ -1053,6 +1080,14 @@ export class Engine {
       const part = this.rests
         .inOrder('reading', wanted)
         .slice(0, PROTECTED_LIMITS.queuesPerRequest);
+      // An answer to what was asked for before a deletion says nothing of where the chat ended then.
+      const deleted = new Set<Uuid>();
+      for (const { chat } of part) {
+        if (this.#kept.chats.get(chat)?.isClearedUnopened !== true) continue;
+        deleted.add(chat);
+        // Two may ask at once, and what was named since the first of them counts for both.
+        if (!this.#headsSince.has(chat)) this.#headsSince.set(chat, 0);
+      }
       const failed = (chat: Uuid): void => {
         this.#fails('reading', chat);
         still.add(chat);
@@ -1068,6 +1103,7 @@ export class Engine {
       }
       for (const { chat } of came.alone) failed(chat);
       const { given: answers } = came;
+      if (answers.length > 0 && this.#isAnswered()) this.#wantRound();
       const notAsked = new Set(came.left.map(({ chat }) => chat));
       const hasMore = answers.some(({ more }) => more);
       const given = answers.flatMap((answer) => answer.chats);
@@ -1081,7 +1117,10 @@ export class Engine {
         const before = this.#kept.chats.get(chat)?.status?.place;
         await this.#byItself('reading', chat, () =>
           this.#inTurn(chat, async () => {
-            await this.#clearedTo(chat, head);
+            if (deleted.has(chat)) {
+              await this.#clearedTo(chat, Math.max(head, this.#headsSince.get(chat) ?? 0));
+              this.#headsSince.delete(chat);
+            }
             await this.#read(chat, arrived);
           }),
         );
@@ -1652,6 +1691,10 @@ export class Engine {
       }
       move.dropOutgoing(message);
       move.put('texts', message, row.chat, 0, null);
+      const { content } = row;
+      if (content.t === 'remove') {
+        await this.#reader.standsAgain(move, row.chat, content.message);
+      }
       const chat = move.chat(row.chat);
       const others = (await this.#kept.outgoing(row.chat)).filter((one) => one.message !== message);
       if (chat?.last === null && chat.cleared > 0 && others.length === 0) {
@@ -2086,7 +2129,9 @@ export class Engine {
     }
     const before = this.rests.whyOf(chat);
     const why = { reason, account, stood: this.#standsOf(chat) };
-    this.#noteRest('waiting', chat, this.rests.waits(chat, why, afterSeconds));
+    const isUnanswered = account !== null && this.#lists.isUnanswered(account);
+    const isForOther = !isUnanswered && !OF_SERVER.includes(reason);
+    this.#noteRest('waiting', chat, this.rests.waits(chat, why, afterSeconds, isForOther));
     if (this.rests.whyOf(chat)?.since !== before?.since) this.#kept.onStored([chat]);
     this.#roundIn(this.rests.nextAfter(this.#host.now()) ?? 0);
   }
@@ -2635,6 +2680,7 @@ export class Engine {
   async #stored(chat: Uuid, place: number, row: OutgoingRow, sealed: OutgoingText): Promise<void> {
     // It goes on: when the server wants a pause now, it is a short one again.
     this.#failures = 0;
+    if (this.#isAnswered()) this.#wantRound();
     const before = this.#kept.chats.get(chat)?.read;
     const known = this.#kept.chats.get(chat)?.status?.place ?? 0;
     const text = (await this.#kept.get('texts', row.message)) as TextRow | null;
@@ -4419,6 +4465,7 @@ export class Engine {
       if (pause !== null) this.#roundIn(pause);
     } catch (error) {
       if (error instanceof PostError) {
+        if (error.code === 'no_answer' || error.code === 'later') this.#wasAway = true;
         const isDevice = error.code === 'state_old' || error.code === 'device_gone';
         const isNo = error.code === 'refused';
         if (isNo) this.lastRefusal = { chat: null, route: error.route, reason: error.reason };
@@ -4461,6 +4508,12 @@ export class Engine {
     this.#state = state;
     this.#told = told;
     this.#onNews({ type: 'state', state });
+  }
+  /** The first answer after the server or the network was away: whatever waits is tried now. */
+  #isAnswered(): boolean {
+    if (!this.#wasAway) return false;
+    this.#wasAway = false;
+    return this.rests.back();
   }
   #retryLater(afterSeconds: number | null): void {
     const { retrySeconds } = CLIENT_PACE;
@@ -4623,6 +4676,8 @@ const asUnusable = (error: unknown): never => {
   if (!(error instanceof ProtectedError) || stepAfter(error.code) !== 'pass') throw error;
   throw new Unusable(error.code);
 };
+/** It is the server or the network that keeps a text waiting, and not the person it is for. */
+const OF_SERVER: readonly WaitReason[] = ['offline', 'later', 'paused'];
 /** What only a chat that is there can bring. */
 const IN_THE_CHAT: readonly WaitReason[] = ['not_in', 'no_protected_device', 'lists_missing'];
 /** In its group. Whoever was taken out can be brought in again, also at a place that was passed since. */

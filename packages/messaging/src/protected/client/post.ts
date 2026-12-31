@@ -117,18 +117,20 @@ export class ServerFault extends PostError {
 }
 /** Protected chats are closed for now, or these two people write to each other in no other way. */
 export const PAUSES: readonly (string | null)[] = ['protected_paused', 'chat_protected'];
+/** The server takes nothing from this version of the application any more. */
+export const TOO_OLD = 'upgrade_required';
 /** The session is over, or not tied to this device. */
 export const SIGNED_OUT = 'signed_out';
 /**
  * Whether an error stops everything: no connection, a session that is over, a device that is on no list,
- * or protected chats closed for everybody. Every other one is about the chat that was asked for, and the
+ * an application that is too old, or protected chats closed for everybody. Every other one is about the chat that was asked for, and the
  * others go on.
  */
 export function stopsAll(error: PostError): boolean {
   const { code, reason } = error;
   if (error instanceof ServerFault || code === 'refused' || code === 'read_first') return false;
   if (code !== 'later') return true;
-  return reason === 'protected_paused' || reason === 'proof_invalid' || reason === SIGNED_OUT;
+  return [SIGNED_OUT, TOO_OLD, 'protected_paused', 'proof_invalid'].includes(reason ?? '');
 }
 
 /** A change or a start as it waits on this device and is posted, the same each time. */
