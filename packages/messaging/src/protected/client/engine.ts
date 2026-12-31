@@ -2108,6 +2108,7 @@ export class Engine {
     if (row.isOver) {
       if (next === undefined || this.#isFollowed(chat)) return 'nothing_left';
       if (isAsked(row) && !isDeclined(row)) throw new Waits('request');
+      if ((await this.#beginningBefore(row, next)) !== null) throw new Waits('later');
       if (await this.#oldestFirst(chat)) return 'went';
       if (await this.#isNotToday(next)) return 'went';
       return this.#beginAnew(chat, next);
@@ -2233,7 +2234,8 @@ export class Engine {
   /**
    * When both begin a chat at the same moment, one of the two beginnings gives way, and its text comes over
    * into the chat of the other one. Until the server has answered it, nothing written later goes there:
-   * it would stand above the earlier one. The chat in question, or null.
+   * it would stand above the earlier one. The same goes for what still waits in a chat the server names no
+   * more, when it had lost one and has it again. The chat in question, or null.
    */
   async #beginningBefore(
     { chat, people, kind }: ChatRow,
@@ -2241,10 +2243,16 @@ export class Engine {
   ): Promise<Uuid | null> {
     if (kind !== 'dm') return null;
     for (const one of this.#kept.chats.values()) {
-      if (one.chat === chat || one.pending?.way !== 'start' || !isPair(one.people, people))
-        continue;
+      if (one.chat === chat || !isPair(one.people, people)) continue;
+      const isBeginning = one.pending?.way === 'start';
+      const isLeft = this.#unnamed.has(one.chat) && !this.#isFollowed(one.chat);
+      if (!isBeginning && !isLeft) continue;
       const [first] = (await this.#kept.outgoing(one.chat)).filter(({ state }) => !isStuck(state));
-      if (first !== undefined && (next === null || first.time <= next.time)) return one.chat;
+      if (first === undefined) continue;
+      if (next === null || first.time < next.time) return one.chat;
+      if (first.time > next.time) continue;
+      // Of two that are left only one waits for the other.
+      if (isBeginning || first.message < next.message) return one.chat;
     }
     return null;
   }

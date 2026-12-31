@@ -850,6 +850,39 @@ describe('a text that another one crossed', () => {
   });
 });
 
+describe('texts written while the server has a lost chat again', () => {
+  it.each(['it stays', 'it is lost once more'])(
+    'come behind the one whose answer is still awaited in the other chat: %s',
+    async (then) => {
+      const { ann, ben, chat } = await pair();
+      const before = world.office.chats.get(chat);
+      if (before === undefined) throw new Error('The server has no such chat.');
+      lose();
+      await ann.write(chat, 'three');
+      await hours(2, ann, ben);
+      const later = await chatWith(ann, ben);
+      expect(later).not.toBe(chat);
+      world.office.fault = (route) => (route === 'POST /chat-queues/{id}/texts' ? 'silent' : null);
+      void ann.write(later, 'four');
+      await world.settled();
+      world.office.fault = () => null;
+      lose();
+      world.office.chats.set(chat, before);
+      void ann.engine.sync();
+      await world.settled();
+      const { chats } = ann.engine.kept;
+      expect([chats.has(chat), chats.has(later)]).toEqual([true, true]);
+      if (then !== 'it stays') lose();
+      void ann.write(chat, 'five');
+      await world.pass(300);
+      await hours(4, ann, ben);
+      const [wrote, got] = await bothRead(ann, ben);
+      expect(got?.slice(-2)).toEqual(['four', 'five']);
+      expect(wrote?.slice(-2)).toEqual(['four', 'five']);
+    },
+  );
+});
+
 describe('"Delete message" pressed while the text is on its way to another chat', () => {
   const shownTo = async (who: Device, other: Device): Promise<string[]> => {
     const thread = await chatsOf(who.engine).thread({
