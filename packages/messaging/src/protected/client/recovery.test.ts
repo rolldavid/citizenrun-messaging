@@ -21,7 +21,7 @@ const now = kit().start();
 const DAY = 86_400;
 let made = 0;
 const refused = (code: string) => ({ code });
-const lineOf = (chat: Uuid) => ({
+const lineOf = (chat: Uuid, body = 'hello') => ({
   a: 'text' as const,
   line: {
     chat,
@@ -29,7 +29,7 @@ const lineOf = (chat: Uuid) => ({
     from: ANN,
     time: now,
     replyTo: null,
-    content: { t: 'text', body: 'hello', files: [] } as const,
+    content: { t: 'text', body, files: [] } as const,
     files: [],
   },
 });
@@ -485,6 +485,74 @@ describe('the copy of the chats', () => {
     await expect(phone.core.recovery.front('a'.repeat(46 * 1024), now)).rejects.toMatchObject(
       refused('archive_full'),
     );
+  });
+
+  it('holds half a megabyte of lines in one piece', async () => {
+    const { world, phone } = await World.begin();
+    const { passkey: by } = await world.addPasskey(phone, 1);
+    const long = lineOf(LINE.line.chat, 'a'.repeat(2_000));
+    const room = Math.floor((512 * 1_024 - 2) / (JSON.stringify(long).length + 1));
+    const lines = Array.from({ length: room }, () => long);
+    await world.writes(phone, 1, lines);
+    await world.front(phone, 'a large one');
+    const { phone: fresh } = await world.comesBack(by.device, 1);
+    expect((await world.read(fresh, 1)).lines).toEqual(lines);
+    const more = { number: 2, revision: 1, lines: [...lines, long] };
+    await expect(phone.core.recovery.piece(more, now)).rejects.toMatchObject(refused('malformed'));
+  });
+
+  it('uses the number of a piece again once its lines are in another one', async () => {
+    const { world, phone } = await World.begin();
+    const { passkey: by } = await world.addPasskey(phone, 1);
+    await world.writes(phone, 1, [LINE]);
+    await world.writes(phone, 2, [OTHER]);
+    await world.front(phone, 'small ones');
+    const [size, old] = [world.bytes(0).length, world.bytes(2)];
+    await world.writes(phone, 1, [LINE, OTHER]);
+    await world.front(phone, 'small ones');
+    // A line stands there twice for a while, and none is missing.
+    const { phone: between } = await world.comesBack(by.device, 1);
+    expect((await world.read(between, 1)).lines).toEqual([LINE, OTHER]);
+    expect((await world.read(between, 2)).lines).toEqual([OTHER]);
+
+    await world.writes(phone, 2, []);
+    await world.front(phone, 'small ones');
+    const next = lineOf('00000000-0000-4000-8000-000000000003');
+    await world.writes(phone, 2, [next]);
+    await world.front(phone, 'small ones');
+    expect(world.bytes(0).length).toBe(size);
+    const { phone: fresh, front } = await world.comesBack(by.device, 1);
+    expect(front?.pieces).toHaveLength(2);
+    await expect(fresh.core.recovery.read(2, old)).rejects.toMatchObject(refused('archive_older'));
+    expect((await world.read(fresh, 1)).lines).toEqual([LINE, OTHER]);
+    expect((await world.read(fresh, 2)).lines).toEqual([next]);
+  });
+
+  it('takes new texts under the numbers it has when its front is full', async () => {
+    const { world, phone } = await World.begin();
+    await world.addPasskey(phone, 1);
+    await world.writes(phone, 1, []);
+    // So much of the client's own that one more place in the index is one too many.
+    let [fits, over] = [0, 46 * 1_024];
+    while (over - fits > 1) {
+      const middle = Math.floor((fits + over) / 2);
+      const isIn = await phone.core.recovery.front('a'.repeat(middle), now).then(
+        () => true,
+        () => false,
+      );
+      if (isIn) fits = middle;
+      else over = middle;
+    }
+    const data = 'a'.repeat(fits);
+    await world.front(phone, data);
+    const one = { number: 2, revision: 1, lines: [LINE] };
+    phone.keep(await phone.core.recovery.piece(one, now));
+    const full = refused('archive_full');
+    await expect(phone.core.recovery.front(data, now)).rejects.toMatchObject(full);
+    await phone.does((core) => core.recovery.found(2, null));
+    await world.writes(phone, 1, [LINE]);
+    await world.front(phone, data);
+    expect((await world.read(phone, 1)).lines).toEqual([LINE]);
   });
 
   it('is read after a fresh start, by the passkey of then', async () => {
