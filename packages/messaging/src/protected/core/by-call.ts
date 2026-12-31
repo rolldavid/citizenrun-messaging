@@ -210,6 +210,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
           const { lines, ...rest } = await ask<AsText>('recovery.read', { number, bytes });
           return { ...rest, lines: JSON.parse(lines) as ArchiveLine[] };
         },
+        found: (number, bytes) => ask('recovery.found', { number, bytes }),
         front: (data, now) => ask('recovery.front', { data, now }),
         taken: (revision) => ask('recovery.taken', { revision }),
         restore: (held, given, now) =>

@@ -297,7 +297,6 @@ fn no_number_of_false_seeds_pushes_the_right_one_out() {
             }
             world.open(later).unwrap();
             world.seen(later).unwrap();
-            world.read(later, 2).unwrap();
             world.front(later, "new");
             let fronts = [front(&world)];
             let Comes {
@@ -354,6 +353,36 @@ fn a_piece_says_which_seed_was_right_when_no_key_does() {
     let (given, fronts) = ([newest(&world, by)], [front(&world)]);
     let Comes { at, .. } = comes_with(&mut world, by, &given, &fronts);
     assert_eq!(world.read(at, 2).unwrap(), text("written with the second"));
+}
+
+/// A phone wrote a piece again, with the front that names it, and is lost. The laptop takes it off. The new key
+/// names the last front the laptop knows, so it looks right before: else the server puts the front of before
+/// back, whose piece it has no more, and the one there is of a device that has gone.
+#[test]
+fn what_a_lost_phone_wrote_again_stays_when_the_laptop_looked_before_it_took_it_off() {
+    let (mut world, by, phone) = robbed();
+    world.seen(0).unwrap();
+    settle_among(&mut world, &[0, phone]);
+    let before = front(&world);
+    let old = world.read(phone, 1).unwrap();
+    let new = old.replace("all of it", "all of it, and more");
+    world.piece(phone, 1, &new);
+    world.front(phone, "of the phone");
+    let last = Named {
+        revision: world.pieces[&FRONT].revision,
+        hash: Hex(c().hash(&front(&world)).unwrap()),
+    };
+    world.seen(0).unwrap();
+    world.removes(0, phone);
+    world.open(0).unwrap();
+    assert_eq!(key_of(&world, 0).front, Some(last));
+    assert_ne!(front(&world), before);
+    world.seen(0).unwrap();
+    assert_eq!(world.read(0, 1).unwrap(), new);
+    world.front(0, "goes on");
+    let (back, seen) = world.comes(by, 9);
+    assert!(seen.is_some_and(|seen| !seen.is_behind && !seen.is_damaged));
+    assert_eq!(world.read(back, 1).unwrap(), new);
 }
 
 /// The right seeds, and the name of a front that nobody can reach.
@@ -792,6 +821,8 @@ fn a_seed_that_the_thief_keeps_hides_nothing() {
     world.take_keys(Some(keys));
     world.open(0).unwrap();
     assert_eq!(world.read(0, 1).unwrap(), text("all of it"));
+    let core = &mut world.devices[0];
+    core.recovery_seen(Some(&false_front)).unwrap();
     world.front(0, "after");
     let (_, seen) = world.comes(by, 9);
     let seen = seen.unwrap();
@@ -962,8 +993,6 @@ fn the_fronts_of_a_thief_who_went_keep_nobody_from_writing() {
     world.open(honest).unwrap();
     let seen = world.seen(honest).unwrap().unwrap();
     assert_eq!((&seen.data[..], seen.revision), ("true", 1));
-    // It was taken, and the front of now does not name it.
-    world.read(honest, 2).unwrap();
     world.front(honest, "new");
     assert_eq!(world.pieces[&FRONT].revision, 2);
     // Now that one binds, and nobody goes back behind it.
@@ -1514,6 +1543,11 @@ fn a_front_under_a_version_that_was_left_out_stops_nobody() {
         assert!(seen.is_damaged && numbers(&seen) == [2, 1]);
         // Nobody could open what the server has now.
         assert_eq!(state(&world.devices[honest], NOW), RecoveryState::Stale);
+        // After a key it looks once more, for that one might open what it could not read.
+        world.open(honest).unwrap();
+        let early = world.devices[honest].recovery_front("new", NOW).err();
+        assert_eq!(early, Some(Error::ArchiveOlder));
+        world.seen(honest).unwrap();
         if newest(&world, by) != given[2] {
             given.push(newest(&world, by));
         }

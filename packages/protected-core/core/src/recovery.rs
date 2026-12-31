@@ -59,6 +59,12 @@ pub struct RecoveryRecord {
     is_restoring: bool,
 }
 impl RecoveryRecord {
+    /// Whether the server took what was made before is known to nobody any more.
+    pub fn starts_again(&mut self) {
+        if let Some(copy) = &mut self.copy {
+            copy.shelf.doubt();
+        }
+    }
     pub fn is_empty(&self) -> bool {
         let Self {
             copy,
@@ -176,6 +182,8 @@ pub struct CopyView {
     pub version: u32,
     pub is_key_old: bool,
     pub front: Option<u32>,
+    /// The numbers of the pieces of which this device does not know whether the server has them.
+    pub in_doubt: Vec<u32>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -553,6 +561,7 @@ impl Core {
             version: copy.key.version(),
             is_key_old,
             front: (copy.shelf.is_known).then(|| copy.shelf.front.map_or(0, |is| is.revision)),
+            in_doubt: copy.shelf.doubts.keys().copied().collect(),
         });
         Ok(RecoveryView {
             state,
@@ -913,7 +922,10 @@ impl Core {
         let version = copy.key.version();
         let is_due = copy.key.at < own.left_at() || version != copy.newest || from != version;
         let view = match piece {
-            None => None,
+            None => {
+                copy.shelf.doubt();
+                None
+            }
             Some(piece) => {
                 let (time, by, opens) = (piece.time, piece.by, piece.opens.clone());
                 let (mut is_behind, is_unconfirmed) = copy.doubts(&own, &piece, from);
@@ -1006,6 +1018,10 @@ impl Core {
             return Ok(false);
         };
         let opens = self.take_key(key)?;
+        // This key may open the front that nothing here could read. What it names would be left out.
+        if let Some(copy) = self.recovery.copy.as_mut().filter(|_| opens) {
+            copy.shelf.is_known &= copy.written_at > 0 || copy.shelf.front.is_none();
+        }
         self.save_recovery()?;
         Ok(opens)
     }
@@ -1183,12 +1199,34 @@ impl Core {
         Ok(written)
     }
 
+    /// What the server has now under the number of a piece this device made. Nobody has to be able to read it.
+    pub fn recovery_found(&mut self, number: u32, bytes: Option<&[u8]>) -> Result<()> {
+        if number == FRONT {
+            return Err(Error::Malformed);
+        }
+        let shelf = &self.copy_mut()?.shelf;
+        if !shelf.doubts.contains_key(&number) && !shelf.made.contains_key(&number) {
+            return Ok(());
+        }
+        // The very one, one made before it under the same revision, or one of another device.
+        let read = bytes.map(|bytes| readable(self.recovery_read(number, bytes)));
+        match read.transpose() {
+            Ok(_) | Err(Error::ArchiveOlder | Error::CopyKeyUnavailable) => {}
+            Err(error) => return Err(error),
+        }
+        self.copy_mut()?.shelf.settle(number);
+        self.save_recovery()
+    }
+
     /// The front names every piece this device knows of. It counts when the server has taken it.
     pub fn recovery_front(&mut self, data: &str, now: u64) -> Result<WrittenPiece> {
         self.must_be_active()?;
         let shelf = &self.copy_now()?.shelf;
         if !shelf.is_known {
             return Err(Error::ArchiveOlder);
+        }
+        if !shelf.doubts.is_empty() {
+            return Err(Error::PieceInDoubt);
         }
         let revision = shelf.front.map_or(0, |is| is.revision) + 1;
         if revision > COPY_COUNT_MAX {

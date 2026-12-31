@@ -1,5 +1,6 @@
 import {
   PROTECTED_LIMITS,
+  ProtectedError,
   type ArchiveFront,
   type CopyKeys,
   type DeviceClass,
@@ -68,8 +69,10 @@ type Shelf = {
   index: Index;
   /** Pieces newer than what the front names, that were read. */
   ahead: Index;
-  /** Those this device made. The server may have refused them, so a look at the front forgets them. */
+  /** Those this device made. */
   made: Index;
+  /** Those of them of which it does not know whether the server has them. No front is written before that. */
+  doubts: Index;
   /** The front this device wrote last, until the server has taken it. */
   written: { front: Named; index: Index; at: number } | null;
 };
@@ -141,6 +144,7 @@ const newShelf = (): Shelf => ({
   index: {},
   ahead: {},
   made: {},
+  doubts: {},
   written: null,
 });
 const versionOf = (key: Key): number => key.seeds.at(-1)?.version ?? 0;
@@ -338,6 +342,7 @@ function setFront(shelf: Shelf, front: Named, by: Uuid, given: Index): void {
     );
   shelf.ahead = newer(shelf.ahead);
   shelf.made = newer(shelf.made);
+  shelf.doubts = newer(shelf.doubts);
   if (shelf.written !== null && shelf.written.front.revision <= front.revision) {
     shelf.written = null;
   }
@@ -378,7 +383,7 @@ function takeFront(
   if (piece.hasNoKey && !isTurning) return refuse('copy_key_unavailable');
   const index = piece.text === null ? shelf.index : piece.index;
   setFront(shelf, { revision: piece.revision, hash: piece.hash }, piece.by, index);
-  shelf.made = {};
+  doubt(shelf);
   return piece.text;
 }
 type Doubts = { isBehind: boolean; isUnconfirmed: boolean };
@@ -401,7 +406,18 @@ function takeNone(entries: readonly Entry[], shelf: Shelf, key: Key): void {
   shelf.isKnown = true;
   shelf.front = null;
   shelf.by = null;
+  doubt(shelf);
+}
+function doubt(shelf: Shelf): void {
+  shelf.doubts = { ...shelf.doubts, ...shelf.made };
   shelf.made = {};
+}
+const without = (of: Index, piece: number): Index =>
+  Object.fromEntries(Object.entries(of).filter(([number]) => Number(number) !== piece));
+/** It is known what the server has under this number. */
+function settle(shelf: Shelf, number: number): void {
+  shelf.doubts = without(shelf.doubts, number);
+  shelf.made = without(shelf.made, number);
 }
 function takePiece(shelf: Shelf, piece: OpenedPiece) {
   const { text } = piece;
@@ -414,6 +430,10 @@ function takePiece(shelf: Shelf, piece: OpenedPiece) {
   if (isLater && (ahead === undefined || ahead.revision <= piece.revision)) {
     shelf.ahead[piece.number] = { revision: piece.revision, hash: piece.hash };
   }
+  // Its place is taken, by the very one or by another.
+  const isPast = (own: Named | undefined) => own !== undefined && own.revision <= piece.revision;
+  if (isPast(shelf.doubts[piece.number])) shelf.doubts = without(shelf.doubts, piece.number);
+  if (isPast(shelf.made[piece.number])) shelf.made = without(shelf.made, piece.number);
   return { revision: piece.revision, text };
 }
 const frontOf = (
@@ -458,16 +478,17 @@ function keyIn({ key, keyHash, by }: SealedKey): Key {
   if (newest === undefined || fakeHash(newest.seed) !== keyHash) return refuse('archive_damaged');
   return { ...key, by, sure: [newest.version], told: {}, denied: [], answered: [] };
 }
-/** Null: a device of the list, or the server, gave something that holds nothing. */
-function readable<T>(read: () => T): T | null {
+/** Null: it was refused with one of these. */
+function unless<T>(codes: readonly string[], work: () => T): T | null {
   try {
-    return read();
+    return work();
   } catch (error) {
-    const code = error instanceof Error && 'code' in error ? error.code : null;
-    if (code !== 'archive_damaged' && code !== 'malformed') throw error;
+    if (!(error instanceof ProtectedError && codes.includes(error.code))) throw error;
     return null;
   }
 }
+/** Null: a device of the list, or the server, gave something that holds nothing. */
+const readable = <T>(read: () => T): T | null => unless(['archive_damaged', 'malformed'], read);
 function openPiece(
   entries: readonly Entry[],
   key: Key,
@@ -597,6 +618,24 @@ export function fakeRecovery(host: RecoveryHost) {
       if (code !== 'archive_older' && code !== 'archive_damaged') throw error;
       return null;
     }
+  };
+  const read = (number: number, bytes: Uint8Array) => {
+    if (number === 0) return refuse('malformed');
+    const { identity } = fromBytes<Piece>(bytes, 'piece');
+    const linesOf = ({ revision, text }: { revision: number; text: string }) => ({
+      revision,
+      lines: JSON.parse(text) as [],
+    });
+    if (former !== null && former.entries[0]?.identity === identity) {
+      const piece = openPiece(former.entries, former.key, number, bytes);
+      return { writes: [], ...linesOf(takePiece(former.shelf, piece)) };
+    }
+    if (!host.isOnOwnList()) return refuse('device_not_active');
+    const copy = kept.copy ?? refuse('copy_key_unavailable');
+    const piece = openPiece(list(), copy.key, number, bytes);
+    const lines = linesOf(takePiece(copy.shelf, piece));
+    learnFrom(copy, piece);
+    return { writes: [written()], ...lines };
   };
   const newKey = (at: number): Key => ({
     ...unknownKey(host.id()),
@@ -871,6 +910,7 @@ export function fakeRecovery(host: RecoveryHost) {
             version: versionOf(copy.key),
             isKeyOld,
             front: copy.shelf.isKnown ? (copy.shelf.front?.revision ?? 0) : null,
+            inDoubt: Object.keys(copy.shelf.doubts).map(Number),
           },
         };
       }),
@@ -982,7 +1022,15 @@ export function fakeRecovery(host: RecoveryHost) {
               (version === newest.version && read.keyHash !== fakeHash(newest.seed)));
           if (isInstead) undoKey();
           const key = readable(() => keyIn(read));
-          if (key !== null) return { opens: takeKey(key), writes: [written()] };
+          if (key !== null) {
+            const opens = takeKey(key);
+            // This key may open the front that nothing here could read. What it names would be left out.
+            const of = opens ? kept.copy : null;
+            if (of !== null && of.writtenAt === 0 && of.shelf.front !== null) {
+              of.shelf.isKnown = false;
+            }
+            return { opens, writes: [written()] };
+          }
           const { copy } = kept;
           if (copy !== null) {
             close(copy, copy.key.copy === read.key.copy ? version : copy.newest);
@@ -1054,24 +1102,18 @@ export function fakeRecovery(host: RecoveryHost) {
         copy.writtenAt = data === null ? 0 : piece.time;
         return { writes: [written()], front: frontOf(copy.shelf, data, doubts) };
       }),
-    read: (number, bytes) =>
+    read: (number, bytes) => call(() => read(number, bytes)),
+    found: (number, bytes) =>
       call(() => {
         if (number === 0) return refuse('malformed');
-        const { identity } = fromBytes<Piece>(bytes, 'piece');
-        const linesOf = ({ revision, text }: { revision: number; text: string }) => ({
-          revision,
-          lines: JSON.parse(text) as [],
-        });
-        if (former !== null && former.entries[0]?.identity === identity) {
-          const piece = openPiece(former.entries, former.key, number, bytes);
-          return { writes: [], ...linesOf(takePiece(former.shelf, piece)) };
+        const { shelf } = kept.copy ?? refuse('copy_key_unavailable');
+        if (!(number in shelf.doubts) && !(number in shelf.made)) return { writes: [] };
+        if (bytes !== null) {
+          const passed = ['archive_damaged', 'malformed', 'archive_older', 'copy_key_unavailable'];
+          unless(passed, () => read(number, bytes));
         }
-        if (!host.isOnOwnList()) return refuse('device_not_active');
-        const copy = kept.copy ?? refuse('copy_key_unavailable');
-        const piece = openPiece(list(), copy.key, number, bytes);
-        const read = linesOf(takePiece(copy.shelf, piece));
-        learnFrom(copy, piece);
-        return { writes: [written()], ...read };
+        settle(shelf, number);
+        return { writes: [written()] };
       }),
     piece: ({ number, revision, lines }, now) =>
       call(() => {
@@ -1093,6 +1135,7 @@ export function fakeRecovery(host: RecoveryHost) {
         const copy = copyNow();
         const { shelf } = copy;
         if (!shelf.isKnown) return refuse('archive_older');
+        if (Object.keys(shelf.doubts).length > 0) return refuse('piece_in_doubt');
         const next = (shelf.front?.revision ?? 0) + 1;
         if (next > PROTECTED_LIMITS.turnMax) return refuse('archive_full');
         const index = { ...shelf.index };
@@ -1190,6 +1233,7 @@ export function fakeRecovery(host: RecoveryHost) {
     written,
     read: (value: unknown): void => {
       kept = value as Stored;
+      if (kept.copy !== null) doubt(kept.copy.shelf);
     },
     /** True: this entry brought the device back, and it is active. */
     cameBack: (entry: Entry): boolean => {

@@ -1128,7 +1128,6 @@ fn two_with_a_piece() -> (World, Uid, usize) {
 /// Made, and never on the server.
 fn lost(world: &mut World, at: usize, number: u32, revision: u32) -> WrittenPiece {
     let made = world.devices[at].recovery_piece(number, revision, &text("lost"), NOW);
-    world.again(at);
     made.unwrap()
 }
 /// Whoever wants a piece that the front names gets it, in that very revision.
@@ -1159,8 +1158,21 @@ fn a_front_names_no_piece_that_was_refused() {
     world.piece(0, 1, &text("one more"));
     world.front(0, "of the other");
     world.seen(b).unwrap();
-    assert_eq!(world.read(b, 2).unwrap(), text("two"));
+    // It has no yes for either, so it says so and writes no front, also after a new start.
+    let in_doubt = |world: &World| {
+        let state = world.devices[b].recovery_state(NOW).unwrap();
+        state.copy.unwrap().in_doubt
+    };
+    let refused = Some(Error::PieceInDoubt);
+    assert_eq!(in_doubt(&world), [2, 3]);
+    assert_eq!(world.devices[b].recovery_front("", NOW).err(), refused);
+    world.found(b, 2);
+    assert_eq!(in_doubt(&world), [3]);
+    assert_eq!(world.devices[b].recovery_front("", NOW).err(), refused);
     world.piece(b, 1, &text("goes on"));
+    assert_eq!(world.devices[b].recovery_front("", NOW).err(), refused);
+    world.found(b, 3);
+    assert!(in_doubt(&world).is_empty());
     world.front(b, "goes on");
     world.seen(0).unwrap();
     has_all(&mut world, by);
@@ -1179,21 +1191,180 @@ fn a_front_names_no_piece_that_was_refused_when_there_is_no_front_yet() {
     world.seen(0).unwrap();
     lost(&mut world, 0, 5, 1);
     world.seen(0).unwrap();
+    let refused = world.devices[0].recovery_front("", NOW).err();
+    assert_eq!(refused, Some(Error::PieceInDoubt));
+    world.found(0, 5);
     world.piece(0, 1, &text("one"));
     world.front(0, "first");
     has_all(&mut world, by);
 }
 
 #[test]
-fn a_piece_that_arrived_without_an_answer_is_named_once_it_was_read() {
+fn a_piece_that_arrived_without_an_answer_is_named_all_the_same() {
+    for reads in [true, false] {
+        let (mut world, by, b) = two_with_a_piece();
+        let made = lost(&mut world, b, 2, 2);
+        world.pieces.insert(2, made);
+        world.seen(b).unwrap();
+        world.seen(b).unwrap();
+        let refused = world.devices[b].recovery_front("", NOW).err();
+        assert_eq!(refused, Some(Error::PieceInDoubt));
+        if reads {
+            assert_eq!(world.read(b, 2).unwrap(), text("lost"));
+        } else {
+            world.found(b, 2);
+        }
+        world.front(b, "goes on");
+        world.seen(0).unwrap();
+        has_all(&mut world, by);
+    }
+}
+
+/// What lies there in its place may be anything, and nobody has to be able to read it.
+#[test]
+fn something_else_in_its_place_is_no_doubt_any_more() {
     let (mut world, by, b) = two_with_a_piece();
-    let made = lost(&mut world, b, 2, 2);
-    world.pieces.insert(2, made);
+    lost(&mut world, b, 2, 2);
     world.seen(b).unwrap();
-    assert_eq!(world.read(b, 2).unwrap(), text("lost"));
+    // It is made once more, and the server says that it took it.
+    world.piece(b, 2, &text("again"));
     world.front(b, "goes on");
     world.seen(0).unwrap();
     has_all(&mut world, by);
+
+    lost(&mut world, b, 2, 3);
+    world.seen(b).unwrap();
+    assert_eq!(
+        world.devices[b].recovery_read(2, b"x"),
+        Err(Error::Malformed)
+    );
+    world.devices[b].recovery_found(2, Some(b"x")).unwrap();
+    // One that is in no doubt is a matter of `read`, and nothing comes of it here.
+    world.devices[b].recovery_found(9, Some(b"x")).unwrap();
+    world.again(b);
+    world.front(b, "goes on");
+    world.seen(0).unwrap();
+    has_all(&mut world, by);
+}
+
+/// Nothing holds up that a device goes, and what was in doubt stays so.
+#[test]
+fn a_doubt_keeps_no_device_on_the_list() {
+    let (mut world, by, b) = two_with_a_piece();
+    world.seen(0).unwrap();
+    let made = lost(&mut world, 0, 3, 1);
+    world.pieces.insert(3, made);
+    world.seen(0).unwrap();
+    let version = world.version;
+    world.removes(0, b);
+    assert!(world.version > version);
+    world.open(0).unwrap();
+    world.seen(0).unwrap();
+    let refused = world.devices[0].recovery_front("", NOW).err();
+    assert_eq!(refused, Some(Error::PieceInDoubt));
+    world.found(0, 3);
+    world.front(0, "goes on");
+    has_all(&mut world, by);
+}
+
+/// Written twice under one revision, for the first answer was lost: the first one is there.
+#[test]
+fn the_first_of_two_that_were_made_for_one_revision_is_named_when_it_arrived() {
+    let (mut world, by, b) = two_with_a_piece();
+    let first = lost(&mut world, b, 2, 2);
+    lost(&mut world, b, 2, 2);
+    world.pieces.insert(2, first);
+    world.seen(b).unwrap();
+    world.found(b, 2);
+    world.front(b, "goes on");
+    world.seen(0).unwrap();
+    has_all(&mut world, by);
+}
+
+/// The bytes of a read may have been fetched before the piece was sent.
+#[test]
+fn an_older_one_that_is_read_says_nothing_of_a_later_one() {
+    let (mut world, by, b) = two_with_a_piece();
+    let made = lost(&mut world, b, 2, 2);
+    world.seen(b).unwrap();
+    world.read(b, 2).unwrap();
+    let refused = world.devices[b].recovery_front("", NOW).err();
+    assert_eq!(refused, Some(Error::PieceInDoubt));
+    world.pieces.insert(2, made);
+    world.found(b, 2);
+    world.front(b, "goes on");
+    world.seen(0).unwrap();
+    has_all(&mut world, by);
+}
+
+/// The page closed before the answer came, and nobody looked at the front since.
+#[test]
+fn after_a_new_start_what_was_made_is_in_doubt() {
+    let (mut world, _, b) = two_with_a_piece();
+    let core = &mut world.devices[b];
+    core.recovery_piece(2, 2, &text("lost"), NOW).unwrap();
+    assert!(core.recovery_front("", NOW).is_ok());
+    world.again(b);
+    let refused = world.devices[b].recovery_front("", NOW).err();
+    assert_eq!(refused, Some(Error::PieceInDoubt));
+}
+
+/// A look at the front does it as well, on a page that stays open.
+#[test]
+fn a_look_at_the_front_brings_the_doubt_without_a_new_start() {
+    let (world, _, b) = two_with_a_piece();
+    let front = world.pieces[&0].bytes.0.clone();
+    let mut empty = World::new();
+    empty.add_passkey(0, 9);
+    for (mut world, at, front) in [(world, b, Some(front)), (empty, 0, None)] {
+        world.seen(at).unwrap();
+        let core = &mut world.devices[at];
+        let made = core.recovery_piece(7, 1, &text("lost"), NOW).unwrap();
+        assert!(core.recovery_front("", NOW).is_ok());
+        core.recovery_seen(front.as_deref()).unwrap();
+        let refused = Some(Error::PieceInDoubt);
+        assert_eq!(core.recovery_front("", NOW).err(), refused);
+        assert_eq!(core.recovery_found(0, None), Err(Error::Malformed));
+        core.recovery_found(7, None).unwrap();
+        assert!(core.recovery_front("", NOW).is_ok());
+        // The server refused one before anybody looked, or said yes to it.
+        core.recovery_piece(7, 1, &text("lost"), NOW).unwrap();
+        core.recovery_found(7, None).unwrap();
+        core.recovery_seen(front.as_deref()).unwrap();
+        assert!(core.recovery_front("", NOW).is_ok());
+        core.recovery_piece(7, 1, &text("lost"), NOW).unwrap();
+        core.recovery_found(7, Some(&made.bytes.0)).unwrap();
+        core.recovery_seen(front.as_deref()).unwrap();
+        assert!(core.recovery_front("", NOW).is_ok());
+    }
+}
+
+/// Who makes the next key looks at the front as well.
+#[test]
+fn a_new_key_puts_what_was_made_in_doubt_and_loses_none_of_it() {
+    for has_front in [true, false] {
+        let (mut world, by, at) = if has_front {
+            two_with_a_piece()
+        } else {
+            let mut world = World::new();
+            let by = world.add_passkey(0, 9);
+            world.seen(0).unwrap();
+            (world, by, 0)
+        };
+        let made = lost(&mut world, at, 3, 1);
+        world.pieces.insert(3, made);
+        world.turn(at);
+        let refused = world.devices[at].recovery_front("", NOW).err();
+        assert_eq!(refused, Some(Error::PieceInDoubt));
+        world.read(at, 3).unwrap();
+        world.front(at, "goes on");
+        if has_front {
+            // The key is one of a later device, so this one makes the next.
+            world.open(0).unwrap();
+            world.turn(0);
+        }
+        has_all(&mut world, by);
+    }
 }
 
 /// Too large for one request: the pieces go first, and the front after them.
@@ -1205,6 +1376,7 @@ fn a_front_names_what_was_made_before_it_and_stays_good_until_a_newer_one() {
     let front = world.devices[b].recovery_front("both", NOW).unwrap();
     // One more while the front is on its way, and a look at the front of before.
     let four = lost(&mut world, b, 4, 1);
+    world.again(b);
     world.pieces.extend([(2, two), (3, three)]);
     world.devices[b].recovery_taken(front.revision).unwrap();
     world.pieces.insert(0, front.clone());
@@ -1212,6 +1384,7 @@ fn a_front_names_what_was_made_before_it_and_stays_good_until_a_newer_one() {
     world.seen(0).unwrap();
     has_all(&mut world, by);
     world.pieces.insert(4, four);
+    world.found(b, 4);
     world.front(b, "with the fourth");
     world.seen(0).unwrap();
     has_all(&mut world, by);
@@ -1225,6 +1398,7 @@ fn a_piece_that_was_read_stays_named_when_an_own_one_was_refused() {
     world.read(b, 2).unwrap();
     lost(&mut world, b, 2, 3);
     world.seen(b).unwrap();
+    world.found(b, 2);
     world.front(b, "goes on");
     world.seen(0).unwrap();
     has_all(&mut world, by);
