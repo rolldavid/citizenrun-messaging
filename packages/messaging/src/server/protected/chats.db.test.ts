@@ -33,6 +33,7 @@ import {
   ref,
   rosterFor,
   say,
+  secondPhone,
   send,
   start,
   textOf,
@@ -41,7 +42,7 @@ import {
   two,
   writes,
 } from './testing/chats.ts';
-import { SECONDS, deviceOf, firstPhone, host, phone, protectedDatabase } from './testing/world.ts';
+import { SECONDS, deviceOf, firstPhone, host, protectedDatabase } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
 import { dropPieces, storePieces, treePieces } from './trees.ts';
 import { ChatRaceError, ChatRefusedError } from './write.ts';
@@ -82,36 +83,6 @@ async function waitingFor(one: Phone, chat: string, after = 0): Promise<string[]
   return (queues[0]?.envelopes ?? []).map(
     ({ place, kind, bytes }) => `${String(place)} ${kind}${bytes === null ? '' : ' bytes'}`,
   );
-}
-
-/** The same account with a second device. How it comes onto the list has tests of its own. */
-async function secondPhone(one: Phone): Promise<Phone> {
-  const other = await phone(one.account, 'web');
-  const code = await other.core.link.show(SECONDS);
-  await one.core.link.read(code.text, code.offer, SECONDS);
-  await one.core.chats.start({
-    chat: randomUUID(),
-    kind: 'own',
-    period: 1,
-    roster: [{ account: one.account, role: 'owner' }],
-    packages: [],
-    previousPlace: null,
-    now: SECONDS,
-  });
-  const { entry } = await one.core.link.approve(code.request, SECONDS);
-  const added = await db().transaction((tx) =>
-    addEntry(tx, {
-      accountId: one.account,
-      sessionId: one.session,
-      entry,
-      expected: 1,
-      letIn: { request: code.request, sessionId: other.session },
-      now: NOW,
-    }),
-  );
-  expect(added).toMatchObject({ ok: true });
-  await one.core.lists.accepted(entry);
-  return other;
 }
 
 /** Takes a device off the list, as another one of the same account. */
@@ -595,7 +566,7 @@ describe('a change', () => {
   it('is due for a new device as soon as others can bring it in, and texts wait for it', async () => {
     const { ann, ben, chat } = await two(db());
     const before = await textOf(db(), chat, ann);
-    const tablet = await secondPhone(ben);
+    const tablet = await secondPhone(db(), ben);
     expect(await send(db(), chat, ann, before)).toEqual(no('list_changed'));
     // Nobody could bring it in yet.
     const { device } = tablet.core.device;
@@ -619,7 +590,7 @@ describe('a change', () => {
 
   it('is due when a device goes, which gets nothing from that moment on', async () => {
     const { ann, ben, chat } = await two(db());
-    const tablet = await secondPhone(ben);
+    const tablet = await secondPhone(db(), ben);
     await leavePackages(db(), tablet);
     await change(db(), chat, ann, { add: [tablet] });
     await say(db(), chat, ann);
@@ -642,7 +613,7 @@ describe('a change', () => {
     expect(await change(db(), chat, ann, { add: [cat] })).toEqual(no('members_changed'));
     expect(await change(db(), chat, ann, { add: [ben] })).toEqual(no('members_changed'));
     expect(await change(db(), chat, ann, { add: [ann] })).toEqual(no('members_changed'));
-    const tablet = await secondPhone(ben);
+    const tablet = await secondPhone(db(), ben);
     const wrong = await changeOf(db(), chat, ann, { add: [tablet] });
     const [device] = wrong.invitation?.devices ?? [];
     if (wrong.invitation === null || device === undefined) {
@@ -662,7 +633,7 @@ describe('a change', () => {
     }
     expect(await change(db(), chat, ann)).toEqual(no('later'));
     expect(await say(db(), chat, ann)).toMatchObject({ ok: true });
-    const tablet = await secondPhone(ben);
+    const tablet = await secondPhone(db(), ben);
     expect(await change(db(), chat, ann, { add: [tablet] })).toMatchObject({ ok: true });
     expect(await change(db(), chat, ann)).toEqual(no('later'));
     expect(await change(db(), chat, ann, {}, later(DAY_MS))).toMatchObject({ ok: true });
@@ -1010,7 +981,7 @@ describe('a group', () => {
   it('waits for a change that every member can make', async () => {
     const [ann, ben, cat] = [await person(db()), await person(db()), await person(db())];
     const { chat } = await group(db(), [ann, ben, cat]);
-    const tablet = await secondPhone(cat);
+    const tablet = await secondPhone(db(), cat);
     await leavePackages(db(), tablet);
     // One that only has to come in holds up nobody: its owner may have left packages no one can use.
     expect(await say(db(), chat, ben)).toMatchObject({ ok: true });
@@ -1102,14 +1073,14 @@ describe('a group', () => {
     ];
     const { chat } = await group(db(), [ann, ben, cat]);
     // Ben said that he brought the tablet in, and the change did not: it is brought in once more.
-    const tablet = await secondPhone(cat);
+    const tablet = await secondPhone(db(), cat);
     await leavePackages(db(), tablet);
     expect(await change(db(), chat, ben, { add: [tablet] })).toMatchObject({ ok: true });
     expect(await change(db(), chat, ann, { add: [tablet] })).toMatchObject({ ok: true });
     // He took a phone in and did not say so: it goes out, though the book never had it.
     expect(await change(db(), chat, ann, { remove: [ref(dan)] })).toMatchObject({ ok: true });
     // Or it belongs into the group: then it goes out and in with one change.
-    const watch = await secondPhone(ben);
+    const watch = await secondPhone(db(), ben);
     await leavePackages(db(), watch);
     expect(await change(db(), chat, ann, { add: [watch], remove: [ref(watch)] })).toMatchObject({
       ok: true,

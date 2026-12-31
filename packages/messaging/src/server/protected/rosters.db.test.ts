@@ -16,11 +16,13 @@ import {
   group,
   invitationFor,
   joinRoom,
+  leavePackages,
   person,
   put,
   ref,
   rosterBytes,
   say,
+  secondPhone,
   writes,
 } from './testing/chats.ts';
 import { deviceOf, protectedDatabase } from './testing/world.ts';
@@ -734,8 +736,9 @@ describe('what a device is given of the time it was not in the group', () => {
       );
       await noteRoomMoved(tx, room);
     });
-  const text = async (chat: string, by: Phone) =>
+  const text = async (chat: string, by: Phone) => {
     expect(await say(db(), chat, by)).toMatchObject(ok);
+  };
   const given = async (chat: string, one: Phone, after = 0) =>
     (await readsFrom(chat, one, after)).map(
       ({ place, kind, bytes }) => `${String(place)} ${kind}${bytes === null ? ' empty' : ''}`,
@@ -804,6 +807,23 @@ describe('what a device is given of the time it was not in the group', () => {
     await text(chat, ann);
     expect(await given(chat, ben)).toEqual(['4 text']);
   });
+});
+
+it('a period may leave a device of somebody out, and it comes in when there is room', async () => {
+  const [ann, ben, cat] = (await people(3)) as [Phone, Phone, Phone];
+  const { chat } = await group(db(), [ann, ben, cat]);
+  const tablet = await secondPhone(db(), cat);
+  await leavePackages(db(), tablet);
+  const roster = [as(ann, 'owner'), as(ben, 'member'), as(cat, 'member')];
+  expect(await begin(chat, ann, [ben, cat], roster)).toMatchObject(ok);
+  // It holds up nobody, and who asks sees that it is not inside.
+  expect(await say(db(), chat, ben)).toMatchObject(ok);
+  const inside = async () =>
+    (await readPeople(db(), chat, null))?.people.find(({ account }) => account === cat.account)
+      ?.devices;
+  expect(await inside()).toEqual([ref(cat).device]);
+  expect(await change(db(), chat, ben, { add: [tablet] })).toMatchObject(ok);
+  expect((await inside())?.length).toBe(2);
 });
 
 it('a group with one place left takes one of two devices that come at once', async () => {

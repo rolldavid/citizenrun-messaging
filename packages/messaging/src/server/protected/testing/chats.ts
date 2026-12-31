@@ -6,6 +6,7 @@ import { uuidFloor } from '../../ids.ts';
 import type { Db } from '../../store/database.ts';
 import { createGroup } from '../../store/groups.ts';
 import { NOW } from '../../store/testing/world.ts';
+import { deviceLists } from '../devices.ts';
 import { keyPackages } from '../packages.ts';
 import { noteRoomMoved, readQueue } from '../queues.ts';
 import { storePieces, treePieces } from '../trees.ts';
@@ -13,13 +14,14 @@ import { protectedWrites } from '../write.ts';
 import type { RosterPerson } from '../host.ts';
 import { makeFake } from './fake-checks.ts';
 import type { ChangeIn, ChatOf, InvitationIn, StartIn, TextIn } from '../write.ts';
-import { SECONDS, deviceOf, firstPhone, host } from './world.ts';
+import { SECONDS, deviceOf, firstPhone, host, phone } from './world.ts';
 import type { Phone } from './world.ts';
 
 // Chats around the devices of tests. To the server every text and change is bytes, so these are any
 // bytes; what the core makes of them has tests of its own.
 
 export const writes = protectedWrites(host);
+const { addEntry } = deviceLists(host);
 const { storePackages } = keyPackages(host);
 
 export const ref = (one: Phone): DeviceRef => ({
@@ -301,4 +303,36 @@ export async function group(db: Db, people: readonly Phone[]) {
     throw new Error(`The group was refused: ${begun.code}`);
   }
   return { room, chat: begun.queue.id };
+}
+
+/** The same account with a second device. How it comes onto the list has tests of its own. */
+export async function secondPhone(db: Db, one: Phone): Promise<Phone> {
+  const other = await phone(one.account, 'web');
+  const code = await other.core.link.show(SECONDS);
+  await one.core.link.read(code.text, code.offer, SECONDS);
+  await one.core.chats.start({
+    chat: randomUUID(),
+    kind: 'own',
+    period: 1,
+    roster: [{ account: one.account, role: 'owner' }],
+    packages: [],
+    previousPlace: null,
+    now: SECONDS,
+  });
+  const { entry } = await one.core.link.approve(code.request, SECONDS);
+  const added = await db.transaction((tx) =>
+    addEntry(tx, {
+      accountId: one.account,
+      sessionId: one.session,
+      entry,
+      expected: 1,
+      letIn: { request: code.request, sessionId: other.session },
+      now: NOW,
+    }),
+  );
+  if (!added.ok) {
+    throw new Error('The second phone was refused.');
+  }
+  await one.core.lists.accepted(entry);
+  return other;
 }
