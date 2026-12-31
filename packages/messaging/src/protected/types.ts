@@ -707,9 +707,10 @@ export type ChatStatus = ChatBrief & {
 };
 
 /**
- * A period of a group with people or roles that do not follow from those known here. It may be true, when
- * this device missed changes (`isBehind`), or somebody took the group over. The person is shown who leads
- * and who is in it, and says yes with `askAgain`, or leaves it.
+ * A period of a group that does not follow from what is known here. It may be true, when this device missed
+ * changes (`isBehind`), or somebody took the group over, or the server keeps back what somebody's list says
+ * (`fallsBack`). The person is shown who leads, who is in it and whose list falls back, and says yes with
+ * `askAgain`, or leaves it. The yes counts for exactly what is in here, and for no other period.
  */
 export type OfferedPeriod = {
   period: number;
@@ -725,7 +726,19 @@ export type OfferedPeriod = {
   leadsByKeys: Uuid | null;
   /** Against what this device knows. `role` null: somebody who is not in it any more. */
   changes: readonly { account: Uuid; role: Role | null }[];
+  /** This device missed changes. */
   isBehind: boolean;
+  /**
+   * Of whom the group went by a longer list (`from`) than this period does (`to`), which nobody can show here.
+   * `devices` were not in the group and come in with the period: the person may have taken them off. Of an own
+   * start they are those that would come in. Empty in every ordinary case.
+   */
+  fallsBack: readonly {
+    account: Uuid;
+    from: number;
+    to: number;
+    devices: readonly DeviceRef[];
+  }[];
 };
 
 export type SealInput = {

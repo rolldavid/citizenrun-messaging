@@ -215,6 +215,7 @@ function entryOf(bytes: Uint8Array): { identity: string; number: number; hash: s
   return { ...entry, hash: fakeHash(text) };
 }
 
+const refOf = ({ core: { device: is } }: Device) => ({ account: is.account, device: is.device });
 const bodies = (items: Awaited<ReturnType<Device['read']>>): (string | null)[] =>
   items
     .filter((item): item is OpenedText => item.type === 'text')
@@ -929,6 +930,7 @@ describe('the core of tests', () => {
       by: ANN,
       changes: [{ account: BEN, role: 'admin' }],
       isBehind: false,
+      fallsBack: [],
       leadsAsOffered: ANN,
       leadsByKeys: ANN,
     });
@@ -1178,7 +1180,9 @@ describe('the core of tests', () => {
     const start = begin(ben, ann, 3);
     await expect(start).rejects.toMatchObject({ code: 'roster_differs' });
     const { offered } = await ben.core.chats.status(group, NOW);
-    expect(offered).toMatchObject({ by: BEN, isBehind: true, changes: [] });
+    // He has missed no change: Cat's list falls back, and her phone, which was not in the group, comes in.
+    const fallsBack = [{ account: CAT, from: 2, to: 1, devices: [refOf(cat)] }];
+    expect(offered).toMatchObject({ by: BEN, isBehind: false, changes: [], fallsBack });
     // The server had only kept it back: then all is well.
     server.entries.set(CAT, whole);
     await ben.learn(CAT);

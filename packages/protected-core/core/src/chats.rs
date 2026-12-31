@@ -15,6 +15,7 @@ use crate::binding::{
     Leaf, Lists, Person, Role, Roster, EXTENSION, ROSTER_CHANGE,
 };
 use crate::core::{Core, Record};
+use crate::crypto::Crypto;
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
 use crate::limits::*;
@@ -116,7 +117,7 @@ struct Meta {
     stopped: Vec<Stopped>,
     /// A change was lost on the way here: the roster may be older than the group's.
     is_behind: bool,
-    /// The people and roles that somebody was shown and takes, although they do not follow from the roster.
+    /// What somebody was shown of a period and takes, although it does not follow from the roster.
     #[serde(default)]
     takes: Option<Hex<48>>,
     /// Somebody else began this chat of two or put the person into this group, and the person has not said
@@ -205,6 +206,20 @@ pub struct Offered {
     pub changes: Vec<RoleView>,
     /// This device missed changes, so all of it may have come about in the ordinary way.
     pub is_behind: bool,
+    /// Of whom the group went by a longer list than this period does. Nobody can say here whether that list
+    /// is kept back or never was.
+    pub falls_back: Vec<FallsBack>,
+}
+/// Somebody whose list falls back with a period, and what may come with that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FallsBack {
+    pub account: Uid,
+    /// The number the group went by, and that of the period.
+    pub from: u32,
+    pub to: u32,
+    /// Their devices that come in with it and were not in the group here. The longer list may have taken
+    /// them off.
+    pub devices: Vec<DeviceRef>,
 }
 /// A device whose package brought nobody in, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -504,7 +519,7 @@ pub struct ChatStatus {
     pub not_given: Vec<RoleGiven>,
     pub has_web_device: bool,
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RoleView {
     pub account: Uid,
     pub role: Option<Role>,
@@ -738,6 +753,21 @@ impl Chat {
             meta: (*before.meta).clone(),
             records: before.records.iter().map(|name| name.0.clone()).collect(),
         })
+    }
+
+    /// The devices of the group as it counts: none once this one was taken out of it.
+    fn settled_devices(&self, settled: &Settled) -> Result<BTreeSet<DeviceRef>> {
+        let members = if self.meta.before.is_none() {
+            self.members()?
+        } else {
+            let id = group_id(&settled.binding.chat, settled.binding.period);
+            let group = MlsGroup::load(self.provider.storage(), &id).map_err(failed)?;
+            group.map_or(Ok(Vec::new()), |group| leaves(group.members()))?
+        };
+        Ok(members
+            .into_iter()
+            .map(|(_, leaf)| leaf.name.into())
+            .collect())
     }
 
     /// Whether this is what the device made last in this chat.
@@ -1719,7 +1749,8 @@ impl Core {
         }
         let unchecked = check_members(&self.known, &roster, &all)?;
         check_numbers(&binding, &roster, input.place)?;
-        self.check_new_period(&binding, &roster, &by.name.account, Some(input.place))?;
+        let coming = Some((input.place, &all[..]));
+        let has_said_so = self.check_new_period(&binding, &roster, &by.name.account, coming)?;
         // Whoever is in the chat hears of every period. Only a device that lost its place may have missed some.
         if old.is_some_and(|c| {
             let next = u64::from(c.binding.period) + 1;
@@ -1743,7 +1774,8 @@ impl Core {
         // Somebody new asks first. A chat that is known goes on as it was, and so do the own devices. Whoever
         // was out of a group as a person is asked anew.
         let is_by_others = binding.kind != Kind::Own && by.name.account != own.account;
-        let is_put_in = is_by_others && self.is_put_in_anew(&binding, &roster, &own.account)?;
+        let is_put_in =
+            is_by_others && !has_said_so && self.is_put_in_anew(&binding, &roster, &own.account)?;
         let waits_for_yes = old
             .as_ref()
             .map_or(is_by_others, |old| old.waits_for_yes || is_put_in);
@@ -1774,15 +1806,14 @@ impl Core {
         self.brief(&id, input.now)
     }
 
-    /// Whether the person was out of this group since this device last knew it. Not when they were shown these
-    /// very people, themselves among them, and said yes.
+    /// Whether the person was out of this group since this device last knew it. Not asked when they were shown
+    /// these very people, themselves among them, and said yes.
     fn is_put_in_anew(&self, binding: &Binding, roster: &Roster, own: &Id) -> Result<bool> {
         let Some(chat) = self.chats.get(&binding.chat) else {
             return Ok(false);
         };
         let chat = chat.settled()?;
-        let has_said_so = chat.meta.takes == Some(Hex(roster.people_hash(&self.crypto)?));
-        if binding.kind != Kind::Group || has_said_so {
+        if binding.kind != Kind::Group {
             return Ok(false);
         }
         let Some((before, now)) = chat.roster.0.get(own).zip(roster.0.get(own)) else {
@@ -2794,16 +2825,18 @@ impl Core {
     /// again. Whoever knows the roster of the period before holds the new one against it: a new period gives
     /// nobody a role, but for the changes that are due. The server's word is not enough for that.
     /// The same for an own start, which has no place yet: who is in the group and as what is the server's
-    /// word there as well.
+    /// word there as well. `coming`: the place, and the devices in it; none for an own start. Answers whether
+    /// it passes by the person's yes.
     fn check_new_period(
         &mut self,
         new: &Binding,
         roster: &Roster,
         by: &Id,
-        at: Option<u64>,
-    ) -> Result<()> {
+        coming: Option<(u64, &[Leaf])>,
+    ) -> Result<bool> {
+        let at = coming.map(|(place, _)| place);
         let Some(here) = self.chats.get(&new.chat) else {
-            return Ok(());
+            return Ok(false);
         };
         let chat = here.settled()?;
         let was_beyond = self.is_beyond(chat.binding.kind, &chat.roster);
@@ -2815,6 +2848,9 @@ impl Core {
             .keys()
             .filter_map(|account| Some((*account, end(account)?)))
             .collect();
+        let members = here.settled_devices(&chat)?;
+        let falls_back =
+            self.falls_back(&chat.roster, roster, &members, coming.map(|(_, all)| all));
         let here = self.chats.get_mut(&new.chat).ok_or(Error::Internal)?;
         let meta = &chat.meta;
         // The lists a chat goes by never go back. Not measured by the newest list there is: a start that
@@ -2834,11 +2870,7 @@ impl Core {
             return Err(Error::ChangeRefused);
         }
         if new.kind != Kind::Group {
-            return Ok(());
-        }
-        let hash = Hex(roster.people_hash(&self.crypto)?);
-        if meta.takes == Some(hash) {
-            return Ok(());
+            return Ok(false);
         }
         // Somebody who was in it with another identity, and of whom nothing is known here.
         let is_other = |(account, person): (&Id, &Person)| {
@@ -2849,6 +2881,10 @@ impl Core {
         };
         if roster.0.iter().any(is_other) {
             return Err(Error::ListOlder);
+        }
+        let hash = Hex(hash_of_shown(&self.crypto, roster, &falls_back)?);
+        if meta.takes == Some(hash) {
+            return Ok(true);
         }
         let leaving: Vec<Id> = meta.leaving.iter().map(|a| a.0).collect();
         let stopped: Vec<Id> = meta.stopped.iter().map(|s| s.account.0).collect();
@@ -2861,7 +2897,7 @@ impl Core {
         let is_quiet = at.is_some() || chat.roster.not_due(roster, &left).is_empty();
         let checked = match check_people(new.kind, &chat.roster, roster, by, &gone) {
             Ok(()) if is_quiet && !was_beyond && chat.roster.numbers_follow(roster) => {
-                return Ok(())
+                return Ok(false)
             }
             Err(Error::ListOlder) => Error::ListOlder,
             Ok(()) | Err(_) => Error::RosterDiffers,
@@ -2883,9 +2919,54 @@ impl Core {
             leads_as_offered: roster.leader(&BTreeSet::new()).map(Uid),
             leads_by_keys: chat.roster.leader(&left).map(Uid),
             changes: roster_views(&chat.roster, roster),
-            is_behind: meta.is_behind || was_beyond,
+            is_behind: meta.is_behind,
+            falls_back,
         });
         Err(checked)
+    }
+
+    /// Of whom `after` names a shorter list than `before`, which is only let through when nobody can show the
+    /// longer one here. `members`: the devices that were in the group. `coming`: those of the new period; for
+    /// an own start all that are on the list, for each of them could come in.
+    fn falls_back(
+        &self,
+        before: &Roster,
+        after: &Roster,
+        members: &BTreeSet<DeviceRef>,
+        coming: Option<&[Leaf]>,
+    ) -> Vec<FallsBack> {
+        let shorter = after.0.iter().filter_map(|(account, person)| {
+            let (identity, to) = person.list?;
+            let (named, from) = before.0.get(account)?.list?;
+            (named == identity && to < from).then_some((account, from, to))
+        });
+        let devices_of = |account: &Id| -> BTreeSet<DeviceRef> {
+            match (coming, self.known.list(account)) {
+                (Some(all), _) => all
+                    .iter()
+                    .filter(|leaf| leaf.name.account == *account)
+                    .map(|leaf| leaf.name.into())
+                    .collect(),
+                (None, Some(list)) => list
+                    .devices
+                    .iter()
+                    .filter(|one| one.class != Class::Recovery)
+                    .map(|one| DeviceRef {
+                        account: Uid(*account),
+                        device: Uid(one.device),
+                    })
+                    .collect(),
+                (None, None) => BTreeSet::new(),
+            }
+        };
+        shorter
+            .map(|(account, from, to)| FallsBack {
+                account: Uid(*account),
+                from,
+                to,
+                devices: devices_of(account).difference(members).copied().collect(),
+            })
+            .collect()
     }
 
     pub fn chat_skip(
@@ -2957,6 +3038,24 @@ impl Core {
         self.save_chat(id)?;
         Ok(package)
     }
+}
+
+/// What the person was shown of a period and says yes to: who is in it as what, and whose list falls back with
+/// which devices. A yes counts for exactly that.
+fn hash_of_shown(crypto: &Crypto, roster: &Roster, falls_back: &[FallsBack]) -> Result<Hash> {
+    let people = roster.people_hash(crypto)?;
+    if falls_back.is_empty() {
+        return Ok(people);
+    }
+    let all = falls_back.iter().fold(Writer::default(), |w, one| {
+        let devices = one.devices.iter();
+        let devices = devices.fold(Writer::default(), |w, device| w.raw(&device.device.0));
+        w.raw(&one.account.0)
+            .u32(one.from)
+            .u32(one.to)
+            .vec(&devices.done())
+    });
+    crypto.hash(&Writer::default().raw(&people).vec(&all.done()).done())
 }
 
 /// Each step up takes a place of the chat, so no number is higher than the place at which somebody comes in,

@@ -325,7 +325,7 @@ type StoredChat = {
   renewAt: number;
   /** A change was lost on the way here. */
   isBehind: boolean;
-  /** People and roles that the person was shown and takes, although they do not follow. */
+  /** What the person was shown of a period and takes, although it does not follow. */
   takes: string | null;
   /** While an own start waits for the server: the chat as it counts until then. */
   before: StoredChat | null;
@@ -2071,7 +2071,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             takes: null,
             before: old ?? null,
           };
-          if (old !== undefined) mustFollowInPeople(old, begun.binding, account, true);
+          if (old !== undefined) mustFollowInPeople(old, begun.binding, account, null);
           else if (start.kind === 'group') {
             const others = begun.binding.roster.filter((one) => one.account !== account);
             mustBeGiven(start.chat, others, [], start);
@@ -2741,14 +2741,15 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       refuse('change_refused');
     }
     checkNumbers(binding, join.place);
-    if (old !== undefined) mustFollowInPeople(old, binding, tree.by.account);
+    const hasSaidSo =
+      old !== undefined && mustFollowInPeople(old, binding, tree.by.account, tree.members);
     if (old !== undefined && expected.period !== old.binding.period) {
       mustFollow(old, expected.period);
     } else if (old !== undefined && !isLost(old)) {
       refuse('wrong_period');
     }
     const isByOthers = binding.kind !== 'own' && tree.by.account !== account;
-    const isPutIn = isByOthers && old !== undefined && wasOut(old, binding);
+    const isPutIn = isByOthers && old !== undefined && !hasSaidSo && wasOut(old, binding);
     const at = tree.members.findIndex(isMine);
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
     chats.set(binding.chat, {
@@ -2786,11 +2787,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     });
     forgetShown(binding.chat);
   }
-  /** Whether the person was out of a group since, and did not say yes to these very people. */
+  /** Whether the person was out of a group since. */
   function wasOut(old: StoredChat, { kind, roster }: ChatBinding): boolean {
     const own = (people: People) => people.find((person) => person.account === account);
     const [before, now] = [own(old.binding.roster), own(roster)];
-    if (kind !== 'group' || old.takes === fakeHash(JSON.stringify(shownOf(roster)))) return false;
+    if (kind !== 'group') return false;
     if (before === undefined || now === undefined) return true;
     const isSame = before.role === now.role || old.leaving.includes(account);
     return before.since !== now.since && isSame;
@@ -2798,24 +2799,31 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   /**
    * A period gives nobody a role: its people follow from those known here, or the person says yes. In an own
    * start nobody comes or gets another role at all, but for what is due: they are the server's word.
+   * `coming`: the devices of the period, or null for an own start. True when it passes by the person's yes.
    */
-  function mustFollowInPeople(old: StoredChat, next: ChatBinding, by: Uuid, isOwn = false): void {
-    if (next.kind === 'own') return;
+  function mustFollowInPeople(
+    old: StoredChat,
+    next: ChatBinding,
+    by: Uuid,
+    coming: readonly DeviceRef[] | null,
+  ): boolean {
+    if (next.kind === 'own') return false;
     const changes = changesOf(old.binding.roster, next.roster);
     if (next.kind === 'dm') {
       if (changes.length > 0) refuse('binding_mismatch');
-      return;
+      return false;
     }
     const roster = shownOf(next.roster);
-    const hash = fakeHash(JSON.stringify(roster));
-    if (old.takes === hash) return;
+    const fallsBack = fallsBackIn(old, next.roster, coming);
+    const hash = fakeHash(JSON.stringify([roster, fallsBack]));
+    if (old.takes === hash) return true;
     const stopped = old.stopped.map((one) => one.account);
     const why = whyNotPeople(old, next.roster, by, stopped);
     const gone = [...old.leaving, ...closedIn(old)];
     const isQuiet = changes.every(({ account: of, role }) => role === null || isDue(old, of, role));
-    if (why === null && (!isOwn || isQuiet) && !isBeyond(old)) return;
+    if (why === null && (coming !== null || isQuiet) && !isBeyond(old)) return false;
     const { period } = next;
-    const isBehind = old.isBehind || isBeyond(old);
+    const { isBehind } = old;
     const leadsAsOffered = leaderIn(next.roster, []);
     const leadsByKeys = leaderIn(old.binding.roster, gone);
     offered.set(next.chat, {
@@ -2827,8 +2835,31 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       leadsByKeys,
       changes,
       isBehind,
+      fallsBack,
     });
-    refuse(why === 'list_older' ? why : 'roster_differs');
+    return refuse(why === 'list_older' ? why : 'roster_differs');
+  }
+  /** Of whom the period goes by a shorter list than the group did, and which of their devices come with it. */
+  function fallsBackIn(
+    old: StoredChat,
+    roster: People,
+    coming: readonly DeviceRef[] | null,
+  ): OfferedPeriod['fallsBack'] {
+    const wereIn = new Set(old.state === 'out' ? [] : old.members.map(keyOf));
+    const listed = (of: Uuid): DeviceRef[] =>
+      devicesOf(contacts.get(of)?.entries ?? [])
+        .filter(({ deviceClass: is }) => is !== 'recovery')
+        .map(({ device }) => ({ account: of, device }));
+    return roster.flatMap(({ account: of, identity, listNumber }) => {
+      const before = old.binding.roster.find((person) => person.account === of);
+      const [from, to] = [before?.listNumber ?? 0, listNumber ?? 0];
+      if (before === undefined || before.identity !== identity || to >= from) return [];
+      const devices = (coming ?? listed(of))
+        .filter((one) => one.account === of && !wereIn.has(keyOf(one)))
+        .map(({ device }) => ({ account: of, device }))
+        .toSorted((a, b) => (a.device < b.device ? -1 : 1));
+      return [{ account: of, from, to, devices }];
+    });
   }
 
   function senderOf(bytes: Uint8Array): Uuid | null {
