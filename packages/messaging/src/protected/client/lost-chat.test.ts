@@ -647,6 +647,23 @@ describe('a chat that the server gives back', () => {
       }
     },
   );
+  it('instead of one that holds the word of a text taken back: the word goes once more', async () => {
+    const { ann, ben, chat } = await pair();
+    // Nothing on her device says any more that he has answered.
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
+    const message = await ann.write(chat, 'three');
+    await hours(1, ben, ann);
+    expect(await read(ben, ann)).toContain('other: three');
+    const first = [...world.office.chats].filter(([, { kind }]) => kind === 'dm');
+    lose();
+    // Her word goes into a chat that Ben never sees: the server gives the one before back instead of it.
+    await ann.engine.remove(chat, message);
+    await hours(2, ann);
+    lose();
+    for (const [id, one] of first) world.office.chats.set(id, one);
+    await hours(12, ann, ben);
+    expect(await read(ben, ann)).not.toContain('other: three');
+  });
   it('and loses again: a text that was read is not called refused', async () => {
     const { ann, ben, chat } = await pair();
     const first = [...world.office.chats].filter(([, { kind }]) => kind === 'dm');

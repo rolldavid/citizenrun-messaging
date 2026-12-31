@@ -3375,7 +3375,9 @@ export class Engine {
       return;
     }
     await unsureAfterEnd(move, from);
-    await this.#goAgain(move, from);
+    const goesAgain = await this.#goAgain(move, from);
+    const before = move.chat(to);
+    const isBack = before?.status != null && before.isAccepted;
     const lines = await move.lines(from);
     const notes = [...lines, ...(await move.lines(to))].flatMap(({ line }) =>
       line.type === 'text' ? [] : [line],
@@ -3477,6 +3479,9 @@ export class Engine {
     const isUnread = old.unread > 0 && readPlace <= 0;
     await this.#countUnread(move, to, isUnread ? old.readPlace - above : readPlace);
     await this.#moveTexts(move, from, to, above);
+    // Nobody had answered in the later one, and the two go on in one where they know each other: what was
+    // taken back in the later one is said here.
+    if (isBack && !goesAgain) await this.#sayAgain(move, to);
   }
   /** The server did not take the chat that was to follow: its text stands in the old one, as before. */
   #giveBack(chat: Uuid, previous: Uuid): Promise<void> {
