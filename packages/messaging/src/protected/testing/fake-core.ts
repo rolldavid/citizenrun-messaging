@@ -1027,7 +1027,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       }
       if (old === null) return mayPlace(change.role);
       const isJoining = old === 'invited' && change.role === 'member';
-      return mayAll || isJoining || (change.role === 'owner' && heir === change.account);
+      // Whoever named them may not have read that they leave too.
+      const others = chat.leaving.filter((one) => one !== change.account);
+      const mayFollow = [heir, heirOf(chat, others)].includes(change.account);
+      return mayAll || isJoining || (change.role === 'owner' && mayFollow);
     });
     const next = nextSince(before);
     const isNumbered = people.every(({ account: of, role: now, since }) => {

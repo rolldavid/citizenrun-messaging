@@ -901,8 +901,9 @@ impl World {
             leaving: BTreeSet::new(),
         });
         self.note(format!(
-            "{at} writes {slot} in epoch {}",
-            self.slots[slot].to
+            "{at} writes {slot} in epoch {}{}",
+            self.slots[slot].to,
+            if leaves { ", that they leave" } else { "" }
         ));
         self.count("texts written");
     }
@@ -1618,7 +1619,10 @@ impl World {
                         .map(|at| self.devices[*at].copy(self.now))
                         .collect::<Vec<_>>();
                     self.unlink(who);
-                    self.devices.extend(copies.into_iter().take(1));
+                    for copy in copies.into_iter().take(1) {
+                        self.note(format!("  {} is a stolen copy", self.devices.len()));
+                        self.devices.push(copy);
+                    }
                 }
             }
             93 => {
@@ -1738,8 +1742,11 @@ impl World {
                         })
                         .collect();
                     // Somebody has copied one of these phones before.
-                    if let Some(copied) = self.of(who).first() {
-                        let copy = self.devices[*copied].copy(self.now);
+                    let copied = self.of(who).first().map(|at| &self.devices[*at]);
+                    // Before its own start is answered it reads nothing more.
+                    if let Some(copied) = copied.filter(|one| one.before_start.is_none()) {
+                        let copy = copied.copy(self.now);
+                        self.note(format!("  {} is a stolen copy", self.devices.len()));
                         self.devices.push(copy);
                     }
                 }

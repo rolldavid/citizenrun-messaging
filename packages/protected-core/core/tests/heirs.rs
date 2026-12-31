@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 
 use protected_core::binding::{check_people, Gone, Kind, Person, Role, Roster};
+use protected_core::error::Error;
 use protected_core::json::Uid;
+use protected_core::wire::{id_of, Id};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -140,4 +142,44 @@ fn a_history_of_rosters_gives_everybody_the_same_numbers() {
         let gone: BTreeSet<_> = gone.iter().map(|one| one.0).collect();
         assert_eq!(before.heir(&gone).map(Uid), heir, "{title}");
     }
+}
+
+/// Somebody who would have been next and leaves too may have been named before that word was read. Nobody
+/// behind them may, and nobody before every owner has said that they leave.
+#[test]
+fn that_somebody_leaves_makes_nobody_an_owner_out_of_turn() {
+    let [ann, ben, cat, dan] = [1, 2, 3, 4].map(|n| id_of([n; 16]));
+    let roles = [Role::Owner, Role::Member, Role::Admin, Role::Member];
+    let people = [ann, ben, cat, dan].into_iter().zip(roles);
+    let before = Roster(people.map(|(id, role)| (id, person(role, 1))).collect());
+    let named = |who: Id, leaving: &[Id]| {
+        let mut after = before.clone();
+        after.0.insert(who, person(Role::Owner, 2));
+        let gone = Gone {
+            leaving,
+            closed: &[],
+            stopped: &[],
+        };
+        check_people(Kind::Group, &before, &after, &dan, &gone)
+    };
+    for (who, leaving) in [
+        (cat, &[ann][..]),
+        (cat, &[ann, cat]),
+        (cat, &[ann, cat, ben]),
+        (ben, &[ann, cat]),
+        (ben, &[ann, cat, ben]),
+    ] {
+        assert_eq!(named(who, leaving), Ok(()));
+    }
+    for (who, leaving) in [
+        (cat, &[][..]),
+        (cat, &[cat]),
+        (ben, &[ann]),
+        (ben, &[ann, ben]),
+        (ben, &[cat, ben]),
+    ] {
+        assert_eq!(named(who, leaving), Err(Error::ChangeRefused));
+    }
+    // Whoever names themselves may know of a closed account: the reader asks first.
+    assert_eq!(named(dan, &[ann, cat]), Err(Error::ListOlder));
 }

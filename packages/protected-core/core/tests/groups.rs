@@ -713,6 +713,35 @@ fn an_owner_who_leaves_is_followed_whoever_makes_the_change() {
     }
 }
 
+/// Dan's change was made before he could read that Cat leaves too. The server takes both, and nobody may
+/// lose the group over it: whoever is next follows with the next change.
+#[test]
+fn whoever_follows_an_owner_may_have_said_meanwhile_that_they_leave_too() {
+    let roles = [Role::Owner, Role::Member, Role::Admin, Role::Member];
+    let mut world = World::group(&roles);
+    world.say(ANN, json!({ "t": "leave" })).unwrap();
+    for who in [BEN, CAT, DAN] {
+        world.read(who);
+    }
+    world.needed(DAN).unwrap();
+    let change = world.queue.pop().unwrap();
+    world.say(CAT, json!({ "t": "leave" })).unwrap();
+    world.queue.push(change);
+    for who in [BEN, CAT, DAN] {
+        world.read(who);
+        assert_eq!(world.status(who).brief.state, ChatState::Active);
+        assert_eq!(world.role(who, CAT), Some(Role::Owner));
+    }
+    world.needed(BEN).unwrap();
+    for who in [BEN, DAN] {
+        world.read(who);
+        assert_eq!(world.role(who, BEN), Some(Role::Owner));
+        assert_eq!(world.role(who, CAT), None);
+    }
+    world.write(BEN, "two of us").unwrap();
+    assert_eq!(body(&world.read(DAN)), "two of us");
+}
+
 /// Ben leads only once his change is in. Until then somebody whose account is stopped waits, and the change
 /// that makes him the owner must not be held up by them.
 #[test]

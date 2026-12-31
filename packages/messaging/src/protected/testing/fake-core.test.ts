@@ -1527,6 +1527,35 @@ describe('the core of tests', () => {
     expect(state).toBe('active');
   });
 
+  it('whoever is named to follow an owner may have said meanwhile that they leave too', async () => {
+    const { ann, ben, cat, group, server } = await three();
+    await ben.learn(CAT);
+    await cat.learn(BEN);
+    await ann.send(group, { t: 'leave' });
+    await ben.read(group);
+    await cat.read(group);
+    const change = async (by: Device) => {
+      const { needed } = await by.core.chats.status(group, NOW);
+      const { remove = [], roster = [] } = needed ?? {};
+      const made = await by.core.chats.change({ chat: group, add: [], remove, roster, now: NOW });
+      by.keep(made.writes);
+      return made.prepared.change;
+    };
+    const named = await change(cat);
+    await ben.send(group, { t: 'leave' });
+    server.add(group, 'change', named);
+    for (const one of [ben, cat]) {
+      await one.read(group);
+      const { binding, state } = await one.core.chats.status(group, NOW);
+      expect(state).toBe('active');
+      expect(binding.roster.find(({ account }) => account === BEN)?.role).toBe('owner');
+    }
+    server.add(group, 'change', await change(cat));
+    await cat.read(group);
+    const { binding } = await cat.core.chats.status(group, NOW);
+    expect(binding.roster).toMatchObject([{ account: CAT, role: 'owner' }]);
+  });
+
   it('goes on without a device that left no package, and takes it in once it has', async () => {
     const { ann, ben, server } = await pair();
     const second = await device(server, BEN);
