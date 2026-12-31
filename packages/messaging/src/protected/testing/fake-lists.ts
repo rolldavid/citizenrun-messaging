@@ -129,6 +129,24 @@ export function isFree(
   if (action === 'swap') return isNotAfter(gone);
   return action !== 'recovery_add' || cameAt(entries, signer.device) === 1;
 }
+/**
+ * Whether this device took itself off after that number, and nobody was taken off by another hand since: such
+ * an entry brings a key of the copy, and only of one who leaves by itself there is none.
+ */
+export function hasLeftAlone(entries: readonly Entry[], device: Uuid, after: number): boolean {
+  const id = nowOf(entries, device);
+  const went = entries.filter(
+    ({ number, action }) => number > after && !['first', 'add', 'recovery_add'].includes(action),
+  );
+  const isAlone = (one: Entry): boolean => one.action === 'remove' && one.by === one.device;
+  return went.every(isAlone) && went.some((one) => one.device === id);
+}
+/** The id that a device has now or had last: new keys give it another one. */
+export const nowOf = (entries: readonly Entry[], device: Uuid): Uuid =>
+  entries.reduce(
+    (id, entry) => (entry.action === 'replace' && entry.by === id ? entry.device : id),
+    device,
+  );
 /** The number of the entry with which a device came. New keys do not make it a later one. */
 export function cameAt(entries: readonly Entry[], device: Uuid): number {
   const entry = entries.find((one) => one.device === device && isComing(one.action));

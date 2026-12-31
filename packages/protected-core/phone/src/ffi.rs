@@ -91,6 +91,29 @@ pub unsafe extern "C" fn protected_core_call(
 }
 
 /// # Safety
+/// `device` came from `protected_core_open` and is not closed. The other pointers are those the header asks
+/// for.
+#[no_mangle]
+pub unsafe extern "C" fn protected_core_hold(
+    device: *const Device,
+    credential: *const u8,
+    credential_length: usize,
+    secret: *const u8,
+    secret_length: usize,
+    now: u64,
+) -> Given {
+    // SAFETY: the caller's promise.
+    let (device, credential, secret) = unsafe {
+        let credential = text(credential, credential_length);
+        (device.as_ref(), credential, bytes(secret, secret_length))
+    };
+    let answer = device
+        .ok_or(INTERNAL)
+        .and_then(|device| device.hold(credential?, secret, now));
+    answer.into()
+}
+
+/// # Safety
 /// `device` came from `protected_core_open`, and nothing uses it any more.
 #[no_mangle]
 pub unsafe extern "C" fn protected_core_close(device: *mut Device) {
@@ -153,6 +176,19 @@ mod tests {
             };
             assert!(!call(device).1);
             assert_eq!(call(ptr::null()), ("internal".into(), true));
+            let hold = |secret: &[u8]| {
+                let (at, length) = (secret.as_ptr(), secret.len());
+                read(protected_core_hold(
+                    device,
+                    b"AQI".as_ptr(),
+                    3,
+                    at,
+                    length,
+                    1,
+                ))
+            };
+            assert!(!hold(&[9; 32]).1);
+            assert_eq!(hold(&[]), ("passkey_unsupported".into(), true));
             protected_core_close(device);
         }
     }
