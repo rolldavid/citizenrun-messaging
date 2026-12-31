@@ -124,6 +124,8 @@ export const CLIENT_PACE = {
    */
   wordsAgainSeconds: 30 * 24 * 3_600,
   wordsAgainAtOnce: 50,
+  /** So often a word goes once more because the other one missed something. */
+  wordsAgainMost: 3,
   /**
    * The server names a chat no more. So long after it was asked whether it still has it, it is asked again,
    * while texts stand there that nobody has answered.

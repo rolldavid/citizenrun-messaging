@@ -516,6 +516,38 @@ describe('a server that has only the older part of a chat', () => {
     },
   );
 
+  // Ben's device has read its own word in its place, and Ann was away until another text stood there.
+  it('has less of it, and a text deleted before is gone for the other one as well', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const message = await ben.write(chat, 'a mistake');
+    await world.settled();
+    expect(await ann.reads(chat)).toContain('other: a mistake');
+    const before = structuredClone(chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    ann.kill();
+    await ben.engine.remove(chat, message);
+    await world.settled();
+    world.office.hasFrames = false;
+    chats.set(chat, before);
+    await ben.write(chat, 'instead');
+    await ben.write(chat, 'and this');
+    world.office.hasFrames = true;
+    await ann.restart();
+    await hours(2, ann, ben);
+    await ann.write(chat, 'an answer');
+    await hours(2, ann, ben);
+    const isShown = (line: string): boolean => line.includes('a mistake');
+    expect((await ben.reads(chat)).filter(isShown)).toEqual([]);
+    expect((await ann.reads(chat)).filter(isShown)).toEqual([]);
+    // Said once more, and not each time that somebody writes.
+    const place = chats.get(chat)?.envelopes.length ?? 0;
+    await ann.write(chat, 'one');
+    await hours(2, ann, ben);
+    await ann.write(chat, 'two');
+    await hours(2, ann, ben);
+    expect(chats.get(chat)?.envelopes).toHaveLength(place + 2);
+  });
   // The places these get were passed. Two wait together, and the third is written when they have gone.
   it('has less of it, and what is written then stands and goes on in the order it was written in', async () => {
     const { ann, ben, chat } = await pair();

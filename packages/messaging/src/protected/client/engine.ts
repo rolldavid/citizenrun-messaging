@@ -37,7 +37,7 @@ import { PAUSES, PostError, ServerFault, TOO_OLD, stopsAll } from './post.ts';
 import { Rests, inParts, pauseUntil } from './rests.ts';
 import type { Failing, InParts, Rest } from './rests.ts';
 import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './post.ts';
-import { Reader, REMOVED } from './reading.ts';
+import { noteSaid, Reader, REMOVED, saidAgain } from './reading.ts';
 import type { Halt } from './reading.ts';
 import { unanswered, unsureAfterEnd, unsureAfterLoss } from './unsure.ts';
 import {
@@ -286,6 +286,7 @@ export class Engine {
       kept,
       now,
       ownNote: (move, text) => this.#ownWord(move, text),
+      hasMissed: (move, chat, since) => this.#sayAgain(move, chat, since),
     });
     this.#devices = new DeviceSetup({ core, kept, post, now, newId: host.newId });
     this.rests = new Rests(
@@ -4417,7 +4418,11 @@ export class Engine {
    * Words that took texts back, of the last weeks: whoever had not fetched one still has the text, and
    * nobody may have written for days before the loss is noticed. Heard twice they say nothing new.
    */
-  async #wordsAgain(move: Move, chat: Uuid): Promise<OutgoingRow[]> {
+  async #wordsAgain(
+    move: Move,
+    chat: Uuid,
+    since: UnixSeconds | null = null,
+  ): Promise<OutgoingRow[]> {
     const row = move.chat(chat);
     const other = row?.kind === 'dm' ? this.#otherOf(row) : null;
     if (row === null || other === null || row.waitsForYes) return [];
@@ -4427,7 +4432,13 @@ export class Engine {
     const waiting = await move.waiting(chat);
     // One that was refused goes no more by itself, and what it was refused for may be over with the chat.
     const onTheWay = takenBack(waiting.filter(({ state }) => state !== 'refused'));
-    const words = (await this.#removed(move, row)).flatMap((one) => {
+    const removed: RemovedText[] = [];
+    for (const one of await this.#removed(move, row)) {
+      const said = since === null ? null : await saidAgain(move, one.message);
+      const { at = one.removedAt, missed = 0 } = said ?? {};
+      if (since === null || (at >= since && missed < CLIENT_PACE.wordsAgainMost)) removed.push(one);
+    }
+    const words = removed.flatMap((one) => {
       const { message, removedAt, writtenFor, sealedFor, mark = null } = one;
       const isRecent = now - removedAt <= CLIENT_PACE.wordsAgainSeconds;
       if (!isRecent || onTheWay.has(message) || sealedFor !== (list?.identity ?? null)) return [];
@@ -4439,6 +4450,10 @@ export class Engine {
     for (const { message, content, state } of waiting) {
       const isSaid = content.t === 'remove' && said.has(content.message);
       if (isSaid && state === 'refused') move.dropOutgoing(message);
+    }
+    for (const message of said) {
+      const missed = ((await saidAgain(move, message))?.missed ?? 0) + (since === null ? 0 : 1);
+      noteSaid(move, message, { at: now, missed });
     }
     return again;
   }
@@ -4458,9 +4473,12 @@ export class Engine {
     const all = [...deleted.filter((one) => one.person === person), ...there];
     return all.sort((one, two) => one.removedAt - two.removedAt);
   }
-  /** After a new period: it begins behind whatever waits. */
-  async #sayAgain(move: Move, chat: Uuid): Promise<void> {
-    const words = await this.#wordsAgain(move, chat);
+  /**
+   * After a new period: it begins behind whatever waits. `since`: the other one has missed something of
+   * this person that was written after that time.
+   */
+  async #sayAgain(move: Move, chat: Uuid, since: UnixSeconds | null = null): Promise<void> {
+    const words = await this.#wordsAgain(move, chat, since);
     if (words.length === 0) return;
     const last = (await move.waiting(chat)).at(-1)?.number ?? 0;
     for (const [at, word] of words.entries()) move.putOutgoing({ ...word, number: last + 1 + at });

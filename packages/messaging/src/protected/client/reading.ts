@@ -49,6 +49,15 @@ const DELETED = 'deleted';
 const isNamed = (text: TextRow, message: Uuid, mark: Hash | null): boolean =>
   text.message === message && hasMark(text, mark, 'dm');
 export const REMOVED = 'removed';
+/** When a word that takes a text back was said again, and how often because the other one missed something. */
+export type Said = { at: UnixSeconds; missed: number };
+const SAID = 'said';
+const keyOfSaid = (message: Uuid): string => `${SAID}/${message}`;
+export const saidAgain = async (move: Move, message: Uuid): Promise<Said | null> =>
+  (await move.get('notes', keyOfSaid(message))) as Said | null;
+export const noteSaid = (move: Move, message: Uuid, said: Said): void => {
+  move.put('notes', keyOfSaid(message), SAID, said.at, said);
+};
 const keyOfRemoved = (message: Uuid): string => `${REMOVED}/${message}`;
 const keyOfDeleted = (account: Uuid, message: Uuid): string => `deleted/${account}/${message}`;
 
@@ -60,22 +69,27 @@ export type Halt =
 
 /** What the own devices tell each other. The engine reads it. */
 export type OwnNote = (move: Move, text: OpenedText) => Promise<void>;
+/** The other one of two people has missed something this person wrote in this chat after that time. */
+export type HasMissed = (move: Move, chat: Uuid, since: UnixSeconds) => Promise<void>;
 
 export class Reader {
   readonly #core: ProtectedCore;
   readonly #kept: Kept;
   readonly #now: () => UnixSeconds;
   readonly #ownNote: OwnNote;
+  readonly #hasMissed: HasMissed;
   constructor(input: {
     core: ProtectedCore;
     kept: Kept;
     now: () => UnixSeconds;
     ownNote: OwnNote;
+    hasMissed: HasMissed;
   }) {
     this.#core = input.core;
     this.#kept = input.kept;
     this.#now = input.now;
     this.#ownNote = input.ownNote;
+    this.#hasMissed = input.hasMissed;
   }
 
   /** Opens what came of one chat, as far as it goes. Null when all of it was read. */
@@ -577,6 +591,11 @@ export class Reader {
         if (!isOwn || line.state !== 'sent' || line.isUnsure != null) continue;
         move.putText({ ...line, isUnsure: 'end' }, order);
       }
+      // A word that took a text back may be what they missed. It has no line of its own.
+      const [last] = known === undefined ? [] : await this.#ownAt(move, chat, known.place);
+      if (known === undefined || place > known.place) {
+        await this.#hasMissed(move, chat, last?.time ?? 0);
+      }
     }
     const now = {
       count: Math.max(before.count, missedOfOther),
@@ -584,6 +603,14 @@ export class Reader {
     };
     move.changeChat(chat, { missed: { ...missed, [from.device]: now } });
     if (place > (move.chat(chat)?.answered ?? 0)) move.changeChat(chat, { answered: place });
+  }
+
+  async #ownAt(move: Move, chat: Uuid, place: number): Promise<TextRow[]> {
+    const near = await move.lines(chat, { after: place - 0.1, before: place + 0.1 });
+    const { account } = this.#core.device;
+    return near.flatMap(({ line }) =>
+      line.type === 'text' && line.place === place && line.from.account === account ? [line] : [],
+    );
   }
 
   /** Of a text that goes with its conversation: whoever still has it may have to hear that it is gone. */
@@ -623,6 +650,9 @@ export class Reader {
     const old = { before: this.#now() - CLIENT_PACE.wordsAgainSeconds };
     for (const { key, order } of await this.#kept.list('notes', REMOVED, old)) {
       move.put('notes', key, REMOVED, order, null);
+    }
+    for (const { key, order } of await this.#kept.list('notes', SAID, old)) {
+      move.put('notes', key, SAID, order, null);
     }
     const before = this.#now() - CLIENT_PACE.deletedKnownSeconds;
     for (const { key, order } of await this.#kept.list('notes', DELETED, { before })) {
