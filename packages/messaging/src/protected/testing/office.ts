@@ -156,6 +156,7 @@ export class Office implements OfficeOfTests {
   readonly pairings = new Map<Uuid, Pairing>();
   /** Requests for keys that took some, or found none. */
   readonly keyRequests: { by: Uuid; request: Uuid | null }[] = [];
+  readonly emptyKeyRequests: Uuid[] = [];
   readonly #claims = new Map<
     string,
     { at: UnixSeconds; answer: ProtectedRoutes['POST /chat-packages']['answer'] }
@@ -632,7 +633,12 @@ export class Office implements OfficeOfTests {
         if (!taken.lastResort) left.splice(left.indexOf(taken), 1);
         return [{ account, device, package: taken.package }];
       });
-      // Like the real one, which counts and takes nothing for the same request.
+      // Like the real one: without any keys it took nothing, counts apart, and is not kept under its id.
+      if (packages.length === 0) {
+        this.emptyKeyRequests.push(me.device());
+        return { packages };
+      }
+      // For the same request it counts and takes nothing.
       this.keyRequests.push({ by: me.device(), request: request ?? null });
       if (request !== undefined) this.#claims.set(named, { at: this.now, answer: { packages } });
       return { packages };

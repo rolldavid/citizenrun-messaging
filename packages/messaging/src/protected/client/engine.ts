@@ -1589,7 +1589,7 @@ export class Engine {
       if (row === null) return null;
       move.putOutgoing({ ...row, state: 'not_sent', isWanted: true, refusal: null });
       move.changeChat(row.chat, { refusals: null });
-      if (row.waitsFor?.reason === 'keys_later') {
+      if (['keys_later', 'keys_missing'].includes(row.waitsFor?.reason ?? '')) {
         await this.#mayAskOnceMore(move, move.chat(row.chat)?.people ?? []);
       }
       return row.chat;
@@ -3154,7 +3154,7 @@ export class Engine {
     const { by, chat, emptyPauses } = ask;
     const devices = [...ask.devices].sort((a, b) => (a.device < b.device ? -1 : 1));
     const { account } = this.#core.device;
-    const { keyRequestsPerDay } = CLIENT_PACE;
+    const { keyRequestsPerDay, emptyKeysPerDay } = CLIENT_PACE;
     const people = [...new Set(devices.map((one) => one.account))].filter((one) => one !== account);
     const now = this.#host.now();
     // Looked at and counted in one, before it is asked: the answer may be lost, and another chat with the
@@ -3171,16 +3171,23 @@ export class Engine {
       for (const person of people) {
         const key = `${KEY_REQUESTS}/${person}`;
         const known = this.#requestsOf(await move.get('notes', key));
-        const [first = now] = known.times;
-        const last = known.times.at(-1) ?? now;
-        const free = first + DAY - now;
-        if (known.times.length >= keyRequestsPerDay) throw new Waits('keys_later', person, free);
-        const { newKeysOnLookSeconds } = CLIENT_PACE;
-        const isLookedAt = known.isNew && this.#lookedAt - last >= newKeysOnLookSeconds;
-        const wait = isLookedAt ? 0 : last + known.pause - now;
-        if (known.times.length > 0 && wait > 0) throw new Waits('keys_missing', person, wait);
-        const asked: KeyRequests = { times: [...known.times, now], pause: 0, isNew: false };
-        move.put('notes', key, KEY_REQUESTS, 0, asked);
+        const { times, empty, pause } = known;
+        for (const [some, most] of [
+          [times, keyRequestsPerDay],
+          [empty, emptyKeysPerDay],
+        ] as const) {
+          const [first = now] = some;
+          if (some.length >= most) throw new Waits('keys_later', person, first + DAY - now);
+        }
+        const last = empty.at(-1);
+        if (last !== undefined) {
+          const { newKeysOnLookSeconds, newKeysOnLookPart } = CLIENT_PACE;
+          const soonest = Math.max(newKeysOnLookSeconds, pause * newKeysOnLookPart);
+          const wait = this.#lookedAt - last >= soonest ? 0 : last + pause - now;
+          if (wait > 0) throw new Waits('keys_missing', person, wait);
+        }
+        // Until there is an answer it counts as one that brings keys.
+        move.put('notes', key, KEY_REQUESTS, 0, { ...known, times: [...times, now] });
       }
       const fresh = this.#host.newId();
       const named = devices.map(({ device }) => device);
@@ -3202,12 +3209,13 @@ export class Engine {
         keep(move, packages);
         for (const person of empty) {
           const key = `${KEY_REQUESTS}/${person}`;
-          const { times } = this.#requestsOf(await move.get('notes', key));
-          move.put('notes', key, KEY_REQUESTS, 0, {
-            times,
-            pause: emptyPauses[times.length - 1] ?? 0,
-            isNew: emptyPauses === CLIENT_PACE.emptyKeysOfNewSeconds,
-          });
+          const known = this.#requestsOf(await move.get('notes', key));
+          const last = emptyPauses.at(-1);
+          if (last === undefined) continue;
+          const pause = emptyPauses[known.empty.length] ?? last;
+          const times = known.times.slice(0, -1);
+          const asked: KeyRequests = { times, empty: [...known.empty, now], pause };
+          move.put('notes', key, KEY_REQUESTS, 0, asked);
         }
       });
       return packages;
@@ -3219,6 +3227,15 @@ export class Engine {
         });
       }
       if (!(error instanceof PostError) || error.code !== 'later' || stopsAll(error)) throw error;
+      // It took nothing: the server says when to come again, and may be right about it before the day is over.
+      await this.#kept.move(async (move) => {
+        for (const person of people) {
+          const key = `${KEY_REQUESTS}/${person}`;
+          const known = this.#requestsOf(await move.get('notes', key));
+          const times = known.times.filter((at) => at !== now);
+          move.put('notes', key, KEY_REQUESTS, 0, { ...known, times });
+        }
+      });
       if (PAUSES.includes(error.reason)) throw error;
       // Another device of this person may have asked as well.
       const [person = null] = people;
@@ -3227,19 +3244,26 @@ export class Engine {
   }
   /** Those of the last day. A time that is still to come was noted by a wrong clock. */
   #requestsOf(value: unknown): KeyRequests {
-    const { times = [], pause = 0, isNew = false } = (value ?? {}) as Partial<KeyRequests>;
+    const { times = [], empty = [], pause = 0 } = (value ?? {}) as Partial<KeyRequests>;
     const now = this.#host.now();
-    return { times: times.filter((at) => at <= now && at > now - DAY), pause, isNew };
+    const ofToday = (all: readonly UnixSeconds[]) =>
+      all.filter((at) => at <= now && at > now - DAY);
+    return { times: ofToday(times), empty: ofToday(empty), pause };
   }
   /** The person asks for it: the server decides then, and one press is one question. */
   async #mayAskOnceMore(move: Move, people: readonly Uuid[]): Promise<void> {
     for (const person of people) {
       const key = `${KEY_REQUESTS}/${person}`;
-      const { times } = this.#requestsOf(await move.get('notes', key));
-      const { keyRequestsPerDay } = CLIENT_PACE;
-      if (times.length < keyRequestsPerDay) continue;
-      const left = times.slice(1 - keyRequestsPerDay);
-      move.put('notes', key, KEY_REQUESTS, 0, { times: left, pause: 0, isNew: false });
+      const { times, empty } = this.#requestsOf(await move.get('notes', key));
+      const { keyRequestsPerDay, emptyKeysPerDay } = CLIENT_PACE;
+      const isUsedUp = times.length >= keyRequestsPerDay || empty.length >= emptyKeysPerDay;
+      if (!isUsedUp && empty.length === 0) continue;
+      const asked: KeyRequests = {
+        times: times.slice(1 - keyRequestsPerDay),
+        empty: empty.slice(1 - emptyKeysPerDay),
+        pause: 0,
+      };
+      move.put('notes', key, KEY_REQUESTS, 0, asked);
     }
   }
   /** The core could not use what it was given. The next try asks for other packages. */
@@ -3283,14 +3307,6 @@ export class Engine {
     throw new PostError('refused', 'not_found', null, route);
   }
 
-  async #emptyPausesOf(person: Uuid): Promise<readonly number[]> {
-    const { emptyKeysSeconds, emptyKeysOfNewSeconds, newDeviceSeconds } = CLIENT_PACE;
-    const { list } = await this.#core.lists.contact(person, this.#host.now());
-    const oldest = Math.min(...(list?.devices ?? []).map(({ since }) => since));
-    const age = this.#host.now() - oldest;
-    return age >= 0 && age < newDeviceSeconds ? emptyKeysOfNewSeconds : emptyKeysSeconds;
-  }
-
   /**
    * A new chat with its first text, or a new period of one that cannot be read any more. `row`: the chat as
    * it was read, or a new one that is to follow `previous`. False: nothing was begun, for the text goes no
@@ -3330,7 +3346,7 @@ export class Engine {
     // Of a chat that is to follow another one nothing is kept before the server has it.
     const by = row.previous ?? chat;
     this.#mustPause(by);
-    const emptyPauses = person === null ? [] : await this.#emptyPausesOf(person);
+    const emptyPauses = person === null ? [] : CLIENT_PACE.emptyKeysSeconds;
     const packages = await this.#packages(by, known, devices, emptyPauses);
     if (person !== null && !packages.some((one) => one.account === person)) {
       throw new Waits('keys_missing', person, emptyPauses[0]);
@@ -4291,10 +4307,10 @@ const RESTS = 'rests';
 const KEY_REQUESTS = 'key_requests';
 type KeyRequests = {
   times: readonly UnixSeconds[];
-  /** Seconds after the last one, when there were no keys. */
+  /** Those that brought no keys. */
+  empty: readonly UnixSeconds[];
+  /** Seconds after the last one of these. */
   pause: number;
-  /** The first device of that person had just come. */
-  isNew: boolean;
 };
 /** The one of a chat that no answer has come to yet. */
 const KEY_REQUEST = 'key_request';

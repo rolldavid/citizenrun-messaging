@@ -101,7 +101,7 @@ describe('a device that is on its list and has left no keys yet', () => {
     const { ann, chat } = await waits(700);
     const ben = await halfThere(ann);
     expect(await reasonOf(ann, chat)).toBe('keys_missing');
-    expect(world.office.keyRequests).toHaveLength(1);
+    expect(world.office.emptyKeyRequests).toHaveLength(1);
     world.office.fault = () => null;
     await ben.engine.look();
     await world.settled();
@@ -112,8 +112,11 @@ describe('a device that is on its list and has left no keys yet', () => {
     async (how) => {
       const { ann, chat } = await waits(700);
       const ben = await halfThere(ann);
-      await world.pass(60);
-      expect(world.office.keyRequests).toHaveLength(2);
+      // Nobody looks for an hour: the pauses have grown by then.
+      await world.pass(HOUR);
+      const asked = world.office.emptyKeyRequests.length;
+      expect(asked).toBeGreaterThan(4);
+      expect(asked).toBeLessThan(9);
       world.office.fault = () => null;
       await ben.engine.look();
       await world.pass(300);
@@ -125,6 +128,14 @@ describe('a device that is on its list and has left no keys yet', () => {
       expect(await until(ann, chat)).toBeLessThanOrEqual(5);
     },
   );
+  it('is asked for them within minutes when nobody looks', async () => {
+    const { ann, chat } = await waits(700);
+    const ben = await halfThere(ann);
+    await world.pass(60);
+    world.office.fault = () => null;
+    await ben.engine.look();
+    expect(await until(ann, chat)).toBeLessThanOrEqual(130);
+  });
   it('is asked for them later that day when nobody looks', async () => {
     const { ann, chat } = await waits(700);
     const ben = await halfThere(ann);
@@ -134,7 +145,7 @@ describe('a device that is on its list and has left no keys yet', () => {
     await world.pass(7 * HOUR);
     expect(await isIn(ann, chat)).toBe(true);
   });
-  it('is asked no more than three times that day', async () => {
+  it('is asked a few times that day, however often this person looks', async () => {
     const { ann, chat } = await waits(700);
     await halfThere(ann);
     for (let at = 0; at < 23; at += 1) {
@@ -144,7 +155,7 @@ describe('a device that is on its list and has left no keys yet', () => {
       const [text] = await ann.engine.kept.outgoing(ann.engine.kept.chatOf(chat));
       expect(text?.state).toBe('waiting');
     }
-    expect(world.office.keyRequests.length).toBeLessThanOrEqual(3);
+    expect(world.office.emptyKeyRequests.length).toBeLessThanOrEqual(14);
     expect(await reasonOf(ann, chat)).toMatch(/^keys_/u);
   });
 });

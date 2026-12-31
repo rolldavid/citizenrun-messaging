@@ -436,7 +436,7 @@ describe('the keys of one person', () => {
   const requests = (ann: Device): number =>
     world.office.asked(ann.account).filter((route) => route.includes('/chat-packages')).length;
 
-  it('are asked for three times a day at most, also after the application was opened again', async () => {
+  it('are asked for a few times a day while there are none, also after the application was opened again', async () => {
     const ann = await world.device('ann');
     const ben = await world.device('ben');
     world.office.packages.set(ben.id, []);
@@ -449,16 +449,41 @@ describe('the keys of one person', () => {
       await world.pass(1_800);
       sum += requests(ann);
     }
-    expect(sum).toBe(3);
-    expect((await ann.engine.kept.outgoing(chat))[0]).toMatchObject({
-      state: 'waiting',
-      waitsFor: { reason: 'keys_later', account: ben.account },
-    });
+    // Two devices of one person stay below the 30 a day the server takes.
+    expect(sum).toBeLessThanOrEqual(14);
+    expect(sum).toBeGreaterThan(8);
+    expect(world.office.keyRequests).toEqual([]);
+    const waiting = (await ann.engine.kept.outgoing(chat))[0];
+    expect(waiting).toMatchObject({ state: 'waiting', waitsFor: { account: ben.account } });
+    expect(waiting?.waitsFor?.reason).toMatch(/^keys_/u);
     // The press of the person is one more question, and one only.
     const [text] = await ann.engine.kept.outgoing(chat);
     await ann.engine.sendAgain(text?.message ?? '');
     await world.pass(600);
     expect(requests(ann)).toBe(1);
+  });
+
+  it('are waited for without a word when the server counts each question', async () => {
+    const ann = await world.device('ann');
+    const ben = await world.device('ben');
+    const left = world.office.packages.get(ben.id) ?? [];
+    world.office.packages.set(ben.id, []);
+    let asked = 0;
+    world.office.fault = (route) => {
+      if (!route.includes('/chat-packages')) return null;
+      asked += 1;
+      return asked > 3 ? new ServerRefusal(429, 'rate_limited', 7_200) : null;
+    };
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'hello');
+    await world.pass(6 * 3_600);
+    expect(asked).toBeLessThan(8);
+    expect((await ann.engine.kept.outgoing(chat))[0]).toMatchObject({ state: 'waiting' });
+    world.office.packages.set(ben.id, left);
+    world.office.fault = () => null;
+    await world.pass(3 * 3_600);
+    await ben.engine.sync();
+    expect(await ben.reads(chat)).toEqual(['other: hello']);
   });
 
   it('are asked for again later that day, and the text goes by itself', async () => {

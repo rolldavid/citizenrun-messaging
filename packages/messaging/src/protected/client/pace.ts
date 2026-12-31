@@ -66,18 +66,19 @@ export const CLIENT_PACE = {
    */
   sameRequestSeconds: 14 * 60,
   /**
-   * Pauses before the second and the third one, when the person's devices had left no keys. The third
-   * comes late in the day, so that a text still goes by itself before it is too old for that.
+   * Pauses after an answer without keys: a new device comes onto its list first, and leaves its keys a
+   * moment later. Such an answer takes nothing away and is not one of `keyRequestsPerDay`. The last pause
+   * lasts for the rest of the day.
    */
-  emptyKeysSeconds: [1_800, 12 * 3_600],
+  emptyKeysSeconds: [10, 60, 120, 300, 900, 1_800, 3_600, 4 * 3_600],
+  /** The server gives 30 of them a day to one person for another one. This is what one device takes. */
+  emptyKeysPerDay: 14,
   /**
-   * The same for somebody whose first device is younger than `newDeviceSeconds`: it comes onto its list
-   * first, and leaves its keys a moment later. The last question of the day comes late, or when this person
-   * looks at the application, but not before `newKeysOnLookSeconds`.
+   * They are asked for at once when this person looks at the application, but not before so many seconds
+   * after the last question, nor before this part of the pause is over.
    */
-  emptyKeysOfNewSeconds: [10, 12 * 3_600],
   newKeysOnLookSeconds: 300,
-  newDeviceSeconds: 900,
+  newKeysOnLookPart: 1 / 8,
   /**
    * Whoever has no device yet is looked for again so often at most while the chat is in front. This is less
    * than the half minute after which the application says so again.
