@@ -917,6 +917,12 @@ export class Engine {
     this.#heads.set(chat, said);
     this.#wantRound();
   }
+  /** Another period has begun: where it is known already, the next round looks at it without the long rest. */
+  #looksAgain(chat: Uuid, { said }: PostError): void {
+    if (said === 'period_over' && this.rests.went('missing', chat)) {
+      this.#noteRest('missing', chat, null);
+    }
+  }
   /** It was invited to a later period, at a place it has read something else in. */
   #hasPassed(news: ChatNews): boolean {
     const row = this.#kept.chats.get(news.chat);
@@ -2729,6 +2735,7 @@ export class Engine {
       if (!(error instanceof PostError)) throw error;
       if (error.code === 'read_first') {
         const before = this.#standsOf(chat);
+        this.#looksAgain(chat, error);
         await this.#sentBack(sent);
         await this.#readFirst(chat);
         await this.#nothingNewer(chat, error, sealed.lists);
@@ -4140,6 +4147,7 @@ export class Engine {
         if (row.previous !== null) await this.#giveBack(chat, row.previous);
         return 'went';
       }
+      this.#looksAgain(chat, error);
       const done = await this.#lostStart(row, pending);
       const now = this.#kept.chats.get(chat);
       const isOvertaken =

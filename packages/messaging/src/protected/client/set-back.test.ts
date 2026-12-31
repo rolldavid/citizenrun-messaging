@@ -548,6 +548,31 @@ describe('a server that has only the older part of a chat', () => {
     await hours(2, ann, ben);
     expect(chats.get(chat)?.envelopes).toHaveLength(place + 2);
   });
+  // Ann has begun the next period at a place that Ben had passed, and his questions for it get no answer.
+  it('has less of it and faults for an hour: what is written then goes out all the same', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const before = structuredClone(chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    for (const one of ['1', '2', '3', '4', '5']) await ann.write(chat, `before ${one}`);
+    await hours(1, ann, ben);
+    ben.kill();
+    const { period } = before;
+    chats.set(chat, before);
+    await hours(1, ann);
+    expect(chats.get(chat)?.period).toBeGreaterThan(period);
+    world.office.fault = (route) => (route.endsWith('/invitation') ? 'unanswered' : null);
+    await ben.restart();
+    for (let quarter = 0; quarter < 4; quarter += 1) {
+      await ben.engine.look();
+      await world.pass(900);
+    }
+    world.office.fault = () => null;
+    await ben.write(chat, 'after');
+    await hours(3, ann, ben);
+    expect(await ann.reads(chat)).toContain('other: after');
+    expect(await ben.reads(chat)).toContain('me: after');
+  });
   // The places these get were passed. Two wait together, and the third is written when they have gone.
   it('has less of it, and what is written then stands and goes on in the order it was written in', async () => {
     const { ann, ben, chat } = await pair();
