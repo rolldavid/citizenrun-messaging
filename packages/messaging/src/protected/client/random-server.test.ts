@@ -264,12 +264,16 @@ const SELDOM = [
 const RARELY = [
   'envelopes gives_others',
   'honest: a request is answered unopened',
-  'honest: a text is sent again',
   'lying: a request is answered unopened',
   'no answer: POST /chat-queues/{id}/changes',
   'packages names_others',
-  'no answer: POST /chat-queues/{id}/periods',
 ];
+/**
+ * What about every third round of a thousand has. The client begins hardly any new period, and hardly ever
+ * leaves a text standing that has to be sent again: `new-period` and `unread-texts` have tests of their own
+ * for both.
+ */
+const HARDLY = ['honest: a text is sent again', 'no answer: POST /chat-queues/{id}/periods'];
 
 /** How many runs ended with somebody who had to press "Send again". */
 let pressed = 0;
@@ -393,13 +397,15 @@ async function run(seed: number, story: string[]): Promise<void> {
    * Who wrote to somebody who was asking them. The text waits as long as they ask. When their request is
    * gone, because the server has lost it, it is a first text like any other, and that is a yes.
    */
-  const wroteBack = new Set<string>();
+  const wroteBack = new Map<string, Set<Uuid>>();
   const isYes = (who: Device, person: Uuid): boolean => {
     const said = yesOf(who.account, person);
-    const isAsking = [...who.engine.kept.chats.values()].some(
-      ({ isRequest, people }) => isRequest && people.includes(person),
-    );
-    if (wroteBack.has(said) && !isAsking) yes.add(said);
+    const asked = wroteBack.get(said);
+    const isThere = [...(asked ?? [])].some((chat) => {
+      const row = who.engine.kept.chats.get(chat);
+      return row !== undefined && !row.isOver;
+    });
+    if (asked !== undefined && !isThere) yes.add(said);
     return yes.has(said);
   };
   /** Said to a chat of which only the server had told whose it is. */
@@ -520,10 +526,12 @@ async function run(seed: number, story: string[]): Promise<void> {
     // A request of somebody else under this name is not theirs, and the text does not go there.
     const isTheirs = (chat: Uuid): boolean =>
       [undefined, account].includes(trulyIn(chat, who.account));
-    const isAsking = list.some(
-      (one) => one.other === account && one.isRequest && isTheirs(one.chat),
-    );
-    (isAsking ? wroteBack : yes).add(yesOf(who.account, account));
+    const asking = list
+      .filter((one) => one.other === account && one.isRequest && isTheirs(one.chat))
+      .map((one) => one.chat);
+    const said = yesOf(who.account, account);
+    if (asking.length === 0) yes.add(said);
+    else wroteBack.set(said, new Set([...(wroteBack.get(said) ?? []), ...asking]));
   };
   const write = async (who: Device, word = 'text'): Promise<string> => {
     count += 1;
@@ -1220,6 +1228,7 @@ describe('a server that lies at random, and is honest again', () => {
       ...(isSuite || COUNT >= 200 ? OFTEN : []),
       ...(COUNT >= 200 ? SELDOM : []),
       ...(COUNT >= 1_000 ? RARELY : []),
+      ...(COUNT >= 10_000 ? HARDLY : []),
     ];
     expect(due.filter((what) => !happened.has(what))).toEqual([]);
   });
