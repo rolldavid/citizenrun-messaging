@@ -54,6 +54,14 @@ export type StoreErrorCode =
   | 'too_old'
   /** A row was changed from outside, or its key is gone. */
   | 'damaged'
+  /** The server's part of the key is not here. The rows stay as they are, and it is tried again. */
+  | 'part_missing'
+  /** The person has signed out everywhere: the server gives its part only after a proof. */
+  | 'part_aside'
+  /** The same, and the time for a proof is over. Nothing opens these rows any more. */
+  | 'part_over'
+  /** What the server gave is not its part of this key. The rows themselves may be whole. */
+  | 'part_wrong'
   /** Anything else. Nothing of the transaction is stored. */
   | 'failed';
 

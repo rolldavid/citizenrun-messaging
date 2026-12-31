@@ -79,6 +79,10 @@ export const PROTECTED_LIMITS = {
   fileBytes: 250 * MB,
   /** Lines of one piece, before they are encrypted. */
   archivePieceBytes: 1 * MB,
+  /** So long the server still gives its part of a store that was set aside, after a proof. */
+  storeAsideSeconds: 30 * DAY,
+  /** Browsers of one account whose stores the server knows. One more keeps its chats without its part. */
+  storesPerAccount: 500,
 } as const;
 
 /** The most bytes of each thing that travels. Whatever is larger is refused before it is read. */
@@ -1474,6 +1478,26 @@ export type ProtectedRoutes = {
     };
     answer: { left: number };
   };
+  /**
+   * The server's part of the key of a browser's store, for the live session of its account. Never cached,
+   * never logged. `version` is the one the store was sealed with, null for the newest; `isFirst` says that
+   * nothing is sealed with it yet. `aside`: "Log out everywhere" was pressed elsewhere. `over`: thirty days
+   * ago. `none`: the server gives none, and a store that has none goes on without it.
+   */
+  'POST /protected-stores/part': {
+    body: { store: Uuid; version: number | null; isFirst: boolean };
+    answer:
+      | { state: 'open'; version: number; part: Base64Url }
+      | { state: 'aside' }
+      | { state: 'over' }
+      | { state: 'none' };
+  };
+  /** For a listed device: the stores set aside that have asked for their part since. */
+  'GET /protected-stores/aside': {
+    answer: { stores: readonly { store: Uuid; asideAt: string; askedAt: string }[] };
+  };
+  /** A device that was on the list lets a store have its part again. 403 `device_not_active`. */
+  'POST /protected-stores/{id}/open': { body: null; answer: null };
   'POST /chat-devices/pairings': {
     body: { request: Uuid; offer: Base64Url };
     answer: { expiresAt: string };
