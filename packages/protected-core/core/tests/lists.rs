@@ -2,7 +2,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use protected_core::crypto::Crypto;
 use protected_core::error::Error;
 use protected_core::limits::{DEVICES_PER_ACCOUNT, LIST_ENTRIES, LIST_RESERVE};
-use protected_core::lists::{sign_comer, Action, Class, Entry, Head, List};
+use protected_core::lists::{sign_comer, Action, Class, Entry, Head, List, NO_LIST};
 use protected_core::names::Name;
 use protected_core::proof::DeviceProof;
 use protected_core::wire::{id_of, unhex};
@@ -89,6 +89,7 @@ fn first(c: &Crypto, account: [u8; 16], d: &Dev) -> Vec<u8> {
         request: None,
         contract: 1,
         gone: None,
+        expects: None,
     };
     entry.sign(c, &d.keys, None).unwrap()
 }
@@ -107,6 +108,11 @@ fn after(list: &List, action: Action, d: &Dev, by: &Dev) -> Entry {
         request: None,
         contract: 1,
         gone: None,
+        expects: matches!(
+            action,
+            Action::Add | Action::Replace | Action::RecoveryAdd | Action::RecoveryReplace
+        )
+        .then_some(list.identity),
     }
 }
 fn with(c: &Crypto, list: &List, action: Action, d: &Dev, by: &Dev) -> Vec<u8> {
@@ -268,6 +274,59 @@ fn comes_back_into_a_full_list(c: &Crypto, list: &mut Both, phone: &Dev, key: &D
     assert_eq!(refused(&with_room, &early), Error::ListInvalid);
 }
 
+/// A server may keep the words of a newcomer and make a list of its own. They count on no list but the one
+/// they name.
+#[test]
+fn the_words_of_a_newcomer_count_on_the_list_they_name() {
+    let c = Crypto::default();
+    let (phone, server, tablet) = (
+        dev(&c, Class::Ios),
+        dev(&c, Class::Ios),
+        dev(&c, Class::Web),
+    );
+    let list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    let theirs = Both::begin(&c, ANN, &first(&c, ANN, &server)).unwrap();
+    let put = |list: &Both, by: &Dev, says: Option<[u8; 48]>, words: &[u8]| {
+        let mut entry = after(list, Action::Add, &tablet, by);
+        entry.expects = says;
+        let entry = entry.put(&c, &by.keys, Some(words)).unwrap();
+        list.clone().next(&c, &entry)
+    };
+    let words = |expects| {
+        let of = (tablet.id, tablet.class);
+        sign_comer(&c, &tablet.keys, ANN, of.0, of.1, None, expects).unwrap()
+    };
+    let named = words(list.identity);
+    let on_theirs = Some(theirs.identity);
+    assert_eq!(put(&list, &phone, Some(list.identity), &named), Ok(()));
+    assert_eq!(
+        put(&theirs, &server, Some(list.identity), &named),
+        Err(Error::ListInvalid)
+    );
+    // Nor can the entry say something else than they do: another list, none, or nothing at all, as before.
+    for says in [on_theirs, Some(NO_LIST), None] {
+        let put = put(&theirs, &server, says, &named);
+        assert_eq!(put, Err(Error::SignatureInvalid), "{says:?}");
+    }
+    // A device that does not know its list yet says so, and that counts on any.
+    let open = words(NO_LIST);
+    assert_eq!(put(&list, &phone, Some(NO_LIST), &open), Ok(()));
+    for says in [Some(list.identity), None] {
+        let put = put(&list, &phone, says, &open);
+        assert_eq!(put, Err(Error::SignatureInvalid), "{says:?}");
+    }
+    // Where nobody comes in there is nothing to say.
+    let mut remove = after(&list, Action::Remove, &phone, &phone);
+    remove.expects = Some(list.identity);
+    let remove = remove.sign(&c, &phone.keys, None).unwrap();
+    assert_eq!(list.clone().next(&c, &remove), Err(Error::Malformed));
+    let mut alone = after(&list, Action::First, &tablet, &tablet);
+    (alone.identity, alone.previous, alone.number) = (None, None, 1);
+    alone.expects = Some(NO_LIST);
+    let alone = alone.sign(&c, &tablet.keys, None).unwrap();
+    assert_eq!(Both::begin(&c, ANN, &alone).err(), Some(Error::Malformed));
+}
+
 #[test]
 fn a_device_takes_new_keys_for_itself_alone() {
     let c = Crypto::default();
@@ -310,7 +369,6 @@ fn a_changed_byte_anywhere_and_random_bytes_are_refused() {
     let (phone, tablet) = (dev(&c, Class::Ios), dev(&c, Class::Web));
     let list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
     let good = with(&c, &list, Action::Add, &tablet, &phone);
-    sign_comer(&c, &tablet.keys, ANN, tablet.id, Class::Web, None).unwrap();
     for at in (0..good.len()).step_by(37).chain(0..60) {
         let mut bad = good.clone();
         bad[at] ^= 1;

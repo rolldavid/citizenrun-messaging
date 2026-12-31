@@ -114,11 +114,12 @@ export const PROTECTED_BYTES_MAX = {
 /** Every format of our own starts with its number and the version of its layout, 16 bits each. */
 export const PROTECTED_FORMATS = {
   deviceName: { number: 1, version: 1 },
-  listEntry: { number: 2, version: 1 },
+  /** Version 2 of an entry with which a device comes onto the list, 1 of every other one. */
+  listEntry: { number: 2, version: 2 },
   roster: { number: 4, version: 1 },
   binding: { number: 5, version: 1 },
-  /** Version 1 is read as well. The part beside the encryption stays at version 1. */
-  text: { number: 6, version: 2 },
+  /** Versions 1 and 2 are read as well. The part beside the encryption stays at version 1. */
+  text: { number: 6, version: 3 },
   linkCode: { number: 7, version: 1 },
   linkAnswer: { number: 9, version: 1 },
   compareCode: { number: 10, version: 1 },
@@ -128,7 +129,7 @@ export const PROTECTED_FORMATS = {
   archivePiece: { number: 14, version: 1 },
   record: { number: 15, version: 1 },
   logValue: { number: 16, version: 1 },
-  linkOffer: { number: 17, version: 1 },
+  linkOffer: { number: 17, version: 2 },
   rosterChange: { number: 19, version: 1 },
   logState: { number: 20, version: 1 },
   listHead: { number: 21, version: 1 },
@@ -260,6 +261,8 @@ export const PROTECTED_ERRORS = [
   'change_refused',
   /** Somebody new stands in the roster of a group whom the person of this device did not name in `invites`. */
   'not_invited',
+  /** Somebody gets a role in a group that the person of this device did not name in `rolesGiven`. */
+  'role_not_given',
   // A period of a group with people or roles that do not follow from those known here.
   'roster_differs',
   /** A text of somebody who had said before it that they want to leave the group. Nothing is shown for it. */
@@ -522,6 +525,8 @@ export type Invitation = {
  * it at its place in the queue.
  */
 export type PreparedChange = {
+  /** Its name for `dropped`. */
+  attempt: Uuid;
   chat: Uuid;
   period: number;
   /** The epoch it ends. */
@@ -549,9 +554,11 @@ export type UnusableDevice = DeviceRef & { error: ProtectedErrorCode };
 
 /**
  * A new chat or period. `seal` works at once, and the first text goes to the server in the same request.
- * After its yes `started` is called; after a no, `forget`.
+ * After its yes `started` is called; after a no, `dropped`.
  */
 export type PreparedStart = {
+  /** Its name for `started` and `dropped`. */
+  attempt: Uuid;
   chat: Uuid;
   period: number;
   /** The epoch it begins with. */
@@ -589,6 +596,8 @@ export type StartInput = {
    * one it knows, whoever is new is asked about by `offered`.
    */
   invites?: readonly Uuid[];
+  /** As in `ChangeInput`: everybody but the own person who leads. Read where `invites` is. */
+  rolesGiven?: readonly { account: Uuid; role: Role }[];
   now: UnixSeconds;
 };
 
@@ -620,6 +629,13 @@ export type ChangeInput = {
    * about again.
    */
   invites?: readonly Uuid[];
+  /**
+   * The roles the person of this device gives with this change, each by an own act and never out of an answer
+   * of the server: also the own one, when they hand the group over, and that of somebody new who is to lead.
+   * Any other new role makes the change `role_not_given`, and nothing has moved. What is due needs no word:
+   * somebody invited becomes a member, and the one who follows the owner leads.
+   */
+  rolesGiven?: readonly { account: Uuid; role: Role }[];
   now: UnixSeconds;
 };
 
@@ -674,6 +690,11 @@ export type ChatStatus = ChatBrief & {
    * taken them out, and that comes after they left the room.
    */
   wantToLeave: readonly Uuid[];
+  /**
+   * Whom the last own change was about when it was `not_invited` or `role_not_given`, and as what they would
+   * have been in the group. The person is asked by name. It lies in the memory alone, until the next change.
+   */
+  notGiven: readonly { account: Uuid; role: Role }[];
   /**
    * In a group: people whose list is not known here yet. A text of theirs is opened once their list is
    * here, and never shown before. No own text goes out before either (`held`, `lists_missing`): whoever
@@ -780,11 +801,26 @@ export type OpenedText = {
   /**
    * The last text its author had read when this one was sealed, in the order of the author's device. Its
    * own texts count once the server has given them back; places without a text, changes and what could not
-   * be read do not. It goes on through a new period. Null when there was none, and in a text of a device
+   * be read do not. It goes on through a new period, and through `follows` into another chat of the same
+   * two: then `place` is 0, for places are of one chat alone. Null when there was none, and in a text of a device
    * that did not say it yet. The author's word: the core does not judge it, whoever shows the texts
-   * compares.
+   * compares place, id and `mark`. Without a mark, from an older version, place and id have to do.
    */
-  authorRead: { place: number; message: Uuid } | null;
+  authorRead: { place: number; message: Uuid; mark: Hash | null } | null;
+  /**
+   * In a chat of two: the newest text of the other person that its author's device had read, whoever has
+   * written since. It goes on as `authorRead` does. Null in every other kind of chat, when there was none,
+   * and in a text of a device that did not say it yet.
+   */
+  readOfOther: { message: Uuid; mark: Hash | null } | null;
+  /**
+   * In a chat of two: how many texts of the other person were missing for its author's device, from the
+   * first one it heard of each of their devices up to `readOfOther`. It only grows. Whoever takes
+   * `readOfOther` for a sign that everything before it has arrived looks here first. What came and could
+   * not be opened counts as missing, and so does a text in a later version of the format. A kind of content
+   * that this device does not know yet has arrived.
+   */
+  missedOfOther: number;
   /** The newest log state the sender has seen; compared already when this device knew that epoch. */
   logState: LogState | null;
   /** The sender's own list is newer than the one known here: it is fetched before anything is sent. */
@@ -1127,8 +1163,12 @@ export interface ProtectedCore {
   };
 
   readonly link: {
-    /** The new device. */
-    show(now: UnixSeconds): Promise<LinkCode>;
+    /**
+     * The new device. `list`: the identity of the account's list, as the server names it, which this device
+     * signs with the rest, so that its words count on no other list. Null when the server names none. When
+     * it names a false one, the old device says `link_mismatch`.
+     */
+    show(now: UnixSeconds, list?: Hash | null): Promise<LinkCode>;
     /** The old device, from its devices screen alone. */
     read(text: string, offer: Uint8Array, now: UnixSeconds): Promise<LinkRequestView>;
     /** After the person unlocked the phone. */
@@ -1172,8 +1212,12 @@ export interface ProtectedCore {
      * `askAgain` lets the same start through.
      */
     start(input: StartInput): Promise<Started>;
-    /** The server took the start. Until then the chat is what it was, whatever comes. */
-    started(chat: Uuid, now: UnixSeconds): Promise<Joined>;
+    /**
+     * The server took the start with this name. Until then the chat is what it was, and nothing behind that
+     * place is opened. An answer to anything but the last start or change of this device changes nothing,
+     * here and in `dropped`: it came late.
+     */
+    started(chat: Uuid, attempt: Uuid, now: UnixSeconds): Promise<Joined>;
     /**
      * `roster_differs`: `status` says in `offered` how. `list_older`: a list is missing. Said again after
      * all lists and stopped accounts were asked for it is final: either `offered` is there, or somebody in
@@ -1203,7 +1247,7 @@ export interface ProtectedCore {
      * The server took another change or start first, or refused this one. After a start the chat is again
      * what it was before; one that nobody had begun is gone.
      */
-    dropped(chat: Uuid): Promise<Moved>;
+    dropped(chat: Uuid, attempt: Uuid): Promise<Moved>;
     /**
      * The server said no to this text. Its running number is void: it is never used again, and the next
      * text names it inside its encryption, so that nobody is told of a missing one. Only after a definite
@@ -1222,6 +1266,13 @@ export interface ProtectedCore {
     openPage(envelopes: readonly Envelope[], now: UnixSeconds): Promise<OpenedPage>;
     /** Places the server no longer has. A missing change makes the chat `broken`. */
     skip(chat: Uuid, toPlace: number, lostChange: boolean, now: UnixSeconds): Promise<Joined>;
+    /**
+     * `chat` goes on where `previous` ended, another chat of the same two people: its texts say what was
+     * read there until something is read here. Called after `start` or `join` and before the first `seal`,
+     * with both loaded; called again it changes nothing, nor does it once a text was read in `chat`.
+     * `binding_mismatch` for two chats that are not of the same two people.
+     */
+    follows(chat: Uuid, previous: Uuid, now: UnixSeconds): Promise<Joined>;
     /**
      * A package with which any device of the chat takes this one in again: `POST …/rejoin`. `asItIs`, the
      * `hash` of what was `offered`, only after the person was shown that and said so: these people and

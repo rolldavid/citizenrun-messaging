@@ -96,7 +96,7 @@ struct Person {
 /// One more device of a person comes in by its code. `place` is the last one in the own group.
 fn link(first: &mut Core, entries: &mut Vec<Raw>, place: &mut u64) -> Core {
     let mut new = device(Uid(first.name().account));
-    let code = new.link_show(now()).unwrap();
+    let code = new.link_show(None, now()).unwrap();
     first.link_read(&code.text, &code.offer.0, now()).unwrap();
     let approval = first.link_approve(&code.request.0, now()).unwrap();
     entries.push(Raw(approval.entry.entry));
@@ -147,10 +147,11 @@ fn person(who: usize) -> Person {
         previous_place: None,
         is_accepted: false,
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
-    first.chat_start(start).unwrap();
-    first.chat_started(&OWN.0, now()).unwrap();
+    let (begun, _) = first.chat_start(start).unwrap();
+    first.chat_started(&OWN.0, begun.attempt, now()).unwrap();
     let mut place = 1;
     for _ in 1..DEVICES {
         let mut new = link(&mut first, &mut entries, &mut place);
@@ -227,6 +228,12 @@ impl Reader {
 fn everybody() -> Vec<Uid> {
     (0..=GROUP_PEOPLE).map(id).collect()
 }
+/// These people give every role themselves.
+fn every_role() -> Vec<RoleGiven> {
+    let roles = [Role::Owner, Role::Admin, Role::Member, Role::Invited];
+    let of = |account| roles.map(|role| RoleGiven { account, role });
+    everybody().into_iter().flat_map(of).collect()
+}
 fn nothing() -> ChangeInput {
     ChangeInput {
         chat: CHAT,
@@ -234,6 +241,7 @@ fn nothing() -> ChangeInput {
         remove: vec![],
         roster: vec![],
         invites: everybody(),
+        roles_given: every_role(),
         now: now(),
     }
 }
@@ -327,13 +335,14 @@ fn a_thousand_people_with_three_devices_each_write_in_one_group() {
         previous_place: None,
         is_accepted: false,
         invites: everybody(),
+        roles_given: every_role(),
         now: now(),
     };
     // The own device is in already.
     start.packages.remove(0);
     let mut ann = watched.remove(&ANN).unwrap();
     let (prepared, _) = ann.chat_start(start).unwrap();
-    ann.chat_started(&CHAT.0, now()).unwrap();
+    ann.chat_started(&CHAT.0, prepared.attempt, now()).unwrap();
     let invitation = prepared.invitation.unwrap();
     clock.lap(&format!(
         "a start with {} devices",

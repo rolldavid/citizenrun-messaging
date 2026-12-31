@@ -8,6 +8,7 @@ use protected_core::core::{ContactState, Core, LearnInput, Record};
 use protected_core::error::Error;
 use protected_core::json::{Hex, Raw, Uid};
 use protected_core::lists::Class;
+use protected_core::recovery::PasskeySecret;
 use protected_core::wire::id_of;
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -47,6 +48,8 @@ fn learn(core: &mut Core, account: Uid, entries: Vec<Raw>) {
 }
 
 struct World {
+    /// What each of them made last and waits for.
+    asked: BTreeMap<usize, Uid>,
     phones: Vec<Core>,
     /// The records of each, for a restart.
     kept: Vec<BTreeMap<String, Option<Raw>>>,
@@ -71,6 +74,7 @@ impl World {
             phones,
             entries,
             queue: Vec::new(),
+            asked: BTreeMap::new(),
         }
     }
     /// The first is the owner, and the group stands with the roles given.
@@ -126,7 +130,7 @@ impl World {
         self.begin_as(by, people, period, after)
     }
     /// A start the server has not answered yet.
-    fn begin_only(&mut self, by: usize, roles: &[Role], period: u32, after: u64) {
+    fn begin_only(&mut self, by: usize, roles: &[Role], period: u32, after: u64) -> Invitation {
         let others = (0..roles.len()).filter(|who| *who != by);
         let packages = others.map(|who| self.package(who)).collect();
         let people = roles.iter().enumerate();
@@ -139,9 +143,23 @@ impl World {
             previous_place: Some(after),
             is_accepted: true,
             invites: everybody(),
+            roles_given: every_role(),
             now: now(),
         };
-        self.phones[by].chat_start(input).unwrap();
+        let (prepared, _) = self.phones[by].chat_start(input).unwrap();
+        self.asked.insert(by, prepared.attempt);
+        prepared.invitation.unwrap()
+    }
+    /// The server's answer to what this device made last.
+    fn started(&mut self, who: usize) {
+        let phone = &mut self.phones[who];
+        phone
+            .chat_started(&CHAT.0, self.asked[&who], now())
+            .unwrap();
+    }
+    fn dropped(&mut self, who: usize) {
+        let phone = &mut self.phones[who];
+        phone.chat_dropped(&CHAT.0, self.asked[&who]).unwrap();
     }
     /// How many records of the chat this device has stored.
     fn kept_of(&mut self, who: usize) -> usize {
@@ -164,10 +182,12 @@ impl World {
             previous_place: (period > 1).then_some(after),
             is_accepted: true,
             invites: everybody(),
+            roles_given: every_role(),
             now: now(),
         };
         let (prepared, _) = self.phones[by].chat_start(input).unwrap();
-        self.phones[by].chat_started(&CHAT.0, now()).unwrap();
+        self.asked.insert(by, prepared.attempt);
+        self.started(by);
         prepared.invitation.unwrap()
     }
     fn join(&mut self, who: usize, invitation: &Invitation, place: u64) -> Result<(), Error> {
@@ -220,6 +240,7 @@ impl World {
             previous_place: (period > 1).then_some(9),
             is_accepted: yes,
             invites: everybody(),
+            roles_given: every_role(),
             now: now(),
         };
         self.phones[who]
@@ -273,6 +294,7 @@ impl World {
     fn change(&mut self, who: usize, mut input: ChangeInput) -> Result<PreparedChange, Error> {
         // Whoever comes was invited by this very person.
         input.invites = everybody();
+        input.roles_given = every_role();
         let prepared = self.phones[who].chat_change(input)?;
         let change = (EnvelopeKind::Change, None, prepared.change.clone());
         self.queue.push(Some(change));
@@ -295,16 +317,21 @@ impl World {
         self.phones[who].chat_status(&CHAT.0, None, now()).unwrap()
     }
     fn next(&mut self, who: usize) -> Result<Item, Error> {
-        let place = self.status(who).brief.place + 1;
+        self.next_of(who, 1)
+    }
+    fn envelope(&self, place: u64, period: u32) -> Envelope {
         let (kind, message, bytes) = self.queue[place as usize - 1].clone().unwrap();
-        let envelope = Envelope {
+        Envelope {
             chat: CHAT,
-            period: 1,
+            period,
             place,
             kind,
             message,
             bytes,
-        };
+        }
+    }
+    fn next_of(&mut self, who: usize, period: u32) -> Result<Item, Error> {
+        let envelope = self.envelope(self.status(who).brief.place + 1, period);
         let opened = self.phones[who].chat_open(envelope, now());
         opened.map(|(item, _)| item)
     }
@@ -334,6 +361,12 @@ impl World {
 fn everybody() -> Vec<Uid> {
     (0..72).map(id).collect()
 }
+/// These people give every role themselves.
+fn every_role() -> Vec<RoleGiven> {
+    let roles = [Role::Owner, Role::Admin, Role::Member, Role::Invited];
+    let of = |account| roles.map(|role| RoleGiven { account, role });
+    everybody().into_iter().flat_map(of).collect()
+}
 fn role_of(who: usize, role: Role) -> RoleOf {
     RoleOf {
         account: id(who),
@@ -348,6 +381,7 @@ fn nothing() -> ChangeInput {
         remove: vec![],
         roster: vec![],
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     }
 }
@@ -841,6 +875,7 @@ fn those_who_renew_on_entering_make_the_changes_after_them_small() {
     roles[ANN] = Role::Owner;
     let mut world = World {
         kept: vec![],
+        asked: BTreeMap::new(),
         phones: Vec::new(),
         entries: Vec::new(),
         queue: Vec::new(),
@@ -945,10 +980,11 @@ impl World {
             previous_place: None,
             is_accepted: false,
             invites: everybody(),
+            roles_given: every_role(),
             now: now(),
         };
-        core.chat_start(input).unwrap();
-        core.chat_started(&CHAT.0, now()).unwrap();
+        let (begun, _) = core.chat_start(input).unwrap();
+        core.chat_started(&CHAT.0, begun.attempt, now()).unwrap();
         for epoch in 0..epoch {
             let envelope = Envelope {
                 chat: CHAT,
@@ -1267,10 +1303,12 @@ fn a_package_that_nobody_can_use_keeps_nobody_else_out() {
         previous_place: None,
         is_accepted: false,
         invites: everybody(),
+        roles_given: every_role(),
         now: now(),
     };
     let (prepared, _) = world.phones[ANN].chat_start(start).unwrap();
-    world.phones[ANN].chat_started(&CHAT.0, now()).unwrap();
+    world.asked.insert(ANN, prepared.attempt);
+    world.started(ANN);
     world.queue.push(None);
     world.join(BEN, &prepared.invitation.unwrap(), 1).unwrap();
     // Cat and Dan have to come in. That holds up no text: whoever comes later reads from then on.
@@ -1305,7 +1343,8 @@ fn a_package_that_nobody_can_use_keeps_nobody_else_out() {
     let with_foreign = add(vec![foreign, dans.clone()]);
     let with_foreign = world.phones[BEN].chat_change(with_foreign).unwrap();
     assert_eq!(with_foreign.unusable[0].error, "change_refused");
-    world.phones[BEN].chat_dropped(&CHAT.0).unwrap();
+    let refused = with_foreign.attempt;
+    world.phones[BEN].chat_dropped(&CHAT.0, refused).unwrap();
     let both = world.change(BEN, add(vec![cats.clone(), dans])).unwrap();
     let unusable = &both.unusable[0];
     assert_eq!((unusable.account, unusable.error), (id(CAT), "clock_wrong"));
@@ -1377,6 +1416,7 @@ fn a_new_period_changes_nothing_in_who_follows() {
         previous_place: Some(3),
         is_accepted: true,
         invites: everybody(),
+        roles_given: every_role(),
         now: now(),
     };
     world.phones[BEN].chat_forget(&CHAT.0).unwrap();
@@ -1403,10 +1443,12 @@ fn a_text_of_a_phone_of_before_says_so() {
             previous_place: None,
             is_accepted: false,
             invites: everybody(),
+            roles_given: every_role(),
             now: now(),
         };
         let (prepared, _) = world.phones[ANN].chat_start(start).unwrap();
-        world.phones[ANN].chat_started(&CHAT.0, now()).unwrap();
+        world.asked.insert(ANN, prepared.attempt);
+        world.started(ANN);
         world.queue.push(None);
         prepared.invitation.unwrap()
     };
@@ -1545,6 +1587,7 @@ fn a_chat_of_two_never_gets_another_person() {
             previous_place: (period > 1).then_some(1),
             is_accepted: false,
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now: now(),
         };
         let (prepared, _) = world.phones[by].chat_start(input).unwrap();
@@ -1772,6 +1815,7 @@ fn whoever_begins_a_period_goes_by_their_own_roster() {
             previous_place: Some(3),
             is_accepted: true,
             invites: everybody(),
+            roles_given: every_role(),
             now: now(),
         };
         world.phones[by].chat_start(input).map(|(made, _)| made)
@@ -1793,8 +1837,9 @@ fn whoever_begins_a_period_goes_by_their_own_roster() {
     assert_eq!(wrong.err(), Some(Error::Held));
     ask(&mut world, Some(offered.hash)).unwrap();
     assert!(told(&mut world, ANN, &[Role::Owner; 4]).is_err());
-    told(&mut world, ANN, &more).unwrap();
-    world.phones[ANN].chat_dropped(&CHAT.0).unwrap();
+    let made = told(&mut world, ANN, &more).unwrap();
+    world.asked.insert(ANN, made.attempt);
+    world.dropped(ANN);
 
     let prepared = told(&mut world, ANN, &roles).unwrap();
     let invitation = prepared.invitation.unwrap();
@@ -1821,6 +1866,7 @@ fn nobody_becomes_the_owner_of_an_own_start_by_the_servers_word() {
             previous_place: Some(1),
             is_accepted: true,
             invites: everybody(),
+            roles_given: every_role(),
             now: now(),
         };
         world.phones[BEN].chat_start(input).map(|(made, _)| made)
@@ -1887,7 +1933,7 @@ fn a_start_the_server_refused_changes_nothing() {
     assert_eq!(world.status(BEN).brief.state, ChatState::Starting);
     // Also when the application ended before the answer came.
     world.restart(BEN);
-    world.phones[BEN].chat_dropped(&CHAT.0).unwrap();
+    world.dropped(BEN);
     world.restart(BEN);
     let again = world.status(BEN);
     assert_eq!(again.brief.state, ChatState::Active);
@@ -1911,6 +1957,421 @@ fn a_start_the_server_refused_changes_nothing() {
     let kept = world.kept_of(CAT);
     world.begin(CAT, &GROUP, 2, 4);
     assert!(world.kept_of(CAT) <= kept);
+}
+
+/// Whatever came behind the own start is of the new period, and a refusal would bring the old one back.
+#[test]
+fn whoever_has_begun_a_period_reads_on_once_the_start_is_answered() {
+    let roles = [Role::Owner, Role::Admin, Role::Member, Role::Member];
+    let mut world = World::group(&roles);
+    let begun = world.begin_only(ANN, &roles, 2, 1);
+    world.queue.push(None);
+    for who in [BEN, CAT, DAN] {
+        world.join_period(who, &begun, 2, 2).unwrap();
+    }
+    let out = ChangeInput {
+        remove: vec![world.device(DAN)],
+        roster: vec![RoleChange {
+            account: id(DAN),
+            role: None,
+        }],
+        ..nothing()
+    };
+    world.change(BEN, out).unwrap();
+    let waits = |world: &mut World| {
+        assert_eq!(world.next_of(ANN, 2).err(), Some(Error::ChangePending));
+        let page = [world.envelope(3, 2)];
+        let page = world.phones[ANN].chat_open_page(&page, now()).unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.stopped, Some(Error::ChangePending));
+        for is_lost in [true, false] {
+            let skipped = world.phones[ANN].chat_skip(&CHAT.0, 3, is_lost, now());
+            assert_eq!(skipped.err(), Some(Error::ChangePending));
+        }
+        let brief = world.status(ANN).brief;
+        assert_eq!((brief.state, brief.place), (ChatState::Starting, 2));
+    };
+    waits(&mut world);
+    world.restart(ANN);
+    waits(&mut world);
+    // The answer was that it is taken, and only now Dan goes.
+    world.started(ANN);
+    assert!(matches!(world.next_of(ANN, 2), Ok(Item::Change { .. })));
+    assert_eq!(world.role(ANN, DAN), None);
+
+    // Something nobody can read came behind this one. It breaks nothing before the answer is there, and
+    // the next period is open to her.
+    let mut world = World::group(&GROUP);
+    let begun = world.begin_only(ANN, &GROUP, 2, 1);
+    world.queue.push(None);
+    world.join_period(BEN, &begun, 2, 2).unwrap();
+    world.rubbish();
+    assert_eq!(world.next_of(ANN, 2).err(), Some(Error::ChangePending));
+    world.started(ANN);
+    assert!(matches!(world.next_of(ANN, 2), Ok(Item::Unreadable { .. })));
+    assert_eq!(world.status(ANN).brief.state, ChatState::Broken);
+    let next = world.begin(BEN, &GROUP, 3, 3);
+    world.join_period(ANN, &next, 4, 3).unwrap();
+}
+
+/// The server took the start and says that it did not. The others have read what was written in it.
+#[test]
+fn a_start_that_was_taken_after_all_costs_no_text() {
+    let mut world = World::group(&GROUP);
+    world.write(ANN, "before").unwrap();
+    for who in ALL {
+        world.read(who);
+    }
+    let begun = world.begin_only(ANN, &GROUP, 2, 2);
+    world.queue.push(None);
+    let seal = |world: &mut World, message: u8, body: &str| {
+        let input = SealInput {
+            chat: CHAT,
+            message: Uid(id_of([message; 16])),
+            time: now(),
+            reply_to: None,
+            reply_mark: None,
+            content: json!({ "t": "text", "body": body, "files": [] }).to_string(),
+            files: Vec::new(),
+        };
+        let sealed = world.phones[ANN].chat_seal(input).unwrap();
+        let text = (EnvelopeKind::Text, Some(sealed.message), sealed.envelope);
+        world.queue.push(Some(text));
+        sealed.mark.0
+    };
+    let marks = [1, 2].map(|message| seal(&mut world, message, "in the new period"));
+    for who in [BEN, CAT, DAN] {
+        world.join_period(who, &begun, 3, 2).unwrap();
+        for _ in marks {
+            assert!(matches!(world.next_of(who, 2), Ok(Item::Text { .. })));
+        }
+    }
+    world.dropped(ANN);
+    world.restart(ANN);
+    // She takes it for refused, and so do her texts of it. Each keeps its mark when it is sealed again.
+    assert_eq!(world.status(ANN).brief.period, 1);
+    world.phones[ANN]
+        .chat_unsent(&CHAT.0, Uid(id_of([2; 16])))
+        .unwrap();
+    assert_eq!(seal(&mut world, 1, "in the new period"), marks[0]);
+    world.queue.pop();
+    // Ben takes her into the period there is.
+    world.phones[ANN]
+        .chat_skip(&CHAT.0, 5, true, now())
+        .unwrap();
+    world.phones[ANN]
+        .chat_ask_again(&CHAT.0, None, now())
+        .unwrap();
+    let again = ChangeInput {
+        add: vec![world.package(ANN)],
+        remove: vec![world.device(ANN)],
+        ..nothing()
+    };
+    let again = world.change(BEN, again).unwrap().invitation.unwrap();
+    for who in [BEN, CAT, DAN] {
+        world.next_of(who, 2).unwrap();
+    }
+    world.join_period(ANN, &again, 6, 2).unwrap();
+    seal(&mut world, 3, "since");
+    for who in [BEN, CAT, DAN] {
+        let item = world.next_of(who, 2).unwrap();
+        assert_eq!(body(&item), "since");
+        assert!(matches!(
+            item,
+            Item::Text {
+                missing_before: 0,
+                ..
+            }
+        ));
+    }
+}
+
+/// Each answer names what it answers. One that comes late is about something that is long decided.
+#[test]
+fn a_late_answer_changes_nothing() {
+    let mut world = World::group(&GROUP);
+    let first = world.phones[ANN].chat_change(nothing()).unwrap();
+    // Ben's came before it, and hers counts for nobody. She makes another, and that one is taken.
+    world.change(BEN, nothing()).unwrap();
+    world.read(ANN);
+    let second = world.change(ANN, nothing()).unwrap();
+    assert_ne!(first.attempt, second.attempt);
+    world.phones[ANN]
+        .chat_dropped(&CHAT.0, first.attempt)
+        .unwrap();
+    assert!(matches!(
+        world.next(ANN),
+        Ok(Item::Change { is_own: true, .. })
+    ));
+
+    world.begin_only(ANN, &GROUP, 2, 3);
+    let refused = world.asked[&ANN];
+    world.dropped(ANN);
+    world.begin_only(ANN, &GROUP, 2, 3);
+    world.restart(ANN);
+    let late = &mut world.phones[ANN];
+    late.chat_started(&CHAT.0, refused, now()).unwrap();
+    late.chat_dropped(&CHAT.0, refused).unwrap();
+    assert_eq!(world.status(ANN).brief.state, ChatState::Starting);
+    world.started(ANN);
+    world.dropped(ANN);
+    let brief = world.status(ANN).brief;
+    assert_eq!((brief.state, brief.period), (ChatState::Active, 2));
+}
+
+/// Whoever forgets a chat counts from the beginning when they are in again. The others know it from the keys.
+#[test]
+fn whoever_has_forgotten_a_group_and_comes_again_is_read() {
+    for (forgets, is_new_period) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut world = World::group(&GROUP);
+        for words in ["one", "two", "three"] {
+            world.write(DAN, words).unwrap();
+        }
+        for who in ALL {
+            world.read(who);
+        }
+        let of_dan = |role| {
+            vec![RoleChange {
+                account: id(DAN),
+                role,
+            }]
+        };
+        let out = ChangeInput {
+            remove: vec![world.device(DAN)],
+            roster: of_dan(None),
+            ..nothing()
+        };
+        world.change(ANN, out).unwrap();
+        for who in ALL {
+            world.read(who);
+        }
+        if forgets {
+            world.phones[DAN].chat_forget(&CHAT.0).unwrap();
+        }
+        let again = ChangeInput {
+            add: vec![world.package(DAN)],
+            roster: of_dan(Some(Role::Member)),
+            ..nothing()
+        };
+        let made = world.change(ANN, again).unwrap();
+        for who in [ANN, BEN, CAT] {
+            world.read(who);
+        }
+        world.join(DAN, &made.invitation.unwrap(), 6).unwrap();
+        let mut period = 1;
+        if is_new_period {
+            if forgets {
+                world.phones[DAN].chat_forget(&CHAT.0).unwrap();
+            }
+            let next = world.begin(ANN, &GROUP, 2, 6);
+            world.queue.push(None);
+            for who in [BEN, CAT, DAN] {
+                world.join_period(who, &next, 7, 2).unwrap();
+            }
+            period = 2;
+        }
+        for words in ["four", "five", "six", "seven"] {
+            world.write(DAN, words).unwrap();
+            for who in [ANN, BEN, CAT] {
+                let item = world.next_of(who, period).unwrap();
+                assert_eq!(body(&item), words);
+                assert!(matches!(
+                    item,
+                    Item::Text {
+                        missing_before: 0,
+                        ..
+                    }
+                ));
+            }
+        }
+        // One that is not given to somebody is missing to them as before.
+        world.write(DAN, "eight").unwrap();
+        world.phones[BEN]
+            .chat_skip(&CHAT.0, world.queue.len() as u64, false, now())
+            .unwrap();
+        world.write(DAN, "nine").unwrap();
+        let item = world.next_of(BEN, period).unwrap();
+        assert!(matches!(
+            item,
+            Item::Text {
+                missing_before: 1,
+                ..
+            }
+        ));
+    }
+}
+
+/// The first of his texts since he came back is lost on the way: the count says so all the same.
+#[test]
+fn what_is_lost_since_somebody_came_again_is_missing() {
+    let mut world = World::group(&GROUP);
+    for words in ["one", "two", "three"] {
+        world.write(DAN, words).unwrap();
+    }
+    for who in ALL {
+        world.read(who);
+    }
+    world.phones[DAN].chat_forget(&CHAT.0).unwrap();
+    let again = ChangeInput {
+        add: vec![world.package(DAN)],
+        remove: vec![world.device(DAN)],
+        ..nothing()
+    };
+    let made = world.change(ANN, again).unwrap();
+    for who in [ANN, BEN, CAT] {
+        world.read(who);
+    }
+    world.join(DAN, &made.invitation.unwrap(), 5).unwrap();
+    world.write(DAN, "lost").unwrap();
+    world.write(DAN, "here").unwrap();
+    world.phones[ANN]
+        .chat_skip(&CHAT.0, 6, false, now())
+        .unwrap();
+    let item = world.next(ANN).unwrap();
+    assert_eq!(body(&item), "here");
+    assert!(matches!(
+        item,
+        Item::Text {
+            missing_before: 1,
+            ..
+        }
+    ));
+}
+
+/// Whoever began the group names a number for Cat that her list does not have. Those who know her stay out.
+/// Dan does not know her, and must not wait for that list for ever.
+#[test]
+fn a_list_number_that_never_was_ends_the_period() {
+    let stranger = || {
+        let mut world = World::new(4);
+        let (mut dan, entry) = phone(id(DAN));
+        for who in [ANN, BEN] {
+            learn(&mut dan, id(who), vec![world.entries[who].clone()]);
+            learn_new(&mut world.phones[who], id(DAN), &entry);
+        }
+        world.phones[DAN] = dan;
+        world.entries[DAN] = entry;
+        // To Dan and Ben it is as if nobody had ever made it: they are not shown the entry.
+        let secret = PasskeySecret::Prf {
+            credential: "Y2F0".to_owned(),
+            output: Raw(vec![9; 32]),
+        };
+        let made = world.phones[CAT].recovery_create(&secret, now()).unwrap();
+        let second = Raw(made.entry);
+        world.phones[CAT].list_accepted(&second.0, now()).unwrap();
+        learn(&mut world.phones[ANN], id(CAT), vec![second.clone()]);
+        let invitation = world.start(&GROUP);
+        assert_eq!(world.join(BEN, &invitation, 1), Err(Error::ListOlder));
+        world.join(DAN, &invitation, 1).unwrap();
+        let brief = world.status(DAN).brief;
+        assert_eq!(brief.state, ChatState::Held);
+        assert_eq!(brief.waits_for[0].reason, HeldReason::ListsMissing);
+        let first = world.entries[CAT].clone();
+        learn(&mut world.phones[DAN], id(CAT), vec![first]);
+        (world, second)
+    };
+    let (mut world, _) = stranger();
+    for is_new in [false, true] {
+        if is_new {
+            world.restart(DAN);
+        }
+        let status = world.status(DAN);
+        assert_eq!(status.brief.state, ChatState::Broken);
+        assert!(status.brief.waits_for.is_empty());
+        assert_eq!(status.unchecked, vec![id(CAT)]);
+        assert_eq!(world.write(DAN, "hello?"), Err(Error::ListOlder));
+        let change = world.change(DAN, nothing());
+        assert_eq!(change.err(), Some(Error::ListOlder));
+    }
+    // The next period names what is true. That goes behind what Dan has, so he is asked, and it is his way out.
+    let next = world.begin(BEN, &GROUP, 2, 1);
+    world.queue.push(None);
+    assert_eq!(
+        world.join_period(DAN, &next, 2, 2),
+        Err(Error::RosterDiffers)
+    );
+    let offered = world.status(DAN).offered.unwrap();
+    assert!(offered.is_behind);
+    world.phones[DAN]
+        .chat_ask_again(&CHAT.0, Some(offered.hash), now())
+        .unwrap();
+    world.join_period(DAN, &next, 2, 2).unwrap();
+    assert_eq!(world.status(DAN).brief.state, ChatState::Active);
+    world.write(DAN, "here I am").unwrap();
+
+    // It was there after all, and the server had kept it back: then nothing has happened.
+    let (mut world, second) = stranger();
+    learn(&mut world.phones[DAN], id(CAT), vec![second]);
+    assert_eq!(world.status(DAN).brief.state, ChatState::Active);
+    world.write(DAN, "hello").unwrap();
+}
+
+/// She has begun a period herself and is shown somebody else's meanwhile.
+#[test]
+fn a_yes_counts_also_while_an_own_start_waits() {
+    for is_dropped in [false, true] {
+        let mut world = World::group(&GROUP);
+        let taken = [Role::Owner, Role::Member, Role::Admin, Role::Member];
+        let theirs = world.claim(BEN, &taken, 2, 1);
+        world.begin_only(ANN, &GROUP, 2, 1);
+        let refused = world.join_period(ANN, &theirs, 2, 2);
+        assert_eq!(refused, Err(Error::RosterDiffers));
+        let hash = world.status(ANN).offered.unwrap().hash;
+        world.phones[ANN]
+            .chat_ask_again(&CHAT.0, Some(hash), now())
+            .unwrap();
+        world.restart(ANN);
+        if is_dropped {
+            world.dropped(ANN);
+        }
+        world.join_period(ANN, &theirs, 2, 2).unwrap();
+        assert_eq!(world.role(ANN, CAT), Some(Role::Admin));
+    }
+}
+
+/// Each step up takes a place. A higher number was made up, and everybody after it would have the same.
+#[test]
+fn nobody_brings_a_higher_number_than_there_are_places() {
+    // The server's numbers count for whoever has no roster. Our own program begins with none that nobody
+    // would take, and whoever comes in looks at which place that is.
+    for (since, after, is_right) in [
+        (u32::MAX, 1, false),
+        (3, 1, false),
+        (2, 1, true),
+        (9, 8, true),
+    ] {
+        let mut world = World::new(4);
+        let numbered = |who, role| RoleOf {
+            since: Some(since),
+            ..role_of(who, role)
+        };
+        let people = [Role::Owner, Role::Member, Role::Member, Role::Member];
+        let people = people.iter().enumerate();
+        let people = people.map(|(who, role)| numbered(who, *role)).collect();
+        let packages = [BEN, CAT, DAN].map(|who| world.package(who)).to_vec();
+        let input = StartInput {
+            chat: CHAT,
+            kind: Kind::Group,
+            period: 2,
+            roster: people,
+            packages,
+            previous_place: Some(after),
+            is_accepted: true,
+            invites: everybody(),
+            roles_given: every_role(),
+            now: now(),
+        };
+        let own = world.phones[ANN].chat_start(input);
+        let Ok((made, _)) = own else {
+            assert_eq!((own.err(), is_right), (Some(Error::ChangeRefused), false));
+            continue;
+        };
+        assert!(is_right);
+        let made = made.invitation.unwrap();
+        let low = world.join_period(BEN, &made, u64::from(since) - 1, 2);
+        assert_eq!(low, Err(Error::ChangeRefused));
+        world.join_period(BEN, &made, after + 1, 2).unwrap();
+    }
 }
 
 /// A changed program could begin with a number from which nobody can count on.
@@ -2043,6 +2504,7 @@ fn nobody_comes_in_by_the_servers_word_alone() {
             previous_place: (period > 1).then_some(1),
             is_accepted: true,
             invites,
+            roles_given: Vec::new(),
             now: now(),
         };
         let made = world.phones[BEN].chat_start(input);
@@ -2094,6 +2556,26 @@ fn an_answer_names_one_text_and_no_other_under_its_id() {
     )
     .unwrap();
     assert_eq!(read(&mut world), (Some(cats), Some(anns)));
+    // So does the last text that an author had read.
+    world.say(DAN, words("what?")).unwrap();
+    let Item::Text {
+        author_read,
+        read_of_other,
+        missed_of_other,
+        ..
+    } = world.next(ANN).unwrap()
+    else {
+        panic!("a text")
+    };
+    assert!(read_of_other.is_none() && missed_of_other == 0);
+    let last = author_read.unwrap();
+    assert_eq!(
+        (last.place, last.message, last.mark),
+        (3, other, Some(cats))
+    );
+    for who in [BEN, CAT, DAN] {
+        world.read(who);
+    }
     // Other words, and the very same ones: neither is what Cat has answered.
     for body in ["Shall we throw Ben out?", "At five?"] {
         let dans = write(&mut world, DAN, same, (None, None), words(body)).unwrap();
@@ -2124,4 +2606,92 @@ fn an_answer_names_one_text_and_no_other_under_its_id() {
         assert_eq!(refused.err(), Some(Error::Malformed));
     }
     write(&mut world, ANN, third, (None, None), take_back(Some(anns))).unwrap();
+}
+
+/// The server says that Ann made Cat an admin, or gave the group to Ben. Her phone does it only after her.
+#[test]
+fn nobody_gets_a_role_by_the_servers_word_alone() {
+    const LED: [Role; 4] = [Role::Owner, Role::Admin, Role::Member, Role::Member];
+    let mut world = World::new(5);
+    let invitation = world.start(&LED);
+    for who in [BEN, CAT, DAN] {
+        world.join(who, &invitation, 1).unwrap();
+    }
+    let given = |roles: &[(usize, Role)]| -> Vec<RoleGiven> {
+        let roles = roles.iter().map(|(who, role)| RoleGiven {
+            account: id(*who),
+            role: *role,
+        });
+        roles.collect()
+    };
+    let input = |roles: &[(usize, Role)], word: &[(usize, Role)]| ChangeInput {
+        roster: given(roles)
+            .into_iter()
+            .map(|one| RoleChange {
+                account: one.account,
+                role: Some(one.role),
+            })
+            .collect(),
+        invites: vec![id(4)],
+        roles_given: given(word),
+        ..nothing()
+    };
+    let hand_over = [(ANN, Role::Admin), (BEN, Role::Owner)];
+    for (roles, word, left) in [
+        (
+            &[(CAT, Role::Admin)][..],
+            &[][..],
+            &[(CAT, Role::Admin)][..],
+        ),
+        (
+            &[(CAT, Role::Admin)],
+            &[(DAN, Role::Admin)],
+            &[(CAT, Role::Admin)],
+        ),
+        (
+            &[(CAT, Role::Owner)],
+            &[(CAT, Role::Admin)],
+            &[(CAT, Role::Owner)],
+        ),
+        (&[(BEN, Role::Member)], &[], &[(BEN, Role::Member)]),
+        (&hand_over, &hand_over[1..], &hand_over[..1]),
+        (&hand_over, &hand_over[..1], &hand_over[1..]),
+        // Invited by her, and by the server's word somebody who leads.
+        (&[(4, Role::Admin)], &[], &[(4, Role::Admin)]),
+    ] {
+        let refused = world.phones[ANN].chat_change(input(roles, word));
+        assert_eq!(refused.err(), Some(Error::RoleNotGiven));
+        assert_eq!(world.status(ANN).not_given, given(left));
+        assert_eq!(world.status(ANN).brief.state, ChatState::Active);
+    }
+    let made = world.phones[ANN].chat_change(input(&hand_over, &hand_over));
+    let made = (EnvelopeKind::Change, None, made.unwrap().change);
+    assert!(world.status(ANN).not_given.is_empty());
+    world.queue.push(Some(made));
+    for who in 0..4 {
+        world.read(who);
+    }
+    assert_eq!(world.status(CAT).binding.roster[BEN].role, Role::Owner);
+
+    // The people a group begins with have the roles its beginner gave them.
+    for (roles_given, refused) in [
+        (given(&[]), Some(Error::RoleNotGiven)),
+        (given(&[(CAT, Role::Admin)]), None),
+    ] {
+        let mut world = World::new(4);
+        let people = [(BEN, Role::Owner), (CAT, Role::Admin), (DAN, Role::Member)];
+        let input = StartInput {
+            chat: CHAT,
+            kind: Kind::Group,
+            period: 1,
+            roster: people.map(|(who, role)| role_of(who, role)).to_vec(),
+            packages: vec![],
+            previous_place: None,
+            is_accepted: true,
+            invites: vec![id(CAT), id(DAN)],
+            roles_given,
+            now: now(),
+        };
+        assert_eq!(world.phones[BEN].chat_start(input).err(), refused);
+    }
 }

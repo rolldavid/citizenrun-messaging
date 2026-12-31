@@ -45,11 +45,20 @@ pub struct LogState {
     pub root: Hex<32>,
 }
 
-/// The place and the id of a text.
+/// The place, the id and the mark of a text. A text before version 3 has no mark and names none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextAt {
     pub place: u64,
     pub message: Uid,
+    #[serde(default)]
+    pub mark: Option<Hex<48>>,
+}
+
+/// A text named by its id and its mark, without a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Marked {
+    pub message: Uid,
+    pub mark: Option<Hex<48>>,
 }
 
 /// What the author had read when the text was sealed.
@@ -81,6 +90,10 @@ pub struct Text {
     pub mark_key: Option<[u8; 32]>,
     /// The mark of the text in `reply_to`.
     pub reply_mark: Option<Hash>,
+    /// In a chat of two: the newest text of the other person that the author had read, and how many of
+    /// theirs were missing before it since the author first heard them. Nothing before version 3.
+    pub read_of_other: Option<Marked>,
+    pub missed_of_other: u32,
 }
 
 /// The part that stands beside the encryption as well, so that the server cannot call a text by
@@ -103,17 +116,22 @@ impl Text {
         let log = self
             .log
             .map(|log| Writer::default().u64(log.epoch).raw(&log.root.0).done());
-        let seen = match self.seen {
-            Seen::Place(place) => Writer::default().u64(place),
-            Seen::Text(text) => {
-                let text = text.map(|t| Writer::default().u64(t.place).raw(&t.message.0).done());
-                Writer::default().opt(text.as_deref())
-            }
-        };
         let version = match (self.seen, self.mark_key) {
             (Seen::Place(_), _) => 1,
             (Seen::Text(_), None) => 2,
             (Seen::Text(_), Some(_)) => NEWEST,
+        };
+        let text_at = |at: TextAt| {
+            let named = Writer::default().u64(at.place).raw(&at.message.0);
+            let mark = at.mark.as_ref().map(|mark| mark.0.as_slice());
+            match version {
+                NEWEST => named.opt(mark).done(),
+                _ => named.done(),
+            }
+        };
+        let seen = match self.seen {
+            Seen::Place(place) => Writer::default().u64(place),
+            Seen::Text(text) => Writer::default().opt(text.map(text_at).as_deref()),
         };
         let text = Writer::of_version(Format::Text, version)
             .u64(self.time)
@@ -127,10 +145,17 @@ impl Text {
             .vec(&files.done())
             .vec(&self.body);
         match self.mark_key.filter(|_| version == NEWEST) {
-            Some(key) => text
-                .raw(&key)
-                .opt(self.reply_mark.as_ref().map(|mark| mark.as_slice()))
-                .done(),
+            Some(key) => {
+                let of_other = self.read_of_other.map(|read| {
+                    let mark = read.mark.as_ref().map(|mark| mark.0.as_slice());
+                    Writer::default().raw(&read.message.0).opt(mark).done()
+                });
+                text.raw(&key)
+                    .opt(self.reply_mark.as_ref().map(|mark| mark.as_slice()))
+                    .opt(of_other.as_deref())
+                    .u32(self.missed_of_other)
+                    .done()
+            }
             None => text.done(),
         }
     }
@@ -186,6 +211,10 @@ impl Text {
                     Ok(TextAt {
                         place: r.count()?,
                         message: Uid(r.id()?),
+                        mark: match version {
+                            NEWEST => r.opt(Reader::array)?.map(Hex),
+                            _ => None,
+                        },
                     })
                 })?)
             },
@@ -199,10 +228,19 @@ impl Text {
             body: r.vec()?.to_vec(),
             mark_key: None,
             reply_mark: None,
+            read_of_other: None,
+            missed_of_other: 0,
         };
         if version == NEWEST {
             text.mark_key = Some(r.array()?);
             text.reply_mark = r.opt(Reader::array)?;
+            text.read_of_other = r.opt(|r| {
+                Ok(Marked {
+                    message: Uid(r.id()?),
+                    mark: r.opt(Reader::array)?.map(Hex),
+                })
+            })?;
+            text.missed_of_other = r.u32()?;
         }
         r.end()?;
         let is_of_nothing = text.reply_mark.is_some() && text.reply_to.is_none();
@@ -468,6 +506,7 @@ mod tests {
         let last = TextAt {
             place: 8,
             message: Uid(id_of([4; 16])),
+            mark: None,
         };
         assert_eq!(read.seen, Seen::Text(Some(last)));
         assert_eq!(read.bytes(), new);
@@ -503,6 +542,11 @@ mod tests {
             body: b"words".to_vec(),
             mark_key: Some([9; 32]),
             reply_mark: Some([5; 48]),
+            read_of_other: Some(Marked {
+                message: Uid(id_of([6; 16])),
+                mark: Some(Hex([4; 48])),
+            }),
+            missed_of_other: 258,
         };
         let (author, message) = (id_of([1; 16]), id_of([2; 16]));
         let mark = |text: &Text| text.mark(&crypto, &author, &message).unwrap();
@@ -512,15 +556,32 @@ mod tests {
         let bytes = text.bytes();
         assert_eq!(bytes[..4], [0, 6, 0, 3]);
         assert_eq!(
-            bytes[bytes.len() - 81..],
-            [&[9; 32][..], &[1], &[5; 48]].concat()
+            bytes[bytes.len() - 151..],
+            [
+                &[9; 32][..],
+                &[1],
+                &[5; 48],
+                &[1],
+                &id_of([6; 16]),
+                &[1],
+                &[4; 48],
+                &[0, 0, 1, 2]
+            ]
+            .concat()
         );
-        assert_eq!(mark(&Text::read(&bytes).unwrap()), mark(&text));
+        let read = Text::read(&bytes).unwrap();
+        assert_eq!(
+            (read.read_of_other, read.missed_of_other),
+            (text.read_of_other, 258)
+        );
+        assert_eq!(mark(&read), mark(&text));
 
         // Each part of it counts, and nothing that differs when it is sealed again.
         let first = mark(&text);
         text.running = 7;
         text.time = 10;
+        text.read_of_other = None;
+        text.missed_of_other = 0;
         assert_eq!(mark(&text), first);
         for change in [
             |t: &mut Text| t.body = b"other".to_vec(),

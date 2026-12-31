@@ -122,7 +122,7 @@ it('makes nothing for the largest group that a limit refuses', { timeout: 600_00
   await post
     .start(chat, { ...start, person: null, room, text: null, isUnanswered: false })
     .catch(() => undefined);
-  await core.chats.started(chat, now());
+  await core.chats.started(chat, prepared.attempt, now());
 
   const change = async (
     of: Pick<Parameters<typeof core.chats.change>[0], 'add' | 'remove' | 'roster' | 'invites'>,
@@ -132,7 +132,7 @@ it('makes nothing for the largest group that a limit refuses', { timeout: 600_00
     expect(made.prepared.roster?.length ?? 0).toBeLessThan(PROTECTED_BYTES_MAX.roster);
     holds(made.prepared.invitation);
     await post.change(chat, made.prepared, 1);
-    await core.chats.dropped(chat);
+    await core.chats.dropped(chat, made.prepared.attempt);
     return made.prepared;
   };
   await change({ add: [], remove: [], roster: [] });

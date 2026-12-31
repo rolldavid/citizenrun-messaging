@@ -36,6 +36,16 @@ for (const at of [0, 9, 200, 2000, 5000]) {
   );
 }
 
+// A device that comes in says which list it expects, or that it does not know. Before, it said nothing.
+for (const add of [v.earlierAdd, v.unknownAdd]) {
+  const list = checks.checkList(v.account, [entries[0], bytes(add)], v.time);
+  assert.deepEqual(list.devices, two.devices);
+  assert.notEqual(list.hash, two.hash);
+}
+refuses(/^list_invalid$/, () =>
+  checks.checkList(v.account, [entries[0], bytes(v.addOfAnother)], v.time),
+);
+
 // One entry after the other, from what was kept beside the one before, says the same as the whole list.
 const answerOf = (work) => {
   try {

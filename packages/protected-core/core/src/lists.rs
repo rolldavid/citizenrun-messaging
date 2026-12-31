@@ -12,6 +12,10 @@ use openmls_basic_credential::SignatureKeyPair;
 
 const SIGNER: &str = "ListEntry";
 pub const COMER: &str = "ListEntry new device";
+/// Of an entry with which a device comes onto a list that is there already. All others are of version 1.
+const WITH_COMER: u16 = 2;
+/// Says that a device does not know yet which list it comes onto.
+pub const NO_LIST: Hash = [0; 48];
 
 macro_rules! coded {
     ($name:ident { $($variant:ident = $code:literal,)* }) => {
@@ -36,6 +40,10 @@ impl Action {
     pub fn brings(self) -> bool {
         !matches!(self, Action::Remove | Action::RecoveryRemove)
     }
+    /// Whether the device that comes in signs beside the one that lets it in.
+    fn has_comer(self) -> bool {
+        self.brings() && self != Action::First
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,11 +63,19 @@ pub struct Entry {
     pub contract: u16,
     /// The device whose place is taken. Only `RecoveryReplace` has it.
     pub gone: Option<Id>,
+    /// Which list the device that comes in expects, by its own signature: this very one, or `NO_LIST`. None
+    /// in an entry of version 1, where it did not say, and in one with which nobody comes in.
+    pub expects: Option<Hash>,
 }
 
 impl Entry {
     fn content(&self) -> Vec<u8> {
-        let content = Writer::new(Format::ListEntry)
+        let version = if self.expects.is_some() {
+            WITH_COMER
+        } else {
+            1
+        };
+        let content = Writer::of_version(Format::ListEntry, version)
             .raw(&self.account)
             .opt(self.identity.as_ref().map(|h| h.as_slice()))
             .u32(self.number)
@@ -72,14 +88,19 @@ impl Entry {
             .u64(self.time)
             .opt(self.request.as_ref().map(|r| r.as_slice()))
             .u16(self.contract);
-        match self.gone {
-            Some(gone) => content.raw(&gone).done(),
+        let content = match self.gone {
+            Some(gone) => content.raw(&gone),
+            None => content,
+        };
+        match self.expects {
+            Some(expects) => content.raw(&expects).done(),
             None => content.done(),
         }
     }
 
     fn read_content(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(Format::ListEntry, bytes, max::LIST_ENTRY)?;
+        let (mut r, version) =
+            Reader::up_to(Format::ListEntry, WITH_COMER, bytes, max::LIST_ENTRY)?;
         let mut entry = Self {
             account: r.array()?,
             identity: r.opt(Reader::array)?,
@@ -94,9 +115,16 @@ impl Entry {
             request: r.opt(Reader::array)?,
             contract: r.u16()?,
             gone: None,
+            expects: None,
         };
         if entry.action == Action::RecoveryReplace {
             entry.gone = Some(r.array()?);
+        }
+        if version == WITH_COMER {
+            if !entry.action.has_comer() {
+                return Err(Error::Malformed);
+            }
+            entry.expects = Some(r.array()?);
         }
         r.end()?;
         // Whoever signs may write anything, and these go on to other people's servers and screens.
@@ -129,6 +157,7 @@ impl Entry {
                         self.class,
                         self.request,
                         &self.key,
+                        self.expects,
                     ),
                 )
             })
@@ -153,22 +182,36 @@ impl Entry {
     }
 }
 
-/// What a device signs to come onto a list: who it is, and the request it answers. The place in the
-/// list is not known to it yet.
+/// What a device signs to come onto a list: who it is, the request it answers and which list it expects,
+/// so that its words count on no other. The place in the list is not known to it yet. Without `expects` they
+/// are those of an entry of version 1, which no device signs any more.
 pub fn comer_content(
     account: Id,
     device: Id,
     class: Class,
     request: Option<Id>,
     key: &[u8],
+    expects: Option<Hash>,
 ) -> Vec<u8> {
-    Writer::new(Format::ListEntry)
+    let version = if expects.is_some() { WITH_COMER } else { 1 };
+    let words = Writer::of_version(Format::ListEntry, version)
         .raw(&account)
         .raw(&device)
         .u8(class as u8)
         .opt(request.as_ref().map(|r| r.as_slice()))
-        .vec(key)
-        .done()
+        .vec(key);
+    match expects {
+        Some(expects) => words.raw(&expects).done(),
+        None => words.done(),
+    }
+}
+
+/// What a device that comes in has signed, as it goes into the entry.
+#[derive(Clone, Copy)]
+pub struct Comer<'a> {
+    pub signature: &'a [u8],
+    pub request: Option<Id>,
+    pub expects: Hash,
 }
 
 pub fn sign_comer(
@@ -178,12 +221,11 @@ pub fn sign_comer(
     device: Id,
     class: Class,
     request: Option<Id>,
+    expects: Hash,
 ) -> Result<Vec<u8>> {
-    crypto.sign(
-        keys,
-        COMER,
-        &comer_content(account, device, class, request, keys.public()),
-    )
+    let expects = Some(expects);
+    let words = comer_content(account, device, class, request, keys.public(), expects);
+    crypto.sign(keys, COMER, &words)
 }
 
 struct Signed<'a> {
@@ -234,7 +276,7 @@ pub struct Head {
 }
 
 /// Goes up with every change of what `Head` holds or of the rules for an entry.
-const HEAD_VERSION: u16 = 1;
+const HEAD_VERSION: u16 = 2;
 
 impl Head {
     pub fn number(&self) -> u32 {
@@ -304,7 +346,10 @@ impl Head {
             && entry.identity == Some(self.identity)
             && entry.previous == Some(self.hash)
             && entry.number == self.number + 1
-            && entry.time.saturating_add(DAY) >= self.time;
+            && entry.time.saturating_add(DAY) >= self.time
+            && entry
+                .expects
+                .is_none_or(|list| list == self.identity || list == NO_LIST);
         let by = self.device(&entry.by).ok_or(Error::ListInvalid)?;
         if !shape {
             return Err(Error::ListInvalid);
@@ -357,6 +402,7 @@ impl Head {
                 entry.class,
                 entry.request,
                 &entry.key,
+                entry.expects,
             );
             crypto.verify(&entry.key, COMER, &comer, signed.comer)?;
         } else if !signed.comer.is_empty() {

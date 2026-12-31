@@ -190,6 +190,7 @@ impl Phone {
             remove: vec![],
             roster: vec![],
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now: now(),
         };
         let change = self.core.chat_change(input).unwrap();
@@ -217,6 +218,7 @@ pub fn start(ann: &mut Phone, packages: Vec<DevicePackage>) -> Result<PreparedSt
         previous_place: None,
         is_accepted: false,
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     });
     ann.keep();
@@ -257,7 +259,9 @@ pub fn pair() -> (Phone, Phone, Queue) {
     ben.learn(&ann);
     let package = ben.package();
     let prepared = start(&mut ann, vec![package.clone()]).unwrap();
-    ann.core.chat_started(&CHAT.0, now()).unwrap();
+    ann.core
+        .chat_started(&CHAT.0, prepared.attempt, now())
+        .unwrap();
     ann.keep();
     ben.core
         .chat_join(join_input(&prepared, package.device))

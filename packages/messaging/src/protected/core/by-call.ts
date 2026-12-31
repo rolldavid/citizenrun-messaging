@@ -111,7 +111,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         ownFrom: (after) => value('lists.ownFrom', { after }),
       },
       link: {
-        show: (now) => ask('link.show', { now }),
+        show: (now, list = null) => ask('link.show', { now, list }),
         read: (text, offer, now) => value('link.read', { text, offer, now }),
         approve: (request, now) => ask('link.approve', { request, now }),
         finish: ({ entries, answer, join }, now) =>
@@ -127,19 +127,20 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         },
         status: (chat, now, room = null) => value('chats.status', { chat, now, room }),
         start: (input) => ask('chats.start', input),
-        started: (chat, now) => ask('chats.started', { chat, now }),
+        started: (chat, attempt, now) => ask('chats.started', { chat, attempt, now }),
         join: (input) => ask('chats.join', input),
         acceptRequest: (chat, now) => ask('chats.acceptRequest', { chat, now }),
         change: (input) => ask('chats.change', input),
         absent: (chat, devices, now, stopped) =>
           ask('chats.absent', { chat, devices, stopped, now }),
-        dropped: (chat) => ask('chats.dropped', { chat }),
+        dropped: (chat, attempt) => ask('chats.dropped', { chat, attempt }),
         seal: (input) => ask('chats.seal', { ...input, content: JSON.stringify(input.content) }),
         unsent: (chat, message) => ask('chats.unsent', { chat, message }),
         open: (envelope, now) => opened(envelope, now),
         openPage: (envelopes, now) => openedPage(envelopes, now),
         skip: (chat, toPlace, lostChange, now) =>
           ask('chats.skip', { chat, toPlace, lostChange, now }),
+        follows: (chat, previous, now) => ask('chats.follows', { chat, previous, now }),
         askAgain: (chat, now, asItIs = null) => ask('chats.askAgain', { chat, now, asItIs }),
         forget: (chat) => ask('chats.forget', { chat }),
       },

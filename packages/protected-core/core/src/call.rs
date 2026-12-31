@@ -28,9 +28,26 @@ struct Now {
     now: u64,
 }
 #[derive(Deserialize)]
+struct Show {
+    #[serde(default)]
+    list: Option<Hex<48>>,
+    now: u64,
+}
+#[derive(Deserialize)]
 struct OfChat {
     chat: Uid,
     now: u64,
+}
+#[derive(Deserialize)]
+struct StartedOne {
+    chat: Uid,
+    attempt: Uid,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct DroppedOne {
+    chat: Uid,
+    attempt: Uid,
 }
 #[derive(Deserialize)]
 struct StatusOf {
@@ -105,6 +122,12 @@ struct Skip {
     chat: Uid,
     to_place: u64,
     lost_change: bool,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct Follows {
+    chat: Uid,
+    previous: Uid,
     now: u64,
 }
 #[derive(Deserialize)]
@@ -228,7 +251,10 @@ impl Core {
                 let of: OfAccount = read(input)?;
                 Ok(json!({ "value": answer(self.contact(&of.account.0, of.now))? }))
             }
-            "link.show" => answer(self.link_show(read::<Now>(input)?.now)?),
+            "link.show" => {
+                let of: Show = read(input)?;
+                answer(self.link_show(of.list.map(|list| list.0), of.now)?)
+            }
             "link.read" => {
                 let code: ReadCode = read(input)?;
                 Ok(
@@ -285,8 +311,8 @@ impl Core {
                 Ok(json!({ "prepared": answer(prepared)?, "status": answer(status)? }))
             }
             "chats.started" => {
-                let of: OfChat = read(input)?;
-                moved(self.chat_started(&of.chat.0, of.now)?)
+                let of: StartedOne = read(input)?;
+                moved(self.chat_started(&of.chat.0, of.attempt, of.now)?)
             }
             "chats.join" => moved(self.chat_join(read::<JoinInput>(input)?)?),
             "chats.acceptRequest" => {
@@ -302,7 +328,8 @@ impl Core {
                 moved(self.chat_absent(&of.chat.0, of.devices, of.stopped, of.now)?)
             }
             "chats.dropped" => {
-                self.chat_dropped(&read::<ChatOnly>(input)?.chat.0)?;
+                let of: DroppedOne = read(input)?;
+                self.chat_dropped(&of.chat.0, of.attempt)?;
                 Ok(Value::Object(Map::new()))
             }
             "chats.seal" => answer(self.chat_seal(read::<SealInput>(input)?)?),
@@ -338,6 +365,10 @@ impl Core {
             "chats.skip" => {
                 let skip: Skip = read(input)?;
                 moved(self.chat_skip(&skip.chat.0, skip.to_place, skip.lost_change, skip.now)?)
+            }
+            "chats.follows" => {
+                let of: Follows = read(input)?;
+                moved(self.chat_follows(&of.chat.0, &of.previous.0, of.now)?)
             }
             "chats.askAgain" => {
                 let of: AskAgain = read(input)?;

@@ -7,7 +7,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use protected_core::binding::{EXTENSION, ROSTER_CHANGE};
 use protected_core::crypto::Crypto;
 use protected_core::limits::{PACKAGE_BEGINS_BEFORE, PACKAGE_LASTS};
-use protected_core::lists::{Action, Class, Entry, List};
+use protected_core::lists::{Action, Class, Entry, List, NO_LIST};
 use protected_core::names::{Name, SUITE};
 use protected_core::proof::DeviceProof;
 use protected_core::wire::{hex, id_text, unhex};
@@ -37,6 +37,7 @@ fn main() {
         request: None,
         contract: 1,
         gone: None,
+        expects: None,
     };
     let first = entry(None, Action::First, phone, Class::Ios, &keys)
         .sign(&c, &keys, None)
@@ -46,7 +47,15 @@ fn main() {
     let request = c.id().unwrap();
     let mut add = entry(Some(&list), Action::Add, tablet, Class::Web, &other);
     add.request = Some(request);
-    let add = add.sign(&c, &keys, Some(&other)).unwrap();
+    // What it says about the list: the version before did not ask, a device may not know, or it names it.
+    // And one that expects another list, which nobody may put it onto.
+    let identity = list.identity;
+    let mut kinds = [None, Some(NO_LIST), Some(identity), Some([7; 48])].map(|expects| {
+        add.expects = expects;
+        add.sign(&c, &keys, Some(&other)).unwrap()
+    });
+    let add = std::mem::take(&mut kinds[2]);
+    let [silent, unknown, _, of_another] = kinds;
     list.next(&c, &add).unwrap();
     let remove = entry(Some(&list), Action::Remove, tablet, Class::Web, &other)
         .sign(&c, &keys, None)
@@ -122,6 +131,9 @@ fn main() {
             "time": TIME,
             "strange": strange.map(|entry| hex(&entry)),
             "entries": [hex(&first), hex(&add), hex(&remove)],
+            "earlierAdd": hex(&silent),
+            "unknownAdd": hex(&unknown),
+            "addOfAnother": hex(&of_another),
             "proof": {
                 "value": hex(&proof.value),
                 "session": id_text(&proof.session),

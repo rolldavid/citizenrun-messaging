@@ -9,7 +9,7 @@ use protected_core::chats::*;
 use protected_core::core::{ContactState, ContactView, Core, LearnInput};
 use protected_core::crypto::Crypto;
 use protected_core::error::Error;
-use protected_core::json::{Raw, Uid};
+use protected_core::json::{Hex, Raw, Uid};
 use protected_core::limits::TURN_MAX;
 use protected_core::lists::{Action, Class, Entry};
 use protected_core::recovery::PasskeySecret;
@@ -46,9 +46,10 @@ fn begin_again(
         previous_place: Some(after),
         is_accepted: false,
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     })?;
-    by.core.chat_started(&CHAT.0, now())?;
+    by.core.chat_started(&CHAT.0, prepared.attempt, now())?;
     by.keep();
     Ok(prepared)
 }
@@ -351,6 +352,7 @@ fn a_new_period_changes_neither_the_kind_nor_the_people_of_a_chat_of_two() {
         previous_place: Some(1),
         is_accepted: false,
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
     let eves = Uid(eve.core.account());
@@ -405,7 +407,7 @@ fn a_text_says_which_text_its_author_had_read_last() {
     for text in [&keep, &sell, &yes] {
         anns.text(text);
     }
-    let first = json!({ "place": 2, "message": keep.message });
+    let first = json!({ "place": 2, "message": keep.message, "mark": keep.mark });
     assert_eq!(author_read(&mut ann, anns.at(2)), Value::Null);
     assert_eq!(author_read(&mut ann, anns.at(3)), Value::Null);
     // The question about selling stands above the answer, and Ben had not read it.
@@ -427,8 +429,150 @@ fn a_text_says_which_text_its_author_had_read_last() {
     on.text(&ann.seal(4, "So I keep it").unwrap());
     let mut next = on.at(7);
     next.period = 2;
-    let last = json!({ "place": 4, "message": yes.message });
+    let last = json!({ "place": 4, "message": yes.message, "mark": yes.mark });
     assert_eq!(author_read(&mut ben, next), last);
+}
+
+/// What a text says its author had read of the other person, and how many of theirs were missing.
+fn of_other(item: &Item) -> (Option<(Uid, Option<Hex<48>>)>, u32) {
+    let Item::Text {
+        read_of_other,
+        missed_of_other,
+        ..
+    } = item
+    else {
+        panic!("{item:?}")
+    };
+    let read = read_of_other.as_ref().map(|read| (read.message, read.mark));
+    (read, *missed_of_other)
+}
+
+/// The last text an author has read is often their own, and says nothing of a hole before it.
+#[test]
+fn a_text_says_what_its_author_has_read_of_the_other_person_and_how_much_was_missing() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    let first = ann.seal(1, "one").unwrap();
+    ann.seal(2, "two, which the server keeps back").unwrap();
+    let third = ann.seal(3, "three").unwrap();
+    queue.text(&first);
+    ann.read(&queue);
+    ben.read(&queue);
+    queue.text(&ben.seal(11, "I have one").unwrap());
+    queue.text(&third);
+    let ben_reads = ben.read(&queue);
+    assert_eq!(of_other(&ben_reads[1]), (None, 0));
+    ann.read(&queue);
+    // Read back or not, his own text is not what he has read of her.
+    queue.text(&ben.seal(12, "What have you sold?").unwrap());
+    ben.read(&queue);
+    let mut ben = ben.again();
+    queue.text(&ben.seal(13, "Tell me").unwrap());
+    let said = ann.read(&queue);
+    for item in &said {
+        assert_eq!(of_other(item), (Some((third.message, Some(third.mark))), 1));
+    }
+    let answer = ann.seal(4, "The house").unwrap();
+    queue.text(&answer);
+    ann.read(&queue);
+    ben.read(&queue);
+
+    // A new period forgets none of it.
+    let after = queue.0.len() as u64;
+    let prepared = begin_again(&mut ann, &mut ben, 2, after).unwrap();
+    ben.core.chat_skip(&CHAT.0, after, true, now()).unwrap();
+    join_again(&mut ben, &prepared, 2, after + 1).unwrap();
+    queue.0.push(None);
+    queue.text(&ben.seal(14, "All right").unwrap());
+    let mut next = queue.at(after + 2);
+    next.period = 2;
+    let (item, _) = ann.core.chat_open(next, now()).unwrap();
+    let all = (Some((answer.message, Some(answer.mark))), 1);
+    assert_eq!(of_other(&item), all);
+
+    // Nor does another chat of the two that takes the place of this one.
+    let role = |account| RoleOf {
+        account,
+        role: Role::Member,
+        since: None,
+    };
+    let other = Uid(id_of([0xc4; 16]));
+    let start = |chat, package| StartInput {
+        chat,
+        kind: Kind::Dm,
+        period: 1,
+        roster: vec![role(ANN), role(BEN)],
+        packages: vec![package],
+        previous_place: None,
+        is_accepted: true,
+        invites: Vec::new(),
+        roles_given: Vec::new(),
+        now: now(),
+    };
+    let package = ann.package();
+    let (prepared, _) = ben.core.chat_start(start(other, package)).unwrap();
+    ben.core
+        .chat_started(&other.0, prepared.attempt, now())
+        .unwrap();
+    let mut input = join_input(&prepared, Uid(ann.core.name().device));
+    input.expected.chat = other;
+    ann.core.chat_join(input).unwrap();
+    ann.core.chat_accept(&other.0, now()).unwrap();
+    let follow = |phone: &mut Phone, chat: Uid, previous: Uid| {
+        let of = json!({ "chat": chat, "previous": previous, "now": now() });
+        phone.core.call("chats.follows", of).map(|_| ())
+    };
+    follow(&mut ben, other, CHAT).unwrap();
+    follow(&mut ben, other, CHAT).unwrap();
+    let seal = |phone: &mut Phone, message: u8| {
+        let sealed = phone.core.chat_seal(SealInput {
+            chat: other,
+            message: Uid(id_of([message; 16])),
+            time: now(),
+            reply_to: None,
+            reply_mark: None,
+            content: json!({ "t": "text", "body": "on", "files": [] }).to_string(),
+            files: Vec::new(),
+        });
+        sealed.unwrap()
+    };
+    let open = |phone: &mut Phone, place: u64, sealed: &SealedText| {
+        let envelope = Envelope {
+            chat: other,
+            period: 1,
+            place,
+            kind: EnvelopeKind::Text,
+            message: Some(sealed.message),
+            bytes: sealed.envelope.clone(),
+        };
+        phone.core.chat_open(envelope, now()).unwrap().0
+    };
+    let new = seal(&mut ben, 15);
+    let item = open(&mut ann, 2, &new);
+    assert_eq!(of_other(&item), all);
+    let Item::Text { author_read, .. } = item else {
+        panic!()
+    };
+    let read = author_read.unwrap();
+    let last = (0, answer.message, Some(answer.mark));
+    assert_eq!((read.place, read.message, read.mark), last);
+    // Once something was read there, it goes by that.
+    follow(&mut ann, other, CHAT).unwrap();
+    let back = open(&mut ben, 2, &new);
+    assert_eq!(of_other(&back), all);
+    follow(&mut ben, other, CHAT).unwrap();
+    let item = open(&mut ann, 3, &seal(&mut ben, 16));
+    let Item::Text { author_read, .. } = &item else {
+        panic!()
+    };
+    assert_eq!(author_read.as_ref().map(|read| read.place), Some(2));
+    assert_eq!(of_other(&item), all);
+
+    // Only another chat of the same two.
+    let wrong = Some(Error::BindingMismatch);
+    assert_eq!(follow(&mut ben, other, other).err(), wrong);
+    let closed = Some(Error::ChatNotOpen);
+    assert_eq!(follow(&mut ben, other, CAT).err(), closed);
+    assert_eq!(follow(&mut ben, CAT, CHAT).err(), closed);
 }
 
 #[test]
@@ -570,7 +714,9 @@ fn a_phone_whose_clock_is_wrong_by_up_to_two_days_can_be_written_to() {
             package: Raw(package),
         };
         let prepared = start(&mut ann, vec![package])?;
-        ann.core.chat_started(&CHAT.0, now()).unwrap();
+        ann.core
+            .chat_started(&CHAT.0, prepared.attempt, now())
+            .unwrap();
         ben.core.chat_join(join_input(&prepared, device)).unwrap();
         ben.core.chat_accept(&CHAT.0, now()).unwrap();
         let mut queue = Queue(vec![None]);
@@ -905,6 +1051,7 @@ fn an_answer_brings_one_new_identity_and_nobody_is_shut_out_by_many() {
             request: None,
             contract: 1,
             gone: None,
+            expects: None,
         };
         entry.sign(&crypto, &keys, None).unwrap()
     };
@@ -998,6 +1145,7 @@ fn false_first(account: Uid, device: Id) -> (Raw, SignatureKeyPair) {
         request: None,
         contract: 1,
         gone: None,
+        expects: None,
     };
     (Raw(entry.sign(&crypto, &keys, None).unwrap()), keys)
 }
@@ -1138,7 +1286,7 @@ fn a_device_does_not_forget_its_own_list_either() {
     assert_eq!(made, Err(Error::OwnListFraud));
     let mut other = Core::open(BEN.0, Class::Web, key(), Vec::new(), None).unwrap();
     other.begin(now()).unwrap();
-    let code = other.link_show(now()).unwrap();
+    let code = other.link_show(None, now()).unwrap();
     let read = ben.core.link_read(&code.text, &code.offer.0, now());
     assert_eq!(read.map(|_| ()), Err(Error::OwnListFraud));
     assert_eq!(ben.core.state(), DeviceState::Active);
@@ -1200,6 +1348,7 @@ fn a_change() -> ChangeInput {
         remove: vec![],
         roster: vec![],
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     }
 }
@@ -1272,6 +1421,7 @@ fn a_request_stays_one_when_the_device_was_taken_out_and_in_again() {
     ben = ben.again();
     assert_eq!(ben.state(), ChatState::Out);
     let prepared = PreparedStart {
+        attempt: change.attempt,
         chat: CHAT,
         period: 1,
         place: 0,

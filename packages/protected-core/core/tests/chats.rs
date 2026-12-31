@@ -151,7 +151,7 @@ fn the_first_change_of_an_epoch_counts_and_the_other_is_dropped() {
         Some(Error::ChangePending)
     );
     queue.change(&first);
-    ben.core.chat_dropped(&CHAT.0).unwrap();
+    ben.core.chat_dropped(&CHAT.0, second.attempt).unwrap();
     assert_eq!(bodies(&ann.read(&queue)), ["change, own true"]);
     assert_eq!(bodies(&ben.read(&queue)), ["change, own false"]);
     queue.text(&ben.seal(2, "after it").unwrap());
@@ -256,6 +256,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
             remove: needed.remove,
             roster: vec![],
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now: now(),
         })
         .unwrap();
@@ -277,6 +278,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
 
     let mut input = join_input(
         &PreparedStart {
+            attempt: change.attempt,
             chat: CHAT,
             period: 1,
             epoch: 0,
@@ -308,6 +310,7 @@ fn a_change_that_names_a_list_not_known_here_waits_for_it() {
         remove,
         roster: vec![],
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
     queue.change(&ann.core.chat_change(input).unwrap());
@@ -463,6 +466,7 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
         remove: needed.remove,
         roster: vec![],
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     });
     let change = change.unwrap();
@@ -472,6 +476,7 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
 
     again.learn(&ann);
     let prepared = PreparedStart {
+        attempt: change.attempt,
         chat: CHAT,
         period: 1,
         place: 0,
@@ -516,6 +521,7 @@ fn a_lost_phone_goes_from_a_chat_of_two_before_the_new_one_can_come() {
         remove: needed.remove,
         roster: vec![],
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     });
     let change = change.unwrap();

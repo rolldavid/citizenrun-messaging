@@ -99,7 +99,7 @@ class History {
       packages: await this.packages(others),
       invites: others.map(({ account }) => account),
     });
-    await ann.core.chats.started(this.chat, this.now);
+    await ann.core.chats.started(this.chat, prepared.attempt, this.now);
     this.inside.add(ann.account);
     const roster = prepared.invitation?.roster ?? new Uint8Array();
     const added = prepared.invitation?.devices ?? [];
@@ -243,6 +243,9 @@ class History {
       add: await this.packages(comers),
       // The person of the device lets each of them in by an own act.
       invites: comers.map(({ account }) => account),
+      rolesGiven: [...roster].flatMap(([account, role]) =>
+        role === null ? [] : [{ account, role }],
+      ),
       roster: [...roster].map(([account, role]) => ({ account, role })),
     });
     const said = prepared.invitation?.roster ?? prepared.roster ?? new Uint8Array();

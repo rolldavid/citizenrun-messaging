@@ -10,7 +10,7 @@ use protected_core::error::Error;
 use protected_core::json::{Hex, Raw, Uid};
 use protected_core::limits::{COUNT_MAX, TURN_MAX};
 use protected_core::lists::Class;
-use protected_core::text::{read_content, LogState, Seen, Text, TextAt};
+use protected_core::text::{read_content, LogState, Marked, Seen, Text, TextAt};
 use protected_core::tree::{cut_tree, cut_welcome, whole_tree};
 use protected_core::wire::id_of;
 use serde_json::{json, Value};
@@ -326,7 +326,11 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
             "packages": [{ "account": BEN, "device": device, "package": package }] }),
     );
     let of_chat = json!({ "chat": CHAT, "now": now() });
-    ann.ask("chats.started", of_chat.clone());
+    let attempt = &started["prepared"]["attempt"];
+    ann.ask(
+        "chats.started",
+        json!({ "chat": CHAT, "attempt": attempt, "now": now() }),
+    );
     let input = join(&started["prepared"], CHAT, "dm", 1, json!([ANN, BEN]));
     ben.ask("chats.join", input);
     ben.ask("chats.acceptRequest", of_chat.clone());
@@ -362,15 +366,21 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
 
     // A second device by its code.
     let roster = json!([{ "account": ANN, "role": "owner" }]);
-    ann.ask(
+    let begun = ann.ask(
         "chats.start",
         json!({ "chat": OWN, "kind": "own", "period": 1, "previousPlace": null, "now": now(),
             "roster": roster, "packages": [] }),
     );
-    ann.ask("chats.started", json!({ "chat": OWN, "now": now() }));
+    let attempt = &begun["prepared"]["attempt"];
+    ann.ask(
+        "chats.started",
+        json!({ "chat": OWN, "attempt": attempt, "now": now() }),
+    );
     let mut tablet = Phone::new(ANN);
     tablet.ask("begin", time.clone());
-    let shown = tablet.ask("link.show", time.clone());
+    let list = ann.ask("lists.own", time.clone())["value"]["identity"].clone();
+    assert!(list.is_string());
+    let shown = tablet.ask("link.show", json!({ "list": list, "now": now() }));
     ann.ask(
         "link.read",
         json!({ "text": shown["text"], "offer": shown["offer"], "now": now() }),
@@ -497,6 +507,7 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         seen: Seen::Text(Some(TextAt {
             place: COUNT_MAX,
             message: Uid(id_of([4; 16])),
+            mark: Some(Hex([6; 48])),
         })),
         log: Some(LogState {
             epoch: TURN_MAX,
@@ -506,6 +517,11 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         body: text("words").to_string().into_bytes(),
         mark_key: Some([7; 32]),
         reply_mark: Some([8; 48]),
+        read_of_other: Some(Marked {
+            message: Uid(id_of([4; 16])),
+            mark: Some(Hex([6; 48])),
+        }),
+        missed_of_other: u32::MAX,
     };
     let good = [text.bytes(), roster.bytes(), binding.bytes(), change];
     // Texts of the versions before, which stay as they are.
@@ -524,6 +540,7 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
             t.seen = Seen::Text(Some(TextAt {
                 place: COUNT_MAX + 1,
                 message: Uid(id_of([4; 16])),
+                mark: None,
             }))
         },
         |t: &mut Text| t.log.as_mut().unwrap().epoch += 1,

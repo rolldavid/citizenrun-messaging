@@ -185,16 +185,23 @@ impl Roster {
         first.map(|(one, _)| *one).or_else(|| self.heir(gone))
     }
 
-    /// Whether everybody in `after` was here, and in no higher role than they have here or are due: what a
-    /// device takes into its own start on the word of the server alone. For more it asks its person.
-    pub fn gives_nothing(&self, after: &Self, gone: &BTreeSet<Id>) -> bool {
+    /// Whoever is new in `after`, or in a role that is not due to them. A device does that on the word of its
+    /// own person alone. The server's word is enough for the rest: somebody invited comes in, and the one who
+    /// follows the owner leads.
+    pub fn not_due(&self, after: &Self, gone: &BTreeSet<Id>) -> Vec<(Id, Role)> {
         let heir = self.heir(gone);
-        after.0.iter().all(|(account, person)| {
+        let is_due = |account: &Id, role: Role| {
             let before = self.0.get(account).map(|old| old.role);
-            let joins = before == Some(Role::Invited) && person.role == Role::Member;
-            let follows = person.role == Role::Owner && heir == Some(*account);
-            before == Some(person.role) || joins || follows
-        })
+            let joins = before == Some(Role::Invited) && role == Role::Member;
+            let follows = role == Role::Owner && heir == Some(*account);
+            before == Some(role) || joins || follows
+        };
+        let all = after
+            .0
+            .iter()
+            .map(|(account, person)| (*account, person.role));
+        all.filter(|(account, role)| !is_due(account, *role))
+            .collect()
     }
 
     /// The number a change gives to everybody whose role it changes.

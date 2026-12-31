@@ -31,7 +31,7 @@ const accept = async (one: Phone, entry: Uint8Array): Promise<void> => {
 };
 async function withOwnGroup(one: Phone): Promise<void> {
   const chat = randomUUID();
-  await one.core.chats.start({
+  const { prepared } = await one.core.chats.start({
     chat,
     kind: 'own',
     period: 1,
@@ -40,7 +40,7 @@ async function withOwnGroup(one: Phone): Promise<void> {
     previousPlace: null,
     now: SECONDS,
   });
-  await one.core.chats.started(chat, SECONDS);
+  await one.core.chats.started(chat, prepared.attempt, SECONDS);
 }
 /** Another device of the person comes onto the list. */
 async function letIn(one: Phone): Promise<Phone> {

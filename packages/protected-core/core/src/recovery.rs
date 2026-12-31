@@ -18,7 +18,7 @@ use crate::crypto::{Crypto, Key, Sealed};
 use crate::error::{Error, Result};
 use crate::json::{unbase64, Hex, Raw, Uid};
 use crate::limits::{max, ARCHIVE_STALE, CONTRACT_VERSION};
-use crate::lists::{claims, Action, Class, Entry, List};
+use crate::lists::{claims, sign_comer, Action, Class, Comer, Entry, List};
 use crate::state::{DeviceState, Keys};
 use crate::wire::{Format, Hash, Id, Reader, Writer};
 
@@ -321,14 +321,20 @@ impl Core {
         let account = self.known.account;
         let passkey = from_passkey(&self.crypto, &account, secret)?;
         let (device, keys) = (self.crypto.id()?, self.crypto.new_keys()?);
-        let comer =
-            crate::lists::sign_comer(&self.crypto, &keys, account, device, Class::Recovery, None)?;
+        let expects = self.own()?.identity;
+        let class = Class::Recovery;
+        let signature = sign_comer(&self.crypto, &keys, account, device, class, None, expects)?;
+        let comer = Comer {
+            signature: &signature,
+            request: None,
+            expects,
+        };
         let entry = self.sign_own(
             Action::RecoveryAdd,
             device,
             Class::Recovery,
             keys.public(),
-            Some((&comer, None)),
+            Some(comer),
             now,
         )?;
         let identity = self.own()?.identity;
@@ -557,6 +563,7 @@ impl Core {
                 request: None,
                 contract: CONTRACT_VERSION,
                 gone,
+                expects: Some(list.identity),
             };
             let bytes = match pending {
                 Some(signed) => signed,

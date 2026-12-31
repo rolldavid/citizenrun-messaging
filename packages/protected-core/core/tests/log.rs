@@ -520,10 +520,13 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
         previous_place: None,
         is_accepted: false,
         invites: vec![BEN],
+        roles_given: Vec::new(),
         now: now(),
     };
     let (prepared, _) = ann.core.chat_start(input).unwrap();
-    ann.core.chat_started(&CHAT.0, now()).unwrap();
+    ann.core
+        .chat_started(&CHAT.0, prepared.attempt, now())
+        .unwrap();
     let invitation = prepared.invitation.unwrap();
     let join = JoinInput {
         welcome: invitation.welcome.clone(),

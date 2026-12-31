@@ -66,10 +66,17 @@ const hand = (entry: Uint8Array, expected: number, sessionId = phoneSession) =>
     addEntry(tx, { accountId: account, sessionId, entry, expected, now: NOW }),
   );
 
+/** What the check before has left: of this version, of the one before it, or nothing. */
+type StateKept = 'this' | 'earlier' | 'none';
+const STATES_KEPT = ['this', 'earlier', 'none'] as const;
+/** The seventh and eighth byte are the version, and no other one is read. */
+const ofEarlier = (state: Uint8Array): Uint8Array => state.with(7, 1);
+
 /** The tablet as it stands after the second entry, with the key that the real check reads there. */
-async function placeTablet(isStateKept = true): Promise<void> {
+async function placeTablet(kept: StateKept = 'this'): Promise<void> {
   const { identity, hash, newest, state } = built.checkList(account, [first, second], AT);
   expect(newest.device).toBe(tablet);
+  const left = { this: state, earlier: ofEarlier(state), none: null }[kept];
   const hex = (value: string) => sql`${Buffer.from(value, 'hex')}::bytea`;
   await db().transaction(async (tx) => {
     await tx.execute(
@@ -79,7 +86,7 @@ async function placeTablet(isStateKept = true): Promise<void> {
     await tx.execute(
       sql`update chat_identities
           set list_number = 2, list_hash = ${hex(hash)},
-              list_state = ${isStateKept ? bytesParam(state) : null}
+              list_state = ${left === null ? null : bytesParam(left)}
           where account_id = ${account}::uuid`,
     );
     await tx.execute(
@@ -123,13 +130,18 @@ describe('with real signatures', () => {
     expect(built.checkList(account, list?.entries ?? [], AT).number).toBe(3);
   });
 
-  it('one more entry says the same with what the check before has left, and without it', async () => {
+  it('one more entry says the same with what the check before has left, an older one or none', async () => {
+    const { identity, hash, state: kept } = built.checkList(account, [first, second], AT);
+    const head = { identity, number: 2, hash };
+    expect(() => built.checkNext(account, head, ofEarlier(kept), [third], AT)).toThrow(
+      expect.objectContaining({ code: 'state_old' }) as Error,
+    );
     const states = new Set<string>();
-    for (const isStateKept of [true, false]) {
+    for (const each of STATES_KEPT) {
       await db().execute(sql`delete from users where id = ${account}::uuid`);
       await db().execute(sql`insert into users (id) values (${account}::uuid)`);
       await hand(first, 0);
-      await placeTablet(isStateKept);
+      await placeTablet(each);
       expect(await hand(third, 2)).toEqual({ ok: true, number: 3 });
       const [row] = await db().execute<{ state: string }>(
         sql`select encode(list_state, 'hex') as state from chat_identities
@@ -145,9 +157,9 @@ describe('with real signatures', () => {
     );
   });
 
-  it.each([true, false])('no entry is taken that was changed (state kept: %s)', async (isKept) => {
+  it.each(STATES_KEPT)('no entry is taken that was changed (state kept: %s)', async (kept) => {
     expect(await hand(third, 1)).toEqual(no('list_invalid'));
-    await placeTablet(isKept);
+    await placeTablet(kept);
     for (const place of [0, 9, 200, 2000, third.length - 1]) {
       const changed = third.slice();
       changed[place] = (changed[place] ?? 0) ^ 1;

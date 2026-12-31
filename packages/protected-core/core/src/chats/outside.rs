@@ -59,10 +59,11 @@ fn chat() -> (Core, Core, Core, PreparedStart) {
         previous_place: None,
         is_accepted: false,
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
     let (prepared, _) = ann.chat_start(start).unwrap();
-    ann.chat_started(&CHAT.0, now()).unwrap();
+    ann.chat_started(&CHAT.0, prepared.attempt, now()).unwrap();
 
     (ann, ben, eve, prepared)
 }
@@ -106,6 +107,8 @@ fn write(ann: &mut Core, place: u64, change: impl FnOnce(&mut Text) -> Vec<u8>) 
         body: Vec::new(),
         mark_key: Some([3; 32]),
         reply_mark: None,
+        read_of_other: None,
+        missed_of_other: 0,
     };
     chat.meta.total += 1;
     let bytes = change(&mut text);
@@ -173,6 +176,14 @@ fn what_a_later_version_writes_is_too_new_and_holds_no_text_after_it() {
         "a text, 1 missing",
     ];
     assert_eq!(read, wanted);
+    let missed = |ben: &Core| ben.chats.get(&CHAT.0).unwrap().meta.missed_of_other;
+    assert_eq!(missed(&ben), 1);
+    // A hole before a text whose words nobody can show here is a hole all the same.
+    write(&mut ann, 99, says(hello));
+    let next = write(&mut ann, 8, says(r#"{"t":"poll","question":"where"}"#));
+    let item = ben.chat_open(next, now()).unwrap().0;
+    assert!(matches!(item, Item::Unreadable { .. }));
+    assert_eq!(missed(&ben), 2);
 }
 
 /// Who reads it sees that no mark is there: in a group such a text answers nothing that is here.
@@ -245,6 +256,7 @@ fn a_group_in_an_epoch_no_group_can_have_is_not_entered() {
             remove: Vec::new(),
             roster: Vec::new(),
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now: now(),
         });
         assert_eq!(own.err() == Some(Error::Malformed), !is_known);
@@ -485,11 +497,14 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
         previous_place: (period > 1).then_some(2),
         is_accepted: false,
         invites: (1..=people).map(|who| Uid(id_of([who; 16]))).collect(),
+        roles_given: Vec::new(),
         now: now(),
     };
     let given = (1..4).map(|who| package(&mut phones[who])).collect();
-    phones[0].chat_start(start(4, given, 1)).unwrap();
-    phones[0].chat_started(&CHAT.0, now()).unwrap();
+    let (begun, _) = phones[0].chat_start(start(4, given, 1)).unwrap();
+    phones[0]
+        .chat_started(&CHAT.0, begun.attempt, now())
+        .unwrap();
     // New keys of hers fill the branches above her.
     let renewal = ChangeInput {
         chat: CHAT,
@@ -497,6 +512,7 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
         remove: vec![],
         roster: vec![],
         invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
     let renewal = phones[0].chat_change(renewal).unwrap();
@@ -535,6 +551,7 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
             remove,
             roster,
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now: now(),
         };
         let alone = phones[0].chat_change(change(vec![bad.clone()], vec![], vec![]));
@@ -554,7 +571,7 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
             (named.account, named.error),
             (Uid(id_of([5; 16])), "change_refused")
         );
-        phones[0].chat_dropped(&CHAT.0).unwrap();
+        phones[0].chat_dropped(&CHAT.0, made.attempt).unwrap();
     }
 
     // Beside the package it was copied from nobody can say whose the key is, and neither comes in.

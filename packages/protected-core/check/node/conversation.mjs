@@ -347,30 +347,80 @@ const besideOf = (message) =>
     message ? join(u8(1), unhex(message)) : u8(0),
   );
 
-/** Ann has read all her texts back before she writes the next one. The start stands at place 1. */
+/** The mark of a text as the document gives it: HMAC over the author, the ids, the files and the words. */
+const markOf = (key, message, reply, files, body) => {
+  const named = [
+    ...[Buffer.from('ProtectedChat v1 mark of a text'), unhex(v.account), message],
+    ...[reply?.message ?? none, reply?.mark ?? none, join(...files), body],
+  ];
+  return createHmac(HASH, key)
+    .update(join(...named.map(vec)))
+    .digest();
+};
+
+/** Ann has read everything, her own texts too, before she writes the next one. The start is at place 1. */
 let lastText = null;
+/** Her own one, which the next one answers. */
+let lastOwn = null;
+/** The last of the other person, and how many of theirs the server had kept back until then. */
+let ofOther = { message: null, mark: null, missed: 0 };
 const isLastText = (seen) =>
   lastText === null
     ? seen === null
-    : seen?.place === lastText.place && seen.message.equals(unhex(lastText.message));
+    : seen?.place === lastText.place &&
+      seen.message.equals(unhex(lastText.message)) &&
+      seen.mark?.equals(lastText.mark);
 
-const readText = ({ bytes, body, message }) => {
+/** Reads one text and works its mark out. What it names of the text before was worked out here as well. */
+const readText = ({ bytes, body, message, mark, files }) => {
   const letter = read(unhex(bytes), 0);
   holds('a text', letter.type === TEXT && letter.beside.equals(besideOf(message)));
   const content = letter.inner.vec();
   letter.check(vec(content));
   letter.padding();
   const r = new Reader(content);
-  holds('of format 6', r.num(2) === 6 && r.num(2) === 2 && r.num(2) === SUITE);
+  holds('of format 6', r.num(2) === 6 && r.num(2) === 3 && r.num(2) === SUITE);
   r.take(8);
-  assert.equal(r.num(1), 0, 'no reply');
+  const reply = r.num(1) === 1 ? r.take(16) : null;
   r.take(4 + 4 + 4 + NH);
   const seen =
-    r.num(1) === 1 ? { place: Number(r.take(8).readBigUInt64BE()), message: r.take(16) } : null;
+    r.num(1) === 1
+      ? {
+          place: Number(r.take(8).readBigUInt64BE()),
+          message: r.take(16),
+          mark: r.num(1) === 1 ? r.take(NH) : null,
+        }
+      : null;
   holds('it names the text before it', isLastText(seen));
   assert.equal(r.num(1), 0, 'no state of a log');
-  assert.equal(r.vec().length, 0, 'no file');
-  holds('the words', JSON.parse(r.vec().toString()).body === body && r.done);
+  const keys = new Reader(r.vec());
+  const hashes = [];
+  while (!keys.done) {
+    keys.take(32 + 7 + 8);
+    hashes.push(keys.take(NH));
+  }
+  holds('its files', join(...hashes).equals(unhex(files.join(''))));
+  const words = r.vec();
+  holds('the words', JSON.parse(words.toString()).body === body);
+  const markKey = r.take(32);
+  const replyMark = r.num(1) === 1 ? r.take(NH) : null;
+  holds('whether it has read the other person', r.num(1) === (ofOther.message === null ? 0 : 1));
+  if (ofOther.message !== null) {
+    holds('which text of theirs', r.take(16).equals(unhex(ofOther.message)));
+    holds('and its mark', r.num(1) === 1 && r.take(NH).equals(unhex(ofOther.mark)));
+  }
+  holds('how many of theirs are missing', r.num(4) === ofOther.missed);
+  holds('nothing more', r.done);
+  holds(
+    'it answers the text of hers before it by id and mark',
+    lastOwn === null
+      ? reply === null && replyMark === null
+      : reply?.equals(unhex(lastOwn.message)) && replyMark?.equals(lastOwn.mark),
+  );
+  const answers = reply && { message: reply, mark: replyMark };
+  const own = markOf(markKey, unhex(message), answers, hashes, words);
+  holds('the mark is the one the core gives', own.equals(unhex(mark)));
+  return own;
 };
 
 const readChange = ({ bytes }) => {
@@ -411,13 +461,21 @@ const readChange = ({ bytes }) => {
 
 state.tag = firstTag;
 for (const [i, one] of v.messages.entries()) {
-  if (one.kind === 'text') readText(one);
-  else readChange(one);
-  if (one.kind === 'text') lastText = { place: i + 2, message: one.message };
+  const place = i + 2;
+  if (one.kind === 'text') {
+    lastOwn = lastText = { place, message: one.message, mark: readText(one) };
+  } else if (one.kind === 'of the other') {
+    // Read by Ann. Its own words are not looked at here, only how hers name it afterwards.
+    ofOther = one;
+    lastText = { place, message: one.message, mark: unhex(one.mark) };
+  } else {
+    readChange(one);
+  }
 }
 
-const texts = v.messages.filter((message) => message.kind === 'text').length;
+const countOf = (kind) => v.messages.filter((message) => message.kind === kind).length;
+const [texts, changes] = [countOf('text'), countOf('change')];
 console.log(
-  `${String(held)} checks hold: ${String(texts)} texts and ${String(v.messages.length - texts)} changes, ` +
+  `${String(held)} checks hold: ${String(texts)} texts and ${String(changes)} changes, ` +
     `read with OpenSSL ${String(process.versions.openssl)}`,
 );

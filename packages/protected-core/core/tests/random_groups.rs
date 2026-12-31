@@ -62,9 +62,13 @@ impl Random {
 struct Slot {
     what: What,
     period: u32,
+    /// The name under which the device that made it is told the answer.
+    attempt: Option<Uid>,
     /// The epoch it was made in, and for a change or a start the one it leads to.
     from: Option<usize>,
     to: usize,
+    /// At least so far on the chat is: whoever comes in by it is told no lower place.
+    place: u64,
     author: DeviceRef,
     bytes: Raw,
     message: Option<Uid>,
@@ -110,7 +114,8 @@ struct Book {
     epoch: Option<usize>,
     period: u32,
     place: u64,
-    heard: BTreeMap<DeviceRef, (u32, u32)>,
+    /// Its last number and its texts up to there, and whether it has come in since.
+    heard: BTreeMap<DeviceRef, (u32, u32, bool)>,
     read: BTreeSet<usize>,
     running: u32,
     total: u32,
@@ -218,6 +223,12 @@ impl Device {
 /// The people of these groups are all named by whoever acts.
 fn everybody() -> Vec<Uid> {
     (0..PEOPLE).map(id).collect()
+}
+/// These people give every role themselves.
+fn every_role() -> Vec<RoleGiven> {
+    let roles = [Role::Owner, Role::Admin, Role::Member, Role::Invited];
+    let of = |account| roles.map(|role| RoleGiven { account, role });
+    everybody().into_iter().flat_map(of).collect()
 }
 fn id(who: usize) -> Uid {
     Uid(id_of([who as u8 + 1; 16]))
@@ -376,10 +387,14 @@ impl World {
             previous_place: None,
             is_accepted: false,
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now,
         };
-        device.core.chat_start(start).unwrap();
-        device.core.chat_started(&chat.0, now).unwrap();
+        let (begun, _) = device.core.chat_start(start).unwrap();
+        device
+            .core
+            .chat_started(&chat.0, begun.attempt, now)
+            .unwrap();
         device.keep();
         self.devices.push(device);
     }
@@ -412,7 +427,7 @@ impl World {
         }
         let (now, chat) = (self.now, self.own_chat(who));
         let mut new = Device::new(who, now);
-        let code = new.core.link_show(now).unwrap();
+        let code = new.core.link_show(None, now).unwrap();
         let old = &mut self.devices[devices[0]];
         old.core.link_read(&code.text, &code.offer.0, now).unwrap();
         let approval = old.core.link_approve(&code.request.0, now);
@@ -485,6 +500,7 @@ impl World {
             remove: needed.remove,
             roster: needed.roster,
             invites: Vec::new(),
+            roles_given: Vec::new(),
             now,
         });
         let change = self.must("the own group without it", change).change;
@@ -677,6 +693,7 @@ impl World {
             previous_place: (period > 1).then_some(before.place),
             is_accepted: false,
             invites: everybody(),
+            roles_given: every_role(),
             now,
         };
         let device = &mut self.devices[at];
@@ -686,9 +703,11 @@ impl World {
         self.epochs.push(Epoch::default());
         self.slots.push(Slot {
             what: What::Start,
+            attempt: Some(prepared.attempt),
             period,
             from: before.epoch,
             to,
+            place: prepared.place,
             author: own,
             bytes: Raw(Vec::new()),
             message: None,
@@ -706,6 +725,9 @@ impl World {
             pending: None,
             ..before.clone()
         };
+        for heard in device.book.heard.values_mut() {
+            heard.2 = true;
+        }
         device.before_start = Some(before);
         self.note(format!("{at} begins period {period} as epoch {to}"));
         self.still_leave(at, &people_before);
@@ -751,9 +773,11 @@ impl World {
         let to = self.epochs.len();
         self.slots.push(Slot {
             what: What::Change { removed },
+            attempt: Some(prepared.attempt),
             period: book.period,
             from: book.epoch,
             to,
+            place: book.place + 1,
             author: self.devices[at].name,
             bytes: prepared.change,
             message: None,
@@ -797,6 +821,7 @@ impl World {
                 remove: needed.remove,
                 roster: needed.roster,
                 invites: Vec::new(),
+                roles_given: Vec::new(),
                 now,
             },
         );
@@ -864,9 +889,11 @@ impl World {
                 running: book.running,
                 before: book.total - 1,
             },
+            attempt: None,
             period: book.period,
             from: book.epoch,
             to: book.epoch.unwrap(),
+            place: book.place + 1,
             author: device.name,
             bytes,
             message: Some(message),
@@ -888,6 +915,7 @@ impl World {
             return;
         };
         let made = &self.slots[slot];
+        let attempt = made.attempt.unwrap_or(CHAT);
         let is_start = matches!(made.what, What::Start);
         // Whoever begins a period has read everything there is, else it is refused.
         let is_next = if is_start {
@@ -921,14 +949,14 @@ impl World {
         if is_start {
             let before = device.before_start.take();
             if says_yes {
-                device.core.chat_started(&CHAT.0, now).unwrap();
+                device.core.chat_started(&CHAT.0, attempt, now).unwrap();
                 device.keep();
                 // What came before it is over for this device.
                 device.book.queue.clear();
             } else {
                 // All is as it was, or none of the changes that wait in the queue could be read.
                 let queue = std::mem::take(&mut device.book.queue);
-                device.core.chat_dropped(&CHAT.0).unwrap();
+                device.core.chat_dropped(&CHAT.0, attempt).unwrap();
                 device.keep();
                 device.book = Book {
                     queue,
@@ -953,7 +981,7 @@ impl World {
             device.keep();
             self.count("texts refused");
         } else if device.book.pending == Some(slot) {
-            device.core.chat_dropped(&CHAT.0).unwrap();
+            device.core.chat_dropped(&CHAT.0, attempt).unwrap();
             device.book.pending = None;
             device.keep();
             self.count("changes refused");
@@ -1234,7 +1262,7 @@ impl World {
             Some("of another epoch")
         } else if book.read.contains(&slot) {
             Some("read before")
-        } else if heard.is_some_and(|(last, _)| running <= last) {
+        } else if heard.is_some_and(|(last, _, is_anew)| running <= last && !is_anew) {
             Some("after a later one of its author")
         } else if book.leaving.contains(&author.account) {
             Some(HAS_LEFT)
@@ -1242,7 +1270,9 @@ impl World {
             None
         };
         let missing = match heard {
-            Some((_, total)) if !is_own => before.saturating_sub(total),
+            // It has forgotten the chat, and counts from the beginning.
+            Some((last, _, true)) if !is_own && running <= last => before,
+            Some((_, total, _)) if !is_own => before.saturating_sub(total),
             _ => 0,
         };
         let is_ghost = self.devices[at].is_ghost;
@@ -1275,7 +1305,7 @@ impl World {
                 if is_own {
                     book.sent.retain(|one| *one != slot);
                 } else {
-                    book.heard.insert(author, (running, before + 1));
+                    book.heard.insert(author, (running, before + 1, false));
                     book.read.insert(slot);
                 }
                 if leaves {
@@ -1293,7 +1323,7 @@ impl World {
                 }
                 // It came, so nothing is missing after it.
                 let book = &mut self.devices[at].book;
-                book.heard.insert(author, (running, before + 1));
+                book.heard.insert(author, (running, before + 1, false));
                 self.count(HAS_LEFT);
             }
             (Some(Item::Unreadable { .. }), Some(why)) => self.count(why),
@@ -1326,6 +1356,13 @@ impl World {
         let is_own = book.pending == Some(slot);
         // Who may go is judged by who said so, and this device may not have been given that.
         let has_heard = made.leaving.is_subset(&book.leaving);
+        let come = made.invitation.iter().flat_map(|one| &one.devices);
+        let come: Vec<DeviceRef> = come
+            .map(|one| DeviceRef {
+                account: one.account,
+                device: one.device,
+            })
+            .collect();
         let why_not = if lie != Lie::None {
             Some("a change that was altered")
         } else if !is_in {
@@ -1350,6 +1387,9 @@ impl World {
                 };
                 device.outgoing = None;
                 self.count("devices taken out");
+                if self.random.is(40) {
+                    self.forget(at);
+                }
             }
             (
                 Some(Item::Change {
@@ -1359,6 +1399,11 @@ impl World {
             ) if !takes_out && by == author && own == is_own => {
                 let device = &mut self.devices[at];
                 device.book.epoch = Some(to);
+                for one in &come {
+                    if let Some(heard) = device.book.heard.get_mut(one) {
+                        heard.2 = true;
+                    }
+                }
                 if device.book.pending.take().is_some() && !is_own {
                     // Another one was faster. What was made here is not sent any more.
                     device.outgoing = None;
@@ -1393,7 +1438,8 @@ impl World {
             (made.period, made.from, made.to)
         };
         let inviter = self.slots[slot].author;
-        let place = self.devices[at].book.place + 1;
+        let place = self.slots[slot].place;
+        let place = place.max(self.devices[at].book.place + 1);
         let people_before = self.people_of(at);
         let people = self.slots[slot].invitation.as_ref().unwrap();
         let people = protected_core::binding::Roster::read(&people.roster.0).unwrap();
@@ -1437,6 +1483,9 @@ impl World {
                         pending: None,
                         ..device.book.clone()
                     };
+                    for heard in self.devices[at].book.heard.values_mut() {
+                        heard.2 = true;
+                    }
                     self.note(format!("  and {at} is in epoch {to}"));
                     let is_new = people_before.is_empty();
                     let has_said_so = self.devices[at].book.takes.take() == Some(people);
@@ -1564,6 +1613,8 @@ impl World {
                     let copies = self
                         .of(who)
                         .iter()
+                        // Before its own start is answered it reads nothing more.
+                        .filter(|at| self.devices[**at].before_start.is_none())
                         .map(|at| self.devices[*at].copy(self.now))
                         .collect::<Vec<_>>();
                     self.unlink(who);
@@ -1587,7 +1638,9 @@ impl World {
                 }
             }
             95 => self.write(at, true),
-            96..=97 => self.ask_again(at),
+            96 => self.ask_again(at),
+            97 if self.random.is(50) => self.forget(at),
+            97 => self.ask_again(at),
             98 => {
                 self.says_yes(at);
                 if self.is_ready(at) || self.devices[at].book.stand == Stand::Broken {
@@ -1632,6 +1685,7 @@ impl World {
             remove: Vec::new(),
             roster: Vec::new(),
             invites: everybody(),
+            roles_given: every_role(),
             now: self.now,
         };
         match roles.get(&account) {
@@ -1654,6 +1708,7 @@ impl World {
                 let names = self.names_of(who);
                 input.add = self.packages(&names);
                 input.invites = Vec::new();
+                input.roles_given = Vec::new();
                 input.roster.push(RoleChange {
                     account,
                     role: Some(Role::Member),
@@ -1694,6 +1749,20 @@ impl World {
             _ => {}
         }
         self.change(at, input);
+    }
+    /// The person deletes the chat on this device, which counts from the beginning when it is in again.
+    fn forget(&mut self, at: usize) {
+        let device = &mut self.devices[at];
+        if device.book.stand == Stand::Outside || device.is_ghost || device.outgoing.is_some() {
+            return;
+        }
+        device.core.chat_forget(&CHAT.0).unwrap();
+        device.keep();
+        device.book = Book {
+            queue: std::mem::take(&mut device.book.queue),
+            ..Book::default()
+        };
+        self.count("chats forgotten");
     }
     /// A device that cannot follow is taken out and in again by somebody else.
     fn ask_again(&mut self, by: usize) {
@@ -1749,6 +1818,7 @@ impl World {
                 remove: vec![name],
                 roster: Vec::new(),
                 invites: Vec::new(),
+                roles_given: Vec::new(),
                 now,
             },
         );

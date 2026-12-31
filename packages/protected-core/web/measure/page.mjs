@@ -241,7 +241,7 @@ async function story() {
     const { prepared, ...moved } = await ann.core.chats.start(input);
     await ann.keep(moved);
     cost.sent += sizeOfInvitation(prepared.invitation);
-    await ann.keep(await ann.core.chats.started(CHAT, now()));
+    await ann.keep(await ann.core.chats.started(CHAT, prepared.attempt, now()));
     return prepared.invitation;
   });
 

@@ -38,23 +38,25 @@ fn first(account: Uid) -> (Core, Vec<Raw>) {
     let entry = core.list_first(now()).unwrap().entry;
     core.list_accepted(&entry, now()).unwrap();
     let role = Role::Owner;
-    core.chat_start(StartInput {
-        chat: OWN,
-        kind: Kind::Own,
-        period: 1,
-        roster: vec![RoleOf {
-            account,
-            role,
-            since: None,
-        }],
-        packages: Vec::new(),
-        previous_place: None,
-        is_accepted: false,
-        invites: Vec::new(),
-        now: now(),
-    })
-    .unwrap();
-    core.chat_started(&OWN.0, now()).unwrap();
+    let (begun, _) = core
+        .chat_start(StartInput {
+            chat: OWN,
+            kind: Kind::Own,
+            period: 1,
+            roster: vec![RoleOf {
+                account,
+                role,
+                since: None,
+            }],
+            packages: Vec::new(),
+            previous_place: None,
+            is_accepted: false,
+            invites: Vec::new(),
+            roles_given: Vec::new(),
+            now: now(),
+        })
+        .unwrap();
+    core.chat_started(&OWN.0, begun.attempt, now()).unwrap();
     (core, vec![Raw(entry)])
 }
 
@@ -105,7 +107,7 @@ fn seal(core: &mut Core, message: u8, content: serde_json::Value) -> Result<Seal
 fn a_device_comes_in_by_its_code_and_reads_the_own_group() {
     let (mut old, mut entries) = first(ANN);
     let mut new = device(ANN);
-    let code = new.link_show(now()).unwrap();
+    let code = new.link_show(None, now()).unwrap();
     println!("an offer is {} bytes", code.offer.0.len());
     assert!(code.text.starts_with("pc-link1:") && code.text.len() < 180);
     // It is still there after a restart.
@@ -192,8 +194,8 @@ fn both_write_to_the_archive(old: &mut Core, new: &mut Core) {
 #[test]
 fn a_server_cannot_put_a_device_of_its_own_in_the_place_of_the_new_one() {
     let (mut old, _) = first(ANN);
-    let code = device(ANN).link_show(now()).unwrap();
-    let false_one = device(ANN).link_show(now()).unwrap();
+    let code = device(ANN).link_show(None, now()).unwrap();
+    let false_one = device(ANN).link_show(None, now()).unwrap();
     let mixed = LinkCode {
         text: code.text.clone(),
         ..false_one
@@ -211,17 +213,39 @@ fn a_server_cannot_put_a_device_of_its_own_in_the_place_of_the_new_one() {
         Some(Error::LinkMismatch)
     );
     // A code of somebody else's account, scanned by mistake.
-    let theirs = device(Uid(id_of([2; 16]))).link_show(now()).unwrap();
+    let theirs = device(Uid(id_of([2; 16]))).link_show(None, now()).unwrap();
     assert_eq!(read(&mut old, &theirs), Err(Error::LinkMismatch));
     let late = old.link_read(&code.text, &code.offer.0, now() + 700);
     assert_eq!(late.unwrap_err(), Error::LinkExpired);
+}
+
+/// The server names the list of the account when a device asks. If it names one of its own, the phone that
+/// reads the code says no, and if it names the true one, the words of the device count on no other.
+#[test]
+fn a_new_device_says_which_list_it_expects() {
+    let (mut old, entries) = first(ANN);
+    let identity = old.own_list(now()).unwrap().identity.0;
+    let (server, _) = first(ANN);
+    let theirs = server.own_list(now()).unwrap().identity.0;
+    let code = device(ANN).link_show(Some(theirs), now()).unwrap();
+    assert_eq!(read(&mut old, &code), Err(Error::LinkMismatch));
+
+    let mut new = device(ANN);
+    let code = new.link_show(Some(identity), now()).unwrap();
+    read(&mut old, &code).unwrap();
+    let approval = old.link_approve(&code.request.0, now()).unwrap();
+    let all = [entries[0].clone(), Raw(approval.entry.entry.clone())];
+    let (entry, _) = claims(&all[1].0).unwrap();
+    assert_eq!(entry.expects, Some(identity));
+    new.link_finish(&all, &approval.answer, join_of(&approval))
+        .unwrap();
 }
 
 #[test]
 fn a_server_cannot_answer_for_the_old_device() {
     let (mut old, mut entries) = first(ANN);
     let mut new = device(ANN);
-    let code = new.link_show(now()).unwrap();
+    let code = new.link_show(None, now()).unwrap();
     read(&mut old, &code).unwrap();
     let approval = old.link_approve(&code.request.0, now()).unwrap();
     entries.push(Raw(approval.entry.entry.clone()));
@@ -279,11 +303,12 @@ fn new_code_with_another_secret(code: &LinkCode) -> LinkCode {
 fn a_refused_entry_is_made_again_and_random_bytes_are_refused() {
     let (mut old, _) = first(ANN);
     let mut new = device(ANN);
-    let code = new.link_show(now()).unwrap();
+    let code = new.link_show(None, now()).unwrap();
     read(&mut old, &code).unwrap();
-    old.link_approve(&code.request.0, now()).unwrap();
+    let refused = old.link_approve(&code.request.0, now()).unwrap();
     // The server said no: something else came first.
-    old.chat_dropped(&OWN.0).unwrap();
+    old.chat_dropped(&OWN.0, refused.own_change.attempt)
+        .unwrap();
     old.link_approve(&code.request.0, now()).unwrap();
 
     let mut seed = 7u32;
@@ -304,7 +329,7 @@ fn a_refused_entry_is_made_again_and_random_bytes_are_refused() {
 fn two_devices() -> (Core, Core, Vec<Raw>) {
     let (mut old, mut entries) = first(ANN);
     let mut new = device(ANN);
-    let code = new.link_show(now()).unwrap();
+    let code = new.link_show(None, now()).unwrap();
     read(&mut old, &code).unwrap();
     let approval = old.link_approve(&code.request.0, now()).unwrap();
     entries.push(Raw(approval.entry.entry.clone()));
@@ -327,7 +352,7 @@ fn two_devices() -> (Core, Core, Vec<Raw>) {
 fn an_answer_of_the_last_minute_is_still_taken() {
     let (mut old, mut entries) = first(ANN);
     let mut new = device(ANN);
-    let code = new.link_show(now()).unwrap();
+    let code = new.link_show(None, now()).unwrap();
     read(&mut old, &code).unwrap();
     let approval = old.link_approve(&code.request.0, now()).unwrap();
     entries.push(Raw(approval.entry.entry.clone()));
@@ -615,13 +640,13 @@ fn an_approval_made_again_has_the_same_entry() {
     let (mut old, mut entries) = first(ANN);
     let (mut new, mut third) = (device(ANN), device(ANN));
     let (code, other) = (
-        new.link_show(now()).unwrap(),
-        third.link_show(now()).unwrap(),
+        new.link_show(None, now()).unwrap(),
+        third.link_show(None, now()).unwrap(),
     );
     read(&mut old, &code).unwrap();
     read(&mut old, &other).unwrap();
     let one = old.link_approve(&code.request.0, now()).unwrap();
-    old.chat_dropped(&OWN.0).unwrap();
+    old.chat_dropped(&OWN.0, one.own_change.attempt).unwrap();
     let refused = old.link_approve(&other.request.0, now());
     assert_eq!(refused.err(), Some(Error::EntryPending));
     let again = old.link_approve(&code.request.0, now() + 5).unwrap();
@@ -673,7 +698,7 @@ fn no_device_is_approved_on_a_list_in_two_versions() {
         .unwrap()
         .entry;
     let mut new = device(ANN);
-    let code = new.link_show(now()).unwrap();
+    let code = new.link_show(None, now()).unwrap();
     // The code was read before the server showed the second version.
     read(&mut old, &code).unwrap();
     entries.push(Raw(theirs));
@@ -701,6 +726,7 @@ fn list_around(entry: &[u8]) -> Vec<Raw> {
     (first.identity, first.previous, first.number) = (None, None, 1);
     (first.action, first.device, first.class) = (Action::First, server, Class::Web);
     (first.key, first.by, first.request) = (keys.public().to_vec(), server, None);
+    first.expects = None;
     let first = first.sign(&crypto, &keys, None).unwrap();
     let hash = hash_of(&crypto, &first).unwrap();
     let mut second = came;
@@ -735,8 +761,16 @@ fn again(core: &mut Core, store: &mut BTreeMap<String, Raw>) {
     *core = Core::open(ANN.0, Class::Ios, key, records.collect(), None).unwrap();
 }
 
-/// What a device signs to come onto a list does not name the list. A list in which the server has used
-/// that word once more is a foreign one: nothing is signed there, and nothing is lost by it.
+/// The word of a device that names its list makes no other one. Nothing happens to the device.
+fn is_no_list(core: &mut Core, entries: &[Raw]) {
+    let before = core.state();
+    assert_eq!(told(core, entries), Err(Error::ListInvalid));
+    assert_eq!(core.state(), before);
+}
+
+/// A device that comes by a code may not know its list yet, and then its word does not name it. A list in
+/// which the server has used that word once more is a foreign one: nothing is signed there, and nothing is
+/// lost by it.
 #[test]
 fn a_device_stays_with_the_list_it_came_onto() {
     let secret = PasskeySecret::Prf {
@@ -774,18 +808,20 @@ fn a_device_stays_with_the_list_it_came_onto() {
     assert_eq!(second.err(), Some(Error::EntryPending));
     new.list_release(&signed).unwrap();
 
-    // With new keys, which came onto the same list by a word of their own.
+    // With new keys, which come onto the same list by a word of their own. That names the list.
     let entry = new.list_replace(now()).unwrap().entry;
-    let false_one = list_around(&entry);
-    // Shown before the server's answer: it stands for nobody there.
+    let with_new_keys = list_around(&entry);
+    is_no_list(&mut new, &with_new_keys);
+    assert!(new.list_accepted(&with_new_keys[1].0, now()).is_err());
+    // Shown the other one before the server's answer.
     told(&mut new, &false_one).unwrap();
-    assert!(new.list_accepted(&false_one[1].0, now()).is_err());
     assert!(new.list_accepted(&entry, now()).is_err());
     nothing(&mut new);
     assert_eq!(told(&mut new, &list), Ok(DeviceState::Active));
     new.list_accepted(&entry, now()).unwrap();
     list.push(Raw(entry));
     assert_eq!(new.state(), DeviceState::Waiting);
+    is_no_list(&mut new, &with_new_keys);
     told(&mut new, &false_one).unwrap();
     again(&mut new, &mut store);
     nothing(&mut new);
@@ -801,7 +837,8 @@ fn a_device_stays_with_the_list_it_came_onto() {
     list.push(Raw(entry.clone()));
     let mut store = BTreeMap::new();
     for _ in 0..2 {
-        told(&mut back, &list_around(&entry)).unwrap();
+        is_no_list(&mut back, &list_around(&entry));
+        told(&mut back, &false_one).unwrap();
         again(&mut back, &mut store);
         nothing(&mut back);
         assert_eq!(told(&mut back, &list), Ok(DeviceState::Waiting));
@@ -854,7 +891,8 @@ fn a_false_list_costs_no_recovery_key() {
     let entry = restored.unwrap();
     list.push(Raw(entry.clone()));
     let mut store = BTreeMap::new();
-    told(&mut back, &list_around(&entry)).unwrap();
+    is_no_list(&mut back, &list_around(&entry));
+    told(&mut back, &false_one).unwrap();
     assert_eq!(back.recovery_read(&piece), Err(Error::DeviceNotActive));
     assert_eq!(
         away_and_back(&mut back, &mut store, &list),
@@ -909,8 +947,8 @@ fn a_phone_with_a_wrong_clock_hears_that_it_is_the_clock() {
     let day = 86_400;
     let (mut old, _) = first(ANN);
     let mut new = device(ANN);
-    let code = new.link_show(now() + 3 * day).unwrap();
+    let code = new.link_show(None, now() + 3 * day).unwrap();
     assert_eq!(read(&mut old, &code), Err(Error::ClockWrong));
-    let code = new.link_show(now() + day).unwrap();
+    let code = new.link_show(None, now() + day).unwrap();
     read(&mut old, &code).unwrap();
 }

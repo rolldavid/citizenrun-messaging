@@ -1811,7 +1811,7 @@ export class Engine {
       move.put('notes', OWN_STEP, '', 0, null);
       if (step.do !== 'let_in') return;
       await this.#kept.open(own);
-      move.took(await this.#core.chats.dropped(own));
+      move.took(await this.#core.chats.dropped(own, step.ownChange.attempt));
     });
   }
   /** `isNews`: this device has not read it in its list yet. */
@@ -1980,7 +1980,7 @@ export class Engine {
     // It is not in the queue: another change came first, and this one never counts.
     const drop = async (move: Move): Promise<void> => {
       await this.#kept.open(chat);
-      move.took(await this.#core.chats.dropped(chat));
+      move.took(await this.#core.chats.dropped(chat, prepared.attempt));
       move.changeChat(chat, { pending: null });
     };
     // Something new to go by: the change is made anew at once.
@@ -2395,7 +2395,7 @@ export class Engine {
     return this.#kept.move(async (move) => {
       await this.#kept.open(chat);
       const now = this.#host.now();
-      const { status } = move.took(await this.#core.chats.started(chat, now));
+      const { status } = move.took(await this.#core.chats.started(chat, prepared.attempt, now));
       const row = move.chat(chat);
       if (row === null) return;
       this.#reader.joined(move, row, { ...status, place: prepared.place }, row.people, now);
