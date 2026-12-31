@@ -99,9 +99,28 @@ pub fn read_package(crypto: &Crypto, bytes: &[u8], now: u64) -> Result<(KeyPacka
     }
     // Nobody else could be taken in or out with it.
     let is_open = crypto.can_seal_for(package.hpke_init_key().as_slice());
-    if !is_open || !takes_sealed(crypto, package.leaf_node())? {
+    let is_good = is_open && takes_sealed(crypto, package.leaf_node())?;
+    #[cfg(test)]
+    let is_good = is_good || careless::is();
+    if !is_good {
         return Err(Error::Malformed);
     }
     let name = Name::read(package.leaf_node().credential())?;
     Ok((package, name))
+}
+
+/// A program of somebody's own, which puts into a chat what it likes.
+#[cfg(test)]
+pub mod careless {
+    use std::cell::Cell;
+    thread_local!(static IS: Cell<bool> = const { Cell::new(false) });
+    pub fn is() -> bool {
+        IS.get()
+    }
+    pub fn runs<T>(work: impl FnOnce() -> T) -> T {
+        IS.set(true);
+        let done = work();
+        IS.set(false);
+        done
+    }
 }
