@@ -71,6 +71,11 @@ export interface ProtectedChats {
   /** Who is in the chat is looked at again once the server has answered: nobody else is accepted. */
   accept: (ask: { chat: ChatOnScreen }) => Promise<null>;
   block: (ask: { person: Uuid; isBlocked: boolean }) => Promise<null>;
+  /**
+   * This person was blocked or unblocked in another place of the application, and the server has taken it.
+   * It is the newest word about them: an older one that still waits to be told is told no more.
+   */
+  heardBlock: (ask: { person: Uuid; isBlocked: boolean }) => Promise<null>;
   /** Blocks as well. The id is made by the application: the same report twice is one. */
   report: (ask: { id: Uuid; person: Uuid }) => Promise<null>;
   /** Asked first of all, whenever the application is about to ask the server whom this person has blocked. */
@@ -199,6 +204,10 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.report(id, person);
       return null;
     },
+    async heardBlock({ person, isBlocked }) {
+      await engine.heardBlock(person, isBlocked);
+      return null;
+    },
     beforeBlocked: () => engine.beforeBlocked(),
     setBlocked: ({ asked, people }) => engine.setBlocked(asked, people),
     async numbers({ person }) {
@@ -303,6 +312,7 @@ const QUESTIONS = {
   deleteChat: true,
   accept: true,
   block: true,
+  heardBlock: true,
   report: true,
   beforeBlocked: true,
   setBlocked: true,

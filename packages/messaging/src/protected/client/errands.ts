@@ -59,46 +59,72 @@ export class Errands {
   readonly #kept: Kept;
   readonly #post: Post;
   readonly #rests: Rests;
+  /** What the server is being told at this moment. */
+  readonly #onTheirWay = new Set<string>();
   constructor(kept: Kept, post: Post, rests: Rests) {
     this.#kept = kept;
     this.#post = post;
     this.#rests = rests;
   }
 
+  /** The server knows this one. What was to be told under the same name goes, but not behind an older word. */
+  isTold(move: Move, errand: Extract<Errand, { do: 'block' }>): void {
+    const key = keyOf(errand);
+    move.put('notes', key, GROUP, 0, this.#onTheirWay.has(key) ? errand : null);
+  }
+
   /** One that fails does not hold up the others. The first failure is told at the end. */
   async run(isMeant: (errand: Errand) => boolean = () => true): Promise<void> {
+    while (await this.#runOnce(isMeant));
+  }
+  /** True when something newer came under a name while the older one was told. */
+  async #runOnce(isMeant: (errand: Errand) => boolean): Promise<boolean> {
+    let hasNewer = false;
     const failures: unknown[] = [];
-    for (const { value } of await this.#kept.list('notes', GROUP)) {
-      const errand = value as Errand;
-      if (!isMeant(errand)) continue;
-      const about = 'chat' in errand ? errand.chat : errand.person;
+    for (const { key, value } of await this.#kept.list('notes', GROUP)) {
+      const listed = value as Errand;
+      if (!isMeant(listed)) continue;
+      const about = 'chat' in listed ? listed.chat : listed.person;
       if (this.#rests.isResting('errand', about)) continue;
       // Until the server has named the conversation of a chat there is nobody to say yes to.
-      if (errand.do === 'accept' && this.#conversationOf(errand) === null) continue;
+      if (listed.do === 'accept' && this.#conversationOf(listed) === null) continue;
+      // Two words under one name are told one after the other: else the older one may arrive last.
+      if (this.#onTheirWay.has(key)) continue;
+      this.#onTheirWay.add(key);
       try {
-        if (this.#isOfTheSame(errand) && !this.#isOvertaken(errand)) await this.#do(errand);
-        this.#rests.went('errand', about);
-      } catch (error) {
-        if (!(error instanceof PostError)) throw error;
-        if (error.code !== 'refused' && !stopsAll(error)) {
-          if (error.code === 'later') this.#rests.putOff('errand', about, error.afterSeconds);
-          else this.#rests.failed('errand', about);
-          continue;
+        // While the others were told, it may have been taken back, or something newer may stand there.
+        const errand = (await this.#kept.get('notes', key)) as Errand | null;
+        if (errand === null) continue;
+        try {
+          if (this.#isOfTheSame(errand) && !this.#isOvertaken(errand)) await this.#do(errand);
+          this.#rests.went('errand', about);
+        } catch (error) {
+          if (!(error instanceof PostError)) throw error;
+          if (error.code !== 'refused' && !stopsAll(error)) {
+            if (error.code === 'later') this.#rests.putOff('errand', about, error.afterSeconds);
+            else this.#rests.failed('errand', about);
+            continue;
+          }
+          // What the server refuses it refuses the next time as well.
+          if (error.code !== 'refused') {
+            failures.push(error);
+            continue;
+          }
         }
-        // What the server refuses it refuses the next time as well.
-        if (error.code !== 'refused') {
-          failures.push(error);
-          continue;
-        }
+        await this.#kept.move(async (move) => {
+          const now = (await move.get('notes', key)) as Errand | null;
+          this.#onTheirWay.delete(key);
+          // Something newer may have come under the same name meanwhile: that is still to be told.
+          if (JSON.stringify(now) === JSON.stringify(errand))
+            move.put('notes', key, GROUP, 0, null);
+          else hasNewer ||= now !== null;
+        });
+      } finally {
+        this.#onTheirWay.delete(key);
       }
-      await this.#kept.move(async (move) => {
-        const now = (await move.get('notes', keyOf(errand))) as Errand | null;
-        // Something newer may have come under the same name meanwhile: that is still to be told.
-        if (JSON.stringify(now) === JSON.stringify(errand))
-          move.put('notes', keyOf(errand), GROUP, 0, null);
-      });
     }
     if (failures.length > 0) throw failures[0];
+    return hasNewer;
   }
 
   /** Blocks the server has not heard of yet. */

@@ -1693,6 +1693,23 @@ export class Engine {
     );
     void this.#guarded(() => this.#errands.run());
   }
+  /**
+   * The server has taken this word already. An older one of this device that waits goes no more. One that is
+   * on its way may reach the server after it, so then this one is told as well, behind it.
+   */
+  async heardBlock(person: Uuid, isBlocked: boolean): Promise<void> {
+    this.#sayBlocked({ person, isBlocked });
+    await this.#kept.hide(
+      (blocked) => {
+        if (isBlocked) blocked.add(person);
+        else blocked.delete(person);
+      },
+      (move) => {
+        this.#errands.isTold(move, { do: 'block', person, isBlocked });
+      },
+    );
+    void this.#guarded(() => this.#errands.run());
+  }
   #sayBlocked(word: BlockedWord): void {
     for (const words of this.#blockedAsks.values()) words.push(word);
   }
