@@ -627,6 +627,17 @@ fn fitting(
     ranked.into_iter().map(|(_, one)| one).collect()
 }
 
+/// The newcomers of a new period that fit beside the device that begins it, by the same rule. Whoever is left
+/// out is so in every group that is full, and no reason to refuse all others.
+fn that_fit<T>(mut added: Vec<(T, Name)>, own: Name, most: usize) -> Vec<(T, Name)> {
+    let mut all: Vec<DeviceRef> = added.iter().map(|(_, name)| (*name).into()).collect();
+    all.sort();
+    let fit = fitting(all, &[], &BTreeSet::from([own]), most);
+    let fit: BTreeSet<DeviceRef> = fit.into_iter().collect();
+    added.retain(|(_, name)| fit.contains(&(*name).into()));
+    added
+}
+
 /// Texts of one epoch come in the order in which they were written, so no key of a skipped one is kept.
 fn ratchet() -> SenderRatchetConfiguration {
     SenderRatchetConfiguration::new(0, 10_000)
@@ -1458,6 +1469,10 @@ impl Core {
         if input.kind != Kind::Group && !unusable.is_empty() {
             return Err(self.why_unusable(&input.packages, input.now));
         }
+        let added = match input.kind {
+            Kind::Group => that_fit(added, self.name(), GROUP_DEVICES),
+            Kind::Dm | Kind::Own => added,
+        };
         let is_reached = added.iter().any(|(_, name)| name.account != own.account);
         if input.kind == Kind::Dm && !is_reached {
             return Err(Error::Held);
@@ -3029,5 +3044,18 @@ mod tests {
         let absent = of(&[(3, 31)]);
         let named = fitting(missing.clone(), &absent, &stays, 4);
         assert_eq!(named, of(&[(3, 32)]));
+
+        // At a start the same rule: of the packages those that fit beside the first device, in their order.
+        let given = [(3, 33), (1, 12), (3, 31), (2, 21), (1, 13), (3, 32)];
+        let start = |most: usize| -> Vec<(u8, u8)> {
+            let given = given.map(|(a, d)| ((a, d), name(a, d))).to_vec();
+            let fit = that_fit(given, name(1, 11), most);
+            fit.into_iter().map(|(which, _)| which).collect()
+        };
+        assert_eq!(start(7), given);
+        assert_eq!(start(6), [(1, 12), (3, 31), (2, 21), (1, 13), (3, 32)]);
+        assert_eq!(start(5), [(1, 12), (3, 31), (2, 21), (3, 32)]);
+        assert_eq!(start(3), [(3, 31), (2, 21)]);
+        assert!(start(1).is_empty());
     }
 }

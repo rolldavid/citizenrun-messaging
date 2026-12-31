@@ -2077,7 +2077,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             mustBeGiven(start.chat, others, [], start);
           }
           checkNumbers(begun.binding, place);
-          const { good: added, unusable } = readPackages(start.packages, start.now);
+          const { good, unusable } = readPackages(start.packages, start.now);
+          const most = start.kind === 'group' ? PROTECTED_LIMITS.groupDevices : Infinity;
+          const fit = new Set(fittingDevices(good, [me()], most).map(keyOf));
+          const added = good.filter((one) => fit.has(keyOf(one)));
           const [bad] = start.kind === 'group' ? [] : unusable;
           if (bad !== undefined) return refuse(bad.error);
           const others = start.roster.filter((person) => person.account !== account);
