@@ -48,7 +48,8 @@ export type ChatRow = {
   /** A change on its way. The core holds one as well: both are stored together. */
   pending: OutgoingChange | null;
   /** Changes and beginnings in a row that came to nothing, and when the next one may be tried. */
-  refusals: { count: number; notBefore: UnixSeconds } | null;
+  /** `unheard`: so often it said that this person had not accepted a chat, which they had. */
+  refusals: { count: number; notBefore: UnixSeconds; unheard?: number } | null;
   /** Periods this device has begun of late, and when it may begin the next one. */
   periods?: { count: number; notBefore: UnixSeconds } | null;
   /**

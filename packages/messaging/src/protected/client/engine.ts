@@ -3288,9 +3288,14 @@ export class Engine {
       await also(move);
       const row = move.chat(chat);
       if (reason === NOT_ACCEPTED && row?.isAccepted === true && row.status !== null) {
-        // This person has said yes, and the server has not heard of it.
+        // This person has said yes, and the server has not heard of it. It hears it now, and is asked again
+        // at once; when that comes to nothing as well, less and less often. The text is not refused for it.
         putErrand(move, { do: 'accept', chat });
-        return [0, null] as const;
+        const { count: before = 0, unheard = 0 } = this.#refusalsOf(row) ?? {};
+        const rest = retrySeconds[Math.min(unheard, retrySeconds.length) - 1] ?? null;
+        const notBefore = this.#host.now() + (rest ?? 0);
+        move.changeChat(chat, { refusals: { count: before, unheard: unheard + 1, notBefore } });
+        return [0, rest] as const;
       }
       const tries = ((row === null ? null : this.#refusalsOf(row))?.count ?? 0) + 1;
       const wait = retrySeconds[Math.min(tries, retrySeconds.length) - 1] ?? 0;

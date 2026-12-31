@@ -139,7 +139,9 @@ describe('texts to people who have no device yet', () => {
     expect(await waiting(ann, chats)).toBe(4);
     world.office.asked();
     await world.pass(13 * 3_600);
-    expect(world.office.asked(ann.account).length).toBeLessThan(150);
+    const n = world.office.asked(ann.account).length;
+    console.info('N', n);
+    expect(n).toBeLessThan(150);
   });
 
   // They have a device now, and nobody told this one: it was away itself, or the server was.
@@ -243,6 +245,38 @@ describe('what a server says that is not right', () => {
     await world.pass(60);
     return { ann, ben, chat };
   };
+
+  it('of a yes it does not hear, makes this device ask no more than a few times an hour', async () => {
+    const { ann, ben, chat } = await pair();
+    const back = await ben.write(chat, 'not this');
+    await world.pass(60);
+    await ben.engine.remove(chat, back);
+    await world.pass(60);
+    // The chat is gone, and no other one may begin: as if Ben had not said yes to Ann.
+    for (const [id, { kind }] of [...world.office.chats]) {
+      if (kind === 'dm') world.office.chats.delete(id);
+    }
+    world.office.fault = (route, device) =>
+      device === ben.id && route === 'POST /protected-chats'
+        ? new ServerRefusal(409, 'request_not_accepted')
+        : null;
+    // It was refused something else there before.
+    await ben.engine.kept.move((move) => {
+      move.changeChat(chat, { refusals: { count: 3, notBefore: world.office.now } });
+      return Promise.resolve();
+    });
+    world.office.asked();
+    await ben.write(chat, 'three');
+    await ben.write(chat, 'four');
+    await world.pass(3_600);
+    expect(world.office.asked(ben.account).length).toBeLessThan(150);
+    world.office.fault = () => null;
+    await world.pass(600);
+    await ann.engine.look();
+    const read = await ann.reads(await ann.engine.begin(ben.account));
+    expect(read).toEqual(expect.arrayContaining(['other: three', 'other: four']));
+    expect(read).not.toContain('other: not this');
+  });
 
   it('holds a text back for an hour at most, whatever pause it names', async () => {
     const { ann, ben, chat } = await pair();

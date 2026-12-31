@@ -1088,6 +1088,10 @@ async function run(seed: number, story: string[]): Promise<void> {
     await holdsAuthors(who);
   }
   await holdsReaders();
+  // However long they could not get in: what was in vain is not written there again and again.
+  for (const { kind, envelopes } of office.chats.values()) {
+    if (kind === 'dm') expect(envelopes.length).toBeLessThan(100);
+  }
   office.asked();
   await world.pass(DAY);
   const asked = office.asked(ann.account).length;
