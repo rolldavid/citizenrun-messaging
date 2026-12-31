@@ -245,7 +245,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
       return null;
     },
     async devices() {
-      const { list, lastSeen, names } = await engine.devices();
+      const { list, lastSeen, names, leaving } = await engine.devices();
       return (list?.devices ?? []).map(({ device, deviceClass, since, isNew }) => ({
         device,
         deviceClass,
@@ -254,6 +254,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
         since,
         lastSeenOn: lastSeen.find((one) => one.device === device)?.on ?? null,
         isNew,
+        isLeaving: leaving.includes(device),
       }));
     },
     async removeDevice({ device }) {

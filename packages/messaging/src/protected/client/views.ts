@@ -61,6 +61,15 @@ export type ThisDevice = {
    * change of keys as well. A fresh start of this device does not set it. Null: it never happened.
    */
   listChangedAt: UnixSeconds | null;
+  /**
+   * Somebody came back with a passkey: until then only that device changes the list. What this person has pressed
+   * here waits, and goes by itself. Null: nothing waits for it.
+   */
+  changesFrom: UnixSeconds | null;
+  /** The same for "Start fresh" on this device. */
+  freshFrom: UnixSeconds | null;
+  /** The time for that is over, and the server wants a new sign-in: then `startFresh` once more. */
+  wantsSignIn: boolean;
   /** Somebody answered the code of this device, and it did not fit: nothing was connected. */
   hasCodeFailed: boolean;
   /** How the last round with the server ended. */
@@ -79,6 +88,8 @@ export type DeviceView = {
   lastSeenOn: string | null;
   /** In its first days it cannot remove the ones before it. */
   isNew: boolean;
+  /** The person takes it off here, and the server has not taken that yet: "Being removed". */
+  isLeaving: boolean;
 };
 
 export type ChatView = {

@@ -2,7 +2,8 @@ import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type { DeviceState, LogProof, ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
 import type { Kept, Move } from './kept.ts';
 import { checkable } from './log-keys.ts';
-import { PostError } from './post.ts';
+import { CLIENT_PACE } from './pace.ts';
+import { PostError, isWaitAfterReturn } from './post.ts';
 import type { Post } from './post.ts';
 import { newChat } from './rows.ts';
 import type { ChatRow } from './rows.ts';
@@ -46,6 +47,10 @@ async function outOf(kept: Kept, move: Move, row: ChatRow): Promise<void> {
   }
 }
 
+/** `from`: when it is asked for again by itself. Null: the person signs in once more first. */
+type FreshWait = { from: UnixSeconds | null };
+const FRESH_WAIT = 'fresh-wait';
+
 const LISTED: readonly DeviceState[] = ['active', 'waiting'];
 const OUT: readonly DeviceState[] = ['removed', 'replaced', 'state_old'];
 
@@ -77,6 +82,15 @@ export class DeviceSetup {
   isListForged = false;
   /** When the server put another list in the place of the own one, or that one back. */
   listChangedAt: UnixSeconds | null = null;
+  #freshWait: FreshWait | null = null;
+  /** A fresh start waits until then, for somebody has just come back with a passkey. */
+  get freshFrom(): UnixSeconds | null {
+    return this.#freshWait?.from ?? null;
+  }
+  /** That time is over, and the server wants a new sign-in before the fresh start. */
+  get wantsSignIn(): boolean {
+    return this.#freshWait?.from === null;
+  }
   get isClockWrong(): boolean {
     return this.#kept.isClockWrong;
   }
@@ -128,6 +142,7 @@ export class DeviceSetup {
     this.entries = entries;
     this.lastSeen = lastSeen;
     const fresh = (await this.#kept.get('notes', 'fresh')) as Uint8Array | null;
+    this.#freshWait = (await this.#kept.get('notes', FRESH_WAIT)) as FreshWait | null;
     const isFresh = fresh !== null;
     // It was in use when it began anew, and the answer was lost.
     const hasBegunAnew = isFresh && entries[0] !== undefined && isSame(entries[0], fresh);
@@ -250,6 +265,7 @@ export class DeviceSetup {
     if (this.state !== 'new' && this.state !== 'linking') {
       throw new ProtectedError('device_not_active');
     }
+    await this.#noFresh();
     const code = await this.#kept
       .move(async (move) => {
         const made = move.took(await this.#core.link.show(this.#now(), this.entries));
@@ -367,6 +383,7 @@ export class DeviceSetup {
         await this.#sendFirst('fresh', () => this.#post.reset(signed));
         break;
       } catch (error) {
+        await this.#noteFreshWait(error);
         if (!(error instanceof PostError) || error.code !== 'read_first' || isLast) throw error;
         // The server had this one, and another device has started fresh since.
         await this.#kept.move((move) => {
@@ -377,6 +394,52 @@ export class DeviceSetup {
     }
     this.#isReady = false;
     await this.ready();
+  }
+
+  /**
+   * Nothing was stored, and the same entry goes again when the hour is over. The server wants a sign-in of the
+   * last minutes by then: without it the person is asked, and nothing is asked of the server before that.
+   */
+  async #noteFreshWait(error: unknown): Promise<void> {
+    const isSignIn =
+      error instanceof PostError &&
+      error.reason === 'recent_sign_in_required' &&
+      this.#freshWait !== null;
+    if (!isSignIn && !isWaitAfterReturn(error)) return;
+    const wait: FreshWait = {
+      from: isSignIn ? null : this.#now() + (error.afterSeconds ?? CLIENT_PACE.namedPauseSeconds),
+    };
+    await this.#kept.move((move) => {
+      move.put('notes', FRESH_WAIT, '', 0, wait);
+      return Promise.resolve();
+    });
+    this.#freshWait = wait;
+  }
+  async #giveUp(move: Move, entry: Uint8Array): Promise<void> {
+    try {
+      move.took(await this.#core.lists.release(entry));
+    } catch (error) {
+      // The first entry of a list stands in nobody's way, and the core may not have kept it.
+      if (!(error instanceof ProtectedError) || error.code !== 'list_invalid') throw error;
+    }
+  }
+  /** Whether a fresh start that had to wait can go now. */
+  get isFreshDue(): boolean {
+    return this.freshFrom !== null && this.freshFrom <= this.#now();
+  }
+  /**
+   * The person chose another way than the fresh start that waits. The server has said that it stored nothing of
+   * its entry, so the core may give that up.
+   */
+  async #noFresh(): Promise<void> {
+    if (this.#freshWait === null) return;
+    await this.#kept.move(async (move) => {
+      const fresh = (await move.get('notes', 'fresh')) as Uint8Array | null;
+      if (fresh !== null) await this.#giveUp(move, fresh);
+      move.put('notes', 'fresh', '', 0, null);
+      move.put('notes', FRESH_WAIT, '', 0, null);
+    });
+    this.#freshWait = null;
   }
 
   /** Whether this device was taken off the list, or its keys are too old to go on with. */
@@ -417,8 +480,10 @@ export class DeviceSetup {
       move.putChat({ ...newChat(this.#newId(), 'own'), isNew: true, people: [account] });
       move.put('notes', 'entry', '', 0, null);
       move.put('notes', 'fresh', '', 0, null);
+      move.put('notes', FRESH_WAIT, '', 0, null);
       move.put('notes', 'code', '', 0, null);
     });
+    this.#freshWait = null;
     this.codeUntil = null;
     this.isListForged = false;
     return true;

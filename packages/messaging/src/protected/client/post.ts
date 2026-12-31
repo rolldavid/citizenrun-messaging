@@ -121,6 +121,10 @@ export const PAUSES: readonly (string | null)[] = ['protected_paused', 'chat_pro
 export const TOO_OLD = 'upgrade_required';
 /** The session is over, or not tied to this device. */
 export const SIGNED_OUT = 'signed_out';
+/** Somebody came back with a passkey a moment ago, and nobody but that device changes the list for now. */
+export const WAIT_AFTER_RETURN = 'wait_after_return';
+export const isWaitAfterReturn = (error: unknown): error is PostError =>
+  error instanceof PostError && error.reason === WAIT_AFTER_RETURN;
 /**
  * Whether an error stops everything: no connection, a session that is over, a device that is on no list,
  * an application that is too old, or protected chats closed for everybody. Every other one is about the chat that was asked for, and the

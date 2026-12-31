@@ -33,7 +33,7 @@ import { LiveCore } from './live-core.ts';
 import { LOG_KEYS } from './log-keys.ts';
 import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
-import { PAUSES, PostError, ServerFault, TOO_OLD, stopsAll } from './post.ts';
+import { PAUSES, PostError, ServerFault, TOO_OLD, isWaitAfterReturn, stopsAll } from './post.ts';
 import { Rests, inParts, pauseUntil } from './rests.ts';
 import type { Failing, InParts, Rest } from './rests.ts';
 import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './post.ts';
@@ -188,6 +188,8 @@ export class Engine {
   #cancelAsk: (() => void) | null = null;
   /** When chats of strangers were taken in last. */
   #strangers: UnixSeconds[] = [];
+  /** Until when the server lets nobody but a device that has just come back change the list. */
+  #changesFrom: UnixSeconds | null = null;
   #isClosed = false;
   #state: EngineState = 'ready';
   #told = 'false/false';
@@ -325,11 +327,16 @@ export class Engine {
     | 'isClockWrong'
     | 'isListForged'
     | 'listChangedAt'
-  > {
+    | 'freshFrom'
+    | 'wantsSignIn'
+  > & { changesFrom: UnixSeconds | null } {
     const { state, hasOthers, hasReader, hasPasskey, hasCodeFailed } = this.#devices;
     const { listEntries, isClockWrong, isListForged, listChangedAt } = this.#devices;
+    const { freshFrom, wantsSignIn } = this.#devices;
     const link = { state, hasOthers, hasReader, hasPasskey, hasCodeFailed };
-    return { ...link, listEntries, isClockWrong, isListForged, listChangedAt };
+    const list = { listEntries, isClockWrong, isListForged, listChangedAt };
+    const changesFrom = (this.#changesFrom ?? 0) > this.now() ? this.#changesFrom : null;
+    return { ...link, ...list, freshFrom, wantsSignIn, changesFrom };
   }
   now(): UnixSeconds {
     return this.#host.now();
@@ -341,13 +348,34 @@ export class Engine {
   /** "Start fresh". What the other devices had stays theirs; chats go on with the next text of either. */
   async startFresh(): Promise<void> {
     if (this.#devices.isListForged) await this.#settleBeforeNewKeys();
-    await this.#devices.startFresh();
+    try {
+      await this.#devices.startFresh();
+    } catch (error) {
+      // It goes by itself then.
+      if (isWaitAfterReturn(error)) this.#wantRound();
+      throw error;
+    }
     await this.sync();
+  }
+
+  /** One that had to wait for the hour after somebody's return. */
+  async #startFreshLater(): Promise<void> {
+    if (!this.#devices.isFreshDue) return;
+    if (this.#devices.isListForged) await this.#settleSent();
+    try {
+      await this.#devices.startFresh();
+    } catch (error) {
+      // What the person has to do for it stands in `device`.
+      if (!isRefused(error) && !isWaitAfterReturn(error)) throw error;
+    }
   }
 
   /** What is there is read, and of every text that has left it is known whether it arrived. */
   async #settleBeforeNewKeys(): Promise<void> {
     await this.sync();
+    await this.#settleSent();
+  }
+  async #settleSent(): Promise<void> {
     for (const chat of [...this.#kept.chats.keys()]) {
       await this.#inTurn(chat, async () => {
         for (const row of await this.#kept.outgoing(chat)) {
@@ -494,14 +522,24 @@ export class Engine {
   }
 
   async #oneRound(): Promise<void> {
-    if (!(await this.#devices.ready())) {
+    let isReady = await this.#devices.ready();
+    if (this.#devices.isFreshDue) {
+      await this.#startFreshLater();
+      isReady = await this.#devices.ready();
+    }
+    const { freshFrom } = this.#devices;
+    if (freshFrom !== null) this.#roundIn(Math.max(1, freshFrom - this.now()));
+    if (!isReady) {
       this.#askForAnswer();
       // What a server says once is not the last word: it may name the own list again.
       if (this.#devices.state === 'replaced') this.#roundIn(CLIENT_PACE.ownListAgainSeconds);
       return;
     }
     const { account } = this.#core.device;
-    await this.#byItself('own_step', this.#own ?? account, () => this.#settleOwnStep());
+    await this.#byItself('own_step', this.#own ?? account, async () => {
+      await this.#notingTheHour(() => this.#settleOwnStep());
+      await this.#removeWanted();
+    });
     const begun = this.#host.now();
     // A no to one question does not keep the texts of the others waiting.
     const refusals: PostError[] = [];
@@ -2966,14 +3004,76 @@ export class Engine {
       const lists = move.chat(own)?.lists ?? 0;
       return { do: 'let_in', request, entry, answer, ownChange, lists };
     });
+    this.#wantRound();
+    void this.sync();
   }
   async removeDevice(device: Uuid): Promise<void> {
     await this.#mustBeActive();
     if (device === this.#core.device.device) throw new ProtectedError('change_refused');
-    await this.#ownStep(async (move) => {
-      const { entry } = move.took(await this.#core.lists.remove(device, this.now()));
-      return { do: 'remove', entry };
+    // It is the person's wish, whoever is faster and however long the server lets nobody do it.
+    await this.#kept.move((move) => {
+      move.put('notes', `${LEAVING}/${device}`, LEAVING, 0, device);
+      return Promise.resolve();
     });
+    try {
+      await this.#removeNow(device);
+    } catch (error) {
+      const own = this.#own;
+      if (own !== null && isWaitAfterReturn(error)) {
+        this.#noteRest('own_step', own, this.rests.putOff('own_step', own, error.afterSeconds));
+      }
+      if (!isLasting(error)) this.#wantRound();
+      throw error;
+    }
+    this.#wantRound();
+    void this.sync();
+  }
+  /** Those the person wants gone and that are there still: what stood in the way may be over. */
+  async #removeWanted(): Promise<void> {
+    for (const device of await this.#leaving()) {
+      try {
+        await this.#removeNow(device);
+      } catch (error) {
+        if (!isLasting(error)) throw error;
+      }
+    }
+  }
+  async #leaving(): Promise<Uuid[]> {
+    return (await this.#kept.list('notes', LEAVING)).map(({ value }) => value as Uuid);
+  }
+  async #removeNow(device: Uuid): Promise<void> {
+    const wantsNoMore = (): Promise<void> =>
+      this.#kept.move((move) => {
+        move.put('notes', `${LEAVING}/${device}`, '', 0, null);
+        return Promise.resolve();
+      });
+    const isThere = async (): Promise<boolean> =>
+      (await this.#core.lists.own(this.now()))?.devices.some((one) => one.device === device) ===
+      true;
+    try {
+      await this.#ownStep(async (move) => {
+        const { entry } = move.took(await this.#core.lists.remove(device, this.now()));
+        return { do: 'remove', entry };
+      }, isThere);
+      await wantsNoMore();
+    } catch (error) {
+      // A no is a no: the person hears it, and presses again if they still want it.
+      if (isLasting(error)) await wantsNoMore();
+      throw error;
+    }
+  }
+  /** Nothing of the list is changed before that hour is over. */
+  async #notingTheHour<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      const done = await work();
+      this.#changesFrom = null;
+      return done;
+    } catch (error) {
+      if (isWaitAfterReturn(error)) {
+        this.#changesFrom = this.now() + (error.afterSeconds ?? CLIENT_PACE.namedPauseSeconds);
+      }
+      throw error;
+    }
   }
   async #mustBeActive(): Promise<void> {
     if (!(await this.#devices.ready()) || this.#devices.state !== 'active') {
@@ -2991,6 +3091,7 @@ export class Engine {
     list: ListView | null;
     lastSeen: readonly { device: Uuid; on: string | null }[];
     names: ReadonlyMap<Uuid, string>;
+    leaving: readonly Uuid[];
   }> {
     if (this.#devices.state === 'active') {
       this.#devices.doubt();
@@ -3003,6 +3104,7 @@ export class Engine {
     return {
       list: await this.#core.lists.own(this.now()),
       lastSeen: this.#devices.lastSeen,
+      leaving: await this.#leaving(),
       names: new Map([
         ...names.map(({ value }) => value as [Uuid, string]),
         [device, this.#host.deviceName],
@@ -3018,10 +3120,13 @@ export class Engine {
    * whose list was forged. So the same bytes go again until the server has answered, and one it has
    * refused is given up only when the person asks for something once more.
    */
-  async #ownStep(sign: (move: Move, own: Uuid) => Promise<SignedStep>): Promise<void> {
+  async #ownStep(
+    sign: (move: Move, own: Uuid) => Promise<SignedStep>,
+    isWanted: () => Promise<boolean> = () => Promise.resolve(true),
+  ): Promise<void> {
     const own = this.#own;
     if (own === null) throw new ProtectedError('device_not_active');
-    await this.#inTurn(own, async () => {
+    const work = async (): Promise<void> => {
       await this.#settleStep(own).catch((error: unknown) => {
         if (!isRefused(error)) throw error;
       });
@@ -3030,6 +3135,7 @@ export class Engine {
         await this.#work(own, false);
         const { lists = 0, newestLists = 0 } = this.#kept.chats.get(own) ?? {};
         if (newestLists > lists) await this.#lists.read(own);
+        if (!(await isWanted())) return;
         const step = await this.#kept.move(async (move): Promise<OwnStep> => {
           await this.#kept.open(own);
           await this.#giveUpRefused(move);
@@ -3041,9 +3147,8 @@ export class Engine {
         if (await this.#sendStep(own, step)) return;
       }
       throw new PostError('later');
-    });
-    this.#wantRound();
-    void this.sync();
+    };
+    await this.#notingTheHour(() => this.#inTurn(own, work));
   }
   /** A step from before the application ended, or one the server had no time for. */
   async #settleOwnStep(): Promise<void> {
@@ -4713,7 +4818,11 @@ export class Engine {
   #setState(state: EngineState): void {
     // What this device is told of itself is news as well.
     const { isClockWrong, isListForged, listChangedAt } = this.#devices;
-    const told = [isClockWrong, isListForged, listChangedAt].join('/');
+    const { freshFrom, wantsSignIn, changesFrom } = this.device;
+    const told = [
+      ...[isClockWrong, isListForged, listChangedAt],
+      ...[freshFrom, wantsSignIn, changesFrom],
+    ].join('/');
     if (state === this.#state && told === this.#told) return;
     this.#state = state;
     this.#told = told;
@@ -4748,9 +4857,17 @@ export class Engine {
 const NAMES = 'device-names';
 const OWN_STEP = 'own-step';
 const REFUSED_STEP = 'refused-step';
+/** Devices the person takes off, until it is done. */
+const LEAVING = 'leaving';
 type RefusedStep = { entry: Uint8Array; expected: number };
 const isRefused = (error: unknown): boolean =>
   error instanceof PostError && error.code === 'refused';
+/** An answer that asking again would not change. */
+const isLasting = (error: unknown): boolean =>
+  isRefused(error) ||
+  (error instanceof ProtectedError &&
+    error.code !== 'entry_pending' &&
+    !['locked', 'reload'].includes(stepAfter(error.code)));
 type SignedStep =
   | {
       do: 'let_in';

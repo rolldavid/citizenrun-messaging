@@ -18,7 +18,7 @@ import type {
 import { isCount, isFetched, isList, isPeople, isQueue, isRaw, nameIn } from './answers.ts';
 import { fromBase64Url, toBase64Url } from './bytes.ts';
 import { CLIENT_PACE } from './pace.ts';
-import { PostError, SIGNED_OUT, ServerFault, TOO_OLD } from './post.ts';
+import { PostError, SIGNED_OUT, ServerFault, TOO_OLD, WAIT_AFTER_RETURN } from './post.ts';
 import type {
   Arrived,
   ChatNews,
@@ -92,6 +92,7 @@ const CODES: Readonly<Record<string, PostErrorCode>> = {
   // The application is too old for this server. What waits goes from the next one.
   [TOO_OLD]: 'later',
   too_many_changes: 'later',
+  [WAIT_AFTER_RETURN]: 'later',
 };
 export function errorOf(error: unknown, route: string): PostError {
   if (error instanceof PostError) return error;
