@@ -122,6 +122,12 @@ export interface ProtectedChats {
    * new connection. What waits is tried then, whatever its pause was.
    */
   sync: (ask: null) => Promise<null>;
+  /**
+   * This chat is on the screen and the application in front. It is said when that begins, and every 30
+   * seconds while its last text waits for `no_protected_device`: the text then goes within that time once
+   * the other person has a device. For any other chat it does nothing.
+   */
+  inFront: (ask: { chat: ChatOnScreen }) => Promise<null>;
   /** A frame of the server: a chat has something new. */
   heard: (ask: { chat: Uuid; head: number }) => Promise<null>;
   /** The frame `chat_read`. `isOwn`: another device of this person has shown it. */
@@ -253,6 +259,10 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.look();
       return null;
     },
+    async inFront({ chat }) {
+      await engine.inFront(engine.shownAs(chat));
+      return null;
+    },
     heard({ chat, head }) {
       engine.heard(chat, head);
       return Promise.resolve(null);
@@ -326,6 +336,7 @@ const QUESTIONS = {
   devices: true,
   removeDevice: true,
   sync: true,
+  inFront: true,
   heard: true,
   heardRead: true,
   heardDevices: true,

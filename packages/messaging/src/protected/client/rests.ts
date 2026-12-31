@@ -112,8 +112,11 @@ export class Rests {
   }
   /** The texts of a chat wait. `atLeast`: what is known of the time before which nothing changes. */
   waits(chat: Uuid, why: Omit<Why, 'since'>, atLeast: number | null): Rest {
-    const tries = this.#triesOf(`waiting/${chat}`);
     const before = this.whyOf(chat);
+    // The person has a device now, and is never without one again: that can end a wait only once.
+    const isFound =
+      before?.reason === 'no_protected_device' && why.reason !== 'no_protected_device';
+    const tries = isFound ? 0 : this.#triesOf(`waiting/${chat}`);
     const step =
       why.reason === 'later' ? stepOf(CLIENT_PACE.retrySeconds, tries) : this.#restOf(chat, tries);
     const pause = Math.max(atLeast ?? 0, step);

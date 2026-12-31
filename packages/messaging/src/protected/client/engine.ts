@@ -151,6 +151,8 @@ export class Engine {
   readonly #onNews: (news: EngineNews) => void;
   /** Work on one chat never overlaps. */
   readonly #turns = new Map<Uuid, Promise<unknown>>();
+  /** Who had no device, and when they were last looked for. */
+  readonly #lookedFor = new Map<Uuid, UnixSeconds>();
   readonly #heads = new Map<Uuid, number>();
   /** Chats this very application cannot read any further. The next one that is opened tries again. */
   readonly #needUpdate = new Set<Uuid>();
@@ -383,6 +385,30 @@ export class Engine {
   /** The person has opened this chat. What rests there is tried now, once in a while. */
   opened(of: Uuid): void {
     if (this.rests.wake(this.#kept.chatOf(of))) void this.sync();
+  }
+  /**
+   * This chat is on the screen, and the application in front. When its first text waits for somebody without
+   * a device, that person alone is looked for: it takes no keys, and nobody is told.
+   */
+  async inFront(of: Uuid): Promise<void> {
+    const chat = this.#kept.chatOf(of);
+    const why = this.rests.whyOf(chat);
+    if (this.#state !== 'ready' || why?.reason !== 'no_protected_device') return;
+    const { account } = why;
+    const now = this.#host.now();
+    const last = account === null ? undefined : this.#lookedFor.get(account);
+    const isRecent = last !== undefined && last <= now && now - last < CLIENT_PACE.inFrontSeconds;
+    if (account === null || isRecent) return;
+    this.#lookedFor.set(account, now);
+    try {
+      if ((await this.#lists.meet(account)) === null) return;
+    } catch (error) {
+      // The next round asks as well, and says what is wrong.
+      if (error instanceof PostError) return;
+      throw error;
+    }
+    this.#waitsNoMore(chat);
+    await this.sync();
   }
   /**
    * The same as a round of its own accord: the person has opened the application or has come back to it,
@@ -3047,7 +3073,8 @@ export class Engine {
     by: Uuid,
     chat: Uuid | null,
     devices: readonly DeviceRef[],
-    isBegin = false,
+    /** Before the next question when nobody had left keys. In a chat that stands the server says when. */
+    emptyPauses: readonly number[] = [],
   ): Promise<readonly DevicePackage[]> {
     if (devices.length === 0) return [];
     const was = this.#kept.chats.get(by);
@@ -3060,11 +3087,14 @@ export class Engine {
     const others = devices.filter(({ device }) => !kept.some((one) => one.device === device));
     if (others.length === 0) return kept;
     const since = kept.length > 0 && spare !== null ? spare.since : now;
-    const given = await this.#askForKeys({ by, chat, devices: others, isBegin }, (move, fresh) => {
-      const there = move.chat(by);
-      if (was === undefined || there === null || !isStill(was, there)) return;
-      move.changeChat(by, { spare: { packages: [...kept, ...fresh], since } });
-    });
+    const given = await this.#askForKeys(
+      { by, chat, devices: others, emptyPauses },
+      (move, fresh) => {
+        const there = move.chat(by);
+        if (was === undefined || there === null || !isStill(was, there)) return;
+        move.changeChat(by, { spare: { packages: [...kept, ...fresh], since } });
+      },
+    );
     return [...kept, ...given];
   }
   /**
@@ -3074,13 +3104,18 @@ export class Engine {
    * same keys would come again, and no key may go into two chats. `keep` runs in the step that ends it.
    */
   async #askForKeys(
-    ask: { by: Uuid; chat: Uuid | null; devices: readonly DeviceRef[]; isBegin: boolean },
+    ask: {
+      by: Uuid;
+      chat: Uuid | null;
+      devices: readonly DeviceRef[];
+      emptyPauses: readonly number[];
+    },
     keep: (move: Move, packages: readonly DevicePackage[]) => void,
   ): Promise<readonly DevicePackage[]> {
-    const { by, chat, isBegin } = ask;
+    const { by, chat, emptyPauses } = ask;
     const devices = [...ask.devices].sort((a, b) => (a.device < b.device ? -1 : 1));
     const { account } = this.#core.device;
-    const { keyRequestsPerDay, emptyKeysSeconds } = CLIENT_PACE;
+    const { keyRequestsPerDay } = CLIENT_PACE;
     const people = [...new Set(devices.map((one) => one.account))].filter((one) => one !== account);
     const now = this.#host.now();
     // Looked at and counted in one, before it is asked: the answer may be lost, and another chat with the
@@ -3101,9 +3136,7 @@ export class Engine {
         const last = known.times.at(-1) ?? now;
         const free = first + DAY - now;
         if (known.times.length >= keyRequestsPerDay) throw new Waits('keys_later', person, free);
-        // Of a chat that stands the server says when somebody has left the first keys.
-        const pause =
-          isBegin && known.wasEmpty ? (emptyKeysSeconds[known.times.length - 1] ?? 0) : 0;
+        const pause = known.wasEmpty ? (emptyPauses[known.times.length - 1] ?? 0) : 0;
         if (last + pause > now) throw new Waits('keys_missing', person, last + pause - now);
         const asked: KeyRequests = { times: [...known.times, now], wasEmpty: false };
         move.put('notes', key, KEY_REQUESTS, 0, asked);
@@ -3192,6 +3225,17 @@ export class Engine {
     return devices.filter(({ device }) => device !== self);
   }
 
+  /** Whoever has just got a device has left no keys for a moment: that is waited for before they are asked for. */
+  async #emptyPausesOf(person: Uuid): Promise<readonly number[]> {
+    const { newListSeconds, newListLastsSeconds } = CLIENT_PACE;
+    const { list } = await this.#core.lists.contact(person, this.#host.now());
+    const oldest = Math.min(...(list?.devices ?? []).map(({ since }) => since));
+    const age = this.#host.now() - oldest;
+    if (age < 0 || age >= newListLastsSeconds) return CLIENT_PACE.emptyKeysSeconds;
+    if (age < newListSeconds) throw new Waits('keys_missing', person, newListSeconds - age);
+    return CLIENT_PACE.emptyKeysOfNewSeconds;
+  }
+
   /**
    * A new chat with its first text, or a new period of one that cannot be read any more. `row`: the chat as
    * it was read, or a new one that is to follow `previous`. False: nothing was begun, for the text goes no
@@ -3230,9 +3274,10 @@ export class Engine {
     // Of a chat that is to follow another one nothing is kept before the server has it.
     const by = row.previous ?? chat;
     this.#mustPause(by);
-    const packages = await this.#packages(by, known, devices, true);
+    const emptyPauses = person === null ? [] : await this.#emptyPausesOf(person);
+    const packages = await this.#packages(by, known, devices, emptyPauses);
     if (person !== null && !packages.some((one) => one.account === person)) {
-      throw new Waits('keys_missing', person, CLIENT_PACE.emptyKeysSeconds[0]);
+      throw new Waits('keys_missing', person, emptyPauses[0]);
     }
     const previousPlace = before?.place ?? null;
     return this.#kept

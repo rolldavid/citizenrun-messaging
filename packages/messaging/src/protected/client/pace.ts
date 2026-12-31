@@ -70,6 +70,18 @@ export const CLIENT_PACE = {
    * comes late in the day, so that a text still goes by itself before it is too old for that.
    */
   emptyKeysSeconds: [1_800, 12 * 3_600],
+  /**
+   * A new device comes onto its list first and leaves its keys right after. So old the list has to be before
+   * they are asked for, and the pauses while it is younger than `newListLastsSeconds`.
+   */
+  newListSeconds: 5,
+  emptyKeysOfNewSeconds: [60, 12 * 3_600],
+  newListLastsSeconds: 900,
+  /**
+   * Whoever has no device yet is looked for again so often at most while the chat is in front. This is less
+   * than the half minute after which the application says so again.
+   */
+  inFrontSeconds: 20,
   /** A text older than this is not sent without a question to the server, and then to the person. */
   askAgainAfterSeconds: 24 * 3_600,
   /** So long after it was written a text that was deleted here is known when it comes once more. */
