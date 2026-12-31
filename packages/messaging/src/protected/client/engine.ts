@@ -198,6 +198,8 @@ export class Engine {
   readonly rests: Rests;
   /** Chats the server did not know for one question, and named again when another one was to follow. */
   readonly #stands = new Set<Uuid>();
+  /** Chats that are over, after which one was begun a second time. */
+  readonly #begunElsewhere = new Set<Uuid>();
   /** What this person has said of blocking since the server was asked whom they have blocked. */
   readonly #blockedAsks = new Map<Uuid, BlockedAsk>();
   /** What was said about anybody since a press on "Block" or "Unblock" elsewhere in the application. */
@@ -3622,6 +3624,7 @@ export class Engine {
             room,
             text,
             isUnanswered: false,
+            madeAt: now,
             before: records,
           },
         });
@@ -4008,8 +4011,8 @@ export class Engine {
    * A beginning had no answer, and the server knows no such chat: it never came there, or the server has
    * lost it since. The others may have read it by then, and what comes under the same id once more they
    * pass over: it would stand as sent and nobody would ever read it. So it begins under another id, with
-   * keys that went into no chat. False: there are none now, or the server goes on with another chat of the
-   * two and will name it, and the same beginning goes once more.
+   * keys that went into no chat. False, and the same beginning goes once more: it is new, there are no
+   * keys, or the server goes on with another chat of the two and will name it.
    */
   async #beginElsewhere(
     row: ChatRow,
@@ -4029,14 +4032,18 @@ export class Engine {
         kind === 'dm' &&
         isPair(one.people, row.people),
     );
-    if (hasOther) return false;
+    const { sameBeginningSeconds, emptyKeysSeconds } = CLIENT_PACE;
+    const isNew = this.#host.now() - (pending.madeAt ?? 0) < sameBeginningSeconds;
+    const isFirst = previous !== null && !this.#begunElsewhere.has(previous);
+    if (hasOther || (isNew && !isFirst)) return false;
     const devices = await this.#devicesOf(people);
     const isFor = (packages: readonly DevicePackage[]): boolean =>
       people.every(
         (person) => person === account || packages.some((one) => one.account === person),
       );
     if (devices.length > 0) {
-      const ask = { by, chat: null, devices, emptyPauses: [] };
+      const emptyPauses = kind === 'own' ? [] : emptyKeysSeconds;
+      const ask = { by, chat: null, devices, emptyPauses };
       try {
         const given = await this.#askForKeys(ask, (move, packages) => {
           if (move.chat(by) === null || !isFor(packages)) return;
@@ -4056,7 +4063,10 @@ export class Engine {
       move.putChat({ ...now, chat: next });
       await this.#moveTexts(move, chat, next);
     });
-    if (isForgotten && previous !== null) await this.#giveBack(chat, previous);
+    if (isForgotten && previous !== null) {
+      this.#begunElsewhere.add(previous);
+      await this.#giveBack(chat, previous);
+    }
     this.#wantRound();
     return true;
   }

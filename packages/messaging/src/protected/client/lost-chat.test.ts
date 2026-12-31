@@ -1093,17 +1093,40 @@ describe('a chat whose beginning had no answer, and that the server loses as wel
     await ann.write(chat, 'one');
     await world.pass(30);
     await rounds(ben);
+    await ben.engine.accept(await chatWith(ben, ann));
+    for (const text of ['two', 'three', 'four']) await ben.write(await chatWith(ben, ann), text);
+    await world.pass(900);
     lose();
     world.office.fault = () => null;
     await hours(1, ann, ben);
-    const there = await chatWith(ben, ann);
-    await ben.engine.accept(there);
-    await ben.write(there, 'two');
-    await ann.write(chat, 'three');
+    await ann.write(chat, 'five');
     await hours(3, ann, ben);
     await isAllRead(ann, ben);
     await isAllRead(ben, ann);
-    expect(await ann.reads(chat)).toEqual(['me: one', 'other: two', 'me: three']);
+  });
+
+  it('takes another key only after a while when nothing was lost before', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    world.office.fault = (route) => (route === 'POST /protected-chats' ? 'lost' : null);
+    await ann.write(chat, 'one');
+    await world.pass(500);
+    const asked = world.office.asked().filter((route) => route === 'POST /chat-packages');
+    expect(asked).toHaveLength(1);
+    world.office.fault = () => null;
+    await hours(1, ann, ben);
+    expect(world.office.chats.has(chat)).toBe(true);
+    // However long it goes on, the text waits for no key.
+    const cat = await world.device('cat');
+    const other = await ann.engine.begin(cat.account);
+    world.office.fault = (route) => (route === 'POST /protected-chats' ? 'lost' : null);
+    await ann.write(other, 'hello');
+    await world.pass(3 * HOUR);
+    world.office.fault = () => null;
+    await world.pass(600);
+    expect(await ann.reads(await chatWith(ann, cat))).toEqual(['me: hello']);
+    await hours(1, cat);
+    expect(await cat.reads(await chatWith(cat, ann))).toEqual(['other: hello']);
   });
 
   it('keeps its id, and takes no more keys, when the server has it', async () => {
