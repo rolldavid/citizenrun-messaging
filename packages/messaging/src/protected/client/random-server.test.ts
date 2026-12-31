@@ -240,9 +240,11 @@ const SELDOM = [
   'envelopes leaves_out_the_end',
   'envelopes repeats',
   'honest: a lost chat is there again',
+  'honest: a chat is set back to an older part',
   'honest: a page ended and is opened again',
   'honest: a text is discarded',
   'honest: a text says that it may not have been read, and is sent again',
+  'lying: a chat is set back to an older part',
   'lying: a lost chat is there again',
   'lying: a text is sent again',
   'no answer: GET /chat-queues',
@@ -275,10 +277,15 @@ const RARELY = [
  */
 const HARDLY = ['honest: a text is sent again', 'no answer: POST /chat-queues/{id}/periods'];
 
-/** How many runs ended with somebody who had to press "Send again". */
+/** How many runs ended with somebody who had to press "Send again", and how often in each kind of run. */
 let pressed = 0;
+const presses = { honest: 0, lying: 0 };
+/** Of one run, the most there were. */
+let mostPresses = 0;
+/** Runs from before this event came: they stay what they were. */
+const SET_BACK = 'has less of the chat again';
 
-async function run(seed: number, story: string[]): Promise<void> {
+async function run(seed: number, story: string[], isFromBefore: boolean): Promise<void> {
   const random = randomFrom(seed);
   const isTrue = seed % 3 === 0;
   const server = isTrue ? 'honest' : 'lying';
@@ -389,6 +396,27 @@ async function run(seed: number, story: string[]): Promise<void> {
   };
 
   const forgotten: Parameters<typeof office.chats.set>[] = [];
+  /** The server really lost the chat of the two in this run, or has less of it. */
+  let hasLost = false;
+  /** What the chat of the two was like after each step. */
+  const parts: Parameters<typeof office.chats.set>[] = [];
+  const chatOfBoth = (): Parameters<typeof office.chats.set> | undefined =>
+    [...office.chats].find(
+      ([, { kind, people }]) => kind === 'dm' && both.every(({ account }) => people.has(account)),
+    );
+  /** As after a backup was put back. One of an earlier period is another matter, and has tests of its own. */
+  const setBack = (): void => {
+    const [id, chat] = chatOfBoth() ?? [];
+    if (id === undefined || chat === undefined || !isKnown()) return;
+    const older = parts.filter(
+      ([one, part]) =>
+        one === id && part.period === chat.period && part.envelopes.length < chat.envelopes.length,
+    );
+    if (older.length === 0) return;
+    did(`${server}: a chat is set back to an older part`);
+    hasLost = true;
+    office.chats.set(id, structuredClone(random.of(older)[1]));
+  };
   // Whom each of them has said yes to: by "Accept", or by a first text to somebody who does not ask on the
   // screen. This run keeps it by itself, and holds the client to it.
   const yes = new Set<string>();
@@ -605,15 +633,18 @@ async function run(seed: number, story: string[]): Promise<void> {
   const shown = async (
     who: Device,
     of?: Uuid,
-  ): Promise<{ texts: Shown[]; orderDiffers: boolean }> => {
+  ): Promise<{ texts: Shown[]; orderDiffers: boolean; restartedAt: number | null }> => {
     const thread = await threadOf(who, of ?? (await chatOf(who)));
-    const texts = (thread?.lines ?? []).flatMap((line) => {
+    let restartedAt: number | null = null;
+    const texts = (thread?.lines ?? []).flatMap((line, at, all) => {
+      if (line.type === 'restarted')
+        restartedAt = all.slice(0, at).filter(({ type }) => type === 'text').length;
       if (line.type !== 'text') return [];
       const { message, isOwn, state, mayBeUnread, content } = line;
       const body = content?.t === 'text' ? (content.body ?? '') : '';
       return [{ body, message, isOwn, state, mayBeUnread }];
     });
-    return { texts, orderDiffers: thread?.chat.orderDiffers === true };
+    return { texts, orderDiffers: thread?.chat.orderDiffers === true, restartedAt };
   };
   /** Taken back by its author: under each of its ids. */
   const takenBack = new Set<string>();
@@ -699,7 +730,7 @@ async function run(seed: number, story: string[]): Promise<void> {
     );
   };
   const holdsWords = async (who: Device): Promise<void> => {
-    const { texts, orderDiffers } = await shown(who);
+    const { texts, orderDiffers, restartedAt } = await shown(who);
     const heard = heardOf.get(who);
     const theirs = texts.filter(({ isOwn }) => !isOwn);
     expect(theirs.filter(({ body }) => heard?.has(body)).map(({ body }) => body)).toEqual([]);
@@ -712,8 +743,15 @@ async function run(seed: number, story: string[]): Promise<void> {
     const back = texts.filter(({ body }) => deleted.get(who)?.has(body) && !again.has(body));
     expect(back.map(({ body }) => body)).toEqual([]);
     // In the order they were written in, or a sign says that they may not be.
-    const numbers = theirs.flatMap(({ body }) =>
-      body === '' || again.has(body) ? [] : [Number(/ (\d+) of /.exec(body)?.[1])],
+    // An honest server that lost the chat and has it again gives an older text after a newer one that came
+    // in between: "restarted" stands between the two, and below it the order holds (`lost-chat.test.ts`).
+    // Without such a loss there is no such line.
+    if (isTrue && !hasLost) expect(restartedAt).toBeNull();
+    const isJudged = new Set(isTrue && hasLost ? texts.slice(restartedAt ?? 0) : texts);
+    const numbers = theirs.flatMap((one) =>
+      one.body === '' || again.has(one.body) || !isJudged.has(one)
+        ? []
+        : [Number(/ (\d+) of /.exec(one.body)?.[1])],
     );
     const inOrder = [...numbers].sort((one, two) => one - two);
     if (!orderDiffers) expect(numbers).toEqual(inOrder);
@@ -838,6 +876,9 @@ async function run(seed: number, story: string[]): Promise<void> {
     'gives other keys': () => (lies.packages = random.of(Object.keys(PACKAGES))),
     'gives another invitation': () => (lies.invitation = true),
     'is honest': honest,
+    [SET_BACK]: () => {
+      setBack();
+    },
   };
   /** Time goes by while it is done: some of it waits for an answer that never comes. */
   const meanwhile = async (work: Promise<unknown>): Promise<void> => {
@@ -889,6 +930,7 @@ async function run(seed: number, story: string[]): Promise<void> {
       const [entry] = [...office.chats].filter(([, { kind }]) => kind === 'dm');
       if (entry === undefined || !isKnown()) return;
       did(`${server}: the chat of the two is lost`);
+      hasLost ||= entry[0] === chatOfBoth()?.[0];
       office.chats.delete(entry[0]);
       forgotten.push(entry);
     },
@@ -898,9 +940,14 @@ async function run(seed: number, story: string[]): Promise<void> {
       did('honest: a lost chat is there again');
       for (const [chat, { kind, people }] of office.chats) {
         const isTheirs = both.every(({ account }) => people.has(account));
-        if (kind === 'dm' && isTheirs) office.chats.delete(chat);
+        if (kind !== 'dm' || !isTheirs) continue;
+        hasLost = true;
+        office.chats.delete(chat);
       }
       office.chats.set(...again);
+    },
+    [SET_BACK]: () => {
+      setBack();
     },
   };
   /**
@@ -982,9 +1029,14 @@ async function run(seed: number, story: string[]): Promise<void> {
     const devices = world.devices.filter((one) => !one.isOver).length;
     expect(asked).toBeLessThan(300 + Math.max(150, 30 * devices) * hours);
   };
+  const events = Object.keys(isTrue ? BAD : LIES).filter(
+    (event) => !isFromBefore || event !== SET_BACK,
+  );
   const steps = 6 + random(12);
   for (let step = 0; step < steps; step += 1) {
-    const lie = random(2) === 0 ? random.of(Object.keys(isTrue ? BAD : LIES)) : null;
+    const part = chatOfBoth();
+    if (part !== undefined) parts.push(structuredClone(part));
+    const lie = random(2) === 0 ? random.of(events) : null;
     if (lie !== null) (isTrue ? BAD : LIES)[lie]?.();
     if (isTrue) {
       for (const who of both) if (who.isOver) await openAgain(who);
@@ -1056,7 +1108,7 @@ async function run(seed: number, story: string[]): Promise<void> {
     await world.pass(3 * 3_600);
   }
   // Whoever reads that a text may not have been read sends it again. Without a lie each of them arrives then.
-  let hasPressed = false;
+  let pressedHere = 0;
   for (const who of both) {
     const chat = await chatOf(who);
     const thread = await chatsOf(who.engine).thread({
@@ -1075,10 +1127,12 @@ async function run(seed: number, story: string[]): Promise<void> {
       else did(`${server}: a text says that it may not have been read, and is sent again`);
       again.add(body);
       await chatsOf(who.engine).sendAgain({ message: line.message });
-      hasPressed = true;
+      pressedHere += 1;
+      presses[isTrue ? 'honest' : 'lying'] += 1;
     }
   }
-  if (hasPressed) pressed += 1;
+  if (pressedHere > 0) pressed += 1;
+  mostPresses = Math.max(mostPresses, pressedHere);
   for (let hour = 0; hour < 4; hour += 1) {
     for (const who of both) {
       await who.engine.look();
@@ -1213,9 +1267,9 @@ async function run(seed: number, story: string[]): Promise<void> {
   }
 }
 
-const keepsEveryRule = async (seed: number): Promise<void> => {
+const keepsEveryRule = async (seed: number, isFromBefore = false): Promise<void> => {
   const story: string[] = [];
-  await run(seed, story).catch((error: unknown) => {
+  await run(seed, story, isFromBefore).catch((error: unknown) => {
     console.info([`seed ${String(seed)}`, ...story].join('\n'));
     throw error;
   });
@@ -1224,7 +1278,7 @@ const keepsEveryRule = async (seed: number): Promise<void> => {
 describe('a server that lies at random, and is honest again', () => {
   it.each(Array.from({ length: COUNT }, (_, at) => FROM + at))(
     'keeps every rule: seed %s',
-    keepsEveryRule,
+    (seed) => keepsEveryRule(seed),
     20_000,
   );
   it('really does what it says it does', () => {
@@ -1241,16 +1295,19 @@ describe('a server that lies at random, and is honest again', () => {
     expect(due.filter((what) => !happened.has(what))).toEqual([]);
   });
   it('says how often somebody had to press "Send again"', () => {
-    console.info(`${String(pressed)} of ${String(COUNT)} runs needed "Send again"`);
+    console.info(
+      `${String(pressed)} of ${String(COUNT)} runs needed "Send again": ` +
+        `${String(presses.honest)} presses with an honest server, ${String(presses.lying)} with one that lies, ` +
+        `${String(mostPresses)} at most in one run`,
+    );
   });
 });
 
 // Runs that broke a rule once. They come last: what the runs above
 // have to bring about is counted without them.
 describe('a run that broke a rule before', () => {
-  it.each([6054, 7216, 6001833, 6003474, 6007249, 6007266, 6011964, 6014661])(
-    'keeps every rule now: seed %s',
-    keepsEveryRule,
-    20_000,
-  );
+  it.each([
+    6054, 7216, 6001833, 6003474, 6007249, 6007266, 6011964, 6014661, 30001507, 30002693, 30003705,
+    30004771, 30009405, 30009625, 30010947,
+  ])('keeps every rule now: seed %s', (seed) => keepsEveryRule(seed, true), 20_000);
 });
