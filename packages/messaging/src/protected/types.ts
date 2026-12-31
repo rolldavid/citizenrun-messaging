@@ -2129,10 +2129,12 @@ export type ProtectedRoutes = {
         /** On the list, and without a package. The first one it leaves raises `lists`. */
         absent: readonly Uuid[];
         /**
-         * The account is suspended or closed, and its devices get nothing more. The next device of an
-         * owner or admin takes the person out with an ordinary change; until then the others write on.
+         * The account is closed for good, and its devices get nothing more. The next device of an owner or
+         * admin takes the person out with an ordinary change; until then the others write on.
          */
         isClosed: boolean;
+        /** The same until the suspension is over. A suspended owner stays the owner. Missing: no. */
+        isSuspended?: boolean | undefined;
       }[];
     } | null;
   };

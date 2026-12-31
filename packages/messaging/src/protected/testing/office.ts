@@ -142,6 +142,8 @@ export class Office implements OfficeOfTests {
   readonly isAtRest = true;
   now: UnixSeconds;
   readonly people = new Map<Uuid, Person>();
+  /** What it says of accounts that are closed or suspended. Nothing else follows from it here. */
+  readonly stopped = new Map<Uuid, { isClosed: boolean; isSuspended?: boolean }>();
   readonly packages = new Map<Uuid, { package: string; lastResort: boolean }[]>();
   readonly reports = new Map<Uuid, Uuid>();
   /** Whether the log of keys is on, and who gets its proofs. `prove` makes them. */
@@ -717,7 +719,7 @@ export class Office implements OfficeOfTests {
           listNumber: this.people.get(account)?.entries.length ?? null,
           devices: chat.members.filter((one) => one.account === account).map((one) => one.device),
           absent: this.devicesOf(account).filter((device) => !this.packages.has(device)),
-          isClosed: false,
+          ...(this.stopped.get(account) ?? { isClosed: false }),
         })),
       };
     },
