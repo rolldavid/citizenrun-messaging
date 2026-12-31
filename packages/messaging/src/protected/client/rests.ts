@@ -22,6 +22,8 @@ export type Failing =
   | 'waiting'
   | 'report'
   | 'errand'
+  /** The server names the chat no more, and was asked whether it still has it. */
+  | 'missing'
   /** The list of the own devices. It goes by the own chat, and says nothing of that chat's texts. */
   | 'own_step';
 

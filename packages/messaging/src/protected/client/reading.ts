@@ -23,7 +23,7 @@ import {
   keyOfNote,
   writtenForIn,
 } from './rows.ts';
-import type { ChatRow, Line, NoteRow, TextRow } from './rows.ts';
+import type { ChatRow, Line, NoteRow, RemovedText, TextRow } from './rows.ts';
 import { unsureAfterEnd } from './unsure.ts';
 
 // What came is opened in the order of its places, and stored with the state of the keys in one
@@ -37,6 +37,8 @@ async function orderOf(move: Move, { chat, key }: TextRow): Promise<number> {
   return (await move.lines(chat)).find((one) => one.key === key)?.order ?? 0;
 }
 const DELETED = 'deleted';
+export const REMOVED = 'removed';
+const keyOfRemoved = (message: Uuid): string => `${REMOVED}/${message}`;
 const keyOfDeleted = (account: Uuid, message: Uuid): string => `deleted/${account}/${message}`;
 
 /** Why reading stands still before a place. */
@@ -319,6 +321,7 @@ export class Reader {
           });
         }
         await this.#compareOrder(move, chat, item);
+        await this.#hadRead(move, chat, item);
         if (row?.kind === 'own') await this.#ownNote(move, item);
         else await this.#text(move, chat, at, item);
         return;
@@ -486,8 +489,43 @@ export class Reader {
     if (isOther || isElsewhere || at >= place) move.changeChat(chat, { orderDiffersAt: place });
   }
 
+  /**
+   * How far the other one of two people had read when they wrote this. The word stands inside the text, so
+   * no server makes it say more. Where another text stands at that place here, it says nothing.
+   */
+  async #hadRead(move: Move, chat: Uuid, { authorRead, from }: OpenedText): Promise<void> {
+    const row = move.chat(chat);
+    if (row?.kind !== 'dm' || from.account === this.#core.device.account) return;
+    const { answered = 0 } = row;
+    if (row.answered === undefined) move.changeChat(chat, { answered });
+    if (authorRead === null) return;
+    const { place: at, message } = authorRead;
+    const near = await move.lines(chat, { after: at - 0.1, before: at + 0.1 });
+    const here = near.find(({ line }) => line.type === 'text' && line.place === at)?.line;
+    if (here?.type === 'text' && here.message !== message) return;
+    if (at > answered) move.changeChat(chat, { answered: at });
+    const text = await move.ownText(message);
+    // Whatever was in doubt about this very text, they had it.
+    if (text?.chat === chat && text.state === 'sent' && text.isUnsure != null) {
+      move.putText({ ...text, isUnsure: null }, text.place ?? (await orderOf(move, text)));
+    }
+  }
+
+  /** Of a text that goes with its conversation: whoever still has it may have to hear that it is gone. */
+  #stillRemoved(move: Move, { people }: ChatRow, line: TextRow): void {
+    const { message, removedAt, writtenFor, sealedFor = null } = line;
+    const person = people.find((one) => one !== this.#core.device.account);
+    if (removedAt === undefined || writtenFor === null || person === undefined) return;
+    const removed: RemovedText = { message, person, removedAt, writtenFor, sealedFor };
+    move.put('notes', keyOfRemoved(message), REMOVED, removedAt, removed);
+  }
+
   /** Deleted texts are known when they come once more, but not for ever. */
   async #forgetDeleted(move: Move): Promise<void> {
+    const old = { before: this.#now() - CLIENT_PACE.wordsAgainSeconds };
+    for (const { key, order } of await this.#kept.list('notes', REMOVED, old)) {
+      move.put('notes', key, REMOVED, order, null);
+    }
     const before = this.#now() - CLIENT_PACE.deletedKnownSeconds;
     for (const { key, order } of await this.#kept.list('notes', DELETED, { before })) {
       move.put('notes', key, DELETED, order, null);
@@ -516,6 +554,7 @@ export class Reader {
       const stands = Math.floor(line.place ?? order);
       if (stands <= place || (here && isText && line.place === null)) {
         move.put('texts', key, chat, order, null);
+        if (isText && row.kind === 'dm') this.#stillRemoved(move, row, line);
         if (isText && isOwn(line) && line.state !== 'sending') {
           move.changeChat(chat, { hasWritten: true });
         }

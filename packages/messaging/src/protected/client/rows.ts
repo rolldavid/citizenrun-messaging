@@ -77,6 +77,12 @@ export type ChatRow = {
   readPlace: number;
   /** The newest text of somebody else that this device holds. */
   newestOther: { message: Uuid; place: number } | null;
+  /**
+   * In a chat of two: up to this place the other one had read when they wrote, by the word inside their
+   * text. Their text alone says nothing of it: it may have crossed one of this person. 0: they have written,
+   * and named none. Absent: they have never written here.
+   */
+  answered?: number;
   /** In a chat of two: the text up to which this person has read, as far as any device knows. */
   read: Uuid | null;
   /** The same of the other one. */
@@ -303,6 +309,17 @@ export type TextRow = {
   letStandIn?: Uuid;
   /** Of an own text: when it was first taken back here. */
   removedAt?: UnixSeconds;
+};
+/**
+ * The person took a text back and has deleted the conversation since. No word of the text is here: only what
+ * it takes to say once more that it was taken back, should the server have lost that.
+ */
+export type RemovedText = {
+  message: Uuid;
+  person: Uuid;
+  removedAt: UnixSeconds;
+  writtenFor: WrittenFor;
+  sealedFor: Hash | null;
 };
 /** Lines between the texts. */
 export type NoteRow = { chat: Uuid; place: number; at: UnixSeconds } & (

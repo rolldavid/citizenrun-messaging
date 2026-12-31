@@ -79,6 +79,11 @@ export const CLIENT_PACE = {
    */
   wordsAgainSeconds: 30 * 24 * 3_600,
   wordsAgainAtOnce: 50,
+  /**
+   * The server names a chat no more. So long after it was asked whether it still has it, it is asked again,
+   * while texts stand there that nobody has answered.
+   */
+  missingAgainSeconds: 8 * 3_600,
   /** Questions to the server whom this person has blocked, without an answer yet. */
   blockedAsksAtOnce: 10,
   /** An id from further ahead was made by nobody. */

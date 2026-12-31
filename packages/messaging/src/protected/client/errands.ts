@@ -76,7 +76,7 @@ export class Errands {
       // Until the server has named the conversation of a chat there is nobody to say yes to.
       if (errand.do === 'accept' && this.#conversationOf(errand) === null) continue;
       try {
-        if (this.#isOfTheSame(errand)) await this.#do(errand);
+        if (this.#isOfTheSame(errand) && !this.#isOvertaken(errand)) await this.#do(errand);
         this.#rests.went('errand', about);
       } catch (error) {
         if (!(error instanceof PostError)) throw error;
@@ -107,6 +107,16 @@ export class Errands {
     return all.filter((errand) => errand.do === 'block');
   }
 
+  /**
+   * The server failed while a request was deleted, and more came in since: that stands on the screen as a
+   * request. For the server a deletion declines the whole of it, so it hears of none until the person has
+   * deleted that as well.
+   */
+  #isOvertaken(errand: Errand): boolean {
+    if (errand.do !== 'cleared') return false;
+    const now = this.#kept.chats.get(errand.chat);
+    return now?.waitsForYes === true && (now.newestOther?.place ?? 0) > errand.place;
+  }
   /** Whether the chat is still one with whom this was said of. */
   #isOfTheSame(errand: Errand): boolean {
     if (!('people' in errand) || errand.people === null) return true;

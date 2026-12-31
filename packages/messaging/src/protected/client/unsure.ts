@@ -1,6 +1,6 @@
 import type { Hash, Uuid } from '../types.ts';
 import type { Move } from './kept.ts';
-import type { TextRow } from './rows.ts';
+import type { ChatRow, TextRow } from './rows.ts';
 
 // Which own texts may not have been read. "Sent" says that the server has a text, and that the person it
 // was written to can open it. The second half ends when that person's keys turn out to be others, or when
@@ -26,7 +26,7 @@ export async function unsureAfterKeys(
 ): Promise<void> {
   const lines = await move.lines(chat);
   const left = lines.filter(({ line }) => line.type === 'new_keys' && line.was === now).at(-1);
-  const answered = move.chat(chat)?.newestOther?.place ?? -Infinity;
+  const answered = move.chat(chat)?.answered ?? -Infinity;
   for (const { order, line } of await ownTexts(move, chat)) {
     const { sealedFor, isUnsure } = line;
     if (sealedFor == null) continue;
@@ -39,6 +39,31 @@ export async function unsureAfterKeys(
 }
 
 /**
+ * The server has lost the chat with these texts in it, and they do not go once more by themselves. Those the
+ * other one is said to have seen are left out.
+ */
+export async function unsureAfterLoss(move: Move, chat: Uuid): Promise<void> {
+  const row = move.chat(chat);
+  if (row?.kind !== 'dm') return;
+  for (const { order, line } of await unanswered(move, row)) {
+    if (line.removedAt === undefined) move.putText({ ...line, isUnsure: 'end' }, order);
+  }
+}
+/** Own texts the server took, and of which the other one has not said that they had read them. */
+export async function unanswered(
+  move: Move,
+  { chat, answered = 0, otherRead }: ChatRow,
+): Promise<{ order: number; line: TextRow }[]> {
+  return (await ownTexts(move, chat)).filter(
+    ({ order, line }) =>
+      line.state === 'sent' &&
+      line.isUnsure == null &&
+      order > answered &&
+      line.message > (otherRead ?? ''),
+  );
+}
+
+/**
  * The chat goes on in another one, or in a new period: what was not answered may have been left out. The
  * same holds for a request without an answer. It says nothing of a no, which nobody is told of.
  */
@@ -46,7 +71,7 @@ export async function unsureAfterEnd(move: Move, chat: Uuid): Promise<void> {
   const row = move.chat(chat);
   if (row?.kind !== 'dm') return;
   // Those of a chat before this one lie below its first place, and were judged when that one ended.
-  const answered = row.newestOther?.place ?? 0;
+  const { answered = 0 } = row;
   for (const { order, line } of await ownTexts(move, chat)) {
     const isSent = line.state === 'sent' && order > answered;
     if (isSent && line.isUnsure == null) move.putText({ ...line, isUnsure: 'end' }, order);
