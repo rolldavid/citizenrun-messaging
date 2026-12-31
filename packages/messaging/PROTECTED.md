@@ -385,7 +385,7 @@ Measured with this suite where the row says so. The rest is **calculated** from 
 | Thing                                                                            | Size                                                |
 | -------------------------------------------------------------------------------- | --------------------------------------------------- |
 | Public key, signature                                                            | 1.3 KB, 2.4 KB                                      |
-| Signing key of a recovery key, sealed; key of the copy, sealed for one           | 2.5 KB; 3.7 KB, and 36 bytes for each older version |
+| Signing key of a recovery key, sealed; key of the copy, sealed for one           | 2.6 KB; 3.8 KB, and 36 bytes for each older version |
 | Piece of the copy, beside its lines                                              | 3.6 KB                                              |
 | Front of the copy with 256 pieces and 25 KB of the client's data                 | 42.7 KB                                             |
 | Key package                                                                      | about 8.7 KB                                        |
