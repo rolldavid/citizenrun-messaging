@@ -8,6 +8,7 @@ use protected_core::core::{ContactState, Core, LearnInput, Record};
 use protected_core::error::Error;
 use protected_core::json::{Hex, Raw, Uid};
 use protected_core::lists::Class;
+use protected_core::recovery::PasskeySecret;
 use protected_core::wire::id_of;
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -2235,6 +2236,74 @@ fn what_is_lost_since_somebody_came_again_is_missing() {
             ..
         }
     ));
+}
+
+/// Whoever began the group names a number for Cat that her list does not have. Those who know her stay out.
+/// Dan does not know her, and must not wait for that list for ever.
+#[test]
+fn a_list_number_that_never_was_ends_the_period() {
+    let stranger = || {
+        let mut world = World::new(4);
+        let (mut dan, entry) = phone(id(DAN));
+        for who in [ANN, BEN] {
+            learn(&mut dan, id(who), vec![world.entries[who].clone()]);
+            learn_new(&mut world.phones[who], id(DAN), &entry);
+        }
+        world.phones[DAN] = dan;
+        world.entries[DAN] = entry;
+        // To Dan and Ben it is as if nobody had ever made it: they are not shown the entry.
+        let secret = PasskeySecret::Prf {
+            credential: "Y2F0".to_owned(),
+            output: Raw(vec![9; 32]),
+        };
+        let made = world.phones[CAT].recovery_create(&secret, now()).unwrap();
+        let second = Raw(made.entry);
+        world.phones[CAT].list_accepted(&second.0, now()).unwrap();
+        learn(&mut world.phones[ANN], id(CAT), vec![second.clone()]);
+        let invitation = world.start(&GROUP);
+        assert_eq!(world.join(BEN, &invitation, 1), Err(Error::ListOlder));
+        world.join(DAN, &invitation, 1).unwrap();
+        let brief = world.status(DAN).brief;
+        assert_eq!(brief.state, ChatState::Held);
+        assert_eq!(brief.waits_for[0].reason, HeldReason::ListsMissing);
+        let first = world.entries[CAT].clone();
+        learn(&mut world.phones[DAN], id(CAT), vec![first]);
+        (world, second)
+    };
+    let (mut world, _) = stranger();
+    for is_new in [false, true] {
+        if is_new {
+            world.restart(DAN);
+        }
+        let status = world.status(DAN);
+        assert_eq!(status.brief.state, ChatState::Broken);
+        assert!(status.brief.waits_for.is_empty());
+        assert_eq!(status.unchecked, vec![id(CAT)]);
+        assert_eq!(world.write(DAN, "hello?"), Err(Error::ListOlder));
+        let change = world.change(DAN, nothing());
+        assert_eq!(change.err(), Some(Error::ListOlder));
+    }
+    // The next period names what is true. That goes behind what Dan has, so he is asked, and it is his way out.
+    let next = world.begin(BEN, &GROUP, 2, 1);
+    world.queue.push(None);
+    assert_eq!(
+        world.join_period(DAN, &next, 2, 2),
+        Err(Error::RosterDiffers)
+    );
+    let offered = world.status(DAN).offered.unwrap();
+    assert!(offered.is_behind);
+    world.phones[DAN]
+        .chat_ask_again(&CHAT.0, Some(offered.hash), now())
+        .unwrap();
+    world.join_period(DAN, &next, 2, 2).unwrap();
+    assert_eq!(world.status(DAN).brief.state, ChatState::Active);
+    world.write(DAN, "here I am").unwrap();
+
+    // It was there after all, and the server had kept it back: then nothing has happened.
+    let (mut world, second) = stranger();
+    learn(&mut world.phones[DAN], id(CAT), vec![second]);
+    assert_eq!(world.status(DAN).brief.state, ChatState::Active);
+    world.write(DAN, "hello").unwrap();
 }
 
 /// She has begun a period herself and is shown somebody else's meanwhile.

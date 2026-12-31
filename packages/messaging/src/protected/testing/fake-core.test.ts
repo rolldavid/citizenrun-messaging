@@ -1065,6 +1065,55 @@ describe('the core of tests', () => {
     expect((await ann.read(group)).at(-1)).toMatchObject({ missingBefore: 2 });
   });
 
+  it('waits for no list that somebody made up', async () => {
+    const { server, ann, ben, cat, group } = await three();
+    await ann.taken(group);
+    const known = server.entries.get(CAT) ?? [];
+    await cat.publish((await cat.core.recovery.create(PASSKEY, NOW)).entry);
+    await ann.learn(CAT);
+    // To everybody else it is as if that entry had never been.
+    const whole = server.entries.get(CAT) ?? [];
+    server.entries.set(CAT, known);
+    const begin = async (by: Device, to: Device, period: number) => {
+      const [one] = (await to.core.packages.make(1, false, NOW)).packages;
+      const { prepared } = await by.begin({
+        chat: group,
+        kind: 'group',
+        period,
+        roster: [
+          { account: ANN, role: 'owner' },
+          { account: BEN, role: 'member' },
+          { account: CAT, role: 'member' },
+        ],
+        packages: [{ ...to.core.device, package: one?.package ?? new Uint8Array() }],
+        previousPlace: period - 1,
+        now: NOW,
+      });
+      return to.core.chats.join({
+        ...cutFor(prepared.invitation, to),
+        place: period,
+        expected: { chat: group, kind: 'group', period, people: null },
+        now: NOW,
+      });
+    };
+    const { status } = await begin(ann, ben, 2);
+    expect(status).toMatchObject({ state: 'held', waitsFor: [{ reason: 'lists_missing' }] });
+    await ben.learn(CAT);
+    const beyond = await ben.core.chats.status(group, NOW);
+    expect(beyond).toMatchObject({ state: 'broken', waitsFor: [], unchecked: [CAT] });
+    await expect(ben.send(group, say('hello?'))).rejects.toMatchObject({ code: 'list_older' });
+    // What is true goes behind that. He is asked, and it is his way out.
+    await ann.taken(group);
+    const start = begin(ben, ann, 3);
+    await expect(start).rejects.toMatchObject({ code: 'roster_differs' });
+    const { offered } = await ben.core.chats.status(group, NOW);
+    expect(offered).toMatchObject({ by: BEN, isBehind: true, changes: [] });
+    // The server had only kept it back: then all is well.
+    server.entries.set(CAT, whole);
+    await ben.learn(CAT);
+    expect((await ben.core.chats.status(group, NOW)).state).toBe('active');
+  });
+
   it('leaves whoever only wants to leave and is in the room out of what is due', async () => {
     const { ann, ben, group } = await three();
     await ann.taken(group);

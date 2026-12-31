@@ -743,9 +743,23 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     };
   };
 
+  /** The number of the list that is known here, when the group goes by one of that person behind it. */
+  const endOf = ({ account: of, identity, listNumber }: RosterMember): number | null => {
+    const contact = contacts.get(of);
+    if (contact === undefined || contact.fraud || identityOf(contact) !== identity) return null;
+    return contact.entries.length < (listNumber ?? 0) ? contact.entries.length : null;
+  };
+  /** Such a list was learned afterwards. Either there never was that entry, or it is kept back. */
+  const isBeyond = ({ binding: { kind, roster } }: StoredChat): boolean =>
+    kind === 'group' && roster.some((person) => endOf(person) !== null);
   const unlisted = (chat: StoredChat, now: number): Uuid[] =>
     chat.binding.roster
-      .filter((person) => person.role !== 'invited' && listFor(person.account, now) === null)
+      .filter(
+        (person) =>
+          person.role !== 'invited' &&
+          (listFor(person.account, now) === null ||
+            (chat.binding.kind === 'group' && endOf(person) !== null)),
+      )
       .map((person) => person.account);
   const isFraud = (of: Uuid): boolean => contacts.get(of)?.fraud === true;
 
@@ -757,7 +771,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (chat.binding.kind === 'group') {
       // Nobody holds a group up, but for the question who a stranger is.
       const gone = [...chat.leaving, ...chat.stopped.map((one) => one.account)];
-      for (const of of unlisted(chat, now).filter((one) => !gone.includes(one))) {
+      const missing = unlisted(chat, now).filter((one) => listFor(one, now) === null);
+      for (const of of missing.filter((one) => !gone.includes(one))) {
         reasons.push({ reason: 'lists_missing', account: of });
       }
       return reasons;
@@ -902,11 +917,13 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         ? chat.state
         : chat.waitsForYes
           ? 'request'
-          : waitsFor.length > 0
-            ? 'held'
-            : goesFirst(chat, change, now)
-              ? 'change_needed'
-              : 'active';
+          : isBeyond(chat)
+            ? 'broken'
+            : waitsFor.length > 0
+              ? 'held'
+              : goesFirst(chat, change, now)
+                ? 'change_needed'
+                : 'active';
     return plain({
       chat: chatId,
       state,
@@ -2114,6 +2131,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (chat.state !== 'active' || chat.waitsForYes) {
             return refuse('held');
           }
+          if (isBeyond(chat)) return refuse('list_older');
           if (chat.pending !== null) {
             return refuse('change_pending');
           }
@@ -2181,6 +2199,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           }
           const chat = chatOf(seal.chat);
           const status = briefOf(seal.chat, seal.time);
+          if (isBeyond(chat)) return refuse('list_older');
           const canSend = chat.state === 'active' || chat.state === 'starting';
           const isHeld = status.waitsFor.some(({ reason }) => reason !== 'device_waiting');
           const isBlocked = goesFirst(chat, needed(chat, seal.time), seal.time);
@@ -2553,8 +2572,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const isMadeUp = ({ since }: RosterMember): boolean => since < 1 || since > place;
     if (kind === 'group' && roster.some(isMadeUp)) refuse('change_refused');
   }
-  function isLost({ state }: StoredChat): boolean {
-    return state === 'broken' || state === 'out';
+  function isLost(chat: StoredChat): boolean {
+    return chat.state === 'broken' || chat.state === 'out' || isBeyond(chat);
   }
   /** A period follows the one before. Only a device that lost its place may have missed some. */
   function mustFollow(old: StoredChat, period: number): void {
@@ -2565,7 +2584,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   function goesBack(old: StoredChat, { account: of, identity, listNumber }: RosterMember): boolean {
     const before = old.binding.roster.find((person) => person.account === of);
     if (before?.identity == null || identity === null) return false;
-    if (before.identity === identity) return (listNumber ?? 0) < (before.listNumber ?? 0);
+    // Behind a number that nobody can show it goes back only as far as the list that is known here.
+    const measure = endOf(before) ?? before.listNumber ?? 0;
+    if (before.identity === identity) return (listNumber ?? 0) < measure;
     const contact = contacts.get(of);
     const all = [...(contact?.former ?? []), contact].map(identityOf);
     return all.includes(identity) && all.indexOf(identity) < all.indexOf(before.identity);
@@ -2748,9 +2769,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const why = whyNotPeople(old, next.roster, by, stopped);
     const gone = [...old.leaving, ...closedIn(old)];
     const isQuiet = changes.every(({ account: of, role }) => role === null || isDue(old, of, role));
-    if (why === null && (!isOwn || isQuiet)) return;
+    if (why === null && (!isOwn || isQuiet) && !isBeyond(old)) return;
     const { period } = next;
-    const { isBehind } = old;
+    const isBehind = old.isBehind || isBeyond(old);
     const leadsAsOffered = leaderIn(next.roster, []);
     const leadsByKeys = leaderIn(old.binding.roster, gone);
     offered.set(next.chat, {

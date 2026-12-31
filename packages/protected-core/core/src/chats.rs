@@ -883,6 +883,12 @@ impl Core {
     /// The list of somebody in the chat, if this device knows it, and not only an older state of it than
     /// the group goes by. One of another identity is always the newer: nobody comes into a group that names
     /// an identity other than the known one, and of a stranger the list is asked for afterwards.
+    /// Whether this device can follow no more, and may have missed a period.
+    fn is_lost(&self, chat: &Settled) -> bool {
+        matches!(chat.meta.state, ChatState::Broken | ChatState::Out)
+            || self.is_beyond(chat.binding.kind, &chat.roster)
+    }
+
     fn list_in(&self, account: &Id, person: &Person) -> Option<&List> {
         let list = self.known.list(account)?;
         let is_older = person
@@ -905,6 +911,22 @@ impl Core {
             .filter(|(a, _)| !(is_group && self.is_fraud(a)))
             .map(|(a, _)| Uid(*a))
             .collect()
+    }
+
+    /// Whether the group goes by a list of somebody that their list does not reach. Nobody comes into a group
+    /// with a shorter list than it names, so this one was learned afterwards, from a server that knows them
+    /// all: either there never was such an entry, or it is kept back. Nobody can tell which, and waiting would
+    /// have no end. It is over as soon as the list has that entry.
+    fn is_beyond(&self, kind: Kind, roster: &Roster) -> bool {
+        let is_beyond = |(account, person): (&Id, &Person)| self.beyond(account, person).is_some();
+        kind == Kind::Group && roster.0.iter().any(is_beyond)
+    }
+    /// The end of the list that is known here, when `person` names one behind it.
+    fn beyond(&self, account: &Id, person: &Person) -> Option<(Hash, u32)> {
+        let (identity, number) = person.list?;
+        let list = self.known.list(account)?;
+        let is_beyond = list.identity == identity && number > list.number();
+        is_beyond.then(|| (identity, list.number()))
     }
 
     fn needed(&self, chat: &Chat, room: Option<&BTreeSet<Uid>>) -> Result<Option<NeededChange>> {
@@ -1022,8 +1044,11 @@ impl Core {
         if chat.binding.kind == Kind::Group {
             let gone = chat.meta.stopped.iter().map(|one| one.account);
             let gone: BTreeSet<Uid> = gone.chain(chat.meta.leaving.iter().copied()).collect();
+            // Where a list is here and does not reach that far, nothing is waited for.
+            let is_known = |a: &Uid| self.known.list(&a.0).is_some();
             let unlisted = self.unlisted(chat).into_iter();
-            out.extend(unlisted.filter(|a| !gone.contains(a)).map(|account| Waits {
+            let unlisted = unlisted.filter(|a| !gone.contains(a) && !is_known(a));
+            out.extend(unlisted.map(|account| Waits {
                 reason: HeldReason::ListsMissing,
                 account: Some(account),
             }));
@@ -1074,7 +1099,9 @@ impl Core {
             None
         };
         let waits_for = self.waits_for(chat, needed.as_ref())?;
+        let is_beyond = self.is_beyond(chat.binding.kind, &chat.roster);
         let state = match chat.meta.state() {
+            ChatState::Active if is_beyond => ChatState::Broken,
             ChatState::Active if !waits_for.is_empty() => ChatState::Held,
             ChatState::Active if self.goes_first(chat, needed.as_ref()) => ChatState::ChangeNeeded,
             state => state,
@@ -1329,7 +1356,7 @@ impl Core {
                 return Err(Error::Held);
             }
             let known = chat.binding.period;
-            let is_lost = matches!(chat.meta.state, ChatState::Broken | ChatState::Out);
+            let is_lost = self.is_lost(chat);
             let follows = known.checked_add(1) == Some(input.period);
             if input.period <= known || !(follows || is_lost) {
                 return Err(Error::WrongPeriod);
@@ -1599,10 +1626,9 @@ impl Core {
         // The same period again only for a device that was lost in it.
         let old = self.chats.get(&id).map(Chat::settled).transpose()?;
         let old = old.as_ref();
-        let is_lost = |c: &Settled| matches!(c.meta.state, ChatState::Broken | ChatState::Out);
+        let is_lost = old.is_some_and(|chat| self.is_lost(chat));
         if old.is_some_and(|c| {
-            expected.period < c.binding.period
-                || (expected.period == c.binding.period && !is_lost(c))
+            expected.period < c.binding.period || (expected.period == c.binding.period && !is_lost)
         }) {
             return Err(Error::WrongPeriod);
         }
@@ -1667,7 +1693,7 @@ impl Core {
         // Whoever is in the chat hears of every period. Only a device that lost its place may have missed some.
         if old.is_some_and(|c| {
             let next = u64::from(c.binding.period) + 1;
-            !is_lost(c) && u64::from(binding.period) != next
+            !is_lost && u64::from(binding.period) != next
         }) {
             return Err(Error::WrongPeriod);
         }
@@ -1793,6 +1819,9 @@ impl Core {
         let chat = self.chat(&id)?;
         if chat.meta.state() != ChatState::Active {
             return Err(Error::Held);
+        }
+        if self.is_beyond(chat.binding.kind, &chat.roster) {
+            return Err(Error::ListOlder);
         }
         if chat.meta.pending.is_some() {
             return Err(Error::ChangePending);
@@ -2081,6 +2110,10 @@ impl Core {
         let own_account = own.account;
         let log = self.log_newest();
         let keys = self.device.keys.pair()?;
+        let chat = self.chat(&id)?;
+        if self.is_beyond(chat.binding.kind, &chat.roster) {
+            return Err(Error::ListOlder);
+        }
         let chat = self.chats.get_mut(&id).ok_or(Error::ChatNotOpen)?;
         let is_there = matches!(chat.meta.state, ChatState::Active | ChatState::Starting);
         // After the own `leave` nobody would be shown it. The word itself may be said again.
@@ -2712,10 +2745,20 @@ impl Core {
         by: &Id,
         at: Option<u64>,
     ) -> Result<()> {
-        let Some(here) = self.chats.get_mut(&new.chat) else {
+        let Some(here) = self.chats.get(&new.chat) else {
             return Ok(());
         };
         let chat = here.settled()?;
+        let was_beyond = self.is_beyond(chat.binding.kind, &chat.roster);
+        // Behind a number that nobody can show it goes back only as far as the list that is known here, and
+        // not without a word of the person.
+        let end = |account: &Id| self.beyond(account, chat.roster.0.get(account)?);
+        let ends: BTreeMap<Id, (Hash, u32)> = roster
+            .0
+            .keys()
+            .filter_map(|account| Some((*account, end(account)?)))
+            .collect();
+        let here = self.chats.get_mut(&new.chat).ok_or(Error::Internal)?;
         let meta = &chat.meta;
         // The lists a chat goes by never go back. Not measured by the newest list there is: a start that
         // was true when it was made is often read after its author's list has moved on.
@@ -2724,7 +2767,8 @@ impl Core {
             return Err(Error::BindingMismatch);
         }
         let goes_back = roster.0.iter().any(|(account, person)| {
-            let before = chat.roster.0.get(account).and_then(|p| p.list);
+            let named = chat.roster.0.get(account).and_then(|p| p.list);
+            let before = ends.get(account).copied().or(named);
             let ranks = before.zip(person.list);
             ranks.is_some_and(|(before, after)| self.known.is_older(account, after, before))
         });
@@ -2759,7 +2803,9 @@ impl Core {
         let left: BTreeSet<Id> = leaving.iter().chain(gone.closed).copied().collect();
         let is_quiet = at.is_some() || chat.roster.not_due(roster, &left).is_empty();
         let checked = match check_people(new.kind, &chat.roster, roster, by, &gone) {
-            Ok(()) if is_quiet && chat.roster.numbers_follow(roster) => return Ok(()),
+            Ok(()) if is_quiet && !was_beyond && chat.roster.numbers_follow(roster) => {
+                return Ok(())
+            }
             Err(Error::ListOlder) => Error::ListOlder,
             Ok(()) | Err(_) => Error::RosterDiffers,
         };
@@ -2780,7 +2826,7 @@ impl Core {
             leads_as_offered: roster.leader(&BTreeSet::new()).map(Uid),
             leads_by_keys: chat.roster.leader(&left).map(Uid),
             changes: roster_views(&chat.roster, roster),
-            is_behind: meta.is_behind,
+            is_behind: meta.is_behind || was_beyond,
         });
         Err(checked)
     }
