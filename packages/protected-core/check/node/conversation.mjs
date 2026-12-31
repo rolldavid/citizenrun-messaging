@@ -347,30 +347,70 @@ const besideOf = (message) =>
     message ? join(u8(1), unhex(message)) : u8(0),
   );
 
+/** The mark of a text as the document gives it: HMAC over the author, the ids, the files and the words. */
+const markOf = (key, message, reply, files, body) => {
+  const named = [
+    ...[Buffer.from('ProtectedChat v1 mark of a text'), unhex(v.account), message],
+    ...[reply?.message ?? none, reply?.mark ?? none, join(...files), body],
+  ];
+  return createHmac(HASH, key)
+    .update(join(...named.map(vec)))
+    .digest();
+};
+
 /** Ann has read all her texts back before she writes the next one. The start stands at place 1. */
 let lastText = null;
 const isLastText = (seen) =>
   lastText === null
     ? seen === null
-    : seen?.place === lastText.place && seen.message.equals(unhex(lastText.message));
+    : seen?.place === lastText.place &&
+      seen.message.equals(unhex(lastText.message)) &&
+      seen.mark?.equals(lastText.mark);
 
-const readText = ({ bytes, body, message }) => {
+/** Reads one text and works its mark out. What it names of the text before was worked out here as well. */
+const readText = ({ bytes, body, message, mark, files }) => {
   const letter = read(unhex(bytes), 0);
   holds('a text', letter.type === TEXT && letter.beside.equals(besideOf(message)));
   const content = letter.inner.vec();
   letter.check(vec(content));
   letter.padding();
   const r = new Reader(content);
-  holds('of format 6', r.num(2) === 6 && r.num(2) === 2 && r.num(2) === SUITE);
+  holds('of format 6', r.num(2) === 6 && r.num(2) === 3 && r.num(2) === SUITE);
   r.take(8);
-  assert.equal(r.num(1), 0, 'no reply');
+  const reply = r.num(1) === 1 ? r.take(16) : null;
   r.take(4 + 4 + 4 + NH);
   const seen =
-    r.num(1) === 1 ? { place: Number(r.take(8).readBigUInt64BE()), message: r.take(16) } : null;
+    r.num(1) === 1
+      ? {
+          place: Number(r.take(8).readBigUInt64BE()),
+          message: r.take(16),
+          mark: r.num(1) === 1 ? r.take(NH) : null,
+        }
+      : null;
   holds('it names the text before it', isLastText(seen));
   assert.equal(r.num(1), 0, 'no state of a log');
-  assert.equal(r.vec().length, 0, 'no file');
-  holds('the words', JSON.parse(r.vec().toString()).body === body && r.done);
+  const keys = new Reader(r.vec());
+  const hashes = [];
+  while (!keys.done) {
+    keys.take(32 + 7 + 8);
+    hashes.push(keys.take(NH));
+  }
+  holds('its files', join(...hashes).equals(unhex(files.join(''))));
+  const words = r.vec();
+  holds('the words', JSON.parse(words.toString()).body === body);
+  const markKey = r.take(32);
+  const replyMark = r.num(1) === 1 ? r.take(NH) : null;
+  holds('nothing more', r.done);
+  holds(
+    'it answers the text before it by id and mark',
+    lastText === null
+      ? reply === null && replyMark === null
+      : reply?.equals(unhex(lastText.message)) && replyMark?.equals(lastText.mark),
+  );
+  const answers = reply && { message: reply, mark: replyMark };
+  const own = markOf(markKey, unhex(message), answers, hashes, words);
+  holds('the mark is the one the core gives', own.equals(unhex(mark)));
+  return own;
 };
 
 const readChange = ({ bytes }) => {
@@ -411,9 +451,8 @@ const readChange = ({ bytes }) => {
 
 state.tag = firstTag;
 for (const [i, one] of v.messages.entries()) {
-  if (one.kind === 'text') readText(one);
+  if (one.kind === 'text') lastText = { place: i + 2, message: one.message, mark: readText(one) };
   else readChange(one);
-  if (one.kind === 'text') lastText = { place: i + 2, message: one.message };
 }
 
 const texts = v.messages.filter((message) => message.kind === 'text').length;

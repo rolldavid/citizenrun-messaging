@@ -117,8 +117,8 @@ export const PROTECTED_FORMATS = {
   listEntry: { number: 2, version: 1 },
   roster: { number: 4, version: 1 },
   binding: { number: 5, version: 1 },
-  /** Version 1 is read as well. The part beside the encryption stays at version 1. */
-  text: { number: 6, version: 2 },
+  /** Versions 1 and 2 are read as well. The part beside the encryption stays at version 1. */
+  text: { number: 6, version: 3 },
   linkCode: { number: 7, version: 1 },
   linkAnswer: { number: 9, version: 1 },
   compareCode: { number: 10, version: 1 },

@@ -5,11 +5,10 @@ use protected_core::binding::{Kind, Role};
 use protected_core::chats::*;
 use protected_core::core::{Core, LearnInput};
 use protected_core::crypto::Crypto;
-use protected_core::json::{Raw, Uid};
+use protected_core::json::{Hex, Raw, Uid};
 use protected_core::lists::Class;
 use protected_core::state::{Saved, Sealer};
-use protected_core::wire::hex;
-use protected_core::wire::id_of;
+use protected_core::wire::{hex, id_of, Hash};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
@@ -61,6 +60,14 @@ fn keys_of_package(core: &mut Core, account: Uid) -> Value {
     json!({ "init": bundle["private_init_key"], "leaf": bundle["private_encryption_key"] })
 }
 
+/// A sealed file, as it goes into a text.
+fn file(core: &mut Core, plain: &[u8]) -> (Raw, Hash) {
+    let (stream, _) = core.file_seal(plain.len() as u64).unwrap();
+    let sealed = core.file_piece(stream, plain).unwrap();
+    let handle = core.file_sealed(stream).unwrap();
+    (Raw(handle), Crypto::default().hash(&sealed).unwrap())
+}
+
 fn main() {
     let ((mut ann, anns), (mut ben, bens)) = (device(ANN), device(BEN));
     learn(&mut ann, BEN, &bens);
@@ -95,6 +102,12 @@ fn main() {
 
     let mut place = 1;
     let mut messages = Vec::new();
+    // The second text has two files, and each text but the first answers the one before it.
+    let (handles, hashes): (Vec<Raw>, Vec<Hash>) = [&b"first file"[..], b"second"]
+        .map(|plain| file(&mut ann, plain))
+        .into_iter()
+        .unzip();
+    let mut last: Option<(Uid, Hex<48>)> = None;
     for turn in 0..3_u8 {
         if turn > 0 {
             let change = ann
@@ -126,21 +139,36 @@ fn main() {
         }
         let body = format!("checked by somebody else, {turn}");
         let message = Uid(id_of([turn + 1; 16]));
+        let has_files = turn == 1;
+        let files = if has_files {
+            handles.clone()
+        } else {
+            Vec::new()
+        };
+        let hashes = if has_files { &hashes[..] } else { &[] };
+        let notes: Vec<Value> = (0..files.len())
+            .map(|at| {
+                json!({ "kind": "file", "file": at, "name": "a.pdf",
+                "contentType": "application/pdf", "bytes": ([10, 6][at]) })
+            })
+            .collect();
         let sealed = ann
             .chat_seal(SealInput {
                 chat: CHAT,
                 message,
                 time: now(),
-                reply_to: None,
-                reply_mark: None,
-                content: json!({ "t": "text", "body": body, "files": [] }).to_string(),
-                files: Vec::new(),
+                reply_to: last.map(|(id, _)| id),
+                reply_mark: last.map(|(_, mark)| mark),
+                content: json!({ "t": "text", "body": body, "files": notes }).to_string(),
+                files,
             })
             .unwrap();
         let envelope = sealed.envelope;
+        last = Some((message, sealed.mark));
         messages.push(
             json!({ "kind": "text", "body": body, "message": hex(&message.0),
-            "bytes": hex(&envelope.0) }),
+            "bytes": hex(&envelope.0), "mark": hex(&sealed.mark.0),
+            "files": hashes.iter().map(|hash| hex(hash)).collect::<Vec<_>>() }),
         );
         place += 1;
         ann.chat_open(
@@ -160,6 +188,7 @@ fn main() {
     println!(
         "{}",
         json!({
+            "account": hex(&ANN.0),
             "chat": hex(&CHAT.0),
             "package": hex(&package),
             "keys": keys,
