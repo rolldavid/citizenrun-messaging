@@ -152,12 +152,103 @@ export const ProtectedProofBodySchema = named(
   }),
 );
 
+// The sealed copy. How many keys and pieces go together, and how large they may be there, `COPY_...` of the
+// server says.
+
+const COPY_KEYS = 2 * PROTECTED_LIMITS.devicesPerAccount;
+const CREDENTIAL_BYTES = 1_023;
+const copyTurn = {
+  version: place,
+  from: count,
+  keys: z
+    .array(z.strictObject({ to: id, sealed: some(PROTECTED_BYTES_MAX.copyKey) }))
+    .min(1)
+    .max(COPY_KEYS),
+};
+const copyBody = z.union([z.literal('aside'), z.strictObject(copyTurn)]).optional();
+const passkeyBody = z
+  .strictObject({
+    credential: some(CREDENTIAL_BYTES),
+    sealed: some(PROTECTED_BYTES_MAX.recoveryKey),
+  })
+  .optional();
+const revision = place;
+const copyData = some(PROTECTED_BYTES_MAX.copyPiece);
+const copyFront = z.strictObject({ revision, key: place, data: copyData });
+const copyPiece = { number: count, revision, key: place };
+
+export const ProtectedCopyBodySchema = named('ProtectedCopyBody', z.strictObject(copyTurn));
+export const ProtectedCopyPiecesBodySchema = named(
+  'ProtectedCopyPiecesBody',
+  z.strictObject({
+    pieces: z
+      .array(z.strictObject({ ...copyPiece, data: copyData }))
+      .min(1)
+      .max(4),
+  }),
+);
+export const ProtectedCopyUploadBodySchema = named(
+  'ProtectedCopyUploadBody',
+  z.strictObject({
+    revision,
+    key: place,
+    bytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(PROTECTED_LIMITS.archivePieceBytes + 64 * 1_024),
+  }),
+);
+export const ProtectedCopyArrivedBodySchema = named(
+  'ProtectedCopyArrivedBody',
+  z.strictObject({ revision, front: copyFront }),
+);
+export const ProtectedCopyRemovedBodySchema = named(
+  'ProtectedCopyRemovedBody',
+  z.strictObject({ numbers: z.array(place).min(1).max(1_000), front: copyFront }),
+);
+const CopyPieceSchema = named(
+  'ProtectedCopyPiece',
+  z.object({ ...copyPiece, bytes: place, data: answered.nullable(), url: z.url().nullable() }),
+);
+const copyState = {
+  version: place,
+  highest: count,
+  revisions: z.object({ front: place.nullable(), highest: place.nullable() }),
+};
+/** Beside `copy_moved`. */
+export const ProtectedCopyStateSchema = named('ProtectedCopyState', z.object(copyState));
+export const ProtectedCopiesSchema = named(
+  'ProtectedCopies',
+  z.object({
+    copies: z.array(
+      z.object({
+        ...copyState,
+        copy: id,
+        to: id,
+        sealed: answered,
+        signingKey: answered.nullable(),
+        front: CopyPieceSchema.nullable(),
+        updatedAt: InstantSchema,
+        asideUntil: InstantSchema.nullable(),
+        entries: z.array(answered).nullable(),
+      }),
+    ),
+  }),
+);
+export const ProtectedCopyPiecesSchema = named(
+  'ProtectedCopyPieces',
+  z.object({ pieces: z.array(CopyPieceSchema), more: z.boolean() }),
+);
+
 export const ProtectedEntryBodySchema = named(
   'ProtectedEntryBody',
   z.strictObject({
     entry: some(PROTECTED_BYTES_MAX.listEntry),
     expected: count,
     device: z.strictObject({ signatureKey: some(PROTECTED_BYTES_MAX.listEntry) }).nullable(),
+    copy: copyBody,
+    passkey: passkeyBody,
   }),
 );
 export const ProtectedEntryTakenSchema = named('ProtectedEntryTaken', z.object({ number: place }));
@@ -207,11 +298,12 @@ export const ProtectedPairingAnswerBodySchema = named(
     expected: count,
     answer: some(PROTECTED_BYTES_MAX.linkAnswer),
     ownChange: ProtectedChangeBodySchema,
+    copy: copyBody,
   }),
 );
 export const ProtectedResetBodySchema = named(
   'ProtectedResetBody',
-  z.strictObject({ entry: some(PROTECTED_BYTES_MAX.listEntry) }),
+  z.strictObject({ entry: some(PROTECTED_BYTES_MAX.listEntry), copy: copyBody }),
 );
 
 export const ProtectedIdentitiesBodySchema = named(

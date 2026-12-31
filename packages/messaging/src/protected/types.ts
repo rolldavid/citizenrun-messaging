@@ -107,6 +107,10 @@ export const PROTECTED_BYTES_MAX = {
   compareCode: 256,
   logProof: 256 * KB,
   recoveryKey: 8 * KB,
+  /** The key of the sealed copy for one device or passkey, with those before it. */
+  copyKey: 16 * KB,
+  /** A piece of the copy in a request or an answer itself; a larger one is an object. */
+  copyPiece: 64 * KB,
   /** The longest words and ten files with the longest names, as JSON. */
   body: 24 * KB,
 } as const;
@@ -1469,7 +1473,13 @@ export const PROTECTED_SERVER_ERRORS = {
   chat_protected: 409,
   /** Names the pieces the server does not have. */
   tree_missing: 409,
-  archive_moved: 409,
+  /** Whoever goes from the list may not keep the key of the sealed copy: a new one is needed. */
+  copy_missing: 409,
+  /** Another device was faster. The answer has a `CopyState`. */
+  copy_moved: 409,
+  /** Not one key for each on the list. */
+  copy_invalid: 400,
+  copy_full: 409,
   proof_invalid: 403,
   device_not_active: 403,
   too_many_changes: 429,
@@ -1743,6 +1753,43 @@ export type QueueAnswer = {
   rejoins: readonly (DeviceRef & { package: Base64Url })[];
 };
 
+/** The key of the sealed copy, once for each device and each passkey on the list. */
+export type CopyKeys = readonly { to: Uuid; sealed: Base64Url }[];
+/**
+ * Beside an entry of the list. Whoever goes needs a new `version`, one after `from`, with a key for everybody
+ * who stays; who comes may get theirs under the same one. `aside`: this device cannot open the key, so the
+ * copy is set aside for thirty days. Left out, where a new version is needed: 409 `copy_missing`.
+ */
+export type CopyBody = { version: number; from: number; keys: CopyKeys } | 'aside';
+/** `key`: the version of the key it is sealed with. The front piece has the number 0. */
+export type CopyPieceRef = { number: number; revision: number; key: number };
+/** In the answer itself, or an object to fetch. */
+export type CopyPieceAnswer = CopyPieceRef & {
+  bytes: number;
+  data: Base64Url | null;
+  url: string | null;
+};
+export type CopyState = {
+  version: number;
+  highest: number;
+  /** Null: there is none, or it was taken away. */
+  revisions: { front: number | null; highest: number | null };
+};
+export type CopyAnswer = CopyState & {
+  copy: Uuid;
+  /** The key, for `to`: the device that asks, or the passkey. */
+  to: Uuid;
+  sealed: Base64Url;
+  /** The passkey's signing key, sealed with it. Null for a device. */
+  signingKey: Base64Url | null;
+  front: CopyPieceAnswer | null;
+  updatedAt: string;
+  /** Set aside, and to be opened until then. Null for the one that counts. */
+  asideUntil: string | null;
+  /** The list it was written under, where that is not the list of now. Else null. */
+  entries: readonly Base64Url[] | null;
+};
+
 export type ProtectedRoutes = {
   'GET /chat-devices': {
     answer: DeviceListAnswer & {
@@ -1771,7 +1818,14 @@ export type ProtectedRoutes = {
   };
   /** `expected` is the number of the entry before. 409 `list_changed`, `list_full`. */
   'POST /chat-devices/entries': {
-    body: { entry: Base64Url; expected: number; device: { signatureKey: Base64Url } | null };
+    body: {
+      entry: Base64Url;
+      expected: number;
+      device: { signatureKey: Base64Url } | null;
+      copy?: CopyBody | undefined;
+      /** With `recovery_add`, and never else. `sealed`: the passkey's signing key. */
+      passkey?: { credential: Base64Url; sealed: Base64Url } | undefined;
+    };
     answer: { number: number };
   };
   'POST /chat-devices/packages': {
@@ -1795,11 +1849,20 @@ export type ProtectedRoutes = {
   };
   /** The entry and the change of the own group are stored together, or neither. */
   'POST /chat-devices/pairings/{id}': {
-    body: { entry: Base64Url; expected: number; answer: Base64Url; ownChange: ChangeBody };
+    body: {
+      entry: Base64Url;
+      expected: number;
+      answer: Base64Url;
+      ownChange: ChangeBody;
+      copy?: CopyBody | undefined;
+    };
     answer: { place: number };
   };
-  /** Needs a sign-in of the last ten minutes. */
-  'POST /chat-devices/reset': { body: { entry: Base64Url }; answer: null };
+  /** Needs a sign-in of the last ten minutes. The copy there is is set aside; `copy` begins a new one. */
+  'POST /chat-devices/reset': {
+    body: { entry: Base64Url; copy?: CopyBody | undefined };
+    answer: null;
+  };
   /**
    * The lists of up to `peoplePerRequest` people, each from the number known on. Who has no device yet is
    * left out. With `handles` each comes with the proof of its handle.
@@ -1946,27 +2009,46 @@ export type ProtectedRoutes = {
     body: { files: readonly Uuid[] };
     answer: { links: readonly { file: Uuid; url: string; expiresAt: string }[] };
   };
-  'GET /chat-archive': {
-    answer: {
-      credential: Base64Url;
-      sealed: Base64Url;
-      pieces: number;
-      updatedAt: string;
-    } | null;
-  };
-  /** Once for each recovery key on the list: a second one for the same key is refused. */
-  'POST /chat-archive': {
-    body: { credential: Base64Url; sealed: Base64Url };
+  /**
+   * The sealed copies whoever asks can open, the one that counts first: for a device on the list that one
+   * alone, for a session that has just proved a passkey also those that were set aside. None: an empty list.
+   */
+  'GET /chat-copy': { answer: { copies: readonly CopyAnswer[] } };
+  /** Begins one without an entry, while there is none: a key for everybody on the list. */
+  'POST /chat-copy': { body: { version: number; from: number; keys: CopyKeys }; answer: null };
+  /**
+   * Small pieces, all of them or none. `revision` is one more than that of the piece whose place it takes.
+   * 409 `copy_moved` with a `CopyState`: another device was faster.
+   */
+  'POST /chat-copy/pieces': {
+    body: { pieces: readonly (CopyPieceRef & { data: Base64Url })[] };
     answer: null;
   };
-  /** `number` is the next one, or 409 `archive_moved`. It counts once the upload is there. */
-  'POST /chat-archive/pieces': {
-    body: { number: number; bytes: number };
+  /**
+   * Takes pieces away whole, with a front piece that names them no more. No limit of a day holds it up. Their
+   * numbers do not come again: what is left of them is written as new pieces.
+   */
+  'POST /chat-copy/pieces/removed': {
+    body: {
+      numbers: readonly number[];
+      front: { revision: number; key: number; data: Base64Url };
+    };
+    answer: null;
+  };
+  /** The newest first, those below `before`; the front piece stands in `GET /chat-copy`. */
+  'GET /chat-copy/pieces': {
+    query: { copy: Uuid; before: number; limit?: number };
+    answer: { pieces: readonly CopyPieceAnswer[]; more: boolean };
+  };
+  /** The place for a large piece. It counts with `arrived`, and until then the one before it. */
+  'POST /chat-copy/pieces/{number}': {
+    body: { revision: number; key: number; bytes: number };
     answer: { upload: { url: string; fields: Record<string, string> } };
   };
-  'GET /chat-archive/pieces': {
-    query: { from: number };
-    answer: { pieces: readonly { number: number; url: string }[] };
+  /** Its object is there. The front piece that names it comes with it, both or neither. */
+  'POST /chat-copy/pieces/{number}/arrived': {
+    body: { revision: number; front: { revision: number; key: number; data: Base64Url } };
+    answer: null;
   };
   /** Never a text, a file or a part of one: nobody but the people in a chat ever sees any. */
   'POST /protected-reports': {

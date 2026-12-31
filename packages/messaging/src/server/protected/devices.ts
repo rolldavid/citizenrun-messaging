@@ -7,6 +7,15 @@ import type { Db, Tx } from '../store/database.ts';
 import { timestamptz as at, toDate } from '../store/params.ts';
 import type { PgInstant } from '../store/params.ts';
 import { bytesOfHex, bytesParam, hexOf } from './bytes.ts';
+import {
+  beginCopy,
+  carryOutCopy,
+  goesWith,
+  isRightPasskey,
+  judgeCopy,
+  replayOnCopy,
+} from './copy.ts';
+import type { CopyIn, CopyKey, CopyRefusal, PasskeyIn } from './copy.ts';
 import type { CheckedList, ProtectedHost } from './host.ts';
 import { holdQueuesOf, noteAccountMoved } from './queues.ts';
 
@@ -19,6 +28,7 @@ import { holdQueuesOf, noteAccountMoved } from './queues.ts';
 const SIGN_IN_SECONDS = 600;
 
 export type EntryRefusal =
+  | CopyRefusal
   /** The list went on, or began, since this entry was made. */
   | 'list_changed'
   /** It is not signed as it has to be, or says something it may not. */
@@ -335,29 +345,13 @@ export function deviceLists(
       );
     }
     await insertEntry(tx, list, entry, now);
-    if (newest.action === 'remove') {
+    const goes = goesWith(newest);
+    if (goes !== null) {
       await removeDevices(tx, {
         accountId,
-        which: sql`id = ${newest.device}::uuid`,
-        keep: null,
-        now,
-        leavesSessions,
-      });
-    }
-    if (newest.action === 'replace') {
-      await removeDevices(tx, {
-        accountId,
-        which: sql`id = ${newest.by}::uuid`,
-        keep: sessionId,
-        now,
-        leavesSessions,
-      });
-    }
-    if (newest.action === 'recovery_replace') {
-      await removeDevices(tx, {
-        accountId,
-        which: sql`id = ${newest.gone}::uuid`,
-        keep: null,
+        which: sql`id = ${goes}::uuid`,
+        // The same device goes on with new keys.
+        keep: newest.action === 'replace' ? sessionId : null,
         now,
         leavesSessions,
       });
@@ -408,10 +402,21 @@ export function deviceLists(
       /** The number of the entry before; 0 for the first list of an account. */
       expected: number;
       letIn?: { request: string; sessionId: string };
+      copy?: CopyIn;
+      passkey?: PasskeyIn | null;
       now: Date;
     },
   ): Promise<EntryResult> {
-    const { accountId, sessionId, entry, expected, letIn, now } = input;
+    const {
+      accountId,
+      sessionId,
+      entry,
+      expected,
+      letIn,
+      copy = null,
+      passkey = null,
+      now,
+    } = input;
     const current = await holdIdentity(tx, accountId);
     if ((current?.listNumber ?? 0) !== expected) {
       return { ok: false, code: 'list_changed' };
@@ -436,6 +441,9 @@ export function deviceLists(
     if (isRecovery && newest.action !== 'recovery_remove' && !(await isRecoveryOpen(tx))) {
       return { ok: false, code: 'protected_paused' };
     }
+    if (!isRightPasskey(newest, passkey)) {
+      return { ok: false, code: 'list_invalid' };
+    }
     if (newest.action === 'add' && letIn === undefined && !byRecovery) {
       return { ok: false, code: 'list_invalid' };
     }
@@ -445,10 +453,16 @@ export function deviceLists(
         return { ok: false, code: 'device_not_active' };
       }
     }
+    const isOpen = await isRecoveryOpen(tx);
+    const judged = await judgeCopy(tx, { list, copy, isReset: false, isOpen, now });
+    if (!judged.ok) {
+      return judged;
+    }
     const comer = letIn?.sessionId ?? sessionId;
     if (!(await carryOut(tx, { list, entry, isFirst: current === null, comer, sessionId, now }))) {
       return { ok: false, code: 'list_changed' };
     }
+    await carryOutCopy(tx, { list, step: judged.step, passkey, now });
     await noteAccountMoved(tx, accountId);
     await host.emit(tx, { t: 'chat_devices', u: accountId });
     return { ok: true, number: list.number };
@@ -465,13 +479,23 @@ export function deviceLists(
       sessionId: string;
       entry: Uint8Array;
       signedInAt: Date;
+      copy?: CopyIn;
       now: Date;
     },
   ): Promise<
     | { ok: true }
-    | { ok: false; code: 'sign_in_again' | 'list_invalid' | 'list_ahead' | 'list_changed' }
+    | {
+        ok: false;
+        code:
+          | 'sign_in_again'
+          | 'list_invalid'
+          | 'list_ahead'
+          | 'list_changed'
+          | 'protected_paused'
+          | CopyRefusal;
+      }
   > {
-    const { accountId, sessionId, entry, signedInAt, now } = input;
+    const { accountId, sessionId, entry, signedInAt, copy = null, now } = input;
     if (now.getTime() - signedInAt.getTime() > SIGN_IN_SECONDS * 1000) {
       return { ok: false, code: 'sign_in_again' };
     }
@@ -489,12 +513,34 @@ export function deviceLists(
     if (known !== undefined) {
       return { ok: false, code: 'list_changed' };
     }
+    const isOpen = await isRecoveryOpen(tx);
+    const judged = await judgeCopy(tx, { list, copy, isReset: true, isOpen, now });
+    if (!judged.ok) {
+      return judged;
+    }
     if (!(await startAnew(tx, { list, entry, sessionId, now }))) {
       return { ok: false, code: 'list_changed' };
     }
+    await carryOutCopy(tx, { list, step: judged.step, passkey: null, now });
     await noteAccountMoved(tx, accountId);
     await host.emit(tx, { t: 'chat_devices', u: accountId });
     return { ok: true };
+  }
+
+  /** A copy that begins without an entry: `beginCopy`, while recovery is open and the list stands still. */
+  async function startCopy(
+    tx: Tx,
+    input: { accountId: Uuid; deviceId: Uuid; keys: readonly CopyKey[]; now: Date },
+  ): Promise<
+    { ok: true } | { ok: false; code: CopyRefusal | 'device_not_active' | 'protected_paused' }
+  > {
+    const current = await holdIdentity(tx, input.accountId);
+    if (current === null) {
+      return { ok: false, code: 'device_not_active' };
+    }
+    return (await isRecoveryOpen(tx))
+      ? beginCopy(tx, { ...input, identity: hexOf(current.identity) })
+      : { ok: false, code: 'protected_paused' };
   }
 
   /**
@@ -554,11 +600,12 @@ export function deviceLists(
     if (!isStored) {
       return 'refused';
     }
+    await replayOnCopy(tx, { list, isReset: current !== null && !isCurrent, now });
     await noteAccountMoved(tx, accountId);
     return 'applied';
   }
 
-  return { addEntry, replayEntry, resetIdentity };
+  return { addEntry, replayEntry, resetIdentity, startCopy };
 }
 
 /** A device id that is taken: random ids never meet, so somebody chose it. */

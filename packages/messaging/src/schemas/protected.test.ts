@@ -1,6 +1,6 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import type { z } from 'zod';
-import type { ProtectedFrame, ProtectedRoutes } from '../protected/types.ts';
+import type { CopyState, ProtectedFrame, ProtectedRoutes } from '../protected/types.ts';
 import { PROTECTED_BYTES_MAX, PROTECTED_LIMITS } from '../protected/types.ts';
 import * as schemas from './protected.ts';
 
@@ -117,6 +117,28 @@ describe('the shapes of protected chats', () => {
     expectTypeOf<Of<typeof schemas.ProtectedMessageStateSchema>>().toEqualTypeOf<
       Answer<'GET /messages/{id}/state'>
     >();
+    expectTypeOf<Of<typeof schemas.ProtectedCopiesSchema>>().toEqualTypeOf<
+      Answer<'GET /chat-copy'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedCopyBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-copy'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedCopyPiecesBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-copy/pieces'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedCopyPiecesSchema>>().toEqualTypeOf<
+      Answer<'GET /chat-copy/pieces'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedCopyUploadBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-copy/pieces/{number}'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedCopyArrivedBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-copy/pieces/{number}/arrived'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedCopyRemovedBodySchema>>().toEqualTypeOf<
+      Body<'POST /chat-copy/pieces/removed'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedCopyStateSchema>>().toEqualTypeOf<CopyState>();
     expectTypeOf<Of<typeof schemas.ProtectedReportBodySchema>>().toEqualTypeOf<
       Body<'POST /protected-reports'>
     >();

@@ -258,6 +258,69 @@ export const chatSealedFiles = pgTable(
   (table) => [unique('chat_sealed_files_object_key_key').on(table.objectKey)],
 );
 
+/** The sealed copies of people's chats: the one that counts, and those that were set aside for some weeks. */
+export const chatCopies = pgTable('chat_copies', {
+  id: uuid('id').primaryKey(),
+  accountId: uuid('account_id').notNull(),
+  identity: bytea('identity').notNull(),
+  state: text('state').notNull().default('current'),
+  version: integer('version').notNull(),
+  highest: integer('highest').notNull().default(0),
+  bytes: bigint('bytes', { mode: 'number' }).notNull().default(0),
+  createdAt: time('created_at').notNull().defaultNow(),
+  updatedAt: time('updated_at').notNull().defaultNow(),
+  asideAt: time('aside_at'),
+});
+
+/** The key of a copy, sealed for each device and each passkey. */
+export const chatCopyKeys = pgTable(
+  'chat_copy_keys',
+  {
+    copyId: uuid('copy_id').notNull(),
+    toId: uuid('to_id').notNull(),
+    sealed: bytea('sealed').notNull(),
+  },
+  (table) => [primaryKey({ name: 'chat_copy_keys_pkey', columns: [table.copyId, table.toId] })],
+);
+
+/** The signing keys of passkeys, each sealed with the passkey itself. */
+export const chatPasskeyKeys = pgTable(
+  'chat_passkey_keys',
+  {
+    accountId: uuid('account_id').notNull(),
+    identity: bytea('identity').notNull(),
+    keyId: uuid('key_id').notNull(),
+    credential: bytea('credential').notNull(),
+    sealed: bytea('sealed').notNull(),
+    createdAt: time('created_at').notNull().defaultNow(),
+    goneAt: time('gone_at'),
+  },
+  (table) => [
+    primaryKey({
+      name: 'chat_passkey_keys_pkey',
+      columns: [table.accountId, table.identity, table.keyId],
+    }),
+  ],
+);
+
+export const chatCopyPieces = pgTable(
+  'chat_copy_pieces',
+  {
+    id: uuid('id').primaryKey(),
+    copyId: uuid('copy_id'),
+    number: integer('number').notNull(),
+    revision: integer('revision').notNull(),
+    keyVersion: integer('key_version').notNull(),
+    state: text('state').notNull(),
+    deviceId: uuid('device_id'),
+    bytes: integer('bytes').notNull(),
+    data: bytea('data'),
+    objectKey: text('object_key'),
+    createdAt: time('created_at').notNull().defaultNow(),
+  },
+  (table) => [unique('chat_copy_pieces_object_key_key').on(table.objectKey)],
+);
+
 /** The pieces of the trees of all groups, by the hash of their bytes. A change alters few of them. */
 export const chatTreePieces = pgTable(
   'chat_tree_pieces',
@@ -314,6 +377,10 @@ export const PROTECTED_STORE_TABLES = [
   chatCursors,
   chatPeople,
   chatSealedFiles,
+  chatCopies,
+  chatCopyKeys,
+  chatPasskeyKeys,
+  chatCopyPieces,
   chatTreePieces,
   chatInvitations,
   chatWelcomes,

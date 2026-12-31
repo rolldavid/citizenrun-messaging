@@ -4,6 +4,7 @@ import type { Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
 import { timestamptz as at } from '../store/params.ts';
 import { after, bytesParam } from './bytes.ts';
+import type { CopyIn } from './copy.ts';
 import { deviceLists, holdIdentity, readDeviceList } from './devices.ts';
 import type { EntryRefusal } from './devices.ts';
 import type { ProtectedHost } from './host.ts';
@@ -106,12 +107,15 @@ export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessi
       lists: number;
       /** `own`: the group of the own devices; null when there is none. */
       alongside: (own: { id: Uuid; lists: number } | null) => Promise<number>;
+      /** The key of the sealed copy for the new device, or a first copy. */
+      copy?: CopyIn;
       now: Date;
     },
   ): Promise<
     { ok: true; number: number; place: number } | { ok: false; code: PairingRefusal | EntryRefusal }
   > {
     const { accountId, sessionId, request, entry, expected, answer, lists, alongside, now } = input;
+    const { copy = null } = input;
     // Before the pairing, as everything that changes a list.
     await holdIdentity(tx, accountId);
     // index: chat_pairings_pkey
@@ -133,7 +137,7 @@ export function pairings(host: Pick<ProtectedHost, 'checks' | 'emit' | 'endSessi
       return { ok: false, code: 'list_changed' };
     }
     const letIn = { request, sessionId: pairing.sessionId };
-    const added = await addEntry(tx, { accountId, sessionId, entry, expected, letIn, now });
+    const added = await addEntry(tx, { accountId, sessionId, entry, expected, letIn, copy, now });
     if (!added.ok) {
       return added;
     }

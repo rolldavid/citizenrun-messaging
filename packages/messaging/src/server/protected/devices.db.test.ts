@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { describe, expect, it, vi } from 'vitest';
@@ -30,6 +31,12 @@ const { signInDevice } = deviceSignIns(host);
 /** What the old device seals for the new one; nothing here can read it. */
 const SEALED = new Uint8Array([4, 2]);
 
+/** The entry that puts a passkey's key on the list brings that key, sealed. */
+const passkeyFor = (entry: Uint8Array) =>
+  Buffer.from(entry).includes('"recovery_add"')
+    ? { credential: new Uint8Array([1]), sealed: new Uint8Array([2]) }
+    : null;
+
 /** Hands in an entry as the device `one`; `accepted` when it was taken. */
 async function hand(one: Phone, signed: SignedEntry, expected: number, session = one.session) {
   const added = await db().transaction((tx) =>
@@ -38,6 +45,7 @@ async function hand(one: Phone, signed: SignedEntry, expected: number, session =
       sessionId: session,
       entry: signed.entry,
       expected,
+      passkey: passkeyFor(signed.entry),
       now: NOW,
     }),
   );
@@ -269,7 +277,14 @@ describe('the list of an account', () => {
       } as Entry);
       const { accountId, sessionId } = { accountId: one.account, sessionId: one.session };
       const added = await db().transaction((tx) =>
-        addEntry(tx, { accountId, sessionId, entry, expected: last.number, now: NOW }),
+        addEntry(tx, {
+          accountId,
+          sessionId,
+          entry,
+          expected: last.number,
+          passkey: passkeyFor(entry),
+          now: NOW,
+        }),
       );
       last = added.ok ? readFake<Entry>(entry, 'entry') : last;
       return added;

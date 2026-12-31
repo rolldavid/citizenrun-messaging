@@ -2,6 +2,7 @@
 // application gives its connection, its tables and a ProtectedHost. Nothing here can read a text.
 export * from './sessions.ts';
 export * from './bytes.ts';
+export * from './copy.ts';
 export * from './devices.ts';
 export * from './ending.ts';
 export * from './host.ts';
