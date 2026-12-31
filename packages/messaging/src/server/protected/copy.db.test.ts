@@ -73,10 +73,13 @@ const lastOf = async (accountId: Uuid): Promise<Entry> => {
   const list = await readDeviceList(db(), { accountId });
   return readFake<Entry>(list?.entries.at(-1) ?? bytes(), 'entry');
 };
+type Named = { revision: number; hash: string } | null;
 type Said = {
   action: ListAction;
   device: Uuid;
   copy?: CopyIn;
+  /** The front piece that the keys name. */
+  front?: Named;
   passkey?: { credential: Uint8Array; sealed: Uint8Array } | null;
   by?: Uuid;
   gone?: Uuid;
@@ -94,7 +97,7 @@ const copyOf = async ({ account }: Phone): Promise<Uuid> => {
 };
 const keyHashOf = (version: number): string => fakeHash(`key ${version}`);
 /** Tells the checks that this device sealed these keys, for the copy there is or for a new one. */
-async function tellKeys(one: Phone, given: CopyIn): Promise<void> {
+async function tellKeys(one: Phone, given: CopyIn, front: Named = null): Promise<void> {
   if (given === null) {
     return;
   }
@@ -102,7 +105,7 @@ async function tellKeys(one: Phone, given: CopyIn): Promise<void> {
   const copy = from === 0 ? randomUUID() : await copyOf(one);
   for (const { to, sealed } of keys) {
     const keyHash = keyHashOf(version);
-    told.set(sealed, { is: 'key', copy, version, by: idOf(one), to, keyHash, front: null });
+    told.set(sealed, { is: 'key', copy, version, by: idOf(one), to, keyHash, front });
   }
 }
 async function tellPieces(one: Phone, by: Uuid, pieces: readonly PieceWithData[]): Promise<void> {
@@ -115,7 +118,7 @@ async function tellPieces(one: Phone, by: Uuid, pieces: readonly PieceWithData[]
 async function sign(one: Phone, said: Said) {
   const { action, device, copy = null, passkey, by, gone, session } = said;
   const { touchedBy = action === 'recovery_remove' && by === undefined ? device : null } = said;
-  await tellKeys(one, copy);
+  await tellKeys(one, copy, said.front);
   const last = await lastOf(one.account);
   const entry = makeFake({
     ...last,
@@ -344,10 +347,6 @@ describe('the keys of a copy', () => {
     // The passkey lets a tablet in, which gets its key with the same entry.
     const forNew = (to: Uuid): CopyIn => ({ version: 1, from: 1, keys: keysFor(5, to) });
     const add = { action: 'add', device: tablet, by: key } as const;
-    expect(await sign(one, { ...add, copy: forNew(randomUUID()) })).toEqual(no('copy_invalid'));
-    expect(
-      await sign(one, { ...add, copy: { version: 2, from: 2, keys: keysFor(2, tablet) } }),
-    ).toEqual(no('copy_moved'));
     expect(await sign(one, { ...add, copy: forNew(tablet) })).toMatchObject({ ok: true });
     expect(await read(one, { device: tablet })).toMatchObject([{ sealed: bytes(5, 0) }]);
     const add2 = { action: 'recovery_add', device: second, passkey: passkeyOf(2) } as const;
@@ -357,11 +356,6 @@ describe('the keys of a copy', () => {
     // A device goes, with a new key for all who stay.
     const goes = { action: 'remove', device: tablet } as const;
     const stay = [idOf(one), key, second];
-    expect(await sign(one, { ...goes, copy: forNew(idOf(one)) })).toEqual(no('copy_invalid'));
-    expect(await sign(one, { ...goes, copy: turned(2, ...stay, tablet) })).toEqual(
-      no('copy_invalid'),
-    );
-    expect(await sign(one, { ...goes, copy: turned(3, ...stay) })).toEqual(no('copy_moved'));
     expect(await sign(one, { ...goes, copy: turned(2, ...stay) })).toMatchObject({ ok: true });
     expect(await read(one, { device: tablet })).toEqual([]);
     expect(await read(one)).toMatchObject([{ version: 2, sealed: bytes(2, 0) }]);
@@ -369,6 +363,41 @@ describe('the keys of a copy', () => {
     expect(await read(one, byPasskey())).toMatchObject([{ sealed: bytes(2, 1) }]);
     const signing = { id: key, sealed: passkeyOf(1).sealed, until: null };
     expect(await signingOf(one)).toEqual([signing]);
+  });
+
+  it('that do not fit hold up nobody who takes a device off or comes back', async () => {
+    const { one, key } = await withCopy();
+    const [tablet, stay] = [randomUUID(), [idOf(one), key]];
+    let version = 1;
+    const isTakenWithout = async (said: Said, device: Uuid) => {
+      expect(await sign(one, said)).toMatchObject({ ok: true });
+      // Nothing of the keys that came is there, and there are others before anybody writes.
+      expect(await read(one)).toMatchObject([
+        { version, isDue: true, keys: [{ sealed: bytes(version, 0) }] },
+      ]);
+      expect(await read(one, { device })).toEqual([]);
+    };
+    const wrongForGoers = (): CopyIn[] => [
+      newCopy(...stay),
+      { version, from: version, keys: keysFor(77, idOf(one)) },
+      { ...turned(version + 1), keys: keysFor(77, ...stay, tablet) },
+      { ...turned(version + 1), keys: keysFor(77, idOf(one)) },
+      { ...turned(version + 2), keys: keysFor(77, ...stay) },
+    ];
+    for (const n of wrongForGoers().keys()) {
+      const add = { action: 'add', device: randomUUID(), by: key } as const;
+      const comes = { version: version + 1, from: version + 1, keys: keysFor(77, add.device) };
+      await isTakenWithout({ ...add, copy: comes }, add.device);
+      expect(await turn(one, turned((version += 1), ...stay, add.device))).toEqual({ ok: true });
+      expect(await read(one, { device: add.device })).toHaveLength(1);
+      const goes = { action: 'remove', device: add.device } as const;
+      await isTakenWithout({ ...goes, copy: wrongForGoers()[n] ?? null }, add.device);
+      expect(await turn(one, turned((version += 1), ...stay))).toEqual({ ok: true });
+    }
+    // Whoever only adds something can do that once more.
+    const second = { action: 'recovery_add', device: tablet, passkey: passkeyOf(2) } as const;
+    const wrong = { version, from: version, keys: keysFor(77, randomUUID()) };
+    expect(await sign(one, { ...second, copy: wrong })).toEqual(no('copy_invalid'));
   });
 
   it('change when a device comes in the place of another, or gets new keys', async () => {
@@ -489,17 +518,110 @@ describe('the keys of a copy', () => {
     expect(await pieceOf(copyId, 1)).toBeUndefined();
   });
 
+  it('find the front of each device, and leave one behind that nobody goes by', async () => {
+    const { one, key } = await withCopy();
+    const [tablet, session] = [randomUUID(), randomUUID()];
+    const copy = { version: 1, from: 1, keys: keysFor(5, tablet) };
+    await sign(one, { action: 'add', device: tablet, by: key, copy, session });
+    await write(one, piece(1, 1, 1, 5), piece(0, 2, 1, 6));
+    const [{ id: copyId } = { id: '' }] = await read(one);
+    const dataOf = async () => (await frontsOf(copyId)).map(({ data }) => data?.[0]);
+    // The tablet writes nothing true, as often as it likes: only its own last one goes for that.
+    await writeBy(one, tablet, [piece(0, 3, 1, 66)]);
+    await writeBy(one, tablet, [piece(0, 4, 1, 67)]);
+    expect(await dataOf()).toEqual([67, 6]);
+    await write(one, piece(0, 5, 1, 7));
+    expect(await dataOf()).toEqual([7, 67]);
+    await writeBy(one, tablet, [piece(0, 6, 1, 68)]);
+    expect(await dataOf()).toEqual([68, 7]);
+
+    const off = { action: 'remove', device: tablet } as const;
+    const front = { revision: 5, hash: fakeChecks.hashOf(bytes(7)) };
+    const stay = [idOf(one), key];
+    expect(await sign(one, { ...off, copy: turned(2, ...stay), front })).toMatchObject({
+      ok: true,
+    });
+    // The one that the new keys name counts again, and the next one stands after it.
+    expect(await dataOf()).toEqual([7, 68]);
+    expect(await read(one)).toMatchObject([{ revisions: { front: 5 } }]);
+    const [{ size } = { size: 0 }] = await db().execute<{ size: number }>(
+      sql`select bytes::int as size from chat_copies where id = ${copyId}::uuid`,
+      'objects',
+    );
+    expect(size).toBe(2);
+    expect(await write(one, piece(0, 6, 2, 8))).toMatchObject({ ok: true });
+    expect(await dataOf()).toEqual([8, 68, 7]);
+  });
+
+  it('leave the front of somebody who goes where they name it, and else none there', async () => {
+    const [one, key] = [await firstPhone(db()), randomUUID()];
+    const stay = [idOf(one), key];
+    await sign(one, { action: 'recovery_add', device: key, copy: newCopy(...stay) });
+    const [{ id: copyId } = { id: '' }] = await read(one);
+    const dataOf = async () => (await frontsOf(copyId)).map(({ data }) => data?.[0]);
+    const comesAndWrites = async (version: number, revision: number, data: number) => {
+      const [device, session] = [randomUUID(), randomUUID()];
+      const copy = { version, from: version, keys: keysFor(5, device) };
+      await sign(one, { action: 'add', device, by: key, copy, session });
+      expect(await writeBy(one, device, [piece(0, revision, version, data)])).toMatchObject({
+        ok: true,
+      });
+      return { action: 'remove', device } as const;
+    };
+    const first = await comesAndWrites(1, 1, 66);
+    const front = { revision: 1, hash: fakeChecks.hashOf(bytes(66)) };
+    await sign(one, { ...first, copy: turned(2, ...stay), front });
+    expect(await read(one)).toMatchObject([{ revisions: { front: 1 } }]);
+    // Without keys nothing is said about it; the ones that follow say it.
+    await sign(one, await comesAndWrites(2, 2, 67));
+    expect(await read(one)).toMatchObject([{ isDue: true, revisions: { front: 2 } }]);
+    expect(await turn(one, turned(3, ...stay))).toEqual({ ok: true });
+    expect(await read(one)).toMatchObject([{ revisions: { front: null } }]);
+    expect(await dataOf()).toEqual([67, 66]);
+    expect(await write(one, piece(0, 1, 3, 8))).toMatchObject({ ok: true });
+    expect(await dataOf()).toEqual([8, 67, 66]);
+  });
+
   it('have an end, and an entry goes on without them', async () => {
     const { one, key } = await withCopy();
     const tablet = randomUUID();
     await sign(one, { action: 'add', device: tablet, by: key });
     await db().execute(sql`update chat_copies set version = ${COPY_VERSIONS_MAX}`);
     const all = [idOf(one), key, tablet];
-    expect(await turn(one, turned(COPY_VERSIONS_MAX + 1, ...all))).toEqual(no('copy_full'));
+    expect(await turn(one, turned(COPY_VERSIONS_MAX + 1, ...all))).toEqual(no('copy_moved'));
     const off = { action: 'remove', device: tablet } as const;
     const copy = turned(COPY_VERSIONS_MAX + 1, idOf(one), key);
-    expect(await sign(one, { ...off, copy })).toEqual(no('copy_full'));
-    expect(await sign(one, off)).toMatchObject({ ok: true });
+    expect(await sign(one, { ...off, copy })).toMatchObject({ ok: true });
+    // Whoever went has nothing more of it, and nothing is written that they could open.
+    expect(await read(one, { device: tablet })).toEqual([]);
+    expect(await read(one)).toMatchObject([{ version: COPY_VERSIONS_MAX, isDue: true }]);
+    const next = piece(1, 2, COPY_VERSIONS_MAX);
+    expect(await write(one, next)).toMatchObject(no('copy_missing'));
+  });
+
+  it('go on in a new copy after the last one, with the full one set aside', async () => {
+    const { one, key } = await withCopy();
+    await write(one, piece(1, 1, 1, 5), piece(0, 2, 1, 7));
+    const [full] = await read(one);
+    // Not a version sooner.
+    await db().execute(sql`update chat_copies set version = ${COPY_VERSIONS_MAX - 1}`);
+    expect(await turn(one, newCopy(idOf(one), key))).toEqual(no('copy_moved'));
+    await db().execute(sql`update chat_copies set version = ${COPY_VERSIONS_MAX}`);
+    expect(await turn(one, newCopy(idOf(one)))).toEqual(no('copy_invalid'));
+    expect(await turn(one, newCopy(idOf(one), key))).toEqual({ ok: true });
+    const [now, ...others] = await read(one);
+    expect(now).toMatchObject({ version: 1, highest: 0, isDue: false, asideUntil: null });
+    expect([now?.id === full?.id, others]).toEqual([false, []]);
+    expect(await write(one, piece(1, 1, 1, 5), piece(0, 1, 1, 9))).toMatchObject({
+      ok: true,
+    });
+    // The passkey opens both for thirty days, and then the new one.
+    expect(await read(one, byPasskey())).toMatchObject([
+      { id: now?.id, asideUntil: null },
+      { id: full?.id, highest: 1, asideUntil: IN_30_DAYS, keys: [{ version: 1 }] },
+    ]);
+    expect(await frontsOf(full?.id ?? '')).toMatchObject([{ data: bytes(7) }]);
+    expect(await read(one, byPasskey(), IN_30_DAYS)).toMatchObject([{ id: now?.id }]);
   });
 
   it('are none for a device that came onto the list before there was a copy', async () => {
@@ -525,10 +647,8 @@ describe('the keys of a copy', () => {
     withoutKey.add(next);
     const comes = { action: 'add', device: next, by } as const;
     const same = { version: 2, from: 2 };
-    expect(await sign(one, { ...comes, copy: { ...same, keys: keysFor(2, next) } })).toEqual(
-      no('copy_invalid'),
-    );
     expect(await sign(one, { ...comes, copy: { ...same, keys: [] } })).toMatchObject({ ok: true });
+    expect(await read(one)).toMatchObject([{ version: 2, isDue: false }]);
   });
 
   it('are not made by whoever leaves, and nothing is written before there are new ones', async () => {
@@ -538,9 +658,8 @@ describe('the keys of a copy', () => {
     await sign(one, { action: 'add', device: tablet, by: key, copy, session });
     const leave = { action: 'remove', device: tablet, by: tablet, session } as const;
     const turnedByIt = turned(2, idOf(one), key);
-    expect(await sign(one, { ...leave, copy: turnedByIt })).toEqual(no('copy_invalid'));
     await hold(one, { number: 1 });
-    expect(await sign(one, leave)).toMatchObject({ ok: true });
+    expect(await sign(one, { ...leave, copy: turnedByIt })).toMatchObject({ ok: true });
     expect(await read(one, { device: tablet })).toEqual([]);
     expect(await read(one)).toMatchObject([{ version: 1, isDue: true, sealed: bytes(1, 0) }]);
 

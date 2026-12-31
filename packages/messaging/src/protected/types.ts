@@ -2041,7 +2041,10 @@ export type CopyAnswer = CopyState & {
   keys: readonly CopyKeyAnswer[];
   /** `GET /chat-copy/keys` has older ones. A device that comes back asks until there are no more. */
   moreKeys: boolean;
-  /** The front pieces they open, the newest first: that of now, and the last one under each key of before. */
+  /**
+   * The front pieces they open: that of now if they open it, then the last one of each device under each key,
+   * the newest key first. A device can have written one that nobody goes by.
+   */
   fronts: readonly CopyPieceAnswer[];
   /** The same for them: `GET /chat-copy/fronts`. */
   moreFronts: boolean;

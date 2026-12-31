@@ -76,11 +76,20 @@ type KeysDo = 'begin' | 'turn' | 'add';
  * Keys that were looked at. `id`: of the copy they are for, which whoever begins one has chosen. `keyHash`: of
  * the public key that all of them name.
  */
-type NewKeys = { id: Uuid; version: number; keyHash: Hash; keys: readonly CopyKey[] };
+type NewKeys = {
+  id: Uuid;
+  version: number;
+  keyHash: Hash;
+  keys: readonly CopyKey[];
+  /** The newest front piece that whoever made them goes by. */
+  front: { revision: number; hash: Hash } | null;
+};
 export type CopyStep = {
   current: Current | null;
   isAside: boolean;
   keys: ({ do: KeysDo } & NewKeys) | null;
+  /** Keys came that do not fit, and the entry is taken without them. */
+  isDue: boolean;
 };
 
 /** Who goes from the list with an entry: the device itself, or the one whose place is taken. */
@@ -97,6 +106,8 @@ const leavesAlone = (newest: CheckedList['newest']): boolean =>
 
 const hasPasskey = ({ devices }: CheckedList): boolean =>
   devices.some(({ deviceClass }) => deviceClass === 'recovery');
+const isByPasskey = ({ devices, newest }: CheckedList): boolean =>
+  devices.some(({ device, deviceClass }) => device === newest.by && deviceClass === 'recovery');
 /** The last passkey goes: nobody could bring a device back with the copy any more. */
 const losesPasskeys = (list: CheckedList): boolean =>
   list.newest.action === 'recovery_remove' && !hasPasskey(list);
@@ -175,6 +186,15 @@ export async function canPasskeySign(
   return rows.length > 0;
 }
 
+/** Whether no other copy can begin, with the one there is set aside. */
+async function isAsideFull(
+  tx: Tx,
+  { accountId, current, now }: { accountId: Uuid; current: Current | null; now: Date },
+): Promise<boolean> {
+  const count = await countAside(tx, accountId, now);
+  return count + (current !== null && current.bytes > 0 ? 1 : 0) >= COPIES_ASIDE_MAX;
+}
+
 async function countAside(tx: Tx, accountId: Uuid, now: Date): Promise<number> {
   // index: chat_copies_aside
   const [row] = await tx.execute<{ n: number }>(
@@ -209,6 +229,7 @@ async function judgeKeys(
     return { ok: false, code: 'list_changed' };
   }
   const front = current === null ? null : await frontOf(tx, current.id);
+  let named: NewKeys['front'] = null;
   let id = current?.id ?? null;
   // Of the version there is already, its hash is known.
   let keyHash = current?.version === version ? current.keyHash : null;
@@ -231,11 +252,12 @@ async function judgeKeys(
     if (!isSaid || !isKnown || (by !== undefined && said.by !== by)) {
       return { ok: false, code: 'copy_invalid' };
     }
+    named = named === null || (said.front?.revision ?? 0) > named.revision ? said.front : named;
   }
   if (id === null || keyHash === null || (current === null && (await isTaken(tx, id)))) {
     return { ok: false, code: 'copy_invalid' };
   }
-  return { ok: true, new: { id, version, keyHash, keys } };
+  return { ok: true, new: { id, version, keyHash, keys, front: named } };
 }
 
 async function frontOf(
@@ -266,7 +288,9 @@ type Judged = { ok: false; code: CopyRefusal | 'protected_paused' };
 /**
  * What an entry does to the copy, before anything of it is stored. `list` is the list with the entry;
  * `isReset`: it begins a new identity. An entry is never held up for want of a key: without one the copy is
- * due for it. While recovery is closed no copy begins, but one that is there follows the list all the same.
+ * due for it. Nor is one that takes somebody off, or brings somebody back with a passkey, for keys that do
+ * not fit: whoever is to go could see to it that they never do. While recovery is closed no copy begins, but
+ * one that is there follows the list all the same.
  */
 export async function judgeCopy(
   tx: Tx,
@@ -284,22 +308,29 @@ export async function judgeCopy(
   const current = await holdCopy(tx, list.account);
   const isAside = current !== null && (isReset || losesPasskeys(list));
   if (copy === null) {
-    return { ok: true, step: { current, isAside, keys: null } };
+    return { ok: true, step: { current, isAside, keys: null, isDue: false } };
   }
+  const refuse = (judged: Judged): { ok: true; step: CopyStep } | Judged =>
+    isReset || goesWith(list.newest) !== null || isByPasskey(list)
+      ? { ok: true, step: { current, isAside, keys: null, isDue: true } }
+      : judged;
   const does = await whatKeysDo(tx, { ...input, copy, current, isAside });
   if (typeof does !== 'string') {
-    return does;
+    return refuse(does);
   }
   const { version, keys } = copy;
   const before = does === 'begin' ? null : current;
   const judged = await judgeKeys(tx, { current: before, version, keys, check });
   if (!judged.ok) {
     // They come with the entry, so they are sealed under the list as it makes it.
-    return { ok: false, code: judged.code === 'list_changed' ? 'copy_invalid' : judged.code };
+    return refuse({
+      ok: false,
+      code: judged.code === 'list_changed' ? 'copy_invalid' : judged.code,
+    });
   }
   return {
     ok: true,
-    step: { current, isAside, keys: { do: does, ...judged.new } },
+    step: { current, isAside, keys: { do: does, ...judged.new }, isDue: false },
   };
 }
 
@@ -330,8 +361,7 @@ async function whatKeysDo(
     if (!isForAll(copy.keys, idsWithKey(list))) {
       return { ok: false, code: 'copy_invalid' };
     }
-    const count = await countAside(tx, list.account, now);
-    const isFull = count + (current !== null && current.bytes > 0 ? 1 : 0) >= COPIES_ASIDE_MAX;
+    const isFull = await isAsideFull(tx, { accountId: list.account, current, now });
     return isFull ? { ok: false, code: 'copy_full' } : 'begin';
   }
   if (copy.from !== current.version) {
@@ -357,7 +387,7 @@ export async function carryOutCopy(
   input: { list: CheckedList; step: CopyStep; passkey: PasskeyIn | null; now: Date },
 ): Promise<void> {
   const { list, step, passkey, now } = input;
-  const { current, isAside, keys } = step;
+  const { current, isAside, keys, isDue } = step;
   if (current !== null && isAside) {
     await setAside(tx, current, now);
   }
@@ -366,6 +396,9 @@ export async function carryOutCopy(
     await takeKeys(tx, { copyId: current.id, stay: idsOf(list), now });
   }
   if (keys === null) {
+    if (isDue && current !== null && !isAside) {
+      await noteDue(tx, current.id);
+    }
     return;
   }
   if (keys.do === 'begin') {
@@ -373,11 +406,12 @@ export async function carryOutCopy(
     await insertCopy(tx, { ...keys, accountId, identity, now });
     return;
   }
-  await (keys.do === 'turn' ? turnKey(tx, { ...keys, now }) : putKeys(tx, keys));
+  await (keys.do === 'turn' ? turnKey(tx, { ...keys, list, now }) : putKeys(tx, keys));
 }
 
-async function turnKey(tx: Tx, input: NewKeys & { now: Date }): Promise<void> {
+async function turnKey(tx: Tx, input: NewKeys & { list: CheckedList; now: Date }): Promise<void> {
   const { id: copyId, version, keyHash, now } = input;
+  await leaveFrontOfGone(tx, input);
   await takeKeys(tx, { copyId, stay: [], now });
   // index: chat_copies_pkey
   await tx.execute<never>(
@@ -412,9 +446,53 @@ async function takeKeys(
     'objects',
   );
   if (kept.length + gone.length > 0) {
-    // index: chat_copies_pkey
-    await tx.execute<never>(sql`update chat_copies set turn_due = true where id = ${copyId}::uuid`);
+    await noteDue(tx, copyId);
   }
+}
+
+async function noteDue(tx: Tx, copyId: Uuid): Promise<void> {
+  // index: chat_copies_pkey
+  await tx.execute<never>(sql`update chat_copies set turn_due = true where id = ${copyId}::uuid`);
+}
+
+/**
+ * Whoever went from the list can have written a last front piece that nobody goes by: then the new keys name
+ * an older one, and nothing could be written over it. It is kept like any that was replaced, and the newest
+ * one that is no later than the named one, or of somebody on the list, stands in its place again.
+ */
+async function leaveFrontOfGone(
+  tx: Tx,
+  input: Pick<NewKeys, 'id' | 'front'> & { list: CheckedList; now: Date },
+): Promise<void> {
+  const { id: copyId, front: named, list, now } = input;
+  const there = sql`${sql.param(idsOf(list))}::uuid[]`;
+  // index: chat_copy_pieces_number
+  const [front] = await tx.execute<{ bytes: number }>(
+    sql`select bytes from chat_copy_pieces
+        where copy_id = ${copyId}::uuid and state = 'stored' and number = 0
+          and device_id <> all(${there}) and revision > ${named?.revision ?? 0}`,
+    'objects',
+  );
+  if (front === undefined) {
+    return;
+  }
+  await keepFront(tx, copyId, now);
+  // index: chat_copy_pieces_former
+  const [back] = await tx.execute<{ bytes: number }>(
+    sql`update chat_copy_pieces set state = 'stored', replaced_at = null
+        where id = (
+          select id from chat_copy_pieces
+          where copy_id = ${copyId}::uuid and state = 'former'
+            and (device_id = any(${there}) or revision <= ${named?.revision ?? 0})
+          order by key_version desc, revision desc limit 1)
+        returning bytes`,
+    'objects',
+  );
+  // index: chat_copies_pkey
+  await tx.execute<never>(
+    sql`update chat_copies set bytes = bytes - ${front.bytes} + ${back?.bytes ?? 0}
+        where id = ${copyId}::uuid`,
+  );
 }
 
 async function insertCopy(
@@ -432,7 +510,7 @@ async function insertCopy(
 
 async function putKeys(
   tx: Tx,
-  { id: copyId, version, keys }: Omit<NewKeys, 'keyHash'>,
+  { id: copyId, version, keys }: Pick<NewKeys, 'id' | 'version' | 'keys'>,
 ): Promise<void> {
   for (const { to, sealed } of keys) {
     // index: chat_copy_keys_pkey
@@ -481,8 +559,9 @@ async function movePasskeys(
 }
 
 /**
- * Keys without an entry, from a device on the list: for a new copy, while there is none, or for the next
- * version: of one that is due for it, or whose key opens nothing for this device. The caller holds the
+ * Keys without an entry, from a device on the list: for a new copy, while there is none or the one there has
+ * had all its versions, or for the next version: of one that is due for it, or whose key opens nothing for
+ * this device. The caller holds the
  * identity, so the list stands still.
  */
 export async function beginCopy(
@@ -500,9 +579,11 @@ export async function beginCopy(
 ): Promise<{ ok: true } | { ok: false; code: CopyRefusal | 'list_changed' | 'device_not_active' }> {
   const { deviceId, list, version, from, keys, check, now } = input;
   const { account: accountId, identity } = list;
-  const current = await holdCopy(tx, accountId);
-  const isNext = version === from + 1 && from === (current?.version ?? 0);
-  if (!isNext) {
+  const before = await holdCopy(tx, accountId);
+  // The key of a full copy goes no further, so another one begins, and that one is set aside.
+  const isFull = before !== null && before.version >= COPY_VERSIONS_MAX;
+  const current = isFull ? null : before;
+  if (version !== from + 1 || from !== (current?.version ?? 0)) {
     return { ok: false, code: 'copy_moved' };
   }
   if (!list.devices.some(({ device }) => device === deviceId)) {
@@ -511,19 +592,19 @@ export async function beginCopy(
   if (!isForAll(keys, idsWithKey(list))) {
     return { ok: false, code: 'copy_invalid' };
   }
-  if (version > COPY_VERSIONS_MAX) {
-    return { ok: false, code: 'copy_full' };
-  }
   const judged = await judgeKeys(tx, { current, version, keys, check, by: deviceId });
   if (!judged.ok) {
     return judged;
   }
   if (current !== null) {
-    await turnKey(tx, { ...judged.new, now });
+    await turnKey(tx, { ...judged.new, list, now });
     return { ok: true };
   }
-  if ((await countAside(tx, accountId, now)) >= COPIES_ASIDE_MAX) {
+  if (await isAsideFull(tx, { accountId, current: before, now })) {
     return { ok: false, code: 'copy_full' };
+  }
+  if (before !== null) {
+    await setAside(tx, before, now);
   }
   await insertCopy(tx, { ...judged.new, accountId, identity, now });
   return { ok: true };
@@ -787,7 +868,7 @@ export async function writeCopyPieces(
     return wrong;
   }
   for (const piece of pieces) {
-    await putSmall(tx, current.id, piece, now);
+    await putSmall(tx, { ...input, copyId: current.id }, piece);
   }
   await noteSize(tx, current.id, { highest, bytes, now });
   return said;
@@ -815,31 +896,44 @@ async function isThereAlready(
 
 async function putSmall(
   tx: Tx,
-  copyId: Uuid,
+  { copyId, deviceId, now }: { copyId: Uuid; deviceId: Uuid; now: Date },
   { number, revision, key, data }: PieceWithData,
-  now: Date,
 ): Promise<void> {
   if (number === 0) {
-    await keepFormerFront(tx, copyId, key, now);
+    await keepFront(tx, copyId, now);
+    // index: chat_copy_pieces_former
+    await tx.execute<never>(
+      sql`delete from chat_copy_pieces
+          where copy_id = ${copyId}::uuid and state = 'former' and key_version = ${key}
+            and device_id = ${deviceId}::uuid`,
+    );
   }
   await takeAway(tx, copyId, number);
   await tx.execute<never>(
     sql`insert into chat_copy_pieces
-          (id, copy_id, number, revision, key_version, state, bytes, data, created_at)
+          (id, copy_id, number, revision, key_version, state, device_id, bytes, data, created_at)
         values (gen_random_uuid(), ${copyId}::uuid, ${number}, ${revision}, ${key}, 'stored',
-                ${data.length}, ${bytesParam(data)}, ${at(now)})`,
+                ${number === 0 ? deviceId : null}::uuid, ${data.length}, ${bytesParam(data)},
+                ${at(now)})`,
   );
 }
 
 /**
- * The last front under a key stays as long as that key, for whoever has no other: it says which pieces there
- * were. One that is replaced under the same key is not kept.
+ * The last front of each device under a key stays as long as that key: it says which pieces there were. So
+ * none takes away the one of another, which may be the only one that is true. One of the same device under
+ * the same key is not kept.
  */
-async function keepFormerFront(tx: Tx, copyId: Uuid, key: number, now: Date): Promise<void> {
-  // index: chat_copy_pieces_number
+async function keepFront(tx: Tx, copyId: Uuid, now: Date): Promise<void> {
+  // index: chat_copy_pieces_former, chat_copy_pieces_number
+  await tx.execute<never>(
+    sql`delete from chat_copy_pieces f using chat_copy_pieces s
+        where s.copy_id = ${copyId}::uuid and s.state = 'stored' and s.number = 0
+          and f.copy_id = s.copy_id and f.state = 'former' and f.key_version = s.key_version
+          and f.device_id = s.device_id`,
+  );
   await tx.execute<never>(
     sql`update chat_copy_pieces set state = 'former', replaced_at = ${at(now)}
-        where copy_id = ${copyId}::uuid and state = 'stored' and number = 0 and key_version < ${key}`,
+        where copy_id = ${copyId}::uuid and state = 'stored' and number = 0`,
   );
 }
 
@@ -945,12 +1039,12 @@ export async function removeCopyPieces(
   let bytes = current.bytes + front.data.length;
   for (const { number, bytes: size } of stored.values()) {
     bytes -= size;
-    // `putSmall` sees to the front of before, which stays where it is the last one of its key.
+    // `putSmall` sees to the front of before.
     if (number > 0) {
       await takeAway(tx, current.id, number);
     }
   }
-  await putSmall(tx, current.id, front, now);
+  await putSmall(tx, { ...input, copyId: current.id }, front);
   await noteSize(tx, current.id, { highest: current.highest, bytes, now });
   return { ok: true };
 }
@@ -1031,7 +1125,7 @@ export async function settleCopyPiece(
     sql`update chat_copy_pieces set state = 'stored', device_id = null
         where id = ${held.id}::uuid`,
   );
-  await putSmall(tx, current.id, front, now);
+  await putSmall(tx, { ...input, copyId: current.id }, front);
   await noteSize(tx, current.id, { highest: Math.max(current.highest, number), bytes, now });
   // The large one was counted when its place was held.
   return { ok: true, added: 1, replaced: 0, bytes: front.data.length };
@@ -1242,9 +1336,9 @@ export async function readCopyPieces(
 }
 
 /**
- * The front pieces whoever asks can open, the newest first: the one that counts, if it is sealed with a key
- * they have, and the last one of each key before it, those below the version `before`. No more than `bytes`
- * come at once, but always one. `upTo`: as for `readCopyPieces`.
+ * The front pieces whoever asks can open: first the one that counts, if it is sealed with a key they have.
+ * Then the last one of each device under each key, the newest key first, those below the version `before`.
+ * No more than `bytes` come at once, but always those of one key. `upTo`: as for `readCopyPieces`.
  */
 export async function readCopyFronts(
   db: Db | Tx,
@@ -1254,20 +1348,25 @@ export async function readCopyFronts(
   // index: chat_copy_pieces_number, chat_copy_pieces_former
   const rows = await db.execute<StoredCopyPiece & { left: number }>(
     sql`select number, revision, key, bytes, object_key as "objectKey", data, "left"
-        from (select number, revision, key_version as key, bytes, object_key, data,
-                     sum(bytes) over (order by key_version desc) as sum,
-                     row_number() over (order by key_version desc) as place,
-                     (count(*) over () - row_number() over (order by key_version desc))::int as "left"
-              from chat_copy_pieces
-              where copy_id = ${copyId}::uuid and number = 0 and key_version <= ${upTo}
-                and (${before}::int is null or key_version < ${before}::int)
-                and (state = 'stored' or (state = 'former'
-                  and replaced_at > ${at(now)} - make_interval(days => ${COPY_ASIDE_DAYS})))) p
-        where place = 1 or sum <= ${bytes}
-        order by key desc`,
+        from (select *, sum(bytes) over (order by place) as sum, max(place) over () - place as "left"
+              from (select number, revision, key_version as key, bytes, object_key, data, state,
+                           (case when state = 'stored' then 0
+                                 else dense_rank() over (order by state = 'stored', key_version desc)
+                            end)::int as place
+                    from chat_copy_pieces
+                    where copy_id = ${copyId}::uuid and number = 0 and key_version <= ${upTo}
+                      and ((state = 'stored' and ${before}::int is null) or (state = 'former'
+                        and (${before}::int is null or key_version < ${before}::int)
+                        and replaced_at > ${at(now)} - make_interval(days => ${COPY_ASIDE_DAYS})))) p
+             ) q
+        where place <= 1 or sum <= ${bytes}
+        order by place, revision desc`,
     'objects',
   );
-  return { fronts: rows, more: (rows.at(-1)?.left ?? 0) > 0 };
+  return {
+    fronts: rows,
+    more: (rows.at(-1)?.left ?? 0) > 0,
+  };
 }
 
 /**

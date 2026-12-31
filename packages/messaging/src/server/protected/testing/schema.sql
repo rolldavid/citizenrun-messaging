@@ -283,19 +283,20 @@ create table chat_copy_pieces (
   revision integer not null,
   key_version integer not null,
   state text not null,
-  -- Who uploads it, until it counts.
+  -- Who uploads it, until it counts; of a front piece who wrote it, which stands in its own bytes too.
   device_id uuid,
   bytes integer not null,
   -- A small piece stands here itself, a large one in the store of objects.
   data bytea,
   object_key text unique,
   created_at timestamptz not null default now(),
-  -- Of a front piece: when one under another key took its place.
+  -- Of a front piece: when one under another key or of another device took its place.
   replaced_at timestamptz,
   constraint chat_copy_pieces_state_check check (state in ('held', 'stored', 'former', 'gone')),
   constraint chat_copy_pieces_former_check check (state <> 'former' or replaced_at is not null),
   constraint chat_copy_pieces_where_check check ((data is null) <> (object_key is null)),
-  constraint chat_copy_pieces_device_check check ((state = 'held') = (device_id is not null)),
+  constraint chat_copy_pieces_device_check
+    check ((state = 'held' or number = 0) = (device_id is not null)),
   constraint chat_copy_pieces_size_check check (number >= 0 and revision >= 1 and bytes > 0)
 );
 alter table chat_copy_pieces alter column data set storage external;
