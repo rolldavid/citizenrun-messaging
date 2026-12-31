@@ -1435,18 +1435,28 @@ export class Engine {
   }): Promise<void> {
     if (!MESSAGE_ID.test(input.message)) throw new AskedError('message_id_invalid');
     if (!maySend(input.content, input.files?.length ?? 0)) throw new AskedError('content_invalid');
-    const chat = await this.#kept.move(async (move) => {
+    const [chat, isRead] = await this.#kept.move(async (move) => {
       // Only now: another chat may have taken the place of this one while the move waited.
       const chat = this.#kept.chatOf(idOf(input.chat));
       const row = move.chat(chat);
       if (row === null) throw new ProtectedError('unknown_chat');
       this.#mustBeAs(input.chat, row);
+      // Whoever writes has read what stands there now, and not what comes before the text goes out.
+      const { newestOther } = row;
+      const isRead = newestOther !== null && newestOther.place > row.readPlace;
+      if (isRead) {
+        await this.#countUnread(move, chat, newestOther.place);
+        this.#reader.hasRead(move, chat, newestOther.message);
+      }
       const before = await this.#kept.outgoing(chat);
       wroteFirst(move, chat);
       await this.#put(move, { ...input, chat }, (before.at(-1)?.number ?? 0) + 1);
-      return chat;
+      return [chat, isRead] as const;
     });
-    void this.#guarded(() => this.#workNow(chat));
+    void this.#guarded(async () => {
+      await this.#workNow(chat);
+      if (isRead) await this.#errands.run();
+    });
   }
   /** The person waits for it: it is tried at once, also where the server failed a moment ago. */
   #workNow(chat: Uuid): Promise<void> {

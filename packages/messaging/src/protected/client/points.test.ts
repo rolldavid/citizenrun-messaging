@@ -78,6 +78,40 @@ describe('how far the other one has read', () => {
     expect(await readOf(ann, chat)).toEqual(['first read']);
   });
 
+  it.each(['without a connection', 'without a hint of what is new'])(
+    'does not go up to texts that came while an answer was on its way: %s',
+    async (how) => {
+      const { ann, ben, chat } = await pair();
+      const isOff = how === 'without a connection';
+      world.office.hasFrames = false;
+      if (isOff) world.office.fault = (_, device) => (device === ben.id ? 'lost' : null);
+      if (isOff) await ben.write(chat, 'an answer');
+      await ann.write(chat, 'second');
+      await ann.write(chat, 'third');
+      if (!isOff) await ben.write(chat, 'an answer');
+      await world.pass(60);
+      world.office.fault = () => null;
+      await ben.engine.look();
+      await world.pass(600);
+      await ann.engine.look();
+      await world.settled();
+      expect(await ben.reads(chat)).toEqual([
+        'other: first',
+        'other: second',
+        'other: third',
+        'me: an answer',
+      ]);
+      expect(ben.chat(chat).unread).toBe(2);
+      expect(await readOf(ann, chat)).toEqual(['first read', 'second', 'third']);
+      // Once they were on the screen, nothing is left, and she hears of it.
+      await readAll(ben, chat);
+      expect(ben.chat(chat).unread).toBe(0);
+      await ann.engine.look();
+      await world.settled();
+      expect(await readOf(ann, chat)).toEqual(['first read', 'second read', 'third read']);
+    },
+  );
+
   it('is told of a request after it was accepted, and not before', async () => {
     const { ann, ben, chat } = await asked();
     const unread = async () => (await listOf(ben)).map((one) => one.unread);

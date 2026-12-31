@@ -630,14 +630,16 @@ export class Reader {
     if (isOwn) move.dropOutgoing(message);
     const row = move.chat(chat);
     if (row === null || (row.last !== null && row.last.place > place)) return;
+    // What came in after this person had written it here is as new as before.
+    const isFromHere = from.device === this.#core.device.device;
+    const isAllRead = isOwn && (!isFromHere || row.unread === 0);
     move.putChat({
       ...row,
       last: { message, from: from.account, time, place, content },
       isCleared: false,
-      // Whoever writes has read what stands above it.
-      ...(isOwn ? { readPlace: place, unread: 0 } : {}),
+      ...(isAllRead ? { readPlace: place, unread: 0 } : {}),
     });
-    if (isOwn && row.newestOther !== null) this.hasRead(move, chat, row.newestOther.message);
+    if (isAllRead && row.newestOther !== null) this.hasRead(move, chat, row.newestOther.message);
   }
 
   /** Whether its author has taken a text away, in a word that was read before the text stood where it does. */
