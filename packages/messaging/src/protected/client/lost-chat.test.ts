@@ -522,6 +522,33 @@ describe('a conversation that was deleted', () => {
     await hours(2, ann, ben);
     expect(await read(ann, ben)).not.toContain('me: my secret plan');
   });
+  it('stays away when a text the server took was to go once more in another chat', async () => {
+    const { ann, ben, chat } = await pair();
+    // The word that takes this one back goes once more as well, and before the text.
+    await ann.engine.remove(chat, await ann.write(chat, 'a mistake'));
+    await world.pass(60);
+    let before: ReturnType<typeof world.office.chats.get>;
+    world.office.fault = (route, device) => {
+      if (device !== ann.id) return null;
+      // Nor does she read there that the text has come.
+      if (['POST /protected-chats', 'POST /chat-queues/envelopes'].includes(route)) return 'lost';
+      if (!route.endsWith('/texts')) return null;
+      before = structuredClone(world.office.chats.get(chat)) ?? before;
+      if (before?.envelopes.length !== 6) return 'unanswered';
+      // It has the text. Just before it is asked about it once more, the chat is lost.
+      lose();
+      return null;
+    };
+    await ann.write(chat, 'my address is ...');
+    await hours(1, ann);
+    if (before === undefined) throw new Error('The server had no such chat.');
+    expect(await ann.reads(chat)).toContain('me: my address is ... ...');
+    world.office.chats.set(chat, before);
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
+    world.office.fault = () => null;
+    await hours(2, ann);
+    expect(await read(ann, ben)).toEqual([]);
+  });
   it('takes the text along with which another chat was to begin', async () => {
     const { ann, ben, chat } = await pair();
     const kept = world.office.chats.get(chat);

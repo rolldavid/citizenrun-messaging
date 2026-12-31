@@ -126,6 +126,8 @@ type Offer = {
 };
 type Package = { is: 'package' } & DeviceRef & {
     deviceClass: DeviceClass;
+    /** The identity of the list its device stood on. In another list the same device has another key. */
+    identity: string | null;
     number: number;
     expiresAt: number;
     isLast?: boolean;
@@ -874,6 +876,7 @@ function fakeCore(
     if (!list?.devices.some(({ device }) => device === found.device)) {
       return refuse('change_refused');
     }
+    if (list.identity !== found.identity) return refuse('change_refused');
     const { account: of, device, deviceClass: kind, number, isLast = false } = found;
     const member: Member = { account: of, device, deviceClass: kind };
     if (!isLast) packageOf.set(member, number);
@@ -1428,6 +1431,7 @@ function fakeCore(
         account,
         device: own.device,
         deviceClass,
+        identity: identityOf(own),
         number: own.packages,
         expiresAt,
         isLast: at === count,

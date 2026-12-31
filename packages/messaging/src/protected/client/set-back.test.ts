@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fromBase64Url } from './bytes.ts';
 import { ProtectedError } from '../types.ts';
 import type { Uuid } from '../types.ts';
-import { World } from '../testing/world.ts';
+import { lyingServer, World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
@@ -455,6 +455,60 @@ describe('a server that has only the older part of a chat', () => {
       const [ofAnn, ofBen] = [await ann.reads(chat), await ben.reads(chat)];
       expect(as(ofBen)).toEqual(expect.arrayContaining(await sureOf(ann)));
       expect(as(ofAnn)).toEqual(expect.arrayContaining(await sureOf(ben)));
+    },
+  );
+
+  it('is not asked without end when it says so and gives no other answer', async () => {
+    let isLying = false;
+    lyingServer(world, (_account, route, answer: { queues?: { head: number }[] }) =>
+      isLying && route.startsWith('GET /chat-queues')
+        ? { ...answer, queues: answer.queues?.map((one) => ({ ...one, head: one.head - 1 })) }
+        : answer,
+    );
+    const { ann, chat } = await pair();
+    isLying = true;
+    world.office.fault = (route, device) => {
+      if (device !== ann.id) return null;
+      if (route.endsWith('/texts')) return new ServerRefusal(500, 'internal');
+      return route === 'POST /chat-queues/envelopes' ? 'unanswered' : null;
+    };
+    await ann.write(chat, 'three');
+    await world.pass(3_600);
+    world.office.asked();
+    await world.pass(24 * 3_600);
+    const asked = world.office.asked(ann.account);
+    expect(asked.length).toBeLessThan(24 * 30);
+  });
+
+  it.each([true, false])(
+    'takes the texts of somebody who said yes after an invitation that did not open, all read: %s',
+    async (isAllRead) => {
+      let isLying = false;
+      lyingServer(world, (_account, route, answer: { welcome?: string; secrets?: string }) =>
+        isLying && route.includes('/invitation') && answer.welcome !== undefined
+          ? { ...answer, welcome: answer.secrets }
+          : answer,
+      );
+      const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+      const chat = await ann.engine.begin(ben.account);
+      await ann.write(chat, 'one');
+      await ben.engine.sync();
+      const before = structuredClone(world.office.chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      if (!isAllRead) ben.kill();
+      await ann.write(chat, 'two');
+      await world.pass(30);
+      world.office.chats.set(chat, before);
+      isLying = true;
+      await hours(1, ann);
+      expect(world.office.chats.get(chat)?.period).toBe(2);
+      if (!isAllRead) await ben.restart();
+      await hours(30, ben);
+      isLying = false;
+      await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
+      await ben.write(chat, 'yes');
+      await hours(3, ann, ben);
+      expect(await ann.reads(chat)).toContain('other: yes');
     },
   );
 });

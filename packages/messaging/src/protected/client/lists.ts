@@ -129,7 +129,7 @@ export class Lists {
         const { status } = move.took(
           await this.#core.chats.absent(chat, absent, this.#now(), stopped),
         );
-        move.changeChat(chat, { status });
+        move.stands(chat, status);
       });
     }
     return learned;

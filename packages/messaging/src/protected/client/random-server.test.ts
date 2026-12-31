@@ -1066,9 +1066,13 @@ async function run(seed: number, story: string[]): Promise<void> {
     });
     for (const line of thread?.lines ?? []) {
       const body = line.type === 'text' && line.content?.t === 'text' ? line.content.body : null;
-      if (line.type !== 'text' || !line.mayBeUnread || body == null) continue;
+      if (line.type !== 'text' || body == null) continue;
+      // What a server that lied has left behind can still cost a text: it says so, and goes when asked.
+      const isRefused = !isTrue && line.isOwn && line.state === 'refused';
+      if (!line.mayBeUnread && !isRefused) continue;
       if (!isTrue && !last.includes(body)) continue;
-      did(`${server}: a text says that it may not have been read, and is sent again`);
+      if (isRefused) did(`${server}: the last text says that it was not sent, and is sent again`);
+      else did(`${server}: a text says that it may not have been read, and is sent again`);
       again.add(body);
       await chatsOf(who.engine).sendAgain({ message: line.message });
       hasPressed = true;

@@ -524,9 +524,11 @@ export class Engine {
         this.#isWell = true;
         // They are tried in this very round.
         this.#isAnswered();
-        for (const { chat } of all) {
+        for (const one of all) {
+          const { chat, head } = one;
           this.rests.went('row', chat);
-          if (this.rests.went('missing', chat)) this.#noteRest('missing', chat, null);
+          const isAllThere = head >= (places.get(chat) ?? 0) && !this.#hasPassed(one);
+          if (isAllThere && this.rests.went('missing', chat)) this.#noteRest('missing', chat, null);
         }
         for (const chat of broken) this.rests.failed('row', chat);
         const there = new Set([...all.map(({ chat }) => chat), ...broken]);
@@ -566,7 +568,7 @@ export class Engine {
     for (const { chat, head } of news) this.#knowHead(chat, head);
     for (const one of news) {
       const { chat, head } = one;
-      if (head >= (places.get(chat) ?? 0)) continue;
+      if (head >= (places.get(chat) ?? 0) && !this.#hasPassed(one)) continue;
       await this.#byItself('lost', chat, () => this.#inTurn(chat, () => this.#endsBefore(one)));
     }
     for (const { chat, isAccepted } of [...this.#kept.chats.values()]) {
@@ -760,7 +762,7 @@ export class Engine {
         if (!isAsking()) return;
         await this.#kept.open(chat);
         const { status } = move.took(await this.#core.chats.acceptRequest(chat, this.now()));
-        move.changeChat(chat, { status });
+        move.stands(chat, status);
       }),
     );
   }
@@ -845,21 +847,30 @@ export class Engine {
    * and this device would never read what comes to the places it has passed. The chat goes on behind the
    * end of now, in a period of its own, and the texts go there once more.
    */
-  async #endsBefore({ chat, period, head: said, invitedAt }: ChatNews): Promise<void> {
+  async #endsBefore(news: ChatNews): Promise<void> {
+    const { chat, head: said, invitedAt } = news;
     if (this.rests.isResting('missing', chat)) return;
     const row = this.#kept.chats.get(chat);
     const place = row?.status?.place ?? 0;
     if (row?.kind !== 'dm' || row.status == null || row.pending !== null || row.isOver) return;
-    // Nothing begins there before the person has said yes.
-    if (row.waitsForYes) return;
-    // One answer may be a mistake. This one is asked for anew.
-    const { head = place } = (await this.#arrivedIn(chat, place)) ?? {};
-    const { missingAgainSeconds } = CLIENT_PACE;
-    this.#noteRest('missing', chat, this.rests.putOff('missing', chat, missingAgainSeconds));
-    if (head >= place) return;
     // Somebody may have begun the next period already. This device is let in where that one begins.
-    const isNext = period > row.status.period && invitedAt !== null;
-    const end = isNext ? Math.min(invitedAt - 1, head) : Math.min(said, head);
+    const isNext = this.#hasPassed(news);
+    // Else it begins one itself, and not before the person has said yes.
+    if (row.waitsForYes && !isNext) return;
+    // One answer may be a mistake. It is asked for in another way, and the pause is there before the
+    // answer: it may never come.
+    const { missingAgainSeconds, refusalsInARow } = CLIENT_PACE;
+    const isEnough = this.rests.triesOf('missing', chat) >= refusalsInARow;
+    const pause = isEnough ? missingAgainSeconds : null;
+    this.#noteRest('missing', chat, this.rests.putOff('missing', chat, pause));
+    let end = (invitedAt ?? 1) - 1;
+    if (isNext) {
+      if (!(await this.#isInvited(chat, end + 1))) return;
+    } else {
+      const { head = place } = (await this.#arrivedIn(chat, place)) ?? {};
+      if (head >= place) return;
+      end = Math.min(said, head);
+    }
     const isDone = await this.#kept.still(row, async (move, now) => {
       if (now.status === null) return;
       await this.#kept.open(chat);
@@ -890,6 +901,12 @@ export class Engine {
     if (!isDone) return;
     this.#heads.set(chat, said);
     this.#wantRound();
+  }
+  /** It was invited to a later period, at a place it has read something else in. */
+  #hasPassed(news: ChatNews): boolean {
+    const row = this.#kept.chats.get(news.chat);
+    if (row?.status == null || news.invitedAt === null || !isInvited(row, news)) return false;
+    return news.period > row.status.period && news.invitedAt <= row.status.place;
   }
   /** One the server names no more, and that nothing is on its way in. */
   #isLeft(row: ChatRow | undefined): row is ChatRow {
@@ -1828,7 +1845,8 @@ export class Engine {
       }
       await this.#kept.open(chat);
       const { status } = move.took(await this.#core.chats.acceptRequest(chat, this.#host.now()));
-      move.changeChat(chat, { status, isRequest: false, isAccepted: true });
+      move.stands(chat, status);
+      move.changeChat(chat, { isRequest: false, isAccepted: true });
       await this.#tellAccepted(move, chat);
       // Now the other one may see how far this person has read.
       const message = await this.#newestSeen(move, chat, 0);
@@ -2419,7 +2437,7 @@ export class Engine {
       // server may not have the chat any more.
       if (status.state !== now.status.state) {
         await this.#kept.still(now, (move) => {
-          move.changeChat(chat, { status: briefOf(status) });
+          move.stands(chat, briefOf(status));
           return Promise.resolve();
         });
         return 'went';
@@ -3242,7 +3260,7 @@ export class Engine {
           const { status } = move.took(
             await this.#core.chats.absent(chat, [...is.absent, ...missing], now),
           );
-          move.changeChat(chat, { status });
+          move.stands(chat, status);
           if (add.length + remove.length + (needed?.roster.length ?? 0) === 0) return;
         }
         const roster = needed?.roster ?? [];
@@ -3912,7 +3930,7 @@ export class Engine {
       if (now.status !== null) {
         await this.#kept.open(to);
         const { status } = move.took(await this.#core.chats.acceptRequest(to, at));
-        move.changeChat(to, { status });
+        move.stands(to, status);
       }
       move.changeChat(to, { isAccepted: true, isRequest: false });
       putErrand(move, { do: 'accept', chat: to });
