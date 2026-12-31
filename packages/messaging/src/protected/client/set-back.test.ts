@@ -516,6 +516,28 @@ describe('a server that has only the older part of a chat', () => {
     },
   );
 
+  // The places these get were passed. Two wait together, and the third is written when they have gone.
+  it('has less of it, and what is written then stands and goes on in the order it was written in', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const before = structuredClone(chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    for (const one of ['1', '2', '3', '4', '5']) await ben.write(chat, `before ${one}`);
+    await world.pass(60);
+    ben.kill();
+    world.office.hasFrames = false;
+    chats.set(chat, before);
+    await Promise.all([ann.write(chat, 'first'), ann.write(chat, 'second')]);
+    await ann.write(chat, 'third');
+    const written = ['first', 'second', 'third'];
+    const those = (lines: string[]): string[] =>
+      lines.map((line) => line.replace(/^\w+: /, '')).filter((line) => written.includes(line));
+    expect(those(await ann.reads(chat))).toEqual(written);
+    world.office.hasFrames = true;
+    await ben.restart();
+    await hours(12, ann, ben);
+    expect(those(await ann.reads(chat))).toEqual(written);
+  });
   // As many places as before, and Ben is a change of keys ahead of the server and of Ann.
   const both = 'has less of it, and the other one wrote since: both read each other again';
   it.each([false, true])(`${both} (his devices are others now: %s)`, async (isAnother) => {

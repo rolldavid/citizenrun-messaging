@@ -2588,7 +2588,6 @@ export class Engine {
       const now = await move.outgoing(message);
       // It was read in its place meanwhile, or was encrypted once more and is on its way again.
       if (now === null || !isSameEnvelope(now.sealed, was.sealed)) return;
-      const { number } = now;
       // It stands in the queue, where this device reads its place.
       move.dropOutgoing(message);
       const text = await move.ownText(message);
@@ -2617,13 +2616,13 @@ export class Engine {
       if (text.stood?.chat === text.chat && move.chat(text.chat)?.isOver === true) {
         // The server has it where it stood. It says so when another chat follows that one, and not before.
         const { isUnsure } = text.stood;
-        this.#standsAgain(move, { ...text, letStandIn: text.chat }, number, isUnsure);
+        await this.#standsAgain(move, { ...text, letStandIn: text.chat }, isUnsure);
         return;
       }
       // It stands where the chat had come to. When the queue goes on and it was not there, nobody can say
       // that it was read. Unless this device has read it in this very chat before.
       const isUnsure = text.stoodIn?.includes(text.chat) === true ? null : 'place';
-      this.#standsAgain(move, text, number, isUnsure);
+      await this.#standsAgain(move, text, isUnsure);
     });
   }
   /**
@@ -2912,15 +2911,15 @@ export class Engine {
    * One that was to go once more did not. It was sent before, and may not have been read. `isEnd`: it was
    * no end of the chat after all, so nothing is another thing than it was.
    */
-  async #letStand(move: Move, { message, number }: OutgoingRow, isEnd = true): Promise<void> {
+  async #letStand(move: Move, { message }: OutgoingRow, isEnd = true): Promise<void> {
     move.dropOutgoing(message);
     const text = await move.ownText(message);
     if (text === null) return;
     const isUnsure = isEnd ? 'end' : (text.stood?.isUnsure ?? null);
-    this.#standsAgain(move, { ...text, letStandIn: text.chat }, number, isUnsure);
+    await this.#standsAgain(move, { ...text, letStandIn: text.chat }, isUnsure);
   }
   /** Where it stood before, or below all that this device has read there. */
-  #standsAgain(move: Move, text: TextRow, number: number, isUnsure: TextRow['isUnsure']): void {
+  async #standsAgain(move: Move, text: TextRow, isUnsure: TextRow['isUnsure']): Promise<void> {
     const { stood = null, chat } = text;
     const now = { ...text, state: 'sent' as const, isUnsure: isUnsure ?? null, stood: null };
     if (stood?.chat === chat) {
@@ -2928,8 +2927,20 @@ export class Engine {
       move.putText({ ...now, place, contentHash }, order);
       return;
     }
-    const order = (move.chat(chat)?.status?.place ?? 0) + 0.4 + (number % 1_000) / 10_000;
-    move.putText(now, order);
+    // Among others of the same kind in the order they were written in.
+    const from = (move.chat(chat)?.status?.place ?? 0) + 0.4;
+    const others = await move.lines(chat, { after: from, before: from + 0.1 });
+    let last = from;
+    let next = from + 0.1;
+    for (const { order, line } of others.sort((one, two) => one.order - two.order)) {
+      if (line.type !== 'text' || line.message === text.message) continue;
+      if (line.time > text.time) {
+        next = order;
+        break;
+      }
+      last = order;
+    }
+    move.putText(now, last + Math.min(0.0001, (next - last) / 2));
   }
   /** What goes once more goes only to the identity it was written for. True: it does not go. */
   async #isForOther(move: Move, row: OutgoingRow, reader: Hash | null): Promise<boolean> {
