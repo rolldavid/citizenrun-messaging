@@ -656,17 +656,12 @@ export class Reader {
       for (const waiting of await this.#kept.waiting(chat)) {
         // A text that was taken back before is still taken back for everybody.
         if (!isShown(waiting.content)) continue;
-        if (waiting.sealed === null) {
-          move.dropOutgoing(waiting.message);
-          // The server said no to it, which need not be true: should it come it is not shown.
-          if (waiting.state === 'refused') {
-            move.put('notes', keyOfDropped(waiting.message), 'dropped', 0, true);
-          }
-        } else {
-          // It may have arrived. The server is asked before it is forgotten.
-          move.putOutgoing({ ...waiting, isDropped: true });
-          move.put('notes', keyOfDropped(waiting.message), 'dropped', 0, true);
-        }
+        // Any of them may have been sent before: the server said no, which need not be true, or it was to go
+        // once more in another chat. Should it come it is not shown.
+        move.put('notes', keyOfDropped(waiting.message), 'dropped', 0, true);
+        // It may be on its way now. The server is asked before it is forgotten.
+        if (waiting.sealed !== null) move.putOutgoing({ ...waiting, isDropped: true });
+        else move.dropOutgoing(waiting.message);
       }
     }
     const last = row.last !== null && row.last.place > place ? row.last : null;
