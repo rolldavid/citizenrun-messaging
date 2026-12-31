@@ -183,6 +183,8 @@ export class Device {
   coreBreaks = (): boolean => false;
   /** How often each function of the core was called, by its last name. */
   readonly calls = new Map<string, number>();
+  /** The passkey this session has just proved, by its credential. */
+  proved: string | null = null;
   /** This page has just made the account. */
   mayBegin = true;
   /** Another core than the others have: an older application, until it is opened with the newer one. */
@@ -280,6 +282,7 @@ export class Device {
       account,
       session: this.session,
       device: () => this.#engine?.core.device.device ?? '',
+      passkey: () => this.proved,
       onFrame: (frame) => {
         const engine = life.isOver ? null : this.#engine;
         if (engine === null) return;

@@ -1,5 +1,6 @@
 import type {
   ChatKind,
+  CopyKeys,
   DevicePackage,
   DeviceRef,
   Hash,
@@ -9,6 +10,7 @@ import type {
   PreparedChange,
   PreparedStart,
   ProtectedCore,
+  SealedPasskey,
   SealedText,
   UnixSeconds,
   Uuid,
@@ -199,6 +201,32 @@ export type LetIn = {
   answer: Uint8Array;
   ownChange: PreparedChange;
   lists: number;
+  copy?: CopyKeys | null;
+};
+
+/** What goes with an entry of the own list: keys of the sealed copy, and a passkey that comes onto it. */
+export type WithEntry = { copy?: CopyKeys | null; passkey?: SealedPasskey | null };
+/** A piece of the sealed copy as the server has it. The front has the number 0. */
+export type StoredPiece = { number: number; revision: number; key: number; bytes: Uint8Array };
+export type StoredKey = { version: number; to: Uuid; sealed: Uint8Array };
+/** A copy that whoever asks can open. */
+export type StoredCopy = {
+  copy: Uuid;
+  /** The version of its key, and whether somebody has to make the next one before a piece is written. */
+  version: number;
+  isDue: boolean;
+  /** The number of the newest piece there ever was. */
+  highest: number;
+  /** For a device its own alone. For a passkey all of before too, the newest first. */
+  keys: readonly StoredKey[];
+  moreKeys: boolean;
+  /** The one that counts first, then those of before. */
+  fronts: readonly StoredPiece[];
+  moreFronts: boolean;
+  /** Set aside: it can be read for some weeks and is never written to. */
+  isAside: boolean;
+  /** The list it was written under, of one that was set aside. */
+  entries: readonly Uint8Array[] | null;
 };
 
 export type PersonOfChat = {
@@ -299,7 +327,7 @@ export interface Post {
   // This account's own devices
   ownDevices(): Promise<OwnDevices>;
   /** `expected` is the number of the entry before it. */
-  entry(entry: Uint8Array, expected: number): Promise<void>;
+  entry(entry: Uint8Array, expected: number, also?: WithEntry): Promise<void>;
   /** A new identity, after every device was lost. The other devices of the account are none any more. */
   reset(entry: Uint8Array): Promise<void>;
   /** Ties this session to the device, which signs a value of the server for it. */
@@ -315,6 +343,32 @@ export interface Post {
     place: number | null;
   } | null>;
   letIn(request: Uuid, given: LetIn): Promise<void>;
+
+  // The sealed copy of the chats
+  /**
+   * The copies this device opens, or the passkey that this session has just proved, the one that counts first.
+   * `signingKeys`: of that passkey, for the list of now.
+   */
+  copies(): Promise<{
+    signingKeys: readonly { id: Uuid; sealed: Uint8Array }[];
+    copies: readonly StoredCopy[];
+  }>;
+  /** The keys and the fronts of before, below a version. */
+  copyKeys(copy: Uuid, before: number): Promise<{ keys: readonly StoredKey[]; more: boolean }>;
+  copyFronts(
+    copy: Uuid,
+    before: number,
+  ): Promise<{ fronts: readonly StoredPiece[]; more: boolean }>;
+  /** The newest first, those below a number. */
+  copyPieces(
+    copy: Uuid,
+    before: number,
+    limit: number,
+  ): Promise<{ pieces: readonly StoredPiece[]; more: boolean }>;
+  /** Keys for everybody on the list without an entry: a new copy, or the next version. */
+  turnCopy(keys: CopyKeys): Promise<void>;
+  /** All of them or none. `read_first`: another device was faster, or the key is due. */
+  writeCopy(pieces: readonly StoredPiece[]): Promise<void>;
   givePackages(
     packages: readonly { package: Uint8Array; lastResort: boolean; expiresAt: UnixSeconds }[],
   ): Promise<void>;

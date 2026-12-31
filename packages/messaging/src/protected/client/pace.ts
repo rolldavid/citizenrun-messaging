@@ -154,6 +154,8 @@ export const CLIENT_PACE = {
   answerBytes: 4 * 1024 * 1024,
   /** An invitation into a chat of two people. An honest one is far smaller. */
   invitationBytes: 1024 * 1024,
+  /** Keys and fronts of the sealed copy, or a page of its pieces. */
+  copyAnswerBytes: 8 * 1024 * 1024,
   /** Into a group, and an answer with envelopes, one of which may be a change of a large group. */
   largeAnswerBytes: 36 * 1024 * 1024,
   /** The same for a part of a large group, which may weigh much. */

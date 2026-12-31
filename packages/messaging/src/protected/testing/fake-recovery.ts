@@ -13,6 +13,7 @@ import {
   type StateWrite,
   type Uuid,
 } from '../types.ts';
+import type { SealedView } from './kit.ts';
 import {
   cameAt,
   devicesOf,
@@ -1255,5 +1256,43 @@ export function fakeRecovery(host: RecoveryHost) {
       kept.isRestoring = false;
       return [written()];
     },
+  };
+}
+
+/** What the checks of a server read of a sealed key or a piece, without opening it. */
+export function sealedView(
+  account: Uuid,
+  entries: readonly Uint8Array[],
+  bytes: Uint8Array,
+): SealedView {
+  const all = entries.map((entry) => fromBytes<Entry>(entry, 'entry'));
+  const list = all.slice(all.findLastIndex(({ action }) => action === 'first'));
+  const newest = list.at(-1);
+  const sealed =
+    readable(() => fromBytes<SealedKey>(bytes, 'copy_key')) ?? fromBytes<Piece>(bytes, 'piece');
+  const { by } = sealed;
+  if (newest === undefined || sealed.account !== account || sealed.identity !== newest.identity) {
+    return refuse('malformed');
+  }
+  if (sealed.list.number !== newest.number || sealed.list.hash !== entryHash(newest)) {
+    return refuse('list_older');
+  }
+  const isDevice = devicesOf(list).some(
+    ({ device, deviceClass }) => device === by && deviceClass !== 'recovery',
+  );
+  if (!isDevice) return refuse('not_a_member');
+  if (sealed.is === 'piece') {
+    const { is, copy, key: version, number, revision } = sealed;
+    return { is, copy, version, by, number, revision };
+  }
+  const { to, keyHash, key } = sealed;
+  return {
+    is: 'key',
+    copy: key.copy,
+    version: key.seeds.at(-1)?.version ?? 0,
+    by,
+    to,
+    keyHash,
+    front: key.front,
   };
 }

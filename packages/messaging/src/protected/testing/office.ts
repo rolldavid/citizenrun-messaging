@@ -26,6 +26,8 @@ import type {
 } from '../types.ts';
 import { PROTECTED_LIMITS } from '../types.ts';
 import { Gate } from './gate.ts';
+import { OfficeCopies } from './office-copy.ts';
+import type { CopyReader } from './office-copy.ts';
 import { answerOf, kit } from './kit.ts';
 import type { Prove } from './kit.ts';
 
@@ -91,6 +93,8 @@ export type SessionOfTests = {
   account: Uuid;
   session: Uuid;
   device: () => Uuid;
+  /** The passkey that this session has just proved, by its credential. */
+  passkey?: () => string | null;
   onFrame: (frame: ProtectedFrame) => void;
 };
 type Session = SessionOfTests;
@@ -174,6 +178,16 @@ export class Office implements OfficeOfTests {
   onItsWay: OnItsWay = () => Promise.resolve();
   /** Whether frames reach anybody. They are hints and may all be lost. */
   hasFrames = true;
+  /** The sealed copies, and whether the server takes any. */
+  readonly copies = new OfficeCopies(
+    () => this.now,
+    (account) => {
+      const { identity, entries } = this.#lists(account, 0, null);
+      const views = this.#viewsOf(account).filter(({ view }) => view.identity === identity);
+      return { entries: [...entries], views: views.map(({ view }) => view) };
+    },
+  );
+  hasCopies = true;
   readonly #gate = new Gate();
   readonly #sessions = new Set<Session>();
   #version = 0;
@@ -422,6 +436,28 @@ export class Office implements OfficeOfTests {
       ? found
       : refuse(404, 'not_found');
   }
+  #readersOf(me: Session): CopyReader[] {
+    if (!this.hasCopies) refuse(503, 'protected_paused');
+    const credential = me.passkey?.() ?? null;
+    const isActive = this.devicesOf(me.account).includes(me.device()) && this.tied.has(me.device());
+    if (credential === null && !isActive) refuse(403, 'device_not_active');
+    return [
+      ...(credential === null ? [] : [{ credential }]),
+      ...(isActive ? [{ device: me.device() }] : []),
+    ];
+  }
+  /** The one of them that opens that copy. */
+  #readOf<T>(me: Session, work: (reader: CopyReader) => T): T {
+    const readers = this.#readersOf(me);
+    for (const reader of readers.slice(0, -1)) {
+      try {
+        return work(reader);
+      } catch (error) {
+        if (!(error instanceof ServerRefusal)) throw error;
+      }
+    }
+    return work(readers.at(-1) ?? refuse(404, 'not_found'));
+  }
   #mustBeActive(me: Session): void {
     const isActive = this.devicesOf(me.account).includes(me.device()) && this.tied.has(me.device());
     if (!isActive) refuse(403, 'device_not_active');
@@ -532,8 +568,9 @@ export class Office implements OfficeOfTests {
       const person = this.people.get(me.account) ?? { entries: [], version: 0 };
       if (person.entries.length !== body.expected) refuse(409, 'list_changed');
       this.#mustBeOfNow(me.account, body.entry);
-      this.#version += 1;
       const entries = [...person.entries, body.entry];
+      this.copies.take(me.account, entries, body, false);
+      this.#version += 1;
       this.people.set(me.account, { ...person, entries, version: this.#version });
       this.tied.add(me.device());
       this.#tell(me.account, { type: 'chat_devices' });
@@ -542,9 +579,10 @@ export class Office implements OfficeOfTests {
     'POST /chat-devices/reset': (me, { body }) => {
       const person = this.people.get(me.account) ?? refuse(404, 'not_found');
       this.#mustBeOfNow(me.account, body.entry);
+      const entries = [...person.entries, body.entry];
+      this.copies.take(me.account, entries, body, true);
       for (const device of this.devicesOf(me.account)) this.tied.delete(device);
       this.#version += 1;
-      const entries = [...person.entries, body.entry];
       this.people.set(me.account, { ...person, entries, version: this.#version });
       for (const { people } of this.chats.values()) {
         if (people.has(me.account)) people.set(me.account, this.#version);
@@ -576,9 +614,10 @@ export class Office implements OfficeOfTests {
       );
       if (own === undefined) return refuse(404, 'not_found');
       this.#check(own, me, body.ownChange);
+      const entries = [...person.entries, body.entry];
+      this.copies.take(me.account, entries, body, false);
       const place = this.#change(own, me, body.ownChange);
       this.#version += 1;
-      const entries = [...person.entries, body.entry];
       this.people.set(me.account, { entries, version: this.#version });
       this.tied.add(pairing.device);
       const expiresAt = this.now + PROTECTED_LIMITS.linkSeconds;
@@ -822,6 +861,31 @@ export class Office implements OfficeOfTests {
       const hash = kit().hashOf(bytesOf(body.token));
       if (found?.removeHash !== hash) return refuse(404, 'not_found');
       found.bytes = null;
+      return null;
+    },
+    'GET /chat-copy': (me) => this.copies.routes.read(me.account, this.#readersOf(me)),
+    'GET /chat-copy/keys': (me, { query }) =>
+      this.#readOf(me, (reader) =>
+        this.copies.routes.keys(me.account, reader, query['copy'] ?? '', Number(query['before'])),
+      ),
+    'GET /chat-copy/fronts': (me, { query }) =>
+      this.#readOf(me, (reader) =>
+        this.copies.routes.fronts(me.account, reader, query['copy'] ?? '', Number(query['before'])),
+      ),
+    'GET /chat-copy/pieces': (me, { query: { copy = '', before, limit } }) =>
+      this.#readOf(me, (reader) =>
+        this.copies.routes.pieces(me.account, reader, copy, Number(before), Number(limit ?? 100)),
+      ),
+    'POST /chat-copy': (me, { body }) => {
+      this.#mustBeActive(me);
+      if (!this.hasCopies) refuse(503, 'protected_paused');
+      this.copies.turn(me.account, me.device(), body);
+      return null;
+    },
+    'POST /chat-copy/pieces': (me, { body }) => {
+      this.#mustBeActive(me);
+      if (!this.hasCopies) refuse(503, 'protected_paused');
+      this.copies.routes.write(me.account, me.device(), body.pieces);
       return null;
     },
     'POST /protected-reports': (me, { body }) => {
