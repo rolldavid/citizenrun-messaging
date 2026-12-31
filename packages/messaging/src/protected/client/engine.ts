@@ -1321,6 +1321,9 @@ export class Engine {
   async #join(chat: Uuid, place: number, period: number): Promise<void> {
     const was = this.#kept.chats.get(chat);
     if (was === undefined) return;
+    // An invitation opens once. One that comes while this device is not on its own person's list, as far as it
+    // knows, would be refused below and be used up by it. That list may be another one later.
+    if (!(await this.#devices.ready())) throw new ServerFault();
     let invitation: Awaited<ReturnType<Post['invitation']>>;
     try {
       invitation = await this.#post.invitation(chat, place, was.kind);
