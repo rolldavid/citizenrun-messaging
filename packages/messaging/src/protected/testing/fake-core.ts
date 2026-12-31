@@ -2280,6 +2280,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             cancel: () => undefined,
           };
         }),
+      onDisk: null,
     },
 
     recovery: recovery.calls,

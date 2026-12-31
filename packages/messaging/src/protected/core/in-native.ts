@@ -11,6 +11,8 @@ export type NativeCore = {
   close: (handle: number) => Promise<Given>;
   erase: (handle: number) => Promise<Given>;
   storeDirectory: () => Promise<Given>;
+  /** With the folders `sealed` and `opened`. A module of before has none. */
+  filesDirectory?: () => Promise<Given>;
   /** `answer` holds what `PhoneCore` gives for these two, as JSON. A module of before has neither. */
   askPasskey?: (options: string) => Promise<Given>;
   makePasskey?: (options: string) => Promise<Given>;
@@ -26,6 +28,7 @@ function doorOf(native: NativeCore): CoreDoor {
   // From the moment somebody asked for it. The system may erase the keys long after the module gave up
   // waiting, and what was sealed in between could never be opened.
   let isErasing = false;
+  const directory = native.filesDirectory;
   const mustHaveKeys = () => {
     if (isErasing) throw new Error('keys_unavailable');
   };
@@ -50,6 +53,7 @@ function doorOf(native: NativeCore): CoreDoor {
       isErasing = true;
       answerOf(await native.erase(handle));
     },
+    ...(directory && { filesDirectory: async () => answerOf(await directory()) }),
   };
 }
 

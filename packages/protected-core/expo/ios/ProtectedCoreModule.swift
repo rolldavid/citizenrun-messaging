@@ -11,6 +11,8 @@ public final class ProtectedCoreModule: Module {
   private var devices: [Int: (account: String, device: Device)] = [:]
   private var count = 0
   private var secrets = PasskeySecrets()
+  private var files = Files(
+    in: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0])
 
   private func answer(_ work: () throws -> [String: Any]) -> [String: Any] {
     do {
@@ -116,6 +118,7 @@ public final class ProtectedCoreModule: Module {
         self.queue.sync {
           self.devices[handle] = nil
           self.secrets.forget()
+          try? self.files.empty()
         }
         return ["answer": ""]
       }
@@ -124,5 +127,14 @@ public final class ProtectedCoreModule: Module {
     AsyncFunction("storeDirectory") { () -> [String: Any] in
       self.answer { ["answer": try Store.directory().path] }
     }.runOnQueue(queue)
+
+    AsyncFunction("filesDirectory") { () -> [String: Any] in
+      self.answer { ["answer": try self.files.directory().path] }
+    }.runOnQueue(queue)
+
+    // What an application left that was ended goes before anybody asks for a file.
+    OnCreate {
+      self.queue.async { _ = try? self.files.directory() }
+    }
   }
 }

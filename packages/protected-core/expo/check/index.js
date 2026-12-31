@@ -86,6 +86,48 @@ async function openAt(core, open, what) {
   throw new Error(`${what}: keys_unavailable`);
 }
 
+/** A file goes from disk to disk and back. Expo's own module writes the first and reads the last. */
+async function tryFiles(core, handle) {
+  const { FileSystemFile } = requireNativeModule('FileSystem');
+  const fileOf = (path) => new FileSystemFile(encodeURI(`file://${path}`));
+  const call = async (name, input) => {
+    const { answer } = await answerOf(core.call(handle, name, JSON.stringify(input)), name);
+    return JSON.parse(answer).value;
+  };
+  const whole = async (name, input) => {
+    const { job } = await call(name, input);
+    for (;;) {
+      const { done } = await call('disk.step', { job });
+      if (done !== null) return done;
+    }
+  };
+  step('files from disk to disk');
+  const { answer: folder } = await answerOf(core.filesDirectory(), 'filesDirectory');
+  const from = `${folder}/opened/words`;
+  const words = 'some words. '.repeat(700_000);
+  fileOf(from).create();
+  fileOf(from).writeSync(words);
+  const start = Date.now();
+  const sealed = await whole('disk.seal', { from, folder: `${folder}/sealed` });
+  const between = Date.now();
+  const input = { handle: sealed.handle, from: sealed.file, folder: `${folder}/opened` };
+  const opened = await whole('disk.open', { ...input, extension: 'txt' });
+  const end = Date.now();
+  expect('a file comes back as it was', fileOf(opened.file).textSync() === words);
+  expect('sealed bytes are more', fileOf(sealed.file).size > words.length);
+  expect('an ending', opened.file.endsWith('.txt'));
+  const missing = await core.call(
+    handle,
+    'disk.seal',
+    JSON.stringify({ from: `${from} no`, folder }),
+  );
+  expect(`a file that is not there: ${missing.error}`, missing.error === 'file_missing');
+  return {
+    isLeft: () => fileOf(opened.file).exists || fileOf(sealed.file).exists,
+    took: `${words.length} bytes sealed in ${between - start} and opened in ${end - between} ms`,
+  };
+}
+
 /** The module as chats.js wants it. */
 function doorsOf(core) {
   const given = async (promise) => {
@@ -143,7 +185,9 @@ async function run() {
   // Also when keys that came too late were asked for before: they open nothing beside it.
   expect('one core for each opening', again.handle === first.handle + 1);
   expect('no kept key', (await open(records, false)).error === 'keys_unavailable');
+  const files = await tryFiles(core, again.handle);
   await answerOf(core.erase(again.handle), 'erase');
+  expect('no file after erasing', !files.isLeft());
   expect('no key after erasing', (await open(records)).error === 'state_damaged');
 
   // One key for each opening that is not kept.
@@ -158,7 +202,7 @@ async function run() {
   const { times, bytes, error } = await within(90, openMany(doorsOf(core), MANY));
   expect(`${MANY} chats: ${error}`, error === undefined);
   const many = `${MANY} chats of ${bytes} bytes: ${JSON.stringify(times)} ms`;
-  return `ok, begin took ${took} ms, without a passkey: ${passkey}, ${many}`;
+  return `ok, begin took ${took} ms, without a passkey: ${passkey}, ${files.took}, ${many}`;
 }
 
 async function report() {

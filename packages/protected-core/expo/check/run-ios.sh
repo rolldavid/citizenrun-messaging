@@ -10,6 +10,8 @@ swiftc -parse-as-library -o "$folder/passkey" ../ios/CodeError.swift ../ios/Pass
 "$folder/passkey"
 swiftc -parse-as-library -o "$folder/waiting" ../ios/CodeError.swift ../ios/Limited.swift test/waiting.swift
 "$folder/waiting"
+swiftc -parse-as-library -o "$folder/files" ../ios/Files.swift test/folder.swift
+"$folder/files"
 
 npx expo prebuild --platform ios --no-install --clean
 (cd ios && pod install)

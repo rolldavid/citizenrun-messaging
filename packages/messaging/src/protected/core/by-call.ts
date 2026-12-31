@@ -1,5 +1,6 @@
 import { fromBase64Url, toBase64Url } from '../client/bytes.ts';
 import { PROTECTED_ERRORS, ProtectedError } from '../types.ts';
+import { onDisk } from './on-disk.ts';
 import type {
   ArchiveLine,
   Envelope,
@@ -23,6 +24,8 @@ export type CoreDoor = {
   call: (name: string, input: string) => Promise<string>;
   close: () => Promise<void>;
   erase: () => Promise<void>;
+  /** On a phone alone: where the files lie that a call makes. */
+  filesDirectory?: () => Promise<string>;
 };
 
 const CODES = new Set<string>(PROTECTED_ERRORS);
@@ -94,6 +97,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
       cancel: () => void ask('files.cancel', { stream }).catch(() => undefined),
     });
 
+    const directory = door.filesDirectory;
     const core: ProtectedCore = {
       isFake: false,
       get device() {
@@ -178,6 +182,14 @@ export function openBy(connect: () => CoreDoor): OpenCore {
             },
           };
         },
+        onDisk:
+          directory === undefined
+            ? null
+            : onDisk(value, () =>
+                directory().catch((error: unknown) => {
+                  throw failure(error);
+                }),
+              ),
       },
       recovery: {
         state: (now) => value('recovery.state', { now }),

@@ -320,6 +320,12 @@ export const PROTECTED_ERRORS = [
   'log_proof_invalid',
   'log_split',
   'file_damaged',
+  /** The file to read is not there, or it changed while it was read. */
+  'file_missing',
+  /** The phone has no room for the file. */
+  'storage_full',
+  /** The one who asked for the file has stopped it. */
+  'file_cancelled',
   /** It is not what a device of this list wrote, or was changed, or this passkey does not open it. */
   'archive_damaged',
   /** The server gave an older state of the copy than this device or its key knows, or there is a newer one. */
@@ -1099,6 +1105,34 @@ export interface FileOpener {
   cancel(): void;
 }
 
+export type FileWatch = {
+  /** Bytes read so far, and all there are. */
+  progress?: (done: number, whole: number) => void;
+  /** Ends it with `file_cancelled`, and nothing of the new file is left. */
+  signal?: AbortSignal;
+};
+/**
+ * From file to file on a phone: none of the bytes pass through JavaScript, and other calls are answered in
+ * between. Files are named as `file://` addresses; one of another application (`content://`) is copied first.
+ *
+ * The new file lies in a folder of the module, under a random name and out of every backup. It has that name
+ * only once it is whole and its end is proven. Whoever asked for it deletes it after use. The folder is
+ * emptied when the application starts and by `erase`.
+ */
+export interface FilesOnDisk {
+  /** Can be read while the phone is locked, for an upload that goes on. */
+  seal(
+    from: string,
+    watch?: FileWatch,
+  ): Promise<{ handle: Uint8Array; file: string; plainBytes: number; sealedBytes: number }>;
+  /** `extension`: for the application that shows it, up to eight letters and digits. */
+  open(
+    handle: Uint8Array,
+    from: string,
+    watch?: FileWatch & { extension?: string },
+  ): Promise<{ file: string; plainBytes: number }>;
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Recovery: the sealed copy of a person's chats, and the passkeys that bring a device back
 
@@ -1480,6 +1514,8 @@ export interface ProtectedCore {
   readonly files: {
     seal(plainBytes: number): Promise<FileSealer>;
     open(handle: Uint8Array): Promise<FileOpener>;
+    /** Null in a browser, and with a module of before. */
+    readonly onDisk: FilesOnDisk | null;
   };
 
   readonly recovery: {

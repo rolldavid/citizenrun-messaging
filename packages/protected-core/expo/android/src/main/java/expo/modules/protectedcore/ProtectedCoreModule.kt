@@ -26,6 +26,7 @@ class ProtectedCoreModule : Module() {
 
   /** Of the line, like the devices. */
   private val secrets = PasskeySecrets()
+  private val files by lazy { Files(context.cacheDir) }
 
   private val context get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
   private val keys by lazy { Keys(File(context.noBackupFilesDir, "protected-keys")) }
@@ -123,6 +124,7 @@ class ProtectedCoreModule : Module() {
         reach.run { keys.delete(account) }
         devices.remove(handle)?.device?.close()
         secrets.forget()
+        runCatching { files.empty() }
         mapOf("answer" to "")
       }
     }
@@ -133,6 +135,15 @@ class ProtectedCoreModule : Module() {
         if (!folder.isDirectory && !folder.mkdirs()) throw CodeException("internal")
         mapOf("answer" to folder.path)
       }
+    }
+
+    AsyncFunction("filesDirectory") Coroutine { ->
+      answer { mapOf("answer" to files.directory().path) }
+    }
+
+    // What an application left that was ended goes before anybody asks for a file.
+    OnCreate {
+      thread.execute { runCatching { files.directory() } }
     }
 
     OnDestroy {
