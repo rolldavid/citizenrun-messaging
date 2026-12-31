@@ -146,6 +146,24 @@ const PERIODS_AHEAD = 1_000;
  */
 export const SHARE_OF_ONE = { renewals: 4, changes: 10 } as const;
 
+/**
+ * Whether more devices come into a group than have a place there: the rule by which the core picks those
+ * that fit. `people`: those with a device that stays. Somebody's first device takes any place that is
+ * left, and each further one leaves one free for everybody who can still come.
+ */
+export function takesTooMany(input: {
+  stays: number;
+  people: ReadonlySet<Uuid>;
+  comers: readonly Pick<DeviceRef, 'account'>[];
+}): boolean {
+  const { stays, people, comers } = input;
+  const { groupDevices, groupPeople } = PROTECTED_LIMITS;
+  const room = groupDevices - stays - comers.length;
+  const fresh = new Set(comers.map(({ account }) => account).filter((who) => !people.has(who)));
+  const keptFree = Math.max(0, groupPeople - people.size - fresh.size);
+  return room < (fresh.size === comers.length ? 0 : keptFree);
+}
+
 export function protectedWrites(
   host: Pick<ProtectedHost, 'checks' | 'emit' | 'isOpen' | 'store' | 'wake'>,
 ) {
@@ -537,7 +555,10 @@ export function protectedWrites(
     return row?.n ?? 0;
   }
 
-  /** Whether a group would have more devices after this change than one may have. */
+  /**
+   * Whether a change brings more devices into a group than there are places. One place stays free for
+   * everybody who can still come: a second or later device of somebody takes none of those.
+   */
   async function isOverfull(
     tx: Tx,
     {
@@ -546,12 +567,12 @@ export function protectedWrites(
       removed,
     }: { queueId: string } & Record<'added' | 'removed', readonly DeviceRef[]>,
   ): Promise<boolean> {
-    const most = PROTECTED_LIMITS.groupDevices;
+    const { groupDevices, groupPeople } = PROTECTED_LIMITS;
     if (added.length === 0) {
       return false;
     }
     const inside = await countInside(tx, queueId);
-    if (inside + added.length <= most) {
+    if (inside + added.length + groupPeople <= groupDevices) {
       return false;
     }
     const places = await readPlaces(
@@ -560,10 +581,22 @@ export function protectedWrites(
       [...added, ...removed].map(({ device }) => device),
     );
     const isInside = ({ device }: DeviceRef): boolean => places.get(device)?.isInside === true;
-    const goers = new Set(removed.map(({ device }) => device));
-    const stays = inside - removed.filter(isInside).length;
-    const comers = added.filter((each) => goers.has(each.device) || !isInside(each)).length;
-    return stays + comers > most;
+    const back = new Set(added.map(({ device }) => device));
+    // One that comes back with the change that takes it out keeps its place.
+    const goers = removed.filter((each) => isInside(each) && !back.has(each.device));
+    // index: chat_cursors_pkey, chat_devices_pkey
+    const people = await tx.execute<{ account: string }>(
+      sql`select distinct d.account_id as account
+          from chat_cursors k join chat_devices d on d.id = k.device_id
+          where k.queue_id = ${queueId}::uuid and k.status = 'active'
+            and k.device_id <> all(${idArray(goers.map(({ device }) => device))})`,
+      'objects',
+    );
+    return takesTooMany({
+      stays: inside - goers.length,
+      people: new Set(people.map(({ account }) => account)),
+      comers: added.filter((each) => !isInside(each)),
+    });
   }
 
   /**
@@ -903,6 +936,11 @@ export function protectedWrites(
     isInvitationTooLarge(invitation, PROTECTED_LIMITS.groupDevices - 1) ||
     (text !== null && isTextTooLarge(text));
 
+  /** The device that begins it is in already. */
+  const isStartOverfull = ({ invitation }: StartIn, accountId: string): boolean =>
+    invitation !== null &&
+    takesTooMany({ stays: 1, people: new Set([accountId]), comers: invitation.devices });
+
   /**
    * A new group for a chat whose old one nobody can follow any more; in a group somebody who leads it begins it.
    * The first of two for one period counts.
@@ -952,6 +990,9 @@ export function protectedWrites(
     }
     // A period puts everybody out whom it does not bring in, so nobody begins one after the other.
     const one = { queueId, account: accountId, isRenewal: false, now };
+    if (queue.kind === 'group' && isStartOverfull(start, accountId)) {
+      return no('too_large');
+    }
     if (queue.kind === 'group' && !(await countForOne(tx, one))) {
       return no('too_many_changes');
     }
@@ -1004,7 +1045,7 @@ export function protectedWrites(
   > {
     const { chat, of, device, start, now } = input;
     const { accountId } = device;
-    if (isStartTooLarge(start)) {
+    if (isStartTooLarge(start) || (of.kind === 'group' && isStartOverfull(start, accountId))) {
       return no('too_large');
     }
     const again = await readQueue(tx, chat);

@@ -28,7 +28,7 @@ import {
 } from './testing/chats.ts';
 import { deviceOf, protectedDatabase } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
-import { ChatRefusedError, SHARE_OF_ONE } from './write.ts';
+import { ChatRefusedError, SHARE_OF_ONE, takesTooMany } from './write.ts';
 
 // What the server makes of the roster beside a change: who it says is in the group, and as what.
 
@@ -973,6 +973,44 @@ it('a period may leave a device of somebody out, and it comes in when there is r
   expect(await inside()).toEqual([ref(cat).device]);
   expect(await change(db(), chat, ben, { add: [tablet] })).toMatchObject(ok);
   expect((await inside())?.length).toBe(2);
+});
+
+it('a second device leaves a place free for everybody who can still come', async () => {
+  const [ann, ben, cat] = (await people(3)) as [Phone, Phone, Phone];
+  const { room, chat } = await group(db(), [ann, ben]);
+  const { groupDevices, groupPeople } = PROTECTED_LIMITS;
+  // Two are in it, so 998 can still come: with these no place is left but theirs.
+  const others = groupDevices - (groupPeople - 2) - 2;
+  await db().execute(
+    sql`insert into chat_cursors (queue_id, device_id)
+        select ${chat}::uuid, gen_random_uuid() from generate_series(1, ${others})`,
+  );
+  const second = await secondPhone(db(), ann);
+  expect(await change(db(), chat, ann, { add: [second] })).toEqual(no('too_large'));
+  // Somebody new takes their own place, and no more than that one.
+  await joinRoom(db(), room, cat.account);
+  expect(await change(db(), chat, ann, { add: [cat] })).toMatchObject({ ok: true });
+  expect(await change(db(), chat, ann, { add: [second] })).toEqual(no('too_large'));
+  // One place more, and the second device is in.
+  await db().execute(
+    sql`delete from chat_cursors where queue_id = ${chat}::uuid and device_id = (
+          select device_id from chat_cursors c where c.queue_id = ${chat}::uuid
+            and not exists (select 1 from chat_devices d where d.id = c.device_id) limit 1)`,
+  );
+  expect(await change(db(), chat, ann, { add: [second] })).toMatchObject({ ok: true });
+});
+
+it('a start leaves the same places free, whatever number of devices each person has', () => {
+  const of = (people: number, each: number) =>
+    Array.from({ length: people * each }, (_, n) => ({ account: `person ${n % people}` }));
+  const first = { stays: 1, people: new Set(['person 0']) };
+  // As the core picks them: of 600 people with five devices each 2,600 begin.
+  const comers = of(600, 5).slice(1);
+  expect(takesTooMany({ ...first, comers: comers.slice(0, 2_599) })).toBe(false);
+  expect(takesTooMany({ ...first, comers: comers.slice(0, 2_600) })).toBe(true);
+  // Everybody is there: nothing has to stay free.
+  expect(takesTooMany({ ...first, comers: of(1_000, 3).slice(1) })).toBe(false);
+  expect(takesTooMany({ ...first, comers: of(1_000, 4).slice(1, 3_001) })).toBe(true);
 });
 
 it('a group with one place left takes one of two devices that come at once', async () => {
