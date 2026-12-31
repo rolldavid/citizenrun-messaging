@@ -78,6 +78,8 @@ export const PROTECTED_LIMITS = {
   deviceNameCharacters: 60,
   /** Each may have a small picture of its own, so a text has twice as many handles at most. */
   filesPerText: 10,
+  /** How many of the texts it was sent as before one names. */
+  textsBefore: 4,
   filePieceBytes: 64 * KB,
   /** The largest file before it is encrypted. The application may allow less for a kind. */
   fileBytes: 250 * MB,
@@ -978,8 +980,19 @@ export type ProtectedFile = {
  */
 export type Stored = { stored?: readonly Uuid[] };
 
+/**
+ * Another text of the same author, by its id and its mark: "Send again" under one that may not have been read
+ * names it. Whoever has both and finds the same words in them shows one. A version that does not know this
+ * shows both.
+ */
+export type TextBefore = { message: Uuid; mark: Hash | null };
 export type ProtectedContent =
-  | ({ t: 'text'; body: string | null; files: readonly ProtectedFile[] } & Stored)
+  | ({
+      t: 'text';
+      body: string | null;
+      files: readonly ProtectedFile[];
+      again?: readonly TextBefore[];
+    } & Stored)
   /** `user`: the profile of a member. Where a press leads is built from kind, slug and id alone. */
   | {
       t: 'shared';

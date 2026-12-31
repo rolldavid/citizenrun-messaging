@@ -24,7 +24,7 @@ import { Errands, putErrand } from './errands.ts';
 import type { Errand } from './errands.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
-import { isShown, maySend, readOwnWord } from './content.ts';
+import { isShown, maySend, namesBefore, readOwnWord } from './content.ts';
 import { Kept, neverOpened } from './kept.ts';
 import type { Move } from './kept.ts';
 import { requestOf } from './link-code.ts';
@@ -41,6 +41,7 @@ import { Reader, REMOVED } from './reading.ts';
 import type { Halt } from './reading.ts';
 import { unanswered, unsureAfterEnd, unsureAfterLoss } from './unsure.ts';
 import {
+  isOnScreen,
   UNPLACED,
   isAsked,
   isInvited,
@@ -1745,7 +1746,13 @@ export class Engine {
       const sentAgainAs = this.#host.newMessageId();
       move.putText({ ...text, sentAgainAs }, text.place ?? 0);
       const before = await this.#kept.outgoing(chat);
-      const again = { chat, message: sentAgainAs, content, files, replyTo, writtenFor };
+      const again = {
+        ...{ chat, message: sentAgainAs, files, replyTo, writtenFor },
+        content:
+          content.t === 'text'
+            ? { ...content, again: namesBefore({ message, mark: markOf(text) }, content) }
+            : content,
+      };
       await this.#put(move, again, (before.at(-1)?.number ?? 0) + 1);
       return chat;
     });
@@ -2071,10 +2078,13 @@ export class Engine {
   async #countUnread(move: Move, chat: Uuid, readPlace: number): Promise<void> {
     const { account } = this.#core.device;
     const above = await move.lines(chat, { after: readPlace, before: UNPLACED });
-    const unread = above.filter(
+    const others = above.filter(
       ({ line }) => line.type === 'text' && line.from.account !== account,
-    ).length;
-    move.changeChat(chat, { readPlace, unread });
+    );
+    const unread = others.filter(({ line }) => line.type === 'text' && isOnScreen(line)).length;
+    // Behind the last one that is shown there may be one that is not, and was read all the same.
+    const last = unread === 0 ? (others.at(-1)?.order ?? 0) : 0;
+    move.changeChat(chat, { readPlace: Math.max(readPlace, last), unread });
   }
   /** The newest text of the other one that was seen, above the place seen before. */
   async #newestSeen(move: Move, chat: Uuid, before: number): Promise<Uuid | null> {

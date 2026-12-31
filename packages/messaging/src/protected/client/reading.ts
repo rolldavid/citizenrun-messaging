@@ -9,7 +9,7 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
-import { isShown, readContent } from './content.ts';
+import { isSameText, isShown, readContent } from './content.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
 import { putErrand } from './errands.ts';
@@ -21,6 +21,7 @@ import {
   TAKEN_BACK,
   hasMark,
   isAsked,
+  isOnScreen,
   keyOfMissing,
   keyOfNote,
   markOf,
@@ -44,6 +45,9 @@ const DELETED = 'deleted';
 /** Whether this is the text that is named so. */
 const isNamed = (text: TextRow, message: Uuid, mark: Hash | null): boolean =>
   text.message === message && hasMark(text, mark, 'dm');
+const AGAIN = 'again';
+/** Under which id somebody has sent a text a second time that is not here. */
+const keyOfAgain = (by: Uuid, message: Uuid): string => `${AGAIN}/${by}/${message}`;
 export const REMOVED = 'removed';
 const keyOfRemoved = (message: Uuid): string => `${REMOVED}/${message}`;
 const keyOfDeleted = (account: Uuid, message: Uuid): string => `deleted/${account}/${message}`;
@@ -451,6 +455,16 @@ export class Reader {
             ...(isOwn ? { sealedFor: await move.otherIn(chat, this.#now()) } : {}),
           };
     const before = move.chat(chat);
+    if (await this.#isRepeat(move, row)) {
+      move.putText({ ...row, isRepeat: true }, place);
+      const { unread = 0, readPlace = 0 } = before ?? {};
+      move.changeChat(chat, { newestOther: { message, place } });
+      if (unread === 0 && readPlace > 0) {
+        move.changeChat(chat, { readPlace: place });
+        this.hasRead(move, chat, message);
+      }
+      return;
+    }
     this.placed(move, row, place);
     const now = move.chat(chat);
     if (isOwn || now === null) return;
@@ -473,6 +487,34 @@ export class Reader {
       newestOther: { message, place },
       ...(isRead ? { readPlace: place, unread: 0 } : { unread: now.unread + 1 }),
     });
+  }
+
+  /**
+   * Its author has sent it before, under another id: the first of the two that came is shown, where it stands.
+   * Both ids have to be the author's own, in this chat, and both texts have to say the same: else both are
+   * shown. An own one from another device is shown as it is there: at its new place.
+   */
+  async #isRepeat(move: Move, row: TextRow): Promise<boolean> {
+    const { chat, message, from, content } = row;
+    const isOwn = from.account === this.#core.device.account;
+    const isShown = (one: TextRow | null): one is TextRow =>
+      one !== null && one.place !== null && isOnScreen(one) && isSameText(one.content, content);
+    let isRepeat = false;
+    for (const { message: first, mark } of content?.t === 'text' ? (content.again ?? []) : []) {
+      const { row: known } = await move.textOf(chat, from.account, first);
+      if (known === null) {
+        move.put('notes', keyOfAgain(from.account, first), AGAIN, row.time, message);
+      } else if (isShown(known) && isNamed(known, first, mark)) {
+        if (isOwn) move.putText({ ...known, sentAgainAs: message }, known.place ?? 0);
+        else isRepeat = true;
+      }
+    }
+    if (isOwn) return false;
+    // Or the second one has come first.
+    const second = (await move.get('notes', keyOfAgain(from.account, message))) as Uuid | null;
+    if (second === null) return isRepeat;
+    const { row: later } = await move.textOf(chat, from.account, second);
+    return isRepeat || isShown(later);
   }
 
   /**

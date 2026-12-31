@@ -154,3 +154,105 @@ describe('a text that may not have been read', () => {
     expect((await ownOf(ben, chat)).doubtful).toEqual([]);
   });
 });
+
+describe('a text that is sent again although the other one has read it', () => {
+  /** Ann reads "May not have been read" under a text Ben has, in a chat that was lost since. */
+  const doubted = async () => {
+    const { ann, ben, chat } = await two();
+    const first = await ann.write(chat, 'three');
+    await rounds(ben);
+    await chatsOf(ben.engine).markRead({ chat: ben.shown(chat), upTo: await lastOf(ben, chat) });
+    await world.pass(21 * 3_600);
+    world.office.chats.delete(chat);
+    await rounds(ann, ben, ann, ben);
+    await ann.write(chat, 'four');
+    await world.pass(600);
+    await rounds(ann, ben, ann);
+    return { ann, ben, chat, first };
+  };
+  const lastOf = async (who: Device, chat: Uuid) => {
+    const asked = { chat: who.shown(chat), before: null, limit: 50 };
+    const line = (await chatsOf(who.engine).thread(asked))?.lines.at(-1);
+    if (line === undefined) throw new Error('nothing there');
+    return line.stands;
+  };
+  /** What the screen shows: words that were taken back as "(removed)", and no other lines. */
+  const shows = async (who: Device, chat: Uuid): Promise<string[]> => {
+    const asked = { chat: who.shown(chat), before: null, limit: 50 };
+    return ((await chatsOf(who.engine).thread(asked))?.lines ?? []).flatMap((line) => {
+      if (line.type !== 'text') return [];
+      return [line.content?.t === 'text' ? (line.content.body ?? '') : '(removed)'];
+    });
+  };
+
+  it('stands there once, where the first one stands, and is taken back as one', async () => {
+    const { ann, ben, chat, first } = await doubted();
+    expect((await ownOf(ann, chat)).doubtful).toEqual(['three']);
+    await chatsOf(ben.engine).markRead({
+      chat: ben.shown(chat),
+      upTo: await lastOf(ben, chat),
+    });
+    await chatsOf(ann.engine).sendAgain({ message: first });
+    await world.pass(600);
+    await rounds(ann, ben, ann);
+    expect(await shows(ben, chat)).toEqual(['one', 'two', 'three', 'four']);
+    expect(await shows(ann, chat)).toEqual(['one', 'two', 'four', 'three']);
+    // Nothing new came, and she sees that he has read it.
+    expect(ben.chat(chat).unread).toBe(0);
+    const again = await messageOf(ann, chat, 'three');
+    expect(ann.chat(chat).otherRead).toBe(again);
+    await ann.engine.remove(chat, again);
+    await world.pass(600);
+    await rounds(ann, ben);
+    expect(await shows(ben, chat)).toEqual(['one', 'two', '(removed)', 'four']);
+    await ben.restart();
+    expect(await shows(ben, chat)).toEqual(['one', 'two', '(removed)', 'four']);
+  });
+
+  it('stands there once when it was sent a third time', async () => {
+    const { ann, ben, chat, first } = await doubted();
+    await chatsOf(ann.engine).sendAgain({ message: first });
+    // Its answer comes to nobody, and that chat is lost as well.
+    await world.pass(60);
+    await world.pass(21 * 3_600);
+    world.office.chats.delete(ann.engine.kept.chatOf(chat));
+    await rounds(ann, ben, ann, ben);
+    await ann.write(chat, 'five');
+    await world.pass(600);
+    await rounds(ann, ben, ann);
+    expect((await ownOf(ann, chat)).doubtful).toContain('three');
+    await chatsOf(ann.engine).sendAgain({ message: await messageOf(ann, chat, 'three') });
+    await world.pass(600);
+    await rounds(ann, ben, ann);
+    expect((await shows(ben, chat)).filter((body) => body === 'three')).toHaveLength(1);
+  });
+
+  it('is shown when what it names is not here, says something else, or is of somebody else', async () => {
+    const { ann, ben, chat } = await two();
+    const names = async (body: string, message: Uuid, mark: string | null = null) => {
+      const content = { t: 'text', body, files: [], again: [{ message, mark }] } as const;
+      await ann.engine.send({ chat, message: world.newMessage(), content });
+      await world.settled();
+    };
+    const first = await ann.write(chat, 'three');
+    const his = await ben.write(chat, 'mine');
+    await rounds(ann, ben);
+    await names('another', first);
+    await names('three', first, 'no such mark');
+    await names('mine', his);
+    await names('five', world.newMessage());
+    await rounds(ann, ben);
+    const all = ['one', 'two', 'three', 'mine', 'another', 'three', 'mine', 'five'];
+    expect(await shows(ben, chat)).toEqual(all);
+    // The true one: the same words, by its own name.
+    await names('three', first);
+    await rounds(ann, ben);
+    expect(await shows(ben, chat)).toEqual(all);
+    // The first one may come behind the second.
+    const later = world.newMessage();
+    await names('six', later);
+    await ann.engine.send({ chat, message: later, content: { t: 'text', body: 'six', files: [] } });
+    await rounds(ann, ben);
+    expect(await shows(ben, chat)).toEqual([...all, 'six']);
+  });
+});

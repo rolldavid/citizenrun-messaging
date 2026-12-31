@@ -321,6 +321,8 @@ export type TextRow = {
   isUnsure?: 'keys' | 'end' | 'place' | null;
   /** It was sent again under this id, and is not shown any more. */
   sentAgainAs?: Uuid;
+  /** Its author has sent it before, and the text from then is shown here. This one is not. */
+  isRepeat?: true;
   /** Where it stands in its chat while it waits to go once more: there again, should it not go. */
   stood?: {
     chat: Uuid;
@@ -334,6 +336,9 @@ export type TextRow = {
   /** Of an own text: when it was first taken back here. */
   removedAt?: UnixSeconds;
 };
+/** A text that was sent a second time is shown once. */
+export const isOnScreen = ({ sentAgainAs, isRepeat }: TextRow): boolean =>
+  sentAgainAs === undefined && isRepeat !== true;
 /**
  * The person took a text back and has deleted the conversation since. No word of the text is here: only what
  * it takes to say once more that it was taken back, should the server have lost that.

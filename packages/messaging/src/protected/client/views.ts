@@ -23,7 +23,7 @@ import type {
   WaitReason,
 } from './rows.ts';
 import type { Why } from './rests.ts';
-import { hasMark, isAsked, isDeclined, keyOfText, onScreen } from './rows.ts';
+import { hasMark, isAsked, isDeclined, isOnScreen, keyOfText, onScreen } from './rows.ts';
 
 // What a screen draws of the protected chats: plain data, times in seconds, no key and no handle of the
 // core. Words, names and pictures of people are the application's.
@@ -380,7 +380,7 @@ export async function threadView(
   const seen = view.isRequest || row === undefined ? null : await seenUpTo(kept, row);
   const lines: LineView[] = [];
   for (const { order, line } of rows) {
-    if (line.type === 'text' && line.sentAgainAs !== undefined) continue;
+    if (line.type === 'text' && !isOnScreen(line)) continue;
     lines.push(
       line.type === 'text'
         ? await textView(kept, order, line, outgoing, page, seen)
