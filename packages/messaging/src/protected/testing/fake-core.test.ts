@@ -580,12 +580,18 @@ describe('the core of tests', () => {
     const { ann, ben, server } = await pair();
     await ben.core.chats.acceptRequest(CHAT, NOW);
     const tablet = await device(server, ANN);
-    // The server names the list the tablet is to expect. A false one lets nobody in.
-    const ofAnother = await tablet.core.link.show(NOW, (await ben.core.lists.own(NOW))?.identity);
+    // The server gives a list of its own: that lets nobody in, and this device signs for no other one.
+    const deceived = await device(server, ANN);
+    const forger = await device(server, ANN);
+    const { entry: ofForger } = await forger.core.lists.first(NOW);
+    const ofAnother = await deceived.core.link.show(NOW, [ofForger]);
+    const isMismatch = { code: 'link_mismatch' };
     const refused = ann.core.link.read(ofAnother.text, ofAnother.offer, NOW);
-    await expect(refused).rejects.toMatchObject({ code: 'link_mismatch' });
-    const { identity = null } = (await ann.core.lists.own(NOW)) ?? {};
-    const code = await tablet.core.link.show(NOW, identity);
+    await expect(refused).rejects.toMatchObject(isMismatch);
+    const entries = server.entries.get(ANN) ?? [];
+    await expect(deceived.core.link.show(NOW, entries)).rejects.toMatchObject(isMismatch);
+    await expect(tablet.core.link.show(NOW, [])).rejects.toMatchObject({ code: 'list_invalid' });
+    const code = await tablet.core.link.show(NOW, entries);
     await expect(ben.core.link.read(code.text, code.offer, NOW)).rejects.toMatchObject({
       code: 'link_mismatch',
     });
@@ -1517,7 +1523,7 @@ describe('the core of tests', () => {
   it('goes on without a device that left no package, and takes it in once it has', async () => {
     const { ann, ben, server } = await pair();
     const second = await device(server, BEN);
-    const code = await second.core.link.show(NOW);
+    const code = await second.core.link.show(NOW, server.entries.get(BEN) ?? []);
     const { request } = await ben.core.link.read(code.text, code.offer, NOW);
     await ben.publish((await ben.core.link.approve(request, NOW)).entry);
     await ann.learn(BEN);

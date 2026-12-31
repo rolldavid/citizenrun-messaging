@@ -243,8 +243,8 @@ async function linking([ann, ben], chat) {
   const tablet = new Phone(ann.open);
   tablet.account = ann.account;
   await tablet.start();
-  const { value: list } = await ann.ask('lists.own');
-  const shown = await tablet.ask('link.show', { list: list.identity });
+  const { value: entries } = await ann.ask('lists.ownFrom', { after: 0 });
+  const shown = await tablet.ask('link.show', { entries });
   const { request, offer } = shown;
   await ann.ask('link.read', { text: shown.text, offer });
   const { entry, answer, ownChange } = await ann.ask('link.approve', { request });
@@ -263,7 +263,12 @@ async function linking([ann, ben], chat) {
   const other = new Phone(ann.open);
   other.account = ann.account;
   await other.start();
-  const wrong = await other.ask('link.show', { list: '1'.repeat(96) });
+  const forger = new Phone(ann.open);
+  forger.account = ann.account;
+  await forger.start();
+  const { entry: forged } = await forger.ask('lists.first');
+  await forger.leave();
+  const wrong = await other.ask('link.show', { entries: [forged] });
   const refused = await ann
     .ask('link.read', { text: wrong.text, offer: wrong.offer })
     .catch((error) => error.message);

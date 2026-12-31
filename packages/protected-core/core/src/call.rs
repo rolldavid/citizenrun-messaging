@@ -29,8 +29,7 @@ struct Now {
 }
 #[derive(Deserialize)]
 struct Show {
-    #[serde(default)]
-    list: Option<Hex<48>>,
+    entries: Vec<Raw>,
     now: u64,
 }
 #[derive(Deserialize)]
@@ -253,7 +252,7 @@ impl Core {
             }
             "link.show" => {
                 let of: Show = read(input)?;
-                answer(self.link_show(of.list.map(|list| list.0), of.now)?)
+                answer(self.link_show(&of.entries, of.now)?)
             }
             "link.read" => {
                 let code: ReadCode = read(input)?;

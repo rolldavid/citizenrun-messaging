@@ -1184,11 +1184,12 @@ export interface ProtectedCore {
 
   readonly link: {
     /**
-     * The new device. `list`: the identity of the account's list, as the server names it, which this device
-     * signs with the rest, so that its words count on no other list. Null when the server names none. When
-     * it names a false one, the old device says `link_mismatch`.
+     * The new device. `entries`: the account's list as the server gives it, never empty. This device signs
+     * for that list, and its words count on no other. When the server gives a false one, the old device says
+     * `link_mismatch`. A device that has shown a code for one list shows none for another (`link_mismatch`
+     * here): it begins anew, with a core opened without records, which has another name and other keys.
      */
-    show(now: UnixSeconds, list?: Hash | null): Promise<LinkCode>;
+    show(now: UnixSeconds, entries: readonly Uint8Array[]): Promise<LinkCode>;
     /** The old device, from its devices screen alone. */
     read(text: string, offer: Uint8Array, now: UnixSeconds): Promise<LinkRequestView>;
     /** After the person unlocked the phone. */

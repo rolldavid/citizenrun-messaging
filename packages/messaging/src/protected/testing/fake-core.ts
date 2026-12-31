@@ -371,6 +371,8 @@ type StoredDevice = {
   /** How many entries of a name were checked: of the account, and of one handle. */
   checked: { account: number | null; handle: { handle: string; count: number } | null };
   link: { offer: Offer; secret: string } | null;
+  /** The list this device signed for with its code. It signs for no other. */
+  expects?: string;
   /** The newest word of another own device on the archive, until its key is on the list known here. */
   archive: { device: Uuid; key: string; time: number } | null;
   /** The entry this device signed last, and the hashes of those it gave up. */
@@ -1433,7 +1435,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
 
   /** Requests this device has read and may approve. */
   const requests = new Map<Uuid, { offer: Offer; secret: string }>();
-  const newOffer = (now: number, list: string | null): Offer => ({
+  const newOffer = (now: number, list: string): Offer => ({
     is: 'offer',
     request: id(),
     account,
@@ -1868,8 +1870,13 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     },
 
     link: {
-      show: (now, list = null) =>
+      show: (now, given) =>
         call(() => {
+          const entries = given.map((bytes) => fromBytes<Entry>(bytes, 'entry'));
+          devicesOf(entries);
+          const list = entries[0]?.identity ?? refuse('list_invalid');
+          if (own.state === 'linking' && own.expects !== list) return refuse('link_mismatch');
+          own.expects = list;
           const offer = newOffer(now, list);
           const secret = fakeHash(id());
           own.link = { offer, secret };

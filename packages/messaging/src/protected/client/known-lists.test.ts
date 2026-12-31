@@ -119,7 +119,7 @@ describe('what a device knows of a list', () => {
     await ben.lists.accepted((await ben.recovery.create(passkey(1), now)).entry);
     expect((await learn(ben, BEN, [one, other])).state).toBe('fraud');
     expect((await ben.begin(now)).state).toBe('active');
-    const code = await (await device(BEN)).link.show(now);
+    const code = await (await device(BEN)).link.show(now, [one]);
     for (const refusal of [
       ben.recovery.create(passkey(2), now),
       ben.link.read(code.text, code.offer, now),
@@ -164,7 +164,7 @@ async function begun() {
 async function two() {
   const { core: old, entry } = await begun();
   const fresh = await device(ADA);
-  const code = await fresh.link.show(now);
+  const code = await fresh.link.show(now, [entry]);
   await old.link.read(code.text, code.offer, now);
   const { entry: added, answer, ownChange } = await old.link.approve(code.request, now);
   await old.lists.accepted(added);
@@ -207,12 +207,15 @@ describe('two devices of one person', () => {
     await expect(fresh.link.finish(given, now)).rejects.toMatchObject(refused('link_expired'));
   });
 
-  it('stay with the list they came onto, wherever else their word is used', async () => {
+  it('stay with the list they came onto, whatever else is shown', async () => {
     const { old, fresh, code, given, entries } = await two();
-    // Another list of the same account that took the same offer, as a server can make one by itself.
+    // Another list of the same account, as a server can make one by itself. The word of the new device
+    // counts for nothing there.
     const { core: server, entry } = await begun();
-    await server.link.read(code.text, code.offer, now);
-    const added = (await server.link.approve(code.request, now)).entry;
+    const used = server.link.read(code.text, code.offer, now);
+    await expect(used).rejects.toMatchObject(refused('link_mismatch'));
+    const added = (await server.recovery.create(passkey(2), now)).entry;
+    await server.lists.accepted(added);
     await fresh.link.finish(given, now);
     const message = '00000000-0000-4000-8000-000000000013';
     const content = { t: 'own_summary', contacts: 0, chats: 0 } as const;

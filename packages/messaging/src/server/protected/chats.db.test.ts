@@ -71,7 +71,7 @@ async function waitingFor(one: Phone, chat: string, after = 0): Promise<string[]
 /** The same account with a second device. How it comes onto the list has tests of its own. */
 async function secondPhone(one: Phone): Promise<Phone> {
   const other = await phone(one.account, 'web');
-  const code = await other.core.link.show(SECONDS);
+  const code = await other.core.link.show(SECONDS, await one.core.lists.ownFrom(0));
   await one.core.link.read(code.text, code.offer, SECONDS);
   await one.core.chats.start({
     chat: randomUUID(),

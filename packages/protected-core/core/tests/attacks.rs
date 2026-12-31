@@ -1286,7 +1286,7 @@ fn a_device_does_not_forget_its_own_list_either() {
     assert_eq!(made, Err(Error::OwnListFraud));
     let mut other = Core::open(BEN.0, Class::Web, key(), Vec::new(), None).unwrap();
     other.begin(now()).unwrap();
-    let code = other.link_show(None, now()).unwrap();
+    let code = other.link_show(&all_of(&ben), now()).unwrap();
     let read = ben.core.link_read(&code.text, &code.offer.0, now());
     assert_eq!(read.map(|_| ()), Err(Error::OwnListFraud));
     assert_eq!(ben.core.state(), DeviceState::Active);

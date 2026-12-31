@@ -88,7 +88,7 @@ function person(Device, count) {
     let place = 1;
     for (let i = 1; i < count; i += 1) {
       const other = new Core(Device, account, 'ios');
-      const { text, offer, request } = other.call('link.show', { now: now() });
+      const { text, offer, request } = other.call('link.show', { entries, now: now() });
       first.value('link.read', { text, offer, now: now() });
       const said = first.call('link.approve', { request, now: now() });
       entries.push(said.entry);
