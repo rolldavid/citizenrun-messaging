@@ -71,12 +71,13 @@ export const CLIENT_PACE = {
    */
   emptyKeysSeconds: [1_800, 12 * 3_600],
   /**
-   * A new device comes onto its list first and leaves its keys right after. So old the list has to be before
-   * they are asked for, and the pauses while it is younger than `newListLastsSeconds`.
+   * The same for somebody whose first device is younger than `newDeviceSeconds`: it comes onto its list
+   * first, and leaves its keys a moment later. The last question of the day comes late, or when this person
+   * looks at the application, but not before `newKeysOnLookSeconds`.
    */
-  newListSeconds: 5,
-  emptyKeysOfNewSeconds: [60, 12 * 3_600],
-  newListLastsSeconds: 900,
+  emptyKeysOfNewSeconds: [10, 12 * 3_600],
+  newKeysOnLookSeconds: 300,
+  newDeviceSeconds: 900,
   /**
    * Whoever has no device yet is looked for again so often at most while the chat is in front. This is less
    * than the half minute after which the application says so again.

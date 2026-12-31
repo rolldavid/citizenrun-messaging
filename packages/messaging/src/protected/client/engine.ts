@@ -151,6 +151,8 @@ export class Engine {
   readonly #onNews: (news: EngineNews) => void;
   /** Work on one chat never overlaps. */
   readonly #turns = new Map<Uuid, Promise<unknown>>();
+  /** When this person last opened a chat, or came to the application. */
+  #lookedAt: UnixSeconds = 0;
   /** Who had no device, and when they were last looked for. */
   readonly #lookedFor = new Map<Uuid, UnixSeconds>();
   readonly #heads = new Map<Uuid, number>();
@@ -384,6 +386,7 @@ export class Engine {
 
   /** The person has opened this chat. What rests there is tried now, once in a while. */
   opened(of: Uuid): void {
+    this.#lookedAt = this.#host.now();
     if (this.rests.wake(this.#kept.chatOf(of))) void this.sync();
   }
   /**
@@ -415,6 +418,7 @@ export class Engine {
    * or there is a connection again.
    */
   look(): Promise<void> {
+    this.#lookedAt = this.#host.now();
     this.rests.look();
     return this.sync();
   }
@@ -3136,9 +3140,11 @@ export class Engine {
         const last = known.times.at(-1) ?? now;
         const free = first + DAY - now;
         if (known.times.length >= keyRequestsPerDay) throw new Waits('keys_later', person, free);
-        const pause = known.wasEmpty ? (emptyPauses[known.times.length - 1] ?? 0) : 0;
-        if (last + pause > now) throw new Waits('keys_missing', person, last + pause - now);
-        const asked: KeyRequests = { times: [...known.times, now], wasEmpty: false };
+        const { newKeysOnLookSeconds } = CLIENT_PACE;
+        const isLookedAt = known.isNew && this.#lookedAt - last >= newKeysOnLookSeconds;
+        const wait = isLookedAt ? 0 : last + known.pause - now;
+        if (known.times.length > 0 && wait > 0) throw new Waits('keys_missing', person, wait);
+        const asked: KeyRequests = { times: [...known.times, now], pause: 0, isNew: false };
         move.put('notes', key, KEY_REQUESTS, 0, asked);
       }
       const fresh = this.#host.newId();
@@ -3162,7 +3168,11 @@ export class Engine {
         for (const person of empty) {
           const key = `${KEY_REQUESTS}/${person}`;
           const { times } = this.#requestsOf(await move.get('notes', key));
-          move.put('notes', key, KEY_REQUESTS, 0, { times, wasEmpty: true });
+          move.put('notes', key, KEY_REQUESTS, 0, {
+            times,
+            pause: emptyPauses[times.length - 1] ?? 0,
+            isNew: emptyPauses === CLIENT_PACE.emptyKeysOfNewSeconds,
+          });
         }
       });
       return packages;
@@ -3182,9 +3192,9 @@ export class Engine {
   }
   /** Those of the last day. A time that is still to come was noted by a wrong clock. */
   #requestsOf(value: unknown): KeyRequests {
-    const { times = [], wasEmpty = false } = (value ?? {}) as Partial<KeyRequests>;
+    const { times = [], pause = 0, isNew = false } = (value ?? {}) as Partial<KeyRequests>;
     const now = this.#host.now();
-    return { times: times.filter((at) => at <= now && at > now - DAY), wasEmpty };
+    return { times: times.filter((at) => at <= now && at > now - DAY), pause, isNew };
   }
   /** The person asks for it: the server decides then, and one press is one question. */
   async #mayAskOnceMore(move: Move, people: readonly Uuid[]): Promise<void> {
@@ -3194,7 +3204,7 @@ export class Engine {
       const { keyRequestsPerDay } = CLIENT_PACE;
       if (times.length < keyRequestsPerDay) continue;
       const left = times.slice(1 - keyRequestsPerDay);
-      move.put('notes', key, KEY_REQUESTS, 0, { times: left, wasEmpty: false });
+      move.put('notes', key, KEY_REQUESTS, 0, { times: left, pause: 0, isNew: false });
     }
   }
   /** The core could not use what it was given. The next try asks for other packages. */
@@ -3240,15 +3250,12 @@ export class Engine {
     }
   }
 
-  /** Whoever has just got a device has left no keys for a moment: that is waited for before they are asked for. */
   async #emptyPausesOf(person: Uuid): Promise<readonly number[]> {
-    const { newListSeconds, newListLastsSeconds } = CLIENT_PACE;
+    const { emptyKeysSeconds, emptyKeysOfNewSeconds, newDeviceSeconds } = CLIENT_PACE;
     const { list } = await this.#core.lists.contact(person, this.#host.now());
     const oldest = Math.min(...(list?.devices ?? []).map(({ since }) => since));
     const age = this.#host.now() - oldest;
-    if (age < 0 || age >= newListLastsSeconds) return CLIENT_PACE.emptyKeysSeconds;
-    if (age < newListSeconds) throw new Waits('keys_missing', person, newListSeconds - age);
-    return CLIENT_PACE.emptyKeysOfNewSeconds;
+    return age >= 0 && age < newDeviceSeconds ? emptyKeysOfNewSeconds : emptyKeysSeconds;
   }
 
   /**
@@ -4251,7 +4258,13 @@ const NOT_ACCEPTED = 'request_not_accepted';
 const DAY = 24 * 3_600;
 const RESTS = 'rests';
 const KEY_REQUESTS = 'key_requests';
-type KeyRequests = { times: readonly UnixSeconds[]; wasEmpty: boolean };
+type KeyRequests = {
+  times: readonly UnixSeconds[];
+  /** Seconds after the last one, when there were no keys. */
+  pause: number;
+  /** The first device of that person had just come. */
+  isNew: boolean;
+};
 /** The one of a chat that no answer has come to yet. */
 const KEY_REQUEST = 'key_request';
 type KeyRequest = {

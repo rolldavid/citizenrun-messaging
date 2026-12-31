@@ -97,32 +97,52 @@ describe('a device that is on its list and has left no keys yet', () => {
     await world.settled();
     return ben;
   }
-  it('is asked for them a few seconds later, and not half an hour', async () => {
+  it('is asked for them again a few seconds later, and not after half an hour', async () => {
     const { ann, chat } = await waits(700);
     const ben = await halfThere(ann);
     expect(await reasonOf(ann, chat)).toBe('keys_missing');
-    expect(world.office.keyRequests).toEqual([]);
-    world.office.fault = () => null;
-    await ben.engine.look();
-    await world.settled();
-    expect(await until(ann, chat)).toBeLessThanOrEqual(6);
-  });
-  it('is asked for them a minute later when it is slow', async () => {
-    const { ann, chat } = await waits(700);
-    const ben = await halfThere(ann);
-    await world.pass(20);
     expect(world.office.keyRequests).toHaveLength(1);
     world.office.fault = () => null;
     await ben.engine.look();
     await world.settled();
-    expect(await until(ann, chat)).toBeLessThanOrEqual(61);
+    expect(await until(ann, chat)).toBeLessThanOrEqual(16);
+  });
+  it.each(['opens the chat', 'comes back to the application'])(
+    'is asked for them at once when it was slow and this person %s',
+    async (how) => {
+      const { ann, chat } = await waits(700);
+      const ben = await halfThere(ann);
+      await world.pass(60);
+      expect(world.office.keyRequests).toHaveLength(2);
+      world.office.fault = () => null;
+      await ben.engine.look();
+      await world.pass(300);
+      expect(await isIn(ann, chat)).toBe(false);
+      const chats = chatsOf(ann.engine);
+      if (how === 'opens the chat') {
+        await chats.thread({ chat: ann.shown(chat), before: null, limit: 9 });
+      } else await chats.sync(null);
+      expect(await until(ann, chat)).toBeLessThanOrEqual(5);
+    },
+  );
+  it('is asked for them later that day when nobody looks', async () => {
+    const { ann, chat } = await waits(700);
+    const ben = await halfThere(ann);
+    await world.pass(6 * HOUR);
+    world.office.fault = () => null;
+    await ben.engine.look();
+    await world.pass(7 * HOUR);
+    expect(await isIn(ann, chat)).toBe(true);
   });
   it('is asked no more than three times that day', async () => {
     const { ann, chat } = await waits(700);
     await halfThere(ann);
-    for (let at = 0; at < 20; at += 1) {
+    for (let at = 0; at < 23; at += 1) {
       await chatsOf(ann.engine).sync(null);
       await world.pass(HOUR);
+      // It goes on waiting, and asks nobody on the first day.
+      const [text] = await ann.engine.kept.outgoing(ann.engine.kept.chatOf(chat));
+      expect(text?.state).toBe('waiting');
     }
     expect(world.office.keyRequests.length).toBeLessThanOrEqual(3);
     expect(await reasonOf(ann, chat)).toMatch(/^keys_/u);

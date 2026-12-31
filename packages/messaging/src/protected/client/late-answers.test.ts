@@ -137,6 +137,17 @@ async function run(one: Case): Promise<boolean> {
     return answer;
   });
 
+  type People = { people: { account: Uuid }[] } | null;
+  const namesBen = (answer: unknown): unknown => {
+    const said = answer as People;
+    const [ben, carl] = [people.get('ben'), people.get('carl')];
+    return said === null || ben === undefined
+      ? said
+      : {
+          ...said,
+          people: said.people.map((one) => (one.account === carl ? { ...one, account: ben } : one)),
+        };
+  };
   // Where a new period is to be late, it hands out Ben's keys for the chat it calls one with him. Without
   // them there is none, and with them no other chat begins.
   const host = office.host.bind(office);
@@ -149,9 +160,13 @@ async function run(one: Case): Promise<boolean> {
         const { body } = request;
         const chat = (body as { chat?: Uuid } | null)?.chat;
         const isIt = isFor && request.path === '/chat-packages' && chat === carls;
-        return own.request(
+        const answer = own.request(
           isIt ? { ...request, body: { ...(body as object), chat: null } } : request,
         );
+        // Of who is in that chat it says the same.
+        return isFor && request.path === `/chat-queues/${carls}/people`
+          ? answer.then(namesBen)
+          : answer;
       },
     };
   };
