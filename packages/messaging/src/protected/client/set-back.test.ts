@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fromBase64Url } from './bytes.ts';
 import { ProtectedError } from '../types.ts';
 import type { Uuid } from '../types.ts';
-import { World } from '../testing/world.ts';
+import { lyingServer, World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
@@ -457,4 +457,26 @@ describe('a server that has only the older part of a chat', () => {
       expect(as(ofAnn)).toEqual(expect.arrayContaining(await sureOf(ben)));
     },
   );
+
+  it('is not asked without end when it says so and gives no other answer', async () => {
+    let isLying = false;
+    lyingServer(world, (_account, route, answer: { queues?: { head: number }[] }) =>
+      isLying && route.startsWith('GET /chat-queues')
+        ? { ...answer, queues: answer.queues?.map((one) => ({ ...one, head: one.head - 1 })) }
+        : answer,
+    );
+    const { ann, chat } = await pair();
+    isLying = true;
+    world.office.fault = (route, device) => {
+      if (device !== ann.id) return null;
+      if (route.endsWith('/texts')) return new ServerRefusal(500, 'internal');
+      return route === 'POST /chat-queues/envelopes' ? 'unanswered' : null;
+    };
+    await ann.write(chat, 'three');
+    await world.pass(3_600);
+    world.office.asked();
+    await world.pass(24 * 3_600);
+    const asked = world.office.asked(ann.account);
+    expect(asked.length).toBeLessThan(24 * 30);
+  });
 });

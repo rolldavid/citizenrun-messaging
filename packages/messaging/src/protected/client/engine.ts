@@ -521,9 +521,10 @@ export class Engine {
         this.#isWell = true;
         // They are tried in this very round.
         this.#isAnswered();
-        for (const { chat } of all) {
+        for (const { chat, head } of all) {
           this.rests.went('row', chat);
-          if (this.rests.went('missing', chat)) this.#noteRest('missing', chat, null);
+          const isAllThere = head >= (places.get(chat) ?? 0);
+          if (isAllThere && this.rests.went('missing', chat)) this.#noteRest('missing', chat, null);
         }
         for (const chat of broken) this.rests.failed('row', chat);
         const there = new Set([...all.map(({ chat }) => chat), ...broken]);
@@ -849,10 +850,13 @@ export class Engine {
     if (row?.kind !== 'dm' || row.status == null || row.pending !== null || row.isOver) return;
     // Nothing begins there before the person has said yes.
     if (row.waitsForYes) return;
-    // One answer may be a mistake. This one is asked for anew.
+    // One answer may be a mistake. This one is asked for anew, and the pause is there before the answer: it
+    // may never come.
+    const { missingAgainSeconds, refusalsInARow } = CLIENT_PACE;
+    const isEnough = this.rests.triesOf('missing', chat) >= refusalsInARow;
+    const pause = isEnough ? missingAgainSeconds : null;
+    this.#noteRest('missing', chat, this.rests.putOff('missing', chat, pause));
     const { head = place } = (await this.#arrivedIn(chat, place)) ?? {};
-    const { missingAgainSeconds } = CLIENT_PACE;
-    this.#noteRest('missing', chat, this.rests.putOff('missing', chat, missingAgainSeconds));
     if (head >= place) return;
     // Somebody may have begun the next period already. This device is let in where that one begins.
     const isNext = period > row.status.period && invitedAt !== null;

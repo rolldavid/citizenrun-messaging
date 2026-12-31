@@ -122,6 +122,10 @@ export class Rests {
     const pause = this.#restOf(chat, tries);
     return this.#rest({ chat, what, tries: tries + 1, until: this.#now() + pause, pause });
   }
+  /** How often in a row it came to nothing. */
+  triesOf(what: Failing, chat: Uuid): number {
+    return this.#triesOf(`${what}/${chat}`);
+  }
   /**
    * The server has no time for it now. That is no fault: it is tried again when the server says, and not
    * every few seconds when it says so again and again.
