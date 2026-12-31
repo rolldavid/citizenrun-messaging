@@ -1208,9 +1208,10 @@ export type ArchiveFront = {
    */
   isDamaged: boolean;
   /**
-   * The newest texts may be missing, and the person is told so. Something newer was given or named, and nothing
-   * here opens it, or the server did not give it. This device knew a newer front, whose writer has gone. Or the
-   * writer of this one has gone, and nobody stands for it: neither the key of now nor what this device knew.
+   * The newest texts may be missing. Something newer was given or named, and nothing here opens it, or the
+   * server did not give it. This device knew a newer front, whose writer has gone. Or the writer of this one has
+   * gone, and nobody stands for it: neither the key of now nor what this device knew. That last one also comes
+   * where nothing is wrong, so this is no alarm and is never shown to the person.
    */
   isBehind: boolean;
 };
