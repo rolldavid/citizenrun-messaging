@@ -181,6 +181,8 @@ type Welcome = { is: 'welcome'; tree: string; roster: string };
 type Secrets = { is: 'secrets'; welcome: string; device: Uuid; package?: number | undefined };
 type Text = {
   is: 'text';
+  /** Of the text. A core refuses one that is newer than those it knows. */
+  version: number;
   chat: Uuid;
   keys: string;
   period: number;
@@ -423,6 +425,8 @@ export function fakeLogProof(
 export type FakeOptions = {
   /** Ids and random numbers of a test that wants the same ones each time. */
   random?: () => number;
+  /** The version of the texts it writes, and the newest one it reads. */
+  textVersion?: number;
 };
 
 /** Cores that know nothing of each other: what one makes has to be carried to the next by the test. */
@@ -432,10 +436,15 @@ export function fakeCores(options: FakeOptions = {}): OpenCore {
     const hex = Array.from({ length: 32 }, () => Math.floor(random() * 16).toString(16)).join('');
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20)}`;
   };
-  return (input) => Promise.resolve(fakeCore(input, id, random));
+  return (input) => Promise.resolve(fakeCore(input, id, random, options.textVersion ?? 1));
 }
 
-function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): ProtectedCore {
+function fakeCore(
+  input: OpenInput,
+  id: () => Uuid,
+  random: () => number,
+  textVersion: number,
+): ProtectedCore {
   const { account, deviceClass } = input;
   const chats = new Map<Uuid, StoredChat>();
   const contacts = new Map<Uuid, StoredContact>();
@@ -1092,6 +1101,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     }
     if (!chat.members.some((member) => keyOf(member) === keyOf(text.from))) {
       return refuse('not_a_member');
+    }
+    if (text.version > textVersion) {
+      return refuse('too_new');
     }
     // Of somebody never heard before, nothing is known to be missing.
     const heard = chat.heard[keyOf(text.from)] ?? text.running - 1;
@@ -1919,6 +1931,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const removeToken = Uint8Array.from({ length: 32 }, () => Math.floor(random() * 256));
           const text: Text = {
             is: 'text',
+            version: textVersion,
             chat: seal.chat,
             keys: chat.keys,
             period: chat.binding.period,

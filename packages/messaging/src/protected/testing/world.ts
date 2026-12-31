@@ -183,6 +183,8 @@ export class Device {
   coreBreaks = (): boolean => false;
   /** How often each function of the core was called, by its last name. */
   readonly calls = new Map<string, number>();
+  /** Another core than the others have: an older application, until it is opened with the newer one. */
+  openCore: OpenCore | null = null;
   /** How often a core was opened. */
   cores = 0;
   #life = { isOver: false };
@@ -290,7 +292,7 @@ export class Device {
         openCore: async (input) => {
           this.cores += 1;
           return breakable(
-            await world.openCore(input),
+            await (this.openCore ?? world.openCore)(input),
             () => this.coreBreaks(),
             (name) => this.calls.set(name, (this.calls.get(name) ?? 0) + 1),
           );

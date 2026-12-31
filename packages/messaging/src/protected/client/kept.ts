@@ -398,12 +398,17 @@ export class Kept {
     this.onStored([...this.chats.keys()]);
   }
 
+  /**
+   * Takes nothing of what the core has just done in a chat. The core has gone on in its memory all the
+   * same, so it lets go of the chat at once. Within a move, that asks the core nothing more of this chat.
+   */
+  async letGo(chat: Uuid): Promise<void> {
+    this.#open.delete(chat);
+    await this.core.chats.unload(chat);
+  }
   /** Lets go of a chat in the core, so that the next move loads it as it was stored. */
   reload(chat: Uuid): Promise<void> {
-    return this.move(async () => {
-      this.#open.delete(chat);
-      await this.core.chats.unload(chat);
-    });
+    return this.move(() => this.letGo(chat));
   }
 
   /** Reads in turn with the moves: what it gives was all true at one moment. It writes nothing. */

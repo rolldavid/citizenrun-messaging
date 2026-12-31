@@ -158,6 +158,13 @@ export class Reader {
       await this.pass(move, chat, item);
       return null;
     }
+    // Of a newer version. Once it is passed, no later version of the application can read it either. In a
+    // group one member could stop the reading of all by it.
+    const isNewer = opened.item.type === 'unreadable' && opened.item.error === 'too_new';
+    if (isNewer && row.kind !== 'group') {
+      await this.#kept.letGo(chat);
+      return { step: 'update', place };
+    }
     move.took(opened);
     move.changeChat(chat, { status: opened.status });
     const isAgain = opened.item.type === 'unreadable' && opened.item.error === 'repeated';

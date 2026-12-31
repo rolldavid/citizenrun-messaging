@@ -152,6 +152,8 @@ export class Engine {
   /** Work on one chat never overlaps. */
   readonly #turns = new Map<Uuid, Promise<unknown>>();
   readonly #heads = new Map<Uuid, number>();
+  /** Chats this very application cannot read any further. The next one that is opened tries again. */
+  readonly #needUpdate = new Set<Uuid>();
   readonly #heardOf = new Set<Uuid>();
   #isListening = false;
   readonly #noRenewalBefore = new Map<Uuid, UnixSeconds>();
@@ -983,7 +985,7 @@ export class Engine {
         const head = this.#heads.get(chat) ?? (isAll ? Infinity : 0);
         return row?.status == null ||
           this.rests.isResting('reading', chat) ||
-          row.trouble !== null ||
+          (row.trouble !== null && !this.#mayBeUpdated(row)) ||
           still.has(chat) ||
           row.status.place >= head
           ? []
@@ -1037,6 +1039,7 @@ export class Engine {
     let tried: number | null = null;
     for (;;) {
       const halt = await this.#reader.read(chat, arrived);
+      if (halt?.step !== 'update') await this.#isUpdated(chat);
       if (halt === null) return;
       const isSecond = tried === halt.place;
       tried = halt.place;
@@ -1077,6 +1080,7 @@ export class Engine {
         return false;
       }
       case 'update':
+        this.#needUpdate.add(chat);
         await this.#stopFor(was, 'update');
         return false;
       case 'stop':
@@ -1097,6 +1101,14 @@ export class Engine {
     }
   }
 
+  /** It stood still for an application that is too old, and this one has not tried yet. */
+  #mayBeUpdated({ chat, trouble }: ChatRow): boolean {
+    return trouble === 'update' && !this.#needUpdate.has(chat);
+  }
+  async #isUpdated(chat: Uuid): Promise<void> {
+    const row = this.#kept.chats.get(chat);
+    if (row?.trouble === 'update') await this.#stopFor(row, null);
+  }
   #stopFor(was: ChatRow, trouble: ChatRow['trouble']): Promise<boolean> {
     return this.#kept.still(was, (move) => {
       move.changeChat(was.chat, { trouble });
