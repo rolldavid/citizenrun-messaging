@@ -300,7 +300,10 @@ impl Core {
             } else if key == "recovery" {
                 // What it says of the copy can be asked for again.
                 match sealer.open_json::<RecoveryRecord>(&crypto, key, value) {
-                    Ok(record) if !record.is_empty() => recovery = record,
+                    Ok(record) if !record.is_empty() => {
+                        recovery = record;
+                        recovery.starts_again();
+                    }
                     // An empty one that was stored before goes with the next `begin`, as a damaged one does.
                     _ => lost.push(key.clone()),
                 }

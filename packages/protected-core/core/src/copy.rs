@@ -486,6 +486,9 @@ impl CopyKey {
         }?;
         let mut plain = Err(match seed {
             Some(_) => Error::ArchiveDamaged,
+            // The key there is, is a later one and leaves this version out, so none is on the way. Whoever
+            // waited for it would write no front any more.
+            None if number == FRONT && key < self.version() => Error::ArchiveDamaged,
             None => Error::CopyKeyUnavailable,
         });
         let beside = self.beside.iter().filter(|(version, _)| *version == key);
@@ -894,17 +897,29 @@ pub struct Shelf {
     /// What that front names, and what an older one named that it leaves out: no device takes a piece out,
     /// and a thief's front could hide them all.
     pub index: Index,
-    /// Pieces newer than what it names: written here, or read.
+    /// Pieces newer than what it names, that were read.
     pub ahead: Index,
+    /// Pieces this device made, newer than what the front names.
+    #[serde(default)]
+    pub made: Index,
+    /// Those of them that the front did not name when this device looked at it, or that were made before a
+    /// new start. The server may have refused them, or taken them while its answer was lost. No front is
+    /// written before that is known: it would name what is nowhere, or leave out what is there.
+    #[serde(default)]
+    pub doubts: Index,
     /// The front this device wrote last, until the server has taken it.
     pub written: Option<(Named, Index)>,
+    /// When it was written.
+    #[serde(default)]
+    pub written_at: u64,
 }
 
 impl Shelf {
-    /// The pieces the next front names.
+    /// The pieces the next front names. Of two with one revision the one that was read is there.
     pub fn named(&self) -> Index {
         let mut named = self.index.clone();
-        named.extend(self.ahead.iter().map(|(number, is)| (*number, *is)));
+        add_older(&mut named, &self.ahead);
+        add_older(&mut named, &self.made);
         named
     }
 
@@ -942,6 +957,7 @@ impl Shelf {
             None => (self.index.clone(), None),
         };
         self.set(piece.is, piece.by, index);
+        self.doubt();
         Ok(data)
     }
 
@@ -951,7 +967,17 @@ impl Shelf {
             return Err(Error::ArchiveOlder);
         }
         (self.is_known, self.front, self.by) = (true, None, None);
+        self.doubt();
         Ok(())
+    }
+    /// This device looked at what the server has.
+    pub fn doubt(&mut self) {
+        self.doubts.append(&mut self.made);
+    }
+    /// It is known what the server has under this number.
+    pub fn settle(&mut self, number: u32) {
+        self.doubts.remove(&number);
+        self.made.remove(&number);
     }
 
     /// Whether this device knew another front that was as new as this one, or newer.
@@ -974,8 +1000,9 @@ impl Shelf {
         add_older(&mut index, &self.index);
         self.is_known = true;
         (self.front, self.by) = (Some(front), Some(by));
-        self.ahead
-            .retain(|number, is| index.get(number).is_none_or(|n| n.revision < is.revision));
+        for newer in [&mut self.ahead, &mut self.made, &mut self.doubts] {
+            newer.retain(|number, is| index.get(number).is_none_or(|n| n.revision < is.revision));
+        }
         self.index = index;
         let written = self.written.as_ref();
         if written.is_some_and(|(is, _)| is.revision <= front.revision) {
@@ -1000,6 +1027,15 @@ impl Shelf {
         let ahead = self.ahead.get(&number);
         if is_later && ahead.is_none_or(|ahead| ahead.revision <= is.revision) {
             self.ahead.insert(number, is);
+        }
+        // Its place is taken, by the very one or by another.
+        for of in [&mut self.doubts, &mut self.made] {
+            if of
+                .get(&number)
+                .is_some_and(|own| own.revision <= is.revision)
+            {
+                of.remove(&number);
+            }
         }
         Ok((is.revision, lines))
     }

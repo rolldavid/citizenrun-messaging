@@ -291,7 +291,7 @@ describe('a recovery key whose entry was sent when the application was closed', 
     expect(whole.passkey.device).not.toBe(half.passkey.device);
     kept(await again.lists.accepted(whole.entry));
     expect(kept(await checkPasskey(again, 1, whole, now)).opens).toBe(true);
-    expect(await (await start()).recovery.state(now)).toMatchObject({ state: 'ready' });
+    expect(await (await start()).recovery.state(now)).toMatchObject({ state: 'stale' });
   });
 
   it('is never confused with a whole one of another own device', async () => {
@@ -310,7 +310,7 @@ describe('a recovery key whose entry was sent when the application was closed', 
     const whole = await addPasskey(fresh, 2, now + 7 * 86_400);
     await fresh.lists.accepted(whole.entry);
     expect((await checkPasskey(fresh, 2, whole, now)).opens).toBe(true);
-    expect(await fresh.recovery.state(now)).toMatchObject({ state: 'ready' });
+    expect(await fresh.recovery.state(now)).toMatchObject({ state: 'stale' });
     await learn(old, ADA, [...entries, half, away, whole.entry], now + 7 * 86_400);
     expect(await old.recovery.state(now)).toMatchObject({ state: 'unavailable_here' });
   });
@@ -340,7 +340,7 @@ describe('the recovery key of a device', () => {
     expect(await old.recovery.state(now)).toMatchObject({ state: 'unfinished' });
     expect((await checkPasskey(old, 1, setup, now)).opens).toBe(true);
     await awayAndBack(list);
-    expect(await old.recovery.state(now)).toMatchObject({ state: 'ready' });
+    expect(await old.recovery.state(now)).toMatchObject({ state: 'stale' });
     expect(await old.recovery.piece({ number: 1, revision: 1, lines: [] }, now)).toMatchObject({
       number: 1,
       revision: 1,
@@ -372,7 +372,7 @@ describe('the recovery key of a device', () => {
     await learn(old, ADA, list);
     expect(await old.recovery.state(now)).toMatchObject({ state: 'unfinished' });
     await learn(old, ADA, [...list, own]);
-    expect(await old.recovery.state(now)).toMatchObject({ state: 'ready' });
+    expect(await old.recovery.state(now)).toMatchObject({ state: 'stale' });
   });
 });
 

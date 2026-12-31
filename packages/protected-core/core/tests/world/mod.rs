@@ -75,7 +75,7 @@ impl World {
     /// Every device stops after each step, and goes on from what it stored.
     pub fn again(&mut self, at: usize) {
         let core = &mut self.devices[at];
-        let before = core.recovery_state(NOW).unwrap();
+        let mut before = core.recovery_state(NOW).unwrap();
         let store = self.stores.entry(Uid(core.name().device)).or_default();
         for write in core.take_writes() {
             match write.value {
@@ -90,6 +90,11 @@ impl World {
         *core = Core::open(ANN.0, Class::Ios, key(), records.collect(), None).unwrap();
         core.begin(NOW).unwrap();
         let after = core.recovery_state(NOW).unwrap();
+        // Of a piece that was on its way it does not know any more whether the server has it.
+        if let (Some(before), Some(after)) = (&mut before.copy, &after.copy) {
+            let known = std::mem::replace(&mut before.in_doubt, after.in_doubt.clone());
+            assert!(known.iter().all(|number| after.in_doubt.contains(number)));
+        }
         assert_eq!(format!("{before:?}"), format!("{after:?}"));
     }
     pub fn list(&self) -> List {
@@ -194,6 +199,9 @@ impl World {
         let revision = self.pieces.get(&number).map_or(0, |p| p.revision) + 1;
         let core = &mut self.devices[at];
         let piece = core.recovery_piece(number, revision, lines, NOW).unwrap();
+        // The server took it and said so.
+        let bytes = piece.bytes.0.clone();
+        core.recovery_found(number, Some(&bytes)).unwrap();
         self.pieces.insert(number, piece);
         self.again(at);
     }
@@ -214,6 +222,12 @@ impl World {
         let read = self.devices[at].recovery_read(number, &self.pieces[&number].bytes.0);
         self.again(at);
         read.map(|(_, lines)| lines)
+    }
+    /// A device asks what the server has under the number of a piece it is in doubt of.
+    pub fn found(&mut self, at: usize, number: u32) {
+        let there = self.pieces.get(&number).map(|piece| &piece.bytes.0[..]);
+        self.devices[at].recovery_found(number, there).unwrap();
+        self.again(at);
     }
     pub fn removes(&mut self, at: usize, gone: usize) {
         let gone = self.id(gone).0;

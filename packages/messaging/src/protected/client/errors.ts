@@ -37,6 +37,7 @@ const STEPS: Record<ProtectedErrorCode, Step> = {
   archive_damaged: 'pass',
   archive_older: 'pass',
   archive_full: 'pass',
+  piece_in_doubt: 'wait',
   copy_key_unavailable: 'learn',
   link_mismatch: 'pass',
   link_expired: 'pass',
