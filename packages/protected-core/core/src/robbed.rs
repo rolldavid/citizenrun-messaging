@@ -1491,7 +1491,8 @@ fn whoever_knew_a_newer_front_says_that_this_one_is_behind() {
         // Whoever comes back is told when nobody who is there still stands for the front.
         let last = newest(&world, by);
         let seen = lone(&world, &[&last, &one], &same);
-        assert_eq!((&seen.data[..], seen.is_behind), ("newest", by_itself));
+        let doubts = (seen.is_behind, seen.is_unconfirmed);
+        assert_eq!((&seen.data[..], doubts), ("newest", (false, by_itself)));
         if !by_itself {
             let seen = lone(&world, &[&last, &one], &old);
             assert_eq!((&seen.data[..], seen.is_behind), ("of the phone", true));
@@ -1501,7 +1502,7 @@ fn whoever_knew_a_newer_front_says_that_this_one_is_behind() {
         let (keys, seen) = turned.unwrap();
         let seen = seen.unwrap();
         assert_eq!((&seen.data[..], seen.pieces.len()), ("of the phone", 4));
-        assert!(seen.is_behind);
+        assert!(seen.is_behind && !seen.is_unconfirmed);
         world.take_keys(Some(keys));
         world.open(0).unwrap();
         let seen = world.devices[0].recovery_seen(Some(&old)).unwrap();
@@ -1526,6 +1527,127 @@ fn turning_with_a_front_of_who_has_gone_says_it_once() {
     assert_eq!((&seen.data[..], seen.is_behind), ("nobody saw it", true));
     let seen = world.seen(0).unwrap().unwrap();
     assert!(!seen.is_behind);
+}
+
+/// What the one who comes back alone is told of a front.
+fn told(
+    world: &World,
+    by: Uid,
+    copies: &[&(u32, Vec<u8>)],
+    shown: &[u8],
+) -> Result<(String, bool, bool)> {
+    let mut new = device(ANN);
+    let held = hold(&mut new, 9);
+    let given = Given {
+        copies: copies.iter().map(|(of, key)| (*of, &key[..])).collect(),
+        fronts: vec![shown],
+        ..world.given(by)
+    };
+    let front = new.recovery_restore(&held, given, None, NOW)?.front;
+    let front = front.unwrap();
+    Ok((front.data, front.is_behind, front.is_unconfirmed))
+}
+
+/// A device writes, leaves by itself, and nobody has turned the key yet. Nothing is missing, and nobody is
+/// told that something is. The next key stands for the front.
+#[test]
+fn a_front_whose_writer_left_by_itself_is_unconfirmed_until_the_next_key() {
+    until_the_next_key(false);
+    until_the_next_key(true);
+}
+/// `is_later`: somebody else was taken off before, and the key that came with that is here.
+fn until_the_next_key(is_later: bool) {
+    let (mut world, by, other) = robbed();
+    if is_later {
+        let (back, _) = world.comes(by, 9);
+        world.removes(0, back);
+        world.open(other).unwrap();
+    }
+    world.seen(other).unwrap();
+    world.front(other, "its last");
+    let one = newest(&world, by);
+    world.removes(other, other);
+    let last = front(&world);
+    let says = |told: Result<(String, bool, bool)>| told.unwrap();
+    let harmless = ("its last".into(), false, true);
+    assert_eq!(says(told(&world, by, &[&one], &last)), harmless);
+    let seen = world.turn(0).unwrap();
+    let doubts = (seen.is_behind, seen.is_unconfirmed);
+    assert_eq!((seen.data, doubts.0, doubts.1), harmless);
+    let two = newest(&world, by);
+    let sure = ("its last".into(), false, false);
+    assert_eq!(says(told(&world, by, &[&two, &one], &last)), sure);
+}
+
+/// The server gives what it likes, and the list is signed. It passes a front off as the last one of a device
+/// that left by itself.
+#[test]
+fn a_server_does_not_pass_a_missing_front_off_as_one_whose_writer_left() {
+    // It says so, and the list says that somebody else took the device off: a key came with that.
+    let (mut world, by, other) = robbed();
+    world.seen(other).unwrap();
+    world.front(other, "older");
+    let (one, older) = (newest(&world, by), front(&world));
+    world.removes(0, other);
+    assert_eq!(
+        told(&world, by, &[&one], &older),
+        Ok(("older".into(), true, false))
+    );
+
+    // It did leave by itself, and then somebody was taken off, or the key was turned.
+    for is_turned in [false, true] {
+        let (mut world, by, other) = robbed();
+        world.seen(other).unwrap();
+        world.front(other, "older");
+        let (one, older) = (newest(&world, by), front(&world));
+        world.front(other, "its last");
+        world.removes(other, other);
+        world.turn(0).unwrap();
+        world.front(0, "newer");
+        let two = newest(&world, by);
+        if is_turned {
+            // With the key there is a name for the front to go by, and with its number alone one is missing.
+            let seen = told(&world, by, &[&two, &one], &older);
+            assert_eq!(seen.err(), Some(Error::ArchiveDamaged));
+            let nothing = (two.0, vec![0; 9]);
+            let seen = told(&world, by, &[&nothing, &one], &older).unwrap();
+            assert_eq!(seen, ("older".into(), true, false));
+            // What stays: it hides the key itself, and everything since the device left.
+            let seen = told(&world, by, &[&one], &older).unwrap();
+            assert_eq!(seen, ("older".into(), false, true));
+        } else {
+            let (back, _) = world.comes(by, 9);
+            world.removes(0, back);
+            let seen = told(&world, by, &[&one], &older).unwrap();
+            assert_eq!(seen, ("older".into(), true, false));
+        }
+    }
+
+    // A key that this device has not seen may name another front.
+    for (more, is_behind) in [(1, true), (0, false)] {
+        let (mut world, _, other) = robbed();
+        world.seen(other).unwrap();
+        world.front(other, "older");
+        world.removes(other, other);
+        let shown = front(&world);
+        let turned = world.devices[0].recovery_turn(world.version + more, Some(&shown));
+        let seen = turned.unwrap().1.unwrap();
+        let doubts = (seen.is_behind, seen.is_unconfirmed);
+        assert_eq!(doubts, (is_behind, !is_behind));
+    }
+
+    // A device that knew the newer one is not taken in by it.
+    let (mut world, _, other) = robbed();
+    world.seen(other).unwrap();
+    let older = front(&world);
+    world.front(other, "its last");
+    world.seen(0).unwrap();
+    world.removes(other, other);
+    let (_, seen) = world.devices[0]
+        .recovery_turn(world.version, Some(&older))
+        .unwrap();
+    let seen = seen.unwrap();
+    assert!(seen.is_behind && !seen.is_unconfirmed);
 }
 
 // -------------------------------------------------------------------------------- one stolen device

@@ -109,6 +109,15 @@ impl Copy {
     fn is_newest(&self, left_at: u32) -> bool {
         self.key.at >= left_at && self.key.version() == self.newest
     }
+    /// Whether something newer than this front is missing, and else whether only its writer has left. In doubt
+    /// it is missing: a key that is not here may name another front. `from`: the server's version.
+    fn doubts(&self, list: &List, piece: &Piece, from: u32) -> (bool, bool) {
+        let is_of_gone = self.shelf.is_of_gone(&self.key, piece);
+        let is_whole = self.is_of_now(0) && from == self.key.version();
+        let is_harmless = is_whole && list.has_left_alone(&piece.by.0, self.key.at);
+        let is_behind = self.shelf.is_ahead_of(piece) || is_of_gone && !is_harmless;
+        (is_behind, is_of_gone && !is_behind)
+    }
     /// What opened a piece of its version is the seed of it, by the word of whoever wrote it.
     fn learn_from(&mut self, list: &List, by: &Uid, opens: Option<(u32, Seed)>) {
         if let Some((version, seed)) = opens {
@@ -205,8 +214,10 @@ pub struct FrontView {
     /// A device of the list wrote what nobody can read, or nothing opens the copy here. The rest is what was
     /// known before it.
     pub is_damaged: bool,
-    /// Something newer was given or named, and nothing opened it: the latest may be missing.
+    /// Something newer was given or named and is missing, or this device knew a newer one.
     pub is_behind: bool,
+    /// Its writer left by itself, and nobody turned the key since. Nothing says that something is missing.
+    pub is_unconfirmed: bool,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct WrittenPiece {
@@ -377,6 +388,7 @@ impl Shelf {
         FrontView {
             is_damaged: data.is_none(),
             is_behind: false,
+            is_unconfirmed: false,
             data: data.unwrap_or_default(),
             revision: self.front.map_or(0, |is| is.revision),
             pieces: pieces
@@ -879,7 +891,7 @@ impl Core {
             None => None,
             Some(piece) => {
                 let (time, by, opens) = (piece.time, piece.by, piece.opens.clone());
-                let mut is_behind = copy.shelf.is_ahead_of(&copy.key, &piece);
+                let (mut is_behind, is_unconfirmed) = copy.doubts(&own, &piece, from);
                 let mut taken = copy
                     .shelf
                     .take_front(&own, &copy.key, piece.clone(), is_due);
@@ -895,6 +907,7 @@ impl Core {
                 }
                 let mut view = copy.shelf.view(taken?);
                 view.is_behind = is_behind;
+                view.is_unconfirmed = is_unconfirmed && !is_behind;
                 copy.learn_from(&own, &by, opens);
                 copy.written_at = time;
                 Some(view)
@@ -1043,12 +1056,13 @@ impl Core {
             }
             Some(piece) => {
                 let (time, by, opens) = (piece.time, piece.by, piece.opens.clone());
-                let is_behind = copy.shelf.is_ahead_of(&copy.key, &piece);
+                let (is_behind, is_unconfirmed) = copy.doubts(&own, &piece, copy.newest);
                 let data = copy.shelf.take_front(&own, &copy.key, piece, false)?;
                 copy.learn_from(&own, &by, opens);
                 copy.written_at = time;
                 Some(FrontView {
                     is_behind,
+                    is_unconfirmed,
                     ..copy.shelf.view(data)
                 })
             }
@@ -1375,13 +1389,17 @@ impl Core {
         };
         // Nobody who is there still stands for the front of a device that has gone.
         let is_of_gone = |piece: &Piece| !piece.is_here && !hints.contains(&(piece.is, true));
+        let gone = now.as_ref().filter(|piece| is_of_gone(piece));
+        let has_left = |piece: &Piece| !is_split && list.has_left_alone(&piece.by.0, key.at);
         let is_behind = *newest != key.version()
-            || now.as_ref().is_some_and(is_of_gone)
+            || gone.is_some_and(|piece| !has_left(piece))
             || data.as_ref().map(|(is, _)| *is) != shelf.front
             || hints.iter().any(is_missing);
+        let is_unconfirmed = gone.is_some() && !is_behind;
         key.front = shelf.front;
         let front = (shelf.front.is_some() || is_behind).then(|| FrontView {
             is_behind,
+            is_unconfirmed,
             ..shelf.view(data.map(|(_, words)| words))
         });
         Ok(Found {

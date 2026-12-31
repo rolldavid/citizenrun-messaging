@@ -801,6 +801,22 @@ impl List {
         last.map_or(0, |(entry, _)| entry.number)
     }
 
+    /// Whether this device took itself off after that number, and nobody was taken off by another hand since:
+    /// such an entry brings a key of the copy, and only of one who leaves by itself there is none.
+    pub fn has_left_alone(&self, device: &Id, after: u32) -> bool {
+        let id = self.now_of(device);
+        let went = self.entries.iter().map(|(entry, _)| entry);
+        let went = went.filter(|entry| entry.number > after && entry.action.takes_off());
+        let mut has_left = false;
+        for entry in went {
+            if entry.action != Action::Remove || entry.by != entry.device {
+                return false;
+            }
+            has_left |= entry.device == id;
+        }
+        has_left
+    }
+
     /// The id that a device has now or had last: new keys give it another one.
     pub fn now_of(&self, device: &Id) -> Id {
         let mut id = *device;

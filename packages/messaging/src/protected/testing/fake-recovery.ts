@@ -22,6 +22,7 @@ import {
   identityOf,
   isFull,
   listOf,
+  hasLeftAlone,
   nowOf,
   plain,
   refuse,
@@ -342,13 +343,21 @@ function takeFront(
   setFront(shelf, { revision: piece.revision, hash: piece.hash }, piece.by, index);
   return piece.text;
 }
+type Doubts = { isBehind: boolean; isUnconfirmed: boolean };
 /**
- * Whether something newer may be missing beside this front: the device knew another one that was as new or
- * newer, or it is of a device that has gone, and neither this device nor the key of now knows it.
+ * Whether something newer than this front is missing, and else whether only its writer has left. In doubt it
+ * is missing: a key that is not here may name another front. `from`: the server's version.
  */
-const isAheadOf = (shelf: Shelf, hint: Named | null, piece: OpenedPiece): boolean =>
-  (!piece.isHere && !isNamed(shelf.front, piece) && !isNamed(hint, piece)) ||
-  (shelf.front !== null && shelf.front.revision >= piece.revision && !isNamed(shelf.front, piece));
+function doubtsOf(entries: readonly Entry[], copy: Copy, piece: OpenedPiece, from: number): Doubts {
+  const { shelf, key } = copy;
+  const isOfGone = !piece.isHere && !isNamed(shelf.front, piece) && !isNamed(key.front, piece);
+  const isWhole = isOfNow(copy, 0) && from === versionOf(key);
+  const isHarmless = isWhole && hasLeftAlone(entries, piece.by, key.at);
+  const { front } = shelf;
+  const isAhead = front !== null && front.revision >= piece.revision && !isNamed(front, piece);
+  const isBehind = isAhead || (isOfGone && !isHarmless);
+  return { isBehind, isUnconfirmed: isOfGone && !isBehind };
+}
 function takeNone(entries: readonly Entry[], shelf: Shelf, key: Key): void {
   if (bindingOf(shelf, entries) !== null || key.front !== null) refuse('archive_older');
   shelf.isKnown = true;
@@ -368,10 +377,15 @@ function takePiece(shelf: Shelf, piece: OpenedPiece) {
   }
   return { revision: piece.revision, text };
 }
-const frontOf = (shelf: Shelf, data: string | null, isBehind = false): ArchiveFront => ({
+const frontOf = (
+  shelf: Shelf,
+  data: string | null,
+  { isBehind = false, isUnconfirmed = false }: Partial<Doubts> = {},
+): ArchiveFront => ({
   data: data ?? '',
   isDamaged: data === null,
   isBehind,
+  isUnconfirmed: isUnconfirmed && !isBehind,
   revision: shelf.front?.revision ?? 0,
   pieces: Object.entries(shelf.index)
     .map(([number, { revision }]) => ({ number: Number(number), revision }))
@@ -724,11 +738,16 @@ export function fakeRecovery(host: RecoveryHost) {
       (shelf.front.revision === front.revision && shelf.front.hash !== front.hash);
     // Nobody who is there still stands for the front of a device that has gone.
     const isOfGone = now?.isHere === false && !isHinted(now);
+    const hasLeft = now !== undefined && !isSplit && hasLeftAlone(entries, now.by, key.at);
     const isBehind =
-      newest !== versionOf(key) || isOfGone || data?.of !== now || hints.some(isMissing);
+      newest !== versionOf(key) ||
+      (isOfGone && !hasLeft) ||
+      data?.of !== now ||
+      hints.some(isMissing);
+    const doubts = { isBehind, isUnconfirmed: isOfGone };
     key.front = shelf.front;
     const front =
-      now === undefined && !isBehind ? null : frontOf(shelf, data?.text ?? null, isBehind);
+      now === undefined && !isBehind ? null : frontOf(shelf, data?.text ?? null, doubts);
     return { key, newest, isSplit, shelf, front };
   };
   /**
@@ -957,13 +976,14 @@ export function fakeRecovery(host: RecoveryHost) {
           const { shelf } = copy;
           let front: ArchiveFront | null = null;
           if (piece !== null) {
-            const isBehind = isAheadOf(shelf, copy.key.front, piece);
+            const doubts = doubtsOf(entries, copy, piece, from);
             const take = (hint: Named | null) => takeFront(entries, shelf, hint, piece, isDue);
             // What the key says of a later one was wrong, or the server keeps that one back.
             const data = copy.key.front === null ? null : readableFront(() => take(copy.key.front));
             const isMissing = copy.key.front !== null && data === null;
             const text = data === null ? take(null) : data.text;
-            front = frontOf(shelf, text, isMissing || isBehind);
+            const isBehind = isMissing || doubts.isBehind;
+            front = frontOf(shelf, text, { ...doubts, isBehind });
             learnFrom(copy, piece);
             copy.writtenAt = piece.time;
           }
@@ -984,11 +1004,11 @@ export function fakeRecovery(host: RecoveryHost) {
           return { writes: [written()], front: null };
         }
         const piece = openPiece(list(), copy.key, 0, bytes);
-        const isBehind = isAheadOf(copy.shelf, copy.key.front, piece);
+        const doubts = doubtsOf(list(), copy, piece, copy.newest);
         const data = takeFront(list(), copy.shelf, copy.key.front, piece, false);
         learnFrom(copy, piece);
         copy.writtenAt = piece.time;
-        return { writes: [written()], front: frontOf(copy.shelf, data, isBehind) };
+        return { writes: [written()], front: frontOf(copy.shelf, data, doubts) };
       }),
     read: (number, bytes) =>
       call(() => {
