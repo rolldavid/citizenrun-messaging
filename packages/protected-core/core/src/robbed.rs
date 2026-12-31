@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::{json, Value};
+
 use super::*;
 use crate::copy::{check, Index, Outside, Sealing};
 use crate::core::Record;
-use crate::limits::{COPY_PUBLIC, COPY_VERSIONS, DAY, RECOVERY_KEYS};
+use crate::limits::{COPY_PUBLIC, COPY_VERSIONS, DAY, DEVICES_PER_ACCOUNT, RECOVERY_KEYS};
 use crate::lists::Head;
 
 #[path = "../tests/world/mod.rs"]
@@ -1300,6 +1302,157 @@ fn whoever_was_away_hears_the_right_word_once_the_thief_has_gone() {
         assert_eq!(seed_of(&key_of(&world, away), of), right);
         for at in [stays, away] {
             assert_eq!(state(&world.devices[at], NOW), RecoveryState::Ready);
+        }
+    }
+}
+
+/// The key as others get it from this device.
+fn passes(world: &World, at: usize, key: &CopyKey) -> CopyKey {
+    let (core, list, own) = (
+        &world.devices[at],
+        world.list(),
+        c().new_hpke_keys().unwrap(),
+    );
+    let to = list.devices[0].device;
+    let by = (&core.name().device, &keys_of(core));
+    let sealed = key.seal(&c(), &list, (&to, &own.public), by).unwrap();
+    CopyKey::open(&c(), &list, &to, &own.private, &sealed).unwrap()
+}
+fn opened_with(world: &World, key: &CopyKey, number: u32) -> Result<Vec<u8>> {
+    let bytes = &world.pieces[&number].bytes.0;
+    key.open_piece(&c(), &world.list(), number, bytes)?.plain
+}
+fn changed(key: &CopyKey, what: &str, now: Value) -> CopyKey {
+    let mut value = serde_json::to_value(key).unwrap();
+    value[what] = now;
+    serde_json::from_value(value).unwrap()
+}
+/// Says another thing about this version.
+fn lies_about(key: &CopyKey, version: u32) -> CopyKey {
+    with_seed(key, version, &CopyKey::new(&c(), 1).unwrap())
+}
+/// Whether the newest seed of `of` is one of those in doubt.
+fn has_beside(key: &CopyKey, version: u32, of: &CopyKey) -> bool {
+    let value = serde_json::to_value(key).unwrap();
+    let of = serde_json::to_value(of).unwrap();
+    let seed = &of["seeds"].as_array().unwrap().last().unwrap()[1];
+    let mut beside = value["beside"].as_array().into_iter().flatten();
+    beside.any(|one| one[0] == version && one[1] == *seed)
+}
+
+/// The thief writes a piece under its own seed as well, and whoever was away reads it. As the thief came first
+/// that seed stays the first one there for good. Somebody new reads everything all the same.
+#[test]
+fn whoever_believes_a_piece_of_the_thief_gives_the_right_seed_on_too() {
+    for (reads_it, is_by_away) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (mut world, by, away) = robbed();
+        let (stays, _) = world.comes(by, 9);
+        settle_among(&mut world, &[stays, away]);
+        world.turn(stays);
+        world.open(stays).unwrap();
+        let of = world.version;
+        world.seen(stays).unwrap();
+        world.piece(stays, 2, &text("while one was away"));
+        // Its own key for that version, which nobody else has.
+        let next = key_of(&world, stays);
+        let false_one = with_seed(&next, of, &CopyKey::new(&c(), 1).unwrap());
+        let bytes = writes(&world, 0, &false_one, (3, 1), text("a bait").as_bytes());
+        let bait = WrittenPiece {
+            bytes: Raw(bytes),
+            ..world.pieces[&2].clone()
+        };
+        world.pieces.insert(3, bait);
+        let lies = |world: &mut World| {
+            let _ = world.open(0);
+            let at = world.list().number();
+            let next = key_of(world, 0).turned(&c(), world.version, at, None);
+            hands_in(world, 0, &with_seed(&next.unwrap(), of, &false_one), None);
+        };
+        lies(&mut world);
+        assert!(world.open(stays).is_err());
+        world.turn(stays);
+        world.open(stays).unwrap();
+        lies(&mut world);
+        world.open(stays).unwrap();
+        settle_among(&mut world, &[away]);
+        if reads_it {
+            assert_eq!(world.read(away, 3).unwrap(), text("a bait"));
+            settle_among(&mut world, &[stays, away]);
+        }
+
+        let at = if is_by_away { away } else { stays };
+        let (thief, touch) = (world.id(0).0, world.touch(at, by, 9));
+        let made = world.devices[at].list_remove(thief, Some(&touch), NOW);
+        let made = made.unwrap();
+        world.take(&made.signed.entry, made.copy);
+        settle_among(&mut world, &[stays, away]);
+        for _ in 0..2 {
+            for at in [stays, away] {
+                // Somebody new has it from this one, and the next one from that.
+                let new = passes(&world, at, &key_of(&world, at));
+                let next = passes(&world, at, &new);
+                for key in [new, next] {
+                    let read = opened_with(&world, &key, 2).unwrap();
+                    assert_eq!(read, text("while one was away").as_bytes());
+                }
+                let read = world.read(at, 2).unwrap();
+                assert_eq!(read, text("while one was away"));
+            }
+            settle_among(&mut world, &[stays, away]);
+        }
+    }
+}
+
+/// Every key of a thief says something else about each version that is in doubt. The right word finds room.
+#[test]
+fn no_number_of_false_words_leaves_no_room_for_the_right_one() {
+    let world = World::new();
+    let first = CopyKey::new(&c(), 1).unwrap();
+    let in_doubt = |key: &CopyKey| changed(key, "sure", json!([]));
+    let mut known = in_doubt(&lies_about(&first.turned(&c(), 1, 1, None).unwrap(), 1));
+    for from in 2..40 {
+        let mut lie = known.turned(&c(), from, 1, None).unwrap();
+        for of in 1..from {
+            lie = lies_about(&lie, of);
+        }
+        let heard = passes(&world, 0, &lie).joined(&known, 9, false);
+        known = in_doubt(&heard.unwrap().0);
+        let right = known.turned(&c(), from + 1, 1, None).unwrap();
+        let right = changed(&with_seed(&right, 1, &first), "beside", json!([]));
+        let heard = passes(&world, 0, &right).joined(&known, 9, false);
+        let heard = heard.unwrap().0;
+        assert!(has_beside(&heard, 1, &first), "after {from} versions");
+    }
+}
+
+/// Each device was told something else, and each says its own word after the right one was said. What goes
+/// along with a key is heard again by that, so all of them together do not push the right one out.
+#[test]
+fn devices_told_wrong_do_not_push_the_right_word_out() {
+    let world = World::new();
+    let first = CopyKey::new(&c(), 1).unwrap();
+    let begun = first.turned(&c(), 1, 1, None).unwrap();
+    // All that a list has room for beside the one that knows better. Each heard other lies before.
+    let told_wrong = |_| {
+        let mut key = lies_about(&changed(&begun, "sure", json!([2])), 1);
+        for from in 2..8 {
+            let lie = lies_about(&key.turned(&c(), from, 1, None).unwrap(), 1);
+            let lie = passes(&world, 0, &changed(&lie, "beside", json!([])));
+            key = lie.joined(&key, 9, false).unwrap().0;
+        }
+        key
+    };
+    let mut all: Vec<CopyKey> = (1..DEVICES_PER_ACCOUNT).map(told_wrong).collect();
+    let mut says = with_seed(&changed(&all[0], "beside", json!([])), 1, &first);
+    for (version, at) in (8..).zip(0..=all.len()) {
+        let next = says.turned(&c(), version, 1, None).unwrap();
+        let next = passes(&world, 0, &next);
+        for one in &mut all {
+            *one = next.joined(one, 9, false).unwrap().0;
+            assert!(has_beside(one, 1, &first), "after {at} others");
+        }
+        if let Some(one) = all.get(at) {
+            says = one.clone();
         }
     }
 }
