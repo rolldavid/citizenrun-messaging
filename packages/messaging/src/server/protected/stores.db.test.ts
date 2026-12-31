@@ -117,6 +117,17 @@ describe('the server’s part of the key of a browser', () => {
     expect(await partOf({ account, session: randomUUID() }, store)).toBe(part);
   });
 
+  // In the document as well: whoever works the part out elsewhere holds theirs against it.
+  it('is the one of the example', async () => {
+    const account = '0f1e2d3c-4b5a-4978-8695-a4b3c2d1e0f1';
+    const store = '12345678-9abc-4def-8123-456789abcdef';
+    await db().execute(sql`insert into users (id) values (${account}::uuid)`);
+    const by = { newest: 1, keyOf: () => Uint8Array.from({ length: 32 }, (_, at) => at) };
+    expect(await partOf({ account, session: randomUUID() }, store, { by })).toBe(
+      '11984321da56aa11791a3256c25ca9b9c1b2e7f705394b1b8a25372e4f7831cc',
+    );
+  });
+
   it('is the same for two pages that ask at once for the first one of an account', async () => {
     const one = { account: await user(db()), session: randomUUID() };
     const store = randomUUID();
