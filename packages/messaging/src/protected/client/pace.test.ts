@@ -252,3 +252,34 @@ describe('a device with a text that has to wait', () => {
     expect(await ben.reads(chat)).toEqual(['other: one', 'me: two', 'other: four']);
   });
 });
+
+describe('a beginning that never has an answer', () => {
+  it('is tried less and less often, also when it goes on under another id', async () => {
+    const times: number[] = [];
+    const ids = new Set<string>();
+    const host = world.office.host.bind(world.office);
+    world.office.host = (session) => {
+      const own = host(session);
+      return {
+        ...own,
+        request: (request) => {
+          if (`${request.method} ${request.path}` === 'POST /protected-chats') {
+            times.push(world.office.now);
+            ids.add((request.body as { chat: Uuid }).chat);
+          }
+          return own.request(request);
+        },
+      };
+    };
+    world.office.fault = (route) => (route === 'POST /protected-chats' ? 'lost' : null);
+    await world.device('ann');
+    await world.pass(24 * HOUR);
+    // It did go on under others.
+    expect(ids.size).toBeGreaterThan(3);
+    const pauses = times.slice(1).map((time, at) => time - (times[at] ?? 0));
+    const longest = CLIENT_PACE.restSeconds.at(-1) ?? 0;
+    const first = pauses.findIndex((pause) => pause >= longest);
+    expect(first).toBeGreaterThan(0);
+    expect(pauses.slice(first).filter((pause) => pause < longest)).toEqual([]);
+  });
+});

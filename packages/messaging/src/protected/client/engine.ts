@@ -4188,14 +4188,20 @@ export class Engine {
         throw error;
       }
     }
+    const next = this.#host.newId();
     const isForgotten = await this.#forget(chat, pending, null, async (move) => {
       if (previous !== null) return;
       const now = move.chat(chat);
       if (now === null) return;
-      const next = this.#host.newId();
       move.putChat({ ...now, chat: next });
       await this.#moveTexts(move, chat, next);
     });
+    if (isForgotten && previous === null) {
+      for (const rest of this.rests.moved(chat, next)) {
+        this.#noteRest(rest.what, chat, null);
+        this.#noteRest(rest.what, next, rest);
+      }
+    }
     if (isForgotten && previous !== null) {
       this.#begunElsewhere.add(previous);
       await this.#giveBack(chat, previous);

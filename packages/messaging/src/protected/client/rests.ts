@@ -218,6 +218,18 @@ export class Rests {
     this.#all.set(`${rest.what}/${rest.chat}`, rest);
     return rest;
   }
+  /** The same chat goes on under another id. What was in vain counts there, and it is tried there once at once. */
+  moved(from: Uuid, to: Uuid): Rest[] {
+    const all = [...this.#all.values()].filter(({ chat }) => chat === from);
+    return all.map((rest) => {
+      this.#all.delete(`${rest.what}/${from}`);
+      return this.#rest({
+        ...rest,
+        chat: to,
+        ...(rest.isSaid === true ? {} : { until: Math.min(rest.until, this.#now()) }),
+      });
+    });
+  }
   /** False when nothing was wrong before. */
   went(what: Failing, chat: Uuid): boolean {
     this.#doubts.delete(`${what}/${chat}`);
