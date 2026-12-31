@@ -95,6 +95,8 @@ export type ChatRow = {
   clearTo: number | null;
   /** Nothing was written since: it is in no list. */
   isCleared: boolean;
+  /** Deleted while it stood still before a text of a newer version: where the server said then that it ended. */
+  hiddenTo?: number;
   /** Declined here, or gone on the server: the next text of a chat of two begins another one. */
   isOver: boolean;
   /** The person has accepted whoever began it, here or on another own device. The server never says so. */

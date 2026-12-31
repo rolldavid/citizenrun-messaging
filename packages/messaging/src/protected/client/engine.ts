@@ -1003,10 +1003,31 @@ export class Engine {
   }
 
   /**
+   * A chat that was deleted and stands still before a text of a newer version: what came since cannot be
+   * read, but the person learns that there is something.
+   */
+  async #showAgain(chats: readonly Uuid[]): Promise<void> {
+    const isHidden = ({ chat, trouble, isCleared, hiddenTo }: ChatRow): boolean =>
+      trouble === 'update' &&
+      isCleared &&
+      hiddenTo !== undefined &&
+      (this.#heads.get(chat) ?? 0) > hiddenTo;
+    for (const chat of chats) {
+      const row = this.#kept.chats.get(chat);
+      if (row === undefined || !isHidden(row)) continue;
+      await this.#kept.still(row, (move, now) => {
+        if (isHidden(now)) move.changeChat(chat, { isCleared: false });
+        return Promise.resolve();
+      });
+    }
+  }
+
+  /**
    * What came to these chats, asked for together. `isAll`: the server did not say where they stand, so
    * each is asked for.
    */
   async #fetch(chats: readonly Uuid[], isAll = false): Promise<void> {
+    await this.#showAgain(chats);
     // Whatever stands still does so for a reason, and waits for the next round.
     const still = new Set<Uuid>();
     let rowsOfFaults = 0;
@@ -1880,6 +1901,10 @@ export class Engine {
       const place =
         row.status === null ? Math.max(placeOf(row), this.#heads.get(chat) ?? 0) : placeOf(row);
       await this.#reader.clear(move, chat, place, true);
+      if (row.trouble === 'update') {
+        const hiddenTo = Math.max(place + 1, this.#heads.get(chat) ?? 0);
+        move.changeChat(chat, { hiddenTo });
+      }
       if (place === 0) return chat;
       // Whose chat it is that never opened here, the server alone has said. To clear a stranger's is to
       // decline them, and this person has deleted a conversation with somebody they know.

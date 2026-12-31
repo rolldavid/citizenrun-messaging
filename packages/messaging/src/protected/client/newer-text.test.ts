@@ -140,6 +140,33 @@ describe('a text of a newer version', () => {
     expect(await standsStill(ben)).toBe(false);
   });
 
+  it.each([false, true])(
+    'in a deleted chat shows that something is there once more comes, opened again: %s',
+    async (isRestarted) => {
+      const { ann, ben, chat } = await pair();
+      await ann.write(chat, 'four');
+      await hours(1, ben, ann);
+      expect(await standsStill(ben)).toBe(true);
+      await chatsOf(ben.engine).deleteChat({ chat: ben.shown(chat) });
+      await hours(2, ben, ann);
+      // What he has deleted stays away.
+      expect(await chatsOf(ben.engine).list(null)).toEqual([]);
+      if (isRestarted) await ben.restart();
+      await hours(1, ben, ann);
+      expect(await chatsOf(ben.engine).list(null)).toEqual([]);
+      await ann.write(chat, 'five');
+      await hours(1, ben, ann);
+      expect(await chatsOf(ben.engine).list(null)).toMatchObject([
+        { other: ann.account, isTooOld: true, last: null },
+      ]);
+      await has(ben, newer);
+      await hours(1, ben, ann);
+      expect(await ben.reads(chat)).toContain('other: five');
+      expect(await ben.reads(chat)).not.toContain('other: three');
+      expect(await standsStill(ben)).toBe(false);
+    },
+  );
+
   it('in one chat does not hold up another one', async () => {
     const { ann, ben, chat } = await pair();
     await ann.write(chat, 'four');
