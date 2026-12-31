@@ -293,6 +293,8 @@ export type TextRow = {
   sealedFor?: Hash | null;
   /** The chats this device has read it in before it went again. */
   stoodIn?: readonly Uuid[];
+  /** It went once more by itself after the server had lost its chat, and stands where it came to stand then. */
+  wentAgain?: true;
   /** Why this person may not have read an own text (`unsure.ts`). */
   isUnsure?: 'keys' | 'end' | 'place' | null;
   /** It was sent again under this id, and is not shown any more. */

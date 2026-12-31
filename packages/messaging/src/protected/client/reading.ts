@@ -622,7 +622,11 @@ export class Reader {
     const isOwn = from.account === this.#core.device.account;
     const state = isOwn && text.state === 'sending' ? 'sent' : text.state;
     const isUnsure = text.isUnsure === 'place' ? null : (text.isUnsure ?? null);
-    move.putText({ ...text, place, state, isUnsure }, place);
+    const isAgain = isOwn && text.state === 'sending' && (text.stoodIn?.length ?? 0) > 0;
+    move.putText(
+      { ...text, place, state, isUnsure, ...(isAgain ? { wentAgain: true } : {}) },
+      place,
+    );
     if (isOwn) move.dropOutgoing(message);
     const row = move.chat(chat);
     if (row === null || (row.last !== null && row.last.place > place)) return;

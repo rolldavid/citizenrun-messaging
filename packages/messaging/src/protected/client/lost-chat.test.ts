@@ -78,6 +78,36 @@ describe('texts that go once more after a chat was lost', () => {
     const said = ['one', 'Pay him 500.', 'No, stop.', 'Do not pay.'];
     expect(await bothRead(ann, ben)).toEqual([said, said]);
   });
+  it('say that they went again, for an answer may stand above them now', async () => {
+    const { ann, ben, chat } = await pair();
+    await ann.write(chat, 'Shall I sign?');
+    await rounds(ben);
+    await ann.write(chat, 'Or wait until Monday?');
+    await rounds(ben);
+    lose();
+    await ben.write(chat, 'Yes!');
+    await hours(3, ann, ben);
+    expect((await read(ben, ann)).slice(2)).toEqual([
+      'other: Shall I sign?',
+      'other: Or wait until Monday?',
+      'me: Yes!',
+    ]);
+    const thread = await chatsOf(ann.engine).thread({
+      chat: ann.shown(await chatWith(ann, ben)),
+      before: null,
+      limit: 50,
+    });
+    const lines = (thread?.lines ?? []).flatMap((line) =>
+      line.type === 'text' && line.content?.t === 'text'
+        ? [{ body: line.content.body, wentAgain: line.wentAgain }]
+        : [],
+    );
+    const answer = lines.findIndex(({ body }) => body === 'Yes!');
+    const below = lines.slice(answer + 1);
+    expect(below.map(({ body }) => body)).toContain('Or wait until Monday?');
+    expect(below.every(({ wentAgain }) => wentAgain)).toBe(true);
+    expect(lines.slice(0, 2).some(({ wentAgain }) => wentAgain)).toBe(false);
+  });
   it('come in that order although the page was opened anew in between', async () => {
     const { ann, ben, chat } = await pair();
     for (const body of ['first', 'second']) await ann.write(chat, body);

@@ -175,6 +175,11 @@ export type LineView = {
        */
       mayBeUnread: boolean;
       /**
+       * Only with `sent`: the server had lost its chat, and it went once more by itself. The other one may
+       * have read it before what stands above it here.
+       */
+      wentAgain: boolean;
+      /**
        * Of an own text in a chat of two: the other one has read as far as this one. False while it is a
        * request, and beside `mayBeUnread`: how far somebody has read says nothing of a text they never had.
        */
@@ -480,6 +485,7 @@ async function textView(
     replyTo,
     state,
     mayBeUnread,
+    wentAgain: state === 'sent' && row.wentAgain === true,
     isSeen: state === 'sent' && !mayBeUnread && place !== null && seen !== null && place <= seen,
     waitsFor: waiting?.waitsFor?.reason ?? null,
     refusal: waiting?.refusal ?? null,
