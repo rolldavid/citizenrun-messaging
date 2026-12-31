@@ -1,0 +1,289 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { Uuid } from '../types.ts';
+import { World, lyingServer } from '../testing/world.ts';
+import type { Device } from '../testing/world.ts';
+import { chatsOf } from './chats.ts';
+import { ServerRefusal } from './http-post.ts';
+
+// A chat is read, the server is asked, and something is written because of both. Whatever happened while
+// the answer was on its way is newer than what was read. Each test lets one thing happen just then.
+
+const HOUR = 3_600;
+let world = new World();
+afterEach(() => {
+  expect(world.unforeseen).toEqual([]);
+  world = new World();
+});
+
+async function pair(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
+  const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+  const chat = await ann.engine.begin(ben.account);
+  await ann.write(chat, 'one');
+  await ben.engine.sync();
+  await ben.engine.accept(chat);
+  await ben.write(chat, 'two');
+  await world.pass(60);
+  return { ann, ben, chat };
+}
+/**
+ * The next answer of the server to one kind of question is late: it was made, and is on its way until
+ * `comes` is called. `isUnderWay`: one is.
+ */
+function late(who: Device, isIt: (route: string) => boolean) {
+  let resolve = (): void => undefined;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  let isUnderWay = false;
+  world.office.onItsWay = async (route, device, isAnswer) => {
+    if (isUnderWay || !isAnswer || device !== who.id || !isIt(route)) return;
+    isUnderWay = true;
+    await promise;
+  };
+  return {
+    isUnderWay: () => isUnderWay,
+    comes: async (): Promise<void> => {
+      resolve();
+      await world.settled();
+    },
+  };
+}
+const viewOf = async (who: Device) => (await chatsOf(who.engine).list(null))[0];
+const lose = (): [Uuid, unknown][] => {
+  const lost = [...world.office.chats].filter(([, { kind }]) => kind === 'dm');
+  for (const [id] of lost) world.office.chats.delete(id);
+  return lost;
+};
+
+describe('whom somebody has blocked', () => {
+  it('is not undone by an answer from before', async () => {
+    const { ann, ben } = await pair();
+    const chats = chatsOf(ann.engine);
+    const asked = await chats.beforeBlocked(null);
+    // The answer is made here, and is late. The server hears of the block at once.
+    await chats.block({ person: ben.account, isBlocked: true });
+    await world.pass(60);
+    expect(world.office.blocks.size).toBe(1);
+    expect(await chats.setBlocked({ asked, people: [] })).toBe(true);
+    expect(await chats.list(null)).toEqual([]);
+    // Asked again, the server says what is true now.
+    const again = await chats.beforeBlocked(null);
+    expect(await chats.setBlocked({ asked: again, people: [] })).toBe(true);
+    expect(await chats.list(null)).toHaveLength(1);
+  });
+  it('is not undone by one that was made before the server had heard of it', async () => {
+    const { ann, ben } = await pair();
+    const chats = chatsOf(ann.engine);
+    world.office.fault = () => 'lost';
+    await chats.block({ person: ben.account, isBlocked: true });
+    await world.settled();
+    const asked = await chats.beforeBlocked(null);
+    world.office.fault = () => null;
+    await world.pass(HOUR);
+    expect(world.office.blocks.size).toBe(1);
+    await chats.setBlocked({ asked, people: [] });
+    expect(await chats.list(null)).toEqual([]);
+  });
+  it('is what the later one of two answers says, whichever comes first', async () => {
+    const { ann, ben } = await pair();
+    const chats = chatsOf(ann.engine);
+    const first = await chats.beforeBlocked(null);
+    const second = await chats.beforeBlocked(null);
+    expect(await chats.setBlocked({ asked: second, people: [ben.account] })).toBe(true);
+    expect(await chats.setBlocked({ asked: first, people: [] })).toBe(false);
+    expect(await chats.list(null)).toEqual([]);
+  });
+});
+
+describe('how much is unread', () => {
+  it.each([false, true])(
+    'is the same after a chat was lost, and there is one more text; it is there again: %s',
+    async (isBack) => {
+      const { ann, ben, chat } = await pair();
+      world.office.hasFrames = false;
+      for (let at = 0; at < 5; at += 1) await ann.write(chat, String(at));
+      await ben.engine.look();
+      await world.settled();
+      expect(await viewOf(ben)).toMatchObject({ unread: 5 });
+      const lost = lose();
+      await ann.write(chat, 'after');
+      for (let hour = 0; hour < 3; hour += 1) {
+        for (const who of [ann, ben]) await who.engine.look();
+        await world.pass(HOUR);
+      }
+      expect(await viewOf(ben)).toMatchObject({ unread: 6 });
+      if (isBack) {
+        lose();
+        for (const [id, one] of lost) world.office.chats.set(id, one as never);
+        for (let hour = 0; hour < 3; hour += 1) {
+          for (const who of [ann, ben]) await who.engine.look();
+          await world.pass(HOUR);
+        }
+        expect(ben.engine.kept.chats.has(chat)).toBe(true);
+        expect(await viewOf(ben)).toMatchObject({ unread: 6 });
+      }
+      // Seen up to the third of them, and then all.
+      const thread = await chatsOf(ben.engine).thread({
+        chat: ben.shown(chat),
+        before: null,
+        limit: 50,
+      });
+      const [, , third] = (thread?.lines ?? []).filter(
+        (line) =>
+          line.type === 'text' &&
+          !line.isOwn &&
+          line.content?.t === 'text' &&
+          line.content.body !== 'one',
+      );
+      if (third === undefined) throw new Error('He has read them.');
+      await chatsOf(ben.engine).markRead({ chat: ben.shown(chat), upTo: third.stands });
+      expect(await viewOf(ben)).toMatchObject({ unread: 3 });
+      const last = thread?.lines.at(-1);
+      if (last === undefined) throw new Error('no line');
+      await chatsOf(ben.engine).markRead({ chat: ben.shown(chat), upTo: last.stands });
+      expect(await viewOf(ben)).toMatchObject({ unread: 0 });
+    },
+  );
+});
+
+describe('a list of chats that is not whole', () => {
+  it('ends no chat that is missing in it', async () => {
+    const [ann, ben, eve] = [
+      await world.device('ann'),
+      await world.device('ben'),
+      await world.device('eve'),
+    ];
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    // Eve asks, and nobody has answered her.
+    const hers = await eve.engine.begin(ann.account);
+    await eve.write(hers, 'hello');
+    await ann.engine.look();
+    await world.settled();
+    let isCut = true;
+    lyingServer(world, (account, route, answer: object) => {
+      if (!isCut || account !== ann.account || route !== 'GET /chat-queues') return answer;
+      // A row nobody can read stands for the ones that are missing.
+      return { ...answer, queues: [{ of: 'no use' }] };
+    });
+    await ann.restart();
+    for (let hour = 0; hour < 3; hour += 1) {
+      await ann.engine.look();
+      await world.pass(HOUR);
+    }
+    expect(ann.chat(chat).isOver).toBe(false);
+    expect(ann.chat(hers).isOver).toBe(false);
+    isCut = false;
+    await ann.engine.look();
+    await world.settled();
+    expect(ann.chat(hers).isOver).toBe(false);
+  });
+});
+
+describe('while an answer is on its way', () => {
+  it('a text that leaves once more cannot be discarded: it may have arrived', async () => {
+    const { ann, ben, chat } = await pair();
+    let isRefused = false;
+    world.office.fault = (route, device) => {
+      if (isRefused || device !== ann.id || !route.endsWith('/texts')) return null;
+      isRefused = true;
+      return new ServerRefusal(409, 'epoch_over');
+    };
+    // The server has said no to the first try. The second one is taken, and nobody hears of it yet.
+    const held = late(ann, (route) => route.endsWith('/texts'));
+    const message = await ann.write(chat, 'three');
+    expect(held.isUnderWay()).toBe(true);
+    expect(await ann.engine.discard(message)).toBe(false);
+    await held.comes();
+    await ann.write(chat, 'four');
+    await world.pass(60);
+    expect((await ben.reads(chat)).slice(-2)).toEqual(['other: three', 'other: four']);
+  });
+
+  it('a no is not said of the next text when the one it was for is gone', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    let isRefused = false;
+    let isUnderWay = false;
+    let resolve = (): void => undefined;
+    const comes = new Promise<void>((done) => {
+      resolve = done;
+    });
+    world.office.fault = (route, device) => {
+      if (isRefused || device !== ann.id || route !== 'POST /chat-packages') return null;
+      isRefused = true;
+      return new ServerRefusal(400, 'invalid_request');
+    };
+    world.office.onItsWay = async (route, device) => {
+      if (isUnderWay || device !== ann.id || route !== 'POST /chat-packages') return;
+      isUnderWay = true;
+      await comes;
+    };
+    const first = await ann.write(chat, 'one');
+    expect(isUnderWay).toBe(true);
+    await ann.write(chat, 'two');
+    expect(await ann.engine.discard(first)).toBe(true);
+    resolve();
+    await world.pass(HOUR);
+    await ben.engine.look();
+    await world.settled();
+    expect(await ann.reads(chat)).toEqual(['me: two']);
+    const his = (await chatsOf(ben.engine).list(null))[0];
+    expect(await ben.reads(his?.chat ?? '')).toEqual(['other: two']);
+  });
+
+  it('two questions for a chat with one person begin one chat', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const { engine } = ann;
+    const [one, two] = await Promise.all([engine.begin(ben.account), engine.begin(ben.account)]);
+    expect(one).toBe(two);
+  });
+
+  it('a newer list that is named meanwhile is still asked for', async () => {
+    const { ann, ben, chat } = await pair();
+    const names = (number: number): Promise<void> =>
+      ann.engine.kept.move((move) => {
+        move.changeChat(chat, { newestLists: number });
+        return Promise.resolve();
+      });
+    // Its people are read once, so that the next answer is "nothing is newer".
+    await names(ann.chat(chat).lists + 1);
+    await ann.write(chat, 'three');
+    const { lists } = ann.chat(chat);
+    await names(lists + 1);
+    const held = late(ann, (route) => route.endsWith('/people'));
+    await ann.write(chat, 'four');
+    expect(held.isUnderWay()).toBe(true);
+    await names(lists + 5);
+    await held.comes();
+    expect(ann.chat(chat)).toMatchObject({ lists, newestLists: lists + 5 });
+    world.office.asked();
+    await ann.write(chat, 'five');
+    const asked = world.office.asked(ann.account).filter((route) => route.endsWith('/people'));
+    expect(asked.length).toBeGreaterThan(0);
+    await world.pass(HOUR);
+    expect(await ben.reads(chat)).toContain('other: five');
+  });
+
+  it('a code that is shown meanwhile is not ended by what was said of the one before', async () => {
+    const { ann } = await pair();
+    const web = await world.device('ann', 'Browser');
+    const [phone, browser] = [chatsOf(ann.engine), chatsOf(web.engine)];
+    const first = await browser.showCode(null);
+    const { request } = await phone.readCode({ text: first.text });
+    world.office.hasFrames = false;
+    await phone.connect({ request });
+    // The answer to the first one is on its way when the person asks for another code.
+    const held = late(web, (route) => route.startsWith('GET /chat-devices/pairings'));
+    void web.engine.sync();
+    await world.settled();
+    expect(held.isUnderWay()).toBe(true);
+    void web.engine.kept.move((move) => {
+      move.put('notes', 'code', '', 0, 'another one');
+      return Promise.resolve();
+    });
+    await held.comes();
+    expect(await web.engine.kept.get('notes', 'code')).toBe('another one');
+    expect((await browser.device(null)).hasCodeFailed).toBe(false);
+  });
+});

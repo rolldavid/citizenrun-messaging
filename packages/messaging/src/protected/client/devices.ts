@@ -55,6 +55,7 @@ export class DeviceSetup {
   readonly #now: () => UnixSeconds;
   readonly #newId: () => Uuid;
   #isReady = false;
+  #doubts = 0;
   #looking: Promise<boolean> | null = null;
   /** What this device is, as far as it knows. */
   state: DeviceState = 'new';
@@ -108,6 +109,7 @@ export class DeviceSetup {
     return this.#looking;
   }
   async #look(): Promise<boolean> {
+    const doubts = this.#doubts;
     const begun = await this.#kept.move(async (move) =>
       move.took(await this.#core.begin(this.#now())),
     );
@@ -154,7 +156,8 @@ export class DeviceSetup {
     const listed = own?.devices.find(({ device }) => device === self);
     this.isLinked = listed !== undefined && listed.addedBy !== self;
     if (packagesLeft < PROTECTED_LIMITS.packagesPerDevice / 2) await this.#givePackages();
-    this.#isReady = true;
+    // Somebody may have doubted it while the server was asked.
+    this.#isReady = doubts === this.#doubts;
     return true;
   }
 
@@ -241,7 +244,7 @@ export class DeviceSetup {
     if (request === null) return false;
     const found = await this.#post.pairing(request);
     if (found === null) {
-      await this.#endCode(isListed);
+      await this.#endCode(request, isListed);
       return false;
     }
     const { entries, answer, place } = found;
@@ -252,7 +255,9 @@ export class DeviceSetup {
     const { account } = this.#core.device;
     const { chat, period, conversation, room, lists } = own;
     try {
-      await this.#kept.move(async (move) => {
+      const isIt = await this.#kept.move(async (move) => {
+        // Another code is shown since then: this answer is none to that one.
+        if ((await move.get('notes', 'code')) !== request) return false;
         const expected = { chat, kind: 'own' as const, period, people: [account] };
         const join = { ...invitation, place, expected };
         const { own: status } = move.took(
@@ -270,12 +275,14 @@ export class DeviceSetup {
         });
         move.put('notes', 'code', '', 0, null);
         this.#kept.isOpen(chat, true);
+        return true;
       });
+      if (!isIt) return false;
     } catch (error) {
       if (!(error instanceof ProtectedError)) throw error;
       // Whoever answered did not see this code, or the server changed something. Another code is needed.
-      this.hasCodeFailed = error.code !== 'link_expired';
-      await this.#endCode(isListed);
+      const isEnded = await this.#endCode(request, isListed);
+      if (isEnded) this.hasCodeFailed = error.code !== 'link_expired';
       return false;
     }
     this.codeUntil = null;
@@ -285,13 +292,16 @@ export class DeviceSetup {
    * `isListed`: somebody let this device in, and the answer was not taken in time. No list takes a device
    * twice, so it needs new keys: from here on it counts as removed.
    */
-  async #endCode(isListed: boolean): Promise<void> {
-    this.codeUntil = null;
-    await this.#kept.move((move) => {
-      move.put('notes', 'code', '', 0, null);
+  async #endCode(request: Uuid, isListed: boolean): Promise<boolean> {
+    const isEnded = await this.#kept.move(async (move) => {
       if (isListed) move.put('notes', 'late', '', 0, true);
-      return Promise.resolve();
+      // Another one is shown since then, and goes on.
+      if ((await move.get('notes', 'code')) !== request) return false;
+      move.put('notes', 'code', '', 0, null);
+      return true;
     });
+    if (isEnded || isListed) this.codeUntil = null;
+    return isEnded;
   }
 
   /**
@@ -337,6 +347,7 @@ export class DeviceSetup {
 
   /** The server does not take this session for the device any more: the next round looks again. */
   doubt(): void {
+    this.#doubts += 1;
     this.#isReady = false;
   }
 

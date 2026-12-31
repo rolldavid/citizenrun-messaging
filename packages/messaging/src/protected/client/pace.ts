@@ -79,6 +79,8 @@ export const CLIENT_PACE = {
    */
   wordsAgainSeconds: 30 * 24 * 3_600,
   wordsAgainAtOnce: 50,
+  /** Questions to the server whom this person has blocked, without an answer yet. */
+  blockedAsksAtOnce: 10,
   /** An id from further ahead was made by nobody. */
   clocksDifferSeconds: 600,
   /** After the server put off new keys for a chat, it is asked again so much later. */

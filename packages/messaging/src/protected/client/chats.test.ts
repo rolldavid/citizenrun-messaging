@@ -326,12 +326,12 @@ describe('Block and Report', () => {
 
   it('takes over what the application knows of blocks, but for the last word of this device', async () => {
     const { ann, bens } = await friends();
-    await bens.setBlocked({ people: [ann.account] });
+    await bens.setBlocked({ asked: await bens.beforeBlocked(null), people: [ann.account] });
     expect(await bens.list(null)).toEqual([]);
     world.office.fault = () => 'lost';
-    await bens.setBlocked({ people: [] });
+    await bens.setBlocked({ asked: await bens.beforeBlocked(null), people: [] });
     await bens.block({ person: ann.account, isBlocked: true });
-    await bens.setBlocked({ people: [] });
+    await bens.setBlocked({ asked: await bens.beforeBlocked(null), people: [] });
     expect(await bens.list(null)).toEqual([]);
   });
 });

@@ -73,8 +73,13 @@ export interface ProtectedChats {
   block: (ask: { person: Uuid; isBlocked: boolean }) => Promise<null>;
   /** Blocks as well. The id is made by the application: the same report twice is one. */
   report: (ask: { id: Uuid; person: Uuid }) => Promise<null>;
-  /** Everybody this person has blocked, whenever the application has read it. */
-  setBlocked: (ask: { people: readonly Uuid[] }) => Promise<null>;
+  /** Asked first of all, whenever the application is about to ask the server whom this person has blocked. */
+  beforeBlocked: (ask: null) => Promise<Uuid>;
+  /**
+   * What the server has answered, with what `beforeBlocked` gave. Whoever was blocked or unblocked here
+   * since then stays so. False: a later answer is there already, and nothing was taken.
+   */
+  setBlocked: (ask: { asked: Uuid; people: readonly Uuid[] }) => Promise<boolean>;
 
   /** What the server calls somebody, whenever a screen shows it. `PersonView.named` tells of a change. */
   sawNames: (ask: {
@@ -194,10 +199,8 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.report(id, person);
       return null;
     },
-    async setBlocked({ people }) {
-      await engine.setBlocked(people);
-      return null;
-    },
+    beforeBlocked: () => engine.beforeBlocked(),
+    setBlocked: ({ asked, people }) => engine.setBlocked(asked, people),
     async numbers({ person }) {
       const { digits, code } = await core.numbers.make(person, engine.now());
       return { digits, code, person: await personOf(person) };
@@ -301,6 +304,7 @@ const QUESTIONS = {
   accept: true,
   block: true,
   report: true,
+  beforeBlocked: true,
   setBlocked: true,
   numbers: true,
   match: true,

@@ -168,18 +168,6 @@ export const CHANGE_IS_IN = { pending: null, refusals: null, spare: null } as co
  */
 export const isAsked = ({ isRequest, newestOther, status, waitsForYes }: ChatRow): boolean =>
   waitsForYes && (isRequest || status !== null || newestOther !== null);
-/** Of a row or a note that was stored before the fact was. */
-export const waitedForYes = ({
-  kind = 'dm',
-  isAccepted = false,
-  isNew = false,
-  isRequest = false,
-  status = null,
-}: Partial<ChatRow>): boolean =>
-  kind === 'dm' &&
-  !isAccepted &&
-  !isNew &&
-  (status === null ? isRequest : status.state === 'request');
 /**
  * Whether the server names an invitation that is worth a try: not one that was tried in vain, nor one from
  * before a period this device has begun itself and has no answer to yet.
@@ -201,6 +189,29 @@ export const isDeclined = ({ isOver, cleared, newestOther }: ChatRow): boolean =
 /** Two chats of the same two people. */
 export const isPair = (one: readonly Uuid[], two: readonly Uuid[]): boolean =>
   one.length === 2 && two.length === 2 && one.every((each) => two.includes(each));
+
+// Between reading a row and writing something for it the server is asked, and much can happen meanwhile.
+// These say whether what is there now is still what was read.
+
+/** The same people, in the same period of the same chat. */
+export const isStill = (was: ChatRow, now: ChatRow): boolean =>
+  was.chat === now.chat &&
+  was.kind === now.kind &&
+  (was.kind === 'dm'
+    ? was.people.length === now.people.length && was.people.every((one) => now.people.includes(one))
+    : true) &&
+  was.status?.period === now.status?.period;
+export function isSamePending(one: OutgoingChange | null, two: OutgoingChange | null): boolean {
+  if (one === null || two === null) return one === two;
+  const [first, second] = [one, two].map(({ way, prepared }) => {
+    const { chat, period, epoch } = prepared;
+    const at = 'sendNumber' in prepared ? prepared.sendNumber : prepared.place;
+    return [way, chat, period, epoch, at].join('/');
+  });
+  return first === second;
+}
+export const isSameEnvelope = (one: OutgoingText | null, two: OutgoingText | null): boolean =>
+  one?.period === two?.period && one?.epoch === two?.epoch && one?.sendNumber === two?.sendNumber;
 
 export type LastLine = {
   message: Uuid;

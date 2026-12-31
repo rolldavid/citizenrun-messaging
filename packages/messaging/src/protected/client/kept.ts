@@ -11,7 +11,8 @@ import type {
   StateRecord,
 } from '../types.ts';
 import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from './bytes.ts';
-import { UNPLACED, keyOfNote, newChat, waitedForYes } from './rows.ts';
+import { UNPLACED, isSameEnvelope, isSamePending, isStill, keyOfNote } from './rows.ts';
+import type { OutgoingChange } from './post.ts';
 import type { ChatRow, Line, LineStand, OutgoingRow, TextRow } from './rows.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Why } from './rests.ts';
@@ -208,6 +209,14 @@ export class Move {
   outgoing(message: Uuid): Promise<OutgoingRow | null> {
     return this.get('outgoing', message) as Promise<OutgoingRow | null>;
   }
+  /**
+   * A text that waited when somebody read it, as it waits now. Null: it waits no more, or in another chat,
+   * or it was encrypted anew. What was decided for it then is not done any more.
+   */
+  async stillWaits(was: OutgoingRow): Promise<OutgoingRow | null> {
+    const now = await this.outgoing(was.message);
+    return now?.chat === was.chat && isSameEnvelope(now.sealed, was.sealed) ? now : null;
+  }
   putOutgoing(row: OutgoingRow): void {
     this.put('outgoing', row.message, row.chat, row.number, row);
   }
@@ -273,9 +282,7 @@ export class Kept {
   async begin(): Promise<void> {
     for (const row of await this.list('chats', '')) {
       const chat = row.value as ChatRow;
-      // One an earlier version of the application has stored may lack what is new.
-      const before = { ...newChat(chat.chat, chat.kind), waitsForYes: waitedForYes(chat) };
-      this.chats.set(chat.chat, { ...before, ...chat });
+      this.chats.set(chat.chat, chat);
     }
     this.blocked = new Set((await this.get('notes', BLOCKED)) as Uuid[] | null);
     for (const { value } of await this.list('chats', LEADS)) {
@@ -432,6 +439,31 @@ export class Kept {
       return given;
     });
   }
+  /**
+   * The way to write what was decided before the server was asked. `was`: the chat as it was read then. It
+   * says only which chat was meant, and nothing of it is written back: `work` is given the row of now. When
+   * the chat is another one by then, of other people or in another period, nothing is done. True: it was.
+   */
+  still(was: ChatRow, work: (move: Move, now: ChatRow) => Promise<unknown>): Promise<boolean> {
+    return this.move(async (move) => {
+      const now = move.chat(was.chat);
+      if (now === null || !isStill(was, now)) return false;
+      return (await work(move, now)) !== false;
+    });
+  }
+  /** The same for a change or a beginning of this device: only while it is the one that is on its way. */
+  stillPending(
+    chat: Uuid,
+    pending: OutgoingChange,
+    work: (move: Move, now: ChatRow) => Promise<unknown>,
+  ): Promise<boolean> {
+    return this.move(async (move) => {
+      const now = move.chat(chat);
+      if (now === null || !isSamePending(now.pending, pending)) return false;
+      return (await work(move, now)) !== false;
+    });
+  }
+
   /** Ends when every move that was asked for has. */
   async settled(): Promise<void> {
     await this.#turn;

@@ -5,7 +5,7 @@ import type { Kept, Move } from './kept.ts';
 import { ServerFault } from './post.ts';
 import type { KnownList, PersonsLists, Post } from './post.ts';
 import { keyOfNote } from './rows.ts';
-import type { NoteRow, WaitReason } from './rows.ts';
+import type { ChatRow, NoteRow, WaitReason } from './rows.ts';
 import { inParts } from './rests.ts';
 import { unsureAfterKeys } from './unsure.ts';
 
@@ -54,11 +54,12 @@ export class Lists {
   }
 
   /** The server has nothing newer than this device: what somebody named may come later. */
-  #isNewest(chat: Uuid): Promise<void> {
-    return this.#kept.move((move) => {
-      const row = move.chat(chat);
-      if (row !== null && row.newestLists > row.lists) {
-        move.changeChat(chat, { newestLists: row.lists });
+  #isNewest(was: ChatRow): Promise<boolean> {
+    return this.#kept.still(was, (move, now) => {
+      // It may have been named, or a text may have told of it, after the server had answered.
+      const isSame = now.newestLists === was.newestLists && now.lists === was.lists;
+      if (isSame && now.newestLists > now.lists) {
+        move.changeChat(now.chat, { newestLists: now.lists });
       }
       return Promise.resolve();
     });
@@ -69,10 +70,11 @@ export class Lists {
    * taken is asked for again the next time.
    */
   async read(chat: Uuid, isAgain = false): Promise<Learned> {
-    const since = isAgain ? 0 : (this.#kept.chats.get(chat)?.lists ?? 0);
+    const was = this.#kept.chats.get(chat);
+    const since = isAgain ? 0 : (was?.lists ?? 0);
     const news = await this.#post.people(chat, since);
     if (news === null) {
-      if (!isAgain) await this.#isNewest(chat);
+      if (!isAgain && was !== undefined) await this.#isNewest(was);
       return 'known';
     }
     const wanted: KnownList[] = [];
@@ -90,10 +92,10 @@ export class Lists {
       }
     }
     const learned = await this.learn(wanted);
-    if (learned === 'known') {
-      await this.#kept.move(async (move) => {
-        const row = move.chat(chat);
-        if (row === null) return;
+    if (learned === 'known' && was !== undefined) {
+      // Read for the people it had then. Of others nothing is known by it.
+      await this.#kept.still(was, async (move, row) => {
+        if (row.lists > news.lists) return;
         move.changeChat(chat, { lists: news.lists, wantsChange: true });
         if (row.status === null || row.status.state === 'broken') return;
         const absent = news.people.flatMap(({ account, absent: devices }) =>
