@@ -324,7 +324,9 @@ export function deviceLists(
         leavesSessions,
       });
     }
-    if (newest.deviceClass !== 'recovery' && newest.action !== 'remove') {
+    // By what it does: whoever takes something off can name any class beside it.
+    const brings = newest.action !== 'remove' && newest.action !== 'recovery_remove';
+    if (brings && newest.deviceClass !== 'recovery') {
       if (!(await insertDevice(tx, { accountId, newest, sessionId: comer, now }))) {
         throw new DeviceIdTakenError();
       }

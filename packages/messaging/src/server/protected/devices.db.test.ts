@@ -267,14 +267,18 @@ describe('the list of an account', () => {
   const listOf = async (one: Phone) => {
     const list = await readDeviceList(db(), { accountId: one.account });
     let last = readFake<Entry>(list?.entries.at(-1) ?? new Uint8Array(), 'entry');
-    const add = async (action: Entry['action'], device: string) => {
+    const add = async (
+      action: Entry['action'],
+      device: string,
+      deviceClass: Entry['deviceClass'] = action.startsWith('recovery_') ? 'recovery' : 'ios',
+    ) => {
       const entry = makeFake({
         ...last,
         number: last.number + 1,
         previous: entryHash(last),
         action,
         device,
-        deviceClass: action.startsWith('recovery_') ? 'recovery' : 'ios',
+        deviceClass,
         by: one.core.device.device,
         touchedBy: action === 'recovery_remove' ? device : null,
         request: undefined as never,
@@ -295,6 +299,16 @@ describe('the list of an account', () => {
     };
     return { add, number: () => last.number };
   };
+
+  it('gets no device from an entry that takes a passkey off, whatever class that names', async () => {
+    const one = await firstPhone(db());
+    const { add } = await listOf(one);
+    const recovery = randomUUID();
+    await add('recovery_add', recovery);
+    expect(await add('recovery_remove', recovery, 'ios')).toMatchObject({ ok: true });
+    const devices = await readDevices(db(), { accountId: one.account, sessionId: one.session });
+    expect(devices).toMatchObject([{ device: one.core.device.device, isThis: true }]);
+  });
 
   it('names no device and no recovery key by an id that no answer can carry', async () => {
     const invalid = { ok: false, code: 'list_invalid' };
