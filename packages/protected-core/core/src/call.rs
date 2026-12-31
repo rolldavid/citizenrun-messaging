@@ -28,6 +28,12 @@ struct Now {
     now: u64,
 }
 #[derive(Deserialize)]
+struct Show {
+    #[serde(default)]
+    list: Option<Hex<48>>,
+    now: u64,
+}
+#[derive(Deserialize)]
 struct OfChat {
     chat: Uid,
     now: u64,
@@ -245,7 +251,10 @@ impl Core {
                 let of: OfAccount = read(input)?;
                 Ok(json!({ "value": answer(self.contact(&of.account.0, of.now))? }))
             }
-            "link.show" => answer(self.link_show(read::<Now>(input)?.now)?),
+            "link.show" => {
+                let of: Show = read(input)?;
+                answer(self.link_show(of.list.map(|list| list.0), of.now)?)
+            }
             "link.read" => {
                 let code: ReadCode = read(input)?;
                 Ok(

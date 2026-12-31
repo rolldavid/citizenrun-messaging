@@ -171,6 +171,8 @@ type Offer = {
   device: Uuid;
   deviceClass: DeviceClass;
   expiresAt: number;
+  /** The identity of the list it expects to come onto. */
+  list: string | null;
 };
 type Package = { is: 'package' } & DeviceRef & {
     deviceClass: DeviceClass;
@@ -1431,13 +1433,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
 
   /** Requests this device has read and may approve. */
   const requests = new Map<Uuid, { offer: Offer; secret: string }>();
-  const newOffer = (now: number): Offer => ({
+  const newOffer = (now: number, list: string | null): Offer => ({
     is: 'offer',
     request: id(),
     account,
     device: own.device,
     deviceClass,
     expiresAt: now + PROTECTED_LIMITS.linkSeconds,
+    list,
   });
   /** The old device has the first ten minutes to answer, the new one ten more to fetch it. */
   const isOver = ({ expiresAt }: Offer, now: number): boolean =>
@@ -1865,9 +1868,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     },
 
     link: {
-      show: (now) =>
+      show: (now, list = null) =>
         call(() => {
-          const offer = newOffer(now);
+          const offer = newOffer(now, list);
           const secret = fakeHash(id());
           own.link = { offer, secret };
           own.state = 'linking';
@@ -1891,6 +1894,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (
             offer.request !== request ||
             offer.account !== account ||
+            (offer.list !== null && offer.list !== identityOf(own)) ||
             fakeHash(JSON.stringify(offer)) !== hash
           ) {
             return refuse('link_mismatch');

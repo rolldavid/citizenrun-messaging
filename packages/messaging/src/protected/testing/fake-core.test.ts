@@ -579,7 +579,12 @@ describe('the core of tests', () => {
     const { ann, ben, server } = await pair();
     await ben.core.chats.acceptRequest(CHAT, NOW);
     const tablet = await device(server, ANN);
-    const code = await tablet.core.link.show(NOW);
+    // The server names the list the tablet is to expect. A false one lets nobody in.
+    const ofAnother = await tablet.core.link.show(NOW, (await ben.core.lists.own(NOW))?.identity);
+    const refused = ann.core.link.read(ofAnother.text, ofAnother.offer, NOW);
+    await expect(refused).rejects.toMatchObject({ code: 'link_mismatch' });
+    const { identity = null } = (await ann.core.lists.own(NOW)) ?? {};
+    const code = await tablet.core.link.show(NOW, identity);
     await expect(ben.core.link.read(code.text, code.offer, NOW)).rejects.toMatchObject({
       code: 'link_mismatch',
     });

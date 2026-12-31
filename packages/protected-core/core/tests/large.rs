@@ -96,7 +96,7 @@ struct Person {
 /// One more device of a person comes in by its code. `place` is the last one in the own group.
 fn link(first: &mut Core, entries: &mut Vec<Raw>, place: &mut u64) -> Core {
     let mut new = device(Uid(first.name().account));
-    let code = new.link_show(now()).unwrap();
+    let code = new.link_show(None, now()).unwrap();
     first.link_read(&code.text, &code.offer.0, now()).unwrap();
     let approval = first.link_approve(&code.request.0, now()).unwrap();
     entries.push(Raw(approval.entry.entry));

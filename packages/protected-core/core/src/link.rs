@@ -16,13 +16,15 @@ use crate::crypto::{Crypto, Key, Sealed};
 use crate::error::{Error, Result};
 use crate::json::{base64, unbase64, Hex, Raw, Uid};
 use crate::limits::{max, CONTRACT_VERSION, LINK_ANSWER_SECONDS, LINK_SECONDS};
-use crate::lists::{claims, comer_content, sign_comer, Action, Class, List, COMER};
+use crate::lists::{claims, comer_content, sign_comer, Action, Class, Comer, List, COMER, NO_LIST};
 use crate::names::{read_package, Name};
 use crate::state::DeviceState;
 use crate::wire::{Format, Hash, Id, Reader, Writer};
 
 const PREFIX: &str = "pc-link1:";
 const ANSWER: &str = "Link answer";
+/// The version of an offer.
+const OFFER: u16 = 2;
 
 /// What a new device offers. Whoever saw its hash in the code knows that all of it is the device's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,12 +38,14 @@ pub struct Offer {
     pub answer_key: Vec<u8>,
     pub expires_at: u64,
     pub contract: u16,
+    /// The list the device expects to come onto, or `NO_LIST`.
+    pub expects: Hash,
     /// The signature that goes into the entry.
     pub comer: Vec<u8>,
 }
 impl Offer {
     pub fn bytes(&self) -> Vec<u8> {
-        Writer::new(Format::LinkOffer)
+        Writer::of_version(Format::LinkOffer, OFFER)
             .raw(&self.request)
             .raw(&self.name.account)
             .raw(&self.name.device)
@@ -51,13 +55,18 @@ impl Offer {
             .vec(&self.answer_key)
             .u64(self.expires_at)
             .u16(self.contract)
+            .raw(&self.expects)
             .vec(&self.comer)
             .done()
     }
 
     /// Reads an offer and checks what the device claims about itself.
     pub fn read(crypto: &Crypto, bytes: &[u8], now: u64) -> Result<Self> {
-        let mut r = Reader::new(Format::LinkOffer, bytes, max::LINK_OFFER)?;
+        let (mut r, version) = Reader::up_to(Format::LinkOffer, OFFER, bytes, max::LINK_OFFER)?;
+        // An offer lives for minutes, and one that does not name a list could be shown to another.
+        if version != OFFER {
+            return Err(Error::LinkMismatch);
+        }
         let offer = Self {
             request: r.id()?,
             name: Name {
@@ -70,6 +79,7 @@ impl Offer {
             answer_key: r.vec()?.to_vec(),
             expires_at: r.count()?,
             contract: r.u16()?,
+            expects: r.array()?,
             comer: r.vec()?.to_vec(),
         };
         r.end()?;
@@ -83,6 +93,7 @@ impl Offer {
             offer.class,
             Some(offer.request),
             &offer.key,
+            Some(offer.expects),
         );
         crypto.verify(&offer.key, COMER, &content, &offer.comer)?;
         let (package, name) = read_package(crypto, &offer.package, now)?;
@@ -209,14 +220,16 @@ pub struct LinkApproval {
 }
 
 impl Core {
-    /// The new device. Another call makes another code and ends the one before.
-    pub fn link_show(&mut self, now: u64) -> Result<LinkCode> {
+    /// The new device. Another call makes another code and ends the one before. `list`: the identity of the
+    /// account's list as the server names it. The word of a server that names a false one lets nobody in.
+    pub fn link_show(&mut self, list: Option<Hash>, now: u64) -> Result<LinkCode> {
         if !matches!(self.device.state, DeviceState::New | DeviceState::Linking) {
             return Err(Error::DeviceNotActive);
         }
         let keys = self.device.keys.pair()?;
         let name = self.name();
         let request = self.crypto.id()?;
+        let expects = list.unwrap_or(NO_LIST);
         self.packages = OpenMlsRustCrypto::default();
         let package = self.package(false, now)?;
         let answer = self.crypto.new_hpke_keys()?;
@@ -229,7 +242,8 @@ impl Core {
             answer_key: answer.public.clone(),
             expires_at: now + LINK_SECONDS,
             contract: CONTRACT_VERSION,
-            comer: self.sign_comer_for(&keys, request)?,
+            expects,
+            comer: self.sign_comer_for(&keys, request, expects)?,
         };
         let bytes = offer.bytes();
         let code = Code {
@@ -253,7 +267,12 @@ impl Core {
             expires_at: offer.expires_at,
         })
     }
-    fn sign_comer_for(&self, keys: &SignatureKeyPair, request: Id) -> Result<Vec<u8>> {
+    fn sign_comer_for(
+        &self,
+        keys: &SignatureKeyPair,
+        request: Id,
+        expects: Hash,
+    ) -> Result<Vec<u8>> {
         let Name { account, device } = self.name();
         sign_comer(
             &self.crypto,
@@ -262,6 +281,7 @@ impl Core {
             device,
             self.class,
             Some(request),
+            expects,
         )
     }
 
@@ -275,6 +295,9 @@ impl Core {
         }
         let offer = Offer::read(&self.crypto, offer, now)?;
         if offer.request != code.request || offer.name.account != self.known.account {
+            return Err(Error::LinkMismatch);
+        }
+        if ![NO_LIST, self.own()?.identity].contains(&offer.expects) {
             return Err(Error::LinkMismatch);
         }
         if offer.expires_at < now {
@@ -324,7 +347,11 @@ impl Core {
                 offer.name.device,
                 offer.class,
                 &offer.key,
-                Some((&offer.comer, Some(offer.request))),
+                Some(Comer {
+                    signature: &offer.comer,
+                    request: Some(offer.request),
+                    expects: offer.expects,
+                }),
                 now,
             )?,
         };
@@ -507,7 +534,7 @@ mod tests {
     #[test]
     fn the_secret_of_a_code_that_was_shown_goes_with_its_time_and_with_a_new_beginning() {
         let mut core = device();
-        core.link_show(*NOW).unwrap();
+        core.link_show(None, *NOW).unwrap();
         assert!(on_disk(&mut core));
         core.begin(*NOW + LINK_ANSWER_SECONDS).unwrap();
         assert!(core.device.link.is_some());
@@ -515,7 +542,7 @@ mod tests {
         assert!(core.device.link.is_none() && !on_disk(&mut core));
         assert_eq!(core.state(), DeviceState::Linking);
 
-        core.link_show(*NOW).unwrap();
+        core.link_show(None, *NOW).unwrap();
         let entry = core.list_reset(*NOW).unwrap().entry;
         core.list_accepted(&entry, *NOW).unwrap();
         assert!(core.device.link.is_none() && !on_disk(&mut core));
@@ -527,7 +554,7 @@ mod tests {
         let entry = old.list_first(*NOW).unwrap().entry;
         old.list_accepted(&entry, *NOW).unwrap();
         let mut new = device();
-        let code = new.link_show(*NOW).unwrap();
+        let code = new.link_show(None, *NOW).unwrap();
         let read = |old: &mut Core| {
             old.link_read(&code.text, &code.offer.0, *NOW).unwrap();
             assert_eq!(old.requests.len(), 1);
@@ -543,7 +570,11 @@ mod tests {
 
         read(&mut old);
         let offer = old.requests[&code.request.0].0.clone();
-        let comer = Some((&offer.comer[..], Some(offer.request)));
+        let comer = Some(Comer {
+            signature: &offer.comer,
+            request: Some(offer.request),
+            expects: offer.expects,
+        });
         let name = offer.name.device;
         let entry = old.sign_own(Action::Add, name, offer.class, &offer.key, comer, *NOW);
         old.list_accepted(&entry.unwrap().entry, *NOW).unwrap();

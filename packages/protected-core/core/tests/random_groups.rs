@@ -427,7 +427,7 @@ impl World {
         }
         let (now, chat) = (self.now, self.own_chat(who));
         let mut new = Device::new(who, now);
-        let code = new.core.link_show(now).unwrap();
+        let code = new.core.link_show(None, now).unwrap();
         let old = &mut self.devices[devices[0]];
         old.core.link_read(&code.text, &code.offer.0, now).unwrap();
         let approval = old.core.link_approve(&code.request.0, now);

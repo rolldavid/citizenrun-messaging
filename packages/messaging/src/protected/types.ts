@@ -114,7 +114,8 @@ export const PROTECTED_BYTES_MAX = {
 /** Every format of our own starts with its number and the version of its layout, 16 bits each. */
 export const PROTECTED_FORMATS = {
   deviceName: { number: 1, version: 1 },
-  listEntry: { number: 2, version: 1 },
+  /** Version 2 of an entry with which a device comes onto the list, 1 of every other one. */
+  listEntry: { number: 2, version: 2 },
   roster: { number: 4, version: 1 },
   binding: { number: 5, version: 1 },
   /** Versions 1 and 2 are read as well. The part beside the encryption stays at version 1. */
@@ -128,7 +129,7 @@ export const PROTECTED_FORMATS = {
   archivePiece: { number: 14, version: 1 },
   record: { number: 15, version: 1 },
   logValue: { number: 16, version: 1 },
-  linkOffer: { number: 17, version: 1 },
+  linkOffer: { number: 17, version: 2 },
   rosterChange: { number: 19, version: 1 },
   logState: { number: 20, version: 1 },
   listHead: { number: 21, version: 1 },
@@ -1162,8 +1163,12 @@ export interface ProtectedCore {
   };
 
   readonly link: {
-    /** The new device. */
-    show(now: UnixSeconds): Promise<LinkCode>;
+    /**
+     * The new device. `list`: the identity of the account's list, as the server names it, which this device
+     * signs with the rest, so that its words count on no other list. Null when the server names none. When
+     * it names a false one, the old device says `link_mismatch`.
+     */
+    show(now: UnixSeconds, list?: Hash | null): Promise<LinkCode>;
     /** The old device, from its devices screen alone. */
     read(text: string, offer: Uint8Array, now: UnixSeconds): Promise<LinkRequestView>;
     /** After the person unlocked the phone. */

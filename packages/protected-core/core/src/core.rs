@@ -14,7 +14,7 @@ use crate::crypto::{Crypto, Key};
 use crate::error::{Error, Result};
 use crate::json::{json_of, Hex, Raw, Uid};
 use crate::limits::*;
-use crate::lists::{self, Action, Class, Entry, List, Listed};
+use crate::lists::{self, Action, Class, Comer, Entry, List, Listed};
 use crate::log::{History, Log, LogEntry, LogName, LogProof, LogValue, ProofType, SignedState};
 use crate::names::{read_package, Name, SUITE};
 use crate::proof::DeviceProof;
@@ -577,6 +577,7 @@ impl Core {
             request: None,
             contract: CONTRACT_VERSION,
             gone: None,
+            expects: None,
         }
     }
 
@@ -638,15 +639,16 @@ impl Core {
         device: Id,
         class: Class,
         key: &[u8],
-        comer: Option<(&[u8], Option<Id>)>,
+        comer: Option<Comer<'_>>,
         now: u64,
     ) -> Result<SignedEntry> {
         if self.entry_pending(self.own()?).is_some() {
             return Err(Error::EntryPending);
         }
         let mut entry = self.entry(action, device, class, key, now);
-        entry.request = comer.and_then(|(_, request)| request);
-        let signature = comer.map(|(signature, _)| signature);
+        entry.request = comer.as_ref().and_then(|comer| comer.request);
+        entry.expects = comer.as_ref().map(|comer| comer.expects);
+        let signature = comer.map(|comer| comer.signature);
         self.signed(entry.put(&self.crypto, &self.device.keys.pair()?, signature)?)
     }
 
@@ -699,20 +701,27 @@ impl Core {
             return Err(Error::DeviceNotActive);
         }
         let (id, keys) = (self.crypto.id()?, self.crypto.new_keys()?);
-        let comer = lists::sign_comer(
+        let expects = self.own()?.identity;
+        let signature = lists::sign_comer(
             &self.crypto,
             &keys,
             self.known.account,
             id,
             self.class,
             None,
+            expects,
         )?;
+        let comer = Comer {
+            signature: &signature,
+            request: None,
+            expects,
+        };
         let signed = self.sign_own(
             Action::Replace,
             id,
             self.class,
             keys.public(),
-            Some((&comer, None)),
+            Some(comer),
             now,
         )?;
         self.device.next = Some((Uid(id), Keys::of(&keys)?));

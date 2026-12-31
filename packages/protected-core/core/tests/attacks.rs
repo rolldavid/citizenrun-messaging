@@ -1051,6 +1051,7 @@ fn an_answer_brings_one_new_identity_and_nobody_is_shut_out_by_many() {
             request: None,
             contract: 1,
             gone: None,
+            expects: None,
         };
         entry.sign(&crypto, &keys, None).unwrap()
     };
@@ -1144,6 +1145,7 @@ fn false_first(account: Uid, device: Id) -> (Raw, SignatureKeyPair) {
         request: None,
         contract: 1,
         gone: None,
+        expects: None,
     };
     (Raw(entry.sign(&crypto, &keys, None).unwrap()), keys)
 }
@@ -1284,7 +1286,7 @@ fn a_device_does_not_forget_its_own_list_either() {
     assert_eq!(made, Err(Error::OwnListFraud));
     let mut other = Core::open(BEN.0, Class::Web, key(), Vec::new(), None).unwrap();
     other.begin(now()).unwrap();
-    let code = other.link_show(now()).unwrap();
+    let code = other.link_show(None, now()).unwrap();
     let read = ben.core.link_read(&code.text, &code.offer.0, now());
     assert_eq!(read.map(|_| ()), Err(Error::OwnListFraud));
     assert_eq!(ben.core.state(), DeviceState::Active);
