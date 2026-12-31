@@ -9,6 +9,7 @@ import {
   readCopyFronts,
   readCopyPieces,
   readListOfCopy,
+  readSigningKeys,
   writeCopyPieces,
 } from './copy.ts';
 import type { PasskeyIn } from './copy.ts';
@@ -105,15 +106,18 @@ it('is taken from the real core, and nothing that no device sealed for its place
   const back = await device();
   const reader = { credential: passkey.credential, isRemoved: false };
   const [stored] = await readCopies(db(), { accountId, reader, now });
-  if (stored === undefined || stored.signingKey === null) {
+  const { credential } = passkey;
+  const [signing] = await readSigningKeys(db(), { accountId, credential, now });
+  if (stored === undefined || signing === undefined) {
     throw new Error('The passkey has no copy.');
   }
-  const { id: copyId, version: upTo, signingKey, keys } = stored;
-  const fronts = await readCopyFronts(db(), { copyId, upTo, now });
+  const { id: copyId, version: upTo, keys } = stored;
+  const all = { copyId, upTo, before: null, bytes: 1_000_000, now };
+  const { fronts } = await readCopyFronts(db(), all);
   const restored = await back.recovery.restore(
     await hold(back, 1, at),
     {
-      passkey: sent(signingKey),
+      passkey: sent(signing.sealed),
       entries: await listOf(copyId),
       copies: keys.map(({ version, sealed }) => ({ version, sealed: sent(sealed) })),
       fronts: fronts.map(({ data }) => sent(data)),

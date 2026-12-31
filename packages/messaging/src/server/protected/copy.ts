@@ -28,8 +28,10 @@ export const COPY_PIECES_MAX = 32_768;
 export const COPY_BYTES_MAX = 1024 * 1024 * 1024;
 /** So long a copy that was set aside can still be opened. */
 export const COPY_ASIDE_DAYS = 30;
-/** Keys of one copy that come at once, the newest first. */
+/** Versions of the key of one copy that come at once, the newest first. */
 export const COPY_KEYS_AT_ONCE = 5;
+/** As many versions as the core gives a key. */
+export const COPY_VERSIONS_MAX = 256;
 /** With so many set aside no new one begins. So nobody pushes one out by starting over again and again. */
 export const COPIES_ASIDE_MAX = 5;
 /** So long a place is held for an upload. The leave to upload has to end well before. */
@@ -114,6 +116,9 @@ export function isForAll(keys: readonly CopyKey[], devices: readonly Uuid[]): bo
   return keys.length === left.size && keys.every((key) => left.delete(key.to) && isSound(key));
 }
 const idsOf = ({ devices }: CheckedList): Uuid[] => devices.map(({ device }) => device);
+/** Those the key can be sealed for. */
+const idsWithKey = ({ devices }: CheckedList): Uuid[] =>
+  devices.filter(({ hasCopyKey }) => hasCopyKey !== false).map(({ device }) => device);
 
 /** Whether a passkey comes with the entry that needs one, and with no other. */
 export const isRightPasskey = (
@@ -127,6 +132,39 @@ export const isRightPasskey = (
       passkey.credential.length <= CREDENTIAL_BYTES &&
       passkey.sealed.length > 0 &&
       passkey.sealed.length <= PROTECTED_BYTES_MAX.recoveryKey;
+
+/** The id of a signing key is used once: what is sealed for it is never replaced. */
+export async function isKnownPasskey(
+  tx: Tx,
+  { account, identity, newest }: CheckedList,
+): Promise<boolean> {
+  if (newest.action !== 'recovery_add') {
+    return false;
+  }
+  // index: chat_passkey_keys_pkey
+  const rows = await tx.execute<{ one: number }>(
+    sql`select 1 as one from chat_passkey_keys
+        where account_id = ${account}::uuid and identity = ${bytesParam(bytesOfHex(identity))}
+          and key_id = ${newest.device}::uuid`,
+    'objects',
+  );
+  return rows.length > 0;
+}
+
+/** Whether the passkey that signed this may still do so: not once it has left the account. */
+export async function canPasskeySign(
+  tx: Tx,
+  { account, identity, newest }: CheckedList,
+): Promise<boolean> {
+  // index: chat_passkey_keys_pkey
+  const rows = await tx.execute<{ one: number }>(
+    sql`select 1 as one from chat_passkey_keys
+        where account_id = ${account}::uuid and identity = ${bytesParam(bytesOfHex(identity))}
+          and key_id = ${newest.by}::uuid and gone_at is null`,
+    'objects',
+  );
+  return rows.length > 0;
+}
 
 async function countAside(tx: Tx, accountId: Uuid, now: Date): Promise<number> {
   // index: chat_copies_aside
@@ -276,7 +314,7 @@ async function whatKeysDo(
     if (copy.version !== 1 || copy.from !== 0) {
       return { ok: false, code: 'copy_moved' };
     }
-    if (!isForAll(copy.keys, idsOf(list))) {
+    if (!isForAll(copy.keys, idsWithKey(list))) {
       return { ok: false, code: 'copy_invalid' };
     }
     const count = await countAside(tx, list.account, now);
@@ -287,10 +325,15 @@ async function whatKeysDo(
     return { ok: false, code: 'copy_moved' };
   }
   // The next version is for everybody on the list, the same one for whoever comes.
+  const all = idsWithKey(list);
   if (copy.version === current.version + 1) {
-    return isForAll(copy.keys, idsOf(list)) ? 'turn' : { ok: false, code: 'copy_invalid' };
+    if (copy.version > COPY_VERSIONS_MAX) {
+      return { ok: false, code: 'copy_full' };
+    }
+    return isForAll(copy.keys, all) ? 'turn' : { ok: false, code: 'copy_invalid' };
   }
-  return copy.version === current.version && isForAll(copy.keys, [newest.device])
+  const comer = all.filter((one) => one === newest.device);
+  return copy.version === current.version && isForAll(copy.keys, comer)
     ? 'add'
     : { ok: false, code: 'copy_invalid' };
 }
@@ -423,8 +466,7 @@ async function movePasskeys(
       sql`insert into chat_passkey_keys (account_id, identity, key_id, credential, sealed, created_at)
           values (${accountId}::uuid, ${identity}, ${newest.device}::uuid,
                   ${bytesParam(passkey.credential)}, ${bytesParam(passkey.sealed)}, ${at(now)})
-          on conflict (account_id, identity, key_id)
-          do update set credential = excluded.credential, sealed = excluded.sealed, gone_at = null`,
+          on conflict do nothing`,
     );
   }
 }
@@ -437,38 +479,31 @@ async function movePasskeys(
 export async function beginCopy(
   tx: Tx,
   input: {
-    accountId: Uuid;
     deviceId: Uuid;
-    identity: Hash;
+    /** The list of now, and the check against it. */
+    list: CheckedList;
+    check: SealedCheck;
     version: number;
     from: number;
     keys: readonly CopyKey[];
-    /** Against the list of now. */
-    check: SealedCheck;
     now: Date;
   },
 ): Promise<{ ok: true } | { ok: false; code: CopyRefusal | 'list_changed' | 'device_not_active' }> {
-  const { accountId, deviceId, identity, version, from, keys, check, now } = input;
+  const { deviceId, list, version, from, keys, check, now } = input;
+  const { account: accountId, identity } = list;
   const current = await holdCopy(tx, accountId);
   const isNext = version === from + 1 && from === (current?.version ?? 0);
   if (!isNext) {
     return { ok: false, code: 'copy_moved' };
   }
-  // index: chat_devices_account, chat_passkey_keys_pkey
-  const rows = await tx.execute<{ id: Uuid }>(
-    sql`select id from chat_devices where account_id = ${accountId}::uuid and status = 'active'
-        union all
-        select key_id from chat_passkey_keys
-        where account_id = ${accountId}::uuid and identity = ${bytesParam(bytesOfHex(identity))}
-          and gone_at is null`,
-    'objects',
-  );
-  const listed = rows.map(({ id }) => id);
-  if (!listed.includes(deviceId)) {
+  if (!list.devices.some(({ device }) => device === deviceId)) {
     return { ok: false, code: 'device_not_active' };
   }
-  if (!isForAll(keys, listed)) {
+  if (!isForAll(keys, idsWithKey(list))) {
     return { ok: false, code: 'copy_invalid' };
+  }
+  if (version > COPY_VERSIONS_MAX) {
+    return { ok: false, code: 'copy_full' };
   }
   const judged = await judgeKeys(tx, { current, version, keys, check, by: deviceId });
   if (!judged.ok) {
@@ -494,7 +529,15 @@ export async function endPasskey(
   tx: Tx,
   { accountId, credential, now }: { accountId: Uuid; credential: Uint8Array; now: Date },
 ): Promise<void> {
+  await holdIdentity(tx, accountId);
   const current = await holdCopy(tx, accountId);
+  // It stands on the list still, and brings nobody onto it any more.
+  // index: chat_passkey_keys_pkey
+  await tx.execute<never>(
+    sql`update chat_passkey_keys set gone_at = ${at(now)}
+        where account_id = ${accountId}::uuid and credential = ${bytesParam(credential)}
+          and gone_at is null`,
+  );
   if (current === null) {
     return;
   }
@@ -893,7 +936,10 @@ export async function removeCopyPieces(
   let bytes = current.bytes + front.data.length;
   for (const { number, bytes: size } of stored.values()) {
     bytes -= size;
-    await takeAway(tx, current.id, number);
+    // `putSmall` sees to the front of before, which stays where it is the last one of its key.
+    if (number > 0) {
+      await takeAway(tx, current.id, number);
+    }
   }
   await putSmall(tx, current.id, front, now);
   await noteSize(tx, current.id, { highest: current.highest, bytes, now });
@@ -998,11 +1044,12 @@ export type StoredCopyKey = {
 export type StoredCopy = CopyState & {
   id: Uuid;
   identity: Hash;
-  /** The newest first, `COPY_KEYS_AT_ONCE` of them; the others come from `readKeysOfCopy`. */
+  /**
+   * The newest first, those of `COPY_KEYS_AT_ONCE` versions; `readKeysOfCopy` gives the others. Nobody but a
+   * device can tell which of them were made for nobody, so whoever comes back asks for all.
+   */
   keys: StoredCopyKey[];
   moreKeys: boolean;
-  /** The signing key of the passkey, sealed with it. Null for a device, which has its own. */
-  signingKey: Uint8Array | null;
   updatedAt: Date;
   /** Set aside, and until when it can be opened. Null for the one that counts. */
   asideUntil: Date | null;
@@ -1025,10 +1072,8 @@ function isTheirs(reader: CopyReader, now: Date): SQL {
 }
 
 type KeyRow = Omit<StoredCopyKey, 'until'> & { until: PgInstant | null };
-const KEY_COLUMNS = sql`k.version, k.to_id as "to", k.sealed,
-  k.gone_at + make_interval(days => ${COPY_ASIDE_DAYS}) as until`;
-const keyOf = ({ until, ...key }: KeyRow): StoredCopyKey => ({
-  ...key,
+const keyOf = ({ version, to, sealed, until }: KeyRow): StoredCopyKey => ({
+  ...{ version, to, sealed },
   until: until === null ? null : toDate(until),
 });
 
@@ -1055,7 +1100,7 @@ export async function readCopies(
       asideUntil: PgInstant | null;
     }
   >(
-    sql`select c.id, c.identity, c.version, c.highest, c.turn_due as "isDue", own.sealed as "signingKey",
+    sql`select c.id, c.identity, c.version, c.highest, c.turn_due as "isDue",
                c.updated_at as "updatedAt",
                c.aside_at + make_interval(days => ${COPY_ASIDE_DAYS}) as "asideUntil",
                (select o.revision from chat_copy_pieces o
@@ -1064,13 +1109,11 @@ export async function readCopies(
                 where o.copy_id = c.id and o.state = 'stored' and o.number = c.highest
                   and o.number > 0) as last
         from chat_copies c
-        cross join lateral (
-          select p.sealed from chat_copy_keys k
-          left join chat_passkey_keys p
-            on p.account_id = c.account_id and p.identity = c.identity and p.key_id = k.to_id
-          where k.copy_id = c.id and ${isTheirs(reader, now)}
-          order by k.version desc limit 1) own
         where c.account_id = ${accountId}::uuid
+          and exists (
+            select 1 from chat_copy_keys k left join chat_passkey_keys p
+              on p.account_id = c.account_id and p.identity = c.identity and p.key_id = k.to_id
+            where k.copy_id = c.id and ${isTheirs(reader, now)})
         order by c.aside_at desc nulls first`,
     'objects',
   );
@@ -1097,17 +1140,49 @@ export async function readKeysOfCopy(
 ): Promise<{ keys: StoredCopyKey[]; more: boolean }> {
   const { accountId, reader, copyId, before, now } = input;
   // index: chat_copies_pkey, chat_copy_keys_pkey, chat_passkey_keys_pkey
-  const rows = await db.execute<KeyRow>(
-    sql`select ${KEY_COLUMNS} from chat_copies c join chat_copy_keys k on k.copy_id = c.id
+  const rows = await db.execute<KeyRow & { place: number }>(
+    sql`select version, "to", sealed, until, place from (
+        select k.version, k.to_id as "to", k.sealed,
+               k.gone_at + make_interval(days => ${COPY_ASIDE_DAYS}) as until,
+               dense_rank() over (order by k.version desc)::int as place
+        from chat_copies c join chat_copy_keys k on k.copy_id = c.id
         left join chat_passkey_keys p
           on p.account_id = c.account_id and p.identity = c.identity and p.key_id = k.to_id
         where c.id = ${copyId}::uuid and c.account_id = ${accountId}::uuid
-          and ${isTheirs(reader, now)} and (${before}::int is null or k.version < ${before}::int)
-        order by k.version desc limit ${COPY_KEYS_AT_ONCE + 1}`,
+          and ${isTheirs(reader, now)} and (${before}::int is null or k.version < ${before}::int)) all_keys
+        where place <= ${COPY_KEYS_AT_ONCE + 1} order by version desc, "to"`,
     'objects',
   );
-  const keys = rows.slice(0, COPY_KEYS_AT_ONCE).map(keyOf);
-  return { keys, more: rows.length > keys.length };
+  // One passkey can have two keys of one version: they come together.
+  const first = rows.filter(({ place }) => place <= COPY_KEYS_AT_ONCE);
+  return { keys: first.map(keyOf), more: rows.length > first.length };
+}
+
+export type StoredSigningKey = { id: Uuid; sealed: Uint8Array; until: Date | null };
+
+/**
+ * What signs for a passkey on the lists of its account, sealed with it, those of the list of now first. It is
+ * given also where there is no copy: it is what brings a device back. A device of the list can put a second
+ * one there for the same passkey, so all come, and the one that opens counts.
+ */
+export async function readSigningKeys(
+  db: Db | Tx,
+  { accountId, credential, now }: { accountId: Uuid; credential: Uint8Array; now: Date },
+): Promise<StoredSigningKey[]> {
+  // index: chat_passkey_keys_pkey
+  const rows = await db.execute<Omit<StoredSigningKey, 'until'> & { until: PgInstant | null }>(
+    sql`select key_id as id, sealed, gone_at + make_interval(days => ${COPY_ASIDE_DAYS}) as until
+        from chat_passkey_keys
+        where account_id = ${accountId}::uuid and credential = ${bytesParam(credential)}
+          and (gone_at is null
+            or gone_at > ${at(now)} - make_interval(days => ${COPY_ASIDE_DAYS}))
+        order by gone_at desc nulls first, created_at, key_id`,
+    'objects',
+  );
+  return rows.map(({ until, ...key }) => ({
+    ...key,
+    until: until === null ? null : toDate(until),
+  }));
 }
 
 /**
@@ -1159,22 +1234,31 @@ export async function readCopyPieces(
 
 /**
  * The front pieces whoever asks can open, the newest first: the one that counts, if it is sealed with a key
- * they have, and the last one of each key before it. `upTo`: as for `readCopyPieces`.
+ * they have, and the last one of each key before it, those below the version `before`. No more than `bytes`
+ * come at once, but always one. `upTo`: as for `readCopyPieces`.
  */
 export async function readCopyFronts(
   db: Db | Tx,
-  { copyId, upTo, now }: { copyId: Uuid; upTo: number; now: Date },
-): Promise<StoredCopyPiece[]> {
+  input: { copyId: Uuid; upTo: number; before: number | null; bytes: number; now: Date },
+): Promise<{ fronts: StoredCopyPiece[]; more: boolean }> {
+  const { copyId, upTo, before, bytes, now } = input;
   // index: chat_copy_pieces_number, chat_copy_pieces_former
-  return db.execute<StoredCopyPiece>(
-    sql`select number, revision, key_version as key, bytes, object_key as "objectKey", data
-        from chat_copy_pieces
-        where copy_id = ${copyId}::uuid and number = 0 and key_version <= ${upTo}
-          and (state = 'stored' or (state = 'former'
-            and replaced_at > ${at(now)} - make_interval(days => ${COPY_ASIDE_DAYS})))
-        order by key_version desc limit ${COPY_KEYS_AT_ONCE}`,
+  const rows = await db.execute<StoredCopyPiece & { left: number }>(
+    sql`select number, revision, key, bytes, object_key as "objectKey", data, "left"
+        from (select number, revision, key_version as key, bytes, object_key, data,
+                     sum(bytes) over (order by key_version desc) as sum,
+                     row_number() over (order by key_version desc) as place,
+                     (count(*) over () - row_number() over (order by key_version desc))::int as "left"
+              from chat_copy_pieces
+              where copy_id = ${copyId}::uuid and number = 0 and key_version <= ${upTo}
+                and (${before}::int is null or key_version < ${before}::int)
+                and (state = 'stored' or (state = 'former'
+                  and replaced_at > ${at(now)} - make_interval(days => ${COPY_ASIDE_DAYS})))) p
+        where place = 1 or sum <= ${bytes}
+        order by key desc`,
     'objects',
   );
+  return { fronts: rows, more: (rows.at(-1)?.left ?? 0) > 0 };
 }
 
 /**

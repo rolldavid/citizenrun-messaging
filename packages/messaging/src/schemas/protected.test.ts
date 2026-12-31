@@ -120,6 +120,12 @@ describe('the shapes of protected chats', () => {
     expectTypeOf<Of<typeof schemas.ProtectedCopiesSchema>>().toEqualTypeOf<
       Answer<'GET /chat-copy'>
     >();
+    expectTypeOf<Of<typeof schemas.ProtectedCopyKeysSchema>>().toEqualTypeOf<
+      Answer<'GET /chat-copy/keys'>
+    >();
+    expectTypeOf<Of<typeof schemas.ProtectedCopyFrontsSchema>>().toEqualTypeOf<
+      Answer<'GET /chat-copy/fronts'>
+    >();
     expectTypeOf<Of<typeof schemas.ProtectedCopyBodySchema>>().toEqualTypeOf<
       Body<'POST /chat-copy'>
     >();

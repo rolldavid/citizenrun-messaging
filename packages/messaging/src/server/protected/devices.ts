@@ -6,18 +6,20 @@ import type { DeviceClass, Hash, Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
 import { timestamptz as at, toDate } from '../store/params.ts';
 import type { PgInstant } from '../store/params.ts';
-import { bytesOfHex, bytesParam, hexOf } from './bytes.ts';
+import { bytesOfHex, bytesParam, hexOf, secondsOf } from './bytes.ts';
 import {
   beginCopy,
+  canPasskeySign,
   carryOutCopy,
   goesWith,
+  isKnownPasskey,
   isRightPasskey,
   judgeCopy,
   replayOnCopy,
 } from './copy.ts';
 import type { CopyIn, CopyKey, CopyRefusal, PasskeyIn } from './copy.ts';
 import type { CheckedList, ProtectedHost } from './host.ts';
-import { holdIdentity, readEntries, sealedNow, sealedUnder } from './identities.ts';
+import { holdIdentity, readEntries, sealedUnder } from './identities.ts';
 import type { Identity } from './identities.ts';
 import { holdQueuesOf, noteAccountMoved } from './queues.ts';
 
@@ -44,7 +46,7 @@ export type EntryRefusal =
   /** It is signed by a device that this session does not belong to. */
   | 'device_not_active'
   /** A passkey goes only with the touch of one that is on the list. */
-  | 'passkey_needed';
+  | 'passkey_touch_required';
 export type EntryResult = { ok: true; number: number } | { ok: false; code: EntryRefusal };
 
 /** An entry as the log beside the backups has it. */
@@ -410,12 +412,15 @@ export function deviceLists(
     }
     // A device alone takes off no passkey, or whoever holds one could shut the person out of the copy.
     if (newest.action === 'recovery_remove' && !byRecovery && newest.touchedBy === null) {
-      return { ok: false, code: 'passkey_needed' };
+      return { ok: false, code: 'passkey_touch_required' };
     }
-    if (!isRightPasskey(newest, passkey)) {
+    if (!isRightPasskey(newest, passkey) || (await isKnownPasskey(tx, list))) {
       return { ok: false, code: 'list_invalid' };
     }
     if (isComing && letIn === undefined && !byRecovery) {
+      return { ok: false, code: 'list_invalid' };
+    }
+    if (byRecovery && newest.device !== newest.by && !(await canPasskeySign(tx, list))) {
       return { ok: false, code: 'list_invalid' };
     }
     if (current !== null && !byRecovery) {
@@ -526,8 +531,9 @@ export function deviceLists(
     if (!(await isRecoveryOpen(tx))) {
       return { ok: false, code: 'protected_paused' };
     }
-    const check = sealedNow(tx, { checks: host.checks, accountId, current, now });
-    return beginCopy(tx, { ...input, identity: hexOf(current.identity), check });
+    const entries = await readEntries(tx, accountId, current.identity);
+    const list = host.checks.checkList(accountId, entries, secondsOf(now));
+    return beginCopy(tx, { ...input, list, check: sealedUnder(host.checks, list) });
   }
 
   /**

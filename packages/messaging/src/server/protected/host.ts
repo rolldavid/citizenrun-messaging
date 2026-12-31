@@ -20,7 +20,13 @@ export type CheckedList = {
   number: number;
   hash: Hash;
   /** Who is on it, the recovery key included. */
-  devices: readonly { device: Uuid; deviceClass: DeviceClass; signatureKey: Hash }[];
+  devices: readonly {
+    device: Uuid;
+    deviceClass: DeviceClass;
+    signatureKey: Hash;
+    /** False: it came onto the list before there was a copy, so nobody can seal the key for it yet. */
+    hasCopyKey?: boolean | undefined;
+  }[];
   newest: {
     number: number;
     hash: Hash;

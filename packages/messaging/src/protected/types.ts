@@ -1725,7 +1725,7 @@ export const PROTECTED_SERVER_ERRORS = {
   proof_invalid: 403,
   device_not_active: 403,
   /** Only the touch of a passkey on the list takes one off. */
-  passkey_needed: 403,
+  passkey_touch_required: 403,
   too_many_changes: 429,
   /** One renewal more than `renewalsPerDay`: `dropped`, and again on another day. */
   later: 429,
@@ -2034,17 +2034,17 @@ export type CopyKeyAnswer = {
 export type CopyAnswer = CopyState & {
   copy: Uuid;
   /**
-   * The keys, sealed for `to`: the device that asks, or the passkey. A device gets the one of now. A passkey
-   * gets those of before too, the newest first, each until `until`: whoever finds that the first one opens
-   * nothing takes the next. A passkey that was taken off gets only those of before.
+   * The keys, sealed for `to`: the device that asks, or a signing key of the passkey. A device gets the one of
+   * now. A passkey gets all those of before too, the newest first, each until `until`, for a device of the
+   * list may have made the newest ones for nobody. A passkey that was taken off gets only those of before.
    */
   keys: readonly CopyKeyAnswer[];
-  /** `GET /chat-copy/keys` has older ones. */
+  /** `GET /chat-copy/keys` has older ones. A device that comes back asks until there are no more. */
   moreKeys: boolean;
-  /** The passkey's signing key, sealed with it. Null for a device. */
-  signingKey: Base64Url | null;
   /** The front pieces they open, the newest first: that of now, and the last one under each key of before. */
   fronts: readonly CopyPieceAnswer[];
+  /** The same for them: `GET /chat-copy/fronts`. */
+  moreFronts: boolean;
   updatedAt: string;
   /** Set aside, and to be opened until then. Null for the one that counts. */
   asideUntil: string | null;
@@ -2275,11 +2275,26 @@ export type ProtectedRoutes = {
    * The sealed copies whoever asks can open, the one that counts first: for a device on the list that one
    * alone, for a session that has just proved a passkey also those that were set aside. None: an empty list.
    */
-  'GET /chat-copy': { answer: { copies: readonly CopyAnswer[] } };
+  'GET /chat-copy': {
+    answer: {
+      /**
+       * Of the passkey, sealed with it: each opens the keys that name it in `to`, and those without `until`
+       * sign for the list of now, also when there is no copy. One passkey can have two, of which a device of
+       * the list may have made one for nobody. None for a device, which has its own.
+       */
+      signingKeys: readonly { id: Uuid; sealed: Base64Url; until: string | null }[];
+      copies: readonly CopyAnswer[];
+    };
+  };
   /** The keys of one, those below the version `before`. */
   'GET /chat-copy/keys': {
     query: { copy: Uuid; before: number };
     answer: { keys: readonly CopyKeyAnswer[]; more: boolean };
+  };
+  /** The front pieces of one, those sealed with a key below the version `before`. */
+  'GET /chat-copy/fronts': {
+    query: { copy: Uuid; before: number };
+    answer: { fronts: readonly CopyPieceAnswer[]; more: boolean };
   };
   /**
    * Without an entry, a key for everybody on the list: version 1 from 0 begins a copy while there is none,

@@ -380,14 +380,15 @@ describe('the list of an account', () => {
     const { one, two } = await pair();
     const { listEntries, listReserve } = PROTECTED_LIMITS;
     const { add, number } = await listOf(one);
-    const recovery = randomUUID();
+    let recovery = randomUUID();
     const full = { ok: false, code: 'list_full' };
     while (number() < listEntries - listReserve) {
       const action = number() % 2 === 0 ? 'recovery_add' : 'recovery_remove';
+      recovery = action === 'recovery_add' ? randomUUID() : recovery;
       expect(await add(action, recovery)).toMatchObject({ ok: true });
       expect(await hasRecoveryKey(db(), one.account)).toBe(action === 'recovery_add');
     }
-    expect(await add('recovery_add', recovery)).toEqual(full);
+    expect(await add('recovery_add', randomUUID())).toEqual(full);
     expect(await add('remove', two.core.device.device)).toEqual({
       ok: true,
       number: listEntries - listReserve + 1,

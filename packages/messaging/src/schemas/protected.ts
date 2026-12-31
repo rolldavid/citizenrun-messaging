@@ -227,17 +227,22 @@ export const ProtectedCopyKeysSchema = named(
   'ProtectedCopyKeys',
   z.object({ keys: z.array(CopyKeySchema), more: z.boolean() }),
 );
+export const ProtectedCopyFrontsSchema = named(
+  'ProtectedCopyFronts',
+  z.object({ fronts: z.array(CopyPieceSchema), more: z.boolean() }),
+);
 export const ProtectedCopiesSchema = named(
   'ProtectedCopies',
   z.object({
+    signingKeys: z.array(z.object({ id, sealed: answered, until: InstantSchema.nullable() })),
     copies: z.array(
       z.object({
         ...copyState,
         copy: id,
         keys: z.array(CopyKeySchema),
         moreKeys: z.boolean(),
-        signingKey: answered.nullable(),
         fronts: z.array(CopyPieceSchema),
+        moreFronts: z.boolean(),
         updatedAt: InstantSchema,
         asideUntil: InstantSchema.nullable(),
         entries: z.array(answered).nullable(),
