@@ -17,7 +17,7 @@ const NOTHING = { add: [], remove: [], roster: [] };
 
 /** One device and what it stored. `open(account, input, isKept, hasRecords)` gives `{ id, call, close,
  * erase }`; `isKept` keeps the key of the records until `erase`. */
-class Phone {
+export class Phone {
   account = id();
   records = new Map();
   entries = [];
@@ -90,7 +90,7 @@ class Phone {
 }
 
 /** What the server has of a chat. The start has a place and no bytes. */
-class Chat {
+export class Chat {
   chat = id();
   queue = [null];
 
@@ -174,7 +174,7 @@ class Chat {
 }
 const bodies = (items) =>
   items.filter(({ type }) => type === 'text').map(({ content }) => content.body);
-const knowEachOther = async (people) => {
+export const knowEachOther = async (people) => {
   for (const one of people) for (const other of people) if (one !== other) await one.learn(other);
 };
 

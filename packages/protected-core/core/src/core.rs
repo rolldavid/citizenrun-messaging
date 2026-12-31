@@ -299,9 +299,10 @@ impl Core {
                 device = Some(sealer.open_json(&crypto, key, value)?);
             } else if key == "recovery" {
                 // What it says of the copy can be asked for again.
-                match sealer.open_json(&crypto, key, value) {
-                    Ok(record) => recovery = record,
-                    Err(_) => lost.push(key.clone()),
+                match sealer.open_json::<RecoveryRecord>(&crypto, key, value) {
+                    Ok(record) if !record.is_empty() => recovery = record,
+                    // An empty one that was stored before goes with the next `begin`, as a damaged one does.
+                    _ => lost.push(key.clone()),
                 }
             } else if key.starts_with("package/") {
                 packages_saved.read(&crypto, &sealer, key, value)?;
@@ -1704,6 +1705,55 @@ mod tests {
             one.value.0[20] ^= 1;
         }
         assert!(open(ann, records).is_err());
+    }
+
+    /// An older core opens nothing beside a record of the recovery that it cannot read. So there is none before
+    /// a person uses it, and one that says nothing goes.
+    #[test]
+    fn what_says_nothing_of_the_recovery_is_not_stored() {
+        let mut core = open(PEOPLE[0], Vec::new()).unwrap();
+        let mut store = BTreeMap::new();
+        let mut keep = |core: &mut Core| {
+            for Write { key, value } in core.take_writes() {
+                match value {
+                    Some(value) => drop(store.insert(key, value)),
+                    None => drop(store.remove(&key)),
+                }
+            }
+            let of = store.iter().map(|(key, value)| Record {
+                key: key.clone(),
+                value: value.clone(),
+            });
+            of.collect::<Vec<_>>()
+        };
+        let has = |records: &[Record]| records.iter().any(|one| one.key == "recovery");
+        core.begin(NOW).unwrap();
+        let entry = core.list_first(NOW).unwrap().entry;
+        core.list_accepted(&entry, NOW).unwrap();
+        core.packages(1, false, NOW).unwrap();
+        assert!(!has(&keep(&mut core)));
+
+        // The core before stored an empty one. It goes with the first `begin`, and nothing else is lost.
+        core.save("recovery", &RecoveryRecord::default()).unwrap();
+        let records = keep(&mut core);
+        assert!(has(&records));
+        let mut core = open(PEOPLE[0], records).unwrap();
+        assert_eq!(core.begin(NOW).unwrap().0, DeviceState::Active);
+        let records = keep(&mut core);
+        assert!(!has(&records) && core.device.lost.is_empty());
+
+        // One that says something stays, and goes when that is over.
+        let mut core = open(PEOPLE[0], records).unwrap();
+        core.begin(NOW).unwrap();
+        core.recovery_begin(NOW).unwrap();
+        let records = keep(&mut core);
+        assert!(has(&records));
+        let mut core = open(PEOPLE[0], records).unwrap();
+        core.begin(NOW).unwrap();
+        assert!(has(&keep(&mut core)));
+        core.recovery = RecoveryRecord::default();
+        core.save_recovery().unwrap();
+        assert!(!has(&keep(&mut core)));
     }
 
     /// A store of an older core: what it says of the identity goes, and the state is what it had written.

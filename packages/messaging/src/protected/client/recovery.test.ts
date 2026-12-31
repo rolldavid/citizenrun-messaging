@@ -244,6 +244,7 @@ describe('the copy of the chats', () => {
       data: 'the chats',
       isDamaged: false,
       isBehind: false,
+      isUnconfirmed: false,
       revision: 1,
       pieces: [
         { number: 2, revision: 1 },
@@ -482,6 +483,7 @@ describe('the copy of the chats', () => {
       data: 'of then',
       isDamaged: false,
       isBehind: false,
+      isUnconfirmed: false,
       revision: 1,
       pieces: [{ number: 1, revision: 1 }],
     });
@@ -621,7 +623,7 @@ describe('with a stolen device on the list', () => {
     expect(await world.read(back, 2)).toMatchObject({ lines: [OTHER] });
   });
 
-  it('says that a front may be behind when a newer one was known or its writer has gone', async () => {
+  it('calls a front behind when a newer one was known, and unconfirmed when its writer left', async () => {
     const { world, phone, by, thief } = await robbed();
     const before = world.bytes(0);
     await thief.does((core) => core.recovery.seen(before, now));
@@ -639,7 +641,10 @@ describe('with a stolen device on the list', () => {
       { ...world.given(by.device), gone: null },
       now,
     );
-    expect(back.front).toMatchObject({ data: 'the newest', isBehind: true });
+    expect(back.front).toMatchObject({
+      ...{ data: 'the newest', isBehind: false },
+      isUnconfirmed: true,
+    });
     // The phone knew it: shown again it is the same, and the one before is behind it.
     const [same, older] = await Promise.all(
       [world.bytes(0), before].map(async (front) => {
@@ -647,8 +652,8 @@ describe('with a stolen device on the list', () => {
         return turned.front;
       }),
     );
-    expect(same).toMatchObject({ data: 'the newest', isBehind: false });
-    expect(older).toMatchObject({ data: 'the chats', isBehind: true });
+    expect(same).toMatchObject({ data: 'the newest', isBehind: false, isUnconfirmed: false });
+    expect(older).toMatchObject({ data: 'the chats', isBehind: true, isUnconfirmed: false });
     expect(older?.pieces).toHaveLength(2);
   });
 

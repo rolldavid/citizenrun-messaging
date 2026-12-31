@@ -1224,10 +1224,16 @@ export type ArchiveFront = {
   isDamaged: boolean;
   /**
    * The newest texts may be missing, and the person is told so. Something newer was given or named, and nothing
-   * here opens it, or the server did not give it. This device knew a newer front, whose writer has gone. Or the
-   * writer of this one has gone, and nobody stands for it: neither the key of now nor what this device knew.
+   * here opens it, or the server did not give it. Or this device knew a newer front. Or the writer of this one
+   * was taken off, and the key that came with that, which names the front to go by, is not here.
    */
   isBehind: boolean;
+  /**
+   * The writer of this front left by itself, as its own signed entry says, and nobody has turned the key since.
+   * Nothing says that something is missing, so it is never shown: the next key stands for the front. Never
+   * together with `isBehind`.
+   */
+  isUnconfirmed: boolean;
 };
 
 export type RecoveryView = {

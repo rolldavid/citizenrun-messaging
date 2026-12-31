@@ -891,12 +891,14 @@ impl Shelf {
         Ok(())
     }
 
-    /// Whether something newer may be missing beside this front: the device knew another one that was as new or
-    /// newer, or it is of a device that has gone, and neither this device nor the key of now knows it.
-    pub fn is_ahead_of(&self, key: &CopyKey, piece: &Piece) -> bool {
-        let is_known = self.front == Some(piece.is) || key.front == Some(piece.is);
+    /// Whether this device knew another front that was as new as this one, or newer.
+    pub fn is_ahead_of(&self, piece: &Piece) -> bool {
         let is_older = |known: Named| known.revision >= piece.is.revision && known != piece.is;
-        !piece.is_here && !is_known || self.front.is_some_and(is_older)
+        self.front.is_some_and(is_older)
+    }
+    /// Whether it is of a device that has gone, and neither this device nor the key of now knows it.
+    pub fn is_of_gone(&self, key: &CopyKey, piece: &Piece) -> bool {
+        !piece.is_here && self.front != Some(piece.is) && key.front != Some(piece.is)
     }
 
     /// The front that no older one may take the place of.
