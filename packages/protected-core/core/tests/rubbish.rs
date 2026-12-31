@@ -504,12 +504,16 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         }),
         files: Vec::new(),
         body: text("words").to_string().into_bytes(),
+        mark_key: Some([7; 32]),
+        reply_mark: Some([8; 48]),
     };
     let good = [text.bytes(), roster.bytes(), binding.bytes(), change];
-    // A text of the version before, which stays as it is.
+    // Texts of the versions before, which stay as they are.
+    text.mark_key = None;
+    let second = text.bytes();
     text.seen = Seen::Place(COUNT_MAX);
-    let good = [good.as_slice(), &[text.bytes()]].concat();
-    assert!(Text::read(&good[4]).is_ok());
+    let good = [good.as_slice(), &[second, text.bytes()]].concat();
+    assert!(Text::read(&good[4]).is_ok() && Text::read(&good[5]).is_ok());
     assert!(Text::read(&good[0]).is_ok() && Roster::read(&good[1]).is_ok());
     assert!(Binding::read(&good[2]).is_ok());
     // What no chat, clock or log can have.

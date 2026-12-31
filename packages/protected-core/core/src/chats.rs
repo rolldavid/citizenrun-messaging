@@ -23,7 +23,7 @@ use crate::names::{Name, SUITE};
 use crate::state::{DeviceState, NamedState, Saved};
 use crate::text::{open_part, read_content, LogState, Meaning, Seen, Text, TextAt};
 use crate::tree::{cut_tree, cut_welcome, whole_tree, whole_welcome};
-use crate::wire::{id_text, within, Id, Writer, SUITE_NUMBER};
+use crate::wire::{id_text, within, Hash, Id, Writer, SUITE_NUMBER};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -271,6 +271,9 @@ pub struct SealInput {
     pub message: Uid,
     pub time: u64,
     pub reply_to: Option<Uid>,
+    /// The `mark` of that text, as it was given out with it.
+    #[serde(default)]
+    pub reply_mark: Option<Hex<48>>,
     /// JSON, letter for letter what is encrypted.
     pub content: String,
     pub files: Vec<Raw>,
@@ -365,6 +368,8 @@ pub struct SealedText {
     pub period: u32,
     pub epoch: u64,
     pub envelope: Raw,
+    /// Kept with the text: an answer to it, and taking it back, name it.
+    pub mark: Hex<48>,
     pub send_number: u32,
     pub remove_token: Raw,
     pub remove_hash: Hex<48>,
@@ -462,6 +467,10 @@ pub enum Item {
         from: DeviceRef,
         time: u64,
         reply_to: Option<Uid>,
+        /// Of the text that is answered. None in a text of an older version.
+        reply_mark: Option<Box<Hex<48>>>,
+        /// What other texts name this one by, beside its id.
+        mark: Option<Box<Hex<48>>>,
         /// JSON, letter for letter what was encrypted.
         content: String,
         files: Vec<Raw>,
@@ -1923,7 +1932,7 @@ impl Core {
                 chat.reset()?;
             }
         }
-        let (epoch, envelope) = result?;
+        let (epoch, envelope, mark) = result?;
         self.save_chat(&id)?;
         let token = self.crypto.random::<32>()?;
         let chat = self.chat(&id)?;
@@ -1932,6 +1941,7 @@ impl Core {
             period: chat.binding.period,
             epoch,
             envelope: Raw(envelope),
+            mark: Hex(mark),
             send_number: chat.meta.sent,
             remove_hash: Hex(self.crypto.hash(&token)?),
             remove_token: Raw(token.to_vec()),
@@ -1939,7 +1949,7 @@ impl Core {
         })
     }
 
-    fn seal_text(&mut self, input: &SealInput) -> Result<(u64, Vec<u8>)> {
+    fn seal_text(&mut self, input: &SealInput) -> Result<(u64, Vec<u8>, Hash)> {
         let id = input.chat.0;
         let kind = self.chat(&id)?.binding.kind;
         let files = self.file_keys(&input.files)?;
@@ -1950,6 +1960,13 @@ impl Core {
             kind == Kind::Own,
             kind == Kind::Group,
         )?;
+        // In a group an id is no name: somebody else can write other words under it.
+        let is_unmarked = input.reply_to.is_some() && input.reply_mark.is_none()
+            || meaning == Meaning::RemoveUnmarked;
+        let is_of_nothing = input.reply_mark.is_some() && input.reply_to.is_none();
+        if is_of_nothing || (kind == Kind::Group && is_unmarked) {
+            return Err(Error::Malformed);
+        }
         if !(self.state() == DeviceState::Waiting && meaning == Meaning::Newcomer) {
             self.must_be_active()?;
         }
@@ -1976,6 +1993,19 @@ impl Core {
         if chat.meta.pending.is_some() {
             return Err(Error::ChangePending);
         }
+        // The same message keeps its mark, or what refers to it would point to nothing.
+        let same = chat
+            .meta
+            .outbox
+            .iter()
+            .rfind(|s| s.message == input.message);
+        let mark_key = match same.map(|sent| Text::read(&sent.text.0)).transpose()? {
+            Some(Text {
+                mark_key: Some(key),
+                ..
+            }) => key,
+            _ => self.crypto.random()?,
+        };
         // Sealed again under the same id: the server refused the one before.
         chat.refuse(input.message);
         chat.meta.running += 1;
@@ -1990,8 +2020,12 @@ impl Core {
             log,
             files,
             body,
-        }
-        .bytes();
+            mark_key: Some(mark_key),
+            reply_mark: input.reply_mark.map(|mark| mark.0),
+        };
+        let mark = text.mark(&self.crypto, &own_account, &input.message.0)?;
+        let mark = mark.ok_or(Error::Internal)?;
+        let text = text.bytes();
         chat.meta.total += 1;
         let period = chat.binding.period;
         let group = chat.group.as_mut().ok_or(Error::NotAMember)?;
@@ -2016,7 +2050,7 @@ impl Core {
             let at = chat.meta.outbox.iter().position(|s| s.refused).unwrap_or(0);
             chat.meta.outbox.remove(at);
         }
-        Ok((epoch, sealed))
+        Ok((epoch, sealed, mark))
     }
 
     /// The server said no to a text, and it is given up. Never after a lost answer. A text sealed again
@@ -2364,6 +2398,7 @@ impl Core {
             _ => {}
         }
         let content_hash = Hex(self.crypto.hash(&text.content())?);
+        let mark = text.mark(&self.crypto, &from.account.0, &message.0)?;
         let files = text.files.iter().map(|f| self.file_handle(f).map(Raw));
         let files = files.collect::<Result<_>>()?;
         let content = String::from_utf8(text.body).map_err(|_| Error::Malformed)?;
@@ -2377,6 +2412,8 @@ impl Core {
             from,
             time: text.time,
             reply_to: text.reply_to.map(Uid),
+            reply_mark: text.reply_mark.map(|mark| Box::new(Hex(mark))),
+            mark: mark.map(|mark| Box::new(Hex(mark))),
             content,
             files,
             content_hash,

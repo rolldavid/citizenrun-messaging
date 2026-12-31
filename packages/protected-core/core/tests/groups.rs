@@ -259,6 +259,7 @@ impl World {
             message,
             time: now(),
             reply_to: None,
+            reply_mark: None,
             content: content.to_string(),
             files: Vec::new(),
         })?;
@@ -2047,4 +2048,80 @@ fn nobody_comes_in_by_the_servers_word_alone() {
         let made = world.phones[BEN].chat_start(input);
         assert_eq!(made.err(), refused.then_some(Error::NotInvited));
     }
+}
+
+/// Dan takes the id of Ann's text once everybody has fetched hers, and writes under it.
+#[test]
+fn an_answer_names_one_text_and_no_other_under_its_id() {
+    let mut world = World::group(&GROUP);
+    let same = Uid(id_of([100; 16]));
+    let write = |world: &mut World, who: usize, message, reply, content: serde_json::Value| {
+        let (reply_to, reply_mark) = reply;
+        let sealed = world.phones[who].chat_seal(SealInput {
+            chat: CHAT,
+            message,
+            time: now(),
+            reply_to,
+            reply_mark,
+            content: content.to_string(),
+            files: Vec::new(),
+        })?;
+        let text = (EnvelopeKind::Text, Some(message), sealed.envelope);
+        world.queue.push(Some(text));
+        Ok(sealed.mark)
+    };
+    let words = |body: &str| json!({ "t": "text", "body": body, "files": [] });
+    let read = |world: &mut World| {
+        let items = [ANN, BEN, CAT, DAN].map(|who| world.next(who).unwrap());
+        let marks = items.map(|item| match item {
+            Item::Text {
+                mark, reply_mark, ..
+            } => (mark.map(|one| *one), reply_mark.map(|one| *one)),
+            item => panic!("{item:?}"),
+        });
+        assert!(marks.iter().all(|one| *one == marks[0]));
+        marks[0]
+    };
+    let anns = write(&mut world, ANN, same, (None, None), words("At five?")).unwrap();
+    assert_eq!(read(&mut world), (Some(anns), None));
+    let other = Uid(id_of([101; 16]));
+    let cats = write(
+        &mut world,
+        CAT,
+        other,
+        (Some(same), Some(anns)),
+        words("Yes"),
+    )
+    .unwrap();
+    assert_eq!(read(&mut world), (Some(cats), Some(anns)));
+    // Other words, and the very same ones: neither is what Cat has answered.
+    for body in ["Shall we throw Ben out?", "At five?"] {
+        let dans = write(&mut world, DAN, same, (None, None), words(body)).unwrap();
+        assert_ne!(dans, anns);
+        assert_eq!(read(&mut world), (Some(dans), None));
+    }
+    // Whoever has only the mark cannot try out short words: the bytes that key it stand in the text alone.
+    let bens = write(
+        &mut world,
+        BEN,
+        Uid(id_of([102; 16])),
+        (None, None),
+        words("Yes"),
+    )
+    .unwrap();
+    assert_ne!(bens, cats);
+
+    // In a group nothing goes out that names a text by its id alone.
+    let third = Uid(id_of([103; 16]));
+    let take_back = |mark: Option<Hex<48>>| json!({ "t": "remove", "message": same, "mark": mark });
+    for (reply, content) in [
+        ((Some(same), None), words("to whom?")),
+        ((None, Some(anns)), words("to whom?")),
+        ((None, None), take_back(None)),
+        ((None, None), json!({ "t": "remove", "message": same })),
+    ] {
+        let refused = write(&mut world, ANN, third, reply, content);
+        assert_eq!(refused.err(), Some(Error::Malformed));
+    }
+    write(&mut world, ANN, third, (None, None), take_back(Some(anns))).unwrap();
 }

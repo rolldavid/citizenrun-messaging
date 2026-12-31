@@ -441,6 +441,7 @@ impl World {
             message,
             time: now,
             reply_to: None,
+            reply_mark: None,
             content: json!({ "t": "own_summary", "contacts": 0, "chats": 0 }).to_string(),
             files: Vec::new(),
         });
@@ -843,6 +844,7 @@ impl World {
             message,
             time: self.now,
             reply_to: None,
+            reply_mark: None,
             content: content.to_string(),
             files: Vec::new(),
         });

@@ -50,6 +50,13 @@ impl Crypto {
         hash.map_err(|_| Error::Internal)
     }
 
+    /// HMAC of RFC 2104 with SHA-384.
+    pub fn mac(&self, key: &[u8; 32], bytes: &[u8]) -> Result<Hash> {
+        let mac = self.0.crypto().hmac(HashType::Sha2_384, key, bytes);
+        let mac = mac.map_err(|_| Error::Internal)?;
+        mac.as_slice().try_into().map_err(|_| Error::Internal)
+    }
+
     /// HKDF of RFC 5869 with SHA-384.
     pub fn derive(&self, secret: &[u8], salt: &[u8], label: &str, info: &[u8]) -> Result<Key> {
         let crypto = self.0.crypto();

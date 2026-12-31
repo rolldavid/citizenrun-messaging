@@ -104,6 +104,8 @@ fn write(ann: &mut Core, place: u64, change: impl FnOnce(&mut Text) -> Vec<u8>) 
         log: None,
         files: Vec::new(),
         body: Vec::new(),
+        mark_key: Some([3; 32]),
+        reply_mark: None,
     };
     chat.meta.total += 1;
     let bytes = change(&mut text);
@@ -171,6 +173,38 @@ fn what_a_later_version_writes_is_too_new_and_holds_no_text_after_it() {
         "a text, 1 missing",
     ];
     assert_eq!(read, wanted);
+}
+
+/// Who reads it sees that no mark is there: in a group such a text answers nothing that is here.
+#[test]
+fn a_text_of_the_version_before_has_no_mark_and_names_none() {
+    let (mut ann, mut ben, _, prepared) = chat();
+    enter(&mut ben, &prepared);
+    let same = Uid(id_of([2; 16]));
+    let take_back = format!(r#"{{"t":"remove","message":"{}"}}"#, id_text(&same.0));
+    for (place, body) in [
+        (2, r#"{"t":"text","body":"yes","files":[]}"#),
+        (3, &take_back),
+    ] {
+        let old = write(&mut ann, place, |text| {
+            text.body = body.into();
+            text.reply_to = Some(same.0);
+            text.mark_key = None;
+            text.bytes()
+        });
+        let Item::Text {
+            reply_to,
+            reply_mark,
+            mark,
+            content,
+            ..
+        } = ben.chat_open(old, now()).unwrap().0
+        else {
+            panic!("a text")
+        };
+        assert_eq!((reply_to, reply_mark, mark), (Some(same), None, None));
+        assert_eq!(content, body);
+    }
 }
 
 /// The group as Ann's program would have it if it were not honest: in any epoch.

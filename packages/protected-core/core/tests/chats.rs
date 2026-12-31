@@ -184,6 +184,38 @@ fn the_same_words_have_the_same_hash_and_others_another() {
     assert_eq!(hash(&ann.read(&queue)[0]), hash(&read[0]));
 }
 
+/// The server refuses a text of an epoch that is over. What answers it must find it all the same.
+#[test]
+fn a_text_sealed_again_keeps_its_mark() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    let mark_of = |item: &Item| match item {
+        Item::Text { mark, .. } => **mark.as_ref().unwrap(),
+        _ => panic!("no text"),
+    };
+    let late = ann.seal(1, "when?").unwrap();
+    queue.change(&ben.renew());
+    ann.read(&queue);
+    let again = ann.seal(1, "when?").unwrap();
+    assert_eq!(again.mark, late.mark);
+    assert_ne!(again.envelope.0, late.envelope.0);
+    // The same words once more are another text, and so are those of the other person.
+    let twice = ann.seal(2, "when?").unwrap();
+    let bens = {
+        ben.read(&queue);
+        ben.seal(1, "when?").unwrap()
+    };
+    queue.text(&again);
+    queue.text(&twice);
+    queue.text(&bens);
+    let all = [again.mark, twice.mark, bens.mark];
+    assert!(all[0] != all[1] && all[0] != all[2] && all[1] != all[2]);
+    for one in [&mut ann, &mut ben] {
+        let read = one.read(&queue);
+        let texts = read.iter().filter(|item| matches!(item, Item::Text { .. }));
+        assert_eq!(texts.map(mark_of).collect::<Vec<_>>(), all);
+    }
+}
+
 #[test]
 fn a_text_from_before_a_change_opens_for_nobody_after_it() {
     let (mut ann, mut ben, mut queue) = accepted();
@@ -506,6 +538,7 @@ fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
         message: Uid(id_of([message; 16])),
         time: now(),
         reply_to: None,
+        reply_mark: None,
         content: json!({ "t": "text", "body": null, "files": [{
             "kind": "photo", "file": 0, "thumb": null, "name": null, "contentType": "image/webp",
             "bytes": 9, "width": 1, "height": 1, "durationMs": null
@@ -560,6 +593,7 @@ fn ten_files_with_their_small_pictures_and_the_longest_words_arrive() {
         message: Uid(id_of([message; 16])),
         time: now(),
         reply_to: None,
+        reply_mark: None,
         content: json!({
             "t": "text", "body": "🏛".repeat(2_000), "files": (0..count).map(note).collect::<Vec<_>>()
         })

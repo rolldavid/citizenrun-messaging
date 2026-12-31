@@ -1066,6 +1066,50 @@ describe('the core of tests', () => {
     await start([ANN]);
   });
 
+  it('names a text by a mark that no other text has, whoever writes it', async () => {
+    const { ann, ben, cat, group } = await three();
+    ann.keep((await ann.core.chats.started(group, NOW)).writes);
+    await ben.learn(CAT);
+    await cat.learn(BEN);
+    const seal = (one: Device, message: Uuid, content: ProtectedContent, reply = {}) =>
+      one.core.chats.seal({
+        ...{ chat: group, message, time: NOW, replyTo: null, content, files: [] },
+        ...reply,
+      });
+    const read = async (one: Device) => {
+      const items = await one.read(group);
+      return items.flatMap((item) => (item.type === 'text' ? [item] : []));
+    };
+    const [same, other] = [newId(), newId()];
+    const anns = await seal(ann, same, say('At five?'));
+    // Sealed again after the server refused it: the same text, whatever refers to it already.
+    ann.keep((await ann.core.chats.unsent(group, same)).writes);
+    const again = await seal(ann, same, say('At five?'));
+    expect(again.mark).toBe(anns.mark);
+    ann.server.add(group, 'text', again.envelope, same);
+    const [first] = await read(ben);
+    expect(first).toMatchObject({ mark: anns.mark, replyMark: null });
+
+    const reply = { replyTo: same, replyMark: anns.mark };
+    const answer = await seal(ben, other, say('Yes'), reply);
+    ann.server.add(group, 'text', answer.envelope, other);
+    const [, second] = await read(cat);
+    expect(second).toMatchObject({ mark: answer.mark, ...reply });
+    // The very words of Ann under the id of hers, by somebody else.
+    expect((await seal(cat, same, say('At five?'))).mark).not.toBe(anns.mark);
+
+    // An id alone names nothing in a group.
+    const remove = { t: 'remove', message: same } as const;
+    for (const refused of [
+      seal(ann, newId(), say('to whom?'), { replyTo: same }),
+      seal(ann, newId(), say('to whom?'), { replyMark: anns.mark }),
+      seal(ann, newId(), remove),
+    ]) {
+      await expect(refused).rejects.toMatchObject({ code: 'malformed' });
+    }
+    await seal(ann, newId(), { ...remove, mark: anns.mark });
+  });
+
   it('leaves a package out that brings nobody in, and names it', async () => {
     const { ann, ben, cat, group } = await three();
     await ben.learn(CAT);

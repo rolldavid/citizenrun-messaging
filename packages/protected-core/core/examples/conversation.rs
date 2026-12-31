@@ -130,6 +130,7 @@ fn main() {
                 message,
                 time: now(),
                 reply_to: None,
+                reply_mark: None,
                 content: json!({ "t": "text", "body": body, "files": [] }).to_string(),
                 files: Vec::new(),
             })

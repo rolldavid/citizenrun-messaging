@@ -115,6 +115,7 @@ fn link(first: &mut Core, entries: &mut Vec<Raw>, place: &mut u64) -> Core {
         message: id(*place as usize),
         time: now(),
         reply_to: None,
+        reply_mark: None,
         content: json!({ "t": "own_summary", "contacts": 0, "chats": 0 }).to_string(),
         files: Vec::new(),
     });
@@ -200,6 +201,7 @@ impl Reader {
             message: Uid(id_of([message; 16])),
             time: now(),
             reply_to: None,
+            reply_mark: None,
             content: json!({ "t": "text", "body": body, "files": [] }).to_string(),
             files: Vec::new(),
         });

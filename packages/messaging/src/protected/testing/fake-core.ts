@@ -251,6 +251,9 @@ type Text = {
   message: Uuid;
   time: number;
   replyTo: Uuid | null;
+  replyMark: string | null;
+  /** Of this one message, also when it is sealed again. */
+  markKey: string;
   running: number;
   void: number[];
   content: ProtectedContent;
@@ -259,6 +262,11 @@ type Text = {
   read: OpenedText['authorRead'];
   logState: LogState | null;
 };
+/** Author, id and all a text says, with the key of this one message. */
+const markOf = ({ from, message, replyTo, replyMark, files, content, markKey }: Text): string =>
+  fakeHash(
+    JSON.stringify([markKey, from.account, message, replyTo, replyMark, files, plain(content)]),
+  );
 type Handle = { is: 'handle'; bytes: number; hash: string };
 type Piece = {
   is: 'piece';
@@ -290,6 +298,8 @@ type StoredChat = {
   running: number;
   /** Own texts that were not read back yet, with their running numbers. */
   onTheirWay: { message: Uuid; running: number }[];
+  /** By message: a text that is sealed again keeps its mark. */
+  markKeys: Record<Uuid, string>;
   /** Numbers of texts the server said no to. Every text names them until one of those was read back. */
   void: number[];
   heard: Record<string, number>;
@@ -1294,6 +1304,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       replyTo: text.replyTo,
       content: text.content,
       files: text.files.map((handle) => toBytes(JSON.parse(handle))),
+      replyMark: text.replyMark,
+      mark: markOf(text),
       contentHash: fakeHash(JSON.stringify([text.content, text.replyTo, text.files])),
       missingBefore: isMine(text.from)
         ? 0
@@ -1974,6 +1986,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             waitsForYes: old?.waitsForYes ?? false,
             running: old?.running ?? 0,
             onTheirWay: [],
+            markKeys: old?.markKeys ?? {},
             void: old?.void ?? [],
             heard: old?.heard ?? {},
             lastText: old?.lastText ?? null,
@@ -2135,6 +2148,16 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (chat.pending !== null) {
             return refuse('change_pending');
           }
+          const { replyTo, replyMark = null, content } = seal;
+          // In a group an id is no name: somebody else can write other words under it.
+          const isUnmarked =
+            (replyTo !== null && replyMark === null) ||
+            (content.t === 'remove' && (content.mark ?? null) === null);
+          const isOfNothing = replyTo === null && replyMark !== null;
+          if (isOfNothing || (chat.binding.kind === 'group' && isUnmarked)) {
+            return refuse('malformed');
+          }
+          const markKey = (chat.markKeys[seal.message] ??= id());
           chat.running += 1;
           chat.onTheirWay.push({ message: seal.message, running: chat.running });
           chat.sent += 1;
@@ -2147,7 +2170,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             from: me(),
             message: seal.message,
             time: seal.time,
-            replyTo: seal.replyTo,
+            replyTo,
+            replyMark,
+            markKey,
             running: chat.running,
             void: chat.void,
             content: plain(seal.content),
@@ -2162,6 +2187,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             period: chat.binding.period,
             epoch: chat.epoch,
             envelope: toBytes(text),
+            mark: markOf(text),
             sendNumber: chat.sent,
             removeToken,
             removeHash: fakeHash(removeToken.join()),
@@ -2614,6 +2640,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       waitsForYes: old === undefined ? isByOthers : old.waitsForYes || isPutIn,
       running: old?.running ?? 0,
       onTheirWay: [],
+      markKeys: old?.markKeys ?? {},
       void: old?.void ?? [],
       heard: old?.heard ?? {},
       lastText: old?.lastText ?? null,

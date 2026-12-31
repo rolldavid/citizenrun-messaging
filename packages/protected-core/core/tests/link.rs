@@ -95,6 +95,7 @@ fn seal(core: &mut Core, message: u8, content: serde_json::Value) -> Result<Seal
         message: Uid(id_of([message; 16])),
         time: now(),
         reply_to: None,
+        reply_mark: None,
         content: content.to_string(),
         files: Vec::new(),
     })

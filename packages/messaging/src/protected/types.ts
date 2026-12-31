@@ -712,6 +712,11 @@ export type SealInput = {
   message: Uuid;
   time: UnixSeconds;
   replyTo: Uuid | null;
+  /**
+   * The `mark` of the text in `replyTo`, as `open` or `seal` gave it out. In a group a reply without it is
+   * `malformed`, and so is a `remove`: somebody else can write other words under the same id.
+   */
+  replyMark?: Hash | null;
   content: ProtectedContent;
   /** Handles of `sealFile`, in the order `content` counts them. */
   files: readonly Uint8Array[];
@@ -722,6 +727,8 @@ export type SealedText = Moved & {
   period: number;
   epoch: number;
   envelope: Uint8Array;
+  /** What other texts name this one by, beside its id. The same when it is sealed again. Kept with the text. */
+  mark: Hash;
   /** One higher with each envelope of this device; the server refuses a step back. */
   sendNumber: number;
   /** Kept with the text by this device alone; the server gets `removeHash`. */
@@ -748,6 +755,18 @@ export type OpenedText = {
   from: DeviceRef;
   time: UnixSeconds;
   replyTo: Uuid | null;
+  /**
+   * The `mark` of the text that is answered. **An answer belongs to the text whose id and mark both fit, and to
+   * no other.** Null in a text of an older version: in a chat of two its id is enough then, in a group the
+   * text it answers counts as not here.
+   */
+  replyMark: Hash | null;
+  /**
+   * What other texts name this one by, beside its id. The core makes it out of the author, the id, the words,
+   * the reply and the files, with random bytes of this one message as the key, so it says nothing to somebody
+   * who does not have the text. Null in a text of an older version.
+   */
+  mark: Hash | null;
   content: ProtectedContent;
   /** Sealed for this device; `openFile` takes them. No key is in reach of the caller. */
   files: readonly Uint8Array[];
@@ -845,7 +864,11 @@ export type ProtectedContent =
       slug: string | null;
     }
   /** From a device of the author. Only then is the text deleted elsewhere. */
-  | { t: 'remove'; message: Uuid }
+  /**
+   * Takes back a text of the same author: account, id and `mark` have to fit. Without a mark, from an older
+   * version, it counts in a chat of two and not in a group.
+   */
+  | { t: 'remove'; message: Uuid; mark?: Hash | null }
   | { t: 'group_name'; name: string }
   /** This person leaves; any other device takes the devices out. */
   | { t: 'leave' }
@@ -912,6 +935,9 @@ export type HistoryLine = {
   from: Uuid;
   time: UnixSeconds;
   replyTo: Uuid | null;
+  /** As in `OpenedText`, so that answers find their text on a new device and after a restore too. */
+  replyMark?: Hash | null;
+  mark?: Hash | null;
   content: ProtectedContent;
   /** Sealed for the new device by the core. */
   files: readonly Base64Url[];
