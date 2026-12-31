@@ -272,6 +272,7 @@ export class Device {
         this.disk = memoryStore();
       },
       close: () => Promise.resolve(),
+      ...(disk.forPasskeys !== undefined && { forPasskeys: disk.forPasskeys }),
     };
     const office = world.office.host({
       account,

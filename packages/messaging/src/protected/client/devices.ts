@@ -6,6 +6,7 @@ import { PostError } from './post.ts';
 import type { Post } from './post.ts';
 import { newChat } from './rows.ts';
 import type { ChatRow } from './rows.ts';
+import type { DeviceStore } from './store.ts';
 
 const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
   one.length === two.length && one.every((byte, at) => byte === two[at]);
@@ -52,6 +53,7 @@ const OUT: readonly DeviceState[] = ['removed', 'replaced', 'state_old'];
 export class DeviceSetup {
   readonly #core: ProtectedCore;
   readonly #kept: Kept;
+  readonly #store: Pick<DeviceStore, 'forPasskeys'>;
   readonly #post: Post;
   readonly #now: () => UnixSeconds;
   readonly #newId: () => Uuid;
@@ -87,12 +89,15 @@ export class DeviceSetup {
   constructor(input: {
     core: ProtectedCore;
     kept: Kept;
+    /** The one that was opened, whatever lies around it. */
+    store: Pick<DeviceStore, 'forPasskeys'>;
     post: Post;
     now: () => UnixSeconds;
     newId: () => Uuid;
   }) {
     this.#core = input.core;
     this.#kept = input.kept;
+    this.#store = input.store;
     this.#post = input.post;
     this.#now = input.now;
     this.#newId = input.newId;
@@ -156,10 +161,27 @@ export class DeviceSetup {
     const own = await this.#core.lists.own(this.#now());
     const listed = own?.devices.find(({ device }) => device === self);
     this.isLinked = listed !== undefined && listed.addedBy !== self;
+    await this.#sealForPasskeys();
     if (packagesLeft < PROTECTED_LIMITS.packagesPerDevice / 2) await this.#givePackages();
     // Somebody may have doubted it while the server was asked.
     this.#isReady = doubts === this.#doubts;
     return true;
+  }
+
+  /**
+   * The key of a browser's store, for every passkey of the list as it is now: one of them opens the store where
+   * the server does not give its part. The chats go on without it, and the next look tries again. Of two lists
+   * one is somebody else's, and nothing is sealed for a passkey of either.
+   */
+  async #sealForPasskeys(): Promise<void> {
+    if (this.#store.forPasskeys === undefined || this.isListForged) return;
+    try {
+      const { passkeys } = await this.#core.recovery.state(this.#now());
+      const ids = passkeys.map(({ device }) => device);
+      await this.#store.forPasskeys(ids, (name, key) => this.#core.recovery.sealHere(name, key));
+    } catch {
+      // It is stored whole or not at all.
+    }
   }
 
   async #lookForForgery(): Promise<void> {

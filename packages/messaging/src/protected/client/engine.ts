@@ -278,7 +278,10 @@ export class Engine {
       now,
       ownNote: (move, text) => this.#ownWord(move, text),
     });
-    this.#devices = new DeviceSetup({ core, kept, post, now, newId: host.newId });
+    this.#devices = new DeviceSetup({
+      ...{ core, kept, store: host.store, post, now },
+      newId: host.newId,
+    });
     this.rests = new Rests(
       now,
       (chat) => isStranger(kept.chats.get(chat)),
