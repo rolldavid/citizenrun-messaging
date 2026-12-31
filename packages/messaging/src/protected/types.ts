@@ -1208,8 +1208,9 @@ export type ArchiveFront = {
    */
   isDamaged: boolean;
   /**
-   * From `restore`, `readFormer` and `turn`: something newer was given or named, and nothing here opens it, or
-   * the server did not give it. The newest texts may be missing, and the person is told so.
+   * The newest texts may be missing, and the person is told so. Something newer was given or named, and nothing
+   * here opens it, or the server did not give it. This device knew a newer front, whose writer has gone. Or the
+   * writer of this one has gone, and nobody stands for it: neither the key of now nor what this device knew.
    */
   isBehind: boolean;
 };
@@ -1219,7 +1220,14 @@ export type RecoveryView = {
   /** The recovery keys on the own list. */
   passkeys: readonly {
     device: Uuid;
+    /** When it was added. */
     since: UnixSeconds;
+    /**
+     * The device that added it, by the id it has now, or had last. When that one goes the person is asked, with
+     * the date, whether the passkey goes too: whoever holds it opens the copy for as long as it is on the list. None
+     * ever goes by itself.
+     */
+    addedBy: Uuid;
     /** False alone for one that this device made without having seen its passkey open the copy. */
     isChecked: boolean;
   }[];
@@ -1583,10 +1591,13 @@ export interface ProtectedCore {
      * The key of the copy as the server has it for this device: after a linking, after another device has
      * taken somebody off, and whenever the server names another version than `state`. It says as well that a
      * copy this device began has been taken, and whether the server took the keys that went with an entry: it
-     * may have taken the entry alone. When it is `copy_key_unavailable`, or `isKeyOld` stands in `state` after
-     * it, `turn` comes next.
+     * may have taken the entry alone.
+     *
+     * `opens` false: it opens nothing here, or contradicts what this device knows. That is no refusal, for it is
+     * stored: `state` says `isKeyOld` from here on, also after a new start, and nothing is written before the
+     * next key. When `opens` is false, or `isKeyOld` stands in `state` after it, `turn` comes next.
      */
-    open(sealed: Uint8Array, now: UnixSeconds): Promise<Moved>;
+    open(sealed: Uint8Array, now: UnixSeconds): Promise<Moved & { opens: boolean }>;
     /**
      * The next version of the key for everybody on the list, without an entry: the one there is counts as old
      * here (`isKeyOld`), or does not open. `from` is the version that the server has, `front` the front that

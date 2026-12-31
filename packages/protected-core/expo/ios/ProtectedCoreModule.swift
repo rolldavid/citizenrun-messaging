@@ -90,8 +90,11 @@ public final class ProtectedCoreModule: Module {
     AsyncFunction("call") { (handle: Int, name: String, input: String) -> [String: Any] in
       self.answer {
         let device = try self.find(handle).device
-        let filled = try self.secrets.filled(call: name, input: input, now: Self.clock)
-        return ["answer": try device.call(name, filled ?? input)]
+        guard let given = try self.secrets.given(call: name, input: input, now: Self.clock) else {
+          return ["answer": try device.call(name, input)]
+        }
+        defer { given.output.wipe() }
+        return ["answer": try device.hold(given)]
       }
     }.runOnQueue(queue)
 

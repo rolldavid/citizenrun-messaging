@@ -104,23 +104,23 @@ let secret = Data((0..<32).map { 200 + $0 })
     }
     var kept = PasskeySecrets()
     let one = kept.keep(credential: Data([255, 254]), output: PasskeySecret(secret), now: 10)!
-    expect(try kept.filled(call: "begin", input: input(one), now: 10) == nil, "another call")
-    expect(try kept.filled(call: "recovery.hold", input: "{", now: 10) == nil, "the core refuses it")
+    expect(try kept.given(call: "begin", input: input(one), now: 10) == nil, "another call")
+    expect(try kept.given(call: "recovery.hold", input: "{", now: 10) == nil, "the core refuses it")
     expect(
-      try kept.filled(call: "recovery.hold", input: input(one, type: "prf"), now: 10) == nil,
+      try kept.given(call: "recovery.hold", input: input(one, type: "prf"), now: 10) == nil,
       "a secret of a page")
-    let text = try kept.filled(call: "recovery.hold", input: input(one), now: 130)!
-    let wanted: NSDictionary = [
-      "secret": [
-        "type": "prf", "credential": "__4", "output": ["$b": Base64Url.text(secret)],
-      ],
-      "now": 1_800_000_000,
-    ]
-    expect(object(text) == wanted, "the secret in place of its name")
-    expect(text.contains("1800000000") && !text.contains("1800000000."), "a whole number")
+    for now in ["-1", "0.5", "null", "true", #""1""#] {
+      let wrong = input(one).replacingOccurrences(of: "1800000000", with: now)
+      expect(
+        code { _ = try kept.given(call: "recovery.hold", input: wrong, now: 10) } == "malformed",
+        "no time: \(now)")
+    }
+    let given = try kept.given(call: "recovery.hold", input: input(one), now: 130)!
+    expect(given.credential == Data([255, 254]) && given.now == 1_800_000_000, "what goes with it")
+    expect(given.output.bytes == secret, "the bytes themselves")
 
     func take(_ id: String, at now: Int) -> String? {
-      code { _ = try kept.filled(call: "recovery.hold", input: input(id), now: now) }
+      code { _ = try kept.given(call: "recovery.hold", input: input(id), now: now) }
     }
     expect(take(one, at: 130) == "passkey_cancelled", "once")
     let two = kept.keep(credential: Data([1]), output: PasskeySecret(secret), now: 10)!
@@ -133,14 +133,21 @@ let secret = Data((0..<32).map { 200 + $0 })
     expect(kept.keep(credential: Data([1]), output: PasskeySecret(Data(count: 31)), now: 0) == nil, "another length")
 
     // Wiped where it lies, by whoever is the last to hold it, while others hold it too.
-    let given = PasskeySecret(Data(secret.map { $0 }))
-    _ = kept.keep(credential: Data([1]), output: given, now: 10)!
-    given.bytes.withUnsafeBytes { before in
+    let mine = PasskeySecret(Data(secret.map { $0 }))
+    _ = kept.keep(credential: Data([1]), output: mine, now: 10)!
+    mine.bytes.withUnsafeBytes { before in
       expect(before.contains { $0 != 0 }, "there")
     }
-    let place = given.bytes.withUnsafeBytes { $0.baseAddress! }
+    let place = mine.bytes.withUnsafeBytes { $0.baseAddress! }
     kept.forget()
-    expect(given.bytes == Data(count: 32), "wiped")
-    expect(given.bytes.withUnsafeBytes { $0.baseAddress! } == place, "and it is no copy that was")
+    expect(mine.bytes == Data(count: 32), "wiped")
+    expect(mine.bytes.withUnsafeBytes { $0.baseAddress! } == place, "and it is no copy that was")
+    // Whoever takes it for the core has the same one, and no other.
+    let next = PasskeySecret(Data(secret.map { $0 }))
+    let id = kept.keep(credential: Data([1]), output: next, now: 10)!
+    let taken = try kept.given(call: "recovery.hold", input: input(id), now: 10)!
+    expect(taken.output === next, "not a copy")
+    taken.output.wipe()
+    expect(next.bytes == Data(count: 32), "wiped after the call")
   }
 }

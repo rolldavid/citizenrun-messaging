@@ -22,6 +22,7 @@ import {
   identityOf,
   isFull,
   listOf,
+  nowOf,
   plain,
   refuse,
   toBytes,
@@ -43,8 +44,17 @@ type Key = {
   /** Who sealed it for this device. Null: this one made it. */
   by: Uuid | null;
   seeds: Seed[];
-  /** The versions whose seed fits what a key of that version named, or opened a piece of it. */
+  /** The versions whose seed fits what a key of that version named. */
   sure: number[];
+  /**
+   * The others about which a piece has spoken, and when whoever stands for the seed there is came onto the
+   * list. From then on nobody but one who came earlier says another one.
+   */
+  told: Readonly<Record<string, number>>;
+  /** The sure versions that a later key contradicted, until a key with the right seed is that of now. */
+  denied: number[];
+  /** And those of which that is over: everybody was told, and it is not said again. */
+  answered: number[];
   /** What later keys said instead of one that is not sure. */
   beside: Seed[];
 };
@@ -154,36 +164,75 @@ const isSame = (one: Seed, other: Seed): boolean =>
 /** Of a copy that nothing opens here. */
 const unknownKey = (copy: Uuid): Key => ({
   ...{ copy, at: 0, front: null, by: null },
-  ...{ seeds: [], sure: [], beside: [] },
+  ...{ seeds: [], sure: [], told: {}, denied: [], answered: [], beside: [] },
 });
-/** The later key with what this device knows already, which stays. Null: it contradicts what is sure. */
-function joined(key: Key, known: Key): Key | null {
-  const isFalse = ({ version, seed }: Seed) =>
-    known.sure.includes(version) && (seedOf(known, version) ?? seed) !== seed;
-  if (key.copy !== known.copy || versionOf(key) < versionOf(known) || key.seeds.some(isFalse)) {
-    return null;
-  }
-  const isNew = ({ version }: Seed) => seedOf(known, version) === undefined;
-  const others = key.seeds.filter((one) => !isNew(one) && !known.seeds.some((o) => isSame(o, one)));
-  return {
-    ...key,
-    seeds: inOrder([...known.seeds, ...key.seeds.filter(isNew)]),
+const contradicts = (key: Key, known: Key): number[] =>
+  key.seeds
+    .filter(({ version, seed }) => known.sure.includes(version) && seedOf(known, version) !== seed)
+    .map(({ version }) => version);
+/** Whether it can come after what this device knows, and contradicts nothing of it that is sure. */
+const follows = (key: Key, known: Key): boolean =>
+  key.copy === known.copy &&
+  versionOf(key) >= versionOf(known) &&
+  contradicts(key, known).length === 0;
+/**
+ * The later key with what this device knows already, which stays. What only a piece has shown gives way to a
+ * key of a device that came earlier than the one that wrote it. `came`: when the maker of the key came.
+ * `isFalse`: it contradicts what is sure, and no key with the right one was the newest since. Null: it is an
+ * older one, or another one of the same version.
+ */
+function joined(key: Key, known: Key, came: number): { key: Key; isFalse: boolean } | null {
+  const mine = known.seeds.at(-1);
+  const isOther = versionOf(key) === mine?.version && seedOf(key, mine.version) !== mine.seed;
+  if (key.copy !== known.copy || versionOf(key) < versionOf(known) || isOther) return null;
+  const wasSaid = (version: number): boolean => seedOf(key, version) === seedOf(known, version);
+  const answered = [...known.answered, ...known.denied.filter(wasSaid)];
+  const isOpen = (version: number): boolean => !answered.includes(version);
+  const all: Key = {
+    ...known,
+    ...{ copy: key.copy, at: key.at, front: key.front, by: key.by },
+    seeds: known.seeds.map((one) => ({ ...one })),
     sure: [...new Set([...known.sure, ...key.sure])],
-    beside: besideWith(known.beside, others),
+    denied: [...new Set([...known.denied, ...contradicts(key, known)])].filter(isOpen),
+    answered,
   };
+  for (const one of key.seeds) {
+    const there = seedOf(known, one.version);
+    if (there === undefined) all.seeds.push({ ...one });
+    if (there === undefined || there === one.seed || known.sure.includes(one.version)) continue;
+    if (came <= (known.told[one.version] ?? -1)) {
+      putFirst(all, one);
+      all.told = { ...all.told, [one.version]: came };
+    } else {
+      all.beside = besideWith(all.beside, [one]);
+    }
+  }
+  all.seeds = inOrder(all.seeds);
+  return { key: all, isFalse: contradicts(key, known).some(isOpen) };
+}
+/** This seed for a version that has another one, which is tried on the pieces as before. */
+function putFirst(key: Key, one: Seed): void {
+  const place = key.seeds.find(({ version }) => version === one.version);
+  if (place === undefined) return;
+  const beside = key.beside.filter((other) => !isSame(one, other));
+  key.beside = besideWith(beside, [{ ...place }]);
+  place.seed = one.seed;
 }
 const besideWith = (known: readonly Seed[], more: readonly Seed[]): Seed[] => [
   ...known,
   ...more.filter((one) => !known.some((other) => isSame(one, other))),
 ];
-/** This seed opened a piece. Whether it took the place of another one, so that the key has to be turned. */
-function proved(key: Key, { version, seed }: Seed): boolean {
-  if (key.sure.includes(version)) return false;
-  key.sure.push(version);
-  const place = key.seeds.find((one) => one.version === version);
-  if (place === undefined || place.seed === seed) return false;
-  key.beside = besideWith(key.beside, [{ ...place }]);
-  place.seed = seed;
+/**
+ * This seed opened a piece. `came`: when whoever wrote that came onto the list. It counts once, and then again
+ * only for somebody who came earlier. Whether it took the place of another one, so that the key has to be
+ * turned.
+ */
+function proved(key: Key, one: Seed, came: number): boolean {
+  const { version, seed } = one;
+  if (key.sure.includes(version) || (key.told[version] ?? Infinity) <= came) return false;
+  key.told = { ...key.told, [version]: came };
+  if (seedOf(key, version) === undefined || seedOf(key, version) === seed) return false;
+  putFirst(key, one);
   return true;
 }
 /**
@@ -200,7 +249,15 @@ function ofAll(
   const ranked = opened.toSorted(
     (a, b) => cameAt(entries, a.by) - cameAt(entries, b.by) || versionOf(b.key) - versionOf(a.key),
   );
-  const all: Key = { ...newest, seeds: [], sure: [], beside: [] };
+  const all: Key = {
+    ...newest,
+    seeds: [],
+    sure: [],
+    told: {},
+    denied: [],
+    answered: [],
+    beside: [],
+  };
   for (const one of ranked.flatMap(({ key }) => key.seeds)) {
     const { version, seed } = one;
     if (all.sure.includes(version)) continue;
@@ -285,6 +342,13 @@ function takeFront(
   setFront(shelf, { revision: piece.revision, hash: piece.hash }, piece.by, index);
   return piece.text;
 }
+/**
+ * Whether something newer may be missing beside this front: the device knew another one that was as new or
+ * newer, or it is of a device that has gone, and neither this device nor the key of now knows it.
+ */
+const isAheadOf = (shelf: Shelf, hint: Named | null, piece: OpenedPiece): boolean =>
+  (!piece.isHere && !isNamed(shelf.front, piece) && !isNamed(hint, piece)) ||
+  (shelf.front !== null && shelf.front.revision >= piece.revision && !isNamed(shelf.front, piece));
 function takeNone(entries: readonly Entry[], shelf: Shelf, key: Key): void {
   if (bindingOf(shelf, entries) !== null || key.front !== null) refuse('archive_older');
   shelf.isKnown = true;
@@ -339,7 +403,7 @@ function readKey(entries: readonly Entry[], to: Uuid, account: Uuid, bytes: Uint
 function keyIn({ key, keyHash, by }: SealedKey): Key {
   const newest = key.seeds.at(-1);
   if (newest === undefined || fakeHash(newest.seed) !== keyHash) return refuse('archive_damaged');
-  return { ...key, by, sure: [newest.version], beside: [] };
+  return { ...key, by, sure: [newest.version], told: {}, denied: [], answered: [], beside: [] };
 }
 /** Null: a device of the list, or the server, gave something that holds nothing. */
 function readable<T>(read: () => T): T | null {
@@ -451,8 +515,24 @@ export function fakeRecovery(host: RecoveryHost) {
     copy.before = null;
     leave(was);
   };
-  const learnFrom = (copy: Copy, { opens }: OpenedPiece): void => {
-    if (opens !== null && proved(copy.key, opens)) copy.isSplit = true;
+  const learnFrom = (copy: Copy, { opens, by }: OpenedPiece): void => {
+    if (opens !== null && proved(copy.key, opens, cameAt(list(), by))) copy.isSplit = true;
+  };
+  /** The server's key of this version is not one this device has: with its own it writes no more. */
+  const close = (copy: Copy, version: number): void => {
+    if (version < versionOf(copy.key)) return;
+    copy.newest = Math.max(copy.newest, version);
+    copy.isSplit = true;
+  };
+  /** What a refused call changed is stored nowhere, so nothing of it stays in the memory either. */
+  const whole = <T>(work: () => T): T => {
+    const before = plain(kept);
+    try {
+      return work();
+    } catch (error) {
+      kept = before;
+      throw error;
+    }
   };
   /** Null: the front is not the one the key names, or an older one. */
   const readableFront = (take: () => string | null): { text: string | null } | null => {
@@ -535,7 +615,7 @@ export function fakeRecovery(host: RecoveryHost) {
     const isTurn = isRemoval(entry) || !isOfNow(copy, leftAt(before));
     const same = copy.next?.of === hash ? copy.next.key : null;
     let { key } = copy;
-    if (same !== null && (joined(same, key) !== null || !copy.isTaken)) {
+    if (same !== null && (follows(same, key) || !copy.isTaken)) {
       key = same;
     } else if (isTurn && copy.isTaken) {
       key = turned(key, copy.newest, entry.number, copy.shelf.front ?? key.front);
@@ -629,7 +709,8 @@ export function fakeRecovery(host: RecoveryHost) {
     const now = later ?? first;
     let data: { of: OpenedPiece; text: string } | null = null;
     for (const piece of now === undefined ? [] : [now, ...ranked]) {
-      if (piece.opens !== null && proved(key, piece.opens)) isSplit = true;
+      const { opens, by } = piece;
+      if (opens !== null && proved(key, opens, cameAt(entries, by))) isSplit = true;
       if (piece.text === null) continue;
       addOlder(shelf.index, piece.index);
       data ??= { of: piece, text: piece.text };
@@ -641,40 +722,57 @@ export function fakeRecovery(host: RecoveryHost) {
       shelf.front === null ||
       shelf.front.revision < front.revision ||
       (shelf.front.revision === front.revision && shelf.front.hash !== front.hash);
-    const isBehind = newest !== versionOf(key) || data?.of !== now || hints.some(isMissing);
+    // Nobody who is there still stands for the front of a device that has gone.
+    const isOfGone = now?.isHere === false && !isHinted(now);
+    const isBehind =
+      newest !== versionOf(key) || isOfGone || data?.of !== now || hints.some(isMissing);
     key.front = shelf.front;
     const front =
       now === undefined && !isBehind ? null : frontOf(shelf, data?.text ?? null, isBehind);
     return { key, newest, isSplit, shelf, front };
   };
-  const takeKey = (key: Key, now: number): void => {
+  /**
+   * False: it contradicts what is sure. It is taken in all the same, so that the next one lacks nothing, and
+   * this device makes that one.
+   */
+  const takeKey = (key: Key, now: number): boolean => {
     if (kept.left.includes(key.copy)) return refuse('archive_older');
     const entries = list();
     const left = leftAt(entries);
     const isPast = key.at < left;
     // Whoever came later may have given a passkey something else.
-    const isOfLater = key.by !== null && cameAt(entries, key.by) > cameAt(entries, own().device);
+    const ownCame = cameAt(entries, own().device);
+    const came = key.by === null ? ownCame : cameAt(entries, key.by);
+    const isOfLater = came > ownCame;
     const { copy } = kept;
     if (copy?.key.copy === key.copy) {
       const isLater = versionOf(key) > versionOf(copy.key);
-      if (versionOf(key) < versionOf(copy.key) || (isLater && isPast && isOfNow(copy, left))) {
+      // Nor is it one from before the newest there was, though that did not open.
+      if (versionOf(key) < copy.newest || (isLater && isPast && isOfNow(copy, left))) {
         return refuse('archive_older');
       }
       const mine = copy.key.seeds.at(-1);
       const showsOwn = mine !== undefined && seedOf(key, mine.version) === mine.seed;
       const isWhole = copy.key.seeds.every(({ version }) => seedOf(key, version) !== undefined);
-      const next = joined(key, copy.key) ?? refuse('copy_key_unavailable');
-      const at = isLater ? next.at : Math.max(next.at, copy.key.at);
-      copy.key = { ...next, at };
-      copy.newest = versionOf(next);
+      // Its own one from before it learned better says nothing against that.
+      const next = joined(key, copy.key, came === ownCame ? Infinity : came);
+      if (next === null) {
+        close(copy, versionOf(key));
+        return false;
+      }
+      const at = isLater ? next.key.at : Math.max(next.key.at, copy.key.at);
+      copy.key = { ...next.key, at };
+      copy.newest = versionOf(next.key);
       copy.isTaken = true;
       if (isLater) copy.isSplit = isOfLater || !isWhole;
+      if (next.isFalse) copy.isSplit = true;
       copy.next = null;
       if (showsOwn) confirmKey();
-      return;
+      return !next.isFalse;
     }
     if (copy?.isTaken === true && isPast) return refuse('archive_older');
     putCopy({ ...newCopy(key, now), isTaken: true, isSplit: isOfLater });
+    return true;
   };
   /** The recovery key that a touch signs with. */
   const touched = (touch: PasskeyTouch | null | undefined, now: number): Uuid | null => {
@@ -686,9 +784,10 @@ export function fakeRecovery(host: RecoveryHost) {
   const recovery: ProtectedCore['recovery'] = {
     state: (now) =>
       call(() => {
-        const passkeys = passkeysOf(list()).map(({ device, since }) => ({
+        const passkeys = passkeysOf(list()).map(({ device, since, addedBy }) => ({
           device,
           since,
+          addedBy: nowOf(list(), addedBy),
           isChecked: !kept.unchecked.includes(device),
         }));
         const { copy } = kept;
@@ -777,17 +876,18 @@ export function fakeRecovery(host: RecoveryHost) {
         host.mustBeActive();
         const { secret } = holds(of, now);
         let device: Uuid;
+        let opens: boolean;
         try {
           const sealed = openPasskey(given.passkey, secret);
           ({ device } = sealed);
           const key = keyIn(readKey(list(), device, account, given.copy));
           if (!isOn(list(), sealed)) return { writes: [], opens: false };
-          takeKey(key, now);
+          opens = takeKey(key, now);
         } catch {
           return { writes: [], opens: false };
         }
-        kept.unchecked = kept.unchecked.filter((one) => one !== device);
-        return { writes: [written()], opens: true };
+        if (opens) kept.unchecked = kept.unchecked.filter((one) => one !== device);
+        return { writes: [written()], opens };
       }),
     remove: (device, now, touch) =>
       call(() => {
@@ -799,72 +899,82 @@ export function fakeRecovery(host: RecoveryHost) {
         );
       }),
     open: (sealed, now) =>
-      call(() => {
-        host.mustBeActive();
-        if (!host.isOnOwnList()) return refuse('device_not_active');
-        const read = readable(() => readKey(list(), own().device, account, sealed));
-        if (read === null) return refuse('copy_key_unavailable');
-        const version = read.key.seeds.at(-1)?.version ?? 0;
-        const mine = kept.copy?.key;
-        const newest = mine?.seeds.at(-1);
-        const isInstead =
-          newest !== undefined &&
-          (read.key.copy !== mine?.copy ||
-            version < newest.version ||
-            (version === newest.version && read.keyHash !== fakeHash(newest.seed)));
-        if (isInstead) undoKey();
-        const key = readable(() => keyIn(read));
-        if (key === null) {
-          // Whoever has none at all knows now which copy it is, and makes the next key of it.
-          if (kept.copy === null && !kept.left.includes(read.key.copy)) {
+      call(() =>
+        whole(() => {
+          host.mustBeActive();
+          if (!host.isOnOwnList()) return refuse('device_not_active');
+          const isClosed = () => ({ writes: [written()], opens: false });
+          const read = readable(() => readKey(list(), own().device, account, sealed));
+          if (read === null) {
+            if (kept.copy?.isTaken === true) close(kept.copy, kept.copy.newest);
+            return isClosed();
+          }
+          const version = read.key.seeds.at(-1)?.version ?? 0;
+          const mine = kept.copy?.key;
+          const newest = mine?.seeds.at(-1);
+          const isInstead =
+            newest !== undefined &&
+            (read.key.copy !== mine?.copy ||
+              version < newest.version ||
+              (version === newest.version && read.keyHash !== fakeHash(newest.seed)));
+          if (isInstead) undoKey();
+          const key = readable(() => keyIn(read));
+          if (key !== null) return { opens: takeKey(key, now), writes: [written()] };
+          const { copy } = kept;
+          if (copy !== null) {
+            close(copy, copy.key.copy === read.key.copy ? version : copy.newest);
+          } else if (!kept.left.includes(read.key.copy)) {
+            // Whoever has none at all knows now which copy it is, and makes the next key of it.
             putCopy({ ...newCopy(unknownKey(read.key.copy), now), newest: version, isTaken: true });
           }
-          return refuse('copy_key_unavailable');
-        }
-        takeKey(key, now);
-        return { writes: [written()] };
-      }),
+          return isClosed();
+        }),
+      ),
     turn: ({ from, front: bytes }) =>
-      call(() => {
-        host.mustBeActive();
-        host.mustBeOneList();
-        if (!host.isOnOwnList()) return refuse('device_not_active');
-        const entries = list();
-        const id = bytes === null ? null : readable(() => fromBytes<Piece>(bytes, 'piece').copy);
-        const mine = kept.copy?.key;
-        if (mine !== undefined && (from < versionOf(mine) || (id !== null && id !== mine.copy))) {
-          undoKey();
-        }
-        // Nothing opens the copy here, and its front says which one it is.
-        if (kept.copy === null && id !== null && bytes !== null && !kept.left.includes(id)) {
-          openPiece(entries, unknownKey(id), 0, bytes);
-          putCopy({ ...newCopy(unknownKey(id), 0), isTaken: true });
-        }
-        const copy = kept.copy ?? refuse('copy_key_unavailable');
-        const piece = bytes === null ? null : openPiece(entries, copy.key, 0, bytes);
-        if (!copy.isTaken) return refuse('copy_key_unavailable');
-        const isDue =
-          copy.key.at < leftAt(entries) ||
-          versionOf(copy.key) !== copy.newest ||
-          from !== versionOf(copy.key);
-        const { shelf } = copy;
-        let front: ArchiveFront | null = null;
-        if (piece !== null) {
-          learnFrom(copy, piece);
-          const take = (hint: Named | null) => takeFront(entries, shelf, hint, piece, isDue);
-          // What the key says of a later one was wrong, or the server keeps that one back.
-          const data = copy.key.front === null ? null : readableFront(() => take(copy.key.front));
-          const isMissing = copy.key.front !== null && data === null;
-          front = frontOf(shelf, data === null ? take(null) : data.text, isMissing);
-          copy.writtenAt = piece.time;
-        }
-        const at = entries.at(-1)?.number ?? 0;
-        const named = piece === null ? bindingOf(shelf, entries) : shelf.front;
-        const key = turned(copy.key, from, at, named);
-        const to = devicesOf(entries).map(({ device }) => device);
-        const keys = { version: from + 1, from, keys: sealFor(entries, key, to) };
-        return { writes: [written()], copy: keys, front };
-      }),
+      call(() =>
+        whole(() => {
+          host.mustBeActive();
+          host.mustBeOneList();
+          if (!host.isOnOwnList()) return refuse('device_not_active');
+          const entries = list();
+          const id = bytes === null ? null : readable(() => fromBytes<Piece>(bytes, 'piece').copy);
+          const mine = kept.copy?.key;
+          if (mine !== undefined && (from < versionOf(mine) || (id !== null && id !== mine.copy))) {
+            undoKey();
+          }
+          // Nothing opens the copy here, and its front says which one it is.
+          if (kept.copy === null && id !== null && bytes !== null && !kept.left.includes(id)) {
+            openPiece(entries, unknownKey(id), 0, bytes);
+            putCopy({ ...newCopy(unknownKey(id), 0), isTaken: true });
+          }
+          const copy = kept.copy ?? refuse('copy_key_unavailable');
+          const piece = bytes === null ? null : openPiece(entries, copy.key, 0, bytes);
+          if (!copy.isTaken) return refuse('copy_key_unavailable');
+          const isDue =
+            copy.key.at < leftAt(entries) ||
+            versionOf(copy.key) !== copy.newest ||
+            from !== versionOf(copy.key);
+          const { shelf } = copy;
+          let front: ArchiveFront | null = null;
+          if (piece !== null) {
+            const isBehind = isAheadOf(shelf, copy.key.front, piece);
+            const take = (hint: Named | null) => takeFront(entries, shelf, hint, piece, isDue);
+            // What the key says of a later one was wrong, or the server keeps that one back.
+            const data = copy.key.front === null ? null : readableFront(() => take(copy.key.front));
+            const isMissing = copy.key.front !== null && data === null;
+            const text = data === null ? take(null) : data.text;
+            front = frontOf(shelf, text, isMissing || isBehind);
+            learnFrom(copy, piece);
+            copy.writtenAt = piece.time;
+          }
+          const at = entries.at(-1)?.number ?? 0;
+          const named = piece === null ? bindingOf(shelf, entries) : shelf.front;
+          const key = turned(copy.key, from, at, named);
+          const to = devicesOf(entries).map(({ device }) => device);
+          const keys = { version: from + 1, from, keys: sealFor(entries, key, to) };
+          return { writes: [written()], copy: keys, front };
+        }),
+      ),
     seen: (bytes) =>
       call(() => {
         host.mustBeActive();
@@ -874,10 +984,11 @@ export function fakeRecovery(host: RecoveryHost) {
           return { writes: [written()], front: null };
         }
         const piece = openPiece(list(), copy.key, 0, bytes);
-        learnFrom(copy, piece);
+        const isBehind = isAheadOf(copy.shelf, copy.key.front, piece);
         const data = takeFront(list(), copy.shelf, copy.key.front, piece, false);
+        learnFrom(copy, piece);
         copy.writtenAt = piece.time;
-        return { writes: [written()], front: frontOf(copy.shelf, data) };
+        return { writes: [written()], front: frontOf(copy.shelf, data, isBehind) };
       }),
     read: (number, bytes) =>
       call(() => {
@@ -894,8 +1005,8 @@ export function fakeRecovery(host: RecoveryHost) {
         if (!host.isOnOwnList()) return refuse('device_not_active');
         const copy = kept.copy ?? refuse('copy_key_unavailable');
         const piece = openPiece(list(), copy.key, number, bytes);
-        learnFrom(copy, piece);
         const read = linesOf(takePiece(copy.shelf, piece));
+        learnFrom(copy, piece);
         return { writes: [written()], ...read };
       }),
     piece: ({ number, revision, lines }, now) =>
