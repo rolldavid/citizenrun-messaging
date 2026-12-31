@@ -37,6 +37,8 @@ export const CLIENT_PACE = {
   stepsInARow: 500,
   /** Cores that are opened anew without one move that went well between them. */
   coresInARow: 3,
+  /** So many ids of texts on their way fit into one word about a deleted conversation. */
+  onTheirWayInAWord: 200,
   /** The longest pause a server can name: it holds back nothing for longer without being asked again. */
   namedPauseSeconds: 3_600,
   /** Waits before the next round after no answer came; the last one is repeated. */

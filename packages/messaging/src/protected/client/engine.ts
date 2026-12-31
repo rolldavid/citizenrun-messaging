@@ -2112,7 +2112,7 @@ export class Engine {
       // One that waits stands below all others, and does not tell which of them were there to be seen.
       const isPlaced = seen !== null && seen < UNPLACED;
       const place = isPlaced ? Math.min(Math.max(Math.floor(seen), 0), newest) : newest;
-      await this.#reader.clear(move, chat, place, true);
+      const mayCome = await this.#reader.clear(move, chat, place, true);
       if (row.status === null && place > placeOf(row)) {
         move.changeChat(chat, { isClearedUnopened: true });
       }
@@ -2120,12 +2120,15 @@ export class Engine {
         const hiddenTo = Math.max(place + 1, this.#heads.get(chat) ?? 0);
         move.changeChat(chat, { hiddenTo });
       }
-      if (place === 0) return chat;
+      if (place === 0) {
+        if (mayCome.length > 0) await this.#tellCleared(move, chat, place, mayCome);
+        return chat;
+      }
       // Whose chat it is that never opened here, the server alone has said. To clear a stranger's is to
       // decline them, and this person has deleted a conversation with somebody they know.
       if (neverOpened(row) && !isAsked(row) && !row.isRequest) return chat;
       putErrand(move, { do: 'cleared', chat, place });
-      await this.#tellCleared(move, chat, place);
+      await this.#tellCleared(move, chat, place, mayCome);
       return chat;
     });
     void this.#guarded(async () => {
@@ -2136,8 +2139,15 @@ export class Engine {
     });
   }
   /** The other devices of this person hear it from this one. By the server's word they delete nothing. */
-  #tellCleared(move: Move, chat: Uuid, place: number): Promise<void> {
-    return this.#tellOthers(move, { t: 'own_cleared', chat, place });
+  #tellCleared(
+    move: Move,
+    chat: Uuid,
+    place: number,
+    mayCome: readonly Uuid[] = [],
+  ): Promise<void> {
+    const onTheirWay = mayCome.slice(-CLIENT_PACE.onTheirWayInAWord);
+    const word = { t: 'own_cleared', chat, place } as const;
+    return this.#tellOthers(move, onTheirWay.length === 0 ? word : { ...word, onTheirWay });
   }
   #otherOf({ people }: ChatRow): Uuid | null {
     return people.find((one) => one !== this.#core.device.account) ?? null;
@@ -3211,6 +3221,7 @@ export class Engine {
         move.changeChat(chat, { clearTo: Math.max(row.clearTo ?? 0, place) });
         await this.#reader.clearDue(move, chat);
       }
+      await this.#reader.dropped(move, chat, word.onTheirWay ?? []);
       return;
     }
     if (word.device !== from.device) return;

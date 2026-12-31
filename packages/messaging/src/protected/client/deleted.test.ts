@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import type { Uuid } from '../types.ts';
+import { chatsOf } from './chats.ts';
 
 // A text was on its way when its author deleted the conversation. Whatever the server says of it then,
 // and later, it does not come back to the screen it was deleted from.
@@ -81,5 +82,29 @@ describe('a text on its way when its conversation is deleted', () => {
     for (const who of [ben, ann]) await who.engine.sync();
     expect(await ann.lines(chat)).toEqual([]);
     expect(await ben.reads(chat)).toEqual(['other: before']);
+  });
+
+  it('stays away on another device of its author that was away', async () => {
+    const { ann, ben, chat } = await pair();
+    const web = await world.device('ann', 'Browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ann.engine).readCode({ text });
+    await chatsOf(ann.engine).connect({ request });
+    await world.pass(60);
+    let isAway = true;
+    await writeUnanswered(ann, chat, 'it arrived');
+    await ann.engine.deleteChat(chat);
+    world.office.hasFrames = true;
+    world.office.fault = (_route, device) => (isAway && device === web.id ? 'lost' : null);
+    await world.pass(3_600);
+    isAway = false;
+    await world.pass(3_600);
+    for (const who of [ann, web, ann, web]) await who.engine.sync();
+    expect(await ann.lines(chat)).toEqual([]);
+    expect(await web.reads(chat)).toEqual([]);
+    await ben.write(chat, 'an answer');
+    await world.pass(60);
+    expect(await ann.reads(chat)).toEqual(['other: an answer']);
+    expect(await web.reads(chat)).toEqual(['other: an answer']);
   });
 });

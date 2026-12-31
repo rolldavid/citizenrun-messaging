@@ -626,11 +626,12 @@ export class Reader {
   /**
    * Takes away what stands in a chat up to a place, by the word of this person alone. `here`: it was
    * asked for on this device, and what was not sent yet goes as well. The keys stay, so the next text can
-   * be read. A request is declined by it.
+   * be read. A request is declined by it. The answer: own texts that may still come.
    */
-  async clear(move: Move, chat: Uuid, place: number, here: boolean): Promise<void> {
+  async clear(move: Move, chat: Uuid, place: number, here: boolean): Promise<Uuid[]> {
     const row = move.chat(chat);
-    if (row === null) return;
+    if (row === null) return [];
+    const mayCome: Uuid[] = [];
     await this.#forgetDeleted(move);
     const isOwn = ({ from }: TextRow): boolean => from.account === this.#core.device.account;
     let unread = 0;
@@ -650,6 +651,7 @@ export class Reader {
         } else if (isText && isOwn(line) && (line.state !== 'sending' || line.stood != null)) {
           // Its place was not read yet, or it was to go once more: it may still come from the server.
           move.put('notes', keyOfDropped(line.message), DROPPED, this.#now(), true);
+          mayCome.push(line.message);
         }
       } else if (isText && line.from.account !== this.#core.device.account) {
         unread += order > row.readPlace ? 1 : 0;
@@ -663,6 +665,7 @@ export class Reader {
         // Any of them may have been sent before: the server said no, which need not be true, or it was to go
         // once more in another chat. Should it come it is not shown.
         move.put('notes', keyOfDropped(waiting.message), DROPPED, this.#now(), true);
+        mayCome.push(waiting.message);
         // It may be on its way now. The server is asked before it is forgotten.
         if (waiting.sealed !== null) move.putOutgoing({ ...waiting, isDropped: true });
         else move.dropOutgoing(waiting.message);
@@ -680,6 +683,32 @@ export class Reader {
       unread,
       isOver: row.isOver || isAsked(row),
     });
+    return [...new Set(mayCome)];
+  }
+  /**
+   * Another device of this person has deleted a chat with these own texts in it, and could not know whether
+   * they had arrived. They are not shown here either, and one that is there already goes.
+   */
+  async dropped(move: Move, chat: Uuid, messages: readonly Uuid[]): Promise<void> {
+    for (const message of messages) {
+      move.put('notes', keyOfDropped(message), DROPPED, this.#now(), true);
+      const text = await move.ownText(message);
+      if (text?.chat !== chat) continue;
+      move.put('texts', text.key, chat, 0, null);
+      const last = move.chat(chat)?.last;
+      if (last?.message !== message) continue;
+      const before = (await move.lines(chat)).findLast(
+        ({ line }) => line.type === 'text' && line.place !== null && line.message !== message,
+      )?.line;
+      if (before?.type !== 'text' || before.place === null) {
+        move.changeChat(chat, { last: null, isCleared: true });
+        continue;
+      }
+      const { from, time, place, content } = before;
+      move.changeChat(chat, {
+        last: { message: before.message, from: from.account, time, place, content },
+      });
+    }
   }
   /**
    * Another device of this person has deleted the chat up to a place. What this one has not read yet is
