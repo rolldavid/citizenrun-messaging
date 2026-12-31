@@ -45,11 +45,20 @@ export const checkNext = (account, head, state, entries, now) =>
     const { identity, number, hash } = head;
     return listOf(built.checkNext(account, identity, number, hash, state, all(entries), now));
   });
+export const checkSealed = (state, bytes) =>
+  run(() => {
+    const sealed = JSON.parse(built.checkSealed(state, bytes));
+    return sealed.is === 'key' ? { front: null, ...sealed } : sealed;
+  });
 export const checkProof = (device, session, value, signature) =>
   run(() => {
     const { account, device: id, signatureKey } = device;
     built.checkProof(account, id, signatureKey, session, value, signature);
   });
-export const checkPackage = (device, bytes) =>
-  run(() => built.checkPackage(device.account, device.device, device.signatureKey, bytes));
+export const checkPackage = (device, bytes, now) =>
+  run(() => {
+    const { account, device: id, signatureKey } = device;
+    return { expiresAt: built.checkPackage(account, id, signatureKey, bytes, now) };
+  });
+export const readRoster = (roster) => run(() => ({ people: JSON.parse(built.readRoster(roster)) }));
 export const entryHash = (entry) => run(() => built.entryHash(entry));

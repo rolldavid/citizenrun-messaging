@@ -32,6 +32,19 @@ fn two_people_write_the_second_after_accepting() {
 }
 
 #[test]
+fn the_longest_text_fits_and_one_sign_more_does_not() {
+    let (mut ann, mut ben, mut queue) = pair();
+    let longest = "🏛".repeat(2_000);
+    let sealed = ann.seal(1, &longest).unwrap();
+    println!("the longest text is {} bytes", sealed.envelope.0.len());
+    assert!(sealed.envelope.0.len() <= protected_core::limits::max::TEXT);
+    queue.text(&sealed);
+    assert_eq!(bodies(&ben.read(&queue)), [longest]);
+    let longer = "🏛".repeat(2_001);
+    assert_eq!(ann.seal(2, &longer).err(), Some(Error::Malformed));
+}
+
+#[test]
 fn the_first_text_waits_without_a_package_and_goes_with_the_start_otherwise() {
     let (mut ann, mut ben) = (Phone::new(ANN), Phone::new(BEN));
     ann.learn(&ben);
@@ -138,7 +151,7 @@ fn the_first_change_of_an_epoch_counts_and_the_other_is_dropped() {
         Some(Error::ChangePending)
     );
     queue.change(&first);
-    ben.core.chat_dropped(&CHAT.0).unwrap();
+    ben.core.chat_dropped(&CHAT.0, second.attempt).unwrap();
     assert_eq!(bodies(&ann.read(&queue)), ["change, own true"]);
     assert_eq!(bodies(&ben.read(&queue)), ["change, own false"]);
     queue.text(&ben.seal(2, "after it").unwrap());
@@ -171,6 +184,38 @@ fn the_same_words_have_the_same_hash_and_others_another() {
     assert_eq!(hash(&ann.read(&queue)[0]), hash(&read[0]));
 }
 
+/// The server refuses a text of an epoch that is over. What answers it must find it all the same.
+#[test]
+fn a_text_sealed_again_keeps_its_mark() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    let mark_of = |item: &Item| match item {
+        Item::Text { mark, .. } => **mark.as_ref().unwrap(),
+        _ => panic!("no text"),
+    };
+    let late = ann.seal(1, "when?").unwrap();
+    queue.change(&ben.renew());
+    ann.read(&queue);
+    let again = ann.seal(1, "when?").unwrap();
+    assert_eq!(again.mark, late.mark);
+    assert_ne!(again.envelope.0, late.envelope.0);
+    // The same words once more are another text, and so are those of the other person.
+    let twice = ann.seal(2, "when?").unwrap();
+    let bens = {
+        ben.read(&queue);
+        ben.seal(1, "when?").unwrap()
+    };
+    queue.text(&again);
+    queue.text(&twice);
+    queue.text(&bens);
+    let all = [again.mark, twice.mark, bens.mark];
+    assert!(all[0] != all[1] && all[0] != all[2] && all[1] != all[2]);
+    for one in [&mut ann, &mut ben] {
+        let read = one.read(&queue);
+        let texts = read.iter().filter(|item| matches!(item, Item::Text { .. }));
+        assert_eq!(texts.map(mark_of).collect::<Vec<_>>(), all);
+    }
+}
+
 #[test]
 fn a_text_from_before_a_change_opens_for_nobody_after_it() {
     let (mut ann, mut ben, mut queue) = accepted();
@@ -188,7 +233,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
     let (mut ann, mut ben, mut queue) = accepted();
     // Somebody has a copy of everything Ben's phone holds.
     let mut copy = ben.again();
-    let entry = ben.core.list_replace(now()).unwrap().entry;
+    let entry = ben.core.list_replace(now()).unwrap().signed.entry;
     ben.core.list_accepted(&entry, now()).unwrap();
     ben.entries.push(entry);
     ann.learn(&ben);
@@ -196,7 +241,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
     assert_eq!(ann.seal(1, "held").err(), Some(Error::Held));
     let needed = ann
         .core
-        .chat_status(&CHAT.0, now())
+        .chat_status(&CHAT.0, None, now())
         .unwrap()
         .needed
         .unwrap();
@@ -210,6 +255,8 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
             add: vec![package.clone()],
             remove: needed.remove,
             roster: vec![],
+            invites: Vec::new(),
+            roles_given: Vec::new(),
             now: now(),
         })
         .unwrap();
@@ -231,11 +278,14 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
 
     let mut input = join_input(
         &PreparedStart {
+            attempt: change.attempt,
             chat: CHAT,
             period: 1,
             epoch: 0,
             place: 2,
             invitation: change.invitation,
+            roster: None,
+            unusable: vec![],
         },
         package.device,
     );
@@ -248,7 +298,7 @@ fn a_device_that_was_taken_out_reads_nothing_after_it() {
 fn a_change_that_names_a_list_not_known_here_waits_for_it() {
     let (mut ann, mut ben, mut queue) = accepted();
     let old = ben.again();
-    let entry = ben.core.list_replace(now()).unwrap().entry;
+    let entry = ben.core.list_replace(now()).unwrap().signed.entry;
     ben.core.list_accepted(&entry, now()).unwrap();
     ben.entries.push(entry);
     ann.learn(&ben);
@@ -259,6 +309,8 @@ fn a_change_that_names_a_list_not_known_here_waits_for_it() {
         add,
         remove,
         roster: vec![],
+        invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     };
     queue.change(&ann.core.chat_change(input).unwrap());
@@ -403,7 +455,7 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
     assert_eq!(bodies(&ann.read(&queue)), ["on the train"]);
 
     // Ann writes nothing before the lost phone is out and the new one in.
-    let status = ann.core.chat_status(&CHAT.0, now()).unwrap();
+    let status = ann.core.chat_status(&CHAT.0, None, now()).unwrap();
     let needed = status.needed.unwrap();
     assert_eq!(needed.remove[0].device.0, ben.core.name().device);
     assert_eq!(needed.add[0].device.0, again.core.name().device);
@@ -413,6 +465,8 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
         add: vec![again.package()],
         remove: needed.remove,
         roster: vec![],
+        invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     });
     let change = change.unwrap();
@@ -422,11 +476,14 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
 
     again.learn(&ann);
     let prepared = PreparedStart {
+        attempt: change.attempt,
         chat: CHAT,
         period: 1,
         place: 0,
         epoch: 0,
         invitation: change.invitation,
+        roster: None,
+        unusable: vec![],
     };
     let mut join = join_input(&prepared, Uid(again.core.name().device));
     join.place = 3;
@@ -439,6 +496,46 @@ fn a_new_identity_takes_the_place_of_the_lost_device() {
     assert_eq!(bodies(&ben.read(&queue))[1], "out");
 }
 
+/// The new phone has left no package yet, so the lost one goes alone. Neither that change nor one that
+/// brings nothing but new keys is held up by the list that has moved.
+#[test]
+fn a_lost_phone_goes_from_a_chat_of_two_before_the_new_one_can_come() {
+    let (mut ann, ben, mut queue) = accepted();
+    let again = Phone::new(BEN);
+    ann.learn(&again);
+    let new = again.core.name().into();
+    ann.core
+        .chat_absent(&CHAT.0, vec![new], None, now())
+        .unwrap();
+    ann.keep();
+    let change = ann.renew();
+    queue.change(&change);
+    ann.read(&queue);
+    let needed = ann.core.chat_status(&CHAT.0, None, now()).unwrap().needed;
+    let needed = needed.unwrap();
+    assert_eq!(needed.remove[0].device.0, ben.core.name().device);
+    assert!(needed.add.is_empty() && needed.roster.is_empty());
+    let change = ann.core.chat_change(ChangeInput {
+        chat: CHAT,
+        add: vec![],
+        remove: needed.remove,
+        roster: vec![],
+        invites: Vec::new(),
+        roles_given: Vec::new(),
+        now: now(),
+    });
+    let change = change.unwrap();
+    ann.keep();
+    queue.change(&change);
+    ann.read(&queue);
+    let status = ann.core.chat_status(&CHAT.0, None, now()).unwrap();
+    assert!(status.needed.is_none());
+    assert_eq!(status.binding.roster.len(), 2);
+}
+
+/// The id a server gave a stored file.
+const STORED: Uid = Uid(id_of([0xf1; 16]));
+
 #[test]
 fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
     let (mut ann, mut ben, mut queue) = accepted();
@@ -450,10 +547,11 @@ fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
         message: Uid(id_of([message; 16])),
         time: now(),
         reply_to: None,
+        reply_mark: None,
         content: json!({ "t": "text", "body": null, "files": [{
             "kind": "photo", "file": 0, "thumb": null, "name": null, "contentType": "image/webp",
             "bytes": 9, "width": 1, "height": 1, "durationMs": null
-        }] })
+        }], "stored": [STORED] })
         .to_string(),
         files,
     };
@@ -463,9 +561,11 @@ fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
             .unwrap(),
     );
     ann.keep();
-    let Item::Text { files, .. } = ben.read(&queue).remove(0) else {
+    let Item::Text { files, content, .. } = ben.read(&queue).remove(0) else {
         panic!("no text")
     };
+    let content: serde_json::Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(content["stored"], json!([STORED]));
     // Another handle, for this device, of the same file.
     assert_ne!(files[0].0, handle);
     let (stream, size) = ben.core.file_open(&files[0].0).unwrap();
@@ -479,6 +579,60 @@ fn a_file_goes_with_a_text_and_opens_on_the_other_side() {
     let refused = |ann: &mut Phone, files| ann.core.chat_seal(input(2, files)).err();
     assert_eq!(refused(&mut ann, files), Some(Error::FileDamaged));
     assert_eq!(refused(&mut ann, Vec::new()), Some(Error::Malformed));
+    // Without the ids of the stored files nobody could find them.
+    let mut unnamed = input(2, vec![Raw(handle)]);
+    unnamed.content = unnamed.content.replace(&json!([STORED]).to_string(), "[]");
+    assert_eq!(ann.core.chat_seal(unnamed).err(), Some(Error::Malformed));
+}
+
+/// Every file may have a small picture of its own, so ten files are twenty keys.
+#[test]
+fn ten_files_with_their_small_pictures_and_the_longest_words_arrive() {
+    let (mut ann, mut ben, mut queue) = accepted();
+    let mut handles = Vec::new();
+    for _ in 0..22 {
+        let (stream, _) = ann.core.file_seal(9).unwrap();
+        ann.core.file_piece(stream, b"a picture").unwrap();
+        handles.push(Raw(ann.core.file_sealed(stream).unwrap()));
+    }
+    let note = |file: usize| {
+        json!({
+            "kind": "photo", "file": 2 * file, "thumb": 2 * file + 1, "name": "語".repeat(255),
+            "contentType": "a".repeat(255), "bytes": 262_144_000, "width": 100_000,
+            "height": 100_000, "durationMs": 9_007_199_254_740_991_u64
+        })
+    };
+    let input = |message: u8, count: usize| {
+        SealInput {
+        chat: CHAT,
+        message: Uid(id_of([message; 16])),
+        time: now(),
+        reply_to: None,
+        reply_mark: None,
+        content: json!({
+            "t": "text", "body": "🏛".repeat(2_000), "files": (0..count).map(note).collect::<Vec<_>>(),
+            "stored": vec![STORED; 2 * count]
+        })
+        .to_string(),
+        files: handles[..2 * count].to_vec(),
+    }
+    };
+    let sealed = ann.core.chat_seal(input(1, 10)).unwrap();
+    ann.keep();
+    println!("the largest text is {} bytes", sealed.envelope.0.len());
+    queue.text(&sealed);
+    for phone in [&mut ben, &mut ann] {
+        let item = phone.read(&queue).remove(0);
+        let Item::Text { files, .. } = item else {
+            panic!("{item:?}")
+        };
+        assert_eq!(files.len(), 20);
+    }
+    // One more is refused where it is written, and not first where it is read.
+    assert_eq!(
+        ann.core.chat_seal(input(2, 11)).err(),
+        Some(Error::Malformed)
+    );
 }
 
 /// The clock of a device stood far ahead when it renewed its keys. With the right time again it does not

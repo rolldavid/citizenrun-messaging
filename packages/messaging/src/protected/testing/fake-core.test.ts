@@ -1,5 +1,8 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type {
+  ChangeInput,
+  StartInput,
   DevicePackage,
   Envelope,
   Invitation,
@@ -9,6 +12,7 @@ import type {
   OpenedText,
   ProtectedContent,
   ProtectedCore,
+  Role,
   StateWrite,
   Uuid,
 } from '../types.ts';
@@ -20,8 +24,12 @@ import {
   fakeLogKeys,
   fakeLogProof,
   fakeLogState,
+  fittingDevices,
+  heirIn,
+  nextSince,
   readFake,
 } from './fake-core.ts';
+import { addPasskey, touch } from './passkeys.ts';
 
 const ANN = '00000000-0000-4000-8000-00000000000a';
 const BEN = '00000000-0000-4000-8000-00000000000b';
@@ -138,12 +146,28 @@ class Device {
     );
   }
 
+  /** What this device made last: under this name it is told the answer. */
+  attempt: Uuid = CHAT;
+  async begin(input: StartInput) {
+    const begun = await this.core.chats.start(input);
+    this.attempt = begun.prepared.attempt;
+    return begun;
+  }
+  async taken(chat: Uuid) {
+    const told = await this.core.chats.started(chat, this.attempt, NOW);
+    this.keep(told.writes);
+    return told;
+  }
+  async refused(chat: Uuid): Promise<void> {
+    this.keep((await this.core.chats.dropped(chat, this.attempt)).writes);
+  }
+
   async start(
     chat: Uuid,
     kind: 'dm' | 'own',
     packages: { account: Uuid; device: Uuid; package: Uint8Array }[],
   ) {
-    const { prepared, writes } = await this.core.chats.start({
+    const { prepared, writes } = await this.begin({
       chat,
       kind,
       period: 1,
@@ -155,7 +179,7 @@ class Device {
     this.keep(writes);
     expect(prepared.place).toBe(1);
     this.server.begin(chat);
-    this.keep((await this.core.chats.started(chat, NOW)).writes);
+    await this.taken(chat);
     return prepared;
   }
 
@@ -193,6 +217,7 @@ function entryOf(bytes: Uint8Array): { identity: string; number: number; hash: s
   return { ...entry, hash: fakeHash(text) };
 }
 
+const refOf = ({ core: { device: is } }: Device) => ({ account: is.account, device: is.device });
 const bodies = (items: Awaited<ReturnType<Device['read']>>): (string | null)[] =>
   items
     .filter((item): item is OpenedText => item.type === 'text')
@@ -243,6 +268,114 @@ async function pair() {
   ben.keep(joined.writes);
   return { server, ann, ben, joined };
 }
+/** Ann, who leads it, Ben and Cat. The two know Ann's list alone. */
+async function three() {
+  const { ann, ben, server } = await pair();
+  const cat = await first(server, CAT);
+  await ann.learn(CAT);
+  const packages = [];
+  for (const one of [ben, cat]) {
+    const made = await one.core.packages.make(1, false, NOW);
+    packages.push({ ...one.core.device, package: made.packages[0]?.package ?? new Uint8Array() });
+  }
+  const group = newId();
+  const { prepared } = await ann.begin({
+    chat: group,
+    kind: 'group',
+    period: 1,
+    roster: [
+      { account: ANN, role: 'owner' },
+      { account: BEN, role: 'member' },
+      { account: CAT, role: 'member' },
+    ],
+    packages,
+    previousPlace: null,
+    invites: [BEN, CAT],
+    now: NOW,
+  });
+  server.begin(group);
+  for (const one of [ben, cat]) {
+    await one.learn(ANN);
+    await one.core.chats.join({
+      ...cutFor(prepared.invitation, one),
+      place: 1,
+      expected: { chat: group, kind: 'group', period: 1, people: null },
+      now: NOW,
+    });
+    one.keep((await one.core.chats.acceptRequest(group, NOW)).writes);
+  }
+  return { server, ann, ben, cat, group };
+}
+
+it('names the one who follows an owner as the core and the server do', () => {
+  type Placed = { account: Uuid; role: Role; since: number };
+  type Cases = {
+    numbers: {
+      title: string;
+      before: Placed[];
+      change: { account: Uuid; role: Role | null }[];
+      after: Placed[];
+    }[];
+    heirs: { title: string; roster: Placed[]; gone: Uuid[]; heir: Uuid | null }[];
+  };
+  const at = new URL('../../../../protected-core/check/heirs.json', import.meta.url);
+  const cases = JSON.parse(readFileSync(at, 'utf8')) as Cases;
+  for (const { title, roster, gone, heir } of cases.heirs) {
+    expect(heirIn(roster, gone), title).toBe(heir);
+  }
+  for (const { title, before, change, after } of cases.numbers) {
+    const next = nextSince(before);
+    for (const { account, role, since } of after) {
+      const same = before.find((person) => person.account === account && person.role === role);
+      expect(same?.since ?? next, title).toBe(since);
+      const isNamed = change.some((one) => one.account === account);
+      expect(same !== undefined || isNamed, title).toBe(true);
+    }
+  }
+});
+
+it('counts the numbers of a whole history as the real core and a server do', () => {
+  type Placed = { account: Uuid; role: Role; since: number };
+  type History = {
+    title: string;
+    steps: { people: Placed[] }[];
+    gone: Uuid[];
+    heir: Uuid | null;
+  };
+  const at = new URL('../../../../protected-core/check/histories.json', import.meta.url);
+  const { histories } = JSON.parse(readFileSync(at, 'utf8')) as { histories: History[] };
+  for (const { title, steps, gone, heir } of histories) {
+    let before: Placed[] = [];
+    for (const { people } of steps) {
+      const next = nextSince(before);
+      for (const { account, role, since } of people) {
+        const same = before.find((one) => one.account === account && one.role === role);
+        expect(same?.since ?? next, title).toBe(since);
+      }
+      before = people;
+    }
+    expect(heirIn(before, gone), title).toBe(heir);
+  }
+});
+
+it('names of the missing devices those that fit, one of each person first', () => {
+  const of = (account: Uuid, device: string) => ({
+    account,
+    device: `${ANN.slice(0, -2)}${device}`,
+  });
+  const stay = [of(ANN, '11'), of(ANN, '12'), of(BEN, '21')];
+  const [ann, ben, ben2] = [of(ANN, '13'), of(BEN, '22'), of(BEN, '23')];
+  const [cat, cat2] = [of(CAT, '31'), of(CAT, '32')];
+  const missing = [cat2, ann, ben2, ben, cat];
+  expect(fittingDevices(missing, stay, 8, 3)).toEqual(missing);
+  expect(fittingDevices(missing, stay, 6, 3)).toEqual([cat, ben, cat2]);
+  expect(fittingDevices(missing, stay, 4, 3)).toEqual([cat]);
+  expect(fittingDevices(missing, stay, 2, 3)).toEqual([]);
+  // Two more people can come: a place stays free for each, and only first devices take it.
+  expect(fittingDevices(missing, stay, 8, 5)).toEqual([cat, ben, cat2]);
+  expect(fittingDevices(missing, stay, 6, 5)).toEqual([cat]);
+  expect(fittingDevices([ann, ben], stay, 5, 5)).toEqual([]);
+});
 
 describe('the core of tests', () => {
   it('says what it is, on itself and on its bytes', async () => {
@@ -269,7 +402,7 @@ describe('the core of tests', () => {
     /** The chat begun anew by one of the two. The other one enters unless told otherwise. */
     const begin = async (by: Device, to: Device, period: number) => {
       const made = await to.core.packages.make(1, false, NOW);
-      const { prepared, writes } = await by.core.chats.start({
+      const { prepared, writes } = await by.begin({
         chat: CHAT,
         kind: 'dm',
         period,
@@ -293,7 +426,7 @@ describe('the core of tests', () => {
       expect((await ben.core.chats.status(CHAT, NOW)).state).toBe('request');
       await expect(ben.send(CHAT, say('from nobody'))).rejects.toMatchObject({ code: 'held' });
     };
-    const started = async (one: Device) => (await one.core.chats.started(CHAT, NOW)).status.state;
+    const started = async (one: Device) => (await one.taken(CHAT)).status.state;
     const loses = async (to: number) =>
       (await ben.core.chats.skip(CHAT, to, true, NOW)).status.state;
 
@@ -306,23 +439,90 @@ describe('the core of tests', () => {
     const third = await begin(ann, ben, 3);
     await started(ann);
     expect(await third()).toBe('request');
-    // The own device begins anew: not even a text with the start goes.
-    expect(await loses(3)).toBe('broken');
-    const fourth = await begin(ben, ann, 4);
-    await expect(ben.send(CHAT, say('from nobody'))).rejects.toMatchObject({ code: 'held' });
-    expect(await started(ben)).toBe('request');
-    expect(await fourth()).toBe('active');
+    // The own device begins nothing: its other devices would take that for a yes.
+    await expect(begin(ben, ann, 4)).rejects.toMatchObject({ code: 'held' });
     await isAsked();
+    expect(await loses(3)).toBe('broken');
+    await expect(begin(ben, ann, 4)).rejects.toMatchObject({ code: 'held' });
 
     // The yes counts while the chat has to begin anew, and harms nothing when it is said again.
-    expect(await loses(4)).toBe('broken');
     for (const one of [ben, ben, ann]) await one.core.chats.acceptRequest(CHAT, NOW);
     expect((await ben.core.chats.status(CHAT, NOW)).state).toBe('broken');
-    const fifth = await begin(ben, ann, 5);
+    const fourth = await begin(ben, ann, 4);
     await ben.send(CHAT, say('with the start'));
     expect(await started(ben)).toBe('active');
-    expect(await fifth()).toBe('active');
+    expect(await fourth()).toBe('active');
     await ben.send(CHAT, say('and after it'));
+  });
+
+  it('reads a page like its envelopes one by one, and loses nothing when it was not stored', async () => {
+    const { ann, ben } = await pair();
+    for (const body of ['one', 'two', 'three', 'four', 'five']) await ann.send(CHAT, say(body));
+    const good = ben.server.after(CHAT, 1);
+    const { chats } = ben.core;
+    const places = good.map(({ place }) => place);
+    /** The application ends without having stored the page, or its transaction failed. */
+    const again = async () => {
+      await chats.unload(CHAT);
+      const records = [...ben.store].map(([key, value]) => ({ key, value }));
+      await chats.load(
+        CHAT,
+        records.filter(({ key }) => key.startsWith(`chat/${CHAT}/`)),
+        NOW,
+      );
+    };
+    ben.keep((await chats.acceptRequest(CHAT, NOW)).writes);
+    const whole = await chats.openPage(good, NOW);
+    expect(bodies([...whole.items])).toEqual(['one', 'two', 'three', 'four', 'five']);
+    expect(whole).toMatchObject({ stopped: null, status: { place: places.at(-1) } });
+
+    // Spoiled at the first place, in the middle and at the last one.
+    for (const at of [0, 2, 4]) {
+      await again();
+      const page = good.map((one, i) =>
+        i === at ? { ...one, bytes: Uint8Array.from([1, 2, 3]) } : one,
+      );
+      const read = await chats.openPage(page, NOW);
+      expect(read.stopped).toBeNull();
+      expect(read.items.map(({ type }) => type)).toEqual(
+        good.map((_, i) => (i === at ? 'unreadable' : 'text')),
+      );
+      await again();
+      const singles = [];
+      for (const envelope of page) singles.push((await chats.open(envelope, NOW)).item);
+      expect(read.items).toEqual(singles);
+    }
+
+    // A page in two parts, and what is given again after it was stored.
+    await again();
+    ben.keep((await chats.openPage(good.slice(0, 2), NOW)).writes);
+    await again();
+    expect(await chats.openPage(good.slice(0, 2), NOW)).toMatchObject({
+      items: [],
+      stopped: 'repeated',
+      writes: [],
+    });
+    const rest = await chats.openPage(good.slice(2), NOW);
+    expect(bodies([...rest.items])).toEqual(['three', 'four', 'five']);
+    await expect(chats.openPage([], NOW)).rejects.toMatchObject({ code: 'malformed' });
+  });
+
+  it('says of a package from another time that a clock is wrong', async () => {
+    const server = new Server();
+    const ann = await first(server, ANN);
+    const ben = await first(server, BEN);
+    await ann.learn(BEN);
+    const DAY = 86_400;
+    const startWith = async (now: number) => {
+      const [one] = (await ben.core.packages.make(1, false, now)).packages;
+      const { account, device } = ben.core.device;
+      const given = { account, device, package: one?.package ?? new Uint8Array() };
+      return ann.start(CHAT, 'dm', [given]);
+    };
+    for (const now of [NOW + 3 * DAY, NOW - 84 * DAY]) {
+      await expect(startWith(now)).rejects.toMatchObject({ code: 'clock_wrong' });
+    }
+    await startWith(NOW + 2 * DAY);
   });
 
   it('lets no phone that was lost bring anybody into the same period again', async () => {
@@ -330,7 +530,7 @@ describe('the core of tests', () => {
     const begin = async (by: Device, period: number, previousPlace: number) => {
       const [one] = (await ann.core.packages.make(1, false, NOW)).packages;
       const { account, device: id } = ann.core.device;
-      const { prepared } = await by.core.chats.start({
+      const { prepared } = await by.begin({
         chat: CHAT,
         kind: 'dm',
         period,
@@ -339,7 +539,7 @@ describe('the core of tests', () => {
         previousPlace,
         now: NOW,
       });
-      await by.core.chats.started(CHAT, NOW);
+      await by.taken(CHAT);
       return ann.core.chats.join({
         ...cutFor(prepared.invitation, ann),
         place: previousPlace + 1,
@@ -386,7 +586,18 @@ describe('the core of tests', () => {
     const { ann, ben, server } = await pair();
     await ben.core.chats.acceptRequest(CHAT, NOW);
     const tablet = await device(server, ANN);
-    const code = await tablet.core.link.show(NOW);
+    // The server gives a list of its own: that lets nobody in, and this device signs for no other one.
+    const deceived = await device(server, ANN);
+    const forger = await device(server, ANN);
+    const { entry: ofForger } = await forger.core.lists.first(NOW);
+    const ofAnother = await deceived.core.link.show(NOW, [ofForger]);
+    const isMismatch = { code: 'link_mismatch' };
+    const refused = ann.core.link.read(ofAnother.text, ofAnother.offer, NOW);
+    await expect(refused).rejects.toMatchObject(isMismatch);
+    const entries = server.entries.get(ANN) ?? [];
+    await expect(deceived.core.link.show(NOW, entries)).rejects.toMatchObject(isMismatch);
+    await expect(tablet.core.link.show(NOW, [])).rejects.toMatchObject({ code: 'list_invalid' });
+    const code = await tablet.core.link.show(NOW, entries);
     await expect(ben.core.link.read(code.text, code.offer, NOW)).rejects.toMatchObject({
       code: 'link_mismatch',
     });
@@ -445,7 +656,7 @@ describe('the core of tests', () => {
 
     // The new device can be taken away, and cannot take away the old one.
     await expect(tablet.core.lists.remove(ann.core.device.device, NOW)).rejects.toMatchObject({
-      code: 'change_refused',
+      code: 'passkey_needed',
     });
     await ann.publish((await ann.core.lists.remove(tablet.core.device.device, NOW)).entry);
     await ben.learn(ANN);
@@ -461,7 +672,7 @@ describe('the core of tests', () => {
     await ann.learn(BEN);
     const chat = newId();
     const start = (packages: DevicePackage[]) =>
-      ann.core.chats.start({
+      ann.begin({
         chat,
         kind: 'dm',
         period: 1,
@@ -484,7 +695,7 @@ describe('the core of tests', () => {
     ]);
     expect(status).toMatchObject({ state: 'starting', place: 1, isChangeNeeded: false });
     expect((await ann.send(chat, say('first'))).status.state).toBe('starting');
-    expect((await ann.core.chats.started(chat, NOW)).status.state).toBe('active');
+    expect((await ann.taken(chat)).status.state).toBe('active');
   });
 
   it('names the numbers of refused texts, and counts only what is really missing', async () => {
@@ -518,6 +729,10 @@ describe('the core of tests', () => {
     await ben.core.chats.acceptRequest(CHAT, NOW);
     await ben.send(CHAT, say('before'));
     await ann.read(CHAT);
+    // Only a device that cannot follow has something to take as it is.
+    await expect(ben.core.chats.askAgain(CHAT, NOW, fakeHash('people'))).rejects.toMatchObject({
+      code: 'held',
+    });
     await ben.core.chats.skip(CHAT, 2, true, NOW);
     expect((await ben.core.chats.status(CHAT, NOW)).state).toBe('broken');
     const { package: again } = await ben.core.chats.askAgain(CHAT, NOW);
@@ -560,14 +775,83 @@ describe('the core of tests', () => {
     expect(await ann.read(CHAT)).toMatchObject([
       { message: first.message, authorRead: null },
       { authorRead: null },
-      { message: second.message, authorRead: { place: 2, message: first.message } },
+      {
+        message: second.message,
+        authorRead: { place: 2, message: first.message, mark: first.mark },
+      },
     ]);
+  });
+
+  it('says what was read of the other person and how much of theirs was missing', async () => {
+    const { ann, ben } = await pair();
+    await ben.core.chats.acceptRequest(CHAT, NOW);
+    const words = (chat: Uuid, content = say('on')) => ({
+      ...{ chat, message: newId(), time: NOW, replyTo: null, content, files: [] },
+    });
+    const none = { readOfOther: null, missedOfOther: 0 };
+    await ann.send(CHAT, say('one'));
+    expect(await ben.read(CHAT)).toMatchObject([none]);
+    // The second one is kept back.
+    await ann.core.chats.seal(words(CHAT));
+    const third = await ann.send(CHAT, say('three'));
+    await ben.send(CHAT, say('I have read one'));
+    await ben.read(CHAT);
+    // His own text is the last one he has read, and not the last one of hers.
+    await ben.send(CHAT, say('and three'));
+    const all = { readOfOther: { message: third.message, mark: third.mark }, missedOfOther: 1 };
+    expect((await ann.read(CHAT)).at(-1)).toMatchObject(all);
+
+    // Another chat of the two that takes the place of this one goes on from there.
+    const next = newId();
+    const [one] = (await ann.core.packages.make(1, false, NOW)).packages;
+    const { prepared } = await ben.begin({
+      chat: next,
+      kind: 'dm',
+      period: 1,
+      roster: TWO,
+      packages: [{ ...ann.core.device, package: one?.package ?? new Uint8Array() }],
+      previousPlace: null,
+      isAccepted: true,
+      now: NOW,
+    });
+    ben.keep((await ben.core.chats.follows(next, CHAT, NOW)).writes);
+    await ben.taken(next);
+    ben.keep((await ben.core.chats.follows(next, CHAT, NOW)).writes);
+    const joined = await ann.core.chats.join({
+      ...cutFor(prepared.invitation, ann),
+      place: 1,
+      expected: { chat: next, kind: 'dm', period: 1, people: null },
+      now: NOW,
+    });
+    ann.keep(joined.writes);
+    await ann.core.chats.acceptRequest(next, NOW);
+    const envelope = async (place: number) => {
+      const { message, envelope: bytes } = await ben.core.chats.seal(words(next));
+      return { chat: next, period: 1, place, kind: 'text' as const, message, bytes };
+    };
+    const first = await envelope(2);
+    const { item } = await ann.core.chats.open(first, NOW);
+    const authorRead = { place: 0, message: expect.any(String) as string };
+    expect(item).toMatchObject({ ...all, authorRead });
+    // Once something was read there, it goes by that.
+    await ben.core.chats.open(first, NOW);
+    await ben.core.chats.follows(next, CHAT, NOW);
+    const second = await ann.core.chats.open(await envelope(3), NOW);
+    expect(second.item).toMatchObject({ ...all, authorRead: { place: 2 } });
+    for (const [chat, previous, code] of [
+      [next, next, 'binding_mismatch'],
+      [next, newId(), 'chat_not_open'],
+      [newId(), CHAT, 'chat_not_open'],
+    ] as const) {
+      const wrong = ben.core.chats.follows(chat, previous, NOW);
+      await expect(wrong).rejects.toMatchObject({ code });
+    }
   });
 
   it('a period follows the one before and never goes back to an older list', async () => {
     const { ann, ben } = await pair();
     const start = (period: number, people = TWO as readonly { account: Uuid; role: 'member' }[]) =>
-      ann.core.chats.start({
+      ann.begin({
         chat: CHAT,
         kind: 'dm',
         period,
@@ -584,7 +868,7 @@ describe('the core of tests', () => {
     // A period of an older list of Ann's: what a lost device of hers could begin.
     const begin = async (by: Device, period: number) => {
       const made = await ben.core.packages.make(1, false, NOW);
-      const { prepared } = await by.core.chats.start({
+      const { prepared } = await by.begin({
         chat: CHAT,
         kind: 'dm',
         period,
@@ -593,6 +877,7 @@ describe('the core of tests', () => {
         previousPlace: period - 1,
         now: NOW,
       });
+      await by.taken(CHAT);
       return {
         ...cutFor(prepared.invitation, ben),
         place: period,
@@ -601,7 +886,7 @@ describe('the core of tests', () => {
       };
     };
     const late = await begin(ann, 2);
-    await ann.publish((await ann.core.recovery.create(PASSKEY, NOW)).entry);
+    await ann.publish((await addPasskey(ann.core, 1, NOW)).entry);
     await ben.learn(ANN);
     const newer = await begin(ann, 3);
     await expect(ben.core.chats.join(newer)).rejects.toMatchObject({ code: 'wrong_period' });
@@ -612,53 +897,684 @@ describe('the core of tests', () => {
   });
 
   it('in a group a text of somebody whose list is not here yet waits for that list', async () => {
-    const { ann, ben, server } = await pair();
-    const cat = await first(server, CAT);
-    await ann.learn(CAT);
-    const packages = [];
-    for (const one of [ben, cat]) {
-      const made = await one.core.packages.make(1, false, NOW);
-      packages.push({ ...one.core.device, package: made.packages[0]?.package ?? new Uint8Array() });
-    }
-    const group = newId();
-    const { prepared } = await ann.core.chats.start({
-      chat: group,
-      kind: 'group',
-      period: 1,
-      roster: [
-        { account: ANN, role: 'owner' },
-        { account: BEN, role: 'member' },
-        { account: CAT, role: 'member' },
-      ],
-      packages,
-      previousPlace: null,
-      now: NOW,
-    });
-    server.begin(group);
-    for (const one of [ben, cat]) {
-      await one.learn(ANN);
-      await one.core.chats.join({
-        ...cutFor(prepared.invitation, one),
-        place: 1,
-        expected: { chat: group, kind: 'group', period: 1, people: null },
-        now: NOW,
-      });
-    }
+    const { ben, cat, group } = await three();
+    // And nothing goes out to somebody nobody here has heard of.
     expect(await ben.core.chats.status(group, NOW)).toMatchObject({
-      state: 'active',
+      state: 'held',
+      waitsFor: [{ reason: 'lists_missing', account: CAT }],
       unchecked: [CAT],
       needed: null,
     });
+    await expect(ben.send(group, say('who is that?'))).rejects.toMatchObject({ code: 'held' });
+    await cat.learn(BEN);
     await cat.send(group, say('hello all'));
     await expect(ben.read(group)).rejects.toMatchObject({ code: 'list_older' });
     await ben.learn(CAT);
-    expect(bodies(await ben.read(group))).toEqual(['hello all']);
+    const items = await ben.read(group);
+    expect(bodies(items)).toEqual(['hello all']);
+    expect(items).toMatchObject([{ isFormer: false }]);
+    expect((await ben.core.chats.status(group, NOW)).state).toBe('active');
+  });
+
+  it('takes no period of a group whose people do not follow, unless the person says yes to them', async () => {
+    const { ann, ben, group } = await three();
+    await ann.learn(CAT);
+    const begin = async (roles: readonly Role[], period: number) => {
+      const [one] = (await ben.core.packages.make(1, false, NOW)).packages;
+      const accounts = [ANN, BEN, CAT];
+      await ann.core.chats.forget(group);
+      const { prepared } = await ann.begin({
+        chat: group,
+        kind: 'group',
+        period,
+        roster: roles.map((role, at) => ({ account: accounts[at] ?? CAT, role, since: 1 })),
+        packages: [{ ...ben.core.device, package: one?.package ?? new Uint8Array() }],
+        previousPlace: period,
+        isAccepted: true,
+        invites: [BEN, CAT],
+        rolesGiven: roles.map((role, at) => ({ account: accounts[at] ?? CAT, role })),
+        now: NOW,
+      });
+      const expected = { chat: group, kind: 'group', period, people: null } as const;
+      const cut = cutFor(prepared.invitation, ben);
+      return () => ben.core.chats.join({ ...cut, place: period + 1, expected, now: NOW });
+    };
+    const taken = await begin(['owner', 'admin', 'member'], 2);
+    await expect(taken()).rejects.toMatchObject({ code: 'roster_differs' });
+    const { offered } = await ben.core.chats.status(group, NOW);
+    expect(offered).toMatchObject({
+      period: 2,
+      by: ANN,
+      changes: [{ account: BEN, role: 'admin' }],
+      isBehind: false,
+      fallsBack: [],
+      leadsAsOffered: ANN,
+      leadsByKeys: ANN,
+    });
+    const hash = offered?.hash ?? '';
+    // The group itself was never broken. The yes counts all the same, for what is shown and nothing else.
+    const wrong = ben.core.chats.askAgain(group, NOW, hash.split('').toReversed().join(''));
+    await expect(wrong).rejects.toMatchObject({ code: 'held' });
+    ben.keep((await ben.core.chats.askAgain(group, NOW, hash)).writes);
+    // Another one comes instead: the yes was not for that.
+    const other = await begin(['member', 'owner', 'member'], 3);
+    await expect(other()).rejects.toMatchObject({ code: 'roster_differs' });
+    const { status } = await taken();
+    expect(status.period).toBe(2);
+    expect((await ben.core.chats.status(group, NOW)).offered).toBeNull();
+  });
+
+  it('holds an own start against the roster it knows, and forgets one the server refused', async () => {
+    const { ann, ben, cat, group } = await three();
+    await ann.taken(group);
+    await ben.learn(CAT);
+    const start = (one: Device, roster: StartInput['roster'], period = 2) =>
+      one.begin({
+        chat: group,
+        kind: 'group',
+        period,
+        roster,
+        packages: [],
+        previousPlace: period - 1,
+        isAccepted: true,
+        now: NOW,
+      });
+    // The server says that Ben is the owner and Ann is gone.
+    const taken = start(ben, [
+      { account: BEN, role: 'owner', since: 2 },
+      { account: CAT, role: 'member', since: 1 },
+    ]);
+    await expect(taken).rejects.toMatchObject({ code: 'list_older' });
+    const bens = await ben.core.chats.status(group, NOW);
+    expect(bens.offered).toMatchObject({ by: BEN, leadsAsOffered: BEN, leadsByKeys: ANN });
+    expect(bens).toMatchObject({ state: 'active', period: 1 });
+    // An owner may give a role, and her device gives none by itself. Wrong numbers are not read at all.
+    await ann.learn(CAT);
+    const roster = (cats: Role) => [
+      { account: ANN, role: 'owner' as const, since: 7 },
+      { account: BEN, role: 'member' as const, since: 9 },
+      { account: CAT, role: cats, since: 3 },
+    ];
+    await expect(start(ann, roster('admin'))).rejects.toMatchObject({ code: 'roster_differs' });
+    const { offered } = await ann.core.chats.status(group, NOW);
+    expect(offered?.changes).toEqual([{ account: CAT, role: 'admin' }]);
+    await start(ann, roster('member'));
+    const begun = await ann.core.chats.status(group, NOW);
+    expect(begun.state).toBe('starting');
+    expect(begun.binding.roster.map(({ since }) => since)).toEqual([1, 1, 1]);
+    await ann.refused(group);
+    expect(await ann.core.chats.status(group, NOW)).toMatchObject({ state: 'active', period: 1 });
+    await ann.send(group, say('as before'));
+    expect(bodies(await ben.read(group))).toEqual(['as before']);
+    // What nobody had begun is gone with its first start.
+    const other = newId();
+    await cat.begin({
+      chat: other,
+      kind: 'group',
+      period: 1,
+      roster: [{ account: CAT, role: 'owner', since: 4_294_967_295 }],
+      packages: [],
+      previousPlace: null,
+      now: NOW,
+    });
+    const [first] = (await cat.core.chats.status(other, NOW)).binding.roster;
+    expect(first?.since).toBe(1);
+    await cat.refused(other);
+    await expect(cat.core.chats.status(other, NOW)).rejects.toMatchObject({
+      code: 'chat_not_open',
+    });
+  });
+
+  it('reads on only once its own start is answered, and loses no number by a refusal', async () => {
+    const { server, ann, ben, group } = await three();
+    await ann.taken(group);
+    await ann.learn(CAT);
+    const begin = (previousPlace: number, since: number, one = ann) =>
+      one.begin({
+        chat: group,
+        kind: 'group',
+        period: 2,
+        roster: [
+          { account: ANN, role: 'owner', since },
+          { account: BEN, role: 'member', since },
+          { account: CAT, role: 'member', since },
+        ],
+        packages: [],
+        previousPlace,
+        isAccepted: true,
+        invites: [ANN, BEN, CAT],
+        rolesGiven: [{ account: ANN, role: 'owner' }],
+        now: NOW,
+      });
+    await begin(1, 1);
+    const pending = { code: 'change_pending' };
+    server.begin(group);
+    const envelope = server.add(group, 'text', new Uint8Array(9), newId());
+    await expect(ann.core.chats.open(envelope, NOW)).rejects.toMatchObject(pending);
+    const page = await ann.core.chats.openPage([envelope], NOW);
+    expect(page).toMatchObject({ items: [], stopped: 'change_pending' });
+    for (const isLost of [true, false]) {
+      await expect(ann.core.chats.skip(group, 3, isLost, NOW)).rejects.toMatchObject(pending);
+    }
+    expect(await ann.core.chats.status(group, NOW)).toMatchObject({ state: 'starting', place: 2 });
+    // The server says no, and may have given the text to the others all the same.
+    const seal = {
+      chat: group,
+      message: newId(),
+      time: NOW,
+      replyTo: null,
+      content: say('in the new period'),
+      files: [],
+    };
+    const first = await ann.core.chats.seal(seal);
+    // Nor does one more start in the place of the first.
+    await begin(1, 1);
+    expect((await ann.core.chats.seal(seal)).mark).toEqual(first.mark);
+    await ann.refused(group);
+    const again = await ann.core.chats.seal(seal);
+    expect(again.mark).toEqual(first.mark);
+    const queue = new Server();
+    queue.begin(group);
+    const { place, bytes, message } = queue.add(group, 'text', again.envelope, again.message);
+    const opened = { chat: group, period: 1, place, kind: 'text' as const, message, bytes };
+    expect((await ben.core.chats.open(opened, NOW)).item).toMatchObject({
+      type: 'text',
+      missingBefore: 0,
+    });
+
+    // Without a roster the server's numbers count, but none is higher than the place of the start.
+    for (const core of [ann, ben]) core.keep((await core.core.chats.forget(group)).writes);
+    await expect(begin(1, 3)).rejects.toMatchObject({ code: 'change_refused' });
+    await begin(1, 2);
+  });
+
+  it('goes by an answer only for what it made last', async () => {
+    const { server, ann, ben, group } = await three();
+    await ann.taken(group);
+    await ann.learn(CAT);
+    const none = { chat: group, add: [], remove: [], roster: [], now: NOW };
+    const first = (await ann.core.chats.change(none)).prepared;
+    await ann.core.chats.dropped(group, first.attempt);
+    const second = (await ann.core.chats.change(none)).prepared;
+    ann.keep((await ann.core.chats.dropped(group, first.attempt)).writes);
+    server.add(group, 'change', second.change);
+    expect((await ann.read(group)).at(-1)).toMatchObject({ type: 'change', isOwn: true });
+
+    const begin = () =>
+      ann.begin({
+        chat: group,
+        kind: 'group',
+        period: 2,
+        roster: [ANN, BEN, CAT].map((account) => ({
+          account,
+          role: account === ANN ? 'owner' : 'member',
+        })),
+        packages: [],
+        previousPlace: 2,
+        now: NOW,
+      });
+    const { prepared } = await begin();
+    await ann.refused(group);
+    await begin();
+    const late = await ann.core.chats.started(group, prepared.attempt, NOW);
+    expect(late.status.state).toBe('starting');
+    await ann.core.chats.dropped(group, prepared.attempt);
+    expect((await ann.taken(group)).status).toMatchObject({ state: 'active', period: 2 });
+    await ann.refused(group);
+    expect((await ann.core.chats.status(group, NOW)).period).toBe(2);
+    await ben.read(group);
+  });
+
+  it('reads whoever has forgotten the group and was taken in again', async () => {
+    const { server, ann, ben, cat, group } = await three();
+    await ann.taken(group);
+    await ann.learn(CAT);
+    await ben.learn(CAT);
+    await cat.learn(BEN);
+    for (const words of ['one', 'two', 'three']) await cat.send(group, say(words));
+    for (const one of [ann, ben]) await one.read(group);
+    cat.keep((await cat.core.chats.forget(group)).writes);
+    const [mine] = (await cat.core.packages.make(1, false, NOW)).packages;
+    const { prepared } = await ann.core.chats.change({
+      chat: group,
+      add: [{ ...cat.core.device, package: mine?.package ?? new Uint8Array() }],
+      remove: [cat.core.device].map(({ account, device: id }) => ({ account, device: id })),
+      roster: [],
+      now: NOW,
+    });
+    const { place } = server.add(group, 'change', prepared.change);
+    for (const one of [ann, ben]) await one.read(group);
+    const expected = { chat: group, kind: 'group' as const, period: 1, people: null };
+    const back = { ...cutFor(prepared.invitation, cat), place, expected, now: NOW };
+    cat.keep((await cat.core.chats.join(back)).writes);
+    cat.keep((await cat.core.chats.acceptRequest(group, NOW)).writes);
+    for (const words of ['four', 'five']) await cat.send(group, say(words));
+    const items = await ben.read(group);
+    expect(bodies(items)).toEqual(['four', 'five']);
+    for (const item of items) expect(item).toMatchObject({ missingBefore: 0 });
+    // To whom those two were not given they are missing, as before.
+    await cat.send(group, say('six'));
+    ann.keep((await ann.core.chats.skip(group, place + 2, false, NOW)).writes);
+    expect((await ann.read(group)).at(-1)).toMatchObject({ missingBefore: 2 });
+  });
+
+  it.each([false, true])(
+    'waits for no list that somebody made up, her phone in it: %s',
+    async (isIn) => {
+      const { server, ann, ben, cat, group } = await three();
+      await ann.taken(group);
+      const known = server.entries.get(CAT) ?? [];
+      await cat.publish((await addPasskey(cat.core, 1, NOW)).entry);
+      await ann.learn(CAT);
+      // To everybody else it is as if that entry had never been.
+      const whole = server.entries.get(CAT) ?? [];
+      server.entries.set(CAT, known);
+      const begin = async (by: Device, to: Device, period: number, others: Device[] = []) => {
+        const packages = [];
+        for (const { core } of [to, ...others]) {
+          const [one] = (await core.packages.make(1, false, NOW)).packages;
+          packages.push({ ...core.device, package: one?.package ?? new Uint8Array() });
+        }
+        const { prepared } = await by.begin({
+          chat: group,
+          kind: 'group',
+          period,
+          roster: [
+            { account: ANN, role: 'owner' },
+            { account: BEN, role: 'member' },
+            { account: CAT, role: 'member' },
+          ],
+          packages,
+          previousPlace: period - 1,
+          now: NOW,
+        });
+        return to.core.chats.join({
+          ...cutFor(prepared.invitation, to),
+          place: period,
+          expected: { chat: group, kind: 'group', period, people: null },
+          now: NOW,
+        });
+      };
+      const { status } = await begin(ann, ben, 2, isIn ? [cat] : []);
+      expect(status).toMatchObject({ state: 'held', waitsFor: [{ reason: 'lists_missing' }] });
+      await ben.learn(CAT);
+      const beyond = await ben.core.chats.status(group, NOW);
+      expect(beyond).toMatchObject({ state: 'broken', waitsFor: [], unchecked: [CAT] });
+      await expect(ben.send(group, say('hello?'))).rejects.toMatchObject({ code: 'list_older' });
+      // What is true goes behind that. He is asked, and it is his way out.
+      await ann.taken(group);
+      const start = begin(ben, ann, 3);
+      await expect(start).rejects.toMatchObject({ code: 'roster_differs' });
+      const { offered } = await ben.core.chats.status(group, NOW);
+      // He has missed no change: Cat's list falls back. Her phone comes in with it, unless it was in the group.
+      // He is asked either way.
+      const fallsBack = [{ account: CAT, from: 2, to: 1, devices: isIn ? [] : [refOf(cat)] }];
+      expect(offered).toMatchObject({ by: BEN, isBehind: false, changes: [], fallsBack });
+      // The server had only kept it back: then all is well.
+      server.entries.set(CAT, whole);
+      await ben.learn(CAT);
+      expect((await ben.core.chats.status(group, NOW)).state).toBe('active');
+    },
+  );
+
+  it('leaves whoever only wants to leave and is in the room out of what is due', async () => {
+    const { ann, ben, group } = await three();
+    await ann.taken(group);
+    await ben.learn(CAT);
+    await ann.send(group, { t: 'leave' });
+    await ben.read(group);
+    const status = (room?: Uuid[]) => ben.core.chats.status(group, NOW, room);
+    expect(await status([ANN, BEN, CAT])).toMatchObject({ needed: null, wantToLeave: [ANN] });
+    expect((await status([BEN, CAT])).needed).toMatchObject({
+      remove: [{ account: ANN }],
+      roster: [
+        { account: BEN, role: 'owner' },
+        { account: ANN, role: null },
+      ],
+    });
+    expect((await status()).needed).toEqual((await status([BEN, CAT])).needed);
+  });
+
+  it('nobody is in a group before their own yes, and no word of others is one', async () => {
+    const { ann, ben, cat, group, server } = await three();
+    await ann.taken(group);
+    await ann.learn(CAT);
+    await cat.learn(BEN);
+    const isAsked = async () => {
+      expect((await cat.core.chats.status(group, NOW)).state).toBe('request');
+      const change = { chat: group, add: [], remove: [], roster: [], now: NOW };
+      await expect(cat.core.chats.change(change)).rejects.toMatchObject({ code: 'held' });
+      await expect(cat.send(group, say('not yet'))).rejects.toMatchObject({ code: 'held' });
+    };
+    const start = (one: Device, period: number, isAccepted: boolean) =>
+      one.begin({
+        chat: group,
+        kind: 'group',
+        period,
+        roster: [{ account: one.core.device.account, role: 'owner' }],
+        packages: [],
+        previousPlace: 9,
+        isAccepted,
+        now: NOW,
+      });
+    let place = 1;
+    /** Ann takes the device of Cat out and in again. `role`: the person as well. */
+    const putIn = async (role: Role | null) => {
+      const { account, device: id } = cat.core.device;
+      const [one] = (await cat.core.packages.make(1, false, NOW)).packages;
+      const change = async (input: Partial<ChangeInput>) => {
+        const none = { chat: group, add: [], remove: [], roster: [], now: NOW };
+        const all = { ...none, invites: [CAT], ...input };
+        const made = await ann.core.chats.change(all);
+        ann.keep(made.writes);
+        ({ place } = server.add(group, 'change', made.prepared.change));
+        await ann.read(group);
+        return made.prepared.invitation;
+      };
+      const add = [{ account, device: id, package: one?.package ?? new Uint8Array() }];
+      const remove = [{ account, device: id }];
+      if (role !== null) await change({ remove, roster: [{ account, role: null }] });
+      const invitation = await change(
+        role === null ? { add, remove } : { add, roster: [{ account, role }] },
+      );
+      const expected = { chat: group, kind: 'group', period: 1, people: null } as const;
+      return () => cat.core.chats.join({ ...cutFor(invitation, cat), place, expected, now: NOW });
+    };
+
+    // A no: the group is forgotten. Whoever puts her in again asks again, and a start is no way around.
+    cat.keep((await cat.core.chats.forget(group)).writes);
+    await expect(start(cat, 2, false)).rejects.toMatchObject({ code: 'held' });
+    const again = await putIn(null);
+    cat.keep((await again()).writes);
+    await isAsked();
+    await expect(start(cat, 2, true)).rejects.toMatchObject({ code: 'held' });
+    // Whoever begins alone gives the roster beside the start.
+    const alone = (await start(await first(server, newId()), 1, false)).prepared;
+    expect(readFake(alone.roster ?? new Uint8Array()).people).toMatchObject([{ since: 1 }]);
+    // A role from the owner is no yes, nor is a loss.
+    const roster = [{ account: CAT, role: 'admin' as const }];
+    const made = await ann.core.chats.change({
+      chat: group,
+      add: [],
+      remove: [],
+      roster,
+      rolesGiven: roster,
+      now: NOW,
+    });
+    ann.keep(made.writes);
+    server.add(group, 'change', made.prepared.change);
+    await ann.read(group);
+    await cat.read(group);
+    await isAsked();
+    cat.keep((await cat.core.chats.skip(group, place + 2, true, NOW)).writes);
+    const back = await putIn(null);
+    cat.keep((await back()).writes);
+    await isAsked();
+    // Her yes lasts through a loss, and not through being out.
+    cat.keep((await cat.core.chats.acceptRequest(group, NOW)).writes);
+    cat.keep((await cat.core.chats.skip(group, place + 1, true, NOW)).writes);
+    cat.keep((await (await putIn(null))()).writes);
+    expect((await cat.core.chats.status(group, NOW)).state).toBe('active');
+    const anew = await putIn('member');
+    await cat.read(group);
+    cat.keep((await anew()).writes);
+    await isAsked();
+    expect((await ben.core.chats.status(group, NOW)).state).not.toBe('request');
+  });
+
+  it('lets nobody new into a group whom its own person did not name', async () => {
+    const { ann, ben, group } = await three();
+    await ann.taken(group);
+    const dan = await first(ann.server, newId());
+    const { account } = dan.core.device;
+    await ann.learn(account);
+    await ben.learn(account);
+    const change = (role: Role, invites?: Uuid[]) => ({
+      chat: group,
+      add: [],
+      remove: [],
+      roster: [{ account, role }],
+      ...(invites === undefined ? {} : { invites }),
+      now: NOW,
+    });
+    for (const role of ['invited', 'member'] as const) {
+      for (const invites of [undefined, [CAT]]) {
+        const refused = ann.core.chats.change(change(role, invites));
+        await expect(refused).rejects.toMatchObject({ code: 'not_invited' });
+      }
+    }
+    const made = await ann.core.chats.change(change('invited', [account]));
+    ann.server.add(group, 'change', made.prepared.change);
+    await ben.read(group);
+    // Invited in the roster, they are no stranger: a plain member brings them in.
+    const known = (await ben.core.chats.status(group, NOW)).binding.roster;
+    expect(known.find((one) => one.account === account)?.role).toBe('invited');
+    await ben.core.chats.change(change('member'));
+
+    const start = (invites: Uuid[]) =>
+      dan.begin({
+        chat: newId(),
+        kind: 'group',
+        period: 1,
+        roster: [
+          { account, role: 'owner' },
+          { account: ANN, role: 'invited' },
+        ],
+        packages: [],
+        previousPlace: null,
+        invites,
+        now: NOW,
+      });
+    await expect(start([])).rejects.toMatchObject({ code: 'not_invited' });
+    await start([ANN]);
+  });
+
+  it('gives nobody a role that its own person did not give', async () => {
+    const { ann, ben, group } = await three();
+    await ann.taken(group);
+    const roster = [
+      { account: ANN, role: 'admin' as const },
+      { account: BEN, role: 'owner' as const },
+    ];
+    const change = (rolesGiven?: typeof roster) => {
+      const none = { chat: group, add: [], remove: [], now: NOW };
+      return ann.core.chats.change({ ...none, roster, ...(rolesGiven && { rolesGiven }) });
+    };
+    const notGiven = async () => (await ann.core.chats.status(group, NOW)).notGiven;
+    await expect(change()).rejects.toMatchObject({ code: 'role_not_given' });
+    expect(await notGiven()).toEqual(roster);
+    // To hand the group over she names who follows her, and what she is from then on.
+    await expect(change(roster.slice(1))).rejects.toMatchObject({ code: 'role_not_given' });
+    expect(await notGiven()).toEqual(roster.slice(0, 1));
+    const made = await change(roster);
+    expect(await notGiven()).toEqual([]);
+    ann.server.add(group, 'change', made.prepared.change);
+    await ben.read(group);
+    const after = (await ben.core.chats.status(group, NOW)).binding.roster;
+    expect(after.find((one) => one.account === BEN)?.role).toBe('owner');
+  });
+
+  it('names a text by a mark that no other text has, whoever writes it', async () => {
+    const { ann, ben, cat, group } = await three();
+    await ann.taken(group);
+    await ben.learn(CAT);
+    await cat.learn(BEN);
+    const seal = (one: Device, message: Uuid, content: ProtectedContent, reply = {}) =>
+      one.core.chats.seal({
+        ...{ chat: group, message, time: NOW, replyTo: null, content, files: [] },
+        ...reply,
+      });
+    const read = async (one: Device) => {
+      const items = await one.read(group);
+      return items.flatMap((item) => (item.type === 'text' ? [item] : []));
+    };
+    const [same, other] = [newId(), newId()];
+    const anns = await seal(ann, same, say('At five?'));
+    // Sealed again after the server refused it: the same text, whatever refers to it already.
+    ann.keep((await ann.core.chats.unsent(group, same)).writes);
+    const again = await seal(ann, same, say('At five?'));
+    expect(again.mark).toBe(anns.mark);
+    ann.server.add(group, 'text', again.envelope, same);
+    const [first] = await read(ben);
+    expect(first).toMatchObject({ mark: anns.mark, replyMark: null });
+
+    const reply = { replyTo: same, replyMark: anns.mark };
+    const answer = await seal(ben, other, say('Yes'), reply);
+    ann.server.add(group, 'text', answer.envelope, other);
+    const [, second] = await read(cat);
+    expect(second).toMatchObject({ mark: answer.mark, ...reply });
+    // The very words of Ann under the id of hers, by somebody else.
+    expect((await seal(cat, same, say('At five?'))).mark).not.toBe(anns.mark);
+
+    // An id alone names nothing in a group.
+    const remove = { t: 'remove', message: same } as const;
+    for (const refused of [
+      seal(ann, newId(), say('to whom?'), { replyTo: same }),
+      seal(ann, newId(), say('to whom?'), { replyMark: anns.mark }),
+      seal(ann, newId(), remove),
+    ]) {
+      await expect(refused).rejects.toMatchObject({ code: 'malformed' });
+    }
+    await seal(ann, newId(), { ...remove, mark: anns.mark });
+  });
+
+  it('leaves a package out that brings nobody in, and names it', async () => {
+    const { ann, ben, cat, group } = await three();
+    await ben.learn(CAT);
+    await ann.taken(group);
+    const packageOf = async (one: Device, now: number) => {
+      const made = await one.core.packages.make(1, false, now);
+      return { ...one.core.device, package: made.packages[0]?.package ?? new Uint8Array() };
+    };
+    const bad = await packageOf(cat, NOW - 100 * 86_400);
+    const again = [ben.core.device, cat.core.device].map(({ account, device: id }) => ({
+      account,
+      device: id,
+    }));
+    const change = { chat: group, roster: [], now: NOW };
+    await expect(
+      ann.core.chats.change({ ...change, add: [bad], remove: again.slice(1) }),
+    ).rejects.toMatchObject({ code: 'clock_wrong' });
+    const good = await packageOf(ben, NOW);
+    const { prepared } = await ann.core.chats.change({
+      ...change,
+      add: [bad, good],
+      remove: again,
+    });
+    expect(prepared.unusable).toEqual([{ ...again[1], error: 'clock_wrong' }]);
+    expect(prepared.removed).toEqual(again.slice(0, 1));
+    expect(prepared.invitation?.devices.map(({ account }) => account)).toEqual([BEN]);
+  });
+
+  it('gives the roster beside a change of roles, and only there', async () => {
+    const { ann, group } = await three();
+    await ann.taken(group);
+    const change = { chat: group, add: [], remove: [], now: NOW };
+    const renewal = await ann.core.chats.change({ ...change, roster: [] });
+    expect(renewal.prepared).toMatchObject({ roster: null, isRenewal: true });
+    const { attempt } = renewal.prepared;
+    ann.keep((await ann.core.chats.dropped(group, attempt)).writes);
+    const roles = [BEN, CAT].map((account) => ({ account, role: 'admin' as const }));
+    const { prepared } = await ann.core.chats.change({
+      ...change,
+      roster: roles,
+      rolesGiven: roles,
+    });
+    expect(readFake(prepared.roster ?? new Uint8Array()).people).toMatchObject([
+      { account: ANN, role: 'owner', since: 1 },
+      { account: BEN, role: 'admin', since: 2 },
+      { account: CAT, role: 'admin', since: 2 },
+    ]);
+  });
+
+  it('somebody who says they leave and stays silences nobody, and is shown no more', async () => {
+    const { ann, ben, cat, group } = await three();
+    const phone = { account: CAT, device: cat.core.device.device };
+    await ann.taken(group);
+    await ann.learn(CAT);
+    await ben.learn(CAT);
+    await cat.learn(BEN);
+    await cat.send(group, { t: 'leave' });
+    await cat.send(group, say('I am still here'));
+    const items = await ann.read(group);
+    expect(bodies(items)).toEqual(['leave']);
+    expect(items.at(-1)).toMatchObject({
+      type: 'unreadable',
+      error: 'wants_to_leave',
+      from: phone,
+    });
+    await cat.read(group);
+    await expect(cat.send(group, say('and here'))).rejects.toMatchObject({ code: 'held' });
+    // It stays due for as long as nobody can carry it out, and texts go on.
+    await ben.read(group);
+    for (const words of ['one', 'two']) {
+      expect(await ann.core.chats.status(group, NOW)).toMatchObject({
+        state: 'active',
+        isChangeNeeded: true,
+        needed: { remove: [phone], roster: [{ account: CAT, role: null }] },
+      });
+      await ann.send(group, say(words));
+      expect(bodies(await ben.read(group))).toEqual([words]);
+      await ann.read(group);
+    }
+  });
+
+  it('whoever follows an owner who leaves takes a stopped account out with the change after', async () => {
+    const { ann, ben, group, server } = await three();
+    await ben.learn(CAT);
+    await ann.send(group, { t: 'leave' });
+    await ben.read(group);
+    const stopped = [{ account: CAT, isClosed: false }];
+    ben.keep((await ben.core.chats.absent(group, [], NOW, stopped)).writes);
+    const change = async (gone: Uuid[]) => {
+      const { needed } = await ben.core.chats.status(group, NOW);
+      expect(needed?.remove.map(({ account }) => account)).toEqual(gone);
+      const { remove = [], roster = [] } = needed ?? {};
+      const made = await ben.core.chats.change({ chat: group, add: [], remove, roster, now: NOW });
+      ben.keep(made.writes);
+      server.add(group, 'change', made.prepared.change);
+      await ben.read(group);
+    };
+    await change([ANN]);
+    await change([CAT]);
+    const { binding, state } = await ben.core.chats.status(group, NOW);
+    expect(binding.roster).toMatchObject([{ account: BEN, role: 'owner' }]);
+    expect(state).toBe('active');
+  });
+
+  it('whoever is named to follow an owner may have said meanwhile that they leave too', async () => {
+    const { ann, ben, cat, group, server } = await three();
+    await ben.learn(CAT);
+    await cat.learn(BEN);
+    await ann.send(group, { t: 'leave' });
+    await ben.read(group);
+    await cat.read(group);
+    const change = async (by: Device) => {
+      const { needed } = await by.core.chats.status(group, NOW);
+      const { remove = [], roster = [] } = needed ?? {};
+      const made = await by.core.chats.change({ chat: group, add: [], remove, roster, now: NOW });
+      by.keep(made.writes);
+      return made.prepared.change;
+    };
+    const named = await change(cat);
+    await ben.send(group, { t: 'leave' });
+    server.add(group, 'change', named);
+    for (const one of [ben, cat]) {
+      await one.read(group);
+      const { binding, state } = await one.core.chats.status(group, NOW);
+      expect(state).toBe('active');
+      expect(binding.roster.find(({ account }) => account === BEN)?.role).toBe('owner');
+    }
+    server.add(group, 'change', await change(cat));
+    await cat.read(group);
+    const { binding } = await cat.core.chats.status(group, NOW);
+    expect(binding.roster).toMatchObject([{ account: CAT, role: 'owner' }]);
   });
 
   it('goes on without a device that left no package, and takes it in once it has', async () => {
     const { ann, ben, server } = await pair();
     const second = await device(server, BEN);
-    const code = await second.core.link.show(NOW);
+    const code = await second.core.link.show(NOW, server.entries.get(BEN) ?? []);
     const { request } = await ben.core.link.read(code.text, code.offer, NOW);
     await ben.publish((await ben.core.link.approve(request, NOW)).entry);
     await ann.learn(BEN);
@@ -691,6 +1607,31 @@ describe('the core of tests', () => {
     server.add(CHAT, 'change', Uint8Array.from([255]));
     await ann.read(CHAT);
     expect((await ann.core.chats.status(CHAT, NOW)).state).toBe('broken');
+  });
+
+  it('what a later version writes is too new, and the texts after it are read', async () => {
+    const { ann, ben } = await pair();
+    const later = [
+      { t: 'poll', question: 'when' },
+      { t: 'shared', body: null, kind: 'campaign', id: newId() },
+    ];
+    for (const content of later) {
+      await ann.send(CHAT, content as unknown as ProtectedContent);
+    }
+    await ann.send(CHAT, {
+      t: 'shared',
+      body: null,
+      kind: 'user',
+      id: newId(),
+      title: 'Ann',
+      slug: null,
+    });
+    const from = { account: ANN };
+    expect(await ben.read(CHAT)).toMatchObject([
+      { type: 'unreadable', error: 'too_new', from },
+      { type: 'unreadable', error: 'too_new', from },
+      { type: 'text', missingBefore: 0 },
+    ]);
   });
 
   it('the same envelope twice is not read twice', async () => {
@@ -745,6 +1686,7 @@ describe('the core of tests', () => {
   it('two entries with one number are fraud, and two roots of one epoch are two logs', async () => {
     const { ann, ben } = await pair();
     const entry = await ann.core.lists.remove(ann.core.device.device, NOW);
+    await ann.core.lists.release(entry.entry);
     const twin = await ann.core.lists.remove(ann.core.device.device, NOW + 1);
     const learned = await ben.core.lists.learn({
       account: ANN,
@@ -757,6 +1699,32 @@ describe('the core of tests', () => {
     await expect(
       ben.core.log.settle(fakeLogState({ epoch: 1, root: fakeHash('another') }, NOW)),
     ).rejects.toMatchObject({ code: 'log_split' });
+  });
+
+  it('gives back the own entries after a number, for a server that lost them', async () => {
+    const { ann } = await pair();
+    const { lists } = ann.core;
+    expect(await lists.ownFrom(1)).toEqual([]);
+    const [first] = await lists.ownFrom(0);
+    const second = (await addPasskey(ann.core, 1, NOW)).entry;
+    // What is signed and not yet taken is no part of the list.
+    expect(await lists.ownFrom(1)).toEqual([]);
+    ann.keep((await lists.accepted(second)).writes);
+    expect(await lists.ownFrom(1)).toEqual([second]);
+    expect(await lists.ownFrom(0)).toEqual([first, second]);
+    for (const after of [2, 3, 4_294_967_295]) expect(await lists.ownFrom(after)).toEqual([]);
+    // A server that lost the second one shows the first alone. Nothing is forgotten by that.
+    const shown = { account: ANN, proof: null, handle: null, now: NOW };
+    await lists.learn({ ...shown, entries: [first ?? new Uint8Array()] });
+    expect(await lists.ownFrom(1)).toEqual([second]);
+    // Nothing that was given up, and nothing at all of a list there are two of.
+    const third = await lists.remove(ann.core.device.device, NOW);
+    ann.keep((await lists.release(third.entry)).writes);
+    expect(await lists.ownFrom(1)).toEqual([second]);
+    const twin = await lists.remove(ann.core.device.device, NOW + 1);
+    await lists.learn({ ...shown, entries: [twin.entry, third.entry] });
+    expect((await lists.contact(ANN, NOW)).state).toBe('fraud');
+    expect(await lists.ownFrom(0)).toEqual([]);
   });
 
   it('takes no entry with an id that no answer of a server can say', async () => {
@@ -866,7 +1834,7 @@ describe('the core of tests', () => {
     const { matches, contact } = await ann.core.numbers.scan(BEN, two.code, NOW);
     expect(matches).toBe(true);
     expect(contact.compared?.stillTrue).toBe(true);
-    await ben.publish((await ben.core.recovery.create(PASSKEY, NOW)).entry);
+    await ben.publish((await addPasskey(ben.core, 1, NOW)).entry);
     await ann.learn(BEN);
     expect((await ann.core.lists.contact(BEN, NOW)).compared?.stillTrue).toBe(true);
   });
@@ -876,16 +1844,18 @@ describe('the core of tests', () => {
     const { listEntries, listReserve } = PROTECTED_LIMITS;
     let number = 1;
     while (number < listEntries - listReserve) {
-      await ann.publish((await ann.core.recovery.create(PASSKEY, NOW)).entry);
-      await ann.publish((await ann.core.recovery.remove(NOW)).entry);
+      const { entry, passkey } = await addPasskey(ann.core, 1, NOW);
+      await ann.publish(entry);
+      const by = await touch(ann.core, 1, passkey, NOW);
+      await ann.publish((await ann.core.recovery.remove(passkey.device, NOW, by)).entry);
       number = (await ann.core.lists.own(NOW))?.number ?? 0;
     }
     expect(number).toBe(listEntries - listReserve + 1);
-    await expect(ann.core.recovery.create(PASSKEY, NOW)).rejects.toMatchObject({
+    await expect(addPasskey(ann.core, 1, NOW)).rejects.toMatchObject({
       code: 'list_full',
     });
     const phone = await device(server, ANN);
-    const code = await phone.core.link.show(NOW);
+    const code = await phone.core.link.show(NOW, server.entries.get(ANN) ?? []);
     const seen = await ann.core.link.read(code.text, code.offer, NOW);
     await expect(ann.core.link.approve(seen.request, NOW)).rejects.toMatchObject({
       code: 'list_full',
@@ -902,8 +1872,14 @@ describe('the core of tests', () => {
       await sealer.piece(Uint8Array.from([4, 5])),
     ];
     const { handle } = await sealer.finish();
-    await ann.send(CHAT, say('a file'), [handle]);
+    // Each handle has the id of its stored file beside it, or nobody could fetch it.
+    await expect(ann.send(CHAT, say('a file'), [handle])).rejects.toMatchObject({
+      code: 'malformed',
+    });
+    const content = { t: 'text', body: 'a file', files: [], stored: [newId()] } as const;
+    await ann.send(CHAT, content, [handle]);
     const item = (await ben.read(CHAT))[0];
+    expect(item).toMatchObject({ content });
     const received = item?.type === 'text' ? item.files[0] : undefined;
     const opener = await ben.core.files.open(received ?? new Uint8Array());
     for (const piece of pieces) {
@@ -926,43 +1902,4 @@ describe('the core of tests', () => {
     const own = [...ann.store].map(([key, value]) => ({ key, value }));
     await expect(ann.core.openRecord(own)).rejects.toMatchObject({ code: 'malformed' });
   });
-
-  it('an archive opens with its passkey alone and signs a new device in', async () => {
-    const { ann, server } = await pair();
-    const setup = await ann.core.recovery.create(PASSKEY, NOW);
-    await ann.publish(setup.entry);
-    const line = {
-      a: 'removed',
-      chat: CHAT,
-      message: newId(),
-    } as const;
-    const piece = await ann.core.recovery.add([line], 1, NOW);
-    const phone = await device(server, ANN);
-    const given = {
-      entries: server.entries.get(ANN) ?? [],
-      sealed: setup.sealed,
-      newest: piece.bytes,
-    };
-    expect(await ann.core.recovery.check(PASSKEY, setup.sealed)).toMatchObject({ opens: true });
-    const wrong = { ...PASSKEY, output: Uint8Array.from([9]) };
-    await expect(phone.core.recovery.restore(wrong, given, NOW)).rejects.toMatchObject({
-      code: 'archive_damaged',
-    });
-    const back = await phone.core.recovery.restore(PASSKEY, given, NOW);
-    await phone.publish(back.entry);
-    expect((await phone.core.recovery.read(piece.bytes)).lines).toEqual([line]);
-    // The same piece under a later number is not taken twice.
-    await expect(phone.core.recovery.read(piece.bytes)).rejects.toMatchObject({
-      code: 'archive_damaged',
-    });
-    await phone.core.recovery.done();
-    expect((await phone.core.begin(NOW)).state).toBe('active');
-    expect((await phone.core.lists.own(NOW))?.devices).toHaveLength(2);
-  });
 });
-
-const PASSKEY = {
-  type: 'prf',
-  credential: 'YQ',
-  output: Uint8Array.from([1, 2, 3]),
-} as const;

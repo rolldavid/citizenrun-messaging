@@ -222,6 +222,24 @@ describe('what a screen draws', () => {
     expect(queue.find(({ message }) => message === question)?.bytes).toBeNull();
   });
 
+  it('what nobody has seen stays when the conversation is deleted', async () => {
+    const { ann, ben, bens, chat, asked } = await friends();
+    await ann.write(chat, 'seen');
+    await world.pass(10);
+    const onScreen = (await bens.thread({ chat: asked, ...page }))?.lines.at(-1);
+    if (onScreen === undefined) throw new Error('nothing is there');
+    // It comes in between the last look and the press.
+    await ann.write(chat, 'and one more thing');
+    await world.pass(10);
+    await bens.deleteChat({ chat: asked, upTo: onScreen.stands });
+    await world.pass(10);
+    expect(await ben.reads(chat)).toEqual(['other: and one more thing']);
+    expect(ben.chat(chat)).toMatchObject({ unread: 1, isCleared: false });
+    // From a list there is no such line: all of it goes.
+    await bens.deleteChat({ chat: asked });
+    expect(await ben.reads(chat)).toEqual([]);
+  });
+
   it('what is unread goes down as far as somebody has read', async () => {
     const { ann, ben, bens, chat, asked } = await friends();
     for (const word of ['one', 'two', 'three']) await ann.write(chat, word);

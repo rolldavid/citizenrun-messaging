@@ -26,6 +26,10 @@ function native(answers: Partial<NativeCore> = {}) {
       return Promise.resolve({ answer: '' });
     },
     storeDirectory: () => Promise.resolve({ answer: '/files/protected' }),
+    askPasskey(options) {
+      asked.push(['askPasskey', options]);
+      return Promise.resolve({ error: 'passkey_cancelled' });
+    },
     ...answers,
   };
   return { core, asked };
@@ -52,6 +56,42 @@ describe('a core in the module of a phone', () => {
     expect(await phone.storeDirectory()).toBe('/files/protected');
   });
 
+  it('asks a passkey once for signing in and for the chats', async () => {
+    const refusing = native();
+    await expect(phoneCore(refusing.core).askPasskey('{}')).rejects.toEqual(
+      new ProtectedError('passkey_cancelled'),
+    );
+    expect(refusing.asked).toEqual([['askPasskey', '{}']]);
+    const before = native().core;
+    delete before.askPasskey;
+    await expect(phoneCore(before).askPasskey('{}')).rejects.toEqual(
+      new ProtectedError('passkey_unsupported'),
+    );
+    const given = { answer: '{"id":"YQ"}', secret: { type: 'asked', id: ANN } };
+    const { core } = native({
+      askPasskey: () => Promise.resolve({ answer: JSON.stringify(given) }),
+    });
+    expect(await phoneCore(core).askPasskey('{}')).toEqual(given);
+  });
+
+  it('makes a passkey, and says whether it can give a secret', async () => {
+    const without = phoneCore(native().core);
+    await expect(without.makePasskey('{}')).rejects.toEqual(
+      new ProtectedError('passkey_unsupported'),
+    );
+    const { core: refusing } = native({
+      makePasskey: () => Promise.resolve({ error: 'passkey_exists' }),
+    });
+    await expect(phoneCore(refusing).makePasskey('{}')).rejects.toEqual(
+      new ProtectedError('passkey_exists'),
+    );
+    const given = { answer: '{"id":"YQ"}', secret: null, canGiveSecret: true };
+    const { core } = native({
+      makePasskey: () => Promise.resolve({ answer: JSON.stringify(given) }),
+    });
+    expect(await phoneCore(core).makePasskey('{}')).toEqual(given);
+  });
+
   it('gives the codes of the module on', async () => {
     const { core } = native({ open: () => Promise.resolve({ error: 'keys_unavailable' }) });
     const opened = phoneCore(core).open({
@@ -62,5 +102,33 @@ describe('a core in the module of a phone', () => {
       log: null,
     });
     await expect(opened).rejects.toEqual(new ProtectedError('keys_unavailable'));
+  });
+
+  it('does nothing more for a device whose keys are to go', async () => {
+    let answerErase: (given: { answer?: string; error?: string }) => void = () => undefined;
+    let answerCall: (given: { answer: string }) => void = () => undefined;
+    const { core, asked } = native({
+      call: () => new Promise((done) => (answerCall = done)),
+      erase: () => new Promise((done) => (answerErase = done)),
+    });
+    const input = { account: ANN, deviceClass: 'ios', keep: 'trusted', log: null } as const;
+    const device = await phoneCore(core).open({ ...input, records: [record] });
+    const gone = new ProtectedError('keys_unavailable');
+    // A window for a passkey was open when the person signed out.
+    const open = device.begin(1);
+    const first = device.erase();
+    await expect(device.begin(2)).rejects.toEqual(gone);
+    answerCall({ answer: '{"writes":[],"state":"active","list":null}' });
+    await expect(open).rejects.toEqual(gone);
+    // The system may erase them later, after its time was over.
+    answerErase({ error: 'keys_unavailable' });
+    await expect(first).rejects.toEqual(gone);
+    await expect(device.begin(3)).rejects.toEqual(gone);
+    // Both ways out stay open.
+    const second = device.erase();
+    answerErase({ answer: '' });
+    await second;
+    await device.close();
+    expect(asked.map(([name]) => name)).toEqual(['open', 'close']);
   });
 });

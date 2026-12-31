@@ -108,6 +108,7 @@ jobs:
       - run: sh build.sh web
       - run: node check/node/check.mjs
       - run: node web/test/keys.mjs
+      - run: node web/test/chats.mjs
       - run: pnpm -w test:checks
         env:
           MESSAGING_TEST_SERVER: postgresql://postgres@localhost:5432/postgres
@@ -227,3 +228,11 @@ jobs:
         run: sudo chmod 666 /dev/kvm
       - name: Try the module in an emulator
         run: sh expo/check/run-android.sh
+      # Pictures, stacks and the log of an application that said nothing.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: emulator-${{ github.sha }}
+          path: packages/protected-core/expo/check/silent
+          if-no-files-found: ignore
+          retention-days: 7

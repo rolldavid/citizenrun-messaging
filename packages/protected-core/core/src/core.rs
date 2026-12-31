@@ -10,14 +10,16 @@ use serde::{Deserialize, Serialize};
 use crate::binding::{Lists, EXTENSION, ROSTER_CHANGE};
 use crate::books::{Book, Shelf, Told};
 use crate::chats::Chat;
+use crate::copy::Seed;
 use crate::crypto::{Crypto, Key};
 use crate::error::{Error, Result};
 use crate::json::{json_of, Hex, Raw, Uid};
 use crate::limits::*;
-use crate::lists::{self, Action, Class, Entry, List, Listed};
+use crate::lists::{self, Action, Class, Comer, Entry, List, Listed};
 use crate::log::{History, Log, LogEntry, LogName, LogProof, LogValue, ProofType, SignedState};
 use crate::names::{read_package, Name, SUITE};
 use crate::proof::DeviceProof;
+use crate::recovery::{EntryWithCopy, Opened, RecoveryRecord, Touch};
 use crate::state::*;
 use crate::text::LogState;
 use crate::wire::{Hash, Id};
@@ -66,8 +68,10 @@ pub struct EntryView {
     pub device: Uid,
     pub device_class: Class,
     pub by: Uid,
-    /// Whose place was taken with the recovery key.
+    /// Whose place was taken.
     pub gone: Option<Uid>,
+    /// The recovery key whose passkey was touched for it, beside the device that signed.
+    pub touched_by: Option<Uid>,
     pub time: u64,
 }
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +97,8 @@ pub struct ContactView {
     pub identity_changed_at: Option<u64>,
     pub first_seen: Option<u64>,
     pub compared: Option<ComparedView>,
+    /// Of the own account with `fraud`: an entry this device signed and gave up is one of the two.
+    pub is_own_second: bool,
 }
 
 pub struct SignedEntry {
@@ -108,6 +114,16 @@ pub struct Learned {
 pub struct HandleProof {
     pub handle: String,
     pub proof: LogProof,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallNote {
+    pub account: Uid,
+    pub identity: Hex<48>,
+    pub list_number: u32,
+    pub list_hash: Hex<48>,
+    pub first_seen: u64,
+    pub compared_at: Option<u64>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -175,6 +191,8 @@ pub struct Known {
     pub account: Id,
     pub own: Option<List>,
     pub contacts: HashMap<Id, Contact>,
+    /// People this device was told of and has not met.
+    pub recalled: HashMap<Id, Recalled>,
 }
 impl Known {
     /// Whether one state of a person's list came before another: a former identity, or a smaller number.
@@ -225,10 +243,17 @@ pub struct Core {
     pub(crate) writes: BTreeMap<String, Option<Vec<u8>>>,
     pub(crate) requests: crate::link::Requests,
     pub(crate) files: crate::files::Files,
-    pub(crate) recovery: Option<crate::recovery::RecoveryRecord>,
+    pub(crate) recovery: RecoveryRecord,
+    /// What a passkey gave, and a former copy it opened. Neither is ever stored.
+    pub(crate) held: Vec<crate::recovery::Held>,
+    pub(crate) former: Option<crate::recovery::Former>,
     fresh: bool,
     /// Records of contacts that could not be read: they go with the next beginning.
     lost: Vec<String>,
+}
+
+fn recalled_key(account: &Id) -> String {
+    format!("recalled/{}", crate::wire::id_text(account))
 }
 
 pub(crate) fn entry_view(entry: &Entry, hash: &Hash) -> EntryView {
@@ -243,6 +268,7 @@ pub(crate) fn entry_view(entry: &Entry, hash: &Hash) -> EntryView {
         device_class: entry.class,
         by: Uid(entry.by),
         gone: entry.gone.map(Uid),
+        touched_by: entry.touch.map(Uid),
         time: entry.time,
     }
 }
@@ -263,21 +289,31 @@ impl Core {
         let sealer = Sealer { key, account };
         let mut device: Option<DeviceRecord> = None;
         let mut contacts = HashMap::new();
+        let mut recalled = HashMap::new();
         let mut packages_saved = Saved::default();
-        let mut recovery = None;
+        let mut recovery = RecoveryRecord::default();
         let mut lost = Vec::new();
         for Record { key, value } in &records {
             let value = &value.0;
             if key == "device" {
                 device = Some(sealer.open_json(&crypto, key, value)?);
             } else if key == "recovery" {
-                recovery = Some(sealer.open_json(&crypto, key, value)?);
+                // What it says of the copy can be asked for again.
+                match sealer.open_json(&crypto, key, value) {
+                    Ok(record) => recovery = record,
+                    Err(_) => lost.push(key.clone()),
+                }
             } else if key.starts_with("package/") {
                 packages_saved.read(&crypto, &sealer, key, value)?;
             } else if let Some(id) = key.strip_prefix("contact/") {
                 match Contact::open(&crypto, &sealer, key, id, value) {
                     Ok((id, contact)) => drop(contacts.insert(id, contact)),
                     // One person less, and not the whole device: this one is learned anew.
+                    Err(_) => lost.push(key.clone()),
+                }
+            } else if let Some(id) = key.strip_prefix("recalled/") {
+                match sealer.open_json(&crypto, key, value) {
+                    Ok(one) => drop(recalled.insert(crate::wire::id_from(id)?, one)),
                     Err(_) => lost.push(key.clone()),
                 }
             } else {
@@ -288,7 +324,7 @@ impl Core {
         if device.is_none() && !records.is_empty() {
             return Err(Error::StateDamaged);
         }
-        let fresh = device.is_none();
+        let fresh = device.as_ref().is_none_or(|device| device.copy.is_none());
         let mut device = match device {
             Some(device) => device,
             None => DeviceRecord {
@@ -296,6 +332,9 @@ impl Core {
                 state: DeviceState::New,
                 keys: Keys::of(&crypto.new_keys()?)?,
                 next: None,
+                copy: None,
+                next_copy: None,
+                expects: None,
                 entries: Vec::new(),
                 states: Vec::new(),
                 unsettled: Vec::new(),
@@ -310,10 +349,16 @@ impl Core {
                 changed_at: None,
                 lost: Vec::new(),
                 fraud: false,
-                archive: None,
+                signed: None,
+                released: Vec::new(),
+                is_own_second: false,
             },
         };
-        let lost_ids = lost.iter().filter_map(|key| key.strip_prefix("contact/"));
+        if device.copy.is_none() {
+            device.copy = Some(Seed::new(&crypto)?);
+        }
+        let lost_ids = lost.iter().filter_map(|key| key.split_once('/'));
+        let lost_ids = lost_ids.map(|(_, id)| id);
         let lost_ids = lost_ids.filter_map(|id| crate::wire::id_from(id).ok());
         device.lost.extend(lost_ids.map(Uid));
         let own = if device.entries.is_empty() {
@@ -332,6 +377,7 @@ impl Core {
                 account,
                 own,
                 contacts,
+                recalled,
             },
             chats: HashMap::new(),
             packages,
@@ -341,6 +387,8 @@ impl Core {
             requests: Default::default(),
             files: Default::default(),
             recovery,
+            held: Vec::new(),
+            former: None,
             fresh,
             lost,
         };
@@ -481,6 +529,16 @@ impl Core {
         Some(self.view_list(list, now))
     }
 
+    /// The entries of the own list after a number, for a server that has lost them. Only what the list
+    /// holds: nothing that waits to be taken or was given up, and nothing of a list there are two of.
+    pub fn list_own_from(&self, after: u32) -> Vec<Raw> {
+        if self.device.fraud {
+            return Vec::new();
+        }
+        let known = self.device.entries.iter();
+        known.skip(after as usize).cloned().collect()
+    }
+
     pub(crate) fn list_view(&self, account: &Id, now: u64) -> Option<ListView> {
         if *account == self.known.account {
             return self.own_list(now);
@@ -508,6 +566,7 @@ impl Core {
                     .filter(|_| *account == self.known.account),
                 first_seen: None,
                 compared: None,
+                is_own_second: *account == self.known.account && self.device.is_own_second,
             };
         };
         let record = &contact.record;
@@ -535,6 +594,7 @@ impl Core {
                         .as_ref()
                         .is_some_and(|l| l.identity == c.own.0),
             }),
+            is_own_second: false,
         }
     }
 
@@ -560,6 +620,10 @@ impl Core {
             request: None,
             contract: CONTRACT_VERSION,
             gone: None,
+            touch: None,
+            expects: None,
+            copy: None,
+            signer_copy: None,
         }
     }
 
@@ -579,19 +643,87 @@ impl Core {
         })
     }
 
+    /// The entry that was signed for the next number of the list, unless it was given up.
+    pub(crate) fn entry_pending(&self, list: &List) -> Option<&SignedOnce> {
+        let signed = self.device.signed.as_ref();
+        signed.filter(|s| s.identity.0 == list.identity && s.number > list.number())
+    }
+
+    /// The last step of every call that signs one, stored with whatever else the call gives out.
+    pub(crate) fn note_signed(&mut self, entry: &[u8]) -> Result<()> {
+        let (claim, _) = lists::claims(entry)?;
+        self.device.signed = Some(SignedOnce {
+            identity: Hex(claim.identity.ok_or(Error::Internal)?),
+            number: claim.number,
+            hash: Hex(lists::hash_of(&self.crypto, entry)?),
+            entry: Raw(entry.to_vec()),
+        });
+        self.save_device()
+    }
+
+    /// The entry never left the device, or the server has refused it for good. The next one gets the same
+    /// number, so whoever holds this one can show two.
+    pub fn list_release(&mut self, entry: &[u8]) -> Result<()> {
+        let hash = Hex(lists::hash_of(&self.crypto, entry)?);
+        if self.device.released.contains(&hash) {
+            return Ok(());
+        }
+        if self.device.signed.as_ref().is_none_or(|s| s.hash != hash) {
+            return Err(Error::ListInvalid);
+        }
+        self.device.signed = None;
+        self.device.released.push(hash);
+        let over = self.device.released.len().saturating_sub(RELEASED);
+        self.device.released.drain(..over);
+        self.save_device()
+    }
+
+    /// Signs the next entry of the own list. The caller ends with `note_signed`.
     pub(crate) fn sign_own(
         &self,
         action: Action,
         device: Id,
         class: Class,
         key: &[u8],
-        comer: Option<(&[u8], Option<Id>)>,
+        comer: Option<Comer<'_>>,
         now: u64,
     ) -> Result<SignedEntry> {
+        self.sign_with(action, device, class, key, comer, None, None, now)
+    }
+    /// The same, for one that comes in the place of another, or with the touch of a passkey.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sign_with(
+        &self,
+        action: Action,
+        device: Id,
+        class: Class,
+        key: &[u8],
+        comer: Option<Comer<'_>>,
+        gone: Option<Id>,
+        touch: Option<&Opened>,
+        now: u64,
+    ) -> Result<SignedEntry> {
+        if self.entry_pending(self.own()?).is_some() {
+            return Err(Error::EntryPending);
+        }
         let mut entry = self.entry(action, device, class, key, now);
-        entry.request = comer.and_then(|(_, request)| request);
-        let signature = comer.map(|(signature, _)| signature);
-        self.signed(entry.put(&self.crypto, &self.device.keys.pair()?, signature)?)
+        entry.request = comer.as_ref().and_then(|comer| comer.request);
+        entry.expects = comer.as_ref().map(|comer| comer.expects);
+        entry.copy = comer.as_ref().map(|comer| comer.copy.to_vec());
+        entry.gone = gone;
+        entry.touch = touch.map(|touch| touch.device);
+        let own = self.own()?;
+        let by = own.device(&self.device.device.0);
+        if by.is_some_and(|by| own.wants_copy_of(by, action)) {
+            entry.signer_copy = Some(self.device.copy_public(&self.crypto)?);
+        }
+        if by.is_some_and(|by| own.needs_touch(by, &entry)) {
+            return Err(Error::PasskeyNeeded);
+        }
+        let signature = comer.map(|comer| comer.signature);
+        let touch = touch.map(|touch| &touch.keys);
+        let keys = self.device.keys.pair()?;
+        self.signed(entry.put(&self.crypto, &keys, signature, touch)?)
     }
 
     pub fn list_first(&mut self, now: u64) -> Result<SignedEntry> {
@@ -615,25 +747,28 @@ impl Core {
         let entry = self.entry(Action::First, id, self.class, keys.public(), now);
         let signed = self.signed(entry.sign(&self.crypto, &keys, None)?)?;
         self.device.next = Some((Uid(id), Keys::of(&keys)?));
+        self.device.next_copy = Some(Seed::new(&self.crypto)?);
         self.save_device()?;
         Ok(signed)
     }
 
-    pub fn list_remove(&mut self, device: Id, now: u64) -> Result<SignedEntry> {
+    pub fn list_remove(
+        &mut self,
+        device: Id,
+        touch: Option<&Touch>,
+        now: u64,
+    ) -> Result<EntryWithCopy> {
         self.must_be_active()?;
-        let list = self.own()?;
-        let place = |id: &Id| list.devices.iter().position(|d| &d.device == id);
-        let own = place(&self.device.device.0).ok_or(Error::DeviceNotActive)?;
-        let other = place(&device).ok_or(Error::ListInvalid)?;
-        if other < own && is_new(&list.devices[own], now) {
-            return Err(Error::ChangeRefused);
-        }
-        let Listed { class, key, .. } = list.devices[other].clone();
-        self.sign_own(Action::Remove, device, class, &key, None, now)
+        let touch = self.touch(touch, now)?;
+        let of = self.own()?.device(&device).ok_or(Error::ListInvalid)?;
+        let Listed { class, key, .. } = of.clone();
+        let (action, touch) = (Action::Remove, touch.as_ref());
+        let signed = self.sign_with(action, device, class, &key, None, None, touch, now)?;
+        self.with_copy(signed)
     }
 
     /// Fresh keys for this device, signed by the old ones. Allowed for one whose place is lost.
-    pub fn list_replace(&mut self, now: u64) -> Result<SignedEntry> {
+    pub fn list_replace(&mut self, now: u64) -> Result<EntryWithCopy> {
         if !matches!(
             self.device.state,
             DeviceState::Active | DeviceState::StateOld
@@ -641,28 +776,40 @@ impl Core {
             return Err(Error::DeviceNotActive);
         }
         let (id, keys) = (self.crypto.id()?, self.crypto.new_keys()?);
-        let comer = lists::sign_comer(
+        let expects = self.own()?.identity;
+        let seed = Seed::new(&self.crypto)?;
+        let copy = seed.pair(&self.crypto)?.public;
+        let signature = lists::sign_comer(
             &self.crypto,
             &keys,
             self.known.account,
             id,
             self.class,
             None,
+            expects,
+            &copy,
         )?;
+        let comer = Comer {
+            signature: &signature,
+            request: None,
+            expects,
+            copy: &copy,
+        };
         let signed = self.sign_own(
             Action::Replace,
             id,
             self.class,
             keys.public(),
-            Some((&comer, None)),
+            Some(comer),
             now,
         )?;
         self.device.next = Some((Uid(id), Keys::of(&keys)?));
-        self.save_device()?;
-        Ok(signed)
+        self.device.next_copy = Some(seed);
+        self.with_copy(signed)
     }
 
     pub fn list_accepted(&mut self, entry: &[u8], now: u64) -> Result<ListView> {
+        self.recovery_came_back(entry)?;
         // Said twice, as after an answer that was lost.
         if self.device.next.is_none() && self.device.entries.last().is_some_and(|e| e.0 == entry) {
             return self.own_list(now).ok_or(Error::Internal);
@@ -703,6 +850,8 @@ impl Core {
             let (id, keys) = self.device.next.take().ok_or(Error::Internal)?;
             self.device.device = id;
             self.device.keys = keys;
+            let seed = self.device.next_copy.take();
+            self.device.copy = Some(seed.ok_or(Error::Internal)?);
             self.forget_keys()?;
             self.device.state = if first {
                 DeviceState::Active
@@ -730,6 +879,8 @@ impl Core {
             self.device.entries.clear();
             self.device.own_seen = None;
             self.device.fraud = false;
+            self.device.is_own_second = false;
+            self.recovery_forget()?;
         }
         if !is_known || first {
             self.device.entries.push(Raw(entry.to_vec()));
@@ -747,8 +898,14 @@ impl Core {
         }
         self.requests
             .retain(|_, (offer, _)| list.device(&offer.name.device).is_none());
-        let before = self.known.own.replace(list);
-        self.recovery_follow(before.as_ref())
+        self.known.own = Some(list);
+        self.recovery_follow()
+    }
+
+    /// Whether the list this device goes by is the one it came onto.
+    pub(crate) fn is_on_own_list(&self) -> bool {
+        let own = self.known.own.as_ref();
+        own.is_some_and(|own| self.device.identity == Some(Hex(own.identity)))
     }
 
     /// A store of an older core does not say whose list this device came onto. It is the one with an entry
@@ -836,6 +993,46 @@ impl Core {
         }
     }
 
+    /// People out of the copy, or as another own device knows them. Whoever this device has met stays as it
+    /// knows them. `is_former`: the copy is of an identity this account had before. The number that was
+    /// compared then is made of both identities, so that comparison is over.
+    pub fn recall(&mut self, notes: Vec<RecallNote>, is_former: bool) -> Result<()> {
+        let own = self.known.own.as_ref().ok_or(Error::DeviceNotActive)?;
+        let own = Hex(own.identity);
+        if notes.iter().any(|note| note.list_number == 0) {
+            return Err(Error::Malformed);
+        }
+        for note in notes {
+            let account = note.account.0;
+            let is_met =
+                account == self.known.account || self.known.contacts.contains_key(&account);
+            // Of one identity the longest list counts, whoever tells of it.
+            let is_older = self.known.recalled.get(&account).is_some_and(|known| {
+                known.identity == note.identity && known.number > note.list_number
+            });
+            if is_met || is_older {
+                continue;
+            }
+            let compared = note.compared_at.map(|at| Compared {
+                at,
+                identity: note.identity,
+                own,
+                is_over: is_former,
+                turns: self.device.turns,
+            });
+            let one = Recalled {
+                identity: note.identity,
+                number: note.list_number,
+                hash: note.list_hash,
+                first_seen: note.first_seen,
+                compared,
+            };
+            self.save(&recalled_key(&account), &one)?;
+            self.known.recalled.insert(account, one);
+        }
+        Ok(())
+    }
+
     pub fn learn(&mut self, input: LearnInput) -> Result<Learned> {
         let LearnInput {
             account,
@@ -918,7 +1115,13 @@ impl Core {
             self.device.learned_at = Some(now);
         }
         if account == self.known.account {
-            return self.learn_own(told, now);
+            // What is known, and what the server shows now: one of the two was given up here.
+            let mut is_given_up = false;
+            for entry in entries.iter().chain(&told.book.kept) {
+                let hash = Hex(lists::hash_of(&self.crypto, &entry.0)?);
+                is_given_up |= self.device.released.contains(&hash);
+            }
+            return self.learn_own(told, is_given_up, now);
         }
         let Told {
             book,
@@ -932,20 +1135,26 @@ impl Core {
         if was_lost {
             self.device.lost.retain(|one| one.0 != account);
         }
-        let changed = changed || was_lost;
         let old = self.known.contacts.remove(&account).map(|c| c.record);
+        let recalled = self.known.recalled.remove(&account);
+        if recalled.is_some() {
+            self.writes.insert(recalled_key(&account), None);
+        }
+        let is_other = |one: &Recalled| one.identity.0 != book.list.identity;
+        let changed = changed || was_lost || recalled.as_ref().is_some_and(is_other);
+        let known = old
+            .as_ref()
+            .map(|old| (old.first_seen, old.compared))
+            .or(recalled.map(|one| (one.first_seen, one.compared)));
         let record = ContactRecord {
             entries: book.kept,
-            first_seen: old
-                .as_ref()
-                .filter(|_| !changed)
-                .map_or(now, |o| o.first_seen),
+            first_seen: known.filter(|_| !changed).map_or(now, |(at, _)| at),
             identity_changed_at: if changed {
                 Some(now)
             } else {
                 old.as_ref().and_then(|o| o.identity_changed_at)
             },
-            compared: old.as_ref().and_then(|o| o.compared).map(|c| Compared {
+            compared: known.and_then(|(_, compared)| compared).map(|c| Compared {
                 is_over: c.is_over || changed,
                 ..c
             }),
@@ -994,7 +1203,17 @@ impl Core {
             };
         }
         let Some(contact) = self.known.contacts.get(account) else {
-            return Shelf::default();
+            let recalled = self.known.recalled.get(account);
+            let past = recalled.map(|one| Past {
+                identity: one.identity,
+                number: one.number,
+                hash: one.hash,
+                is_out: false,
+            });
+            return Shelf {
+                past: past.into_iter().collect(),
+                ..Shelf::default()
+            };
         };
         let record = &contact.record;
         let former = contact.former.iter().zip(&record.former);
@@ -1015,9 +1234,10 @@ impl Core {
         }
     }
 
-    fn learn_own(&mut self, told: Told, now: u64) -> Result<Learned> {
+    fn learn_own(&mut self, told: Told, is_given_up: bool, now: u64) -> Result<Learned> {
         self.device.entries = told.book.kept;
         self.device.fraud = told.book.fraud;
+        self.device.is_own_second = told.book.fraud && (self.device.is_own_second || is_given_up);
         self.device.past = told.past;
         let before = told.former.iter().map(|book| book.past(false));
         self.device.past.extend(before);
@@ -1273,9 +1493,8 @@ impl Core {
         let keys = self.device.keys.pair()?;
         let mut builder = KeyPackage::builder()
             .leaf_node_capabilities(Self::capabilities())
-            // An hour back, for a clock that is a little ahead.
             .key_package_lifetime(Lifetime::init(
-                now.saturating_sub(3_600),
+                now.saturating_sub(PACKAGE_BEGINS_BEFORE),
                 now + PACKAGE_LASTS,
             ));
         if last_resort {
@@ -1336,8 +1555,17 @@ impl Core {
     }
 
     /// Who a package is of, when that device is on its person's list with that key.
-    pub(crate) fn known_package(&self, bytes: &[u8]) -> Result<(KeyPackage, Name)> {
-        let (package, name) = read_package(&self.crypto, bytes)?;
+    pub(crate) fn known_package(
+        &self,
+        bytes: &[u8],
+        asked: &Name,
+        now: u64,
+    ) -> Result<(KeyPackage, Name)> {
+        let (package, name) = read_package(&self.crypto, bytes, now)?;
+        // Before its list is asked for: no list makes one of somebody else good.
+        if name != *asked {
+            return Err(Error::ChangeRefused);
+        }
         let list = self.known.list(&name.account).ok_or(Error::ListOlder)?;
         let listed = list.device(&name.device).ok_or(Error::ChangeRefused)?;
         let key = package.leaf_node().signature_key().as_slice();

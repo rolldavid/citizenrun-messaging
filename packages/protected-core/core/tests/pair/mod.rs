@@ -1,6 +1,8 @@
 //! Two people with a phone each, and a server that keeps bytes and an order.
 #![allow(dead_code)]
 
+pub mod page;
+
 use std::collections::BTreeMap;
 
 use protected_core::binding::{Kind, Role};
@@ -90,6 +92,22 @@ impl Phone {
         }
     }
 
+    /// Reads these envelopes as a page and one by one, and the application ends at every point.
+    pub fn reads_like_singles(&self, envelopes: &[Envelope]) -> usize {
+        let records = self.store.iter();
+        let records: page::Records = records.map(|(k, v)| (k.clone(), Raw(v.clone()))).collect();
+        let open = |records: &page::Records| {
+            let store = records.iter().map(|(k, v)| (k.clone(), v.0.clone()));
+            let phone = Self {
+                core: Core::open(self.core.account(), Class::Ios, key(), vec![], None).unwrap(),
+                store: store.collect(),
+                entries: Vec::new(),
+            };
+            phone.again().core
+        };
+        page::reads_like_singles(&open, &records, envelopes, now()).unwrap()
+    }
+
     /// What a copy of the stored records and their key can do.
     pub fn again(&self) -> Self {
         let records = |chats: bool| -> Vec<Record> {
@@ -145,6 +163,7 @@ impl Phone {
             message: Uid(id_of([message; 16])),
             time: now(),
             reply_to: None,
+            reply_mark: None,
             content: json!({ "t": "text", "body": body, "files": [] }).to_string(),
             files: Vec::new(),
         });
@@ -170,6 +189,8 @@ impl Phone {
             add: vec![],
             remove: vec![],
             roster: vec![],
+            invites: Vec::new(),
+            roles_given: Vec::new(),
             now: now(),
         };
         let change = self.core.chat_change(input).unwrap();
@@ -186,6 +207,7 @@ pub fn start(ann: &mut Phone, packages: Vec<DevicePackage>) -> Result<PreparedSt
     let role = |account| RoleOf {
         account,
         role: Role::Member,
+        since: None,
     };
     let started = ann.core.chat_start(StartInput {
         chat: CHAT,
@@ -194,6 +216,9 @@ pub fn start(ann: &mut Phone, packages: Vec<DevicePackage>) -> Result<PreparedSt
         roster: vec![role(ANN), role(BEN)],
         packages,
         previous_place: None,
+        is_accepted: false,
+        invites: Vec::new(),
+        roles_given: Vec::new(),
         now: now(),
     });
     ann.keep();
@@ -234,7 +259,9 @@ pub fn pair() -> (Phone, Phone, Queue) {
     ben.learn(&ann);
     let package = ben.package();
     let prepared = start(&mut ann, vec![package.clone()]).unwrap();
-    ann.core.chat_started(&CHAT.0, now()).unwrap();
+    ann.core
+        .chat_started(&CHAT.0, prepared.attempt, now())
+        .unwrap();
     ann.keep();
     ben.core
         .chat_join(join_input(&prepared, package.device))

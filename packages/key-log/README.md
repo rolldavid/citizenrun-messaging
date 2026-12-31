@@ -8,7 +8,7 @@ The tree, the hidden names and the proofs are those of [`akd`](https://github.co
 | ------------- | -------------------------------------------------------------------------------------------------------- |
 | `rust/check`  | what a device checks: `lookup`, `history`, `same_log`, and the bytes of names, values and signed states  |
 | `rust/server` | the log of a server as one WebAssembly module                                                            |
-| `src/server`  | Postgres, the job that makes epochs, the proofs, the journal, and the checks again for a watcher in Node |
+| `src/server`  | Postgres, the job that makes epochs, the proofs, the journal, and the checks again for a witness in Node |
 
 ## Why WebAssembly
 
@@ -28,7 +28,7 @@ The tree, the hidden names and the proofs are those of [`akd`](https://github.co
 | `lookup(name)`     | the newest value of a name in the newest state                                                                  |
 | `history(name, n)` | every value of a name after its entry `n`, or as many as fit (60)                                               |
 | `state(epoch)`     | nothing alone: the root of an epoch, signed                                                                     |
-| `follow(from, to)` | that nothing was taken out or changed from one epoch to the next, as many steps as fit into 1 MB. For a watcher |
+| `follow(from, to)` | that nothing was taken out or changed from one epoch to the next, as many steps as fit into 1 MB. For a witness |
 
 It does **not** prove that a name is absent: `null` is the word of the server. It does not say who holds an account. A second log is found only where two states of one epoch meet.
 
@@ -85,6 +85,35 @@ The pages are kept for 35 days. A backup may not be older than that. Left open: 
 - An error is a code. Names, ids and values are in no message, and a handle is in no row. An account's id stands in the values.
 
 `history` is for the holder of a name alone. The host counts the questions. Suggested for each person: 200 newest values and 10 histories in an hour, 600 states; for each address `follow` 60 times an hour.
+
+## A witness
+
+Two people who were shown different logs find out from each other. A log that is written anew for everybody at once is found by whoever remembers what it was. `witness` is one run of that; `scripts/key-log/witness.ts` is the same as a command, with nothing but the address of the server and the public keys an application carries:
+
+```sh
+KEY_LOG_ADDRESS=https://… KEY_LOG_VRF=… KEY_LOG_SIGNERS='… …' \
+  node scripts/key-log/witness.ts last.json next.json
+```
+
+It reads the last record, asks `GET /chat-log/state` and `GET /chat-log/follow`, checks every step in between, writes the new record and says the result as one line of JSON.
+
+| Result    | Ends with | When                                                                                                                                                                        |
+| --------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `begins`  | 0         | The first run. There is nothing to compare with: the state is taken as it is                                                                                                |
+| `follows` | 0         | Every step from the last good state to the newest one holds                                                                                                                 |
+| `broken`  | 1         | A signed state does not follow from the last good one. Both are in the result and in the record, and the last good one stays. So does the result, until a person removes it |
+| `waits`   | 0, then 1 | No answer, no signature, less than before, or a state older than six hours. None of it is a proof. After a day without a fresh state that holds it ends with 1              |
+| no result | 2         | A setting is wrong, or the record cannot be read. That is never taken for a first run                                                                                       |
+
+With `isSameEpoch` the two states of `broken` are a proof by themselves: two roots under one epoch, both signed by the log. Without it the log has only failed to show that the newer one follows.
+
+**What it proves:** that nothing was taken out of the log or changed since the first run, as this one place on the net was shown it. **What it does not prove:**
+
+- anything about the time before the first run;
+- that the entries are true. A false list that is properly added follows like every other one, and only the person's own devices find it;
+- that others were shown the same log. Whoever wants to know that compares the epoch and root of a result with what a device or another witness has.
+
+It signs nothing, and no device waits for it. **Run by those who run the log it is no independent party:** it shows a log written anew to everybody who reads its results, but the same people could stop it or change what it says. That ends when others run it as well, which needs no permission as long as the host answers those two paths to everybody, without a sign-in.
 
 ## Sizes and times
 

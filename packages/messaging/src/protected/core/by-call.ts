@@ -1,11 +1,13 @@
 import { fromBase64Url, toBase64Url } from '../client/bytes.ts';
 import { PROTECTED_ERRORS, ProtectedError } from '../types.ts';
+import { onDisk } from './on-disk.ts';
 import type {
   ArchiveLine,
   Envelope,
   Moved,
   OpenCore,
   Opened,
+  OpenedPage,
   ProtectedCore,
   ProtectedContent,
   ProtectedErrorCode,
@@ -22,10 +24,12 @@ export type CoreDoor = {
   call: (name: string, input: string) => Promise<string>;
   close: () => Promise<void>;
   erase: () => Promise<void>;
+  /** On a phone alone: where the files lie that a call makes. */
+  filesDirectory?: () => Promise<string>;
 };
 
 const CODES = new Set<string>(PROTECTED_ERRORS);
-const failure = (error: unknown): ProtectedError => {
+export const failure = (error: unknown): ProtectedError => {
   const code = error instanceof Error ? error.message : '';
   return new ProtectedError(CODES.has(code) ? (code as ProtectedErrorCode) : 'internal');
 };
@@ -47,6 +51,12 @@ const fromText = (text: string): unknown =>
 type OpenedAsText = Omit<Opened, 'item'> & {
   item: Exclude<Opened['item'], { type: 'text' }> | { type: 'text'; content: string };
 };
+
+function readable(item: OpenedAsText['item']): Opened['item'] {
+  if (item.type !== 'text') return item;
+  const content = JSON.parse(item.content) as ProtectedContent;
+  return { ...item, content } as Opened['item'];
+}
 
 /** A core whose calls go through `connect`. Each opening gets a door of its own. */
 export function openBy(connect: () => CoreDoor): OpenCore {
@@ -70,8 +80,16 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         throw error instanceof ProtectedError ? error : failure(error);
       }
     };
+    const end = (work: () => Promise<void>) =>
+      work().catch((error: unknown) => {
+        throw failure(error);
+      });
     const value = async <T>(name: string, input: object = {}): Promise<T> =>
       (await ask<{ value: T }>(name, input)).value;
+
+    const nothing = async (name: string, input: object = {}): Promise<void> => {
+      await ask(name, input);
+    };
 
     const piecesOf = (stream: number) => ({
       piece: (piece: Uint8Array) => value<Uint8Array>('files.piece', { stream, piece }),
@@ -79,28 +97,33 @@ export function openBy(connect: () => CoreDoor): OpenCore {
       cancel: () => void ask('files.cancel', { stream }).catch(() => undefined),
     });
 
+    const directory = door.filesDirectory;
     const core: ProtectedCore = {
       isFake: false,
       get device() {
         return { account, device, deviceClass };
       },
       begin: (now) => ask('begin', { now }),
-      close: () => door.close(),
-      erase: () => door.erase(),
+      close: () => end(() => door.close()),
+      erase: () => end(() => door.erase()),
       lists: {
         first: (now) => ask('lists.first', { now }),
         reset: (now) => ask('lists.reset', { now }),
-        remove: (of, now) => ask('lists.remove', { device: of, now }),
+        remove: (of, now, touch = null) => ask('lists.remove', { device: of, touch, now }),
         replace: (now) => ask('lists.replace', { now }),
         accepted: (entry) => ask('lists.accepted', { entry }),
+        release: (entry) => ask('lists.release', { entry }),
         learn: (input) => ask('lists.learn', input),
+        recall: (notes, isFormer) => ask('lists.recall', { notes, isFormer }),
         contact: (of, now) => value('lists.contact', { account: of, now }),
         own: (now) => value('lists.own', { now }),
+        ownFrom: (after) => value('lists.ownFrom', { after }),
       },
       link: {
-        show: (now) => ask('link.show', { now }),
+        show: (now, entries) => ask('link.show', { now, entries }),
         read: (text, offer, now) => value('link.read', { text, offer, now }),
-        approve: (request, now) => ask('link.approve', { request, now }),
+        approve: (request, now, gone = null, touch = null) =>
+          ask('link.approve', { request, gone, touch, now }),
         finish: ({ entries, answer, join }, now) =>
           ask('link.finish', { entries, answer, join: { ...join, now } }),
       },
@@ -109,24 +132,24 @@ export function openBy(connect: () => CoreDoor): OpenCore {
       },
       chats: {
         load: (chat, kept, now) => value('chats.load', { chat, records: kept, now }),
-        unload: async (chat) => {
-          await ask('chats.unload', { chat });
-        },
-        status: (chat, now) => value('chats.status', { chat, now }),
+        unload: (chat) => nothing('chats.unload', { chat }),
+        status: (chat, now, room = null) => value('chats.status', { chat, now, room }),
         start: (input) => ask('chats.start', input),
-        started: (chat, now) => ask('chats.started', { chat, now }),
+        started: (chat, attempt, now) => ask('chats.started', { chat, attempt, now }),
         join: (input) => ask('chats.join', input),
         acceptRequest: (chat, now) => ask('chats.acceptRequest', { chat, now }),
         change: (input) => ask('chats.change', input),
         absent: (chat, devices, now, stopped) =>
           ask('chats.absent', { chat, devices, stopped, now }),
-        dropped: (chat) => ask('chats.dropped', { chat }),
+        dropped: (chat, attempt) => ask('chats.dropped', { chat, attempt }),
         seal: (input) => ask('chats.seal', { ...input, content: JSON.stringify(input.content) }),
         unsent: (chat, message) => ask('chats.unsent', { chat, message }),
         open: (envelope, now) => opened(envelope, now),
+        openPage: (envelopes, now) => openedPage(envelopes, now),
         skip: (chat, toPlace, lostChange, now) =>
           ask('chats.skip', { chat, toPlace, lostChange, now }),
-        askAgain: (chat, now) => ask('chats.askAgain', { chat, now }),
+        follows: (chat, previous, now) => ask('chats.follows', { chat, previous, now }),
+        askAgain: (chat, now, asItIs = null) => ask('chats.askAgain', { chat, now, asItIs }),
         forget: (chat) => ask('chats.forget', { chat }),
       },
       numbers: {
@@ -159,23 +182,40 @@ export function openBy(connect: () => CoreDoor): OpenCore {
             },
           };
         },
+        onDisk:
+          directory === undefined
+            ? null
+            : onDisk(value, () =>
+                directory().catch((error: unknown) => {
+                  throw failure(error);
+                }),
+              ),
       },
       recovery: {
         state: (now) => value('recovery.state', { now }),
-        create: (secret, now) => ask('recovery.create', { secret, now }),
-        check: (secret, sealed) => ask('recovery.check', { secret, sealed }),
+        hold: (secret, now) => value('recovery.hold', { secret, now }),
+        letGo: (held) => nothing('recovery.letGo', { held }),
+        begin: (now) => ask('recovery.begin', { now }),
+        create: (held, now, touch = null) => ask('recovery.create', { held, touch, now }),
+        check: (held, given, now) => ask('recovery.check', { held, ...given, now }),
+        remove: (device, now, touch = null) => ask('recovery.remove', { device, touch, now }),
+        open: (sealed, now) => ask('recovery.open', { sealed, now }),
+        turn: (given) => ask('recovery.turn', given),
+        seen: (front, now) => ask('recovery.seen', { front, now }),
         // As one text each way, so that nothing in the lines is read as a form of ours.
-        add: (lines, number, now) =>
-          ask('recovery.add', { lines: JSON.stringify(lines), number, now }),
-        restore: (secret, given, now) => ask('recovery.restore', { secret, ...given, now }),
-        async read(bytes) {
-          const { lines, ...moved } = await ask<Moved & { lines: string }>('recovery.read', {
-            bytes,
-          });
-          return { ...moved, lines: JSON.parse(lines) as ArchiveLine[] };
+        piece: ({ number, revision, lines }, now) =>
+          ask('recovery.piece', { number, revision, lines: JSON.stringify(lines), now }),
+        async read(number, bytes) {
+          type AsText = Moved & { revision: number; lines: string };
+          const { lines, ...rest } = await ask<AsText>('recovery.read', { number, bytes });
+          return { ...rest, lines: JSON.parse(lines) as ArchiveLine[] };
         },
-        done: () => ask('recovery.done'),
-        remove: (now) => ask('recovery.remove', { now }),
+        front: (data, now) => ask('recovery.front', { data, now }),
+        taken: (revision) => ask('recovery.taken', { revision }),
+        restore: (held, given, now) =>
+          ask('recovery.restore', { held, ...given, gone: given.gone ?? null, now }),
+        readFormer: (held, given, now) => value('recovery.readFormer', { held, ...given, now }),
+        leaveFormer: () => nothing('recovery.leaveFormer'),
       },
       log: {
         lookup: (name, proof, now) => ask('log.lookup', { name, proof, now }),
@@ -193,9 +233,12 @@ export function openBy(connect: () => CoreDoor): OpenCore {
 
     async function opened(envelope: Envelope, now: number): Promise<Opened> {
       const { item, ...rest } = await ask<OpenedAsText>('chats.open', { envelope, now });
-      if (item.type !== 'text') return { ...rest, item };
-      const content = JSON.parse(item.content) as ProtectedContent;
-      return { ...rest, item: { ...item, content } as Opened['item'] };
+      return { ...rest, item: readable(item) };
+    }
+    async function openedPage(envelopes: readonly Envelope[], now: number): Promise<OpenedPage> {
+      type AsText = Omit<OpenedPage, 'items'> & { items: OpenedAsText['item'][] };
+      const { items, ...rest } = await ask<AsText>('chats.openPage', { envelopes, now });
+      return { ...rest, items: items.map(readable) };
     }
   };
 }

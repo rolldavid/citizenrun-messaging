@@ -83,6 +83,11 @@ export type ChatRow = {
    * and named none. Absent: they have never written here.
    */
   answered?: number;
+  /**
+   * In a chat of two, of each device of the other one: how many texts of this person it had missed by its
+   * newest text, and up to which place it had read them.
+   */
+  missed?: Readonly<Record<Uuid, { count: number; place: number }>>;
   /** In a chat of two: the text up to which this person has read, as far as any device knows. */
   read: Uuid | null;
   /** The same of the other one. */
@@ -91,6 +96,11 @@ export type ChatRow = {
   orderDiffersAt: number | null;
   /** Deleted up to that place: nothing from before it is kept or shown again. */
   cleared: number;
+  /**
+   * Deleted before it was ever opened here: `cleared` is where the server said that it ended. The first answer
+   * with what stands in it says so again, and what comes behind that is new.
+   */
+  isClearedUnopened?: boolean;
   /** Deleted up to there on another device of this person. It is done once this one has read so far. */
   clearTo: number | null;
   /** Nothing was written since: it is in no list. */
@@ -123,6 +133,8 @@ export type ChatRow = {
   passedInvitation?: number;
   /** The chat this one is to follow, as long as the server has not taken it. Nobody sees it before. */
   previous: Uuid | null;
+  /** It took the place of this one before this device was in it: the core hears of that when it is. */
+  follows?: Uuid | null;
 };
 export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
   return {
@@ -287,6 +299,13 @@ export type TextRow = {
   state: 'read' | 'removed' | 'sending' | 'sent';
   /** Over the words, the reply and the files; null until it was read from its place. */
   contentHash: Hash | null;
+  /**
+   * What other texts name this one by, beside its id. A second one when it went once more in another chat:
+   * whoever answers it may have either.
+   */
+  marks?: readonly Hash[];
+  /** The mark of the text that is answered. Null when the id alone says which one it is. */
+  replyMark?: Hash | null;
   /** Of an own text: takes its bytes away from the server. */
   removeToken: Uint8Array | null;
   /** Of an own text; null in one of somebody else. */
@@ -324,7 +343,27 @@ export type RemovedText = {
   removedAt: UnixSeconds;
   writtenFor: WrittenFor;
   sealedFor: Hash | null;
+  mark?: Hash | null;
 };
+/** Of a second text under an id: somebody else used it before. */
+export const keyOfText = (chat: Uuid, account: Uuid, message: Uuid): string =>
+  `${chat}/${account}/${message}`;
+/**
+ * How another text names this one. One that went a second time in another chat has two names, and nobody
+ * here knows which of them the other one has: between two people its id is enough then.
+ */
+export const markOf = ({ marks = [] }: Pick<TextRow, 'marks'>): Hash | null =>
+  marks.length === 1 ? (marks[0] ?? null) : null;
+/** Where either names none, of a version before, the id counts: between two people, and in no group. */
+export const hasMark = (text: TextRow, mark: Hash | null, kind: ChatRow['kind']): boolean =>
+  mark === null || (text.marks ?? []).length === 0
+    ? kind !== 'group'
+    : text.marks?.includes(mark) === true;
+/** Its marks with one more, if it is one. */
+export const withMark = (text: TextRow, mark: Hash | null): Pick<TextRow, 'marks'> =>
+  mark === null || text.marks?.includes(mark) === true
+    ? {}
+    : { marks: [...(text.marks ?? []), mark] };
 /** Lines between the texts. */
 export type NoteRow = { chat: Uuid; place: number; at: UnixSeconds } & (
   | { type: 'people'; by: Uuid; came: readonly Uuid[]; left: readonly Uuid[] }
@@ -398,6 +437,8 @@ export type OutgoingRow = {
    */
   goesAgain?: boolean;
   replyTo: Uuid | null;
+  /** As this device knew it when the answer was written: the text may be gone from here by then. */
+  replyMark?: Hash | null;
   content: ProtectedContent;
   files: readonly Uint8Array[];
   /** Uploads that go with it. */

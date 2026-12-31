@@ -1,8 +1,12 @@
 use openmls_basic_credential::SignatureKeyPair;
 use protected_core::crypto::Crypto;
 use protected_core::error::Error;
-use protected_core::limits::{DEVICES_PER_ACCOUNT, LIST_ENTRIES, LIST_RESERVE};
-use protected_core::lists::{sign_comer, Action, Class, Entry, Head, List};
+use protected_core::limits::{
+    COPY_PUBLIC, DAY, DEVICES_PER_ACCOUNT, LIST_ENTRIES, LIST_RESERVE, RECOVERY_KEYS,
+};
+use protected_core::lists::{
+    comer_content, sign_comer, Action, Class, Entry, Head, List, COMER, NO_LIST,
+};
 use protected_core::names::Name;
 use protected_core::proof::DeviceProof;
 use protected_core::wire::{id_of, unhex};
@@ -66,12 +70,16 @@ struct Dev {
     id: [u8; 16],
     keys: SignatureKeyPair,
     class: Class,
+    /// What the key of the copy is sealed for. The list looks at its length alone.
+    copy: Vec<u8>,
 }
 fn dev(c: &Crypto, class: Class) -> Dev {
+    let id = c.id().unwrap();
     Dev {
-        id: c.id().unwrap(),
+        id,
         keys: c.new_keys().unwrap(),
         class,
+        copy: vec![id[0]; COPY_PUBLIC],
     }
 }
 fn first(c: &Crypto, account: [u8; 16], d: &Dev) -> Vec<u8> {
@@ -89,10 +97,17 @@ fn first(c: &Crypto, account: [u8; 16], d: &Dev) -> Vec<u8> {
         request: None,
         contract: 1,
         gone: None,
+        expects: None,
+        copy: None,
+        signer_copy: None,
+        touch: None,
     };
     entry.sign(c, &d.keys, None).unwrap()
 }
 fn after(list: &List, action: Action, d: &Dev, by: &Dev) -> Entry {
+    let comes = action.brings() && action != Action::First;
+    let signer = list.device(&by.id);
+    let names_own = signer.is_some_and(|signer| list.wants_copy_of(signer, action));
     Entry {
         account: list.account,
         identity: Some(list.identity),
@@ -107,6 +122,10 @@ fn after(list: &List, action: Action, d: &Dev, by: &Dev) -> Entry {
         request: None,
         contract: 1,
         gone: None,
+        expects: comes.then_some(list.identity),
+        copy: comes.then(|| d.copy.clone()),
+        signer_copy: names_own.then(|| by.copy.clone()),
+        touch: None,
     }
 }
 fn with(c: &Crypto, list: &List, action: Action, d: &Dev, by: &Dev) -> Vec<u8> {
@@ -171,21 +190,30 @@ fn a_list_of_another_account_or_a_second_first_is_refused() {
 }
 
 #[test]
-fn five_devices_and_one_recovery_key_that_only_brings_back() {
+fn five_devices_and_five_recovery_keys_that_only_bring_back() {
     let c = Crypto::default();
     let phone = dev(&c, Class::Ios);
     let mut list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
     let key = dev(&c, Class::Recovery);
     list.next(&c, &with(&c, &list, Action::RecoveryAdd, &key, &phone))
         .unwrap();
-    let second = with(
-        &c,
-        &list,
-        Action::RecoveryAdd,
-        &dev(&c, Class::Recovery),
-        &phone,
-    );
-    assert_eq!(list.next(&c, &second), Err(Error::ListInvalid));
+    let mut keys = vec![key];
+    while keys.len() < RECOVERY_KEYS {
+        let next = dev(&c, Class::Recovery);
+        list.next(&c, &with(&c, &list, Action::RecoveryAdd, &next, &phone))
+            .unwrap();
+        keys.push(next);
+    }
+    let sixth = dev(&c, Class::Recovery);
+    let sixth = with(&c, &list, Action::RecoveryAdd, &sixth, &phone);
+    assert_eq!(list.next(&c, &sixth), Err(Error::TooManyDevices));
+    let key = keys.remove(0);
+    // A recovery key takes out nobody but itself, and brings no other one.
+    let of_other = with(&c, &list, Action::RecoveryRemove, &keys[0], &key);
+    assert_eq!(list.next(&c, &of_other), Err(Error::ListInvalid));
+    let one_more = dev(&c, Class::Recovery);
+    let one_more = with(&c, &list, Action::RecoveryAdd, &one_more, &key);
+    assert_eq!(list.next(&c, &one_more), Err(Error::ListInvalid));
     assert_eq!(
         list.next(&c, &with(&c, &list, Action::Remove, &phone, &key)),
         Err(Error::ListInvalid)
@@ -268,6 +296,203 @@ fn comes_back_into_a_full_list(c: &Crypto, list: &mut Both, phone: &Dev, key: &D
     assert_eq!(refused(&with_room, &early), Error::ListInvalid);
 }
 
+/// A device of a full list lets another one in for one that goes, in one entry.
+#[test]
+fn a_device_swaps_one_for_another_only_where_there_is_no_room() {
+    let c = Crypto::default();
+    let phone = dev(&c, Class::Ios);
+    let mut list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    let key = dev(&c, Class::Recovery);
+    list.next(&c, &with(&c, &list, Action::RecoveryAdd, &key, &phone))
+        .unwrap();
+    let comer = dev(&c, Class::Android);
+    let swap = |list: &List, gone: Option<[u8; 16]>, comer: &Dev, by: &Dev| {
+        let mut entry = after(list, Action::Swap, comer, by);
+        entry.gone = gone;
+        entry.request = Some(id_of([8; 16]));
+        entry.sign(&c, &by.keys, Some(&comer.keys)).unwrap()
+    };
+    let refused = |list: &Both, entry: &[u8]| list.clone().next(&c, entry).unwrap_err();
+    let mut others = Vec::new();
+    while others.len() + 1 < DEVICES_PER_ACCOUNT {
+        let other = dev(&c, Class::Web);
+        list.next(&c, &with(&c, &list, Action::Add, &other, &phone))
+            .unwrap();
+        // With room it is no way: then nobody has to go.
+        if others.len() + 2 < DEVICES_PER_ACCOUNT {
+            let early = swap(&list, Some(other.id), &comer, &phone);
+            assert_eq!(refused(&list, &early), Error::ListInvalid);
+        }
+        others.push(other);
+    }
+    // Not the signer itself, no recovery key, nobody unknown, and not by a recovery key.
+    for gone in [phone.id, key.id, comer.id, id_of([9; 16])] {
+        let entry = swap(&list, Some(gone), &comer, &phone);
+        assert_eq!(refused(&list, &entry), Error::ListInvalid);
+    }
+    let by_key = swap(&list, Some(others[0].id), &comer, &key);
+    assert_eq!(refused(&list, &by_key), Error::ListInvalid);
+    let of_nobody = swap(&list, None, &comer, &phone);
+    assert_eq!(refused(&list, &of_nobody), Error::Malformed);
+    let a_key = dev(&c, Class::Recovery);
+    let a_key = swap(&list, Some(others[0].id), &a_key, &phone);
+    assert_eq!(refused(&list, &a_key), Error::ListInvalid);
+
+    let good = swap(&list, Some(others[0].id), &comer, &phone);
+    list.next(&c, &good).unwrap();
+    assert_eq!(list.chatting().count(), DEVICES_PER_ACCOUNT);
+    assert!(list.device(&others[0].id).is_none() && list.device(&comer.id).is_some());
+    assert_eq!(list.left_at(), list.number());
+    // Whoever went comes back by its old name or its old keys no more.
+    let mut again = after(&list, Action::Swap, &others[0], &phone);
+    again.gone = Some(comer.id);
+    let again = again.sign(&c, &phone.keys, Some(&others[0].keys)).unwrap();
+    assert_eq!(refused(&list, &again), Error::ListInvalid);
+}
+
+/// The key of the copy of every device stands on the list once, and in no other shape than this.
+#[test]
+fn an_entry_names_the_keys_of_the_copy_and_none_of_them_twice() {
+    let c = Crypto::default();
+    let (phone, tablet, web) = (
+        dev(&c, Class::Ios),
+        dev(&c, Class::Android),
+        dev(&c, Class::Web),
+    );
+    let mut list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    let signed = |entry: Entry, by: &Dev, comer: &Dev| {
+        let action = entry.action;
+        let comer = action.brings().then_some(&comer.keys);
+        entry.sign(&c, &by.keys, comer)
+    };
+    let refused = |list: &Both, entry: Entry, by: &Dev, comer: &Dev| {
+        let entry = signed(entry, by, comer);
+        entry
+            .and_then(|entry| list.clone().next(&c, &entry))
+            .unwrap_err()
+    };
+    let add = |list: &Both| after(list, Action::Add, &tablet, &phone);
+    // The first device named none when it began the list, so it has to now.
+    let without = Entry {
+        signer_copy: None,
+        touch: None,
+        ..add(&list)
+    };
+    assert_eq!(refused(&list, without, &phone, &tablet), Error::ListInvalid);
+    for len in [0, 1, COPY_PUBLIC - 1, COPY_PUBLIC + 1] {
+        let short = Some(vec![1; len]);
+        let of_comer = Entry {
+            copy: short.clone(),
+            ..add(&list)
+        };
+        assert_eq!(refused(&list, of_comer, &phone, &tablet), Error::Malformed);
+        let of_signer = Entry {
+            signer_copy: short,
+            ..add(&list)
+        };
+        assert_eq!(refused(&list, of_signer, &phone, &tablet), Error::Malformed);
+    }
+    // The newcomer signed the one of its own: whoever lets it in cannot name another one.
+    let entry = add(&list);
+    let words = sign_comer(
+        &c,
+        &tablet.keys,
+        ANN,
+        tablet.id,
+        tablet.class,
+        None,
+        list.identity,
+        &web.copy,
+    )
+    .unwrap();
+    let other = entry
+        .clone()
+        .put(&c, &phone.keys, Some(&words), None)
+        .unwrap();
+    assert_eq!(list.clone().next(&c, &other), Err(Error::SignatureInvalid));
+    list.next(&c, &signed(entry, &phone, &tablet).unwrap())
+        .unwrap();
+    assert_eq!(list.copy_key(&phone.id), Some(&phone.copy[..]));
+    assert_eq!(list.copy_key(&tablet.id), Some(&tablet.copy[..]));
+    // Both have theirs, and nobody can put another one in its place.
+    for by in [&phone, &tablet] {
+        let mut twice = after(&list, Action::Add, &web, by);
+        assert!(twice.signer_copy.is_none());
+        twice.signer_copy = Some(web.copy.clone());
+        assert_eq!(refused(&list, twice, by, &web), Error::ListInvalid);
+    }
+    // Whoever takes itself off the list for new keys names the new one alone.
+    let mut replace = after(&list, Action::Replace, &dev(&c, Class::Ios), &phone);
+    assert!(replace.signer_copy.is_none() && replace.copy.is_some());
+    replace.signer_copy = Some(phone.copy.clone());
+    let fresh = dev(&c, Class::Ios);
+    (replace.device, replace.key) = (fresh.id, fresh.keys.public().to_vec());
+    assert_eq!(refused(&list, replace, &phone, &fresh), Error::ListInvalid);
+}
+
+/// A server may keep the words of a newcomer and make a list of its own. They count on no list but the one
+/// they name.
+#[test]
+fn the_words_of_a_newcomer_count_on_the_list_they_name() {
+    let c = Crypto::default();
+    let (phone, server, tablet) = (
+        dev(&c, Class::Ios),
+        dev(&c, Class::Ios),
+        dev(&c, Class::Web),
+    );
+    let list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    let theirs = Both::begin(&c, ANN, &first(&c, ANN, &server)).unwrap();
+    let put = |list: &Both, by: &Dev, says: Option<[u8; 48]>, words: &[u8]| {
+        let mut entry = after(list, Action::Add, &tablet, by);
+        entry.expects = says;
+        let entry = entry.put(&c, &by.keys, Some(words), None).unwrap();
+        list.clone().next(&c, &entry)
+    };
+    let words = |expects| {
+        let of = (tablet.id, tablet.class);
+        sign_comer(
+            &c,
+            &tablet.keys,
+            ANN,
+            of.0,
+            of.1,
+            None,
+            expects,
+            &tablet.copy,
+        )
+        .unwrap()
+    };
+    let named = words(list.identity);
+    let on_theirs = Some(theirs.identity);
+    assert_eq!(put(&list, &phone, Some(list.identity), &named), Ok(()));
+    assert_eq!(
+        put(&theirs, &server, Some(list.identity), &named),
+        Err(Error::ListInvalid)
+    );
+    // Nor can the entry say something else than they do: another list, none, or nothing at all, as before.
+    for says in [on_theirs, Some(NO_LIST), None] {
+        let put = put(&theirs, &server, says, &named);
+        assert_eq!(put, Err(Error::SignatureInvalid), "{says:?}");
+    }
+    // A device that does not know its list yet says so, and that counts on any.
+    let open = words(NO_LIST);
+    assert_eq!(put(&list, &phone, Some(NO_LIST), &open), Ok(()));
+    for says in [Some(list.identity), None] {
+        let put = put(&list, &phone, says, &open);
+        assert_eq!(put, Err(Error::SignatureInvalid), "{says:?}");
+    }
+    // Where nobody comes in there is nothing to say.
+    let mut remove = after(&list, Action::Remove, &phone, &phone);
+    remove.expects = Some(list.identity);
+    let remove = remove.sign(&c, &phone.keys, None).unwrap();
+    assert_eq!(list.clone().next(&c, &remove), Err(Error::Malformed));
+    let mut alone = after(&list, Action::First, &tablet, &tablet);
+    (alone.identity, alone.previous, alone.number) = (None, None, 1);
+    alone.expects = Some(NO_LIST);
+    let alone = alone.sign(&c, &tablet.keys, None).unwrap();
+    assert_eq!(Both::begin(&c, ANN, &alone).err(), Some(Error::Malformed));
+}
+
 #[test]
 fn a_device_takes_new_keys_for_itself_alone() {
     let c = Crypto::default();
@@ -310,7 +535,6 @@ fn a_changed_byte_anywhere_and_random_bytes_are_refused() {
     let (phone, tablet) = (dev(&c, Class::Ios), dev(&c, Class::Web));
     let list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
     let good = with(&c, &list, Action::Add, &tablet, &phone);
-    sign_comer(&c, &tablet.keys, ANN, tablet.id, Class::Web, None).unwrap();
     for at in (0..good.len()).step_by(37).chain(0..60) {
         let mut bad = good.clone();
         bad[at] ^= 1;
@@ -479,5 +703,177 @@ fn an_entry_with_an_id_that_no_answer_can_say_is_refused() {
         let mut phone = dev(&c, Class::Ios);
         phone.id = unhex(id).unwrap();
         Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    }
+}
+
+fn dated(c: &Crypto, list: &List, action: Action, d: &Dev, by: &Dev, time: u64) -> Vec<u8> {
+    let mut entry = after(list, action, d, by);
+    entry.time = time;
+    let comer = action.brings().then_some(&d.keys);
+    entry.sign(c, &by.keys, comer).unwrap()
+}
+
+/// Its own entries go back a day each, which the clocks of honest devices need. No device gets old by it.
+#[test]
+fn a_new_device_does_not_make_itself_old() {
+    let c = Crypto::default();
+    let phone = dev(&c, Class::Ios);
+    let mut list = Both::begin(&c, ANN, &first(&c, ANN, &phone)).unwrap();
+    let mut thief = dev(&c, Class::Web);
+    let entry = with(&c, &list, Action::Add, &thief, &phone);
+    list.next(&c, &entry).unwrap();
+    let passkey = dev(&c, Class::Recovery);
+    for (action, of) in [(Action::RecoveryAdd, &passkey), (Action::Remove, &phone)] {
+        let entry = with(&c, &list, action, of, &thief);
+        assert_eq!(list.next(&c, &entry), Err(Error::ListInvalid));
+    }
+    for step in 1..=7 {
+        let time = NOW - step * DAY;
+        let next = dev(&c, Class::Web);
+        let mut then = list.clone();
+        let added = dated(&c, &then, Action::Add, &next, &thief, time);
+        if then.next(&c, &added).is_err() {
+            break;
+        }
+        let left = dated(&c, &then, Action::Remove, &thief, &next, time);
+        if then.next(&c, &left).is_err() {
+            break;
+        }
+        list = then;
+        thief = next;
+        assert_eq!(list.device(&thief.id).unwrap().since, NOW);
+    }
+    let entry = dated(&c, &list, Action::Remove, &phone, &thief, NOW);
+    assert_eq!(list.next(&c, &entry), Err(Error::ListInvalid));
+}
+
+/// Signed by a device, with a passkey beside it.
+fn touched(
+    c: &Crypto,
+    list: &List,
+    of: (Action, &Dev, Option<&Dev>),
+    by: &Dev,
+    passkey: &Dev,
+) -> Vec<u8> {
+    let (action, d, gone) = of;
+    let mut entry = after(list, action, d, by);
+    entry.gone = gone.map(|gone| gone.id);
+    entry.touch = Some(passkey.id);
+    let comer = entry.expects.map(|expects| {
+        let (class, copy) = (d.class, entry.copy.as_ref().unwrap());
+        sign_comer(c, &d.keys, ANN, d.id, class, None, expects, copy).unwrap()
+    });
+    let comer = comer.as_deref();
+    entry.put(c, &by.keys, comer, Some(&passkey.keys)).unwrap()
+}
+
+#[test]
+fn who_came_first_takes_off_who_came_later_and_the_others_wait_or_touch() {
+    let c = Crypto::default();
+    let [one, two, three] = [Class::Ios, Class::Android, Class::Web].map(|class| dev(&c, class));
+    let mut list = Both::begin(&c, ANN, &first(&c, ANN, &one)).unwrap();
+    // The first one adds a passkey on its first day.
+    let key = dev(&c, Class::Recovery);
+    let entry = with(&c, &list, Action::RecoveryAdd, &key, &one);
+    list.next(&c, &entry).unwrap();
+    for new in [&two, &three] {
+        let entry = with(&c, &list, Action::Add, new, &one);
+        list.next(&c, &entry).unwrap();
+    }
+    let refused = Err(Error::ListInvalid);
+    let other = dev(&c, Class::Recovery);
+    let try_one = |list: &Both, entry: Vec<u8>| list.clone().next(&c, &entry);
+    let at =
+        |action, of: &Dev, by: &Dev, time| try_one(&list, dated(&c, &list, action, of, by, time));
+    // Whatever its age.
+    for of in [&two, &three] {
+        assert_eq!(at(Action::Remove, of, &one, NOW), Ok(()));
+        assert_eq!(at(Action::Remove, of, of, NOW), Ok(()));
+    }
+    assert_eq!(at(Action::Remove, &three, &two, NOW), Ok(()));
+    let late = NOW + 7 * DAY;
+    for (action, of, by) in [
+        (Action::Remove, &one, &two),
+        (Action::Remove, &one, &three),
+        (Action::Remove, &two, &three),
+        (Action::RecoveryAdd, &other, &two),
+        (Action::RecoveryRemove, &key, &one),
+        (Action::RecoveryRemove, &key, &three),
+    ] {
+        assert_eq!(at(action, of, by, NOW), refused);
+        assert_eq!(at(action, of, by, late - 1), refused);
+        assert_eq!(at(action, of, by, late), Ok(()));
+        let with_touch = touched(&c, &list, (action, of, None), by, &key);
+        assert_eq!(try_one(&list, with_touch.clone()), Ok(()));
+        // The touch of somebody who is not on the list, of a device, and one that was changed or taken away.
+        let foreign = touched(&c, &list, (action, of, None), by, &dev(&c, Class::Recovery));
+        assert_eq!(try_one(&list, foreign), refused);
+        assert_eq!(
+            try_one(&list, touched(&c, &list, (action, of, None), by, &two)),
+            refused
+        );
+        let mut changed = with_touch.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        assert_eq!(try_one(&list, changed), Err(Error::SignatureInvalid));
+        let without = with_touch[..with_touch.len() - 2422].to_vec();
+        assert_eq!(try_one(&list, without), refused);
+    }
+    // What needs no touch has no place for one, and a recovery key does not touch itself.
+    let new = dev(&c, Class::Web);
+    let add = touched(&c, &list, (Action::Add, &new, None), &one, &key);
+    assert_eq!(try_one(&list, add), refused);
+    let own = touched(&c, &list, (Action::RecoveryRemove, &key, None), &key, &key);
+    assert_eq!(try_one(&list, own), refused);
+
+    // New keys keep the place and the time.
+    let new_keys = dev(&c, Class::Ios);
+    let entry = dated(&c, &list, Action::Replace, &new_keys, &one, NOW + 3 * DAY);
+    list.next(&c, &entry).unwrap();
+    assert_eq!(list.devices[0].device, new_keys.id);
+    assert_eq!(list.devices[0].since, NOW);
+    let try_late = |of, by, time| try_one(&list, dated(&c, &list, Action::Remove, of, by, time));
+    assert_eq!(try_late(&two, &new_keys, NOW + 3 * DAY), Ok(()));
+    assert_eq!(try_late(&new_keys, &two, NOW + 3 * DAY), refused);
+    // With the first one gone, the next one is the first.
+    let entry = dated(
+        &c,
+        &list,
+        Action::Remove,
+        &new_keys,
+        &new_keys,
+        NOW + 3 * DAY,
+    );
+    list.next(&c, &entry).unwrap();
+    let adds = |by| {
+        let entry = dated(&c, &list, Action::RecoveryAdd, &other, by, NOW + 3 * DAY);
+        try_one(&list, entry)
+    };
+    assert_eq!(adds(&two), Ok(()));
+    assert_eq!(adds(&three), refused);
+}
+
+/// Nobody's list becomes invalid: the rule begins with the first entry of the version that has it.
+#[test]
+fn a_list_of_before_is_read_as_it_was() {
+    let c = Crypto::default();
+    let one = dev(&c, Class::Ios);
+    let mut list = Both::begin(&c, ANN, &first(&c, ANN, &one)).unwrap();
+    let of_before = |list: &List, new: &Dev, by: &Dev| {
+        let mut entry = after(list, Action::Add, new, by);
+        (entry.expects, entry.copy, entry.signer_copy) = (None, None, None);
+        let words = comer_content(ANN, new.id, new.class, None, new.keys.public(), None);
+        let words = c.sign(&new.keys, COMER, &words).unwrap();
+        entry.put(&c, &by.keys, Some(&words), None).unwrap()
+    };
+    let [two, three] = [Class::Web, Class::Web].map(|class| dev(&c, class));
+    let entry = of_before(&list, &two, &one);
+    list.next(&c, &entry).unwrap();
+    let away = with(&c, &list, Action::Remove, &one, &two);
+    assert_eq!(list.clone().next(&c, &away), Ok(()));
+    let entry = with(&c, &list, Action::Add, &three, &one);
+    list.next(&c, &entry).unwrap();
+    for by in [&two, &three] {
+        let away = with(&c, &list, Action::Remove, &one, by);
+        assert_eq!(list.clone().next(&c, &away), Err(Error::ListInvalid));
     }
 }

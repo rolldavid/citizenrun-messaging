@@ -7,3 +7,4 @@ check/ios/
 check/android/
 check/.expo/
 check/emulator.log
+check/silent/

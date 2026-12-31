@@ -2,13 +2,15 @@
 
 use openmls::prelude::tls_codec::DeserializeBytes;
 use openmls::prelude::{
-    BasicCredential, Ciphersuite, Credential, KeyPackage, MlsMessageBodyIn, MlsMessageIn,
-    OpenMlsProvider, ProtocolVersion,
+    BasicCredential, Ciphersuite, Credential, CredentialType, ExtensionType, KeyPackage,
+    KeyPackageVerifyError, LeafNodeLifetimePolicy, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
+    ProposalType, ProtocolVersion,
 };
 
+use crate::binding::{EXTENSION, ROSTER_CHANGE};
 use crate::crypto::Crypto;
 use crate::error::{Error, Result};
-use crate::limits::max;
+use crate::limits::{max, PACKAGE_BEGINS_BEFORE, PACKAGE_LASTS};
 use crate::wire::{Format, Id, Reader, Writer};
 
 /// ML-KEM-768 with X25519, ChaCha20-Poly1305, SHA-384, ML-DSA-44. Every key and signature, those of
@@ -45,8 +47,8 @@ impl Name {
     }
 }
 
-/// A package whose own signatures hold, and the name and key it claims.
-pub fn read_package(crypto: &Crypto, bytes: &[u8]) -> Result<(KeyPackage, Name)> {
+/// A package whose own signatures hold and that is good at `now`, and the name and key it claims.
+pub fn read_package(crypto: &Crypto, bytes: &[u8], now: u64) -> Result<(KeyPackage, Name)> {
     if bytes.len() > max::PACKAGE {
         return Err(Error::Malformed);
     }
@@ -55,10 +57,37 @@ pub fn read_package(crypto: &Crypto, bytes: &[u8]) -> Result<(KeyPackage, Name)>
         return Err(Error::Malformed);
     };
     let package = package
-        .validate(crypto.0.crypto(), ProtocolVersion::Mls10)
-        .map_err(|_| Error::SignatureInvalid)?;
+        .validate_with_lifetime_policy(
+            crypto.0.crypto(),
+            ProtocolVersion::Mls10,
+            LeafNodeLifetimePolicy::VerifyAt(now),
+        )
+        .map_err(|error| match error {
+            // Looked at last, so the signatures hold.
+            KeyPackageVerifyError::LifetimeError(_) => Error::ClockWrong,
+            _ => Error::SignatureInvalid,
+        })?;
     if package.ciphersuite() != SUITE {
         return Err(Error::WrongSuite);
+    }
+    // RFC 9420, 7.2: a longest time is set, and what lasts longer is refused.
+    let lifetime = package.life_time();
+    let lasts = lifetime.not_after().saturating_sub(lifetime.not_before());
+    if lasts > PACKAGE_BEGINS_BEFORE + PACKAGE_LASTS {
+        return Err(Error::Malformed);
+    }
+    // A group takes nobody in who lacks what every one of our chats demands, and says so only when the whole
+    // change is made.
+    let able = package.leaf_node().capabilities();
+    if !able
+        .extensions()
+        .contains(&ExtensionType::Unknown(EXTENSION))
+        || !able
+            .proposals()
+            .contains(&ProposalType::Custom(ROSTER_CHANGE))
+        || !able.credentials().contains(&CredentialType::Basic)
+    {
+        return Err(Error::Malformed);
     }
     let name = Name::read(package.leaf_node().credential())?;
     Ok((package, name))

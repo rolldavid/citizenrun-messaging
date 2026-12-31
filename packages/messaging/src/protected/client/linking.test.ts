@@ -507,9 +507,9 @@ describe('several devices of one person', () => {
     await ben.write(chat, 'to both');
     await world.pass(60);
     const seen = await web.reads(chat);
-    // The newer one cannot take the older one out.
+    // The newer one cannot take the older one out by itself.
     await expect(chatsOf(web.engine).removeDevice({ device: ann.id })).rejects.toMatchObject({
-      code: 'change_refused',
+      code: 'passkey_needed',
     });
     await chatsOf(ann.engine).removeDevice({ device: web.id });
     await world.pass(60);

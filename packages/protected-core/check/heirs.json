@@ -1,0 +1,221 @@
+{
+  "about": "Who follows the last owner of a group, and the number that decides it. Read by the tests of the core and by those of a server: both have to name the same person.",
+  "numbers": [
+    {
+      "title": "one change makes two people admins: both get the same number",
+      "before": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "member", "since": 1 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "member", "since": 1 }
+      ],
+      "change": [
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin" },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin" }
+      ],
+      "after": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 2 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin", "since": 2 }
+      ]
+    },
+    {
+      "title": "the next change gives the next number",
+      "before": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "member", "since": 1 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin", "since": 2 }
+      ],
+      "change": [{ "account": "07070702-0707-4707-8707-070707070707", "role": "admin" }],
+      "after": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 3 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin", "since": 2 }
+      ]
+    },
+    {
+      "title": "whoever is new gets the next number, and whoever goes leaves none behind",
+      "before": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 4 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "member", "since": 2 }
+      ],
+      "change": [
+        { "account": "07070702-0707-4707-8707-070707070707", "role": null },
+        { "account": "07070704-0707-4707-8707-070707070707", "role": "member" }
+      ],
+      "after": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "member", "since": 2 },
+        { "account": "07070704-0707-4707-8707-070707070707", "role": "member", "since": 5 }
+      ]
+    },
+    {
+      "title": "the highest number goes with its person, and is given again",
+      "before": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "member", "since": 7 }
+      ],
+      "change": [{ "account": "07070702-0707-4707-8707-070707070707", "role": null }],
+      "after": [{ "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 }]
+    },
+    {
+      "title": "after that",
+      "before": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 }
+      ],
+      "change": [{ "account": "07070703-0707-4707-8707-070707070707", "role": "member" }],
+      "after": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "member", "since": 2 }
+      ]
+    },
+    {
+      "title": "an invited person counts, and becomes a member with a new number",
+      "before": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "invited", "since": 3 }
+      ],
+      "change": [{ "account": "07070702-0707-4707-8707-070707070707", "role": "member" }],
+      "after": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "member", "since": 4 }
+      ]
+    },
+    {
+      "title": "a change that names the role somebody has already changes nothing",
+      "before": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 2 }
+      ],
+      "change": [{ "account": "07070702-0707-4707-8707-070707070707", "role": "admin" }],
+      "after": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 2 }
+      ]
+    },
+    {
+      "title": "a role given back is a new one",
+      "before": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "member", "since": 3 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin", "since": 2 }
+      ],
+      "change": [{ "account": "07070702-0707-4707-8707-070707070707", "role": "admin" }],
+      "after": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 4 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin", "since": 2 }
+      ]
+    }
+  ],
+  "heirs": [
+    {
+      "title": "nobody follows while an owner is left",
+      "roster": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "owner", "since": 2 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin", "since": 1 }
+      ],
+      "gone": ["07070701-0707-4707-8707-070707070707"],
+      "suspended": [],
+      "heir": null
+    },
+    {
+      "title": "nobody is gone",
+      "roster": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 2 }
+      ],
+      "gone": [],
+      "suspended": [],
+      "heir": null
+    },
+    {
+      "title": "the longest admin, and not the longest member or the smaller account",
+      "roster": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 3 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin", "since": 2 },
+        { "account": "07070704-0707-4707-8707-070707070707", "role": "member", "since": 1 }
+      ],
+      "gone": ["07070701-0707-4707-8707-070707070707"],
+      "suspended": [],
+      "heir": "07070703-0707-4707-8707-070707070707"
+    },
+    {
+      "title": "two admins by one change: the smaller account",
+      "roster": [
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 2 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin", "since": 2 },
+        { "account": "07070705-0707-4707-8707-070707070707", "role": "owner", "since": 1 }
+      ],
+      "gone": ["07070705-0707-4707-8707-070707070707"],
+      "suspended": [],
+      "heir": "07070702-0707-4707-8707-070707070707"
+    },
+    {
+      "title": "two admins by two changes: the earlier change",
+      "roster": [
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 3 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin", "since": 2 },
+        { "account": "07070705-0707-4707-8707-070707070707", "role": "owner", "since": 1 }
+      ],
+      "gone": ["07070705-0707-4707-8707-070707070707"],
+      "suspended": [],
+      "heir": "07070703-0707-4707-8707-070707070707"
+    },
+    {
+      "title": "no admin: the longest member",
+      "roster": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "member", "since": 5 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "member", "since": 4 }
+      ],
+      "gone": ["07070701-0707-4707-8707-070707070707"],
+      "suspended": [],
+      "heir": "07070703-0707-4707-8707-070707070707"
+    },
+    {
+      "title": "whoever would follow is suspended, and follows all the same",
+      "roster": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 2 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin", "since": 3 }
+      ],
+      "gone": ["07070701-0707-4707-8707-070707070707"],
+      "suspended": ["07070702-0707-4707-8707-070707070707"],
+      "heir": "07070702-0707-4707-8707-070707070707"
+    },
+    {
+      "title": "whoever would follow has left or closed the account as well",
+      "roster": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 2 },
+        { "account": "07070703-0707-4707-8707-070707070707", "role": "admin", "since": 3 }
+      ],
+      "gone": ["07070701-0707-4707-8707-070707070707", "07070702-0707-4707-8707-070707070707"],
+      "suspended": [],
+      "heir": "07070703-0707-4707-8707-070707070707"
+    },
+    {
+      "title": "a suspended owner stays the owner",
+      "roster": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "admin", "since": 2 }
+      ],
+      "gone": [],
+      "suspended": ["07070701-0707-4707-8707-070707070707"],
+      "heir": null
+    },
+    {
+      "title": "an invited person never follows",
+      "roster": [
+        { "account": "07070701-0707-4707-8707-070707070707", "role": "owner", "since": 1 },
+        { "account": "07070702-0707-4707-8707-070707070707", "role": "invited", "since": 1 }
+      ],
+      "gone": ["07070701-0707-4707-8707-070707070707"],
+      "suspended": [],
+      "heir": null
+    }
+  ]
+}

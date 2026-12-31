@@ -36,6 +36,16 @@ for (const at of [0, 9, 200, 2000, 5000]) {
   );
 }
 
+// A device that comes in says which list it expects, or that it does not know. Before, it said nothing.
+for (const add of [v.earlierAdd, v.unknownAdd]) {
+  const list = checks.checkList(v.account, [entries[0], bytes(add)], v.time);
+  assert.deepEqual(list.devices, two.devices);
+  assert.notEqual(list.hash, two.hash);
+}
+refuses(/^list_invalid$/, () =>
+  checks.checkList(v.account, [entries[0], bytes(v.addOfAnother)], v.time),
+);
+
 // One entry after the other, from what was kept beside the one before, says the same as the whole list.
 const answerOf = (work) => {
   try {
@@ -162,10 +172,52 @@ for (const now of [undefined, Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY, 2 *
 
 const key = bytes(v.phoneKey);
 const device = { account: v.account, device: v.phone, signatureKey: key };
-checks.checkPackage(device, bytes(v.package));
-refuses(/^not_a_member$/, () =>
-  checks.checkPackage({ ...device, device: v.tablet }, bytes(v.package)),
+const given = (text, now = v.time, from = device) => checks.checkPackage(from, bytes(text), now);
+const [begins, ends] = [v.time - 2 * DAY, v.time + 84 * DAY];
+for (const now of [begins, v.time, ends - 1]) given(v.package, now);
+for (const now of [0, begins - 1, ends, ends + 1_000 * DAY]) {
+  refuses(/^clock_wrong$/, () => given(v.package, now));
+}
+refuses(/^malformed$/, () => given(v.longPackage));
+// It lacks what our groups demand: whoever takes it into a change loses the whole change.
+refuses(/^malformed$/, () => given(v.barePackage));
+// As the core once made them: an hour ahead was all, and it is still.
+for (const ahead of [0, 1_200, 3_600]) given(v.earlierPackage, v.time - ahead);
+for (const ahead of [3_601, 20 * 3_600, 25 * 3_600]) {
+  refuses(/^clock_wrong$/, () => given(v.earlierPackage, v.time - ahead));
+  given(v.package, v.time - ahead);
+}
+refuses(/^not_a_member$/, () => given(v.package, v.time, { ...device, device: v.tablet }));
+// A signature that does not hold is no matter of the clock.
+refuses(/^signature_invalid$/, () =>
+  given(
+    v.package.replace(/.$/, (last) => (last === '0' ? '1' : '0')),
+    ends,
+  ),
 );
+for (const now of [undefined, Number.NaN, -1, 1.5]) {
+  refuses(/^malformed$/, () => checks.checkPackage(device, bytes(v.package), now));
+}
+
+assert.equal(given(v.package).expiresAt, v.time + 84 * 86_400);
+
+// Who is in a group and as what, from the roster beside an invitation.
+const r = JSON.parse(readFileSync(new URL('../rosters.json', import.meta.url), 'utf8'));
+assert.deepEqual(checks.readRoster(bytes(r.roster)), { people: r.people });
+assert.deepEqual(
+  r.people.map(({ role }) => role),
+  ['owner', 'admin', 'member', 'invited', 'invited'],
+);
+const everybody = checks.readRoster(bytes(r.full)).people;
+assert.equal(new Set(everybody.map(({ account }) => account)).size, 1_000);
+for (const { what, code, roster } of r.refused) {
+  assert.deepEqual(
+    answerOf(() => checks.readRoster(bytes(roster))),
+    { code },
+    what,
+  );
+}
+refuses(/^malformed$/, () => checks.readRoster(new Uint8Array(2 ** 20)));
 
 const proof = bytes(v.proof.signature);
 const value = bytes(v.proof.value);
@@ -175,6 +227,39 @@ refuses(/^signature_invalid$/, () =>
   checks.checkProof({ ...device, device: v.tablet }, v.proof.session, value, proof),
 );
 refuses(/^malformed$/, () => checks.checkProof(device, v.proof.session, proof, proof));
+
+// The first day of the tablet: only the touch of the passkey lets it take the phone off.
+const four = checks.checkNext(v.account, two, state, [bytes(v.addPasskey)], v.time);
+assert.equal(four.newest.touchedBy, null);
+const after = (entry) => checks.checkNext(v.account, four, four.state, [bytes(entry)], v.time);
+refuses(/^list_invalid$/, () => after(v.withoutTouch));
+assert.equal(after(v.withTouch).newest.touchedBy, v.recovery);
+refuses(/^list_invalid$/, () => after(v.withTouch.slice(0, -2 * 2_422)));
+
+// The copy of the chats, of which the server opens nothing.
+const [copyKey, front] = [v.copyKey, v.front].map(bytes);
+const { copy, ...sealedKey } = checks.checkSealed(state, copyKey);
+const byPhone = { version: 1, by: v.phone };
+assert.deepEqual(sealedKey, { is: 'key', ...byPhone, to: v.tablet, front: null });
+assert.deepEqual(checks.checkSealed(state, front), {
+  is: 'piece',
+  copy,
+  ...byPhone,
+  number: 0,
+  revision: 1,
+});
+for (const sealed of [copyKey, front]) {
+  for (let at = 0; at < 260; at += 1) {
+    assert.throws(() => checks.checkSealed(state, sealed.with(at, sealed[at] ^ 1)));
+  }
+  refuses(/^signature_invalid$/, () =>
+    checks.checkSealed(state, sealed.with(-1, sealed.at(-1) ^ 1)),
+  );
+  refuses(/^malformed$/, () => checks.checkSealed(state, sealed.slice(0, -1)));
+  // The list has gone on.
+  refuses(/^list_older$/, () => checks.checkSealed(four.state, sealed));
+  refuses(/^state_old$/, () => checks.checkSealed(new Uint8Array(), sealed));
+}
 
 const started = performance.now();
 for (let turn = 0; turn < 50; turn += 1) {

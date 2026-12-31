@@ -228,11 +228,26 @@ export class DeviceSetup {
     if (this.state !== 'new' && this.state !== 'linking') {
       throw new ProtectedError('device_not_active');
     }
-    const { request, text, offer, expiresAt } = await this.#kept.move(async (move) => {
-      const code = move.took(await this.#core.link.show(this.#now()));
-      move.put('notes', 'code', '', 0, code.request);
-      return code;
-    });
+    const code = await this.#kept
+      .move(async (move) => {
+        const made = move.took(await this.#core.link.show(this.#now(), this.entries));
+        move.put('notes', 'code', '', 0, made.request);
+        return made;
+      })
+      .catch((error: unknown) => {
+        if (error instanceof ProtectedError && error.code === 'link_mismatch') return null;
+        throw error;
+      });
+    if (code === null) {
+      // It has shown one for another list of this account, and its keys are bound to that: it needs new ones.
+      await this.#kept.move((move) => {
+        move.put('notes', 'late', '', 0, true);
+        return Promise.resolve();
+      });
+      this.state = 'removed';
+      throw new ProtectedError('device_not_active');
+    }
+    const { request, text, offer, expiresAt } = code;
     this.state = 'linking';
     this.hasCodeFailed = false;
     await this.#post.offer(request, offer);

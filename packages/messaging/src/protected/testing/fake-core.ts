@@ -1,10 +1,15 @@
-import type { DevicePackage, Role, StoppedAccount } from '../types.ts';
+import type {
+  DevicePackage,
+  OfferedPeriod,
+  Role,
+  StoppedAccount,
+  UnusableDevice,
+} from '../types.ts';
 import { fromBase64Url, fromUtf8, toBase64Url, toUtf8 } from '../client/bytes.ts';
 import { requestOf } from '../client/link-code.ts';
 import {
   PROTECTED_LIMITS,
   ProtectedError,
-  type ArchiveLine,
   type ChatBinding,
   type ChatBrief,
   type ChatStatus,
@@ -21,7 +26,6 @@ import {
   type ListAction,
   type ListEntryView,
   type ListView,
-  type ListedDevice,
   type LogKeys,
   type LogName,
   type LogProof,
@@ -34,6 +38,7 @@ import {
   type OpenCore,
   type OpenInput,
   type Opened,
+  type OpenedPage,
   type OpenedChange,
   type OpenedText,
   type PreparedChange,
@@ -42,104 +47,72 @@ import {
   type ProtectedErrorCode,
   type RosterMember,
   type SealInput,
+  type ChangeInput,
   type StateRecord,
   type StateWrite,
   type UnixSeconds,
   type Uuid,
 } from '../types.ts';
+import {
+  devicesOf,
+  entryHash,
+  fakeHash,
+  fromBytes,
+  identityOf,
+  isFree,
+  isFull,
+  listOf,
+  plain,
+  refuse,
+  toBytes,
+  viewOf,
+  type Book,
+  type Entry,
+} from './fake-lists.ts';
+import { fakeRecovery } from './fake-recovery.ts';
+
+export { FAKE_MARK, fakeHash, forgeFake, readFake } from './fake-lists.ts';
 
 // NO PROTECTION. This core encrypts nothing and signs nothing: every envelope, list and record is JSON
 // that anybody can read and forge. It answers with the shapes, states and refusals of the real core, so
 // that a server, an app and its screens can be built and tested against them. The build of the package
 // leaves out every `testing` folder, and a test checks that no entry reaches this file.
 
-const MARK = 'FAKE CORE, NOT PROTECTED';
-
-/** What the bytes of this core start with, for a check that none of them reached a real place. */
-export const FAKE_MARK = MARK;
-
-function refuse(code: ProtectedErrorCode): never {
-  throw new ProtectedError(code);
+/**
+ * Of the missing devices those that still fit: of people with the fewest first, then in the order of ids. For
+ * everybody of `people` who can still come one place stays free of second and later devices.
+ */
+export function fittingDevices(
+  missing: readonly DeviceRef[],
+  stay: readonly DeviceRef[],
+  most: number,
+  people: number,
+): DeviceRef[] {
+  const accounts = new Set(stay.map(({ account }) => account));
+  const come = new Set(missing.map(({ account }) => account));
+  const first = [...come].filter((account) => !accounts.has(account)).length;
+  const all = Math.max(0, most - stay.length);
+  const open = Math.max(0, all - Math.max(0, people - accounts.size - first));
+  if (missing.length <= open) return [...missing];
+  const room = Math.min(all, Math.max(first, open));
+  const has = new Map<Uuid, number>();
+  const next = (account: Uuid): number => {
+    const count = has.get(account) ?? 0;
+    has.set(account, count + 1);
+    return count;
+  };
+  for (const { account } of stay) next(account);
+  const keyOf = ({ account, device }: DeviceRef) => `${account}/${device}`;
+  return missing
+    .toSorted((a, b) => (keyOf(a) < keyOf(b) ? -1 : 1))
+    .map((ref) => ({ ref, count: next(ref.account) }))
+    .toSorted((a, b) => a.count - b.count)
+    .slice(0, room)
+    .map(({ ref }) => ref);
 }
 
-function toBytes(value: unknown): Uint8Array {
-  const text = encodeURIComponent(MARK + JSON.stringify(value));
-  const bytes: number[] = [];
-  for (let at = 0; at < text.length; at += 1) {
-    if (text.charAt(at) === '%') {
-      bytes.push(Number.parseInt(text.slice(at + 1, at + 3), 16));
-      at += 2;
-    } else {
-      bytes.push(text.charCodeAt(at));
-    }
-  }
-  return Uint8Array.from(bytes);
-}
+const GROUP_ROOM = [PROTECTED_LIMITS.groupDevices, PROTECTED_LIMITS.groupPeople] as const;
 
-/** What the server of a test may look at. The real one reads lists and never a text. */
-export function readFake(bytes: Uint8Array): Readonly<Record<string, unknown>> {
-  let text = '';
-  for (const byte of bytes) {
-    text += `%${byte.toString(16).padStart(2, '0')}`;
-  }
-  return JSON.parse(decodeURIComponent(text).slice(MARK.length)) as Record<string, unknown>;
-}
-
-let forgeries = 0;
-/** A first entry under an account and an id that somebody else has. */
-export function forgeFake(like: Uint8Array, account: Uuid, device: Uuid): Uint8Array {
-  forgeries += 1;
-  const forgery = `forged ${String(forgeries)}`;
-  return toBytes({ ...readFake(like), is: 'entry', account, device, by: device, forgery });
-}
-
-/** Whatever is not an object of the kind asked for is refused, as the real core refuses it. */
-const ID_KEYS = 'account device by addedBy gone request chat message replyTo'.split(' ');
-const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-/** Whoever makes the bytes may write anything. An id that no answer of a server can say is refused. */
-const properId = (key: string, value: unknown): unknown =>
-  typeof value === 'string' && ID_KEYS.includes(key) && !ID.test(value)
-    ? refuse('list_invalid')
-    : value;
-
-function fromBytes<T extends { is: string }>(bytes: Uint8Array, is: T['is']): T {
-  let value: unknown;
-  try {
-    let text = '';
-    for (const byte of bytes) {
-      text += `%${byte.toString(16).padStart(2, '0')}`;
-    }
-    const plain = decodeURIComponent(text);
-    if (!plain.startsWith(MARK)) {
-      return refuse('malformed');
-    }
-    value = JSON.parse(plain.slice(MARK.length), properId);
-  } catch (error) {
-    return refuse(error instanceof ProtectedError && is === 'entry' ? 'list_invalid' : 'malformed');
-  }
-  if (typeof value !== 'object' || value === null || !('is' in value) || value.is !== is) {
-    return refuse('malformed');
-  }
-  return value as T;
-}
-
-/** A number for a text, spread over the length of a real hash. It protects against nothing. */
-export function fakeHash(text: string): string {
-  let result = '';
-  for (let part = 0; part < 12; part += 1) {
-    let sum = 0x811c9dc5 ^ part;
-    for (let at = 0; at < text.length; at += 1) {
-      sum = Math.imul(sum ^ text.charCodeAt(at), 0x01000193) >>> 0;
-      sum = (sum ^ (sum >>> 13)) >>> 0;
-    }
-    result += sum.toString(16).padStart(8, '0');
-  }
-  return result;
-}
-
-const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
-
-type Entry = { is: 'entry'; request?: Uuid } & Omit<ListEntryView, 'hash'>;
 type Answer = { is: 'answer'; request: Uuid; hash: string; welcome: string; secret: string };
 type Offer = {
   is: 'offer';
@@ -148,6 +121,8 @@ type Offer = {
   device: Uuid;
   deviceClass: DeviceClass;
   expiresAt: number;
+  /** The identity of the list it expects to come onto. */
+  list: string | null;
 };
 type Package = { is: 'package' } & DeviceRef & {
     deviceClass: DeviceClass;
@@ -177,6 +152,51 @@ type Tree = {
   by: DeviceRef;
 };
 type Roster = { is: 'roster'; people: RosterMember[] };
+type People = readonly RosterMember[];
+
+/** The number a change gives to whoever is new in it or gets another role. */
+export function nextSince(people: readonly { since: number }[]): number {
+  return Math.max(0, ...people.map((person) => person.since)) + 1;
+}
+/** One that was stored by a version before has no name, and answers to any. */
+const isLast = (chat: StoredChat, attempt: Uuid): boolean => (chat.attempt ?? attempt) === attempt;
+/** Who follows when no owner is left: the longest admin, else the longest member. */
+export function heirIn(
+  people: readonly { account: Uuid; role: Role; since: number }[],
+  gone: readonly Uuid[],
+): Uuid | null {
+  const left = people.filter((person) => !gone.includes(person.account));
+  if (left.some(({ role }) => role === 'owner')) return null;
+  const [first] = left
+    .filter(({ role }) => role !== 'invited')
+    .toSorted(
+      (a, b) =>
+        Number(b.role === 'admin') - Number(a.role === 'admin') ||
+        a.since - b.since ||
+        (a.account < b.account ? -1 : 1),
+    );
+  return first?.account ?? null;
+}
+/** Who leads: the owner who is not gone, else the one who follows. */
+const leaderIn = (people: People, gone: readonly Uuid[]): Uuid | null => {
+  const owners = people.filter(({ account, role }) => role === 'owner' && !gone.includes(account));
+  const [first] = owners.toSorted((a, b) => a.since - b.since || (a.account < b.account ? -1 : 1));
+  return first?.account ?? heirIn(people, gone);
+};
+const roleOf = (people: People, of: Uuid): Role | null =>
+  people.find((person) => person.account === of)?.role ?? null;
+/** What a person is shown of a group and says yes to. */
+const shownOf = (people: People) =>
+  people.map(({ account, role, since }) => ({ account, role, since }));
+/** Who comes, goes or gets another role. */
+const changesOf = (before: People, after: People) => [
+  ...after
+    .filter(({ account: of, role }) => roleOf(before, of) !== role)
+    .map(({ account: of, role }) => ({ account: of, role })),
+  ...before
+    .filter(({ account: of }) => roleOf(after, of) === null)
+    .map(({ account: of }) => ({ account: of, role: null })),
+];
 type Welcome = { is: 'welcome'; tree: string; roster: string };
 type Secrets = { is: 'secrets'; welcome: string; device: Uuid; package?: number | undefined };
 type Text = {
@@ -191,25 +211,25 @@ type Text = {
   message: Uuid;
   time: number;
   replyTo: Uuid | null;
+  replyMark: string | null;
+  /** Of this one message, also when it is sealed again. */
+  markKey: string;
   running: number;
   void: number[];
   content: ProtectedContent;
   files: string[];
   ownList: number;
   read: OpenedText['authorRead'];
+  readOfOther: OpenedText['readOfOther'];
+  missedOfOther: number;
   logState: LogState | null;
 };
+/** Author, id and all a text says, with the key of this one message. */
+const markOf = ({ from, message, replyTo, replyMark, files, content, markKey }: Text): string =>
+  fakeHash(
+    JSON.stringify([markKey, from.account, message, replyTo, replyMark, files, plain(content)]),
+  );
 type Handle = { is: 'handle'; bytes: number; hash: string };
-type Piece = {
-  is: 'piece';
-  /** Which passkey opens it. */
-  key: string;
-  account: Uuid;
-  /** Up to which entry the own list of its writer went. */
-  list: { number: number; hash: string };
-  number: number;
-  lines: ArchiveLine[];
-};
 type Proof = {
   is: 'proof';
   name: LogName;
@@ -227,40 +247,61 @@ type StoredChat = {
   sent: number;
   members: Member[];
   state: 'starting' | 'active' | 'broken' | 'out';
-  /** Somebody else began this chat of two. Only the person's yes ends it, no state and no period. */
+  /** Somebody else began this chat or put the person into it. Only the person's yes ends that. */
   waitsForYes: boolean;
   running: number;
   /** Own texts that were not read back yet, with their running numbers. */
   onTheirWay: { message: Uuid; running: number }[];
+  /** By message: a text that is sealed again keeps its mark. */
+  markKeys: Record<Uuid, string>;
   /** Numbers of texts the server said no to. Every text names them until one of those was read back. */
   void: number[];
   heard: Record<string, number>;
+  /** Devices that were brought in again since. Whichever forgot the chat counts from the beginning. */
+  anew: string[];
   /** The last text that was read, own ones included. */
   lastText: OpenedText['authorRead'];
+  /** In a chat of two: the last one of the other person, and how many of theirs were missing so far. */
+  readOfOther: OpenedText['readOfOther'];
+  missedOfOther: number;
   pending: { change: Change; id: Uuid } | null;
+  /** What this device made last. An answer to anything else comes late. */
+  attempt: Uuid | null;
   /** People who said that they leave. */
   leaving: Uuid[];
   /** Listed devices without a package. */
   absent: string[];
   stopped: StoppedAccount[];
   renewAt: number;
+  /** A change was lost on the way here. */
+  isBehind: boolean;
+  /** What the person was shown of a period and takes, although it does not follow. */
+  takes: string | null;
+  /** While an own start waits for the server: the chat as it counts until then. */
+  before: StoredChat | null;
 };
-/** A list of one identity, and whether two true entries were seen under one number of it. */
-type Book = { entries: Entry[]; fraud: boolean };
 /** `isOut`: it never comes back. Two true lists of it were seen, or this device ended it itself. */
 type Former = Book & { isOut: boolean };
+type Compared = { at: number; identity: string; own: string; isOver: boolean; turns: number };
+/** What another own device, or the copy, says of somebody. */
+type Recalled = {
+  identity: string;
+  number: number;
+  hash: string;
+  firstSeen: number;
+  compared: Compared | null;
+};
 type StoredContact = Book & {
   /** Lists of the identities before, the oldest first. */
   former: Former[];
   changedAt: number | null;
   firstSeen: number;
   /** `isOver`: this person had another identity since. `turns`: how many the own account had by then. */
-  compared: { at: number; identity: string; own: string; isOver: boolean; turns: number } | null;
+  compared: Compared | null;
 };
 /** Former identities whose list is held against whatever comes, and how many are remembered at all. */
 const [WHOLE_LISTS, IDENTITIES] = [5, 1_005];
 const DAY = 86_400;
-const identityOf = (book: Book | undefined): string | null => book?.entries[0]?.identity ?? null;
 type StoredDevice = {
   device: Uuid;
   state: DeviceState;
@@ -290,114 +331,49 @@ type StoredDevice = {
   /** How many entries of a name were checked: of the account, and of one handle. */
   checked: { account: number | null; handle: { handle: string; count: number } | null };
   link: { offer: Offer; secret: string } | null;
-  /** The newest word of another own device on the archive, until its key is on the list known here. */
-  archive: { device: Uuid; key: string; time: number } | null;
+  /** The list this device signed for with its code. It signs for no other. */
+  expects?: string;
+  /** The entry this device signed last, and the hashes of those it gave up. */
+  signed: Entry | null;
+  released: string[];
+  isOwnSecond: boolean;
 };
-type StoredRecovery = {
-  device: Uuid;
-  key: string;
-  /** Another own device said it. */
-  isHeard: boolean;
-  /** Pieces read while the device is being brought back. */
-  read: number;
-  time: number;
-};
+/** The words of this version. Another one comes from a later version. */
+const CONTENTS = {
+  text: 1,
+  shared: 1,
+  remove: 1,
+  group_name: 1,
+  leave: 1,
+  help: 1,
+  own_contact: 1,
+  own_chat: 1,
+  own_blocked: 1,
+  own_summary: 1,
+  own_device: 1,
+  own_read: 1,
+  own_cleared: 1,
+  own_draft: 1,
+  own_history: 1,
+  own_history_wanted: 1,
+  own_packages: 1,
+} satisfies Record<ProtectedContent['t'], 1>;
+function isLater(content: ProtectedContent): boolean {
+  if (!Object.hasOwn(CONTENTS, content.t)) return true;
+  if (content.t === 'shared') return !['office', 'person', 'user'].includes(content.kind);
+  return (
+    content.t === 'text' &&
+    content.files.some(({ kind }) => !['photo', 'video', 'file'].includes(kind))
+  );
+}
 
-const entryHash = (entry: Entry): string => fakeHash(JSON.stringify(entry));
-const viewOf = (entry: Entry): ListEntryView => {
-  const { account, identity, number, previous, action, device, deviceClass, by, gone, time } =
-    entry;
-  const hash = entryHash(entry);
-  return { account, identity, number, previous, hash, action, device, deviceClass, by, gone, time };
-};
 const keyOf = (ref: DeviceRef): string => `${ref.account}/${ref.device}`;
 
-const isFull = (devices: readonly ListedDevice[]): boolean =>
-  devices.filter(({ deviceClass }) => deviceClass !== 'recovery').length >=
-  PROTECTED_LIMITS.devicesPerAccount;
-
-/** The devices after the last entry. Refuses a list that the real core would refuse. */
-function devicesOf(entries: readonly Entry[]): ListedDevice[] {
-  let devices: ListedDevice[] = [];
-  let previous: Entry | null = null;
-  if ((entries.at(-1)?.number ?? 0) > PROTECTED_LIMITS.listEntries) return refuse('list_full');
-  for (const entry of entries) {
-    const isFirst = previous === null;
-    if (
-      isFirst !== (entry.action === 'first') ||
-      entry.number !== (previous?.number ?? 0) + 1 ||
-      entry.previous !== (previous === null ? null : entryHash(previous)) ||
-      (!isFirst && !devices.some((device) => device.device === entry.by))
-    ) {
-      return refuse('list_invalid');
-    }
-    const added: ListedDevice = {
-      device: entry.device,
-      deviceClass: entry.deviceClass,
-      since: entry.time,
-      addedBy: entry.by,
-      isNew: false,
-    };
-    switch (entry.action) {
-      case 'first':
-      case 'add':
-      case 'recovery_add':
-        devices = [...devices, added];
-        break;
-      case 'replace':
-        devices = [...devices.filter((device) => device.device !== entry.by), added];
-        break;
-      case 'recovery_replace': {
-        const goes = devices.find(({ device }) => device === entry.gone);
-        if (goes === undefined || goes.deviceClass === 'recovery' || !isFull(devices)) {
-          return refuse('list_invalid');
-        }
-        devices = [...devices.filter((device) => device !== goes), added];
-        break;
-      }
-      case 'remove':
-      case 'recovery_remove':
-        if (!devices.some((device) => device.device === entry.device)) {
-          return refuse('list_invalid');
-        }
-        devices = devices.filter((device) => device.device !== entry.device);
-        break;
-    }
-    if (
-      devices.filter((device) => device.deviceClass !== 'recovery').length >
-      PROTECTED_LIMITS.devicesPerAccount
-    ) {
-      return refuse('too_many_devices');
-    }
-    previous = entry;
-  }
-  return devices;
-}
-
-function listOf(entries: readonly Entry[], now: number): ListView | null {
-  const last = entries.at(-1);
-  if (last === undefined) {
-    return null;
-  }
-  const devices = devicesOf(entries);
-  return {
-    account: last.account,
-    identity: last.identity,
-    number: last.number,
-    hash: entryHash(last),
-    devices: devices
-      .filter((device) => device.deviceClass !== 'recovery')
-      .map((device) => ({
-        ...device,
-        isNew:
-          device.addedBy !== device.device &&
-          now - device.since < PROTECTED_LIMITS.newDeviceNoticeSeconds,
-      })),
-    hasRecoveryKey: devices.some((device) => device.deviceClass === 'recovery'),
-  };
-}
-
 const SIGNER = fakeHash('the key of the log');
+/** A package is good from two days before the clock of its maker to its end. */
+export const isInTime = (expiresAt: UnixSeconds, now: UnixSeconds): boolean =>
+  now < expiresAt && now >= expiresAt - PROTECTED_LIMITS.packageLastsSeconds - 2 * DAY;
+
 /** What an app carries of a log of tests. */
 export const fakeLogKeys = (first: LogState): LogKeys => ({
   vrf: new Uint8Array(32),
@@ -447,8 +423,14 @@ function fakeCore(
 ): ProtectedCore {
   const { account, deviceClass } = input;
   const chats = new Map<Uuid, StoredChat>();
+  /** Periods that were refused for their people. Not stored. */
+  const offered = new Map<Uuid, OfferedPeriod>();
+  const notGiven = new Map<Uuid, ChatStatus['notGiven']>();
+  const forgetShown = (chat: Uuid): void => {
+    offered.delete(chat);
+    notGiven.delete(chat);
+  };
   const contacts = new Map<Uuid, StoredContact>();
-  let recovery: StoredRecovery | null = null;
   let own: StoredDevice = {
     device: id(),
     state: 'new',
@@ -467,7 +449,9 @@ function fakeCore(
     unsettled: [],
     checked: { account: null, handle: null },
     link: null,
-    archive: null,
+    signed: null,
+    released: [],
+    isOwnSecond: false,
   };
   let isKnown = false;
   let isClosed = false;
@@ -484,13 +468,38 @@ function fakeCore(
       return refuse('state_damaged');
     }
   };
+  const recovery = fakeRecovery({
+    account,
+    deviceClass,
+    id,
+    own: () => own,
+    isOnOwnList: () => isOnOwnList(),
+    mustBeActive: () => {
+      mustBeActive();
+    },
+    mustBeOneList: () => {
+      mustBeOneList();
+    },
+    sign: (...of) => sign(...of),
+    pendingOn: (entries) => pendingOn(entries),
+    signed: (entry) => signed(entry),
+    waitsOn: (entries) => {
+      Object.assign(own, { entries, state: 'waiting', identity: entries[0]?.identity ?? null });
+    },
+    keep,
+    call: (work) => call(work),
+  });
+  /** People this device was told of and has not met. */
+  const recalled = new Map<Uuid, Recalled>();
   const lost: string[] = [];
   for (const record of input.records) {
     if (record.key === 'device') {
       own = read(record) as StoredDevice;
       isKnown = true;
     } else if (record.key === 'recovery') {
-      recovery = read(record) as StoredRecovery;
+      recovery.read(read(record));
+    } else if (record.key.startsWith('recalled/')) {
+      recalled.set(record.key.slice(9), read(record) as Recalled);
     } else if (record.key.startsWith('contact/')) {
       // One person less, and not the whole device: this one is learned anew.
       try {
@@ -551,19 +560,35 @@ function fakeCore(
       deviceClass: kind,
       by: own.device,
       gone: null,
+      touchedBy: null,
       time: now,
     };
   };
+  /** Signed for the next number of this list, and not given up. */
+  const pendingOn = (entries: readonly Entry[]): Entry | null => {
+    const last = entries.at(-1);
+    const { signed: one } = own;
+    if (one === null || last === undefined || one.identity !== last.identity) return null;
+    return one.number > last.number ? one : null;
+  };
   const signed = (entry: Entry) => {
     if (entry.action !== 'first') {
-      const signer = devicesOf(own.entries).find(({ device }) => device === entry.by);
+      const pending = pendingOn(own.entries);
+      if (pending !== null && entryHash(pending) !== entryHash(entry)) refuse('entry_pending');
+      const devices = devicesOf(own.entries);
+      const signer = devices.find(({ device }) => device === entry.by);
+      const time = Math.max(...own.entries.map((one) => one.time), entry.time);
       const isForAll =
         entry.action === 'remove' ||
         entry.action === 'recovery_remove' ||
         signer?.deviceClass === 'recovery';
       const { listEntries, listReserve } = PROTECTED_LIMITS;
       if (entry.number > listEntries - listReserve && !isForAll) return refuse('list_full');
+      if (signer !== undefined && entry.touchedBy === null) {
+        if (!isFree(devices, signer, entry, time)) refuse('passkey_needed');
+      }
       devicesOf([...own.entries, entry]);
+      own.signed = entry;
     }
     return { writes: [ownRecord()], entry: toBytes(entry), view: viewOf(entry) };
   };
@@ -579,6 +604,7 @@ function fakeCore(
         identityChangedAt: of === account ? own.changedAt : null,
         firstSeen: null,
         compared: null,
+        isOwnSecond: of === account && own.isOwnSecond,
       };
     }
     const list = listOf(contact.entries, now);
@@ -605,31 +631,59 @@ function fakeCore(
                 contact.compared.identity === identityOf(contact) &&
                 contact.compared.own === own.entries.at(-1)?.identity,
             },
+      isOwnSecond: false,
     };
   };
 
   const listFor = (of: Uuid, now: number): ListView | null =>
     of === account ? listOf(own.entries, now) : viewContact(of, now).list;
 
-  const withList = (of: Uuid, role: RosterMember['role'], now: number): RosterMember => {
+  /** Somebody in a roster that follows `before`. */
+  const withList = (of: Uuid, role: Role, now: number, before: People): RosterMember => {
     const list = role === 'invited' ? null : listFor(of, now);
+    const same = before.find((person) => person.account === of && person.role === role);
     return {
       account: of,
       role,
+      since: same?.since ?? nextSince(before),
       identity: list?.identity ?? null,
       listNumber: list?.number ?? null,
     };
   };
 
+  /** The number of the list that is known here, when the group goes by one of that person behind it. */
+  const endOf = ({ account: of, identity, listNumber }: RosterMember): number | null => {
+    const contact = contacts.get(of);
+    if (contact === undefined || contact.fraud || identityOf(contact) !== identity) return null;
+    return contact.entries.length < (listNumber ?? 0) ? contact.entries.length : null;
+  };
+  /** Such a list was learned afterwards. Either there never was that entry, or it is kept back. */
+  const isBeyond = ({ binding: { kind, roster } }: StoredChat): boolean =>
+    kind === 'group' && roster.some((person) => endOf(person) !== null);
   const unlisted = (chat: StoredChat, now: number): Uuid[] =>
     chat.binding.roster
-      .filter((person) => person.role !== 'invited' && listFor(person.account, now) === null)
+      .filter(
+        (person) =>
+          person.role !== 'invited' &&
+          (listFor(person.account, now) === null ||
+            (chat.binding.kind === 'group' && endOf(person) !== null)),
+      )
       .map((person) => person.account);
+  const isFraud = (of: Uuid): boolean => contacts.get(of)?.fraud === true;
 
   const waits = (chat: StoredChat, now: number): ChatStatus['waitsFor'] => {
     const reasons: { reason: HeldReason; account: Uuid | null }[] = [];
     if (own.state !== 'active') {
       reasons.push({ reason: 'device_waiting', account: null });
+    }
+    if (chat.binding.kind === 'group') {
+      // Nobody holds a group up, but for the question who a stranger is.
+      const gone = [...chat.leaving, ...chat.stopped.map((one) => one.account)];
+      const missing = unlisted(chat, now).filter((one) => listFor(one, now) === null);
+      for (const of of missing.filter((one) => !gone.includes(one))) {
+        reasons.push({ reason: 'lists_missing', account: of });
+      }
+      return reasons;
     }
     for (const person of chat.binding.roster) {
       if (person.account === account || person.role === 'invited') {
@@ -637,12 +691,11 @@ function fakeCore(
       }
       const contact = viewContact(person.account, now);
       const reason: HeldReason | null =
-        contact.state === 'none' && chat.binding.kind === 'dm'
+        contact.state === 'none'
           ? 'lists_missing'
           : contact.state === 'fraud'
             ? 'fraud'
-            : contact.list?.devices.length === 0 ||
-                (chat.binding.kind === 'dm' && !isReachable(chat, person.account, now))
+            : contact.list?.devices.length === 0 || !isReachable(chat, person.account, now)
               ? 'no_protected_device'
               : null;
       if (reason !== null) {
@@ -659,30 +712,32 @@ function fakeCore(
       ({ device }) => !chat.absent.includes(keyOf({ account: of, device })),
     );
 
-  /** Who follows when no owner is left. The real core knows who has been in a role longest. */
-  const heirOf = (chat: StoredChat, gone: readonly Uuid[]): Uuid | null => {
-    const left = chat.binding.roster.filter((person) => !gone.includes(person.account));
-    if (chat.binding.kind !== 'group' || left.some(({ role }) => role === 'owner')) return null;
-    const first = (role: Role) => left.find((person) => person.role === role)?.account;
-    return first('admin') ?? first('member') ?? null;
-  };
+  const heirOf = (chat: StoredChat, gone: readonly Uuid[]): Uuid | null =>
+    chat.binding.kind === 'group' ? heirIn(chat.binding.roster, gone) : null;
   const closedIn = (chat: StoredChat): Uuid[] =>
     chat.stopped.filter((one) => one.isClosed).map((one) => one.account);
 
   /** What this device changes before it writes, and who waits for an owner or admin. */
-  const due = (chat: StoredChat, now: number) => {
+  const due = (chat: StoredChat, now: number, room: readonly Uuid[] | null = null) => {
+    // Whoever wants to leave and is still in the room stays: the server would refuse the whole change.
+    const leaving = chat.leaving.filter((of) => room?.includes(of) !== true);
     const wanted = new Set<string>();
-    const add: DeviceRef[] = [];
+    const missing: DeviceRef[] = [];
     const roster: { account: Uuid; role: Role | null }[] = [];
     const waitsForLead: Uuid[] = [];
-    const gone = [...chat.leaving, ...closedIn(chat)];
-    const ownRole = roleIn(chat, account);
+    const gone = [...leaving, ...closedIn(chat)];
+    const ownRole = roleOf(chat.binding.roster, account);
     const follows = heirOf(chat, gone) === account;
-    const heir = heirOf(chat, chat.leaving) ?? (follows ? account : null);
+    const named = heirOf(chat, leaving);
+    const heir = named ?? (follows ? account : null);
+    // Whoever is only named by this change leads from the next one on.
+    const takesOver = follows && named === null;
     if (heir !== null) roster.push({ account: heir, role: 'owner' });
     for (const person of chat.binding.roster) {
-      const isLeaving = chat.leaving.includes(person.account);
-      const isStopped = chat.stopped.some((one) => one.account === person.account);
+      const isLeaving = leaving.includes(person.account);
+      // Two lists of one person: whoever leads takes them out, like somebody whose account is stopped.
+      const isStopped =
+        isFraud(person.account) || chat.stopped.some((one) => one.account === person.account);
       const isKept =
         person.role === 'owner' &&
         !gone.includes(person.account) &&
@@ -694,7 +749,7 @@ function fakeCore(
         !isKept
       ) {
         const leads = person.role === 'owner' || person.role === 'admin';
-        if (isLeaving || follows || ownRole === 'owner' || (ownRole === 'admin' && !leads)) {
+        if (isLeaving || takesOver || ownRole === 'owner' || (ownRole === 'admin' && !leads)) {
           roster.push({ account: person.account, role: null });
         } else {
           waitsForLead.push(person.account);
@@ -719,13 +774,16 @@ function fakeCore(
         wanted.add(keyOf(ref));
         const isIn = chat.members.some((member) => keyOf(member) === keyOf(ref));
         if (!isIn && !chat.absent.includes(keyOf(ref))) {
-          add.push(ref);
+          missing.push(ref);
         }
       }
     }
     const remove = chat.members
       .filter((member) => !wanted.has(keyOf(member)))
       .map((member) => ({ account: member.account, device: member.device }));
+    const stay = chat.members.filter((member) => wanted.has(keyOf(member)));
+    const add =
+      chat.binding.kind === 'group' ? fittingDevices(missing, stay, ...GROUP_ROOM) : missing;
     const isAny = add.length + remove.length + roster.length > 0;
     return { needed: isAny ? { add, remove, roster } : null, waitsForLead };
   };
@@ -738,25 +796,42 @@ function fakeCore(
     people: readonly RosterMember[] | null = null,
   ): RosterMember[] | null => {
     const next = (people ?? chat.binding.roster).map(({ account: of, role }) =>
-      withList(of, role, now),
+      withList(of, role, now, chat.binding.roster),
     );
     return JSON.stringify(next) === JSON.stringify(chat.binding.roster) ? null : next;
   };
 
-  const wholeOf = (chatId: Uuid, now: number): ChatStatus => {
+  /**
+   * Whether a change has to come before the next text. In a group only when a device has to go, and not for
+   * the word of somebody that they leave: whoever says so and stays in the room could never be taken out.
+   */
+  const goesFirst = (chat: StoredChat, change: NeededChange | null, now: number): boolean => {
+    if (change === null || chat.binding.kind !== 'group') return change !== null;
+    const onlyLeaves = ({ account: of, device }: DeviceRef): boolean =>
+      chat.leaving.includes(of) &&
+      !isFraud(of) &&
+      !chat.stopped.some((one) => one.account === of) &&
+      (listFor(of, now)?.devices.some((one) => one.device === device) ?? false);
+    return !change.remove.every(onlyLeaves);
+  };
+
+  const wholeOf = (chatId: Uuid, now: number, room: readonly Uuid[] | null = null): ChatStatus => {
     const chat = chatOf(chatId);
     const waitsFor = waits(chat, now);
-    const { needed: change, waitsForLead } = due(chat, now);
+    const change = needed(chat, now);
+    const { needed: possible, waitsForLead } = due(chat, now, room);
     const state: ChatStatus['state'] =
       chat.state !== 'active'
         ? chat.state
         : chat.waitsForYes
           ? 'request'
-          : waitsFor.length > 0
-            ? 'held'
-            : change !== null
-              ? 'change_needed'
-              : 'active';
+          : isBeyond(chat)
+            ? 'broken'
+            : waitsFor.length > 0
+              ? 'held'
+              : goesFirst(chat, change, now)
+                ? 'change_needed'
+                : 'active';
     return plain({
       chat: chatId,
       state,
@@ -767,12 +842,16 @@ function fakeCore(
       isChangeNeeded: change !== null,
       binding: chat.binding,
       devices: chat.members,
-      needed: change,
+      needed: possible,
       absent: chat.absent.map(refOf),
       waitsForLead,
+      wantToLeave: chat.leaving,
+      notGiven: notGiven.get(chatId) ?? [],
       // Further away than one whole interval: it was set by a clock that stood ahead.
       renewAt: chat.renewAt > now + renewEvery(chat.members.length) ? now : chat.renewAt,
-      unchecked: chat.binding.kind === 'group' ? unlisted(chat, now) : [],
+      unchecked:
+        chat.binding.kind === 'group' ? unlisted(chat, now).filter((of) => !isFraud(of)) : [],
+      offered: offered.get(chatId) ?? null,
       hasWebDevice: chat.members.some((member) => member.deviceClass === 'web'),
     });
   };
@@ -787,20 +866,75 @@ function fakeCore(
 
   /** With which package a device is brought in. */
   const packageOf = new WeakMap<Member, number>();
-  const readPackages = (packages: readonly DevicePackage[], now: number): Member[] =>
-    packages.map((one) => {
-      const found = fromBytes<Package>(one.package, 'package');
-      const list = listFor(found.account, now);
-      // Under the name they were asked for.
-      if (keyOf(found) !== keyOf(one)) return refuse('change_refused');
-      if (found.expiresAt < now || !list?.devices.some(({ device }) => device === found.device)) {
-        return refuse('change_refused');
+  const readPackage = (one: DevicePackage, now: number): Member => {
+    const found = fromBytes<Package>(one.package, 'package');
+    const list = listFor(found.account, now);
+    // Under the name they were asked for.
+    if (keyOf(found) !== keyOf(one)) return refuse('change_refused');
+    if (!isInTime(found.expiresAt, now)) return refuse('clock_wrong');
+    if (!list?.devices.some(({ device }) => device === found.device)) {
+      return refuse('change_refused');
+    }
+    const { account: of, device, deviceClass: kind, number, isLast = false } = found;
+    const member: Member = { account: of, device, deviceClass: kind };
+    if (!isLast) packageOf.set(member, number);
+    return member;
+  };
+  /** Those that bring their device in, and the others with the reason. */
+  const readPackages = (packages: readonly DevicePackage[], now: number) => {
+    const good: Member[] = [];
+    const unusable: UnusableDevice[] = [];
+    for (const one of packages) {
+      try {
+        good.push(readPackage(one, now));
+      } catch (error) {
+        if (!(error instanceof ProtectedError)) throw error;
+        unusable.push({ account: one.account, device: one.device, error: error.code });
       }
-      const { account: of, device, deviceClass: kind, number, isLast = false } = found;
-      const member: Member = { account: of, device, deviceClass: kind };
-      if (!isLast) packageOf.set(member, number);
-      return member;
+    }
+    return { good, unusable };
+  };
+
+  /** Whether `by` may make the people of this chat into these. */
+  const whyNotPeople = (
+    chat: StoredChat,
+    people: People,
+    by: Uuid,
+    stopped: readonly Uuid[],
+  ): 'list_older' | 'change_refused' | null => {
+    const before = chat.binding.roster;
+    const role = roleOf(before, by);
+    const follows = heirOf(chat, [...chat.leaving, ...closedIn(chat)]) === by;
+    // Whoever named them may not have read that they leave too, a phone of their own for one.
+    const mayFollow = (one: Uuid) => {
+      const others = chat.leaving.filter((left) => left !== one);
+      return [heirOf(chat, chat.leaving), heirOf(chat, others)].includes(one);
+    };
+    // Whoever has not heard that the owner's account is closed asks the server first.
+    if (role !== 'owner' && roleOf(people, by) === 'owner' && !mayFollow(by) && !follows) {
+      return 'list_older';
+    }
+    const mayAll = role === 'owner' || (follows && !mayFollow(by));
+    const leads = (one: Role | null) => one === 'owner' || one === 'admin';
+    const mayPlace = (one: Role | null) => mayAll || (role === 'admin' && !leads(one));
+    const isRight = changesOf(before, people).every((change) => {
+      const old = roleOf(before, change.account);
+      if (change.role === null) {
+        return (
+          mayPlace(old) || chat.leaving.includes(change.account) || stopped.includes(change.account)
+        );
+      }
+      if (old === null) return mayPlace(change.role);
+      const isJoining = old === 'invited' && change.role === 'member';
+      return mayAll || isJoining || (change.role === 'owner' && mayFollow(change.account));
     });
+    const next = nextSince(before);
+    const isNumbered = people.every(({ account: of, role: now, since }) => {
+      const same = before.find((person) => person.account === of && person.role === now);
+      return since === (same?.since ?? next);
+    });
+    return isRight && isNumbered ? null : 'change_refused';
+  };
 
   /** Whether the list a chat goes by for a person is one this device has not learned. */
   const isUnlearned = ({ account: of, identity, listNumber }: RosterMember): boolean => {
@@ -835,27 +969,10 @@ function fakeCore(
         moving.includes(person.account);
       if (isMoved && isUnlearned(person)) return refuse('list_older');
     }
-    const before = new Map(chat.binding.roster.map((person) => [person.account, person.role]));
-    const role = before.get(change.by.account);
-    const isLed =
-      role === 'owner' ||
-      role === 'admin' ||
-      heirOf(chat, [...chat.leaving, ...closedIn(chat)]) === change.by.account;
-    const heir = heirOf(chat, chat.leaving);
-    const isTaken = people.some(
-      (person) => person.account === change.by.account && person.role === 'owner',
-    );
-    // Whoever has not heard that the owner's account is closed asks the server first.
-    if (isTaken && !isLed && heir !== change.by.account) return refuse('list_older');
-    const isNewPeople =
-      people.some((person) => {
-        const old = before.get(person.account);
-        const follows = person.role === 'owner' && person.account === heir;
-        return old !== person.role && !follows && !(old === 'invited' && person.role === 'member');
-      }) || [...before.keys()].some((of) => !accounts.has(of) && !chat.leaving.includes(of));
+    const why = whyNotPeople(chat, people, change.by.account, []);
+    if (why !== null) return refuse(why);
     if (
       change.added.some((member) => !accounts.has(member.account)) ||
-      (isNewPeople && !isLed) ||
       new Set(members.map(keyOf)).size !== members.length
     ) {
       return refuse('change_refused');
@@ -871,6 +988,7 @@ function fakeCore(
       binding: { ...chat.binding, roster: plain(people) },
       members,
       epoch: chat.epoch + 1,
+      anew: [...chat.anew, ...change.added.map(keyOf)],
     };
   };
 
@@ -912,12 +1030,39 @@ function fakeCore(
     };
   };
 
+  /** Whether a new role comes by itself: somebody invited is in, or the one who follows the owner leads. */
+  const isDue = (old: StoredChat, of: Uuid, role: Role): boolean =>
+    (role === 'member' && roleOf(old.binding.roster, of) === 'invited') ||
+    (role === 'owner' && heirOf(old, [...old.leaving, ...closedIn(old)]) === of);
+  /** Whoever is new in a group, or in a role that is not due, was named by the person of this device. */
+  const mustBeGiven = (
+    chat: Uuid,
+    changes: readonly { account: Uuid; role: Role | null }[],
+    before: People,
+    { invites = [], rolesGiven = [] }: Pick<ChangeInput, 'invites' | 'rolesGiven'>,
+  ): void => {
+    const isNew = (of: Uuid): boolean => roleOf(before, of) === null;
+    const missing = changes.flatMap(({ account: of, role }) => {
+      if (role === null) return [];
+      const leads = role === 'owner' || role === 'admin';
+      const isGiven =
+        (isNew(of) && !leads && invites.includes(of)) ||
+        rolesGiven.some((one) => one.account === of && one.role === role);
+      return isGiven ? [] : [{ account: of, role }];
+    });
+    notGiven.set(chat, missing);
+    if (missing.length === 0) return;
+    const isStranger = missing.some(({ account: of }) => isNew(of) && !invites.includes(of));
+    refuse(isStranger ? 'not_invited' : 'role_not_given');
+  };
   const prepare = (
     chatId: Uuid,
     chat: StoredChat,
     add: Member[],
     remove: DeviceRef[],
     roster: RosterMember[] | null,
+    unusable: UnusableDevice[] = [],
+    word: Pick<ChangeInput, 'invites' | 'rolesGiven'> = {},
   ): Moved & { prepared: PreparedChange } => {
     if (add.length > PROTECTED_LIMITS.addPerChange) {
       return refuse('too_many_devices');
@@ -935,18 +1080,35 @@ function fakeCore(
       id: id(),
     };
     const after = applied(chat, change);
+    const { kind, roster: before } = chat.binding;
+    if (kind === 'group') {
+      const given = changesOf(before, after.binding.roster).filter(
+        ({ account: of, role: now }) => now === null || !isDue(chat, of, now),
+      );
+      mustBeGiven(chatId, given, before, word);
+    }
     const sent = chat.sent + 1;
-    chats.set(chatId, { ...chat, sent, pending: { change, id: change.id } });
+    const attempt = change.id;
+    chats.set(chatId, { ...chat, sent, attempt, pending: { change, id: attempt } });
+    const people = after.binding.roster;
+    const isNewPeople = changesOf(chat.binding.roster, people).length > 0;
+    const invitation = invite(after, add);
     return {
       writes: [chatRecord(chatId)],
       prepared: {
+        attempt,
         chat: chatId,
         period: chat.binding.period,
         epoch: chat.epoch,
         change: toBytes(change),
         sendNumber: sent,
-        invitation: invite(after, add),
+        invitation,
         removed: remove,
+        roster:
+          isNewPeople && invitation === null
+            ? toBytes({ is: 'roster', people: plain(people) as RosterMember[] } satisfies Roster)
+            : null,
+        unusable,
         isRenewal: add.length + remove.length === 0 && roster === null,
       },
     };
@@ -1106,14 +1268,22 @@ function fakeCore(
       return refuse('too_new');
     }
     // Of somebody never heard before, nothing is known to be missing.
-    const heard = chat.heard[keyOf(text.from)] ?? text.running - 1;
-    if (!isMine(text.from) && text.running <= heard) {
+    const known = chat.heard[keyOf(text.from)] ?? text.running - 1;
+    const isAnew = text.running <= known && chat.anew.includes(keyOf(text.from));
+    if (!isMine(text.from) && text.running <= known && !isAnew) {
       return refuse('repeated');
     }
     // The keys of an own text are used up as well once it was read back.
     const isBack = !chat.onTheirWay.some(({ message }) => message === text.message);
     if (text.from.device === me().device && isBack) {
       return refuse('repeated');
+    }
+    const heard = isAnew ? 0 : known;
+    chat.anew = chat.anew.filter((one) => one !== keyOf(text.from));
+    // It has arrived, and does not count.
+    if (text.from.device !== me().device && chat.leaving.includes(text.from.account)) {
+      chat.heard[keyOf(text.from)] = Math.max(heard, text.running);
+      return refuse('wants_to_leave');
     }
     if (text.logState !== null) {
       hear(text.logState, chatId, text.from.account, now);
@@ -1124,7 +1294,15 @@ function fakeCore(
     }
     const isVoid = (number: number): boolean => number > heard && number < text.running;
     chat.heard[keyOf(text.from)] = Math.max(heard, text.running);
-    if (text.content.t === 'leave') {
+    const missingBefore = isMine(text.from)
+      ? 0
+      : text.running - heard - 1 - text.void.filter(isVoid).length;
+    const isDm = chat.binding.kind === 'dm';
+    if (isDm && text.from.account !== account) chat.missedOfOther += missingBefore;
+    if (isLater(text.content)) {
+      return refuse('too_new');
+    }
+    if (text.content.t === 'leave' && !chat.leaving.includes(text.from.account)) {
       chat.leaving.push(text.from.account);
     }
     return {
@@ -1136,18 +1314,21 @@ function fakeCore(
       replyTo: text.replyTo,
       content: text.content,
       files: text.files.map((handle) => toBytes(JSON.parse(handle))),
+      replyMark: text.replyMark,
+      mark: markOf(text),
       contentHash: fakeHash(JSON.stringify([text.content, text.replyTo, text.files])),
-      missingBefore: isMine(text.from)
-        ? 0
-        : text.running - heard - 1 - text.void.filter(isVoid).length,
+      missingBefore,
       authorRead: text.read,
+      readOfOther: isDm ? text.readOfOther : null,
+      missedOfOther: isDm ? text.missedOfOther : 0,
       logState: text.logState,
       newerLists: text.ownList > (listFor(text.from.account, now)?.number ?? 0),
+      isFormer:
+        listFor(text.from.account, now)?.devices.every(
+          ({ device }) => device !== text.from.device,
+        ) ?? false,
     };
   };
-
-  const roleIn = (chat: StoredChat, of: Uuid): RosterMember['role'] | null =>
-    chat.binding.roster.find((person) => person.account === of)?.role ?? null;
 
   const openChange = (
     chatId: Uuid,
@@ -1171,7 +1352,14 @@ function fakeCore(
     const after = applied(chat, change);
     const isOwn = chat.pending?.id === change.id;
     if (change.removed.some(isMine)) {
-      chats.set(chatId, { ...chat, state: 'out', pending: null });
+      // With the people as they are by then it compares when it is taken in again.
+      const { roster } = after.binding;
+      chats.set(chatId, {
+        ...chat,
+        binding: { ...chat.binding, roster },
+        state: 'out',
+        pending: null,
+      });
       return { type: 'out', place: envelope.place, by: change.by };
     }
     chats.set(chatId, {
@@ -1185,14 +1373,7 @@ function fakeCore(
       by: change.by,
       added: change.added.map(({ account: of, device }) => ({ account: of, device })),
       removed: change.removed,
-      roster: [
-        ...after.binding.roster
-          .filter(({ account: of, role }) => roleIn(chat, of) !== role)
-          .map(({ account: of, role }) => ({ account: of, role })),
-        ...chat.binding.roster
-          .filter(({ account: of }) => roleIn(after, of) === null)
-          .map(({ account: of }) => ({ account: of, role: null })),
-      ],
+      roster: changesOf(chat.binding.roster, after.binding.roster),
       isOwn,
     };
   };
@@ -1211,13 +1392,14 @@ function fakeCore(
     const [hash, secret] = fromUtf8(bytes.slice(22)).split(':');
     return secret === undefined ? refuse('malformed') : { request, hash, secret };
   };
-  const newOffer = (now: number): Offer => ({
+  const newOffer = (now: number, list: string): Offer => ({
     is: 'offer',
     request: id(),
     account,
     device: own.device,
     deviceClass,
     expiresAt: now + PROTECTED_LIMITS.linkSeconds,
+    list,
   });
   /** The old device has the first ten minutes to answer, the new one ten more to fetch it. */
   const isOver = ({ expiresAt }: Offer, now: number): boolean =>
@@ -1229,9 +1411,6 @@ function fakeCore(
     deviceClass: offer.deviceClass,
     expiresAt: offer.expiresAt,
   });
-  const secretOf = (secret: Parameters<ProtectedCore['recovery']['create']>[0]): string =>
-    secret.type === 'prf' ? fakeHash(Array.from(secret.output).join()) : fakeHash(secret.options);
-
   const newPackages = (count: number, withLastResort: boolean, now: number) => {
     const expiresAt = now + PROTECTED_LIMITS.packageLastsSeconds;
     return Array.from({ length: count + (withLastResort ? 1 : 0) }, (_, at) => {
@@ -1248,11 +1427,6 @@ function fakeCore(
       return { package: toBytes(one), lastResort: at === count, expiresAt };
     });
   };
-
-  const sealedKey = (device: Uuid, key: string) => toBytes({ is: 'recovery', device, key });
-
-  const recoveryId = (key: string): Uuid =>
-    `${key.slice(0, 8)}-${key.slice(8, 12)}-4${key.slice(12, 15)}-8${key.slice(15, 18)}-${key.slice(18, 30)}`;
 
   const learn: ProtectedCore['lists']['learn'] = (learnt) =>
     call((): LearnedList => {
@@ -1311,6 +1485,10 @@ function fakeCore(
           own.turns += 1;
           own.changedAt = learnt.now;
         }
+        const isGivenUp = [...book.entries, ...entries].some((entry) =>
+          own.released.includes(entryHash(entry)),
+        );
+        own.isOwnSecond = book.fraud && (own.isOwnSecond || isGivenUp);
         if (identityOf(book) === own.identity) {
           own.state = own.was ?? own.state;
           own.was = null;
@@ -1323,19 +1501,31 @@ function fakeCore(
         return { writes, contact: viewContact(account, learnt.now), news };
       }
       const known = contacts.get(learnt.account);
+      const word = known === undefined ? recalled.get(learnt.account) : undefined;
+      const isOther = word !== undefined && word.identity !== newest?.identity;
+      if (word !== undefined && !isOther) {
+        const entry = book.entries.find(({ number }) => number === word.number);
+        if (entry === undefined) return refuse('list_older');
+        if (entryHash(entry) !== word.hash) return refuse('list_fraud');
+      }
+      recalled.delete(learnt.account);
       // What was known of a person is lost, so nobody can say that nothing has changed.
-      const isNew = isChanged || own.lost.includes(learnt.account);
+      const isNew = isChanged || isOther || own.lost.includes(learnt.account);
       own.lost = own.lost.filter((one) => one !== learnt.account);
-      const compared = known?.compared ?? null;
+      const compared = known?.compared ?? word?.compared ?? null;
       contacts.set(learnt.account, {
         ...book,
         former,
         changedAt: isNew ? learnt.now : (known?.changedAt ?? null),
-        firstSeen: isNew ? learnt.now : (known?.firstSeen ?? learnt.now),
+        firstSeen: isNew ? learnt.now : (known?.firstSeen ?? word?.firstSeen ?? learnt.now),
         compared: compared && { ...compared, isOver: compared.isOver || isNew },
       });
       return {
-        writes: [ownRecord(), contactRecord(learnt.account)],
+        writes: [
+          ownRecord(),
+          contactRecord(learnt.account),
+          ...(word === undefined ? [] : [{ key: `recalled/${learnt.account}`, value: null }]),
+        ],
         contact: viewContact(learnt.account, learnt.now),
         news,
       };
@@ -1437,40 +1627,12 @@ function fakeCore(
   const setOwn = (next: Book & { former: Former[] }): StateWrite[] => {
     const devices = devicesOf(next.entries);
     const isOn = (device: Uuid): boolean => devices.some((one) => one.device === device);
-    const was = own.entries.length === 0 ? [] : devicesOf(own.entries);
-    const isGone =
-      recovery !== null &&
-      !isOn(recovery.device) &&
-      (was.some(({ device }) => device === recovery?.device) ||
-        identityOf(own) !== identityOf(next));
     Object.assign(own, next);
     if (!isOn(own.device) && own.state !== 'replaced') own.state = 'removed';
     for (const [request, { offer }] of requests) if (isOn(offer.device)) requests.delete(request);
-    if (isGone) recovery = null;
-    const isHeard = hearArchive();
-    return isGone && !isHeard
-      ? [{ key: 'recovery', value: null }]
-      : isHeard
-        ? [keptRecovery()]
-        : [];
+    return recovery.follow();
   };
-  const keptRecovery = (): StateWrite => keep('recovery', recovery);
-
-  /** The word on the archive counts once the recovery key it names stands on the own list. */
-  const hearArchive = (): boolean => {
-    const said = own.archive;
-    if (said === null) return false;
-    const listed = devicesOf(own.entries).find(({ device }) => device === said.device);
-    if (listed?.deviceClass !== 'recovery') return false;
-    own.archive = null;
-    // What this device made or opened itself it knows better.
-    if (recovery?.device === said.device && (!recovery.isHeard || recovery.key === said.key)) {
-      return false;
-    }
-    recovery = { device: said.device, key: said.key, isHeard: true, read: 0, time: said.time };
-    return true;
-  };
-
+  const isOnOwnList = (): boolean => own.identity !== null && identityOf(own) === own.identity;
   const numberOf = (of: Uuid, now: number) => {
     const ownList = listFor(account, now) ?? refuse('device_not_active');
     const other = listFor(of, now) ?? refuse('unknown_chat');
@@ -1499,28 +1661,6 @@ function fakeCore(
     return { writes: matches ? [contactRecord(of)] : [], matches, contact: viewContact(of, now) };
   };
 
-  /** A piece of this archive, written when the list had no entry that is not in this one. */
-  const pieceOf = (bytes: Uint8Array, key: string, entries: readonly Entry[]): Piece => {
-    const piece = fromBytes<Piece>(bytes, 'piece');
-    if (piece.key !== key || piece.account !== account) refuse('archive_damaged');
-    const { number, hash } = piece.list;
-    const entry = entries.find((one) => one.number === number);
-    if (entry === undefined || entryHash(entry) !== hash) refuse('list_older');
-    return piece;
-  };
-
-  const recoveryState = (now: number) => {
-    const list = listOf(own.entries, now);
-    const listed = own.entries.length === 0 ? [] : devicesOf(own.entries);
-    const isOn = listed.some(({ device }) => device === recovery?.device);
-    if (list?.hasRecoveryKey === true && !isOn) return 'unavailable_here' as const;
-    if (recovery === null || !isOn) {
-      return (list?.devices.length ?? 0) > 1 ? ('off' as const) : ('only_this_device' as const);
-    }
-    return now - recovery.time > PROTECTED_LIMITS.renewAfterSeconds
-      ? ('stale' as const)
-      : ('ready' as const);
-  };
   return {
     isFake: true,
     get device() {
@@ -1560,34 +1700,37 @@ function fakeCore(
           own.next = own.state === 'new' || own.state === 'linking' ? null : id();
           return signed(sign('first', own.next ?? own.device, deviceClass, now));
         }),
-      remove: (device, now) =>
+      remove: (device, now, touch) =>
         call(() => {
           mustBeActive();
+          const touchedBy = recovery.touched(touch, now);
           const list = listOf(own.entries, now);
-          const order = list?.devices.map((one) => one.device) ?? [];
-          const self = list?.devices.find((one) => one.device === own.device);
           const other = list?.devices.find((one) => one.device === device);
           if (other === undefined) {
             return refuse('list_invalid');
           }
-          if (self?.isNew === true && order.indexOf(device) < order.indexOf(own.device)) {
-            return refuse('change_refused');
-          }
-          return signed(sign('remove', device, other.deviceClass, now));
+          const entry = sign('remove', device, other.deviceClass, now);
+          return recovery.withCopy(signed({ ...entry, touchedBy }));
         }),
       replace: (now) =>
         call(() => {
           if (own.state !== 'state_old') mustBeActive();
           const before = own.device;
           const entry = { ...sign('replace', id(), deviceClass, now), by: before };
-          return signed(entry);
+          return recovery.withCopy(signed(entry));
         }),
       accepted: (bytes) =>
         call(() => {
           const entry = fromBytes<Entry>(bytes, 'entry');
           const isFirst = entry.action === 'first';
+          const isBack = recovery.cameBack(entry);
+          if (isBack) own.state = 'active';
           const answer = (writes: StateWrite[]) => ({
-            writes: [...writes, ownRecord()],
+            writes: [
+              ...writes,
+              ...(isBack ? [...recovery.follow(), recovery.written()] : []),
+              ownRecord(),
+            ],
             list: listOf(own.entries, entry.time) ?? refuse('list_invalid'),
           });
           // It stood on the list already.
@@ -1604,6 +1747,7 @@ function fakeCore(
             former.push({ entries: own.entries, fraud: own.fraud, isOut: true });
             own.turns += 1;
           }
+          const writes = isFirst ? recovery.forget() : [];
           if (isNext) {
             own.device = entry.device;
             chats.clear();
@@ -1618,23 +1762,70 @@ function fakeCore(
             own.link = null;
             own.was = null;
             own.changedAt = null;
+            own.isOwnSecond = false;
           }
           if (entry.action === 'replace' && entry.by === own.device) {
             own.device = entry.device;
             own.state = 'waiting';
             chats.clear();
           }
-          return answer(setOwn({ entries: next, fraud: !isFirst && own.fraud, former }));
+          const moved = setOwn({ entries: next, fraud: !isFirst && own.fraud, former });
+          return answer([...writes, ...moved]);
+        }),
+      release: (bytes) =>
+        call(() => {
+          const hash = entryHash(fromBytes<Entry>(bytes, 'entry'));
+          if (own.released.includes(hash)) return { writes: [] };
+          if (own.signed === null || entryHash(own.signed) !== hash) return refuse('list_invalid');
+          own.signed = null;
+          own.released = [...own.released, hash].slice(-32);
+          return { writes: [ownRecord()] };
         }),
       learn,
+      recall: (notes, isFormer) =>
+        call(() => {
+          const identity = identityOf(own) ?? refuse('device_not_active');
+          if (notes.some(({ listNumber }) => listNumber === 0)) return refuse('malformed');
+          const writes = notes.flatMap((note): StateWrite[] => {
+            const { comparedAt: at } = note;
+            const before = recalled.get(note.account);
+            const isOlder = before?.identity === note.identity && before.number > note.listNumber;
+            if (note.account === account || contacts.has(note.account) || isOlder) return [];
+            const one: Recalled = {
+              identity: note.identity,
+              number: note.listNumber,
+              hash: note.listHash,
+              firstSeen: note.firstSeen,
+              compared:
+                at === null
+                  ? null
+                  : {
+                      at,
+                      identity: note.identity,
+                      own: identity,
+                      isOver: isFormer,
+                      turns: own.turns,
+                    },
+            };
+            recalled.set(note.account, one);
+            return [keep(`recalled/${note.account}`, one)];
+          });
+          return { writes };
+        }),
       contact: (of, now) => call(() => plain(viewContact(of, now))),
       own: (now) => call(() => listOf(own.entries, now)),
+      ownFrom: (after) => call(() => (own.fraud ? [] : own.entries.slice(after).map(toBytes))),
     },
 
     link: {
-      show: (now) =>
+      show: (now, given) =>
         call(() => {
-          const offer = newOffer(now);
+          const entries = given.map((bytes) => fromBytes<Entry>(bytes, 'entry'));
+          devicesOf(entries);
+          const list = entries[0]?.identity ?? refuse('list_invalid');
+          if (own.state === 'linking' && own.expects !== list) return refuse('link_mismatch');
+          own.expects = list;
+          const offer = newOffer(now, list);
           const secret = fakeHash(id());
           own.link = { offer, secret };
           own.state = 'linking';
@@ -1655,9 +1846,15 @@ function fakeCore(
           if (
             offer.request !== request ||
             offer.account !== account ||
+            (offer.list !== null && offer.list !== identityOf(own)) ||
             fakeHash(JSON.stringify(offer)) !== hash
           ) {
             return refuse('link_mismatch');
+          }
+          // With the offer comes a package of the new device.
+          const { linkSeconds, packageLastsSeconds } = PROTECTED_LIMITS;
+          if (!isInTime(offer.expiresAt - linkSeconds + packageLastsSeconds, now)) {
+            return refuse('clock_wrong');
           }
           if (offer.expiresAt < now) {
             return refuse('link_expired');
@@ -1665,7 +1862,7 @@ function fakeCore(
           requests.set(offer.request, { offer, secret });
           return linkView(offer);
         }),
-      approve: (request, now) =>
+      approve: (request, now, gone = null, touch = null) =>
         call(() => {
           mustBeActive();
           mustBeOneList();
@@ -1673,8 +1870,21 @@ function fakeCore(
           if (found.expiresAt < now) {
             return refuse('link_expired');
           }
-          const entry = { ...sign('add', found.device, found.deviceClass, now), request };
-          const next = signed(entry);
+          const pending = pendingOn(own.entries);
+          const isAgain = pending?.request === request && pending.gone === gone;
+          if (!isAgain && isFull(devicesOf(own.entries)) !== (gone !== null)) {
+            return refuse(gone === null ? 'too_many_devices' : 'list_invalid');
+          }
+          const entry =
+            pending !== null && isAgain
+              ? pending
+              : {
+                  ...sign(gone === null ? 'add' : 'swap', found.device, found.deviceClass, now),
+                  gone,
+                  touchedBy: recovery.touched(touch, now),
+                  request,
+                };
+          if (pending !== null && !isAgain) return refuse('entry_pending');
           const group = [...chats.entries()].find(([, chat]) => chat.binding.kind === 'own');
           if (group === undefined) {
             return refuse('chat_not_open');
@@ -1684,9 +1894,10 @@ function fakeCore(
             group[0],
             group[1],
             [member],
-            [],
+            group[1].members.filter(({ device }) => device === gone),
             refreshed(group[1], now),
           );
+          const next = recovery.withCopy(signed(entry));
           return {
             writes: [...next.writes, ...writes],
             entry: next.entry,
@@ -1698,6 +1909,7 @@ function fakeCore(
               secret,
             } satisfies Answer),
             ownChange: prepared,
+            copy: next.copy,
           };
         }),
       finish: (given, now) =>
@@ -1756,7 +1968,7 @@ function fakeCore(
         call(() => {
           chats.delete(chat);
         }),
-      status: (chat, now) => call(() => wholeOf(chat, now)),
+      status: (chat, now, room = null) => call(() => wholeOf(chat, now, room)),
       start: (start) =>
         call(() => {
           mustBeActive();
@@ -1764,8 +1976,10 @@ function fakeCore(
             return refuse('binding_mismatch');
           }
           const place = (start.previousPlace ?? 0) + 1;
-          const old = chats.get(start.chat);
+          const old = settledOf(chats.get(start.chat));
           if (old !== undefined) {
+            // An invitation of the own account opens a chat on the other own devices: it takes a yes.
+            if (old.waitsForYes) return refuse('held');
             mustFollow(old, start.period);
             const stays = ({ account: of }: { account: Uuid }): boolean =>
               old.binding.roster.some((person) => person.account === of);
@@ -1775,6 +1989,8 @@ function fakeCore(
             ) {
               return refuse('binding_mismatch');
             }
+          } else if (start.kind === 'group' && start.period > 1 && start.isAccepted !== true) {
+            return refuse('held');
           }
           const begun: StoredChat = {
             binding: {
@@ -1783,7 +1999,12 @@ function fakeCore(
               chat: start.chat,
               period: start.period,
               suite: PROTECTED_LIMITS.suite,
-              roster: start.roster.map(({ account: of, role }) => withList(of, role, start.now)),
+              // The numbers of the server count only where there is no roster. First everybody has the same.
+              roster: start.roster.map(({ account: of, role, since }) => {
+                const person = withList(of, role, start.now, old?.binding.roster ?? []);
+                const isTold = old === undefined && start.period > 1;
+                return { ...person, since: (isTold ? since : null) ?? person.since };
+              }),
               previousPlace: start.previousPlace,
             },
             keys: fakeHash(
@@ -1797,16 +2018,36 @@ function fakeCore(
             waitsForYes: old?.waitsForYes ?? false,
             running: old?.running ?? 0,
             onTheirWay: [],
+            markKeys: old?.markKeys ?? {},
             void: old?.void ?? [],
             heard: old?.heard ?? {},
+            anew: Object.keys(old?.heard ?? {}),
             lastText: old?.lastText ?? null,
+            readOfOther: old?.readOfOther ?? null,
+            missedOfOther: old?.missedOfOther ?? 0,
             pending: null,
+            attempt: id(),
             leaving: [],
             absent: [],
             stopped: [],
             renewAt: start.now + PROTECTED_LIMITS.renewAfterSeconds,
+            isBehind: false,
+            takes: null,
+            before: old ?? null,
           };
-          const added = readPackages(start.packages, start.now);
+          if (old !== undefined) mustFollowInPeople(old, begun.binding, account, null);
+          else if (start.kind === 'group') {
+            const others = begun.binding.roster.filter((one) => one.account !== account);
+            mustBeGiven(start.chat, others, [], start);
+          }
+          checkNumbers(begun.binding, place);
+          const { good, unusable } = readPackages(start.packages, start.now);
+          const fitting =
+            start.kind === 'group' ? fittingDevices(good, [me()], ...GROUP_ROOM) : good;
+          const fit = new Set(fitting.map(keyOf));
+          const added = good.filter((one) => fit.has(keyOf(one)));
+          const [bad] = start.kind === 'group' ? [] : unusable;
+          if (bad !== undefined) return refuse(bad.error);
           const others = start.roster.filter((person) => person.account !== account);
           if (start.kind === 'dm' && !added.some((one) => one.account === others[0]?.account)) {
             return refuse('held');
@@ -1831,20 +2072,27 @@ function fakeCore(
           return {
             writes: [chatRecord(start.chat)],
             prepared: {
+              attempt: chat.attempt ?? refuse('internal'),
               chat: start.chat,
               period: start.period,
               epoch: chat.epoch,
               place,
               invitation: invite(chat, added),
+              roster:
+                start.kind === 'group' && added.length === 0
+                  ? toBytes({ is: 'roster', people: plain(chat.binding.roster) as RosterMember[] })
+                  : null,
+              unusable,
             },
             status: briefOf(start.chat, start.now),
           };
         }),
-      started: (chat, now) =>
+      started: (chat, attempt, now) =>
         call(() => {
           const found = chatOf(chat);
-          if (found.state === 'starting') {
+          if (isLast(found, attempt) && found.state === 'starting') {
             found.state = 'active';
+            found.before = null;
           }
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
         }),
@@ -1868,6 +2116,7 @@ function fakeCore(
           if (chat.state !== 'active' || chat.waitsForYes) {
             return refuse('held');
           }
+          if (isBeyond(chat)) return refuse('list_older');
           if (chat.pending !== null) {
             return refuse('change_pending');
           }
@@ -1876,16 +2125,34 @@ function fakeCore(
             const others: RosterMember[] = (roster ?? chat.binding.roster).filter(
               (person) => person.account !== of,
             );
-            roster = role === null ? others : [...others, withList(of, role, change.now)];
+            const before = chat.binding.roster;
+            roster = role === null ? others : [...others, withList(of, role, change.now, before)];
           }
-          const added = readPackages(change.add, change.now);
-          return prepare(
-            change.chat,
-            chat,
-            added,
-            plain(change.remove) as DeviceRef[],
-            refreshed(chat, change.now, roster),
+          const { good: added, unusable } = readPackages(change.add, change.now);
+          // Somebody who was to be taken in again by a bad package stays.
+          const bad = new Set(unusable.map(keyOf));
+          const remove = (plain(change.remove) as DeviceRef[]).filter(
+            (one) => !bad.has(keyOf(one)),
           );
+          const [first] = unusable;
+          if (first !== undefined && added.length + remove.length + change.roster.length === 0) {
+            return refuse(first.error);
+          }
+          // What does not fit stays out, but for a device that only comes back.
+          const isBack = (one: DeviceRef) => remove.some((gone) => keyOf(gone) === keyOf(one));
+          const stay = chat.members.filter(
+            (one) => !isBack(one) || added.some((back) => keyOf(back) === keyOf(one)),
+          );
+          const named = added.filter((one) => !isBack(one));
+          const fitting =
+            chat.binding.kind === 'group' ? fittingDevices(named, stay, ...GROUP_ROOM) : named;
+          const fit = new Set(fitting.map(keyOf));
+          const come = added.filter((one) => isBack(one) || fit.has(keyOf(one)));
+          if (change.add.length > 0 && come.length + remove.length + change.roster.length === 0) {
+            return refuse('too_many_devices');
+          }
+          const people = refreshed(chat, change.now, roster);
+          return prepare(change.chat, chat, come, remove, people, unusable, change);
         }),
       absent: (of, devices, now, stopped) =>
         call(() => {
@@ -1893,9 +2160,18 @@ function fakeCore(
           if (stopped !== undefined) chatOf(of).stopped = [...stopped];
           return { writes: [chatRecord(of)], status: briefOf(of, now) };
         }),
-      dropped: (chat) =>
+      dropped: (chat, attempt) =>
         call(() => {
-          chatOf(chat).pending = null;
+          const found = chatOf(chat);
+          if (!isLast(found, attempt)) return { writes: [] };
+          if (found.state !== 'starting') {
+            found.pending = null;
+          } else if (found.before === null) {
+            chats.delete(chat);
+            return { writes: [{ key: `chat/${chat}/group`, value: null }] };
+          } else {
+            chats.set(chat, settledOf(found) ?? found.before);
+          }
           return { writes: [chatRecord(chat)] };
         }),
       unsent: (id, message) =>
@@ -1917,14 +2193,30 @@ function fakeCore(
           }
           const chat = chatOf(seal.chat);
           const status = briefOf(seal.chat, seal.time);
+          if (isBeyond(chat)) return refuse('list_older');
           const canSend = chat.state === 'active' || chat.state === 'starting';
           const isHeld = status.waitsFor.some(({ reason }) => reason !== 'device_waiting');
-          if (!canSend || chat.waitsForYes || isHeld || status.isChangeNeeded) {
+          const isBlocked = goesFirst(chat, needed(chat, seal.time), seal.time);
+          // After the own `leave` nobody would be shown it. The word itself may be said again.
+          const wantsToLeave = chat.leaving.includes(account) && seal.content.t !== 'leave';
+          if (!canSend || chat.waitsForYes || isHeld || isBlocked || wantsToLeave) {
             return refuse('held');
           }
           if (chat.pending !== null) {
             return refuse('change_pending');
           }
+          const { replyTo, replyMark = null, content } = seal;
+          // In a group an id is no name: somebody else can write other words under it.
+          const isUnmarked =
+            (replyTo !== null && replyMark === null) ||
+            (content.t === 'remove' && (content.mark ?? null) === null);
+          const isOfNothing = replyTo === null && replyMark !== null;
+          if (isOfNothing || (chat.binding.kind === 'group' && isUnmarked)) {
+            return refuse('malformed');
+          }
+          const stored = 'stored' in content ? content.stored.length : 0;
+          if (stored !== seal.files.length) return refuse('malformed');
+          const markKey = (chat.markKeys[seal.message] ??= id());
           chat.running += 1;
           chat.onTheirWay.push({ message: seal.message, running: chat.running });
           chat.sent += 1;
@@ -1939,13 +2231,17 @@ function fakeCore(
             from: me(),
             message: seal.message,
             time: seal.time,
-            replyTo: seal.replyTo,
+            replyTo,
+            replyMark,
+            markKey,
             running: chat.running,
             void: chat.void,
             content: plain(seal.content),
             files: seal.files.map((handle) => JSON.stringify(fromBytes<Handle>(handle, 'handle'))),
             ownList: own.entries.length,
             read: chat.lastText,
+            readOfOther: chat.readOfOther,
+            missedOfOther: chat.missedOfOther,
             logState: own.log.at(-1) ?? null,
           };
           return {
@@ -1954,87 +2250,78 @@ function fakeCore(
             period: chat.binding.period,
             epoch: chat.epoch,
             envelope: toBytes(text),
+            mark: markOf(text),
             sendNumber: chat.sent,
             removeToken,
             removeHash: fakeHash(removeToken.join()),
             status: briefOf(seal.chat, seal.time),
           };
         }),
-      open: (envelope, now) =>
-        call((): Opened => {
-          const chat = chatOf(envelope.chat);
-          if (envelope.place !== chat.place + 1) {
-            return refuse(envelope.place <= chat.place ? 'repeated' : 'text_mismatch');
-          }
-          const from = envelope.kind === 'text' ? senderOf(envelope.bytes) : null;
-          if (from !== null && unlisted(chat, now).includes(from)) {
-            return refuse('list_older');
-          }
-          let item: Opened['item'];
-          try {
-            item =
-              envelope.kind === 'text'
-                ? openText(envelope.chat, chat, envelope, now)
-                : openChange(envelope.chat, chat, envelope, now);
-          } catch (error) {
-            // Nothing has moved. In a group a state of another log is passed, and says why.
-            const isAgain = (code: ProtectedErrorCode): boolean =>
-              code === 'list_older' || (code === 'log_split' && chat.binding.kind !== 'group');
-            if (!(error instanceof ProtectedError) || isAgain(error.code)) {
-              throw error;
-            }
-            item = {
-              type: 'unreadable',
-              place: envelope.place,
-              kind: envelope.kind,
-              error: error.code,
-              from:
-                error.code === 'log_split' || error.code === 'repeated'
-                  ? fromBytes<Text>(envelope.bytes, 'text').from
-                  : null,
-            };
-            if (envelope.kind === 'change') {
-              chat.state = 'broken';
+      open: (envelope, now) => call(() => openNext(envelope, now)),
+      openPage: (envelopes, now) =>
+        call((): OpenedPage => {
+          const chat = envelopes[0]?.chat ?? refuse('malformed');
+          if (envelopes.some((one) => one.chat !== chat)) return refuse('malformed');
+          const items: Opened['item'][] = [];
+          const writes = new Map<string, StateWrite>();
+          let stopped: ProtectedErrorCode | null = null;
+          for (const envelope of envelopes) {
+            try {
+              const read = openNext(envelope, now);
+              items.push(read.item);
+              for (const write of read.writes) writes.set(write.key, write);
+            } catch (error) {
+              if (!(error instanceof ProtectedError)) throw error;
+              stopped = error.code;
+              break;
             }
           }
-          const read = chatOf(envelope.chat);
-          read.place = envelope.place;
-          if (item.type === 'text') read.lastText = { place: item.place, message: item.message };
-          if (item.type === 'text' && item.content.t === 'own_summary' && own.state === 'waiting') {
-            own.state = 'active';
-          }
-          const heard: StateWrite[] = [];
-          if (item.type === 'text' && item.content.t === 'own_archive' && !isMine(item.from)) {
-            const { device, key: said } = item.content;
-            const { key } = fromBytes<{ is: 'key'; key: string }>(
-              fromBase64Url(said) ?? refuse('malformed'),
-              'key',
-            );
-            own.archive = { device, key, time: item.time };
-            if (hearArchive()) heard.push(keptRecovery());
-          }
-          return {
-            writes: [...heard, ownRecord(), chatRecord(envelope.chat)],
-            item: plainItem(item),
-            status: briefOf(envelope.chat, now),
-          };
+          return { writes: [...writes.values()], items, stopped, status: briefOf(chat, now) };
         }),
       skip: (chat, toPlace, lostChange, now) =>
         call(() => {
           const found = chatOf(chat);
+          readsOn(found);
           found.place = Math.max(found.place, toPlace);
           // One that was taken out has no group that could break.
           if (lostChange && found.state !== 'out') {
             found.state = 'broken';
+            found.isBehind = true;
           }
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
         }),
-      askAgain: (chat, now) =>
+      follows: (chat, previous, now) =>
+        call(() => {
+          const before = chatOf(previous);
+          const found = chatOf(chat);
+          const people = ({ binding: { kind, roster } }: StoredChat): string =>
+            kind === 'dm' ? JSON.stringify(roster.map((one) => one.account).sort()) : '';
+          if (chat === previous || people(found) === '' || people(found) !== people(before)) {
+            return refuse('binding_mismatch');
+          }
+          if (found.lastText === null) {
+            found.lastText = before.lastText && { ...before.lastText, place: 0 };
+            found.readOfOther = before.readOfOther;
+            found.missedOfOther = Math.max(found.missedOfOther, before.missedOfOther);
+          }
+          return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
+        }),
+      askAgain: (chat, now, asItIs = null) =>
         call(() => {
           mustBeActive();
-          chatOf(chat);
+          const found = chatOf(chat);
+          if (asItIs !== null) {
+            const isShown = offered.get(chat)?.hash === asItIs;
+            // While an own start waits, what comes is held against the chat as it counts until then.
+            const counts = found.before ?? found;
+            if (!isShown && !isLost(counts)) return refuse('held');
+            counts.takes = asItIs;
+          }
           const [one] = newPackages(1, false, now);
-          return { writes: [ownRecord()], package: one?.package ?? refuse('internal') };
+          return {
+            writes: [ownRecord(), chatRecord(chat)],
+            package: one?.package ?? refuse('internal'),
+          };
         }),
       forget: (chat) =>
         call(() => {
@@ -2094,108 +2381,10 @@ function fakeCore(
             cancel: () => undefined,
           };
         }),
+      onDisk: null,
     },
 
-    recovery: {
-      state: (now) => call(() => recoveryState(now)),
-      create: (secret, now) =>
-        call(() => {
-          mustBeActive();
-          mustBeOneList();
-          const listed = devicesOf(own.entries);
-          if (listed.some((one) => one.deviceClass === 'recovery')) refuse('list_invalid');
-          recovery = {
-            device: recoveryId(secretOf(secret)),
-            key: secretOf(secret),
-            isHeard: false,
-            read: 0,
-            time: now,
-          };
-          const next = signed(sign('recovery_add', recovery.device, 'recovery', now));
-          return {
-            writes: [...next.writes, keep('recovery', recovery)],
-            entry: next.entry,
-            device: recovery.device,
-            key: toBytes({ is: 'key', key: recovery.key }),
-            sealed: sealedKey(recovery.device, recovery.key),
-            credential: secret.type === 'prf' ? secret.credential : 'ZmFrZQ',
-          };
-        }),
-      check: (secret, sealed) =>
-        call(() => {
-          const { key, device } = fromBytes<{ is: 'recovery'; device: Uuid; key: string }>(
-            sealed,
-            'recovery',
-          );
-          return { writes: [], opens: recovery?.device === device && key === secretOf(secret) };
-        }),
-      add: (lines, number, now) =>
-        call(() => {
-          const listed = own.entries.length === 0 ? [] : devicesOf(own.entries);
-          const kept = recovery ?? refuse('archive_damaged');
-          if (!listed.some(({ device }) => device === kept.device)) refuse('archive_damaged');
-          const newest = own.entries.at(-1) ?? refuse('archive_damaged');
-          const piece: Piece = {
-            is: 'piece',
-            key: kept.key,
-            account,
-            list: { number: newest.number, hash: entryHash(newest) },
-            number,
-            lines: plain(lines) as ArchiveLine[],
-          };
-          const bytes = toBytes(piece);
-          recovery = { ...kept, time: now };
-          return { writes: [keep('recovery', recovery)], number, bytes };
-        }),
-      restore: (secret, given, now) =>
-        call(() => {
-          const entries = given.entries.map((bytes) => fromBytes<Entry>(bytes, 'entry'));
-          const key = secretOf(secret);
-          const sealed = fromBytes<{ is: 'recovery'; key: string }>(given.sealed, 'recovery');
-          const last = devicesOf(entries).find((one) => one.deviceClass === 'recovery');
-          if (sealed.key !== key || last?.device !== recoveryId(key)) {
-            return refuse('archive_damaged');
-          }
-          if (given.newest !== null) pieceOf(given.newest, key, entries);
-          const isTaken = given.gone !== undefined;
-          if (isFull(devicesOf(entries)) !== isTaken) {
-            return refuse(isTaken ? 'list_invalid' : 'too_many_devices');
-          }
-          own.entries = entries;
-          own.state = 'waiting';
-          own.identity = identityOf(own);
-          recovery = { device: last.device, key, isHeard: false, read: 0, time: now };
-          const next = signed({
-            ...sign(isTaken ? 'recovery_replace' : 'add', own.device, deviceClass, now),
-            by: last.device,
-            gone: given.gone ?? null,
-          });
-          return { writes: [...next.writes, keep('recovery', recovery)], entry: next.entry };
-        }),
-      read: (bytes) =>
-        call(() => {
-          const kept = recovery ?? refuse('archive_damaged');
-          const piece = pieceOf(bytes, kept.key, own.entries);
-          if (piece.number <= kept.read) return refuse('archive_damaged');
-          recovery = { ...kept, read: piece.number };
-          return { writes: [keep('recovery', recovery)], lines: piece.lines };
-        }),
-      done: () =>
-        call(() => {
-          if (recovery === null || own.state !== 'waiting') {
-            return refuse('device_not_active');
-          }
-          own.state = 'active';
-          return { writes: [ownRecord()] };
-        }),
-      remove: (now) =>
-        call(() => {
-          mustBeActive();
-          const listed = devicesOf(own.entries).find((one) => one.deviceClass === 'recovery');
-          const { device } = listed ?? refuse('list_invalid');
-          return signed(sign('recovery_remove', device, 'recovery', now));
-        }),
-    },
+    recovery: recovery.calls,
 
     log: {
       lookup: (name, proof, now) =>
@@ -2265,8 +2454,25 @@ function fakeCore(
     return key.startsWith('app/') ? key : refuse('malformed');
   }
 
-  function isLost({ state }: StoredChat): boolean {
-    return state === 'broken' || state === 'out';
+  /** A chat as it counts: an own start changes nothing in it before the server has taken that. */
+  function settledOf(chat: StoredChat | undefined): StoredChat | undefined {
+    if (chat === undefined || chat.before === null) return chat;
+    // The others may have read its texts after all: no number comes again. Here they are refused.
+    const { sent, running, absent, stopped, markKeys, onTheirWay } = chat;
+    const refused = [...chat.void, ...onTheirWay.map((sealed) => sealed.running)];
+    return { ...chat.before, sent, running, absent, stopped, markKeys, void: refused };
+  }
+  /** What is behind an own start belongs to the new period, and a refusal would bring back what stood before. */
+  function readsOn({ state }: StoredChat): void {
+    if (state === 'starting') refuse('change_pending');
+  }
+  /** Each step up takes a place, so no number is higher than the place at which somebody comes in. */
+  function checkNumbers({ kind, roster }: ChatBinding, place: number): void {
+    const isMadeUp = ({ since }: RosterMember): boolean => since < 1 || since > place;
+    if (kind === 'group' && roster.some(isMadeUp)) refuse('change_refused');
+  }
+  function isLost(chat: StoredChat): boolean {
+    return chat.state === 'broken' || chat.state === 'out' || isBeyond(chat);
   }
   /** A period follows the one before. Only a device that lost its place may have missed some. */
   function mustFollow(old: StoredChat, period: number): void {
@@ -2277,10 +2483,68 @@ function fakeCore(
   function goesBack(old: StoredChat, { account: of, identity, listNumber }: RosterMember): boolean {
     const before = old.binding.roster.find((person) => person.account === of);
     if (before?.identity == null || identity === null) return false;
-    if (before.identity === identity) return (listNumber ?? 0) < (before.listNumber ?? 0);
+    // Behind a number that nobody can show it goes back only as far as the list that is known here.
+    const measure = endOf(before) ?? before.listNumber ?? 0;
+    if (before.identity === identity) return (listNumber ?? 0) < measure;
     const contact = contacts.get(of);
     const all = [...(contact?.former ?? []), contact].map(identityOf);
     return all.includes(identity) && all.indexOf(identity) < all.indexOf(before.identity);
+  }
+
+  /** Opens the next place of a chat. */
+  function openNext(envelope: Envelope, now: UnixSeconds): Opened {
+    const chat = chatOf(envelope.chat);
+    readsOn(chat);
+    if (envelope.place !== chat.place + 1) {
+      return refuse(envelope.place <= chat.place ? 'repeated' : 'text_mismatch');
+    }
+    const from = envelope.kind === 'text' ? senderOf(envelope.bytes) : null;
+    if (from !== null && unlisted(chat, now).includes(from)) {
+      return refuse('list_older');
+    }
+    let item: Opened['item'];
+    try {
+      item =
+        envelope.kind === 'text'
+          ? openText(envelope.chat, chat, envelope, now)
+          : openChange(envelope.chat, chat, envelope, now);
+    } catch (error) {
+      // Nothing has moved. In a group a state of another log is passed, and says why.
+      const isAgain = (code: ProtectedErrorCode): boolean =>
+        code === 'list_older' || (code === 'log_split' && chat.binding.kind !== 'group');
+      if (!(error instanceof ProtectedError) || isAgain(error.code)) {
+        throw error;
+      }
+      item = {
+        type: 'unreadable',
+        place: envelope.place,
+        kind: envelope.kind,
+        error: error.code,
+        from: ['log_split', 'repeated', 'too_new', 'wants_to_leave'].includes(error.code)
+          ? fromBytes<Text>(envelope.bytes, 'text').from
+          : null,
+      };
+      if (envelope.kind === 'change') {
+        chat.state = 'broken';
+      }
+    }
+    const read = chatOf(envelope.chat);
+    read.place = envelope.place;
+    if (item.type === 'text') {
+      const { place, message, mark, from } = item;
+      read.lastText = { place, message, mark };
+      if (read.binding.kind === 'dm' && from.account !== account) {
+        read.readOfOther = { message, mark };
+      }
+    }
+    if (item.type === 'text' && item.content.t === 'own_summary' && own.state === 'waiting') {
+      own.state = 'active';
+    }
+    return {
+      writes: [ownRecord(), chatRecord(envelope.chat)],
+      item: plainItem(item),
+      status: briefOf(envelope.chat, now),
+    };
   }
 
   function joinChat(join: JoinInput): void {
@@ -2320,17 +2584,30 @@ function fakeCore(
       roster.some((person) => person.account !== account && isUnlearned(person));
     if (isUnknown) refuse('list_older');
     // What this device sent and heard in the chat goes on, also when it is taken in again.
-    const old = chats.get(binding.chat);
+    const old = settledOf(chats.get(binding.chat));
+    // Of whom a list is known here, it has to be the one the roster names.
+    const isOther = ({ account: of, identity, listNumber }: RosterMember): boolean => {
+      const contact = of === account ? own : contacts.get(of);
+      if (contact === undefined || identity === null) return false;
+      if (identityOf(contact) === identity) return contact.entries.length < (listNumber ?? 0);
+      return !contact.former.some((one) => identityOf(one) === identity);
+    };
+    forgetShown(binding.chat);
+    if (roster.some(isOther)) refuse('list_older');
     if (old !== undefined && roster.some((person) => goesBack(old, person))) {
       refuse('change_refused');
     }
+    checkNumbers(binding, join.place);
+    const hasSaidSo =
+      old !== undefined && mustFollowInPeople(old, binding, tree.by.account, tree.members);
     if (old !== undefined && expected.period !== old.binding.period) {
       mustFollow(old, expected.period);
     } else if (old !== undefined && !isLost(old)) {
       refuse('wrong_period');
     }
     if (used !== undefined) own.usedPackages.push(used);
-    const isOfSomebodyNew = binding.kind === 'dm' && tree.by.account !== account;
+    const isByOthers = binding.kind !== 'own' && tree.by.account !== account;
+    const isPutIn = isByOthers && old !== undefined && !hasSaidSo && wasOut(old, binding);
     const at = tree.members.findIndex(isMine);
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
     chats.set(binding.chat, {
@@ -2341,17 +2618,106 @@ function fakeCore(
       place: join.place,
       members: tree.members,
       state: 'active',
-      waitsForYes: old?.waitsForYes ?? isOfSomebodyNew,
+      waitsForYes: old === undefined ? isByOthers : old.waitsForYes || isPutIn,
       running: old?.running ?? 0,
       onTheirWay: [],
+      markKeys: old?.markKeys ?? {},
       void: old?.void ?? [],
       heard: old?.heard ?? {},
+      anew: Object.keys(old?.heard ?? {}),
       lastText: old?.lastText ?? null,
+      readOfOther: old?.readOfOther ?? null,
+      missedOfOther: old?.missedOfOther ?? 0,
       pending: null,
-      leaving: [],
+      attempt: null,
+      // Who said that they leave still does, unless they have gone and come again since.
+      leaving: (old?.leaving ?? []).filter((of) => {
+        const [was, is] = [old?.binding.roster ?? [], roster].map((all) =>
+          all.find((person) => person.account === of),
+        );
+        return is !== undefined && is.since === was?.since && is.identity === was.identity;
+      }),
       absent: [],
       stopped: [],
       renewAt: join.now + (isFirst ? 0 : Math.floor(random() * renewEvery(tree.members.length))),
+      isBehind: false,
+      takes: null,
+      before: null,
+    });
+    forgetShown(binding.chat);
+  }
+  /** Whether the person was out of a group since. */
+  function wasOut(old: StoredChat, { kind, roster }: ChatBinding): boolean {
+    const own = (people: People) => people.find((person) => person.account === account);
+    const [before, now] = [own(old.binding.roster), own(roster)];
+    if (kind !== 'group') return false;
+    if (before === undefined || now === undefined) return true;
+    const isSame = before.role === now.role || old.leaving.includes(account);
+    return before.since !== now.since && isSame;
+  }
+  /**
+   * A period gives nobody a role: its people follow from those known here, or the person says yes. In an own
+   * start nobody comes or gets another role at all, but for what is due: they are the server's word.
+   * `coming`: the devices of the period, or null for an own start. True when it passes by the person's yes.
+   */
+  function mustFollowInPeople(
+    old: StoredChat,
+    next: ChatBinding,
+    by: Uuid,
+    coming: readonly DeviceRef[] | null,
+  ): boolean {
+    if (next.kind === 'own') return false;
+    const changes = changesOf(old.binding.roster, next.roster);
+    if (next.kind === 'dm') {
+      if (changes.length > 0) refuse('binding_mismatch');
+      return false;
+    }
+    const roster = shownOf(next.roster);
+    const fallsBack = fallsBackIn(old, next.roster, coming);
+    const hash = fakeHash(JSON.stringify([roster, fallsBack]));
+    if (old.takes === hash) return true;
+    const stopped = old.stopped.map((one) => one.account);
+    const why = whyNotPeople(old, next.roster, by, stopped);
+    const gone = [...old.leaving, ...closedIn(old)];
+    const isQuiet = changes.every(({ account: of, role }) => role === null || isDue(old, of, role));
+    if (why === null && (coming !== null || isQuiet) && !isBeyond(old)) return false;
+    const { period } = next;
+    const { isBehind } = old;
+    const leadsAsOffered = leaderIn(next.roster, []);
+    const leadsByKeys = leaderIn(old.binding.roster, gone);
+    offered.set(next.chat, {
+      period,
+      by,
+      hash,
+      roster,
+      leadsAsOffered,
+      leadsByKeys,
+      changes,
+      isBehind,
+      fallsBack,
+    });
+    return refuse(why === 'list_older' ? why : 'roster_differs');
+  }
+  /** Of whom the period goes by a shorter list than the group did, and which of their devices come with it. */
+  function fallsBackIn(
+    old: StoredChat,
+    roster: People,
+    coming: readonly DeviceRef[] | null,
+  ): OfferedPeriod['fallsBack'] {
+    const wereIn = new Set(old.state === 'out' ? [] : old.members.map(keyOf));
+    const listed = (of: Uuid): DeviceRef[] =>
+      devicesOf(contacts.get(of)?.entries ?? [])
+        .filter(({ deviceClass: is }) => is !== 'recovery')
+        .map(({ device }) => ({ account: of, device }));
+    return roster.flatMap(({ account: of, identity, listNumber }) => {
+      const before = old.binding.roster.find((person) => person.account === of);
+      const [from, to] = [before?.listNumber ?? 0, listNumber ?? 0];
+      if (before === undefined || before.identity !== identity || to >= from) return [];
+      const devices = (coming ?? listed(of))
+        .filter((one) => one.account === of && !wereIn.has(keyOf(one)))
+        .map(({ device }) => ({ account: of, device }))
+        .toSorted((a, b) => (a.device < b.device ? -1 : 1));
+      return [{ account: of, from, to, devices }];
     });
   }
 

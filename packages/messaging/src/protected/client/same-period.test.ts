@@ -88,8 +88,8 @@ async function falseStart(by: Device, to: Device, chat: Uuid, period: number): P
   ];
   const roster = [to, by].map(({ account }) => ({ account, role: 'member' as const }));
   const input = { chat, kind: 'dm' as const, period, roster, packages, previousPlace: 9, now };
-  const { invitation, epoch } = (await chats.start(input)).prepared;
-  await chats.started(chat, now);
+  const { invitation, epoch, attempt } = (await chats.start(input)).prepared;
+  await chats.started(chat, attempt, now);
   if (invitation === null) throw new Error('no invitation');
   const place = put(chat, { kind: 'start', period, epoch });
   const tree = invitation.tree.map(({ hash, bytes }) => {

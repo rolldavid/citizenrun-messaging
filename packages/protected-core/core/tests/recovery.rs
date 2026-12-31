@@ -1,12 +1,18 @@
-//! Coming back with a passkey: the server keeps a sealed key and sealed pieces, and may change them.
+//! Coming back with a passkey, and the sealed copy of the chats. The server keeps sealed keys and pieces, and
+//! may change them, keep them back and give old ones.
 
+use std::collections::BTreeMap;
+
+use protected_core::copy::CopyKey;
 use protected_core::core::{Core, LearnInput, Record};
+use protected_core::crypto::Crypto;
 use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
-use protected_core::lists::Class;
-use protected_core::recovery::{PasskeySecret, RecoverySetup, RecoveryState};
+use protected_core::limits::{max, COPY_PUBLIC, PASSKEY_HELD};
+use protected_core::lists::{claims, Action, Class, List};
+use protected_core::recovery::*;
 use protected_core::state::DeviceState;
-use protected_core::wire::id_of;
+use protected_core::wire::{id_of, Id};
 use zeroize::Zeroizing;
 
 const ANN: Uid = Uid(id_of([1; 16]));
@@ -19,7 +25,7 @@ fn key() -> Zeroizing<[u8; 32]> {
 }
 fn passkey(byte: u8) -> PasskeySecret {
     PasskeySecret::Prf {
-        credential: "Y3JlZGVudGlhbA".into(),
+        credential: format!("credential{byte}"),
         output: Raw(vec![byte; 32]),
     }
 }
@@ -28,238 +34,1263 @@ fn device(account: Uid) -> Core {
     core.begin(NOW).unwrap();
     core
 }
-fn first(account: Uid) -> (Core, Vec<Raw>) {
-    let mut core = device(account);
-    let entry = core.list_first(NOW).unwrap().entry;
-    core.list_accepted(&entry, NOW).unwrap();
-    (core, vec![Raw(entry)])
+fn hold(core: &mut Core, byte: u8) -> Id {
+    core.recovery_hold(&passkey(byte), NOW).unwrap().0
 }
-fn with_recovery() -> (Core, Vec<Raw>, RecoverySetup) {
-    let (mut ann, mut entries) = first(ANN);
-    let setup = ann.recovery_create(&passkey(9), NOW).unwrap();
-    ann.list_accepted(&setup.entry, NOW).unwrap();
-    entries.push(Raw(setup.entry.clone()));
-    (ann, entries, setup)
+fn state(core: &Core, now: u64) -> RecoveryState {
+    core.recovery_state(now).unwrap().state
 }
-fn restore(core: &mut Core, entries: &[Raw], sealed: &[u8], secret: u8) -> Result<Vec<u8>, Error> {
-    core.recovery_restore(&passkey(secret), entries.to_vec(), sealed, None, None, NOW)
+fn text(body: &str) -> String {
+    format!(r#"[{{"a":"text","line":"{body}"}}]"#)
+}
+
+/// An honest server with the devices of one person, who hear of every entry at once.
+struct World {
+    devices: Vec<Core>,
+    entries: Vec<Raw>,
+    /// By the id of the recovery key: the sealed signing key.
+    passkeys: BTreeMap<Uid, Vec<u8>>,
+    version: u32,
+    /// By whom it was sealed for.
+    keys: BTreeMap<Uid, Vec<u8>>,
+    pieces: BTreeMap<u32, WrittenPiece>,
+    /// What each device has stored, by its first name.
+    stores: BTreeMap<Uid, BTreeMap<String, Raw>>,
+}
+impl World {
+    fn new() -> Self {
+        let mut core = device(ANN);
+        let entry = core.list_first(NOW).unwrap().entry;
+        core.list_accepted(&entry, NOW).unwrap();
+        Self {
+            devices: vec![core],
+            entries: vec![Raw(entry)],
+            passkeys: BTreeMap::new(),
+            version: 0,
+            keys: BTreeMap::new(),
+            pieces: BTreeMap::new(),
+            stores: BTreeMap::new(),
+        }
+    }
+    /// Every device stops after each step, and goes on from what it stored.
+    fn again(&mut self, at: usize) {
+        let core = &mut self.devices[at];
+        let before = core.recovery_state(NOW).unwrap();
+        let store = self.stores.entry(Uid(core.name().device)).or_default();
+        for write in core.take_writes() {
+            match write.value {
+                Some(value) => store.insert(write.key, value),
+                None => store.remove(&write.key),
+            };
+        }
+        let records = store.iter().map(|(key, value)| Record {
+            key: key.clone(),
+            value: value.clone(),
+        });
+        *core = Core::open(ANN.0, Class::Ios, key(), records.collect(), None).unwrap();
+        core.begin(NOW).unwrap();
+        let after = core.recovery_state(NOW).unwrap();
+        assert_eq!(format!("{before:?}"), format!("{after:?}"));
+    }
+    fn list(&self) -> List {
+        List::read(&Crypto::default(), ANN.0, &self.entries).unwrap()
+    }
+    /// The entry stands, with the keys that came with it.
+    fn take(&mut self, entry: &[u8], copy: Option<CopyKeys>) {
+        self.entries.push(Raw(entry.to_vec()));
+        let on_list = self.list();
+        self.keys.retain(|to, _| on_list.device(&to.0).is_some());
+        self.take_keys(copy);
+        for core in &mut self.devices {
+            if core.state() != DeviceState::Removed {
+                core.list_accepted(entry, NOW).unwrap();
+            }
+        }
+        for at in 0..self.devices.len() {
+            self.again(at);
+        }
+    }
+    fn take_keys(&mut self, copy: Option<CopyKeys>) {
+        let Some(copy) = copy else { return };
+        assert_eq!(copy.from, self.version);
+        let on_list: Vec<Uid> = self.list().devices.iter().map(|d| Uid(d.device)).collect();
+        if copy.version == copy.from {
+            assert_eq!(copy.keys.len(), 1);
+        } else {
+            assert_eq!(copy.version, copy.from + 1);
+            let to: Vec<Uid> = copy.keys.iter().map(|one| one.to).collect();
+            assert_eq!(to, on_list, "a key for everybody who is there");
+            self.keys.clear();
+        }
+        self.version = copy.version;
+        for KeyFor { to, sealed } in copy.keys {
+            assert!(on_list.contains(&to) && sealed.0.len() < max::COPY_KEY);
+            self.keys.insert(to, sealed.0);
+        }
+    }
+    fn add_passkey(&mut self, at: usize, byte: u8) -> Uid {
+        let held = hold(&mut self.devices[at], byte);
+        let setup = self.devices[at].recovery_create(&held, None, NOW).unwrap();
+        let SealedPasskey { device, sealed, .. } = setup.passkey;
+        self.take(&setup.made.signed.entry, setup.made.copy);
+        self.passkeys.insert(device, sealed.0.clone());
+        let copy = self.keys[&device].clone();
+        // It stopped in between, so the passkey is asked once more.
+        let held = hold(&mut self.devices[at], byte);
+        let opens = self.devices[at].recovery_check(&held, &sealed.0, &copy, NOW);
+        assert_eq!(opens, Ok(true));
+        self.devices[at].recovery_let_go(&held);
+        device
+    }
+    fn given(&self, by: Uid) -> Given<'_> {
+        let keys = self.keys.get(&by).into_iter();
+        let front = self.pieces.get(&0).into_iter();
+        Given {
+            entries: self.entries.clone(),
+            passkey: &self.passkeys[&by],
+            copies: keys.map(|key| (self.version, &key[..])).collect(),
+            fronts: front.map(|front| &front.bytes.0[..]).collect(),
+        }
+    }
+    /// Another device, by a passkey.
+    fn comes(&mut self, by: Uid, byte: u8) -> (usize, Option<FrontView>) {
+        self.comes_for(by, byte, None)
+    }
+    fn comes_for(&mut self, by: Uid, byte: u8, gone: Option<Id>) -> (usize, Option<FrontView>) {
+        let mut core = device(ANN);
+        let held = hold(&mut core, byte);
+        let back = core.recovery_restore(&held, self.given(by), gone, NOW);
+        let Restored { entry, copy, front } = back.unwrap();
+        self.devices.push(core);
+        self.take(&entry, copy);
+        (self.devices.len() - 1, front)
+    }
+    /// The passkey is touched for an entry of a device.
+    fn touch(&mut self, at: usize, by: Uid, byte: u8) -> Touch {
+        Touch {
+            held: Uid(hold(&mut self.devices[at], byte)),
+            passkey: Raw(self.passkeys[&by].clone()),
+        }
+    }
+    /// The next key without an entry, with the newest front the server has.
+    fn turn(&mut self, at: usize) -> Option<FrontView> {
+        let front = self.pieces.get(&0).map(|front| &front.bytes.0[..]);
+        let turned = self.devices[at].recovery_turn(self.version, front);
+        let (keys, front) = turned.unwrap();
+        self.take_keys(Some(keys));
+        self.open(at).unwrap();
+        front
+    }
+    fn id(&self, at: usize) -> Uid {
+        Uid(self.devices[at].name().device)
+    }
+    fn open(&mut self, at: usize) -> Result<(), Error> {
+        let sealed = self.keys[&self.id(at)].clone();
+        let opened = self.devices[at].recovery_open(&sealed, NOW);
+        self.again(at);
+        opened
+    }
+    fn piece(&mut self, at: usize, number: u32, lines: &str) {
+        let revision = self.pieces.get(&number).map_or(0, |p| p.revision) + 1;
+        let core = &mut self.devices[at];
+        let piece = core.recovery_piece(number, revision, lines, NOW).unwrap();
+        self.pieces.insert(number, piece);
+        self.again(at);
+    }
+    fn front(&mut self, at: usize, data: &str) {
+        let front = self.devices[at].recovery_front(data, NOW).unwrap();
+        self.again(at);
+        self.devices[at].recovery_taken(front.revision).unwrap();
+        self.pieces.insert(0, front);
+        self.again(at);
+    }
+    fn seen(&mut self, at: usize) -> Result<Option<FrontView>, Error> {
+        let front = self.pieces.get(&0).map(|front| &front.bytes.0[..]);
+        let seen = self.devices[at].recovery_seen(front);
+        self.again(at);
+        seen
+    }
+    fn read(&mut self, at: usize, number: u32) -> Result<String, Error> {
+        let read = self.devices[at].recovery_read(number, &self.pieces[&number].bytes.0);
+        self.again(at);
+        read.map(|(_, lines)| lines)
+    }
+    fn removes(&mut self, at: usize, gone: usize) {
+        let gone = self.id(gone).0;
+        let made = self.devices[at].list_remove(gone, None, NOW).unwrap();
+        self.take(&made.signed.entry, made.copy);
+    }
 }
 
 #[test]
 fn is_ready_only_after_the_passkey_opened_it() {
-    let (mut ann, _) = first(ANN);
-    let state = |core: &Core, now| core.recovery_state(now).unwrap();
-    assert_eq!(state(&ann, NOW), RecoveryState::OnlyThisDevice);
-    let setup = ann.recovery_create(&passkey(9), NOW).unwrap();
-    println!("a sealed recovery key is {} bytes", setup.sealed.len());
-    ann.list_accepted(&setup.entry, NOW).unwrap();
-    assert_eq!(state(&ann, NOW), RecoveryState::OnlyThisDevice);
+    let mut world = World::new();
+    let ann = &mut world.devices[0];
+    assert_eq!(state(ann, NOW), RecoveryState::OnlyThisDevice);
+    let held = hold(ann, 9);
+    let setup = ann.recovery_create(&held, None, NOW).unwrap();
+    let SealedPasskey { device, sealed, .. } = setup.passkey;
+    let sealed = sealed.0;
+    println!("a sealed recovery key is {} bytes", sealed.len());
+    assert!(sealed.len() < max::RECOVERY_KEY);
+    world.take(&setup.made.signed.entry, setup.made.copy);
+    let copy = world.keys[&device].clone();
+    println!("a sealed key of the copy is {} bytes", copy.len());
+    let entry = &world.entries[1].0;
+    println!("an entry with two keys is {} bytes", entry.len());
+    let ann = &mut world.devices[0];
+    assert_eq!(state(ann, NOW), RecoveryState::Unfinished);
+    let view = ann.recovery_state(NOW).unwrap();
+    assert!(!view.passkeys[0].is_checked && view.passkeys[0].device == device);
 
-    assert_eq!(ann.recovery_check(&passkey(8), &setup.sealed), Ok(false));
-    for byte in [6, 22, 40, 1_200, setup.sealed.len() - 1] {
-        let mut changed = setup.sealed.clone();
+    let other = hold(ann, 8);
+    let wrong = ann.recovery_check(&other, &sealed, &copy, NOW);
+    assert_eq!(wrong, Ok(false));
+    // Two are kept, for one may allow another, and a third ends the oldest.
+    hold(ann, 7);
+    let ended = ann.recovery_check(&held, &sealed, &copy, NOW);
+    assert_eq!(ended, Err(Error::PasskeyCancelled));
+    let held = hold(ann, 9);
+    let changed = |bytes: &[u8], byte: usize| {
+        let mut changed = bytes.to_vec();
         changed[byte] ^= 1;
-        assert_eq!(ann.recovery_check(&passkey(9), &changed), Ok(false));
+        changed
+    };
+    for byte in [6, 22, 40, 1_200, sealed.len() - 1] {
+        let changed = changed(&sealed, byte);
+        assert_eq!(ann.recovery_check(&held, &changed, &copy, NOW), Ok(false));
     }
-    assert_eq!(state(&ann, NOW), RecoveryState::OnlyThisDevice);
-    assert_eq!(ann.recovery_check(&passkey(9), &setup.sealed), Ok(true));
-    assert_eq!(state(&ann, NOW), RecoveryState::Ready);
-    assert_eq!(state(&ann, NOW + 15 * DAY), RecoveryState::Stale);
+    for byte in [6, 22, 40, 90, 110, 160, 180, 200, 1_400, copy.len() - 1] {
+        let changed = changed(&copy, byte);
+        assert_eq!(ann.recovery_check(&held, &sealed, &changed, NOW), Ok(false));
+    }
+    assert_eq!(state(ann, NOW), RecoveryState::Unfinished);
+    assert_eq!(ann.recovery_check(&held, &sealed, &copy, NOW), Ok(true));
+    assert_eq!(state(ann, NOW), RecoveryState::Ready);
+    assert_eq!(state(ann, NOW + 15 * DAY), RecoveryState::Stale);
 
-    let gone = ann.recovery_remove(NOW).unwrap().entry;
-    assert_eq!(state(&ann, NOW), RecoveryState::Ready);
-    ann.list_accepted(&gone, NOW).unwrap();
-    assert_eq!(state(&ann, NOW), RecoveryState::OnlyThisDevice);
-    assert_eq!(
-        ann.recovery_add("[]", 1, NOW).err(),
-        Some(Error::ArchiveDamaged)
-    );
+    // With the last passkey the copy ends.
+    let needed = ann.recovery_remove(&device.0, None, NOW).err();
+    assert_eq!(needed, Some(Error::PasskeyNeeded));
+    let touch = Touch {
+        held: Uid(held),
+        passkey: Raw(sealed.clone()),
+    };
+    let gone = ann.recovery_remove(&device.0, Some(&touch), NOW).unwrap();
+    assert!(gone.copy.is_none());
+    assert_eq!(state(ann, NOW), RecoveryState::Ready);
+    ann.list_accepted(&gone.signed.entry, NOW).unwrap();
+    assert_eq!(state(ann, NOW), RecoveryState::OnlyThisDevice);
+    assert!(ann.recovery_state(NOW).unwrap().copy.is_none());
+    let late = ann.recovery_piece(1, 1, "[]", NOW).err();
+    assert_eq!(late, Some(Error::CopyKeyUnavailable));
+}
+
+#[test]
+fn what_a_passkey_gave_is_kept_for_a_short_time_alone() {
+    let mut world = World::new();
+    let ann = &mut world.devices[0];
+    let (held, credential) = ann.recovery_hold(&passkey(9), NOW).unwrap();
+    assert_eq!(credential, "credential9");
+    let late = NOW + PASSKEY_HELD + 1;
+    let cancelled = Some(Error::PasskeyCancelled);
+    assert_eq!(ann.recovery_create(&held, None, late).err(), cancelled);
+    // It is gone, and not only refused.
+    assert_eq!(ann.recovery_create(&held, None, NOW).err(), cancelled);
+    let held = hold(ann, 9);
+    assert_eq!(ann.recovery_create(&held, None, NOW - 1).err(), cancelled);
+    let held = hold(ann, 9);
+    ann.recovery_let_go(&held);
+    assert_eq!(ann.recovery_create(&held, None, NOW).err(), cancelled);
+    let held = hold(ann, 9);
+    ann.recovery_let_go(&id_of([7; 16]));
+    ann.recovery_create(&held, None, NOW + PASSKEY_HELD)
+        .unwrap();
+    // Nothing of it is in what is stored: opened again, the device does not have it.
+    let records = kept(ann);
+    let mut ann = Core::open(ANN.0, Class::Ios, key(), records, None).unwrap();
+    assert_eq!(ann.recovery_create(&held, None, NOW).err(), cancelled);
+}
+fn kept(core: &mut Core) -> Vec<Record> {
+    let writes = core.take_writes().into_iter();
+    writes
+        .filter_map(|w| w.value.map(|value| Record { key: w.key, value }))
+        .collect()
 }
 
 #[test]
 fn a_passkey_that_gives_no_secret_is_refused() {
-    let (mut ann, _) = first(ANN);
-    let ask = PasskeySecret::Ask {};
-    assert_eq!(
-        ann.recovery_create(&ask, NOW).err(),
-        Some(Error::PasskeyUnsupported)
-    );
+    let mut ann = device(ANN);
+    let ask = ann.recovery_hold(&PasskeySecret::Asked {}, NOW).err();
+    assert_eq!(ask, Some(Error::PasskeyUnsupported));
     let short = PasskeySecret::Prf {
         credential: String::new(),
         output: Raw(vec![1; 31]),
     };
+    let short = ann.recovery_hold(&short, NOW).err();
+    assert_eq!(short, Some(Error::PasskeyUnsupported));
+}
+
+/// The application stopped, or its screen went, between the answer of the passkey and that of the server.
+#[test]
+fn a_passkey_that_was_asked_before_makes_a_recovery_key_all_the_same() {
+    let mut world = World::new();
+    let ann = &mut world.devices[0];
+    let held = hold(ann, 9);
+    let lost = ann.recovery_create(&held, None, NOW).unwrap();
+    // It never left the device. Without that word no other one is signed.
+    let again = ann.recovery_create(&held, None, NOW + 1);
+    assert_eq!(again.err(), Some(Error::EntryPending));
+    ann.list_release(&lost.made.signed.entry).unwrap();
+    let setup = ann.recovery_create(&held, None, NOW + 1).unwrap();
+    assert_ne!(lost.passkey.device, setup.passkey.device);
+    let device = setup.passkey.device;
+    world.take(&setup.made.signed.entry, setup.made.copy);
+    let copy = &world.keys[&device];
+    let ann = &mut world.devices[0];
+    let held = hold(ann, 9);
+    let mut check = |sealed: &Raw| ann.recovery_check(&held, &sealed.0, copy, NOW + 1);
+    assert_eq!(check(&lost.passkey.sealed), Ok(false));
+    assert_eq!(check(&setup.passkey.sealed), Ok(true));
+    assert_eq!(state(ann, NOW + 1), RecoveryState::Ready);
+}
+
+#[test]
+fn a_new_device_comes_back_and_reads_the_newest_first() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    let lines = [
+        r#"[{"a":"text","line":{"b":"{\"$b\":\"AA\"} 🌍"}}]"#,
+        "[]",
+        r#"[{"a":"text"}]"#,
+    ];
+    for (number, lines) in (1..).zip(lines) {
+        world.piece(0, number, lines);
+    }
+    world.front(0, "the chats \u{1f30d}");
+    let sealed = &world.pieces[&3].bytes.0;
+    assert!(!sealed.windows(6).any(|w| w == b"\"text\""));
+    println!(
+        "a piece is {} bytes more than its lines",
+        sealed.len() - lines[2].len()
+    );
+    println!(
+        "a front of 3 pieces is {} bytes",
+        world.pieces[&0].bytes.0.len()
+    );
+
+    let mut new = device(ANN);
+    let wrong = hold(&mut new, 8);
+    let wrong = new.recovery_restore(&wrong, world.given(by), None, NOW);
+    assert_eq!(wrong.err(), Some(Error::ArchiveDamaged));
+    assert_eq!(new.state(), DeviceState::New);
+    let held = hold(&mut new, 9);
+    let back = new.recovery_restore(&held, world.given(by), None, NOW);
+    let Restored { entry, front, .. } = back.unwrap();
+    // The first screen needs nothing more.
+    let front = front.unwrap();
     assert_eq!(
-        ann.recovery_create(&short, NOW).err(),
-        Some(Error::PasskeyUnsupported)
+        (&front.data[..], front.revision),
+        ("the chats \u{1f30d}", 1)
+    );
+    let named: Vec<u32> = front.pieces.iter().map(|piece| piece.number).collect();
+    assert_eq!(named, [3, 2, 1]);
+    assert_eq!(new.state(), DeviceState::Waiting);
+
+    // The answer was lost, before the server took the entry: the same entry and the same key once more.
+    let again = new.recovery_restore(&held, world.given(by), None, NOW);
+    let again = again.unwrap();
+    assert!(entry == again.entry);
+    // And after a restart, with the entry that was stored.
+    let records = kept(&mut new);
+    let new = Core::open(ANN.0, Class::Ios, key(), records, None).unwrap();
+    assert_eq!(new.state(), DeviceState::Waiting);
+    world.devices.push(new);
+    world.take(&entry, again.copy);
+    assert_eq!(world.devices[1].state(), DeviceState::Active);
+    assert_eq!(state(&world.devices[1], NOW), RecoveryState::Ready);
+
+    // Active already, and it reads what it wants when it wants, more than once.
+    for number in [3, 1, 2, 3] {
+        assert_eq!(world.read(1, number).unwrap(), lines[number as usize - 1]);
+    }
+    // It writes like the others: it read the front when it came back.
+    world.piece(1, 4, &text("new"));
+    world.front(1, "more");
+    let seen = world.seen(0).unwrap().unwrap();
+    assert_eq!(
+        (&seen.data[..], seen.revision, seen.pieces.len()),
+        ("more", 2, 4)
+    );
+    assert_eq!(world.read(0, 4).unwrap(), text("new"));
+    // Its key came with the entry.
+    world.open(1).unwrap();
+    let twice = world.devices[1].recovery_state(NOW).unwrap().copy.unwrap();
+    assert_eq!(
+        (twice.version, twice.is_key_old, twice.front),
+        (1, false, Some(2))
     );
 }
 
 #[test]
-fn a_new_device_comes_back_and_reads_every_piece() {
-    let (mut ann, mut entries, setup) = with_recovery();
-    let lines = [
-        r#"[{"a":"text","line":{"b":"{\"$b\":\"AA\"} 🌍"}}]"#,
-        "[]",
-        r#"[{"a":"removed"}]"#,
-    ];
-    let pieces: Vec<Vec<u8>> = (1..)
-        .zip(lines)
-        .map(|(number, lines)| ann.recovery_add(lines, number, NOW).unwrap())
-        .collect();
-    assert!(!pieces[0].windows(7).any(|w| w == b"removed"));
-
+fn a_restore_may_be_asked_again_when_its_answer_or_its_place_was_lost() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.front(0, "");
     let mut new = device(ANN);
-    let wrong = restore(&mut new, &entries, &setup.sealed, 8);
-    assert_eq!(wrong.err(), Some(Error::ArchiveDamaged));
-    assert_eq!(new.state(), DeviceState::New);
-    let entry = restore(&mut new, &entries, &setup.sealed, 9).unwrap();
-    assert_eq!(new.state(), DeviceState::Waiting);
-
-    // The answer was lost, once before the server took the entry and once after.
-    let again = restore(&mut new, &entries, &setup.sealed, 9).unwrap();
-    entries.push(Raw(again.clone()));
-    assert_eq!(
-        restore(&mut new, &entries, &setup.sealed, 9).unwrap(),
-        again
-    );
-    assert!(entry == again);
-    new.list_accepted(&again, NOW).unwrap();
-    assert_eq!(new.state(), DeviceState::Waiting);
-    // The old device, if there is one after all, sees the new one on the list.
-    ann.list_accepted(&again, NOW).unwrap();
-
-    // A changed piece is passed, and reading goes on after a restart.
-    let mut changed = pieces[1].clone();
-    let last = changed.len() - 1;
-    changed[last] ^= 1;
-    assert_eq!(new.recovery_read(&pieces[0]).unwrap(), lines[0]);
-    assert_eq!(new.recovery_read(&changed), Err(Error::ArchiveDamaged));
-    assert_eq!(new.recovery_read(&pieces[0]), Err(Error::ArchiveDamaged));
-    let kept: Vec<Record> = {
-        let writes = new.take_writes().into_iter();
-        let kept = writes.filter_map(|w| w.value.map(|value| Record { key: w.key, value }));
-        kept.collect()
+    let held = hold(&mut new, 9);
+    let restore = |world: &World, new: &mut Core| {
+        let back = new.recovery_restore(&held, world.given(by), None, NOW);
+        back.map(|back| (back.entry, back.copy))
     };
-    let mut new = Core::open(ANN.0, Class::Ios, key(), kept, None).unwrap();
-    assert_eq!(new.recovery_read(&pieces[2]).unwrap(), lines[2]);
-    new.recovery_done().unwrap();
+    restore(&world, &mut new).unwrap();
+    // Another entry was faster. Without a new touch the next one follows it.
+    let second = world.add_passkey(0, 3);
+    let (entry, copy) = restore(&world, &mut new).unwrap();
+    assert_eq!(claims(&entry).unwrap().0.number, 4);
+    // The server took it, and its answer was lost.
+    world.take(&entry, copy);
+    let (same, copy) = restore(&world, &mut new).unwrap();
+    assert!(same == entry && copy.is_none());
+    new.list_accepted(&entry, NOW).unwrap();
     assert_eq!(new.state(), DeviceState::Active);
-    assert_eq!(new.recovery_state(NOW).unwrap(), RecoveryState::Ready);
-    // What opens the archive is gone, and the device writes to it like the others.
-    assert_eq!(new.recovery_read(&pieces[2]), Err(Error::ArchiveDamaged));
-    new.recovery_add("[]", 4, NOW).unwrap();
-    assert_eq!(new.recovery_done(), Err(Error::DeviceNotActive));
+    // Now it is over: what the passkey gave is forgotten.
+    let late = new.recovery_create(&held, None, NOW).err();
+    assert_eq!(late, Some(Error::PasskeyCancelled));
+    let touch = Touch {
+        held: Uid(hold(&mut new, 3)),
+        passkey: Raw(world.passkeys[&second].clone()),
+    };
+    assert!(new.recovery_remove(&second.0, Some(&touch), NOW).is_ok());
 }
 
 #[test]
 fn the_server_cannot_put_in_a_list_or_a_key_of_its_own() {
-    let (_, entries, setup) = with_recovery();
-    let (_, others, other) = with_recovery();
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.front(0, "");
+    let mut others = World::new();
+    let other = others.add_passkey(0, 9);
+    others.front(0, "");
     let mut new = device(ANN);
-    // Another list with another recovery key, and each half with the other one.
-    for (entries, sealed) in [(&others, &setup.sealed), (&entries, &other.sealed)] {
-        assert_eq!(
-            restore(&mut new, entries, sealed, 9).err(),
-            Some(Error::ArchiveDamaged)
-        );
+    let held = hold(&mut new, 9);
+    let refused = |new: &mut Core, given: Given<'_>, why: Error| {
+        let back = new.recovery_restore(&held, given, None, NOW);
+        assert_eq!(back.err(), Some(why));
+        assert_eq!(new.state(), DeviceState::New);
+    };
+    let damaged = Error::ArchiveDamaged;
+    // The same passkey on two lists, and each part of one with the rest of the other.
+    let mixed = [
+        Given {
+            entries: others.entries.clone(),
+            ..world.given(by)
+        },
+        Given {
+            passkey: &others.passkeys[&other],
+            ..world.given(by)
+        },
+        Given {
+            copies: vec![(1, &others.keys[&other])],
+            ..world.given(by)
+        },
+        Given {
+            fronts: vec![&others.pieces[&0].bytes.0],
+            ..world.given(by)
+        },
+        // The key of another own device.
+        Given {
+            copies: vec![(1, &world.keys[&world.id(0)])],
+            ..world.given(by)
+        },
+    ];
+    for given in mixed {
+        refused(&mut new, given, damaged);
     }
-    assert!(restore(&mut new, &entries[..1], &setup.sealed, 9).is_err());
+    // Kept back, although the key says that there is more. A front without a key is no question.
+    refused(
+        &mut new,
+        Given {
+            copies: Vec::new(),
+            ..world.given(by)
+        },
+        Error::Malformed,
+    );
+    refused(
+        &mut new,
+        Given {
+            entries: world.entries[..1].to_vec(),
+            ..world.given(by)
+        },
+        damaged,
+    );
     // An entry nobody signed, and one whose signature was changed.
-    let mut forged = entries.clone();
+    let mut forged = world.entries.clone();
     let last = forged[0].0.len() - 40;
     forged[0].0[last] ^= 1;
-    assert!(restore(&mut new, &forged, &setup.sealed, 9).is_err());
-    assert_eq!(new.state(), DeviceState::New);
-    // Somebody else's archive.
+    let given = Given {
+        entries: forged,
+        ..world.given(by)
+    };
+    refused(&mut new, given, Error::SignatureInvalid);
+
+    // Somebody else's.
     let mut ben = device(BEN);
-    assert!(restore(&mut ben, &entries, &setup.sealed, 9).is_err());
+    let bens = hold(&mut ben, 9);
+    assert!(ben
+        .recovery_restore(&bens, world.given(by), None, NOW)
+        .is_err());
     // A device that is in use is never restored over.
-    let (mut busy, _) = first(ANN);
-    assert_eq!(
-        restore(&mut busy, &entries, &setup.sealed, 9).err(),
-        Some(Error::DeviceNotActive)
-    );
-    restore(&mut new, &entries, &setup.sealed, 9).unwrap();
+    let mut busy = World::new().devices.remove(0);
+    let of_busy = hold(&mut busy, 9);
+    let over = busy.recovery_restore(&of_busy, world.given(by), None, NOW);
+    assert_eq!(over.err(), Some(Error::DeviceNotActive));
+    new.recovery_restore(&held, world.given(by), None, NOW)
+        .unwrap();
 }
 
 #[test]
-fn a_piece_counts_only_from_a_device_of_the_list() {
-    let (mut ann, entries, setup) = with_recovery();
-    let piece = ann.recovery_add("[]", 1, NOW).unwrap();
-    let mut new = device(ANN);
-    restore(&mut new, &entries, &setup.sealed, 9).unwrap();
-    // The same words by somebody who is not on it: another account that knows the public key.
-    let (mut other, _, _) = with_recovery();
-    let theirs = other.recovery_add("[]", 1, NOW).unwrap();
-    assert_eq!(new.recovery_read(&theirs), Err(Error::ArchiveDamaged));
-    for byte in 0..100 {
+fn a_piece_counts_only_as_a_device_of_the_list_wrote_it() {
+    let mut world = World::new();
+    world.add_passkey(0, 9);
+    world.piece(0, 1, "[]");
+    world.piece(0, 2, &text("two"));
+    // The same words by somebody who is not on it.
+    let mut other = World::new();
+    other.add_passkey(0, 9);
+    other.piece(0, 1, "[]");
+    let core = &mut world.devices[0];
+    let theirs = core.recovery_read(1, &other.pieces[&1].bytes.0);
+    assert_eq!(theirs, Err(Error::ArchiveDamaged));
+    let piece = &world.pieces[&1].bytes.0;
+    for byte in 0..240 {
         let mut changed = piece.clone();
         changed[byte] ^= 1;
-        assert!(new.recovery_read(&changed).is_err(), "byte {byte}");
+        assert!(core.recovery_read(1, &changed).is_err(), "byte {byte}");
     }
-    assert_eq!(new.recovery_read(&piece).unwrap(), "[]");
-    let malformed = |core: &mut Core, lines: &str| core.recovery_add(lines, 2, NOW).err();
-    assert_eq!(malformed(&mut ann, "{}"), Some(Error::Malformed));
-    assert_eq!(malformed(&mut ann, "[1]"), Some(Error::Malformed));
+    // One in the place of another, and the front in the place of a piece.
+    let two = &world.pieces[&2].bytes.0;
+    assert_eq!(core.recovery_read(1, two), Err(Error::ArchiveDamaged));
+    let front = core.recovery_front("[]", NOW).unwrap();
+    let as_piece = core.recovery_read(1, &front.bytes.0);
+    assert_eq!(as_piece, Err(Error::ArchiveDamaged));
+    let as_front = core.recovery_seen(Some(piece)).err();
+    assert_eq!(as_front, Some(Error::ArchiveDamaged));
+    assert_eq!(core.recovery_read(1, piece).unwrap(), (1, "[]".into()));
+
+    let mut malformed = |number, lines: &str| core.recovery_piece(number, 9, lines, NOW).err();
+    assert_eq!(malformed(1, "{}"), Some(Error::Malformed));
+    assert_eq!(malformed(1, "[1]"), Some(Error::Malformed));
+    assert_eq!(malformed(0, "[]"), Some(Error::Malformed));
+    let long = text(&"a".repeat(max::ARCHIVE_LINES));
+    assert_eq!(malformed(1, &long), Some(Error::Malformed));
+    let fits = text(&"a".repeat(max::ARCHIVE_LINES - 40));
+    core.recovery_piece(1, 9, &fits, NOW).unwrap();
+}
+
+/// A text that was deleted is not in the copy any more, and the piece it was in does not come back.
+#[test]
+fn an_older_state_of_a_piece_or_of_the_front_is_refused() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.piece(0, 1, &text("deleted later"));
+    world.piece(0, 2, "[]");
+    world.front(0, "with it");
+    let old: BTreeMap<u32, Vec<u8>> = world
+        .pieces
+        .iter()
+        .map(|(number, piece)| (*number, piece.bytes.0.clone()))
+        .collect();
+    let (second, _) = world.comes(by, 9);
+    world.piece(0, 1, "[]");
+    world.front(0, "without it");
+
+    // Whoever comes back is told by the front which state is the newest.
+    let (third, _) = world.comes(by, 9);
+    let older = Err(Error::ArchiveOlder);
+    let core = &mut world.devices[third];
+    assert_eq!(core.recovery_read(1, &old[&1]), older);
+    assert_eq!(core.recovery_seen(Some(&old[&0])).err(), older.err());
+    // And so is a device that was there: only once it has seen the new front.
+    let core = &mut world.devices[second];
+    assert!(core.recovery_read(1, &old[&1]).is_ok());
+    world.seen(second).unwrap();
+    let core = &mut world.devices[second];
+    let older = Err(Error::ArchiveOlder);
+    assert_eq!(core.recovery_read(1, &old[&1]), older);
+    assert_eq!(
+        core.recovery_seen(Some(&old[&0])).err(),
+        older.clone().err()
+    );
+    assert_eq!(core.recovery_seen(None).err(), older.err());
+    assert_eq!(world.read(second, 1).unwrap(), "[]");
+    // The device that wrote it knows it as soon as the server has taken it.
+    let core = &mut world.devices[0];
+    let older = core.recovery_seen(Some(&old[&0])).err();
+    assert_eq!(older, Some(Error::ArchiveOlder));
+    // A lower number is never written.
+    let lower = core.recovery_piece(1, 2, "[]", NOW).err();
+    assert_eq!(lower, Some(Error::ArchiveOlder));
+}
+
+/// The limit there is: somebody without any device cannot know that the server gives back an old state as a
+/// whole. Nothing in it is false, and it is as old as all of it.
+#[test]
+fn an_old_state_as_a_whole_is_not_seen_by_somebody_without_a_device() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.front(0, "old");
+    let front = world.pieces[&0].bytes.0.clone();
+    world.front(0, "new");
+    let mut new = device(ANN);
+    let held = hold(&mut new, 9);
+    let given = Given {
+        fronts: vec![&front],
+        ..world.given(by)
+    };
+    let back = new.recovery_restore(&held, given, None, NOW).unwrap();
+    assert_eq!(back.front.unwrap().data, "old");
+}
+
+#[test]
+fn two_devices_that_write_at_once_lose_nothing() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    let (other, _) = world.comes(by, 9);
+    // Before it has read what is there, no device writes a front.
+    let mut linked = world;
+    world = {
+        linked.front(0, "one");
+        linked
+    };
+    let early = world.devices[other].recovery_front("two", NOW).unwrap();
+    assert_eq!(early.revision, 1);
+    // The server has the first one, and refuses that.
+    let theirs = world.seen(other).unwrap().unwrap();
+    assert_eq!(theirs.data, "one");
+    let lost = world.devices[other].recovery_taken(1);
+    assert_eq!(
+        lost,
+        Ok(()),
+        "the front of that number is known, and it is the other one"
+    );
+    // Both write piece 1. The other's is refused: it reads the one that is there and writes the next.
+    world.piece(0, 1, &text("of the first"));
+    let refused = world.devices[other].recovery_piece(1, 1, &text("of the second"), NOW);
+    assert_eq!(refused.unwrap().revision, 1);
+    assert_eq!(world.read(other, 1).unwrap(), text("of the first"));
+    world.piece(other, 1, &text("of both"));
+    world.front(other, "both");
+    let seen = world.seen(0).unwrap().unwrap();
+    assert_eq!(seen.pieces[0].revision, 2);
+    assert_eq!(world.read(0, 1).unwrap(), text("of both"));
+}
+
+/// The application stopped after a piece and before the front that names it.
+#[test]
+fn a_piece_newer_than_the_front_is_read_while_its_writer_is_on_the_list() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    let (other, _) = world.comes(by, 9);
+    world.seen(other).unwrap();
+    world.piece(0, 1, &text("one"));
+    world.front(0, "names the first");
+    world.piece(other, 1, &text("one and more"));
+    world.piece(other, 2, &text("two"));
+    let (third, front) = world.comes(by, 9);
+    assert_eq!(front.unwrap().pieces.len(), 1);
+    assert_eq!(world.read(third, 1).unwrap(), text("one and more"));
+    assert_eq!(world.read(third, 2).unwrap(), text("two"));
+    // The next front names them, so that nobody has to look for them.
+    world.front(third, "");
+    let seen = world.seen(0).unwrap().unwrap();
+    let named: Vec<_> = seen.pieces.iter().map(|p| (p.number, p.revision)).collect();
+    assert_eq!(named, [(2, 1), (1, 2)]);
+
+    // Of one that has gone they count when a front names them, and else not.
+    world.piece(other, 3, &text("late"));
+    world.piece(other, 2, &text("late"));
+    world.removes(0, other);
+    world.open(third).unwrap();
+    for number in [2, 3] {
+        assert_eq!(world.read(third, number), Err(Error::ArchiveDamaged));
+    }
+    assert_eq!(world.read(third, 1).unwrap(), text("one and more"));
+}
+
+#[test]
+fn each_passkey_opens_all_of_it_and_goes_without_the_others() {
+    let mut world = World::new();
+    let one = world.add_passkey(0, 1);
+    let two = world.add_passkey(0, 2);
+    assert_eq!(world.version, 1);
+    world.piece(0, 1, &text("both"));
+    world.front(0, "both");
+    let (by_one, _) = world.comes(one, 1);
+    let (by_two, _) = world.comes(two, 2);
+    assert_eq!(world.read(by_one, 1), world.read(by_two, 1));
+    // The passkey of the one says nothing about the key of the other.
+    let mut new = device(ANN);
+    let held = hold(&mut new, 1);
+    let of_two = new.recovery_restore(&held, world.given(two), None, NOW);
+    assert_eq!(of_two.err(), Some(Error::ArchiveDamaged));
+
+    // One goes, by a device that never saw the other passkey, and nobody touches that one.
+    let old_key = world.keys[&one].clone();
+    let touch = world.touch(by_one, one, 1);
+    let gone = world.devices[by_one].recovery_remove(&one.0, Some(&touch), NOW);
+    let gone = gone.unwrap();
+    world.take(&gone.signed.entry, gone.copy);
+    assert_eq!(world.version, 2);
+    assert!(!world.keys.contains_key(&one));
+    let left = world.devices[0].recovery_state(NOW).unwrap().passkeys;
+    assert_eq!(left.iter().map(|p| p.device).collect::<Vec<_>>(), [two]);
+    world.piece(by_one, 2, &text("after"));
+    world.front(by_one, "after");
+    let (back, front) = world.comes(two, 2);
+    assert_eq!(front.unwrap().data, "after");
+    // Old pieces stay as they are, and the key of now opens them too.
+    assert_eq!(world.pieces[&1].key, 1);
+    assert_eq!(world.pieces[&2].key, 2);
+    assert_eq!(world.read(back, 1).unwrap(), text("both"));
+    assert_eq!(world.read(back, 2).unwrap(), text("after"));
+
+    // What the first passkey still opens, with everything the server could give it, is the old key alone.
+    let list = world.list();
+    let crypto = Crypto::default();
+    let seed = crypto.derive(&[1; 32], &[], "recovery archive key", &ANN.0);
+    let pair = crypto.hpke_keys(seed.unwrap().as_slice()).unwrap();
+    let mut then = List::read(&crypto, ANN.0, &world.entries[..5]).unwrap();
+    let old = CopyKey::open(&crypto, &then, &one.0, &pair.private, &old_key).unwrap();
+    then = list;
+    assert_eq!(old.version(), 1);
+    let new = old.open_piece(&crypto, &then, 2, &world.pieces[&2].bytes.0);
+    assert_eq!(new.unwrap().plain.err(), Some(Error::CopyKeyUnavailable));
+    let theirs = CopyKey::open(&crypto, &then, &two.0, &pair.private, &world.keys[&two]);
+    assert_eq!(theirs.err(), Some(Error::ArchiveDamaged));
+}
+
+#[test]
+fn five_passkeys_and_no_more() {
+    let mut world = World::new();
+    for byte in 1..=5 {
+        world.add_passkey(0, byte);
+    }
+    let held = hold(&mut world.devices[0], 6);
+    let sixth = world.devices[0].recovery_create(&held, None, NOW).err();
+    assert_eq!(sixth, Some(Error::TooManyDevices));
+    assert_eq!(world.version, 1);
+}
+
+/// Whoever goes gets nothing new, whichever way it goes.
+#[test]
+fn the_key_changes_with_everybody_who_goes() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    let (one, _) = world.comes(by, 9);
+    let (two, _) = world.comes(by, 9);
+    assert_eq!(world.version, 1, "nobody went");
+    world.front(0, "");
+    world.removes(0, one);
+    assert_eq!(world.version, 2);
+    assert_eq!(world.devices[one].state(), DeviceState::Removed);
+    assert!(world.devices[one]
+        .recovery_state(NOW)
+        .unwrap()
+        .copy
+        .is_none());
+
+    // The others learn by the list that their key is old, and write nothing under it.
+    let view = world.devices[two].recovery_state(NOW).unwrap();
+    assert_eq!(view.state, RecoveryState::UnavailableHere);
+    assert!(view.copy.unwrap().is_key_old);
+    let core = &mut world.devices[two];
+    let unavailable = Some(Error::CopyKeyUnavailable);
+    assert_eq!(core.recovery_piece(1, 1, "[]", NOW).err(), unavailable);
+    assert_eq!(core.recovery_front("", NOW).err(), unavailable);
+    assert_eq!(core.recovery_seen(None).err(), unavailable);
+    let held = hold(core, 4);
+    assert_eq!(core.recovery_create(&held, None, NOW).err(), unavailable);
+    world.open(two).unwrap();
+    assert_eq!(state(&world.devices[two], NOW), RecoveryState::Ready);
+    world.seen(two).unwrap();
+    world.piece(two, 1, "[]");
+    world.front(two, "");
+
+    // New keys of a device: the old ones went.
+    let made = world.devices[two].list_replace(NOW).unwrap();
+    world.take(&made.signed.entry, made.copy);
+    assert_eq!(world.version, 3);
+    world.open(0).unwrap();
+    let copy = world.devices[two].recovery_state(NOW).unwrap().copy;
+    assert_eq!(copy.unwrap().version, 3);
+    assert!(world.keys.contains_key(&world.id(two)));
+}
+
+/// A lost device has the key of before and its place on the list of before. With the help of the server it
+/// writes on, and nobody takes it.
+#[test]
+fn what_a_removed_device_writes_with_the_help_of_the_server_counts_nothing() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    let (lost, _) = world.comes(by, 9);
+    let (other, _) = world.comes(by, 9);
+    world.seen(lost).unwrap();
+    // The last front there is was written by the lost one. That one is good.
+    world.piece(lost, 1, &text("true"));
+    world.front(lost, "true");
+    world.seen(0).unwrap();
+    // It never hears that it was taken off.
+    let mut thief = world.devices.remove(lost);
+    let other = other - 1;
+    let made = world.devices[0]
+        .list_remove(thief.name().device, None, NOW)
+        .unwrap();
+    world.take(&made.signed.entry, made.copy);
+    let front = thief.recovery_front("false", NOW).unwrap().bytes.0;
+    let piece = thief
+        .recovery_piece(1, 2, &text("false"), NOW)
+        .unwrap()
+        .bytes
+        .0;
+
+    let damaged = Some(Error::ArchiveDamaged);
+    let mut new = device(ANN);
+    let held = hold(&mut new, 9);
+    let given = Given {
+        fronts: vec![&front],
+        ..world.given(by)
+    };
+    let back = new.recovery_restore(&held, given, None, NOW);
+    assert_eq!(back.err(), damaged);
+    world.open(other).unwrap();
+    let core = &mut world.devices[other];
+    assert_eq!(core.recovery_seen(Some(&front)).err(), damaged);
+    // The front of before is named by the new key, for all of them.
+    assert_eq!(world.seen(other).unwrap().unwrap().data, "true");
+    assert_eq!(world.devices[other].recovery_read(1, &piece).err(), damaged);
+    assert_eq!(world.read(other, 1).unwrap(), text("true"));
+    let (back, front) = world.comes(by, 9);
+    assert_eq!(front.unwrap().data, "true");
+    assert_eq!(world.read(back, 1).unwrap(), text("true"));
+
+    // Nor does a key it makes for the others.
+    let made = thief.recovery_begin(NOW).unwrap();
+    let own = world.id(other);
+    let forged = made.keys.iter().find(|one| one.to == own).unwrap();
+    let forged = world.devices[other].recovery_open(&forged.sealed.0, NOW);
+    assert_eq!(forged, Err(Error::ArchiveOlder));
+}
+
+#[test]
+fn an_old_key_is_refused_and_so_is_one_for_somebody_else() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    let (one, _) = world.comes(by, 9);
+    let (two, _) = world.comes(by, 9);
+    let old = world.keys[&world.id(one)].clone();
+    world.removes(0, two);
+    let for_other = world.keys[&world.id(0)].clone();
+    let core = &mut world.devices[one];
+    // It is the one it has: it opens what there is, and nothing is written with it.
+    assert_eq!(core.recovery_open(&old, NOW), Ok(()));
+    assert!(core.recovery_state(NOW).unwrap().copy.unwrap().is_key_old);
+    let unavailable = Err(Error::CopyKeyUnavailable);
+    assert_eq!(core.recovery_open(&for_other, NOW), unavailable);
+    assert_eq!(core.recovery_open(b"", NOW), unavailable);
+    // The list that belongs to the key is not known here yet.
+    let touch = world.touch(0, by, 9);
+    let made = world.devices[0].recovery_remove(&by.0, Some(&touch), NOW);
+    assert!(made.unwrap().copy.is_none(), "it was the last passkey");
+    world.open(one).unwrap();
+    assert_eq!(
+        world.devices[one].recovery_open(&old, NOW),
+        Err(Error::ArchiveOlder)
+    );
+}
+
+/// Taking a device off never waits for the copy.
+#[test]
+fn a_device_without_the_key_takes_another_off_all_the_same() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    let (one, _) = world.comes(by, 9);
+    let (two, _) = world.comes(by, 9);
+    let (three, _) = world.comes(by, 9);
+    world.removes(0, one);
+    // It has the old key and knows it: `copy` is null, and the entry is good.
+    let gone = world.id(three).0;
+    let made = world.devices[two].list_remove(gone, None, NOW).unwrap();
+    assert!(made.copy.is_none());
+    world.take(&made.signed.entry, None);
+    // Nobody writes with a key that the one who went still has.
+    for at in [0, two] {
+        let early = world.devices[at].recovery_piece(1, 1, "[]", NOW).err();
+        assert_eq!(early, Some(Error::CopyKeyUnavailable));
+    }
+    // An older version than the server's is no beginning of the next one: another device was faster.
+    let older = world.devices[0].recovery_turn(1, None).err();
+    assert_eq!(older, Some(Error::ArchiveOlder));
+    world.open(two).unwrap();
+    world.turn(two);
+    assert_eq!(world.version, 3);
+    world.piece(two, 1, "[]");
+    world.open(0).unwrap();
+    assert_eq!(world.read(0, 1).unwrap(), "[]");
+}
+
+/// It would know the key it makes for the others.
+#[test]
+fn a_device_that_leaves_by_itself_makes_no_key_and_the_next_one_does() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    let (one, _) = world.comes(by, 9);
+    let (two, _) = world.comes(by, 9);
+    world.seen(one).unwrap();
+    world.piece(one, 1, &text("the last thing it wrote"));
+    world.front(one, "of the one that left");
+    let own = world.id(one).0;
+    let made = world.devices[one].list_remove(own, None, NOW).unwrap();
+    assert!(made.copy.is_none());
+    world.take(&made.signed.entry, None);
+    assert_eq!(world.version, 1);
+    let early = world.devices[0].recovery_front("", NOW).err();
+    assert_eq!(early, Some(Error::CopyKeyUnavailable));
+
+    // Nobody but the passkey is left: it comes in, reads all, and makes the next key for everybody.
+    let mut alone = device(ANN);
+    let held = hold(&mut alone, 9);
+    let back = alone.recovery_restore(&held, world.given(by), None, NOW);
+    let back = back.unwrap();
+    assert_eq!(back.front.unwrap().data, "of the one that left");
+    let keys = back.copy.unwrap();
+    assert_eq!((keys.version, keys.from, keys.keys.len()), (2, 1, 4));
+
+    // And so does a device that is there.
+    let front = world.turn(0).unwrap();
+    assert_eq!(front.data, "of the one that left");
+    assert_eq!(world.version, 2);
+    let written = text("the last thing it wrote");
+    assert_eq!(world.read(0, 1).unwrap(), written);
+    world.piece(0, 2, "[]");
+    world.front(0, "goes on");
+    world.open(two).unwrap();
+    assert_eq!(world.seen(two).unwrap().unwrap().data, "goes on");
+    assert_eq!(world.read(two, 1).unwrap(), written);
+    let (_, front) = world.comes(by, 9);
+    assert_eq!(front.unwrap().data, "goes on");
+}
+
+/// A device of the list gives the others a key that opens nothing. The one before is still there.
+#[test]
+fn a_key_that_opens_nothing_takes_nobodys_copy_away() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    let (one, _) = world.comes(by, 9);
+    world.piece(0, 1, &text("kept"));
+    world.front(0, "kept");
+    let before = world.keys[&by].clone();
+    let (thief, _) = world.comes(by, 9);
+    let front = world.pieces[&0].bytes.0.clone();
+    let (mut keys, _) = world.devices[thief].recovery_turn(1, Some(&front)).unwrap();
+    let own = world.id(thief);
+    for key in keys.keys.iter_mut().filter(|key| key.to != own) {
+        let last = key.sealed.0.len() - 3_000;
+        key.sealed.0[last] ^= 1;
+    }
+    world.take_keys(Some(keys));
+    assert_eq!(world.version, 2);
+    let refused = world.open(one);
+    assert_eq!(refused, Err(Error::CopyKeyUnavailable));
+
+    // The passkey opens the one before, and makes the third.
+    let mut new = device(ANN);
+    let held = hold(&mut new, 9);
+    let newest = world.keys[&by].clone();
+    let given = |copies| Given {
+        copies,
+        ..world.given(by)
+    };
+    let alone = new.recovery_restore(&held, given(vec![(2, &newest)]), None, NOW);
+    assert_eq!(alone.err(), Some(Error::ArchiveDamaged));
+    let false_order = given(vec![(0, &before)]);
+    let false_order = new.recovery_restore(&held, false_order, None, NOW);
+    assert_eq!(false_order.err(), Some(Error::Malformed));
+    let both = given(vec![(2, &newest), (1, &before)]);
+    let back = new.recovery_restore(&held, both, None, NOW).unwrap();
+    assert_eq!(back.front.unwrap().data, "kept");
+    let keys = back.copy.unwrap();
+    assert_eq!((keys.version, keys.from), (3, 2));
+    world.devices.push(new);
+    world.take(&back.entry, Some(keys));
+    let new = world.devices.len() - 1;
+    world.piece(new, 2, &text("third"));
+    world.front(new, "goes on");
+    // Those who hold the first and those who hold the second version go on together.
+    for at in [0, one, thief] {
+        world.open(at).unwrap();
+        assert_eq!(world.seen(at).unwrap().unwrap().data, "goes on");
+        assert_eq!(world.read(at, 1).unwrap(), text("kept"));
+        assert_eq!(world.read(at, 2).unwrap(), text("third"));
+    }
+
+    // Without a touch, a device that has the version before does the same.
+    let (mut keys, _) = world.devices[thief].recovery_turn(3, None).unwrap();
+    for key in &mut keys.keys {
+        key.sealed.0[2_000] ^= 1;
+    }
+    world.take_keys(Some(keys));
+    assert_eq!(world.open(0), Err(Error::CopyKeyUnavailable));
+    world.turn(0);
+    assert_eq!(world.version, 5);
+    world.open(one).unwrap();
+    world.piece(one, 1, "[]");
+}
+
+/// Its own sealed key is false, and it has none at all.
+#[test]
+fn a_touch_gives_the_key_to_a_device_that_is_there() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.piece(0, 1, &text("one"));
+    world.front(0, "");
+    let mut new = device(ANN);
+    let held = hold(&mut new, 9);
+    let given = Given {
+        copies: Vec::new(),
+        fronts: Vec::new(),
+        ..world.given(by)
+    };
+    let back = new.recovery_restore(&held, given, None, NOW).unwrap();
+    assert!(back.copy.is_none());
+    world.devices.push(new);
+    world.take(&back.entry, None);
+    assert!(world.devices[1].recovery_state(NOW).unwrap().copy.is_none());
+    let held = hold(&mut world.devices[1], 9);
+    let (passkey, copy) = (&world.passkeys[&by], &world.keys[&by]);
+    let opens = world.devices[1].recovery_check(&held, passkey, copy, NOW);
+    assert_eq!(opens, Ok(true));
+    assert_eq!(world.read(1, 1).unwrap(), text("one"));
+    world.seen(1).unwrap();
+    world.piece(1, 1, "[]");
+}
+
+/// What another reader refuses is not signed here, and the touch of a passkey makes it good.
+#[test]
+fn a_new_device_needs_a_touch_for_what_was_there_before_it() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    let (one, _) = world.comes(by, 9);
+    let first = world.id(0).0;
+    let needed = Some(Error::PasskeyNeeded);
+    let held = hold(&mut world.devices[one], 5);
+    let core = &mut world.devices[one];
+    assert_eq!(core.list_remove(first, None, NOW).err(), needed);
+    assert_eq!(core.recovery_create(&held, None, NOW).err(), needed);
+    assert_eq!(core.recovery_remove(&by.0, None, NOW).err(), needed);
+    let late = core.list_remove(first, None, NOW + 7 * DAY);
+    core.list_release(&late.unwrap().signed.entry).unwrap();
+    // A passkey that is not on the list allows nothing, and a sealed key without its passkey neither.
+    let mut wrong = world.touch(one, by, 8);
+    let damaged = Some(Error::ArchiveDamaged);
+    let core = &mut world.devices[one];
+    assert_eq!(core.list_remove(first, Some(&wrong), NOW).err(), damaged);
+    wrong.held = Uid(id_of([9; 16]));
+    let cancelled = core.list_remove(first, Some(&wrong), NOW).err();
+    assert_eq!(cancelled, Some(Error::PasskeyCancelled));
+
+    // One passkey allows another, both held at once.
+    let touch = world.touch(one, by, 9);
+    let core = &mut world.devices[one];
+    let held = hold(core, 5);
+    let setup = core.recovery_create(&held, Some(&touch), NOW).unwrap();
+    world.take(&setup.made.signed.entry, setup.made.copy);
+    let touch = world.touch(one, by, 9);
+    let made = world.devices[one].list_remove(first, Some(&touch), NOW);
+    let made = made.unwrap();
+    let view = claims(&made.signed.entry).unwrap().0;
+    assert_eq!((view.action, view.touch), (Action::Remove, Some(by.0)));
+    println!("an entry with a touch is {} bytes", made.signed.entry.len());
+    world.take(&made.signed.entry, made.copy);
+    assert_eq!(world.devices[0].state(), DeviceState::Removed);
+}
+
+#[test]
+fn a_copy_begins_without_a_passkey_and_a_passkey_comes_later() {
+    let mut world = World::new();
+    let copy = world.devices[0].recovery_begin(NOW).unwrap();
+    assert_eq!((copy.version, copy.from, copy.keys.len()), (1, 0, 1));
+    // Nothing is written before the server has it.
+    let early = world.devices[0].recovery_piece(1, 1, "[]", NOW).err();
+    assert_eq!(early, Some(Error::CopyKeyUnavailable));
+    world.take_keys(Some(copy));
+    world.open(0).unwrap();
+    // A device that has not asked for the front writes none.
+    let early = world.devices[0].recovery_front("", NOW).err();
+    assert_eq!(early, Some(Error::ArchiveOlder));
+    world.seen(0).unwrap();
+    world.piece(0, 1, &text("before the passkey"));
+    world.front(0, "");
+    let by = world.add_passkey(0, 9);
+    assert_eq!(world.version, 1);
+    let (back, _) = world.comes(by, 9);
+    assert_eq!(world.read(back, 1).unwrap(), text("before the passkey"));
+
+    // Another device lost its key, and the server set the copy aside: a new one, and the old one is over.
+    let old = world.keys[&world.id(back)].clone();
+    let copy = world.devices[0].recovery_begin(NOW).unwrap();
+    world.version = 0;
+    world.pieces.clear();
+    world.take_keys(Some(copy));
+    world.open(0).unwrap();
+    world.open(back).unwrap();
+    let core = &mut world.devices[back];
+    assert_eq!(core.recovery_open(&old, NOW), Err(Error::ArchiveOlder));
+    assert_eq!(core.recovery_state(NOW).unwrap().copy.unwrap().front, None);
+    world.seen(back).unwrap();
+    world.front(back, "new");
+}
+
+#[test]
+fn a_front_that_a_closing_page_cannot_send_is_refused() {
+    let mut world = World::new();
+    world.add_passkey(0, 9);
+    for number in 1..=256 {
+        world.piece(0, number, "[]");
+    }
+    let core = &mut world.devices[0];
+    let front = core.recovery_front(&"a".repeat(25 * 1024), NOW).unwrap();
+    println!(
+        "a front of 256 pieces and 25 KB is {} bytes",
+        front.bytes.0.len()
+    );
+    let large = core.recovery_front(&"a".repeat(46 * 1024), NOW).err();
+    assert_eq!(large, Some(Error::ArchiveFull));
+    // Nothing of the refused one is kept.
+    core.recovery_taken(front.revision).unwrap();
+    let mut next = core.recovery_front("", NOW).unwrap();
+    assert_eq!(next.revision, 2);
+    next.bytes.0.resize(max::ARCHIVE_FRONT + 1, 0);
+    let long = core.recovery_seen(Some(&next.bytes.0)).err();
+    assert_eq!(long, Some(Error::Malformed));
 }
 
 #[test]
 fn comes_back_into_a_full_list_in_the_place_of_one_the_person_picks() {
-    let (mut ann, mut entries, setup) = with_recovery();
-    let mut others: Vec<Core> = Vec::new();
-    let into = |core: &mut Core, entries: &[Raw], gone: Option<[u8; 16]>| {
-        core.recovery_restore(
-            &passkey(9),
-            entries.to_vec(),
-            &setup.sealed,
-            None,
-            gone,
-            NOW,
-        )
-    };
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.front(0, "");
     for _ in 0..4 {
-        let mut other = device(ANN);
         // There is room: nobody has to go for it.
-        let gone = Some(ann.name().device);
-        assert_eq!(
-            into(&mut other, &entries, gone).err(),
-            Some(Error::ListInvalid)
-        );
-        let entry = into(&mut other, &entries, None).unwrap();
-        ann.list_accepted(&entry, NOW).unwrap();
-        for one in &mut others {
-            one.list_accepted(&entry, NOW).unwrap();
-        }
-        entries.push(Raw(entry));
-        others.push(other);
+        let mut early = device(ANN);
+        let held = hold(&mut early, 9);
+        let gone = Some(world.id(0).0);
+        let early = early.recovery_restore(&held, world.given(by), gone, NOW);
+        assert_eq!(early.err(), Some(Error::ListInvalid));
+        world.comes(by, 9);
     }
     let mut new = device(ANN);
-    assert_eq!(
-        into(&mut new, &entries, None).err(),
-        Some(Error::TooManyDevices)
-    );
+    let held = hold(&mut new, 9);
+    let full = new.recovery_restore(&held, world.given(by), None, NOW);
+    assert_eq!(full.err(), Some(Error::TooManyDevices));
     assert_eq!(new.state(), DeviceState::New);
-    let gone = ann.name().device;
-    let entry = into(&mut new, &entries, Some(gone)).unwrap();
-    entries.push(Raw(entry.clone()));
+    let gone = world.id(0);
+    let (back, _) = world.comes_for(by, 9, Some(gone.0));
 
     // Everybody sees who went: the one itself, the other devices, and people outside.
-    ann.list_accepted(&entry, NOW).unwrap();
-    assert_eq!(ann.state(), DeviceState::Removed);
-    let list = others[0].list_accepted(&entry, NOW).unwrap();
+    assert_eq!(world.devices[0].state(), DeviceState::Removed);
+    let list = world.devices[1].own_list(NOW).unwrap();
     assert_eq!(list.devices.len(), 5);
-    assert!(list.devices.iter().all(|d| d.device.0 != gone));
-    let (mut ben, _) = first(BEN);
-    let learned = ben
-        .learn(LearnInput {
-            account: ANN,
-            entries: entries.clone(),
-            proof: None,
-            handle: None,
-            now: NOW,
-        })
+    assert!(list.devices.iter().all(|d| d.device != gone));
+    let mut ben = device(BEN);
+    let entry = ben.list_first(NOW).unwrap().entry;
+    ben.list_accepted(&entry, NOW).unwrap();
+    let learned = ben.learn(LearnInput {
+        account: ANN,
+        entries: world.entries.clone(),
+        proof: None,
+        handle: None,
+        now: NOW,
+    });
+    assert_eq!(learned.unwrap().news.last().unwrap().gone, Some(gone));
+    // One went, so there is a new key, and the one that came back made it for all the others.
+    assert_eq!(world.version, 2);
+    world.open(1).unwrap();
+    world.front(back, "new");
+    assert_eq!(world.seen(1).unwrap().unwrap().data, "new");
+    assert_eq!(state(&world.devices[back], NOW), RecoveryState::Ready);
+}
+
+/// After a fresh start nobody goes back to the identity of before. What was in its copy can be read.
+#[test]
+fn the_copy_of_a_former_identity_is_read_and_never_written() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.piece(0, 1, &text("one"));
+    world.piece(0, 1, &text("one again"));
+    world.front(0, "of before");
+
+    let mut fresh = World::new();
+    let core = &mut fresh.devices[0];
+    let held = hold(core, 9);
+    let front = core
+        .recovery_read_former(&held, world.given(by), NOW)
         .unwrap();
-    assert_eq!(learned.news.last().unwrap().gone, Some(Uid(gone)));
-    // The recovery key goes on standing on the list.
-    assert_eq!(new.recovery_state(NOW).unwrap(), RecoveryState::Ready);
+    assert_eq!(
+        (&front.data[..], front.pieces[0].revision),
+        ("of before", 2)
+    );
+    let read = core.recovery_read(1, &world.pieces[&1].bytes.0).unwrap();
+    assert_eq!(read, (2, text("one again")));
+    // The own copy is another matter, and goes on beside it.
+    assert!(core.recovery_state(NOW).unwrap().copy.is_none());
+    let old = core.recovery_open(&world.keys[&by], NOW);
+    assert_eq!(old, Err(Error::CopyKeyUnavailable));
+    fresh.add_passkey(0, 9);
+    fresh.piece(0, 1, &text("new"));
+    assert_eq!(fresh.read(0, 1).unwrap(), text("new"));
+    // It is held in the memory alone. After a restart the passkey opens it once more.
+    let core = &mut fresh.devices[0];
+    let lost = core.recovery_read(1, &world.pieces[&1].bytes.0).err();
+    assert_eq!(lost, Some(Error::ArchiveDamaged));
+    let held = hold(core, 9);
+    core.recovery_read_former(&held, world.given(by), NOW)
+        .unwrap();
+    assert!(core.recovery_read(1, &world.pieces[&1].bytes.0).is_ok());
+    core.recovery_leave_former();
+    let over = core.recovery_read(1, &world.pieces[&1].bytes.0).err();
+    assert_eq!(over, Some(Error::ArchiveDamaged));
+
+    // A former copy that the server made up: everybody with the list knows what a key is sealed for.
+    let mut false_one = World::new();
+    let other = false_one.add_passkey(0, 9);
+    false_one.front(0, "false");
+    let held = hold(core, 9);
+    let given = Given {
+        passkey: &world.passkeys[&by],
+        ..false_one.given(other)
+    };
+    let made_up = core.recovery_read_former(&held, given, NOW).err();
+    assert_eq!(made_up, Some(Error::ArchiveDamaged));
+}
+
+/// The device that began the list named no key then: it does with the first entry it signs for somebody.
+#[test]
+fn all_public_keys_stand_on_the_list_and_each_of_them_once() {
+    let mut world = World::new();
+    let own = world.id(0).0;
+    assert!(world.list().copy_key(&own).is_none());
+    let by = world.add_passkey(0, 9);
+    let (one, _) = world.comes(by, 9);
+    world.add_passkey(0, 8);
+    let named = |at: usize| claims(&world.entries[at].0).unwrap().0;
+    assert_eq!(named(1).action, Action::RecoveryAdd);
+    let of_signer = [1, 2, 3].map(|at| named(at).signer_copy.is_some());
+    assert_eq!(of_signer, [true, false, false]);
+    let list = world.list();
+    for device in &list.devices {
+        assert_eq!(list.copy_key(&device.device).unwrap().len(), COPY_PUBLIC);
+        assert!(device.has_copy);
+    }
+    assert_ne!(list.copy_key(&own), list.copy_key(&world.id(one).0));
 }

@@ -1,18 +1,20 @@
 //! One door for WebAssembly and for phones: the name of a call and its input as JSON, and its answer as
 //! JSON. The names and shapes are those of `ProtectedCore` in the messaging package.
 
+use std::collections::BTreeSet;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::chats::{ChangeInput, DeviceRef, Envelope, JoinInput, SealInput, StartInput, Stopped};
-use crate::core::{Core, LearnInput, Record};
+use crate::core::{Core, LearnInput, RecallNote, Record};
 use crate::error::{Error, Result};
-use crate::json::{Raw, Uid};
+use crate::json::{Hex, Raw, Uid};
 use crate::limits::COUNT_MAX;
 use crate::lists::claims;
 use crate::log::{LogName, LogProof, SignedState};
-use crate::recovery::PasskeySecret;
+use crate::recovery::{Given, PasskeySecret, Touch};
 
 fn read<T: DeserializeOwned>(input: Value) -> Result<T> {
     serde_json::from_value(input).map_err(|_| Error::Malformed)
@@ -26,9 +28,42 @@ struct Now {
     now: u64,
 }
 #[derive(Deserialize)]
+struct Show {
+    entries: Vec<Raw>,
+    now: u64,
+}
+#[derive(Deserialize)]
 struct OfChat {
     chat: Uid,
     now: u64,
+}
+#[derive(Deserialize)]
+struct StartedOne {
+    chat: Uid,
+    attempt: Uid,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct DroppedOne {
+    chat: Uid,
+    attempt: Uid,
+}
+#[derive(Deserialize)]
+struct StatusOf {
+    chat: Uid,
+    room: Option<BTreeSet<Uid>>,
+    now: u64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AskAgain {
+    chat: Uid,
+    as_it_is: Option<Hex<48>>,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct After {
+    after: u32,
 }
 #[derive(Deserialize)]
 struct OfAccount {
@@ -50,6 +85,8 @@ struct ReadCode {
 #[derive(Deserialize)]
 struct Approve {
     request: Uid,
+    gone: Option<Uid>,
+    touch: Option<Touch>,
     now: u64,
 }
 #[derive(Deserialize)]
@@ -59,8 +96,9 @@ struct Finish {
     join: JoinInput,
 }
 #[derive(Deserialize)]
-struct OfDevice {
+struct OffList {
     device: Uid,
+    touch: Option<Touch>,
     now: u64,
 }
 #[derive(Deserialize)]
@@ -86,6 +124,12 @@ struct Skip {
     chat: Uid,
     to_place: u64,
     lost_change: bool,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct Follows {
+    chat: Uid,
+    previous: Uid,
     now: u64,
 }
 #[derive(Deserialize)]
@@ -178,13 +222,10 @@ impl Core {
                 let signed = self.list_reset(read::<Now>(input)?.now)?;
                 signed_entry(signed)
             }
-            "lists.replace" => {
-                let signed = self.list_replace(read::<Now>(input)?.now)?;
-                signed_entry(signed)
-            }
+            "lists.replace" => with_copy(self.list_replace(read::<Now>(input)?.now)?),
             "lists.remove" => {
-                let of: OfDevice = read(input)?;
-                signed_entry(self.list_remove(of.device.0, of.now)?)
+                let of: OffList = read(input)?;
+                with_copy(self.list_remove(of.device.0, of.touch.as_ref(), of.now)?)
             }
             "lists.accepted" => {
                 let of: OfEntry = read(input)?;
@@ -192,16 +233,32 @@ impl Core {
                 let list = self.list_accepted(&of.entry.0, time)?;
                 Ok(json!({ "state": answer(self.state())?, "list": answer(list)? }))
             }
+            "lists.release" => {
+                self.list_release(&read::<OfEntry>(input)?.entry.0)?;
+                Ok(json!({}))
+            }
             "lists.learn" => {
                 let learned = self.learn(read::<LearnInput>(input)?)?;
                 Ok(json!({ "contact": answer(learned.contact)?, "news": answer(learned.news)? }))
             }
+            "lists.recall" => {
+                let of: Recall = read(input)?;
+                self.recall(of.notes, of.is_former)?;
+                Ok(Value::Object(Map::new()))
+            }
             "lists.own" => Ok(json!({ "value": answer(self.own_list(read::<Now>(input)?.now))? })),
+            "lists.ownFrom" => {
+                let after = read::<After>(input)?.after;
+                Ok(json!({ "value": answer(self.list_own_from(after))? }))
+            }
             "lists.contact" => {
                 let of: OfAccount = read(input)?;
                 Ok(json!({ "value": answer(self.contact(&of.account.0, of.now))? }))
             }
-            "link.show" => answer(self.link_show(read::<Now>(input)?.now)?),
+            "link.show" => {
+                let of: Show = read(input)?;
+                answer(self.link_show(&of.entries, of.now)?)
+            }
             "link.read" => {
                 let code: ReadCode = read(input)?;
                 Ok(
@@ -210,11 +267,18 @@ impl Core {
             }
             "link.approve" => {
                 let approve: Approve = read(input)?;
-                let approval = self.link_approve(&approve.request.0, approve.now)?;
+                let gone = approve.gone.map(|gone| gone.0);
+                let approval = self.link_approve(
+                    &approve.request.0,
+                    gone,
+                    approve.touch.as_ref(),
+                    approve.now,
+                )?;
                 Ok(json!({
                     "entry": answer(Raw(approval.entry.entry))?,
                     "answer": answer(Raw(approval.answer))?,
                     "ownChange": answer(approval.own_change)?,
+                    "copy": answer(approval.copy)?,
                 }))
             }
             "link.finish" => {
@@ -249,16 +313,17 @@ impl Core {
                 Ok(Value::Object(Map::new()))
             }
             "chats.status" => {
-                let of: OfChat = read(input)?;
-                Ok(json!({ "value": answer(self.chat_status(&of.chat.0, of.now)?)? }))
+                let of: StatusOf = read(input)?;
+                let status = self.chat_status(&of.chat.0, of.room.as_ref(), of.now)?;
+                Ok(json!({ "value": answer(status)? }))
             }
             "chats.start" => {
                 let (prepared, status) = self.chat_start(read::<StartInput>(input)?)?;
                 Ok(json!({ "prepared": answer(prepared)?, "status": answer(status)? }))
             }
             "chats.started" => {
-                let of: OfChat = read(input)?;
-                moved(self.chat_started(&of.chat.0, of.now)?)
+                let of: StartedOne = read(input)?;
+                moved(self.chat_started(&of.chat.0, of.attempt, of.now)?)
             }
             "chats.join" => moved(self.chat_join(read::<JoinInput>(input)?)?),
             "chats.acceptRequest" => {
@@ -274,7 +339,8 @@ impl Core {
                 moved(self.chat_absent(&of.chat.0, of.devices, of.stopped, of.now)?)
             }
             "chats.dropped" => {
-                self.chat_dropped(&read::<ChatOnly>(input)?.chat.0)?;
+                let of: DroppedOne = read(input)?;
+                self.chat_dropped(&of.chat.0, of.attempt)?;
                 Ok(Value::Object(Map::new()))
             }
             "chats.seal" => answer(self.chat_seal(read::<SealInput>(input)?)?),
@@ -282,6 +348,20 @@ impl Core {
                 let of: Unsent = read(input)?;
                 self.chat_unsent(&of.chat.0, of.message)?;
                 Ok(Value::Object(Map::new()))
+            }
+            "chats.openPage" => {
+                #[derive(Deserialize)]
+                struct OpenPage {
+                    envelopes: Vec<Envelope>,
+                    now: u64,
+                }
+                let open: OpenPage = read(input)?;
+                let page = self.chat_open_page(&open.envelopes, open.now)?;
+                Ok(json!({
+                    "items": answer(page.items)?,
+                    "stopped": page.stopped.map(|error| error.code()),
+                    "status": answer(page.status)?,
+                }))
             }
             "chats.open" => {
                 #[derive(Deserialize)]
@@ -297,9 +377,14 @@ impl Core {
                 let skip: Skip = read(input)?;
                 moved(self.chat_skip(&skip.chat.0, skip.to_place, skip.lost_change, skip.now)?)
             }
+            "chats.follows" => {
+                let of: Follows = read(input)?;
+                moved(self.chat_follows(&of.chat.0, &of.previous.0, of.now)?)
+            }
             "chats.askAgain" => {
-                let of: OfChat = read(input)?;
-                Ok(json!({ "package": answer(Raw(self.chat_ask_again(&of.chat.0, of.now)?))? }))
+                let of: AskAgain = read(input)?;
+                let package = self.chat_ask_again(&of.chat.0, of.as_it_is, of.now)?;
+                Ok(json!({ "package": answer(Raw(package))? }))
             }
             "chats.forget" => {
                 self.chat_forget(&read::<ChatOnly>(input)?.chat.0)?;
@@ -341,49 +426,88 @@ impl Core {
             "recovery.state" => {
                 Ok(json!({ "value": answer(self.recovery_state(read::<Now>(input)?.now)?)? }))
             }
-            "recovery.create" => {
-                let of: WithPasskey = read(input)?;
-                let made = self.recovery_create(&of.secret, of.now.ok_or(Error::Malformed)?)?;
-                Ok(json!({
-                    "entry": answer(Raw(made.entry))?,
-                    "device": answer(Uid(made.device))?,
-                    "key": answer(Raw(made.key))?,
-                    "sealed": answer(Raw(made.sealed))?,
-                    "credential": made.credential,
-                }))
+            "recovery.hold" => {
+                let of: Hold = read(input)?;
+                let (held, credential) = self.recovery_hold(&of.secret, of.now)?;
+                let value = json!({ "held": answer(Uid(held))?, "credential": credential });
+                Ok(json!({ "value": value }))
             }
-            "recovery.check" => {
-                let of: WithPasskey = read(input)?;
-                Ok(json!({ "opens": self.recovery_check(&of.secret, &of.sealed()?.0)? }))
-            }
-            "recovery.add" => {
-                let of: Lines = read(input)?;
-                let bytes = self.recovery_add(&of.lines, of.number, of.now)?;
-                Ok(json!({ "number": of.number, "bytes": answer(Raw(bytes))? }))
-            }
-            "recovery.restore" => {
-                let mut of: WithPasskey = read(input)?;
-                let (sealed, entries) = (of.sealed()?.clone(), std::mem::take(&mut of.entries));
-                let now = of.now.ok_or(Error::Malformed)?;
-                let entry = self.recovery_restore(
-                    &of.secret,
-                    entries,
-                    &sealed.0,
-                    of.newest.as_ref().map(|newest| &newest.0[..]),
-                    of.gone.map(|g| g.0),
-                    now,
-                )?;
-                Ok(json!({ "entry": answer(Raw(entry))? }))
-            }
-            "recovery.read" => {
-                let lines = self.recovery_read(&read::<ArchiveBytes>(input)?.bytes.0)?;
-                Ok(json!({ "lines": lines }))
-            }
-            "recovery.done" => {
-                self.recovery_done()?;
+            "recovery.letGo" => {
+                self.recovery_let_go(&read::<LetGo>(input)?.held.0);
                 Ok(Value::Object(Map::new()))
             }
-            "recovery.remove" => signed_entry(self.recovery_remove(read::<Now>(input)?.now)?),
+            "recovery.begin" => {
+                Ok(json!({ "copy": answer(self.recovery_begin(read::<Now>(input)?.now)?)? }))
+            }
+            "recovery.create" => {
+                let of: Create = read(input)?;
+                let setup = self.recovery_create(&of.held.0, of.touch.as_ref(), of.now)?;
+                let mut made = with_copy(setup.made)?;
+                made["passkey"] = answer(setup.passkey)?;
+                Ok(made)
+            }
+            "recovery.check" => {
+                let of: Check = read(input)?;
+                let opens = self.recovery_check(&of.held.0, &of.passkey.0, &of.copy.0, of.now)?;
+                Ok(json!({ "opens": opens }))
+            }
+            "recovery.remove" => {
+                let of: OffList = read(input)?;
+                with_copy(self.recovery_remove(&of.device.0, of.touch.as_ref(), of.now)?)
+            }
+            "recovery.open" => {
+                let of: SealedNow = read(input)?;
+                self.recovery_open(&of.sealed.0, of.now)?;
+                Ok(Value::Object(Map::new()))
+            }
+            "recovery.turn" => {
+                let of: Turn = read(input)?;
+                let front = of.front.as_ref().map(|front| &front.0[..]);
+                let (keys, front) = self.recovery_turn(of.from, front)?;
+                Ok(json!({ "copy": answer(keys)?, "front": answer(front)? }))
+            }
+            "recovery.seen" => {
+                let of: Seen = read(input)?;
+                let front = of.front.as_ref().map(|front| &front.0[..]);
+                Ok(json!({ "front": answer(self.recovery_seen(front)?)? }))
+            }
+            "recovery.read" => {
+                let of: ArchiveBytes = read(input)?;
+                let (revision, lines) = self.recovery_read(of.number, &of.bytes.0)?;
+                Ok(json!({ "revision": revision, "lines": lines }))
+            }
+            "recovery.piece" => {
+                let of: Lines = read(input)?;
+                answer(self.recovery_piece(of.number, of.revision, &of.lines, of.now)?)
+            }
+            "recovery.front" => {
+                let of: Data = read(input)?;
+                answer(self.recovery_front(&of.data, of.now)?)
+            }
+            "recovery.taken" => {
+                self.recovery_taken(read::<Taken>(input)?.revision)?;
+                Ok(Value::Object(Map::new()))
+            }
+            "recovery.restore" => {
+                let mut of: Back = read(input)?;
+                let (held, gone, now) = (of.held.0, of.gone.map(|gone| gone.0), of.now);
+                let made = self.recovery_restore(&held, of.given(), gone, now)?;
+                Ok(json!({
+                    "entry": answer(Raw(made.entry))?,
+                    "copy": answer(made.copy)?,
+                    "front": answer(made.front)?,
+                }))
+            }
+            "recovery.readFormer" => {
+                let mut of: Back = read(input)?;
+                let (held, now) = (of.held.0, of.now);
+                let front = self.recovery_read_former(&held, of.given(), now)?;
+                Ok(json!({ "value": { "front": answer(front)? } }))
+            }
+            "recovery.leaveFormer" => {
+                self.recovery_leave_former();
+                Ok(Value::Object(Map::new()))
+            }
             "log.lookup" => {
                 let of: OfLog = read(input)?;
                 Ok(json!({ "value": answer(self.log_lookup(&of.name, &of.proof, of.now)?)? }))
@@ -417,29 +541,96 @@ impl Core {
 }
 
 #[derive(Deserialize)]
-struct WithPasskey {
-    secret: PasskeySecret,
-    sealed: Option<Raw>,
-    #[serde(default)]
-    entries: Vec<Raw>,
-    newest: Option<Raw>,
-    gone: Option<Uid>,
-    now: Option<u64>,
+#[serde(rename_all = "camelCase")]
+struct Recall {
+    notes: Vec<RecallNote>,
+    is_former: bool,
 }
-impl WithPasskey {
-    fn sealed(&self) -> Result<&Raw> {
-        self.sealed.as_ref().ok_or(Error::Malformed)
+#[derive(Deserialize)]
+struct Hold {
+    secret: PasskeySecret,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct Create {
+    held: Uid,
+    touch: Option<Touch>,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct Turn {
+    from: u32,
+    front: Option<Raw>,
+}
+#[derive(Deserialize)]
+struct LetGo {
+    held: Uid,
+}
+#[derive(Deserialize)]
+struct Check {
+    held: Uid,
+    passkey: Raw,
+    copy: Raw,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct OldKey {
+    version: u32,
+    sealed: Raw,
+}
+#[derive(Deserialize)]
+struct Back {
+    held: Uid,
+    entries: Vec<Raw>,
+    passkey: Raw,
+    copies: Vec<OldKey>,
+    fronts: Vec<Raw>,
+    gone: Option<Uid>,
+    now: u64,
+}
+impl Back {
+    fn given(&mut self) -> Given<'_> {
+        Given {
+            entries: std::mem::take(&mut self.entries),
+            passkey: &self.passkey.0,
+            copies: self
+                .copies
+                .iter()
+                .map(|copy| (copy.version, &copy.sealed.0[..]))
+                .collect(),
+            fronts: self.fronts.iter().map(|front| &front.0[..]).collect(),
+        }
     }
+}
+#[derive(Deserialize)]
+struct SealedNow {
+    sealed: Raw,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct Seen {
+    front: Option<Raw>,
+}
+#[derive(Deserialize)]
+struct Data {
+    data: String,
+    now: u64,
+}
+#[derive(Deserialize)]
+struct Taken {
+    revision: u32,
 }
 #[derive(Deserialize)]
 struct Lines {
     /// As one text, so that nothing in them is read as a form of ours.
     lines: String,
     number: u32,
+    revision: u32,
     now: u64,
 }
 #[derive(Deserialize)]
 struct ArchiveBytes {
+    number: u32,
     bytes: Raw,
 }
 #[derive(Deserialize)]
@@ -463,6 +654,11 @@ struct FileStream {
 
 fn signed_entry(signed: crate::core::SignedEntry) -> Result<Value> {
     Ok(json!({ "entry": answer(Raw(signed.entry))?, "view": answer(signed.view)? }))
+}
+fn with_copy(made: crate::recovery::EntryWithCopy) -> Result<Value> {
+    let mut entry = signed_entry(made.signed)?;
+    entry["copy"] = answer(made.copy)?;
+    Ok(entry)
 }
 fn compared((matches, contact): (bool, crate::core::ContactView)) -> Result<Value> {
     Ok(json!({ "matches": matches, "contact": answer(contact)? }))

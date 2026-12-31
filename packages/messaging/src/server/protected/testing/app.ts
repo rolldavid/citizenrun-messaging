@@ -173,7 +173,7 @@ export class App {
     if (!made.ok) {
       throw new Error(`The start was refused: ${made.code}`);
     }
-    await core.chats.started(chat, SECONDS);
+    await core.chats.started(chat, prepared.attempt, SECONDS);
     this.joined.add(chat);
     return chat;
   }
@@ -217,7 +217,7 @@ export class App {
       writes.storeChange(tx, { queueId: chat, device, change, now: NOW }),
     );
     if (!stored.ok) {
-      await core.chats.dropped(chat);
+      await core.chats.dropped(chat, prepared.attempt);
       throw new Error(`The change was refused: ${stored.code}`);
     }
     await this.sync();
@@ -331,7 +331,8 @@ export class App {
   async link(deviceClass: Exclude<DeviceClass, 'recovery'> = 'web'): Promise<App> {
     const { core } = this.me;
     const other = await phone(this.account, deviceClass);
-    const code = await other.core.link.show(SECONDS);
+    const list = await readDeviceList(this.db, { accountId: this.account });
+    const code = await other.core.link.show(SECONDS, list?.entries ?? []);
     const { request, offer } = code;
     const pairing = { accountId: this.account, request, now: NOW };
     await this.db.transaction((tx) =>

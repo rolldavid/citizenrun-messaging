@@ -260,7 +260,8 @@ export class Office implements OfficeOfTests {
       const { action, device, by, gone, deviceClass } = view;
       if (action === 'first') devices = [];
       if (action === 'replace') devices = devices.filter((one) => one !== by);
-      if (action === 'recovery_replace') devices = devices.filter((one) => one !== gone);
+      if (action === 'recovery_replace' || action === 'swap')
+        devices = devices.filter((one) => one !== gone);
       if (action === 'remove') devices = devices.filter((one) => one !== device);
       else if (deviceClass !== 'recovery') devices.push(device);
     }
