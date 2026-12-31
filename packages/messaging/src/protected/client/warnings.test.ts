@@ -313,6 +313,42 @@ describe('a chat the server says it does not know any more', () => {
     expect(ben.chat(chat).orderDiffersAt).toBeNull();
   });
 
+  it('takes a text back for the true one when the keys were others in between', async () => {
+    const { ann, ben, chat } = await two();
+    const secret = await ann.write(chat, 'not this');
+    await rounds(ben, ann);
+    expect(await ben.reads(chat)).toContain('other: not this');
+    // Ben does not hear it before the server has lost the chat. It names keys of its own in his place then,
+    // and later his own again.
+    ben.kill();
+    await ann.engine.remove(chat, secret);
+    await world.pass(60);
+    world.office.chats.delete(chat);
+    const truth = world.office.people.get(ben.account);
+    if (truth === undefined) throw new Error('Ben has no list');
+    const entries = [...truth.entries];
+    const own = await world.device('ben', 'False one');
+    await own.engine.startFresh();
+    await rounds(ann);
+    await ann.write(chat, 'hello');
+    await world.pass(60);
+    const later = 9_000;
+    world.office.people.set(ben.account, { entries, version: later });
+    for (const { people } of world.office.chats.values()) {
+      if (people.has(ben.account)) people.set(ben.account, later);
+    }
+    await rounds(ann);
+    await ann.write(chat, 'are you there?');
+    await world.pass(60);
+    await ben.restart();
+    for (let hour = 0; hour < 6; hour += 1) {
+      await rounds(ann, ben);
+      await world.pass(3_600);
+    }
+    expect((await ann.reads(chat)).filter((line) => line === '(new_keys)')).toHaveLength(2);
+    expect(await ben.reads(await ben.engine.begin(ann.account))).not.toContain('other: not this');
+  });
+
   it.each([false, true])('says that the keys are others, forgotten: %s', async (isForgotten) => {
     const { ann, ben, chat } = await two();
     await numbersMatch(ann, ben.account);

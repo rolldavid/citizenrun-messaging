@@ -276,6 +276,10 @@ export class Engine {
         this.#devices.doubt();
         await this.#devices.ready();
       },
+      hasOtherKeys: async (move, chat) => {
+        // A word for the keys of before could not go while the others were named.
+        if (move.chat(chat)?.isOver === false) await this.#sayAgain(move, chat);
+      },
     });
     this.#reader = new Reader({
       core,

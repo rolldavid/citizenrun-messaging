@@ -23,6 +23,8 @@ export class Lists {
   readonly #now: () => UnixSeconds;
   /** Another device of this person changed the own list. */
   readonly #ownMoved: () => Promise<void>;
+  /** Somebody has other keys in this chat of two, perhaps those of before. */
+  readonly #hasOtherKeys: (move: Move, chat: Uuid) => Promise<void>;
   /** Whose newest list this device could not take the last time it asked. */
   readonly #refused = new Set<Uuid>();
   /** Those of them for whom the server failed, and gave no list at all. */
@@ -33,12 +35,14 @@ export class Lists {
     post: Post;
     now: () => UnixSeconds;
     ownMoved: () => Promise<void>;
+    hasOtherKeys: (move: Move, chat: Uuid) => Promise<void>;
   }) {
     this.#core = input.core;
     this.#kept = input.kept;
     this.#post = input.post;
     this.#now = input.now;
     this.#ownMoved = input.ownMoved;
+    this.#hasOtherKeys = input.hasOtherKeys;
   }
 
   /** The first of them whose list is waited for, and whether it is this device's clock that is wrong. */
@@ -189,6 +193,7 @@ export class Lists {
       if (isPair) await unsureAfterKeys(move, chat, { was, now });
       const note: NoteRow = { type: 'new_keys', chat, place, at, by, was };
       move.put('texts', keyOfNote(note), chat, note.place, note);
+      if (isPair) await this.#hasOtherKeys(move, chat);
     }
   }
 
