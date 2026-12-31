@@ -287,3 +287,67 @@ describe('while an answer is on its way', () => {
     expect((await browser.device(null)).hasCodeFailed).toBe(false);
   });
 });
+
+// The three ways to write what was decided before the server was asked, each by itself.
+describe('a step for something that is another one by now', () => {
+  const nobody = '00000000-0000-4000-8000-0000000000ff';
+  const nothing = (): Promise<void> => Promise.reject(new Error('It was done all the same.'));
+
+  it('is not done for a chat with somebody else, nor in another period', async () => {
+    const { ann, chat } = await pair();
+    const { kept } = ann.engine;
+    const row = ann.chat(chat);
+    expect(await kept.still(row, () => Promise.resolve())).toBe(true);
+    expect(await kept.still({ ...row, people: [ann.account, nobody] }, nothing)).toBe(false);
+    expect(await kept.still({ ...row, chat: world.newId() }, nothing)).toBe(false);
+    if (row.status === null) throw new Error('She is in it.');
+    const status = { ...row.status, period: row.status.period + 1 };
+    expect(await kept.still({ ...row, status }, nothing)).toBe(false);
+    // What is written goes by the row of now.
+    await kept.still({ ...row, unread: 99 }, (move, now) => {
+      move.changeChat(chat, { wantsChange: now.wantsChange });
+      return Promise.resolve();
+    });
+    expect(ann.chat(chat).unread).toBe(row.unread);
+  });
+
+  it('is not done for a beginning that is on its way no more, or for another one', async () => {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const { kept } = ann.engine;
+    const chat = await ann.engine.begin(ben.account);
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'POST /protected-chats' ? 'lost' : null;
+    await ann.write(chat, 'one');
+    const { pending } = ann.chat(chat);
+    if (pending?.way !== 'start') throw new Error('It is on its way.');
+    expect(await kept.stillPending(chat, pending, () => Promise.resolve())).toBe(true);
+    const { prepared } = pending;
+    const other = { ...pending, prepared: { ...prepared, period: prepared.period + 1 } };
+    expect(await kept.stillPending(chat, other, nothing)).toBe(false);
+    world.office.fault = () => null;
+    await world.pass(HOUR);
+    expect(ann.chat(chat).pending).toBeNull();
+    expect(await kept.stillPending(chat, pending, nothing)).toBe(false);
+  });
+
+  it('is not done for a text that waits no more, in another chat, or was encrypted anew', async () => {
+    const { ann, chat } = await pair();
+    const { kept } = ann.engine;
+    world.office.fault = (route, device) =>
+      device === ann.id && route.endsWith('/texts') ? 'lost' : null;
+    await ann.write(chat, 'three');
+    const [row] = await kept.outgoing(chat);
+    if (row?.sealed == null) throw new Error('It is on its way.');
+    const isStill = (was: typeof row): Promise<boolean> =>
+      kept.move(async (move) => (await move.stillWaits(was)) !== null);
+    const { sealed } = row;
+    expect(await isStill(row)).toBe(true);
+    expect(await isStill({ ...row, chat: world.newId() })).toBe(false);
+    expect(await isStill({ ...row, sealed: null })).toBe(false);
+    const anew = { ...sealed, sendNumber: sealed.sendNumber + 1 };
+    expect(await isStill({ ...row, sealed: anew })).toBe(false);
+    world.office.fault = () => null;
+    await world.pass(HOUR);
+    expect(await isStill(row)).toBe(false);
+  });
+});
