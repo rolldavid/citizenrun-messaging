@@ -57,6 +57,7 @@ import {
   fakeHash,
   fromBytes,
   identityOf,
+  isFree,
   isFull,
   listOf,
   plain,
@@ -534,6 +535,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       deviceClass: kind,
       by: own.device,
       gone: null,
+      touchedBy: null,
       time: now,
     };
   };
@@ -548,6 +550,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (entry.action !== 'first') {
       const pending = pendingOn(own.entries);
       if (pending !== null && entryHash(pending) !== entryHash(entry)) refuse('entry_pending');
+      const devices = devicesOf(own.entries);
+      const signer = devices.find(({ device }) => device === entry.by);
+      const time = Math.max(...own.entries.map((one) => one.time), entry.time);
+      if (signer !== undefined && entry.touchedBy === null) {
+        if (!isFree(devices, signer, entry, time)) refuse('passkey_needed');
+      }
       devicesOf([...own.entries, entry]);
       own.signed = entry;
     }
@@ -1601,20 +1609,17 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           return signed(sign('first', own.device, deviceClass, now));
         }),
       reset: (now) => call(() => signed(sign('first', own.device, deviceClass, now))),
-      remove: (device, now) =>
+      remove: (device, now, touch) =>
         call(() => {
           mustBeActive();
+          const touchedBy = recovery.touched(touch, now);
           const list = listOf(own.entries, now);
-          const order = list?.devices.map((one) => one.device) ?? [];
-          const self = list?.devices.find((one) => one.device === own.device);
           const other = list?.devices.find((one) => one.device === device);
           if (other === undefined) {
             return refuse('list_invalid');
           }
-          if (self?.isNew === true && order.indexOf(device) < order.indexOf(own.device)) {
-            return refuse('change_refused');
-          }
-          return recovery.withCopy(signed(sign('remove', device, other.deviceClass, now)));
+          const entry = sign('remove', device, other.deviceClass, now);
+          return recovery.withCopy(signed({ ...entry, touchedBy }));
         }),
       replace: (now) =>
         call(() => {
@@ -1630,7 +1635,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const isBack = recovery.cameBack(entry);
           if (isBack) own.state = 'active';
           const answer = (writes: StateWrite[]) => ({
-            writes: [...writes, ...(isBack ? recovery.follow() : []), ownRecord()],
+            writes: [
+              ...writes,
+              ...(isBack ? [...recovery.follow(), recovery.written()] : []),
+              ownRecord(),
+            ],
             list: listOf(own.entries, entry.time) ?? refuse('list_invalid'),
           });
           // It stood on the list already.
@@ -1759,7 +1768,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           requests.set(offer.request, { offer, secret });
           return linkView(offer);
         }),
-      approve: (request, now, gone = null) =>
+      approve: (request, now, gone = null, touch = null) =>
         call(() => {
           mustBeActive();
           mustBeOneList();
@@ -1778,6 +1787,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               : {
                   ...sign(gone === null ? 'add' : 'swap', found.device, found.deviceClass, now),
                   gone,
+                  touchedBy: recovery.touched(touch, now),
                   request,
                 };
           if (pending !== null && !isAgain) return refuse('entry_pending');

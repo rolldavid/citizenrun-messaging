@@ -12,7 +12,7 @@ use protected_core::error::Error;
 use protected_core::json::{Hex, Raw, Uid};
 use protected_core::limits::TURN_MAX;
 use protected_core::lists::{Action, Class, Entry};
-use protected_core::recovery::{EntryWithCopy, PasskeySecret};
+use protected_core::recovery::{EntryWithCopy, PasskeySecret, Touch};
 use protected_core::state::DeviceState;
 use protected_core::wire::{id_of, Id};
 use serde_json::{json, Value};
@@ -222,20 +222,29 @@ fn a_period_follows_the_one_before_and_the_last_one_ends_nothing_by_an_overflow(
 }
 
 /// And takes it off again.
-fn without_passkey(ben: &mut Phone) -> Result<EntryWithCopy, Error> {
+fn without_passkey(ben: &mut Phone, (output, sealed): (u8, Raw)) -> Result<EntryWithCopy, Error> {
     let passkeys = ben.core.recovery_state(now()).unwrap().passkeys;
-    ben.core.recovery_remove(&passkeys[0].device.0, now())
+    let secret = PasskeySecret::Prf {
+        credential: String::new(),
+        output: Raw(vec![output; 32]),
+    };
+    let touch = Touch {
+        held: Uid(ben.core.recovery_hold(&secret, now()).unwrap().0),
+        passkey: sealed,
+    };
+    ben.core
+        .recovery_remove(&passkeys[0].device.0, Some(&touch), now())
 }
 
 /// Ben's phone gets another entry on his list: a recovery key.
-fn longer_list(ben: &mut Phone, output: u8) {
+fn longer_list(ben: &mut Phone, output: u8) -> (u8, Raw) {
     let passkey = PasskeySecret::Prf {
         credential: "Y3JlZGVudGlhbA".into(),
         output: Raw(vec![output; 32]),
     };
     let made = {
         let held = ben.core.recovery_hold(&passkey, now()).unwrap().0;
-        ben.core.recovery_create(&held, now())
+        ben.core.recovery_create(&held, None, now())
     }
     .unwrap();
     ben.core
@@ -243,6 +252,7 @@ fn longer_list(ben: &mut Phone, output: u8) {
         .unwrap();
     ben.entries.push(made.made.signed.entry);
     ben.keep();
+    (output, made.passkey.sealed)
 }
 
 /// A lost laptop and a server that helps it: the keys are true, but the chat has long gone on without them.
@@ -873,7 +883,7 @@ fn two_true_entries_under_one_number_end_the_trust_in_a_list() {
             };
             let made = {
                 let held = phone.core.recovery_hold(&passkey, now()).unwrap().0;
-                phone.core.recovery_create(&held, now())
+                phone.core.recovery_create(&held, None, now())
             }
             .unwrap();
             phone
@@ -1022,10 +1032,10 @@ fn a_restored_device_holds_what_it_is_shown_against_what_the_copy_says() {
 fn nothing_that_comes_in_makes_a_device_forget_what_it_knows_of_a_list() {
     let (mut ann, mut ben, _) = accepted();
     let mut thief = ben.again();
-    longer_list(&mut ben, 1);
+    let passkey = longer_list(&mut ben, 1);
     longer_list(&mut thief, 2);
     let shorter = ben.entries.clone();
-    let gone = without_passkey(&mut ben).unwrap().signed.entry;
+    let gone = without_passkey(&mut ben, passkey).unwrap().signed.entry;
     ben.core.list_accepted(&gone, now()).unwrap();
     ben.entries.push(gone);
     ann.learn(&ben);
@@ -1085,9 +1095,9 @@ fn nothing_that_comes_in_makes_a_device_forget_what_it_knows_of_a_list() {
 fn a_former_identity_comes_back_as_a_change_and_with_all_that_was_known() {
     let (mut ann, mut ben, _) = accepted();
     let mut thief = ben.again();
-    longer_list(&mut ben, 1);
+    let passkey = longer_list(&mut ben, 1);
     longer_list(&mut thief, 2);
-    let gone = without_passkey(&mut ben).unwrap().signed.entry;
+    let gone = without_passkey(&mut ben, passkey).unwrap().signed.entry;
     ben.core.list_accepted(&gone, now()).unwrap();
     ben.entries.push(gone);
     ann.learn(&ben);
@@ -1166,6 +1176,7 @@ fn an_answer_brings_one_new_identity_and_nobody_is_shut_out_by_many() {
             expects: None,
             copy: None,
             signer_copy: None,
+            touch: None,
         };
         entry.sign(&crypto, &keys, None).unwrap()
     };
@@ -1262,6 +1273,7 @@ fn false_first(account: Uid, device: Id) -> (Raw, SignatureKeyPair) {
         expects: None,
         copy: None,
         signer_copy: None,
+        touch: None,
     };
     (Raw(entry.sign(&crypto, &keys, None).unwrap()), keys)
 }
@@ -1291,14 +1303,14 @@ fn a_false_list_with_the_own_id_in_it_is_a_foreign_one_as_well() {
             output: Raw(vec![1; 32]),
         };
         let signed = [
-            ben.core.list_remove(device, now()).err(),
+            ben.core.list_remove(device, None, now()).err(),
             ben.core.list_replace(now()).err(),
             {
                 let held = ben.core.recovery_hold(&secret, now()).unwrap().0;
-                ben.core.recovery_create(&held, now())
+                ben.core.recovery_create(&held, None, now())
             }
             .err(),
-            ben.core.recovery_remove(&device, now()).err(),
+            ben.core.recovery_remove(&device, None, now()).err(),
         ];
         assert_eq!(signed, [Some(Error::DeviceNotActive); 4]);
         assert_eq!(told(&mut ben, &all[..1], now()), Err(Error::ListOlder));
@@ -1404,7 +1416,7 @@ fn a_device_does_not_forget_its_own_list_either() {
     };
     let made = {
         let held = ben.core.recovery_hold(&passkey, now()).unwrap().0;
-        ben.core.recovery_create(&held, now())
+        ben.core.recovery_create(&held, None, now())
     }
     .map(|_| ());
     assert_eq!(made, Err(Error::OwnListFraud));
@@ -1436,12 +1448,10 @@ fn an_entry_from_days_ahead_waits_and_accuses_nobody() {
     };
     let made = {
         let held = ben.core.recovery_hold(&passkey, late).unwrap().0;
-        ben.core.recovery_create(&held, late)
+        ben.core.recovery_create(&held, None, late)
     }
-    .unwrap()
-    .made
-    .signed
-    .entry;
+    .unwrap();
+    let (made, sealed) = (made.made.signed.entry, made.passkey.sealed);
     ben.core.list_accepted(&made, late).unwrap();
     let one = ben.entries[0].clone();
     let all = [&one, &made];
@@ -1469,7 +1479,7 @@ fn an_entry_from_days_ahead_waits_and_accuses_nobody() {
     );
     assert_eq!(cat.core.contact(&BEN.0, now()).state, ContactState::None);
     // The own list goes on when the own clock is behind again.
-    without_passkey(&mut ben).unwrap();
+    without_passkey(&mut ben, (1, sealed)).unwrap();
 }
 
 fn a_change() -> ChangeInput {

@@ -105,7 +105,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
       lists: {
         first: (now) => ask('lists.first', { now }),
         reset: (now) => ask('lists.reset', { now }),
-        remove: (of, now) => ask('lists.remove', { device: of, now }),
+        remove: (of, now, touch = null) => ask('lists.remove', { device: of, touch, now }),
         replace: (now) => ask('lists.replace', { now }),
         accepted: (entry) => ask('lists.accepted', { entry }),
         release: (entry) => ask('lists.release', { entry }),
@@ -118,7 +118,8 @@ export function openBy(connect: () => CoreDoor): OpenCore {
       link: {
         show: (now, entries) => ask('link.show', { now, entries }),
         read: (text, offer, now) => value('link.read', { text, offer, now }),
-        approve: (request, now, gone = null) => ask('link.approve', { request, gone, now }),
+        approve: (request, now, gone = null, touch = null) =>
+          ask('link.approve', { request, gone, touch, now }),
         finish: ({ entries, answer, join }, now) =>
           ask('link.finish', { entries, answer, join: { ...join, now } }),
       },
@@ -183,11 +184,11 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         hold: (secret, now) => value('recovery.hold', { secret, now }),
         letGo: (held) => nothing('recovery.letGo', { held }),
         begin: (now) => ask('recovery.begin', { now }),
-        create: (held, now) => ask('recovery.create', { held, now }),
+        create: (held, now, touch = null) => ask('recovery.create', { held, touch, now }),
         check: (held, given, now) => ask('recovery.check', { held, ...given, now }),
-        remove: (device, now) => ask('recovery.remove', { device, now }),
+        remove: (device, now, touch = null) => ask('recovery.remove', { device, touch, now }),
         open: (sealed, now) => ask('recovery.open', { sealed, now }),
-        keysFor: (entry, now) => ask('recovery.keysFor', { entry, now }),
+        turn: (given) => ask('recovery.turn', given),
         seen: (front, now) => ask('recovery.seen', { front, now }),
         // As one text each way, so that nothing in the lines is read as a form of ours.
         piece: ({ number, revision, lines }, now) =>

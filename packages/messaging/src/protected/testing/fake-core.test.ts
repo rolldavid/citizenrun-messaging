@@ -655,7 +655,7 @@ describe('the core of tests', () => {
 
     // The new device can be taken away, and cannot take away the old one.
     await expect(tablet.core.lists.remove(ann.core.device.device, NOW)).rejects.toMatchObject({
-      code: 'change_refused',
+      code: 'passkey_needed',
     });
     await ann.publish((await ann.core.lists.remove(tablet.core.device.device, NOW)).entry);
     await ben.learn(ANN);

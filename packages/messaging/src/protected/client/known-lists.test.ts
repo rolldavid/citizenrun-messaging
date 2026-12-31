@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { PROTECTED_LIMITS } from '../types.ts';
 import type { ProtectedCore, StateWrite, Uuid } from '../types.ts';
 import { kit } from '../testing/kit.ts';
-import { addPasskey, checkPasskey, hold, keyFor } from '../testing/passkeys.ts';
+import { addPasskey, checkPasskey, hold, keyFor, touch } from '../testing/passkeys.ts';
 
 // What a device knows of a list stays, whatever a server puts together. Both cores keep to it: the one of
 // the tests here, the real one in `test:checks`.
@@ -284,7 +284,8 @@ describe('a recovery key whose entry was sent when the application was closed', 
     );
     expect(contact.list?.hasRecoveryKey).toBe(true);
     expect(await again.recovery.state(now)).toMatchObject({ state: 'unfinished' });
-    const away = kept(await again.recovery.remove(half.passkey.device, now));
+    const by = await touch(again, 1, half.passkey, now);
+    const away = kept(await again.recovery.remove(half.passkey.device, now, by));
     kept(await again.lists.accepted(away.entry));
     const whole = kept(await addPasskey(again, 1, now));
     expect(whole.passkey.device).not.toBe(half.passkey.device);
@@ -301,13 +302,16 @@ describe('a recovery key whose entry was sent when the application was closed', 
     // The tablet does not know whether it was finished, and takes it away for its own person.
     await learn(fresh, ADA, [...entries, half]);
     expect(await fresh.recovery.state(now)).toMatchObject({ state: 'unavailable_here' });
-    const away = (await fresh.recovery.remove(one.device, now)).entry;
+    const by = await touch(fresh, 1, one, now);
+    const away = (await fresh.recovery.remove(one.device, now, by)).entry;
     await fresh.lists.accepted(away);
-    const whole = await addPasskey(fresh, 2, now);
+    // The first device, or a passkey, or some days: the tablet has none of them.
+    await expect(addPasskey(fresh, 2, now)).rejects.toMatchObject(refused('passkey_needed'));
+    const whole = await addPasskey(fresh, 2, now + 7 * 86_400);
     await fresh.lists.accepted(whole.entry);
     expect((await checkPasskey(fresh, 2, whole, now)).opens).toBe(true);
     expect(await fresh.recovery.state(now)).toMatchObject({ state: 'ready' });
-    await learn(old, ADA, [...entries, half, away, whole.entry]);
+    await learn(old, ADA, [...entries, half, away, whole.entry], now + 7 * 86_400);
     expect(await old.recovery.state(now)).toMatchObject({ state: 'unavailable_here' });
   });
 });
@@ -355,7 +359,12 @@ describe('the recovery key of a device', () => {
     const own = (
       await back.recovery.restore(
         await hold(back, 1, now),
-        { entries: list, passkey: given.sealed, copy, front: null },
+        {
+          entries: list,
+          passkey: given.sealed,
+          copies: [{ version: 1, sealed: copy }],
+          fronts: [],
+        },
         now,
       )
     ).entry;
@@ -404,7 +413,8 @@ describe('an entry a device has signed', () => {
     // What was stored goes out again, and counts.
     keep(await again.lists.accepted(one.entry));
     expect(keep(await checkPasskey(again, 1, one, now)).opens).toBe(true);
-    expect((await again.recovery.remove(one.passkey.device, now)).view.number).toBe(3);
+    const by = await touch(again, 1, one.passkey, now);
+    expect((await again.recovery.remove(one.passkey.device, now, by)).view.number).toBe(3);
   });
 
   it('is given up by name when the server has refused it and the person asks again', async () => {

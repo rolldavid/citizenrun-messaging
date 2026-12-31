@@ -14,7 +14,7 @@ use crate::json::{Hex, Raw, Uid};
 use crate::limits::COUNT_MAX;
 use crate::lists::claims;
 use crate::log::{LogName, LogProof, SignedState};
-use crate::recovery::{Given, PasskeySecret};
+use crate::recovery::{Given, PasskeySecret, Touch};
 
 fn read<T: DeserializeOwned>(input: Value) -> Result<T> {
     serde_json::from_value(input).map_err(|_| Error::Malformed)
@@ -86,6 +86,7 @@ struct ReadCode {
 struct Approve {
     request: Uid,
     gone: Option<Uid>,
+    touch: Option<Touch>,
     now: u64,
 }
 #[derive(Deserialize)]
@@ -95,8 +96,9 @@ struct Finish {
     join: JoinInput,
 }
 #[derive(Deserialize)]
-struct OfDevice {
+struct OffList {
     device: Uid,
+    touch: Option<Touch>,
     now: u64,
 }
 #[derive(Deserialize)]
@@ -222,8 +224,8 @@ impl Core {
             }
             "lists.replace" => with_copy(self.list_replace(read::<Now>(input)?.now)?),
             "lists.remove" => {
-                let of: OfDevice = read(input)?;
-                with_copy(self.list_remove(of.device.0, of.now)?)
+                let of: OffList = read(input)?;
+                with_copy(self.list_remove(of.device.0, of.touch.as_ref(), of.now)?)
             }
             "lists.accepted" => {
                 let of: OfEntry = read(input)?;
@@ -266,7 +268,12 @@ impl Core {
             "link.approve" => {
                 let approve: Approve = read(input)?;
                 let gone = approve.gone.map(|gone| gone.0);
-                let approval = self.link_approve(&approve.request.0, gone, approve.now)?;
+                let approval = self.link_approve(
+                    &approve.request.0,
+                    gone,
+                    approve.touch.as_ref(),
+                    approve.now,
+                )?;
                 Ok(json!({
                     "entry": answer(Raw(approval.entry.entry))?,
                     "answer": answer(Raw(approval.answer))?,
@@ -433,8 +440,8 @@ impl Core {
                 Ok(json!({ "copy": answer(self.recovery_begin(read::<Now>(input)?.now)?)? }))
             }
             "recovery.create" => {
-                let of: HeldNow = read(input)?;
-                let setup = self.recovery_create(&of.held.0, of.now)?;
+                let of: Create = read(input)?;
+                let setup = self.recovery_create(&of.held.0, of.touch.as_ref(), of.now)?;
                 let mut made = with_copy(setup.made)?;
                 made["passkey"] = answer(setup.passkey)?;
                 Ok(made)
@@ -445,17 +452,19 @@ impl Core {
                 Ok(json!({ "opens": opens }))
             }
             "recovery.remove" => {
-                let of: OfDevice = read(input)?;
-                with_copy(self.recovery_remove(&of.device.0, of.now)?)
+                let of: OffList = read(input)?;
+                with_copy(self.recovery_remove(&of.device.0, of.touch.as_ref(), of.now)?)
             }
             "recovery.open" => {
                 let of: SealedNow = read(input)?;
                 self.recovery_open(&of.sealed.0, of.now)?;
                 Ok(Value::Object(Map::new()))
             }
-            "recovery.keysFor" => {
-                let keys = self.recovery_keys_for(&read::<OfEntry>(input)?.entry.0)?;
-                Ok(json!({ "copy": answer(keys)? }))
+            "recovery.turn" => {
+                let of: Turn = read(input)?;
+                let front = of.front.as_ref().map(|front| &front.0[..]);
+                let (keys, front) = self.recovery_turn(of.from, front)?;
+                Ok(json!({ "copy": answer(keys)?, "front": answer(front)? }))
             }
             "recovery.seen" => {
                 let of: Seen = read(input)?;
@@ -543,9 +552,15 @@ struct Hold {
     now: u64,
 }
 #[derive(Deserialize)]
-struct HeldNow {
+struct Create {
     held: Uid,
+    touch: Option<Touch>,
     now: u64,
+}
+#[derive(Deserialize)]
+struct Turn {
+    from: u32,
+    front: Option<Raw>,
 }
 #[derive(Deserialize)]
 struct LetGo {
@@ -559,12 +574,17 @@ struct Check {
     now: u64,
 }
 #[derive(Deserialize)]
+struct OldKey {
+    version: u32,
+    sealed: Raw,
+}
+#[derive(Deserialize)]
 struct Back {
     held: Uid,
     entries: Vec<Raw>,
     passkey: Raw,
-    copy: Option<Raw>,
-    front: Option<Raw>,
+    copies: Vec<OldKey>,
+    fronts: Vec<Raw>,
     gone: Option<Uid>,
     now: u64,
 }
@@ -573,8 +593,12 @@ impl Back {
         Given {
             entries: std::mem::take(&mut self.entries),
             passkey: &self.passkey.0,
-            copy: self.copy.as_ref().map(|copy| &copy.0[..]),
-            front: self.front.as_ref().map(|front| &front.0[..]),
+            copies: self
+                .copies
+                .iter()
+                .map(|copy| (copy.version, &copy.sealed.0[..]))
+                .collect(),
+            fronts: self.fronts.iter().map(|front| &front.0[..]).collect(),
         }
     }
 }

@@ -333,6 +333,11 @@ export const PROTECTED_ERRORS = [
   /** This passkey, browser or phone gives no secret for an archive. */
   'passkey_unsupported',
   'passkey_cancelled',
+  /**
+   * This device came onto the list a short time ago, so this takes the touch of a passkey that is on it, or
+   * some days. Nothing was signed. See `PasskeyTouch`.
+   */
+  'passkey_needed',
   /** The key of the system's store is gone or locked. */
   'keys_unavailable',
   'state_old',
@@ -401,6 +406,8 @@ export type ListEntryView = {
   by: Uuid;
   /** Whose place was taken: for `swap` and `recovery_replace` alone. */
   gone: Uuid | null;
+  /** The recovery key whose passkey was touched for it, beside the device that signed. */
+  touchedBy: Uuid | null;
   time: UnixSeconds;
 };
 
@@ -473,9 +480,9 @@ export type CopyKeys = {
   keys: readonly { to: Uuid; sealed: Uint8Array }[];
 };
 /**
- * `copy` is null when this device has no key of the copy, or an old one. When the server says that there is
- * a copy: `recovery.open` with the key it has for this device, then `recovery.keysFor` the same entry. If
- * that is `copy_key_unavailable`, the entry goes with `copy: 'aside'`.
+ * `copy` is null when this device has no key of the copy, or an old one, when it takes off itself, and when
+ * the last passkey goes. The entry goes to the server as it is. Unless there are keys with it, a copy is due
+ * after somebody went: the next device makes the key (`recovery.turn`) before it writes.
  */
 export type EntryWithCopy = SignedEntry & { copy: CopyKeys | null };
 
@@ -1110,6 +1117,17 @@ export const PASSKEY_PRF_SALT = 'protected-chat recovery v1';
  */
 export type HeldPasskey = Uuid;
 
+/**
+ * "With the touch of a passkey": its signing key signs the same entry beside the device. `held` is what was
+ * touched, `passkey` the `sealed` of its `SealedPasskey`, as the server has it.
+ *
+ * Who came first wins. A device takes off itself and every one that came after it, whenever it wants. For an
+ * earlier one, and for a passkey, it has to be on the list for `newDeviceNoticeSeconds`, or a passkey of the
+ * list is touched. A passkey is added by the first device of the list as well. Without that the call is
+ * `passkey_needed`.
+ */
+export type PasskeyTouch = { held: HeldPasskey; passkey: Uint8Array };
+
 /** What the server keeps of one passkey for as long as its key is on the list. */
 export type SealedPasskey = {
   /** The id of the recovery key on the list. */
@@ -1138,6 +1156,11 @@ export type ArchiveFront = {
   revision: number;
   /** The pieces that belong to it, the highest number first. */
   pieces: readonly { number: number; revision: number }[];
+  /**
+   * A device of the list signed this one, and nobody can read it: `data` is empty, and `pieces` are those
+   * known before. The next front comes after it all the same, written from what this device has.
+   */
+  isDamaged: boolean;
 };
 
 export type RecoveryView = {
@@ -1154,6 +1177,22 @@ export type RecoveryView = {
    * `front`: the revision of the newest front this device read or knows to be taken, null before that.
    */
   copy: { version: number; isKeyOld: boolean; front: number | null } | null;
+};
+
+/** What the server gives to whoever touches a passkey: the list and the copy that belong together. */
+export type GivenBack = {
+  /** The whole list. */
+  entries: readonly Uint8Array[];
+  /** `sealed` of `SealedPasskey`. */
+  passkey: Uint8Array;
+  /**
+   * The keys of the copy that were sealed for this passkey, the newest first, each with the version that the
+   * server names beside it. Empty when there is no copy. The newest that opens counts, so that one that a
+   * thief made for nobody hides nothing.
+   */
+  copies: readonly { version: number; sealed: Uint8Array }[];
+  /** The newest first. Empty when there is none. */
+  fronts: readonly Uint8Array[];
 };
 
 export type RecoveredDevice = Moved & {
@@ -1251,8 +1290,11 @@ export interface ProtectedCore {
     first(now: UnixSeconds): Promise<SignedEntry>;
     /** A new identity after all devices were lost. */
     reset(now: UnixSeconds): Promise<SignedEntry>;
-    /** Of the copy: read its newest front first (`recovery.seen`), for the new key names it. */
-    remove(device: Uuid, now: UnixSeconds): Promise<EntryWithCopy>;
+    /**
+     * Of the copy: read its newest front first (`recovery.seen`), for the new key names it. A device that
+     * takes off itself makes no key, for it would know it: the next one does (`recovery.turn`).
+     */
+    remove(device: Uuid, now: UnixSeconds, touch?: PasskeyTouch | null): Promise<EntryWithCopy>;
     /** This device, whose keys lost their place, under new keys. */
     replace(now: UnixSeconds): Promise<EntryWithCopy>;
     /**
@@ -1298,8 +1340,14 @@ export interface ProtectedCore {
     /**
      * After the person unlocked the phone. `gone`: the one device that goes for the new one. Only a full list
      * allows it, and wants it: without it `approve` is `too_many_devices` there. Never this device itself.
+     * `touch` as for `lists.remove`, when `gone` came before this device.
      */
-    approve(request: Uuid, now: UnixSeconds, gone?: Uuid | null): Promise<LinkApproval>;
+    approve(
+      request: Uuid,
+      now: UnixSeconds,
+      gone?: Uuid | null,
+      touch?: PasskeyTouch | null,
+    ): Promise<LinkApproval>;
     /** The new device. `entries` are the whole list, the own one included. */
     finish(
       input: {
@@ -1435,7 +1483,10 @@ export interface ProtectedCore {
   readonly recovery: {
     state(now: UnixSeconds): Promise<RecoveryView>;
 
-    /** Takes in what a passkey gave, once for all calls that follow. One at a time: a second ends the first. */
+    /**
+     * Takes in what a passkey gave, once for all calls that follow. Two at a time, for a new passkey is added
+     * with the touch of one that is there: a third ends the first.
+     */
     hold(
       secret: PasskeySecret,
       now: UnixSeconds,
@@ -1450,20 +1501,28 @@ export interface ProtectedCore {
     begin(now: UnixSeconds): Promise<Moved & { copy: CopyKeys }>;
     /**
      * Puts a passkey on the list. Begins a copy when this device knows of none. With an old key of the copy
-     * it is `copy_key_unavailable`.
+     * it is `copy_key_unavailable`. `touch`: another passkey, one that is on the list already.
      */
-    create(held: HeldPasskey, now: UnixSeconds): Promise<RecoverySetup>;
+    create(
+      held: HeldPasskey,
+      now: UnixSeconds,
+      touch?: PasskeyTouch | null,
+    ): Promise<RecoverySetup>;
     /**
      * Whether the passkey really opens everything, with the bytes as the server gives them back. "Ready" is
-     * shown only after it. With the same `held` as `create`, so there is no second touch.
+     * shown only after it. With the same `held` as `create`, so there is no second touch. A device without
+     * the key of the copy, or with an older one, has it from here on.
      */
     check(
       held: HeldPasskey,
       given: { passkey: Uint8Array; copy: Uint8Array },
       now: UnixSeconds,
     ): Promise<Moved & { opens: boolean }>;
-    /** Takes one passkey off the list. With the last one the server sets the copy aside. */
-    remove(device: Uuid, now: UnixSeconds): Promise<EntryWithCopy>;
+    /**
+     * Takes one passkey off the list. With the last one the server sets the copy aside. `touch` may be the
+     * one of the very passkey that goes.
+     */
+    remove(device: Uuid, now: UnixSeconds, touch?: PasskeyTouch | null): Promise<EntryWithCopy>;
 
     /**
      * The key of the copy as the server has it for this device: after a linking, after another device has
@@ -1472,10 +1531,16 @@ export interface ProtectedCore {
      */
     open(sealed: Uint8Array, now: UnixSeconds): Promise<Moved>;
     /**
-     * The keys that go with an entry this device signed and the server has not taken yet, once more: after an
-     * `open`. Called again for the same entry it gives the same new version.
+     * The next version of the key for everybody on the list, without an entry: somebody went from the list and
+     * nobody has made one since (`isKeyOld`), or the newest does not open here. `from` is the version that the
+     * server has, `front` its newest front, null when there is none; what the front says is answered. The new
+     * key counts after `open` with the own one, once the server has taken it. When another device was faster
+     * the server refuses, and its key is opened in place of this one.
      */
-    keysFor(entry: Uint8Array, now: UnixSeconds): Promise<Moved & { copy: CopyKeys }>;
+    turn(given: {
+      from: number;
+      front: Uint8Array | null;
+    }): Promise<Moved & { copy: CopyKeys; front: ArchiveFront | null }>;
 
     /**
      * The front as the server has it, null when there is none yet. An active device reads it before it
@@ -1514,18 +1579,13 @@ export interface ProtectedCore {
      * A device without any other one comes back. Nothing is asked of the person again: until the server has
      * taken the entry this may be called as often as needed, also with a longer list, and it gives the same
      * entry. For another `gone` the first one is given up with `lists.release`, else it is `entry_pending`.
-     * `list_older`: the server gave a shorter list than the copy knows, and nothing was signed. After
-     * `lists.accepted` the device is `active` and reads the pieces, the newest first.
+     * `list_older`: the server gave a shorter list than the copy knows, and nothing was signed. When the key
+     * is due, this device makes the next one with its entry. After `lists.accepted` the device is `active`
+     * and reads the pieces, the newest first.
      */
     restore(
       held: HeldPasskey,
-      given: {
-        entries: readonly Uint8Array[];
-        /** `sealed` of `SealedPasskey`. */
-        passkey: Uint8Array;
-        /** The key of the copy as it was sealed for this passkey, null when there is no copy. */
-        copy: Uint8Array | null;
-        front: Uint8Array | null;
+      given: GivenBack & {
         /**
          * The one device the person gives up for this one. Only a full list allows it, and wants it:
          * without it `restore` throws `too_many_devices` there.
@@ -1537,16 +1597,12 @@ export interface ProtectedCore {
 
     /**
      * After a fresh start: the copy of a former identity, to read and never to write. `entries` is the list
-     * of then. Kept in the memory alone, until `leaveFormer` or the core is closed.
+     * of then, and neither `copies` nor `fronts` is empty. Kept in the memory alone, until `leaveFormer` or
+     * the core is closed.
      */
     readFormer(
       held: HeldPasskey,
-      given: {
-        entries: readonly Uint8Array[];
-        passkey: Uint8Array;
-        copy: Uint8Array;
-        front: Uint8Array;
-      },
+      given: GivenBack,
       now: UnixSeconds,
     ): Promise<{ front: ArchiveFront }>;
     leaveFormer(): Promise<void>;

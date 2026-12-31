@@ -1303,7 +1303,9 @@ fn a_text_of_a_false_device_is_not_shown_and_stops_nobody() {
 fn a_person_without_a_device_holds_nobody_up() {
     let mut world = World::group(&GROUP);
     let cats = world.device(CAT);
-    let out = world.phones[CAT].list_remove(cats.device.0, now()).unwrap();
+    let out = world.phones[CAT]
+        .list_remove(cats.device.0, None, now())
+        .unwrap();
     let entries = vec![world.entries[CAT].clone(), Raw(out.signed.entry)];
     for who in [ANN, BEN, DAN] {
         learn(&mut world.phones[who], id(CAT), entries.clone());
@@ -1338,11 +1340,15 @@ fn a_person_with_two_lists_holds_nobody_up_and_is_named() {
     twin.begin(now()).unwrap();
     let cats = world.device(CAT).device.0;
     let one = world.phones[CAT]
-        .list_remove(cats, now())
+        .list_remove(cats, None, now())
         .unwrap()
         .signed
         .entry;
-    let two = twin.list_remove(cats, now() + 1).unwrap().signed.entry;
+    let two = twin
+        .list_remove(cats, None, now() + 1)
+        .unwrap()
+        .signed
+        .entry;
     for who in [ANN, BEN, DAN] {
         for entry in [&one, &two] {
             let entries = vec![other[0].clone(), Raw(entry.clone())];
@@ -2391,7 +2397,7 @@ fn a_list_number_that_never_was_ends_the_period() {
         };
         let made = {
             let held = world.phones[CAT].recovery_hold(&secret, now()).unwrap().0;
-            world.phones[CAT].recovery_create(&held, now())
+            world.phones[CAT].recovery_create(&held, None, now())
         }
         .unwrap();
         let second = Raw(made.made.signed.entry);

@@ -52,6 +52,7 @@ errors! {
     LogProofInvalid = "log_proof_invalid",
     LogSplit = "log_split",
     FileDamaged = "file_damaged",
+    PasskeyNeeded = "passkey_needed",
     ArchiveDamaged = "archive_damaged",
     ArchiveOlder = "archive_older",
     ArchiveFull = "archive_full",

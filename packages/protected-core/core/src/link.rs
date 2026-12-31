@@ -18,7 +18,7 @@ use crate::json::{base64, unbase64, Hex, Raw, Uid};
 use crate::limits::{max, CONTRACT_VERSION, LINK_ANSWER_SECONDS, LINK_SECONDS};
 use crate::lists::{claims, comer_content, sign_comer, Action, Class, Comer, List, COMER, NO_LIST};
 use crate::names::{read_package, Name};
-use crate::recovery::{CopyKeys, EntryWithCopy};
+use crate::recovery::{CopyKeys, EntryWithCopy, Touch};
 use crate::state::DeviceState;
 use crate::wire::{Format, Hash, Id, Reader, Writer};
 
@@ -338,6 +338,7 @@ impl Core {
         &mut self,
         request: &Id,
         gone: Option<Id>,
+        touch: Option<&Touch>,
         now: u64,
     ) -> Result<LinkApproval> {
         self.must_be_active()?;
@@ -356,6 +357,7 @@ impl Core {
             .find(|(_, chat)| chat.binding.kind == Kind::Own)
             .map(|(id, _)| Uid(*id))
             .ok_or(Error::ChatNotOpen)?;
+        let touch = self.touch(touch, now)?;
         let own_list = self.own()?;
         match gone {
             None if own_list.is_full() => return Err(Error::TooManyDevices),
@@ -369,7 +371,7 @@ impl Core {
         };
         let entry = match signed.filter(is_same) {
             Some(entry) => self.signed(entry)?,
-            None => self.sign_in_place(
+            None => self.sign_with(
                 if gone.is_some() {
                     Action::Swap
                 } else {
@@ -385,6 +387,7 @@ impl Core {
                     copy: &offer.copy,
                 }),
                 gone,
+                touch.as_ref(),
                 now,
             )?,
         };

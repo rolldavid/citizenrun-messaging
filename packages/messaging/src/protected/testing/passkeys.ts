@@ -1,8 +1,10 @@
 import type {
   CopyKeys,
   PasskeySecret,
+  PasskeyTouch,
   ProtectedCore,
   RecoverySetup,
+  SealedPasskey,
   UnixSeconds,
   Uuid,
 } from '../types.ts';
@@ -21,8 +23,18 @@ export async function addPasskey(
   core: ProtectedCore,
   byte: number,
   now: UnixSeconds,
+  by?: PasskeyTouch,
 ): Promise<RecoverySetup> {
-  return core.recovery.create(await hold(core, byte, now), now);
+  return core.recovery.create(await hold(core, byte, now), now, by);
+}
+/** The passkey is touched beside the device, for what the device may not do alone. */
+export async function touch(
+  core: ProtectedCore,
+  byte: number,
+  { sealed }: SealedPasskey,
+  now: UnixSeconds,
+): Promise<PasskeyTouch> {
+  return { held: await hold(core, byte, now), passkey: sealed };
 }
 /** The key of the copy that was sealed for one of the list. */
 export function keyFor(copy: CopyKeys | null, to: Uuid): Uint8Array {

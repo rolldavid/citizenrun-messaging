@@ -13,7 +13,8 @@ use protected_core::json::{base64, unbase64, Raw, Uid};
 use protected_core::link::{LinkApproval, LinkCode, Offer};
 use protected_core::lists::{claims, hash_of, sign_comer, Action, Class, NO_LIST};
 use protected_core::recovery::{
-    CopyKeys, Given, PasskeySecret, RecoverySetup, RecoveryState, Restored, SealedPasskey,
+    CopyKeys, EntryWithCopy, Given, PasskeySecret, RecoverySetup, RecoveryState, Restored,
+    SealedPasskey, Touch,
 };
 use protected_core::state::{DeviceRecord, DeviceState, Sealer};
 use protected_core::wire::{id_of, Reader};
@@ -128,7 +129,9 @@ fn a_device_comes_in_by_its_code_and_reads_the_own_group() {
     assert_eq!(view.device.0, new.name().device);
     // The copy begins with the first device that comes in.
     old.recovery_begin(now()).unwrap();
-    let approval = old.link_approve(&code.request.0, None, now()).unwrap();
+    let approval = old
+        .link_approve(&code.request.0, None, None, now())
+        .unwrap();
     println!("an answer is {} bytes", approval.answer.len());
     // The own list moves when the server has taken the entry, not before.
     assert_eq!(old.own_list(now()).unwrap().number, 1);
@@ -165,12 +168,22 @@ fn a_device_comes_in_by_its_code_and_reads_the_own_group() {
             .unwrap_err(),
         Error::LinkMismatch
     );
-    assert!(old.link_approve(&code.request.0, None, now()).is_err());
+    assert!(old
+        .link_approve(&code.request.0, None, None, now())
+        .is_err());
 }
 
 fn create(core: &mut Core, byte: u8) -> Result<RecoverySetup, Error> {
     let (held, _) = core.recovery_hold(&with_passkey(byte), now()).unwrap();
-    core.recovery_create(&held, now())
+    core.recovery_create(&held, None, now())
+}
+/// Its own touch takes the passkey off.
+fn without(core: &mut Core, byte: u8, setup: &RecoverySetup) -> Result<EntryWithCopy, Error> {
+    let touch = Touch {
+        held: Uid(core.recovery_hold(&with_passkey(byte), now()).unwrap().0),
+        passkey: setup.passkey.sealed.clone(),
+    };
+    core.recovery_remove(&setup.passkey.device.0, Some(&touch), now())
 }
 fn check(core: &mut Core, byte: u8, setup: &RecoverySetup) -> Result<bool, Error> {
     let (held, _) = core.recovery_hold(&with_passkey(byte), now()).unwrap();
@@ -185,7 +198,7 @@ fn key_for(copy: &Option<CopyKeys>, to: Uid) -> Vec<u8> {
 fn restore(
     core: &mut Core,
     byte: u8,
-    (sealed, copy): (&SealedPasskey, &[u8]),
+    (sealed, version, copy): (&SealedPasskey, u32, &[u8]),
     list: &[Raw],
     front: Option<&[u8]>,
 ) -> Result<Restored, Error> {
@@ -193,8 +206,8 @@ fn restore(
     let given = Given {
         entries: list.to_vec(),
         passkey: &sealed.sealed.0,
-        copy: Some(copy),
-        front,
+        copies: vec![(version, copy)],
+        fronts: front.into_iter().collect(),
     };
     core.recovery_restore(&held, given, None, now())
 }
@@ -241,7 +254,7 @@ fn a_server_cannot_put_a_device_of_its_own_in_the_place_of_the_new_one() {
         assert_eq!(read.unwrap_err(), Error::LinkMismatch);
     }
     assert_eq!(
-        old.link_approve(&code.request.0, None, now()).err(),
+        old.link_approve(&code.request.0, None, None, now()).err(),
         Some(Error::LinkMismatch)
     );
     // A code of somebody else's account, scanned by mistake.
@@ -282,7 +295,9 @@ fn a_new_device_signs_for_one_list_alone() {
     new.link_show(&entries, now()).unwrap();
     let code = new.link_show(&entries, now()).unwrap();
     read(&mut old, &code).unwrap();
-    let approval = old.link_approve(&code.request.0, None, now()).unwrap();
+    let approval = old
+        .link_approve(&code.request.0, None, None, now())
+        .unwrap();
     let all = [entries[0].clone(), Raw(approval.entry.entry.clone())];
     let (entry, _) = claims(&all[1].0).unwrap();
     assert_eq!(entry.expects, Some(identity));
@@ -296,7 +311,9 @@ fn a_server_cannot_answer_for_the_old_device() {
     let mut new = device(ANN);
     let code = new.link_show(&entries, now()).unwrap();
     read(&mut old, &code).unwrap();
-    let approval = old.link_approve(&code.request.0, None, now()).unwrap();
+    let approval = old
+        .link_approve(&code.request.0, None, None, now())
+        .unwrap();
     entries.push(Raw(approval.entry.entry.clone()));
 
     // The server makes an account of its own, gives that list to a device, and takes its offer, code unseen.
@@ -306,7 +323,7 @@ fn a_server_cannot_answer_for_the_old_device() {
     let seen = new_code_with_another_secret(&offered);
     read(&mut server, &seen).unwrap();
     let forged = server
-        .link_approve(&offered.request.0, None, now())
+        .link_approve(&offered.request.0, None, None, now())
         .unwrap();
     theirs.push(Raw(forged.entry.entry.clone()));
     let error = asked.link_finish(&theirs, &forged.answer, join_of(&forged));
@@ -360,11 +377,14 @@ fn a_refused_entry_is_made_again_and_random_bytes_are_refused() {
     let mut new = device(ANN);
     let code = new.link_show(&entries, now()).unwrap();
     read(&mut old, &code).unwrap();
-    let refused = old.link_approve(&code.request.0, None, now()).unwrap();
+    let refused = old
+        .link_approve(&code.request.0, None, None, now())
+        .unwrap();
     // The server said no: something else came first.
     old.chat_dropped(&OWN.0, refused.own_change.attempt)
         .unwrap();
-    old.link_approve(&code.request.0, None, now()).unwrap();
+    old.link_approve(&code.request.0, None, None, now())
+        .unwrap();
 
     let mut seed = 7u32;
     for length in 0..400 {
@@ -428,7 +448,9 @@ fn two_devices_by(shown: fn(&mut Core, LinkCode) -> LinkCode) -> (Core, Core, Ve
     let code = new.link_show(&entries, now()).unwrap();
     let code = shown(&mut new, code);
     read(&mut old, &code).unwrap();
-    let approval = old.link_approve(&code.request.0, None, now()).unwrap();
+    let approval = old
+        .link_approve(&code.request.0, None, None, now())
+        .unwrap();
     entries.push(Raw(approval.entry.entry.clone()));
     old.list_accepted(&entries[1].0, now()).unwrap();
     let change = approval.own_change.change.clone();
@@ -451,7 +473,9 @@ fn an_answer_of_the_last_minute_is_still_taken() {
     let mut new = device(ANN);
     let code = new.link_show(&entries, now()).unwrap();
     read(&mut old, &code).unwrap();
-    let approval = old.link_approve(&code.request.0, None, now()).unwrap();
+    let approval = old
+        .link_approve(&code.request.0, None, None, now())
+        .unwrap();
     entries.push(Raw(approval.entry.entry.clone()));
     let at = |later| JoinInput {
         now: code.expires_at - 600 + later,
@@ -475,7 +499,7 @@ fn a_restore_notices_that_the_list_was_cut_off() {
     let early_key = key_for(&setup.made.copy, passkey.device);
     let early = old.recovery_front("early", now()).unwrap().bytes.0;
     old.recovery_taken(1).unwrap();
-    let gone = old.list_remove(new.name().device, now()).unwrap();
+    let gone = old.list_remove(new.name().device, None, now()).unwrap();
     old.list_accepted(&gone.signed.entry, now()).unwrap();
     list.push(Raw(gone.signed.entry.clone()));
     let late_key = key_for(&gone.copy, passkey.device);
@@ -483,14 +507,18 @@ fn a_restore_notices_that_the_list_was_cut_off() {
 
     // With the newest key nothing is signed over the entry that is missing.
     let mut back = device(ANN);
-    let newest = (passkey, &late_key[..]);
+    let newest = (passkey, 2, &late_key[..]);
     let refused = restore(&mut back, 3, newest, &cut, Some(&late));
     assert_eq!(refused.err(), Some(Error::ListOlder));
     assert_eq!(back.state(), DeviceState::New);
-    // The key of before is over as soon as the whole list is there.
-    let before = (passkey, &early_key[..]);
-    let refused = restore(&mut back, 3, before, &list, Some(&early));
-    assert_eq!(refused.err(), Some(Error::ArchiveOlder));
+    // With the key of before nobody goes on. Whether there is a later one only the server can say: a device
+    // that leaves by itself makes none. So whoever comes makes the next one, and reads what there is.
+    let before = (passkey, 1, &early_key[..]);
+    let mut other = device(ANN);
+    let made = restore(&mut other, 3, before, &list, Some(&early)).unwrap();
+    assert_eq!(made.front.unwrap().data, "early");
+    let keys = made.copy.unwrap();
+    assert_eq!((keys.version, keys.from), (2, 1));
     let done = restore(&mut back, 3, newest, &list, Some(&late)).unwrap();
     assert_eq!(done.front.unwrap().data, "late");
 
@@ -518,9 +546,11 @@ fn a_device_comes_by_its_code_in_the_place_of_another() {
         read(&mut old, &code).unwrap();
         // There is room: nobody has to go for it.
         let gone = Some(old.name().device);
-        let early = old.link_approve(&code.request.0, gone, now());
+        let early = old.link_approve(&code.request.0, gone, None, now());
         assert_eq!(early.err(), Some(Error::ListInvalid));
-        let approval = old.link_approve(&code.request.0, None, now()).unwrap();
+        let approval = old
+            .link_approve(&code.request.0, None, None, now())
+            .unwrap();
         entries.push(Raw(approval.entry.entry.clone()));
         old.list_accepted(&approval.entry.entry, now()).unwrap();
         let change = approval.own_change.change;
@@ -531,16 +561,16 @@ fn a_device_comes_by_its_code_in_the_place_of_another() {
     let mut new = device(ANN);
     let code = code_of(&mut new, &entries);
     read(&mut old, &code).unwrap();
-    let full = old.link_approve(&code.request.0, None, now());
+    let full = old.link_approve(&code.request.0, None, None, now());
     assert_eq!(full.err(), Some(Error::TooManyDevices));
     // Neither itself nor somebody who is not there.
     for gone in [old.name().device, new.name().device] {
-        let refused = old.link_approve(&code.request.0, Some(gone), now());
+        let refused = old.link_approve(&code.request.0, Some(gone), None, now());
         assert_eq!(refused.err(), Some(Error::ListInvalid));
     }
     let gone = others[1];
     let approval = old
-        .link_approve(&code.request.0, Some(gone), now())
+        .link_approve(&code.request.0, Some(gone), None, now())
         .unwrap();
     let view = &approval.entry.view;
     assert_eq!((view.action, view.gone), (Action::Swap, Some(Uid(gone))));
@@ -548,10 +578,10 @@ fn a_device_comes_by_its_code_in_the_place_of_another() {
     // Another one in its place is another entry under the same number.
     old.chat_dropped(&OWN.0, approval.own_change.attempt)
         .unwrap();
-    let other = old.link_approve(&code.request.0, Some(others[2]), now());
+    let other = old.link_approve(&code.request.0, Some(others[2]), None, now());
     assert_eq!(other.err(), Some(Error::EntryPending));
     let approval = old
-        .link_approve(&code.request.0, Some(gone), now())
+        .link_approve(&code.request.0, Some(gone), None, now())
         .unwrap();
 
     // The one that goes has no key of the copy any more, and no place in the own group.
@@ -619,7 +649,7 @@ fn a_device_signs_one_entry_for_each_number() {
     for _ in 0..2 {
         let second = create(&mut old, 1);
         assert_eq!(second.err(), Some(Error::EntryPending));
-        let second = old.list_remove(new.name().device, now());
+        let second = old.list_remove(new.name().device, None, now());
         assert_eq!(second.err(), Some(Error::EntryPending));
         assert_eq!(old.list_replace(now()).err(), Some(Error::EntryPending));
         old = restarted(&mut old, &mut kept);
@@ -630,18 +660,18 @@ fn a_device_signs_one_entry_for_each_number() {
     list.push(Raw(first.made.signed.entry.clone()));
     // The list has come as far, so the next number is free.
     let gone = old
-        .list_remove(new.name().device, now())
+        .list_remove(new.name().device, None, now())
         .unwrap()
         .signed
         .entry;
-    let key = first.passkey.device.0;
-    let refused = old.recovery_remove(&key, now()).err();
+
+    let refused = without(&mut old, 1, &first).err();
     assert_eq!(refused, Some(Error::EntryPending));
     old = restarted(&mut old, &mut kept);
     // The server took it, and its answer was lost: it stands on the list that is learned.
     list.push(Raw(gone));
     assert_eq!(learnt(&mut old, &list).list.unwrap().number, 4);
-    old.recovery_remove(&key, now()).unwrap();
+    without(&mut old, 1, &first).unwrap();
 }
 
 #[test]
@@ -674,7 +704,7 @@ fn an_entry_that_was_refused_is_given_up_by_name_and_remembered() {
     old = restarted(&mut old, &mut kept);
     assert!(old.contact(&ANN.0, now()).is_own_second);
     assert_eq!(
-        old.recovery_remove(&second.passkey.device.0, now()).err(),
+        without(&mut old, 1, &second).err(),
         None,
         "taking something off stays possible"
     );
@@ -692,7 +722,8 @@ fn an_entry_that_was_refused_is_given_up_by_name_and_remembered() {
 fn an_entry_of_another_device_under_the_number_frees_the_next_one() {
     let (mut old, mut new, mut list) = two_devices();
     let mine = create(&mut old, 1).unwrap();
-    let theirs = create(&mut new, 2).unwrap().made.signed.entry;
+    let theirs = new.list_replace(now()).unwrap().signed;
+    let (new, theirs) = (theirs.view.device.0, theirs.entry);
     list.push(Raw(theirs));
     let seen = learnt(&mut old, &list);
     assert_eq!(
@@ -701,7 +732,7 @@ fn an_entry_of_another_device_under_the_number_frees_the_next_one() {
     );
     // Its own one can no longer be taken. What comes next has another number.
     assert!(old.list_accepted(&mine.made.signed.entry, now()).is_err());
-    let next = old.list_remove(new.name().device, now()).unwrap();
+    let next = old.list_remove(new, None, now()).unwrap();
     assert_eq!(next.signed.view.number, 4);
 }
 
@@ -716,11 +747,15 @@ fn an_approval_made_again_has_the_same_entry() {
     );
     read(&mut old, &code).unwrap();
     read(&mut old, &other).unwrap();
-    let one = old.link_approve(&code.request.0, None, now()).unwrap();
+    let one = old
+        .link_approve(&code.request.0, None, None, now())
+        .unwrap();
     old.chat_dropped(&OWN.0, one.own_change.attempt).unwrap();
-    let refused = old.link_approve(&other.request.0, None, now());
+    let refused = old.link_approve(&other.request.0, None, None, now());
     assert_eq!(refused.err(), Some(Error::EntryPending));
-    let again = old.link_approve(&code.request.0, None, now() + 5).unwrap();
+    let again = old
+        .link_approve(&code.request.0, None, None, now() + 5)
+        .unwrap();
     assert_eq!(one.entry.entry, again.entry.entry);
     assert_ne!(one.own_change.change.0, again.own_change.change.0);
     entries.push(Raw(again.entry.entry.clone()));
@@ -738,7 +773,7 @@ fn a_restore_made_again_signs_nothing_new() {
     let mut kept = BTreeMap::new();
     let mut back = device(ANN);
     let copy = key_for(&setup.made.copy, setup.passkey.device);
-    let by = (&setup.passkey, &copy[..]);
+    let by = (&setup.passkey, 1, &copy[..]);
     let one = restore(&mut back, 3, by, &list, None).unwrap().entry;
     back = restarted(&mut back, &mut kept);
     let same = restore(&mut back, 3, by, &list, None).unwrap().entry;
@@ -749,8 +784,8 @@ fn a_restore_made_again_signs_nothing_new() {
     let given = Given {
         entries: list.clone(),
         passkey: &setup.passkey.sealed.0,
-        copy: Some(&copy),
-        front: None,
+        copies: vec![(1, &copy)],
+        fronts: Vec::new(),
     };
     let two = back.recovery_restore(&held, given, None, later).unwrap();
     assert_ne!(one, two.entry);
@@ -775,7 +810,7 @@ fn no_device_is_approved_on_a_list_in_two_versions() {
         (seen.state, seen.is_own_second),
         (ContactState::Fraud, false)
     );
-    let approved = old.link_approve(&code.request.0, None, now());
+    let approved = old.link_approve(&code.request.0, None, None, now());
     assert_eq!(approved.err(), Some(Error::OwnListFraud));
 }
 
@@ -802,7 +837,9 @@ fn list_around(entry: &[u8]) -> Vec<Raw> {
     (second.action, second.by, second.gone) = (Action::Add, server, None);
     // The server's device names its own key as every first one does, where the entry has a place for it.
     second.signer_copy = second.copy.clone();
-    let second = second.put(&crypto, &keys, Some(&word_of(entry))).unwrap();
+    let second = second
+        .put(&crypto, &keys, Some(&word_of(entry)), None)
+        .unwrap();
     vec![Raw(first), Raw(second)]
 }
 fn told(core: &mut Core, entries: &[Raw]) -> Result<DeviceState, Error> {
@@ -847,8 +884,8 @@ fn a_device_stays_with_the_list_it_came_onto() {
         assert_eq!(core.state(), DeviceState::Replaced);
         let signed = [
             core.list_replace(now()).err(),
-            core.list_remove(id_of([0xbd; 16]), now()).err(),
-            core.list_remove(own, now()).err(),
+            core.list_remove(id_of([0xbd; 16]), None, now()).err(),
+            core.list_remove(own, None, now()).err(),
             create(core, 3).err(),
         ];
         assert_eq!(signed, [Some(Error::DeviceNotActive); 4]);
@@ -866,7 +903,8 @@ fn a_device_stays_with_the_list_it_came_onto() {
         assert_eq!(told(&mut new, &list), Ok(DeviceState::Active));
     }
     // Nor is there a second entry under a number that was signed before.
-    let signed = create(&mut new, 3).unwrap().made.signed.entry;
+    let own = new.name().device;
+    let signed = new.list_remove(own, None, now()).unwrap().signed.entry;
     told(&mut new, &false_one).unwrap();
     again(&mut new, &mut store);
     nothing(&mut new);
@@ -900,7 +938,7 @@ fn a_device_stays_with_the_list_it_came_onto() {
     list.push(Raw(setup.made.signed.entry.clone()));
     let mut back = device(ANN);
     let copy = key_for(&setup.made.copy, setup.passkey.device);
-    let by = (&setup.passkey, &copy[..]);
+    let by = (&setup.passkey, 1, &copy[..]);
     let entry = restore(&mut back, 3, by, &list, None).unwrap().entry;
     list.push(Raw(entry.clone()));
     let mut store = BTreeMap::new();
@@ -950,7 +988,7 @@ fn a_false_list_costs_no_recovery_key() {
     // In the middle of a restore.
     let mut back = device(ANN);
     let copy = key_for(&setup.made.copy, setup.passkey.device);
-    let by = (&setup.passkey, &copy[..]);
+    let by = (&setup.passkey, 1, &copy[..]);
     let entry = restore(&mut back, 1, by, &list, None).unwrap().entry;
     list.push(Raw(entry.clone()));
     let mut store = BTreeMap::new();
@@ -969,7 +1007,7 @@ fn a_false_list_costs_no_recovery_key() {
     // Taken off the true list while the false one is shown: that counts.
     told(&mut old, &list).unwrap();
     told(&mut old, &false_one).unwrap();
-    let away = back.recovery_remove(&setup.passkey.device.0, now());
+    let away = without(&mut back, 1, &setup);
     let away = away.unwrap().signed.entry;
     list.push(Raw(away));
     assert_eq!(told(&mut old, &list), Ok(DeviceState::Active));
@@ -994,7 +1032,7 @@ fn a_recovery_key_that_has_brought_a_device_back_is_whole() {
     list.push(Raw(setup.made.signed.entry.clone()));
     let mut back = device(ANN);
     let copy = key_for(&setup.made.copy, setup.passkey.device);
-    let by = (&setup.passkey, &copy[..]);
+    let by = (&setup.passkey, 1, &copy[..]);
     let back = restore(&mut back, 1, by, &list, None).unwrap();
     list.push(Raw(back.entry));
     told(&mut old, &list[..3]).unwrap();

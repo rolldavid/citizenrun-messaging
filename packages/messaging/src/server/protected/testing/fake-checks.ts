@@ -18,6 +18,7 @@ type Entry = {
   deviceClass: DeviceClass;
   by: Uuid;
   gone: Uuid | null;
+  touchedBy: Uuid | null;
   time: number;
   request?: Uuid;
 };
@@ -52,7 +53,8 @@ const checkList: SignatureChecks['checkList'] = (account, entries, now) => {
   let last: Entry | null = null;
   for (const bytes of entries) {
     const entry = readFake<Entry>(bytes, 'entry');
-    const ids = [entry.account, entry.device, entry.by, entry.gone, entry.request ?? null];
+    const ids = [entry.account, entry.device, entry.by, entry.gone, entry.touchedBy];
+    ids.push(entry.request ?? null);
     if (ids.some((id) => id !== null && !ID.test(id))) {
       return refuse();
     }
@@ -68,12 +70,15 @@ const checkList: SignatureChecks['checkList'] = (account, entries, now) => {
     }
     const { device, deviceClass, action } = entry;
     const isTaken = action === 'recovery_replace' || action === 'swap';
-    if (action === 'remove' || action === 'recovery_remove' || action === 'replace' || isTaken) {
-      const goes = isTaken ? entry.gone : action === 'replace' ? entry.by : device;
+    const listed = { device, deviceClass, signatureKey: fakeKey(device) };
+    if (action === 'remove' || action === 'recovery_remove' || isTaken) {
+      const goes = isTaken ? entry.gone : device;
       devices = devices.filter((one) => one.device !== goes);
     }
-    if (action !== 'remove' && action !== 'recovery_remove') {
-      devices = [...devices, { device, deviceClass, signatureKey: fakeKey(device) }];
+    if (action === 'replace') {
+      devices = devices.map((one) => (one.device === entry.by ? listed : one));
+    } else if (action !== 'remove' && action !== 'recovery_remove') {
+      devices = [...devices, listed];
     }
     if (entry.time > now + 86_400) throw new ProtectedError('list_ahead');
     last = entry;
@@ -81,7 +86,7 @@ const checkList: SignatureChecks['checkList'] = (account, entries, now) => {
   if (last === null) {
     return refuse();
   }
-  const { identity, number, action, device, deviceClass, by, gone, time } = last;
+  const { identity, number, action, device, deviceClass, by, gone, touchedBy, time } = last;
   const newest = {
     number,
     hash: entryHash(last),
@@ -90,6 +95,7 @@ const checkList: SignatureChecks['checkList'] = (account, entries, now) => {
     deviceClass,
     by,
     gone,
+    touchedBy,
     time,
     request: last.request ?? null,
     signatureKey: fakeKey(device),

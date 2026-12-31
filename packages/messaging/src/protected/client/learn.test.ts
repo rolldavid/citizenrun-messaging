@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import type { ContactView, ProtectedCore, ProtectedError, Uuid } from '../types.ts';
+import type { ContactView, ProtectedCore, ProtectedError, SealedPasskey, Uuid } from '../types.ts';
 import { kit } from '../testing/kit.ts';
-import { addPasskey } from '../testing/passkeys.ts';
+import { addPasskey, touch } from '../testing/passkeys.ts';
 
 // Whatever a server answers about somebody's list, in whatever order: random sequences of true, cut,
 // forged, former and doubled lists beside a model that is much simpler than the cores. Both cores run the
@@ -43,18 +43,23 @@ async function identity(account: Uuid, of: number, length = LENGTH): Promise<Ide
   const one = (await core.lists.first(start)).entry;
   await core.lists.accepted(one);
   chain.push(await entry(one));
+  let passkey: SealedPasskey | null = null;
   while (chain.length < length) {
     const twin = (await core.lists.replace(start)).entry;
     twins.push(await entry(twin, true));
     // Given up, and kept all the same by whoever it was sent to.
     await core.lists.release(twin);
-    const [passkey] = (await core.recovery.state(start)).passkeys;
-    const next =
-      passkey === undefined
-        ? await addPasskey(core, 1, start)
-        : await core.recovery.remove(passkey.device, start);
-    await core.lists.accepted(next.entry);
-    chain.push(await entry(next.entry));
+    let next: Uint8Array;
+    if (passkey === null) {
+      const setup = await addPasskey(core, 1, start);
+      ({ entry: next, passkey } = setup);
+    } else {
+      const by = await touch(core, 1, passkey, start);
+      next = (await core.recovery.remove(passkey.device, start, by)).entry;
+      passkey = null;
+    }
+    await core.lists.accepted(next);
+    chain.push(await entry(next));
   }
   return { core, chain, twins };
 }

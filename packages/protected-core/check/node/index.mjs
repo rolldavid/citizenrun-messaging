@@ -45,6 +45,11 @@ export const checkNext = (account, head, state, entries, now) =>
     const { identity, number, hash } = head;
     return listOf(built.checkNext(account, identity, number, hash, state, all(entries), now));
   });
+export const checkSealed = (state, bytes) =>
+  run(() => {
+    const sealed = JSON.parse(built.checkSealed(state, bytes));
+    return sealed.is === 'key' ? { front: null, ...sealed } : sealed;
+  });
 export const checkProof = (device, session, value, signature) =>
   run(() => {
     const { account, device: id, signatureKey } = device;

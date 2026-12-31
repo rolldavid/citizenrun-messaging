@@ -98,7 +98,9 @@ fn link(first: &mut Core, entries: &mut Vec<Raw>, place: &mut u64) -> Core {
     let mut new = device(Uid(first.name().account));
     let code = new.link_show(entries, now()).unwrap();
     first.link_read(&code.text, &code.offer.0, now()).unwrap();
-    let approval = first.link_approve(&code.request.0, None, now()).unwrap();
+    let approval = first
+        .link_approve(&code.request.0, None, None, now())
+        .unwrap();
     entries.push(Raw(approval.entry.entry));
     let entry = &entries[entries.len() - 1].0;
     first.list_accepted(entry, now()).unwrap();

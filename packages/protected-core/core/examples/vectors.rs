@@ -5,8 +5,9 @@ use openmls::prelude::tls_codec::Serialize;
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use protected_core::binding::{EXTENSION, ROSTER_CHANGE};
+use protected_core::copy::{front_plain, CopyKey, Index};
 use protected_core::crypto::Crypto;
-use protected_core::limits::{COPY_PUBLIC, PACKAGE_BEGINS_BEFORE, PACKAGE_LASTS};
+use protected_core::limits::{PACKAGE_BEGINS_BEFORE, PACKAGE_LASTS};
 use protected_core::lists::{Action, Class, Entry, List, NO_LIST};
 use protected_core::names::{Name, SUITE};
 use protected_core::proof::DeviceProof;
@@ -40,6 +41,7 @@ fn main() {
         expects: None,
         copy: None,
         signer_copy: None,
+        touch: None,
     };
     let first = entry(None, Action::First, phone, Class::Ios, &keys)
         .sign(&c, &keys, None)
@@ -52,16 +54,52 @@ fn main() {
     // What it says about the list: the version before did not ask, a device may not know, or it names it.
     // And one that expects another list, which nobody may put it onto.
     let identity = list.identity;
+    let [phones, tablets] = [[1; 32], [2; 32]].map(|seed| c.hpke_keys(&seed).unwrap().public);
     let mut kinds = [None, Some(NO_LIST), Some(identity), Some([7; 48])].map(|expects| {
         add.expects = expects;
         // What the key of the copy is sealed for, of both: the list looks at the length alone.
-        add.copy = expects.map(|_| vec![2; COPY_PUBLIC]);
-        add.signer_copy = expects.map(|_| vec![1; COPY_PUBLIC]);
+        add.copy = expects.map(|_| tablets.clone());
+        add.signer_copy = expects.map(|_| phones.clone());
         add.sign(&c, &keys, Some(&other)).unwrap()
     });
     let add = std::mem::take(&mut kinds[2]);
     let [silent, unknown, _, of_another] = kinds;
     list.next(&c, &add).unwrap();
+    // A sealed key of the copy and its front, as the phone gives them to the server.
+    let copy = CopyKey::new(&c, 2).unwrap();
+    let copy_key = copy.seal(&c, &list, (&tablet, &tablets), (&phone, &keys));
+    let front = front_plain(&Index::new(), "{}");
+    let front = copy.seal_piece(&c, &list, (0, 1), &front, (&phone, &keys), TIME);
+    // The tablet, on its first day, takes the phone off with the touch of a passkey.
+    let (passkey, its_keys) = (c.id().unwrap(), c.new_keys().unwrap());
+    let mut with_passkey = list.clone();
+    let mut add_passkey = entry(
+        Some(&list),
+        Action::RecoveryAdd,
+        passkey,
+        Class::Recovery,
+        &its_keys,
+    );
+    add_passkey.expects = Some(identity);
+    add_passkey.copy = Some(tablets.clone());
+    let add_passkey = add_passkey.sign(&c, &keys, Some(&its_keys)).unwrap();
+    with_passkey.next(&c, &add_passkey).unwrap();
+    let with_touch = [None, Some(passkey)].map(|touch| {
+        let phones = entry(
+            Some(&with_passkey),
+            Action::Remove,
+            phone,
+            Class::Ios,
+            &keys,
+        );
+        let by_tablet = Entry {
+            by: tablet,
+            touch,
+            ..phones
+        };
+        let touch = touch.map(|_| &its_keys);
+        by_tablet.put(&c, &other, None, touch).unwrap()
+    });
     let remove = entry(Some(&list), Action::Remove, tablet, Class::Web, &other)
         .sign(&c, &keys, None)
         .unwrap();
@@ -136,6 +174,12 @@ fn main() {
             "time": TIME,
             "strange": strange.map(|entry| hex(&entry)),
             "entries": [hex(&first), hex(&add), hex(&remove)],
+            "copyKey": hex(&copy_key.unwrap()),
+            "front": hex(&front.unwrap()),
+            "recovery": id_text(&passkey),
+            "addPasskey": hex(&add_passkey),
+            "withoutTouch": hex(&with_touch[0]),
+            "withTouch": hex(&with_touch[1]),
             "earlierAdd": hex(&silent),
             "unknownAdd": hex(&unknown),
             "addOfAnother": hex(&of_another),

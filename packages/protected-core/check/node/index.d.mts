@@ -1,6 +1,13 @@
 type DeviceClass = 'ios' | 'android' | 'web' | 'recovery';
 type ListAction =
-  'first' | 'add' | 'remove' | 'replace' | 'recovery_add' | 'recovery_remove' | 'recovery_replace';
+  | 'first'
+  | 'add'
+  | 'remove'
+  | 'replace'
+  | 'recovery_add'
+  | 'recovery_remove'
+  | 'recovery_replace'
+  | 'swap';
 
 /** Hashes and keys are lower case hexadecimal, times are seconds since 1970. */
 export type CheckedList = {
@@ -17,8 +24,10 @@ export type CheckedList = {
     device: string;
     deviceClass: DeviceClass;
     by: string;
-    /** Whose place was taken: for `recovery_replace` alone. */
+    /** Whose place was taken: for `swap` and `recovery_replace` alone. */
     gone: string | null;
+    /** The recovery key whose passkey was touched for it, beside the device that signed. */
+    touchedBy: string | null;
     time: number;
     /** The pairing it answers. */
     request: string | null;
@@ -59,6 +68,38 @@ export declare function checkNext(
   entries: readonly Uint8Array[],
   now: number,
 ): CheckedList;
+/**
+ * What a server can tell of the copy of the chats without opening anything. `version`: that of the key.
+ * `front` of a key: the newest one that its maker knew. Number 0 is the front.
+ */
+export type CheckedSealed =
+  | {
+      is: 'key';
+      copy: string;
+      version: number;
+      by: string;
+      to: string;
+      front: { revision: number; hash: string } | null;
+    }
+  | {
+      is: 'piece';
+      copy: string;
+      version: number;
+      by: string;
+      number: number;
+      revision: number;
+    };
+/**
+ * A sealed key of the copy, a piece of it or its front, before it is stored: a device of the list signed it,
+ * at the very place where the list stands. `state` is that of `checkList` or `checkNext`; for keys that come
+ * with an entry it is the state after that entry. `list_older`: it names another place of the list, so the
+ * device has to learn the list first. `not_a_member`: whoever signed it is not on the list.
+ *
+ * Whether it opens nobody but the devices can tell. The rest is for the caller to compare: `version`, `to`,
+ * `number` and `revision` with the request, and `front` with the fronts it has. A key that names a later
+ * front than there is, or another one of that revision, would keep every device from reading.
+ */
+export declare function checkSealed(state: Uint8Array, bytes: Uint8Array): CheckedSealed;
 /** `value` and `session` are the server's own, never those of the request. */
 export declare function checkProof(
   device: { account: string; device: string; signatureKey: Uint8Array },

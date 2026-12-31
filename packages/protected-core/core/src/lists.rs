@@ -6,14 +6,16 @@ use crate::crypto::Crypto;
 use crate::error::{Error, Result};
 use crate::limits::{
     max, CONTRACT_VERSION, COPY_PUBLIC, DAY, DEVICES_PER_ACCOUNT, LIST_AHEAD, LIST_ENTRIES,
-    LIST_RESERVE, RECOVERY_KEYS,
+    LIST_RESERVE, NEW_DEVICE_NOTICE, RECOVERY_KEYS,
 };
 use crate::wire::{is_proper, Format, Hash, Id, Reader, Writer};
 use openmls_basic_credential::SignatureKeyPair;
 
 const SIGNER: &str = "ListEntry";
 pub const COMER: &str = "ListEntry new device";
-/// Of an entry with which a device comes onto a list that is there already. All others are of version 1.
+const TOUCH: &str = "ListEntry passkey";
+/// Of an entry with which a device comes onto a list that is there already, or for which a passkey was
+/// touched. All others are of version 1.
 const WITH_COMER: u16 = 2;
 /// Says that a device does not know yet which list it comes onto.
 pub const NO_LIST: Hash = [0; 48];
@@ -53,6 +55,13 @@ impl Action {
     fn names_gone(self) -> bool {
         matches!(self, Action::RecoveryReplace | Action::Swap)
     }
+    /// What a new device may do only with the touch of a passkey, or to whoever came after it.
+    fn takes_touch(self) -> bool {
+        matches!(
+            self,
+            Action::Remove | Action::Swap | Action::RecoveryAdd | Action::RecoveryRemove
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,15 +89,13 @@ pub struct Entry {
     pub copy: Option<Vec<u8>>,
     /// The same of the device that signs, when it stays and the list does not have it yet.
     pub signer_copy: Option<Vec<u8>>,
+    /// The recovery key that signs beside the device: its passkey was touched for this entry.
+    pub touch: Option<Id>,
 }
 
 impl Entry {
     fn content(&self) -> Vec<u8> {
-        let version = if self.expects.is_some() {
-            WITH_COMER
-        } else {
-            1
-        };
+        let version = if self.is_of_now() { WITH_COMER } else { 1 };
         let content = Writer::of_version(Format::ListEntry, version)
             .raw(&self.account)
             .opt(self.identity.as_ref().map(|h| h.as_slice()))
@@ -106,14 +113,23 @@ impl Entry {
             Some(gone) => content.raw(&gone),
             None => content,
         };
-        match self.expects {
+        let content = match self.expects {
             Some(expects) => content
                 .raw(&expects)
                 .vec(self.copy.as_deref().unwrap_or_default())
-                .opt_vec(self.signer_copy.as_deref())
-                .done(),
-            None => content.done(),
+                .opt_vec(self.signer_copy.as_deref()),
+            None => content,
+        };
+        if version == 1 {
+            return content.done();
         }
+        content
+            .opt(self.touch.as_ref().map(|id| id.as_slice()))
+            .done()
+    }
+    /// The first one of a list turns on the rule about who came first.
+    fn is_of_now(&self) -> bool {
+        self.expects.is_some() || self.touch.is_some()
     }
 
     fn read_content(bytes: &[u8]) -> Result<Self> {
@@ -136,24 +152,32 @@ impl Entry {
             expects: None,
             copy: None,
             signer_copy: None,
+            touch: None,
         };
         if entry.action.names_gone() {
             entry.gone = Some(r.array()?);
         }
         if version == WITH_COMER {
-            if !entry.action.has_comer() {
-                return Err(Error::Malformed);
+            if entry.action.has_comer() {
+                entry.expects = Some(r.array()?);
+                entry.copy = Some(copy_key(r.vec()?)?);
+                entry.signer_copy = r.opt(|r| copy_key(r.vec()?))?;
             }
-            entry.expects = Some(r.array()?);
-            entry.copy = Some(copy_key(r.vec()?)?);
-            entry.signer_copy = r.opt(|r| copy_key(r.vec()?))?;
+            entry.touch = r.opt(Reader::array)?;
         }
         r.end()?;
+        // There is one way to write each, and nobody ever wrote a swap of version 1.
+        if (version == WITH_COMER) != entry.is_of_now()
+            || entry.action == Action::Swap && version == 1
+        {
+            return Err(Error::Malformed);
+        }
         // Whoever signs may write anything, and these go on to other people's servers and screens.
         let ids = [entry.account, entry.device, entry.by].into_iter();
         if !ids
             .chain(entry.request)
             .chain(entry.gone)
+            .chain(entry.touch)
             .all(|id| is_proper(&id))
         {
             return Err(Error::ListInvalid);
@@ -184,7 +208,7 @@ impl Entry {
                 )
             })
             .transpose()?;
-        self.put(crypto, by, comer.as_deref())
+        self.put(crypto, by, comer.as_deref(), None)
     }
 
     /// The comer's signature was made elsewhere: it came with the offer of a linking.
@@ -193,14 +217,18 @@ impl Entry {
         crypto: &Crypto,
         by: &SignatureKeyPair,
         comer: Option<&[u8]>,
+        touch: Option<&SignatureKeyPair>,
     ) -> Result<Vec<u8>> {
         let content = self.content();
         let signature = crypto.sign(by, SIGNER, &content)?;
-        Ok(Writer::default()
+        let entry = Writer::default()
             .vec(&content)
             .vec(&signature)
-            .vec(comer.unwrap_or_default())
-            .done())
+            .vec(comer.unwrap_or_default());
+        Ok(match touch {
+            Some(keys) => entry.vec(&crypto.sign(keys, TOUCH, &content)?).done(),
+            None => entry.done(),
+        })
     }
 }
 
@@ -264,6 +292,8 @@ struct Signed<'a> {
     content: &'a [u8],
     signer: &'a [u8],
     comer: &'a [u8],
+    /// Stands there exactly when the entry names a touch.
+    touch: Option<&'a [u8]>,
 }
 
 impl<'a> Signed<'a> {
@@ -276,6 +306,11 @@ impl<'a> Signed<'a> {
             content: r.vec()?,
             signer: r.vec()?,
             comer: r.vec()?,
+            touch: if r.rest().is_empty() {
+                None
+            } else {
+                Some(r.vec()?)
+            },
         };
         r.end()?;
         Ok(signed)
@@ -287,6 +322,7 @@ pub struct Listed {
     pub device: Id,
     pub class: Class,
     pub key: Vec<u8>,
+    /// The time of the list when it came. New keys for the same device change neither this nor its place.
     pub since: u64,
     pub by: Id,
     pub contract: u16,
@@ -302,8 +338,10 @@ pub struct Head {
     pub identity: Hash,
     number: u32,
     hash: Hash,
-    /// Of the newest entry.
+    /// The latest time an entry has named so far: it never runs back.
     time: u64,
+    /// Whether an entry of version 2 has come. From then on it counts who came first.
+    is_ranked: bool,
     pub devices: Vec<Listed>,
     /// The id and the hash of the key of each device that ever came.
     came: Vec<(Id, Hash)>,
@@ -353,7 +391,7 @@ impl Head {
             return Err(Error::ListInvalid);
         }
         crypto.verify(&entry.key, SIGNER, signed.content, signed.signer)?;
-        if !signed.comer.is_empty() {
+        if !signed.comer.is_empty() || signed.touch.is_some() {
             return Err(Error::ListInvalid);
         }
         let hash = crypto.hash(signed.content)?;
@@ -363,7 +401,8 @@ impl Head {
             number: 1,
             hash,
             time: entry.time,
-            devices: vec![listed(&entry)],
+            is_ranked: false,
+            devices: vec![listed(&entry, entry.time)],
             came: vec![(entry.device, crypto.hash(&entry.key)?)],
         };
         Ok((head, entry))
@@ -422,15 +461,25 @@ impl Head {
         } else if !signed.comer.is_empty() {
             return Err(Error::ListInvalid);
         }
+        match (entry.touch, signed.touch) {
+            (None, None) => {}
+            (Some(id), Some(signature)) => {
+                let passkey = self.device(&id).ok_or(Error::ListInvalid)?;
+                crypto.verify(&passkey.key, TOUCH, signed.content, signature)?;
+            }
+            _ => return Err(Error::ListInvalid),
+        }
+        let time = self.time.max(entry.time);
         let mut devices = self.devices.clone();
-        moved(&mut devices, &entry);
+        moved(&mut devices, &entry, time);
         let chatting = devices.iter().filter(|d| d.class != Class::Recovery);
         if chatting.count() > DEVICES_PER_ACCOUNT {
             return Err(Error::TooManyDevices);
         }
         self.hash = crypto.hash(signed.content)?;
         self.number += 1;
-        self.time = entry.time;
+        self.time = time;
+        self.is_ranked |= entry.is_of_now();
         self.devices = devices;
         if entry.action.brings() {
             self.came.push((entry.device, key));
@@ -457,6 +506,16 @@ impl Head {
         if entry.signer_copy.is_some() != names_own {
             return false;
         }
+        let is_touch = |id| self.device(&id).is_some_and(|d| d.class == Class::Recovery);
+        let has_touch = match entry.touch {
+            None => false,
+            Some(id) if !recovery && entry.action.takes_touch() && is_touch(id) => true,
+            Some(_) => return false,
+        };
+        let is_ranked = self.is_ranked || entry.is_of_now();
+        if is_ranked && !recovery && !has_touch && !self.is_free(by, entry) {
+            return false;
+        }
         match entry.action {
             Action::First => false,
             Action::Add => is_new && is_device,
@@ -472,6 +531,33 @@ impl Head {
                     && known.is_some_and(|d| d.class == Class::Recovery && d.key == entry.key)
             }
         }
+    }
+
+    /// Whether a device may do this without the touch of a passkey. It may take off itself and whoever came
+    /// after it. For all else it has been on the list for some time: the order is in the entries and cannot
+    /// be forged, a clock can.
+    fn is_free(&self, by: &Listed, entry: &Entry) -> bool {
+        let time = self.time.max(entry.time);
+        let place = |id: &Id| self.devices.iter().position(|d| d.device == *id);
+        let own = place(&by.device);
+        let is_old = time.saturating_sub(by.since) >= NEW_DEVICE_NOTICE;
+        // Somebody who is not there is refused for that.
+        let is_not_after = |id: &Id| place(id).is_none_or(|place| Some(place) >= own);
+        is_old
+            || match entry.action {
+                Action::Remove => is_not_after(&entry.device),
+                Action::Swap => entry.gone.is_some_and(|gone| is_not_after(&gone)),
+                Action::RecoveryAdd => self
+                    .chatting()
+                    .next()
+                    .is_some_and(|d| d.device == by.device),
+                Action::RecoveryRemove => false,
+                _ => true,
+            }
+    }
+    /// The same before anything is signed.
+    pub fn needs_touch(&self, by: &Listed, entry: &Entry) -> bool {
+        entry.touch.is_none() && by.class != Class::Recovery && !self.is_free(by, entry)
     }
 
     /// Whether an entry of this device has to name its own key for the copy as well.
@@ -505,6 +591,7 @@ impl Head {
             .u32(self.number)
             .raw(&self.hash)
             .u64(self.time)
+            .u8(self.is_ranked.into())
             .vec(&devices.done())
             .vec(&came.done())
             .done();
@@ -536,6 +623,7 @@ impl Head {
             number: r.u32()?,
             hash: r.array()?,
             time: r.count()?,
+            is_ranked: flag(&mut r)?,
             devices: r.list(DEVICES_PER_ACCOUNT + RECOVERY_KEYS, |r| {
                 Ok(Listed {
                     device: r.id()?,
@@ -544,11 +632,7 @@ impl Head {
                     since: r.count()?,
                     by: r.id()?,
                     contract: r.u16()?,
-                    has_copy: match r.u8()? {
-                        0 => false,
-                        1 => true,
-                        _ => return Err(Error::Malformed),
-                    },
+                    has_copy: flag(r)?,
                 })
             })?,
             came: r.list(LIST_ENTRIES, |r| Ok((r.id()?, r.array()?)))?,
@@ -566,6 +650,14 @@ impl Head {
         } else {
             Err(Error::Malformed)
         }
+    }
+}
+
+fn flag(r: &mut Reader<'_>) -> Result<bool> {
+    match r.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Malformed),
     }
 }
 
@@ -639,10 +731,13 @@ impl List {
     pub(crate) fn kept(crypto: &Crypto, account: Id, entries: &[impl AsRef<[u8]>]) -> Result<Self> {
         let mut read = Vec::with_capacity(entries.len());
         let (mut devices, mut came) = (Vec::new(), Vec::new());
+        let (mut time, mut is_ranked) = (0, false);
         for bytes in entries {
             let signed = Signed::read(bytes.as_ref())?;
             let entry = Entry::read_content(signed.content)?;
-            moved(&mut devices, &entry);
+            time = time.max(entry.time);
+            is_ranked |= entry.is_of_now();
+            moved(&mut devices, &entry, time);
             if entry.action.brings() {
                 came.push((entry.device, crypto.hash(&entry.key)?));
             }
@@ -656,7 +751,8 @@ impl List {
             identity: first.1,
             number: read.len() as u32,
             hash: last.1,
-            time: last.0.time,
+            time,
+            is_ranked,
             devices,
             came,
         };
@@ -688,18 +784,27 @@ impl List {
             return None;
         }
         let mut devices: Vec<Listed> = Vec::new();
+        let mut time = 0;
         for (entry, _) in &self.entries[..number as usize] {
-            moved(&mut devices, entry);
+            time = time.max(entry.time);
+            moved(&mut devices, entry, time);
         }
         Some(devices)
     }
 }
 
-/// Who is on the list after an entry that was allowed.
-fn moved(devices: &mut Vec<Listed>, entry: &Entry) {
+/// Who is on the list after an entry that was allowed. `time` is that of the list with it.
+fn moved(devices: &mut Vec<Listed>, entry: &Entry, time: u64) {
     match entry.action {
         Action::Remove | Action::RecoveryRemove => devices.retain(|d| d.device != entry.device),
-        Action::Replace => devices.retain(|d| d.device != entry.by),
+        // New keys, and the same place and age as before.
+        Action::Replace => {
+            let mut own = devices.iter_mut().filter(|d| d.device == entry.by);
+            if let Some(own) = own.next() {
+                *own = listed(entry, own.since);
+            }
+            return;
+        }
         Action::RecoveryReplace | Action::Swap => devices.retain(|d| Some(d.device) != entry.gone),
         _ => {}
     }
@@ -708,16 +813,16 @@ fn moved(devices: &mut Vec<Listed>, entry: &Entry) {
         signer.into_iter().for_each(|d| d.has_copy = true);
     }
     if entry.action.brings() {
-        devices.push(listed(entry));
+        devices.push(listed(entry, time));
     }
 }
 
-fn listed(entry: &Entry) -> Listed {
+fn listed(entry: &Entry, since: u64) -> Listed {
     Listed {
         device: entry.device,
         class: entry.class,
         key: entry.key.clone(),
-        since: entry.time,
+        since,
         by: entry.by,
         contract: entry.contract,
         has_copy: entry.copy.is_some(),

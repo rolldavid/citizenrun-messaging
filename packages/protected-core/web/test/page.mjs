@@ -228,7 +228,12 @@ async function story() {
   restoredPhone.account = ann.account;
   await restoredPhone.open();
   await restoredPhone.keep(restoredPhone.core.begin(now));
-  const given = { entries: [ann.entry, setup.entry], ...sealed, front: front.bytes };
+  const given = {
+    entries: [ann.entry, setup.entry],
+    passkey: sealed.passkey,
+    copies: [{ version: 1, sealed: sealed.copy }],
+    fronts: [front.bytes],
+  };
   const again = await restoredPhone.core.recovery.hold(secret, now);
   const cameBack = await timed('restore', () =>
     restoredPhone.keep(restoredPhone.core.recovery.restore(again.held, given, now)),

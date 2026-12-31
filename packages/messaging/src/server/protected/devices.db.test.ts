@@ -319,8 +319,8 @@ describe('a device that goes', () => {
 describe('the recovery key', () => {
   const givenBack = ({ passkey: { device, sealed }, copy }: RecoverySetup) => ({
     passkey: sealed,
-    copy: keyFor(copy, device),
-    front: null,
+    copies: [{ version: 1, sealed: keyFor(copy, device) }],
+    fronts: [],
   });
 
   it('stands on the list and is no device, and lets a new device in without another one', async () => {

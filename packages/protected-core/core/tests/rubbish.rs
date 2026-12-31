@@ -197,6 +197,11 @@ impl Phone {
             let held = copy.call("recovery.hold", secret).unwrap();
             input["held"] = held["value"]["held"].clone();
         }
+        if input["touch"].is_object() {
+            let secret = self.secret.clone().unwrap();
+            let held = copy.call("recovery.hold", secret).unwrap();
+            input["touch"]["held"] = held["value"]["held"].clone();
+        }
         (copy, input)
     }
     fn ask(&mut self, name: &str, input: Value) -> Value {
@@ -458,8 +463,8 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
     back.ask("begin", time.clone());
     let entries = json!([first[1], recovery["entry"]]);
     let given = |held: &Value| {
-        json!({ "held": held, "entries": entries, "passkey": passkey, "copy": copy,
-            "front": front["bytes"], "gone": null, "now": now() })
+        json!({ "held": held, "entries": entries, "passkey": passkey, "copies": [{ "version": 1, "sealed": copy }],
+            "fronts": [front["bytes"]], "gone": null, "now": now() })
     };
     let held = back.hold(&hold);
     let restored = back.ask("recovery.restore", given(&held));
@@ -484,7 +489,16 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
     let held = fresh.hold(&hold);
     fresh.ask("recovery.letGo", json!({ "held": held }));
     let device = &recovery["passkey"]["device"];
-    let removed = ben.ask("recovery.remove", json!({ "device": device, "now": now() }));
+    ben.ask(
+        "recovery.turn",
+        json!({ "from": 1, "front": front["bytes"] }),
+    );
+    let held = ben.hold(&hold);
+    let touch = json!({ "held": held, "passkey": passkey });
+    let removed = ben.ask(
+        "recovery.remove",
+        json!({ "device": device, "touch": touch, "now": now() }),
+    );
     assert!(removed["copy"].is_null());
     ben.ask("lists.accepted", json!({ "entry": removed["entry"] }));
 

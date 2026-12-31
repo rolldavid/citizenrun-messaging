@@ -224,7 +224,7 @@ impl Phone {
         };
         let made = {
             let held = self.core.recovery_hold(&passkey, now()).unwrap().0;
-            self.core.recovery_create(&held, now())
+            self.core.recovery_create(&held, None, now())
         }
         .unwrap();
         self.core

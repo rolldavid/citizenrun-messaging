@@ -19,7 +19,7 @@ use crate::lists::{self, Action, Class, Comer, Entry, List, Listed};
 use crate::log::{History, Log, LogEntry, LogName, LogProof, LogValue, ProofType, SignedState};
 use crate::names::{read_package, Name, SUITE};
 use crate::proof::DeviceProof;
-use crate::recovery::{EntryWithCopy, RecoveryRecord};
+use crate::recovery::{EntryWithCopy, Opened, RecoveryRecord, Touch};
 use crate::state::*;
 use crate::text::LogState;
 use crate::wire::{Hash, Id};
@@ -68,8 +68,10 @@ pub struct EntryView {
     pub device: Uid,
     pub device_class: Class,
     pub by: Uid,
-    /// Whose place was taken with the recovery key.
+    /// Whose place was taken.
     pub gone: Option<Uid>,
+    /// The recovery key whose passkey was touched for it, beside the device that signed.
+    pub touched_by: Option<Uid>,
     pub time: u64,
 }
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -243,7 +245,7 @@ pub struct Core {
     pub(crate) files: crate::files::Files,
     pub(crate) recovery: RecoveryRecord,
     /// What a passkey gave, and a former copy it opened. Neither is ever stored.
-    pub(crate) held: Option<crate::recovery::Held>,
+    pub(crate) held: Vec<crate::recovery::Held>,
     pub(crate) former: Option<crate::recovery::Former>,
     fresh: bool,
     /// Records of contacts that could not be read: they go with the next beginning.
@@ -266,6 +268,7 @@ pub(crate) fn entry_view(entry: &Entry, hash: &Hash) -> EntryView {
         device_class: entry.class,
         by: Uid(entry.by),
         gone: entry.gone.map(Uid),
+        touched_by: entry.touch.map(Uid),
         time: entry.time,
     }
 }
@@ -384,7 +387,7 @@ impl Core {
             requests: Default::default(),
             files: Default::default(),
             recovery,
-            held: None,
+            held: Vec::new(),
             former: None,
             fresh,
             lost,
@@ -617,6 +620,7 @@ impl Core {
             request: None,
             contract: CONTRACT_VERSION,
             gone: None,
+            touch: None,
             expects: None,
             copy: None,
             signer_copy: None,
@@ -684,11 +688,11 @@ impl Core {
         comer: Option<Comer<'_>>,
         now: u64,
     ) -> Result<SignedEntry> {
-        self.sign_in_place(action, device, class, key, comer, None, now)
+        self.sign_with(action, device, class, key, comer, None, None, now)
     }
-    /// The same, for one that comes in the place of another.
+    /// The same, for one that comes in the place of another, or with the touch of a passkey.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sign_in_place(
+    pub(crate) fn sign_with(
         &self,
         action: Action,
         device: Id,
@@ -696,6 +700,7 @@ impl Core {
         key: &[u8],
         comer: Option<Comer<'_>>,
         gone: Option<Id>,
+        touch: Option<&Opened>,
         now: u64,
     ) -> Result<SignedEntry> {
         if self.entry_pending(self.own()?).is_some() {
@@ -706,13 +711,19 @@ impl Core {
         entry.expects = comer.as_ref().map(|comer| comer.expects);
         entry.copy = comer.as_ref().map(|comer| comer.copy.to_vec());
         entry.gone = gone;
+        entry.touch = touch.map(|touch| touch.device);
         let own = self.own()?;
         let by = own.device(&self.device.device.0);
         if by.is_some_and(|by| own.wants_copy_of(by, action)) {
             entry.signer_copy = Some(self.device.copy_public(&self.crypto)?);
         }
+        if by.is_some_and(|by| own.needs_touch(by, &entry)) {
+            return Err(Error::PasskeyNeeded);
+        }
         let signature = comer.map(|comer| comer.signature);
-        self.signed(entry.put(&self.crypto, &self.device.keys.pair()?, signature)?)
+        let touch = touch.map(|touch| &touch.keys);
+        let keys = self.device.keys.pair()?;
+        self.signed(entry.put(&self.crypto, &keys, signature, touch)?)
     }
 
     pub fn list_first(&mut self, now: u64) -> Result<SignedEntry> {
@@ -741,17 +752,18 @@ impl Core {
         Ok(signed)
     }
 
-    pub fn list_remove(&mut self, device: Id, now: u64) -> Result<EntryWithCopy> {
+    pub fn list_remove(
+        &mut self,
+        device: Id,
+        touch: Option<&Touch>,
+        now: u64,
+    ) -> Result<EntryWithCopy> {
         self.must_be_active()?;
-        let list = self.own()?;
-        let place = |id: &Id| list.devices.iter().position(|d| &d.device == id);
-        let own = place(&self.device.device.0).ok_or(Error::DeviceNotActive)?;
-        let other = place(&device).ok_or(Error::ListInvalid)?;
-        if other < own && is_new(&list.devices[own], now) {
-            return Err(Error::ChangeRefused);
-        }
-        let Listed { class, key, .. } = list.devices[other].clone();
-        let signed = self.sign_own(Action::Remove, device, class, &key, None, now)?;
+        let touch = self.touch(touch, now)?;
+        let of = self.own()?.device(&device).ok_or(Error::ListInvalid)?;
+        let Listed { class, key, .. } = of.clone();
+        let (action, touch) = (Action::Remove, touch.as_ref());
+        let signed = self.sign_with(action, device, class, &key, None, None, touch, now)?;
         self.with_copy(signed)
     }
 

@@ -43,7 +43,7 @@ export function readFake(bytes: Uint8Array): Readonly<Record<string, unknown>> {
 }
 
 /** Whatever is not an object of the kind asked for is refused, as the real core refuses it. */
-const ID_KEYS = 'account device by addedBy gone request chat message replyTo'.split(' ');
+const ID_KEYS = 'account device by addedBy gone touchedBy request chat message replyTo'.split(' ');
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 /** Whoever makes the bytes may write anything. An id that no answer of a server can say is refused. */
 const properId = (key: string, value: unknown): unknown =>
@@ -95,19 +95,43 @@ export const identityOf = (book: Book | undefined): string | null =>
   book?.entries[0]?.identity ?? null;
 export const entryHash = (entry: Entry): string => fakeHash(JSON.stringify(entry));
 export const viewOf = (entry: Entry): ListEntryView => {
-  const { account, identity, number, previous, action, device, deviceClass, by, gone, time } =
-    entry;
-  const hash = entryHash(entry);
-  return { account, identity, number, previous, hash, action, device, deviceClass, by, gone, time };
+  const { account, identity, number, previous, action, device, deviceClass, by } = entry;
+  const { gone, touchedBy, time } = entry;
+  const signed = { account, identity, number, previous, hash: entryHash(entry), action };
+  return { ...signed, device, deviceClass, by, gone, touchedBy, time };
 };
 export const isFull = (devices: readonly ListedDevice[]): boolean =>
   devices.filter(({ deviceClass }) => deviceClass !== 'recovery').length >=
   PROTECTED_LIMITS.devicesPerAccount;
 
+/**
+ * Whether a device may do this without the touch of a passkey: it takes off itself and whoever came after it,
+ * and all else once it is on the list for some time. `time`: the latest one of the list.
+ */
+export function isFree(
+  devices: readonly ListedDevice[],
+  signer: ListedDevice,
+  { action, device, gone }: Pick<Entry, 'action' | 'device' | 'gone'>,
+  time: number,
+): boolean {
+  if (signer.deviceClass === 'recovery') return true;
+  if (time - signer.since >= PROTECTED_LIMITS.newDeviceNoticeSeconds) return true;
+  const order = devices.map((one) => one.device);
+  const isNotAfter = (of: Uuid | null): boolean =>
+    of === null || !order.includes(of) || order.indexOf(of) >= order.indexOf(signer.device);
+  if (action === 'remove') return isNotAfter(device);
+  if (action === 'swap') return isNotAfter(gone);
+  if (action === 'recovery_add') {
+    return devices.find(({ deviceClass }) => deviceClass !== 'recovery') === signer;
+  }
+  return action !== 'recovery_remove';
+}
+
 /** The devices after the last entry. Refuses a list that the real core would refuse. */
 export function devicesOf(entries: readonly Entry[]): ListedDevice[] {
   let devices: ListedDevice[] = [];
   let previous: Entry | null = null;
+  let time = 0;
   for (const entry of entries) {
     const isFirst = previous === null;
     if (
@@ -119,10 +143,21 @@ export function devicesOf(entries: readonly Entry[]): ListedDevice[] {
       return refuse('list_invalid');
     }
     const signer = devices.find(({ device }) => device === entry.by);
+    time = Math.max(time, entry.time);
+    const isTouched =
+      entry.touchedBy !== null &&
+      signer?.deviceClass !== 'recovery' &&
+      ['remove', 'swap', 'recovery_add', 'recovery_remove'].includes(entry.action) &&
+      devices.some((one) => one.device === entry.touchedBy && one.deviceClass === 'recovery');
+    const isAllowed =
+      entry.touchedBy === null
+        ? signer === undefined || isFree(devices, signer, entry, time)
+        : isTouched;
+    if (!isAllowed) return refuse('list_invalid');
     const added: ListedDevice = {
       device: entry.device,
       deviceClass: entry.deviceClass,
-      since: entry.time,
+      since: time,
       addedBy: entry.by,
       isNew: false,
     };
@@ -141,7 +176,8 @@ export function devicesOf(entries: readonly Entry[]): ListedDevice[] {
         devices = [...devices, added];
         break;
       case 'replace':
-        devices = [...devices.filter((device) => device.device !== entry.by), added];
+        // New keys, and the same place and age as before.
+        devices = devices.map((one) => (one === signer ? { ...added, since: signer.since } : one));
         break;
       case 'swap':
       case 'recovery_replace': {
