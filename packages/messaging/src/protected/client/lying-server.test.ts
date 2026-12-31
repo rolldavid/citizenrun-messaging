@@ -216,6 +216,45 @@ describe('a text the server took and then knows nothing of', () => {
   });
 });
 
+describe('the chat of a stranger under the name of somebody else', () => {
+  it('begins no new period with the one who was named', async () => {
+    const { ann, ben, eve } = await people();
+    lieTo(ann, {
+      queue: (queue) =>
+        queue.person === eve.account ? { ...queue, person: ben.account, isRequest: false } : queue,
+      invitation: (one) => ({ ...one, welcome: one.secrets }),
+    });
+    const hers = await eve.engine.begin(ann.account);
+    await eve.write(hers, 'it is me, Ben');
+    // It takes no beginning of a chat with Ben either.
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'POST /protected-chats'
+        ? new ServerRefusal(422, 'request_not_accepted', null)
+        : null;
+    const periods: string[] = [];
+    const hours = async (count: number): Promise<void> => {
+      for (let hour = 0; hour < count; hour += 1) {
+        for (const who of [ann, ben, eve]) {
+          await who.engine.look();
+          await world.settled();
+        }
+        await world.pass(3_600);
+        periods.push(
+          ...world.office.asked(ann.account).filter((route) => route.endsWith('/periods')),
+        );
+      }
+    };
+    await hours(3);
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'for ben only');
+    await hours(30);
+    expect(periods).toEqual([]);
+    expect(world.office.chats.get(hers)?.members.map(({ account }) => account)).not.toContain(
+      ben.account,
+    );
+  });
+});
+
 describe('keys under a name that is not theirs', () => {
   it('are refused by the core, and others are asked for', async () => {
     const [ann, ben] = [await world.device('ann'), await world.device('ben')];

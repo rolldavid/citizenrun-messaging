@@ -3225,6 +3225,21 @@ export class Engine {
     return devices.filter(({ device }) => device !== self);
   }
 
+  /**
+   * Whether the server has this person in the chat that is there. When it called the chat of a stranger one
+   * with somebody else, nobody brings that one in.
+   */
+  async #isNamedThere(chat: Uuid, person: Uuid): Promise<boolean> {
+    try {
+      const news = await this.#post.people(chat, 0);
+      return news?.people.some(({ account }) => account === person) === true;
+    } catch (error) {
+      // A chat the server does not have: it says so once more when the period is to begin.
+      if (error instanceof PostError && error.code === 'refused') return true;
+      throw error;
+    }
+  }
+
   /** Whoever has just got a device has left no keys for a moment: that is waited for before they are asked for. */
   async #emptyPausesOf(person: Uuid): Promise<readonly number[]> {
     const { newListSeconds, newListLastsSeconds } = CLIENT_PACE;
@@ -3258,6 +3273,9 @@ export class Engine {
       if (learned === null) throw new Waits('no_protected_device', person);
       if (learned === 'stopped') throw new Waits('stopped', person);
       if (learned === 'held') throw this.#withoutList([person]);
+    }
+    if (person !== null && before !== null && !(await this.#isNamedThere(chat, person))) {
+      throw new Waits('later', person);
     }
     if (person !== null && first?.goesAgain !== undefined) {
       const { list } = await this.#core.lists.contact(person, this.#host.now());
