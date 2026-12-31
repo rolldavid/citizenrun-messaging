@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { PROTECTED_BYTES_MAX } from '../../protected/types.ts';
+import { fakeHash } from '../../protected/testing/fake-core.ts';
 import { addPasskey } from '../../protected/testing/passkeys.ts';
 import type { ArchivePiece, ListAction, Uuid } from '../../protected/types.ts';
 import { DAY_MS, NOW, later } from '../store/testing/world.ts';
@@ -91,6 +92,7 @@ const copyOf = async ({ account }: Phone): Promise<Uuid> => {
   );
   return copy?.id ?? randomUUID();
 };
+const keyHashOf = (version: number): string => fakeHash(`key ${version}`);
 /** Tells the checks that this device sealed these keys, for the copy there is or for a new one. */
 async function tellKeys(one: Phone, given: CopyIn): Promise<void> {
   if (given === null) {
@@ -99,7 +101,8 @@ async function tellKeys(one: Phone, given: CopyIn): Promise<void> {
   const { version, from, keys } = given;
   const copy = from === 0 ? randomUUID() : await copyOf(one);
   for (const { to, sealed } of keys) {
-    told.set(sealed, { is: 'key', copy, version, by: idOf(one), to, front: null });
+    const keyHash = keyHashOf(version);
+    told.set(sealed, { is: 'key', copy, version, by: idOf(one), to, keyHash, front: null });
   }
 }
 async function tellPieces(one: Phone, by: Uuid, pieces: readonly PieceWithData[]): Promise<void> {
@@ -982,7 +985,12 @@ describe('what no device of the list sealed', () => {
     }
     return { one, core, by, copy, passkey: device, enter, put, keys, begun };
   }
-  type Sealed = { is: string; by: Uuid; key: { copy: Uuid }; list: { number: number } };
+  type Sealed = {
+    is: string;
+    by: Uuid;
+    key: { copy: Uuid; seeds: { version: number; seed: string }[] };
+    list: { number: number };
+  };
   /** The same bytes, with something else in them. */
   const changed = (from: Uint8Array, is: string, change: (sealed: Sealed) => void): Uint8Array => {
     const sealed = readFake<Sealed>(from, is);
@@ -998,13 +1006,14 @@ describe('what no device of the list sealed', () => {
       keys: [mine, { ...theirs, sealed: changed(theirs.sealed, 'copy_key', change) }],
     });
     for (const wrong of [
-      // Rubbish, for somebody else, by somebody else, under the list of before, of two copies.
+      // Rubbish, for somebody else, by somebody else, under the list of before, of two copies or keys.
       { ...copy, keys: [mine, { ...theirs, sealed: bytes(1, 2, 3) }] },
       { ...copy, keys: [mine, { ...theirs, sealed: mine.sealed }] },
       other((sealed) => (sealed.by = randomUUID())),
       other((sealed) => (sealed.by = passkey)),
       other((sealed) => (sealed.list.number = 1)),
       other((sealed) => (sealed.key.copy = randomUUID())),
+      other((sealed) => (sealed.key.seeds = [{ version: 1, seed: 'another' }])),
     ]) {
       expect(await enter(wrong)).toEqual(no('copy_invalid'));
     }
@@ -1020,6 +1029,35 @@ describe('what no device of the list sealed', () => {
       sealed: changed(sealed, 'copy_key', (of) => (of.key.copy = key.copy)),
     }));
     expect(await eve.enter({ ...eve.copy, keys: same })).toEqual(no('copy_invalid'));
+  });
+
+  it('is no key beside another one of its version', async () => {
+    const { one, core, begun } = await made();
+    await begun();
+    // Another passkey comes, with a key of the version there is.
+    const { entry, copy, passkey } = await addPasskey(core, 2, SECONDS);
+    const enter = (change: (sealed: Sealed) => void) =>
+      db().transaction((tx) =>
+        addEntry(tx, {
+          accountId: one.account,
+          sessionId: one.session,
+          entry,
+          expected: 2,
+          copy: copy && {
+            ...copy,
+            keys: copy.keys.map(({ to, sealed }) => ({
+              to,
+              sealed: changed(sealed, 'copy_key', change),
+            })),
+          },
+          passkey: { credential: bytes(9, 2), sealed: passkey.sealed },
+          now: NOW,
+        }),
+      );
+    expect(copy).toMatchObject({ version: 1, from: 1 });
+    const other = await enter(({ key }) => (key.seeds = [{ version: 1, seed: 'another' }]));
+    expect(other).toEqual(no('copy_invalid'));
+    expect(await enter(() => undefined)).toMatchObject({ ok: true });
   });
 
   it('is no key after a front that is not there', async () => {

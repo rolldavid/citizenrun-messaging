@@ -165,7 +165,7 @@ type FakeNamed = { revision: number; hash: Hash };
 type FakeKey = FakeSeal & {
   is: 'copy_key';
   to: Uuid;
-  key: { copy: Uuid; front: FakeNamed | null; seeds: { version: number }[] };
+  key: { copy: Uuid; front: FakeNamed | null; seeds: { version: number; seed: string }[] };
 };
 type FakePiece = FakeSeal & {
   is: 'piece';
@@ -208,7 +208,9 @@ const checkSealed: SignatureChecks['checkSealed'] = (state, bytes) => {
   }
   const { to, key } = sealed;
   const { copy, front } = key;
-  return { is: 'key', copy, version: key.seeds.at(-1)?.version ?? 0, by, to, front };
+  const newest = key.seeds.at(-1);
+  const keyHash = fakeHash(`public key of ${newest?.seed ?? ''}`);
+  return { is: 'key', copy, version: newest?.version ?? 0, by, to, keyHash, front };
 };
 
 export const fakeChecks: SignatureChecks = {

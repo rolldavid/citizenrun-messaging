@@ -228,6 +228,8 @@ create table chat_copies (
   state text not null default 'current',
   -- Of its key: another one with everybody who goes from the list.
   version integer not null,
+  -- Of the public key of that version: every sealed one names it.
+  key_hash bytea not null,
   highest integer not null default 0,
   bytes bigint not null default 0,
   -- Somebody left who knows the key: nothing is written before there is another one.
@@ -237,7 +239,8 @@ create table chat_copies (
   aside_at timestamptz,
   constraint chat_copies_state_check check (state in ('current', 'aside')),
   constraint chat_copies_aside_check check ((state = 'aside') = (aside_at is not null)),
-  constraint chat_copies_size_check check (version >= 1 and highest >= 0 and bytes >= 0)
+  constraint chat_copies_size_check check (version >= 1 and highest >= 0 and bytes >= 0),
+  constraint chat_copies_key_hash_check check (octet_length(key_hash) = 48)
 );
 create unique index chat_copies_current on chat_copies (account_id) where state = 'current';
 create index chat_copies_aside on chat_copies (account_id, aside_at) where state = 'aside';

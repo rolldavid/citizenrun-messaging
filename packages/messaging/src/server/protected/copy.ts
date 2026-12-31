@@ -65,17 +65,22 @@ export type CopyRefusal =
 type Current = {
   id: Uuid;
   version: number;
+  keyHash: Hash;
   highest: number;
   bytes: number;
   /** Somebody left who knows its key, and nobody has made another one yet. */
   isDue: boolean;
 };
 type KeysDo = 'begin' | 'turn' | 'add';
+/**
+ * Keys that were looked at. `id`: of the copy they are for, which whoever begins one has chosen. `keyHash`: of
+ * the public key that all of them name.
+ */
+type NewKeys = { id: Uuid; version: number; keyHash: Hash; keys: readonly CopyKey[] };
 export type CopyStep = {
   current: Current | null;
   isAside: boolean;
-  /** `id`: of the copy they are for, which whoever begins one has chosen. */
-  keys: { do: KeysDo; id: Uuid; version: number; keys: readonly CopyKey[] } | null;
+  keys: ({ do: KeysDo } & NewKeys) | null;
 };
 
 /** Who goes from the list with an entry: the device itself, or the one whose place is taken. */
@@ -99,12 +104,16 @@ const losesPasskeys = (list: CheckedList): boolean =>
 /** Holds the copy that counts, after the identity of the account. */
 async function holdCopy(tx: Tx, accountId: Uuid): Promise<Current | null> {
   // index: chat_copies_current
-  const [row] = await tx.execute<Omit<Current, 'bytes'> & { bytes: string | number }>(
-    sql`select id, version, highest, bytes, turn_due as "isDue" from chat_copies
+  const [row] = await tx.execute<
+    Omit<Current, 'bytes' | 'keyHash'> & { bytes: string | number; keyHash: Uint8Array }
+  >(
+    sql`select id, version, key_hash as "keyHash", highest, bytes, turn_due as "isDue" from chat_copies
         where account_id = ${accountId}::uuid and state = 'current' for no key update`,
     'objects',
   );
-  return row === undefined ? null : { ...row, bytes: Number(row.bytes) };
+  return row === undefined
+    ? null
+    : { ...row, bytes: Number(row.bytes), keyHash: hexOf(row.keyHash) };
 }
 
 const isSound = ({ sealed }: CopyKey): boolean =>
@@ -179,7 +188,8 @@ async function countAside(tx: Tx, accountId: Uuid, now: Date): Promise<number> {
 
 /**
  * Whether these keys are what is said of them: a device of the list signed each one, for this version of
- * this very copy, and after a front that is there. What is in them only the devices can tell.
+ * this very copy, of one public key, and after a front that is there. What is in them only the devices can
+ * tell.
  */
 async function judgeKeys(
   tx: Tx,
@@ -192,7 +202,7 @@ async function judgeKeys(
     /** Who has to have signed them, when that is known. */
     by?: Uuid;
   },
-): Promise<{ ok: true; id: Uuid } | { ok: false; code: CopyRefusal | 'list_changed' }> {
+): Promise<{ ok: true; new: NewKeys } | { ok: false; code: CopyRefusal | 'list_changed' }> {
   const { current, version, keys, check, by } = input;
   const all = await check.read(keys.map(({ sealed }) => sealed));
   if (all.includes('list_changed')) {
@@ -200,11 +210,14 @@ async function judgeKeys(
   }
   const front = current === null ? null : await frontOf(tx, current.id);
   let id = current?.id ?? null;
+  // Of the version there is already, its hash is known.
+  let keyHash = current?.version === version ? current.keyHash : null;
   for (const [n, said] of all.entries()) {
     if (typeof said === 'string' || said.is !== 'key') {
       return { ok: false, code: 'copy_invalid' };
     }
     id ??= said.copy;
+    keyHash ??= said.keyHash;
     if (said.copy !== id) {
       return { ok: false, code: current === null ? 'copy_invalid' : 'copy_moved' };
     }
@@ -214,15 +227,15 @@ async function judgeKeys(
         (said.front.revision < front.revision ||
           (said.front.revision === front.revision &&
             said.front.hash === check.hashOf(front.data))));
-    const isSaid = said.version === version && said.to === keys[n]?.to;
+    const isSaid = said.version === version && said.to === keys[n]?.to && said.keyHash === keyHash;
     if (!isSaid || !isKnown || (by !== undefined && said.by !== by)) {
       return { ok: false, code: 'copy_invalid' };
     }
   }
-  if (id === null || (current === null && (await isTaken(tx, id)))) {
+  if (id === null || keyHash === null || (current === null && (await isTaken(tx, id)))) {
     return { ok: false, code: 'copy_invalid' };
   }
-  return { ok: true, id };
+  return { ok: true, new: { id, version, keyHash, keys } };
 }
 
 async function frontOf(
@@ -286,7 +299,7 @@ export async function judgeCopy(
   }
   return {
     ok: true,
-    step: { current, isAside, keys: { do: does, id: judged.id, version, keys } },
+    step: { current, isAside, keys: { do: does, ...judged.new } },
   };
 }
 
@@ -357,23 +370,19 @@ export async function carryOutCopy(
   }
   if (keys.do === 'begin') {
     const { account: accountId, identity } = list;
-    await insertCopy(tx, { id: keys.id, accountId, identity, keys: keys.keys, now });
+    await insertCopy(tx, { ...keys, accountId, identity, now });
     return;
   }
-  await (keys.do === 'turn'
-    ? turnKey(tx, { copyId: keys.id, ...keys, now })
-    : putKeys(tx, { copyId: keys.id, ...keys }));
+  await (keys.do === 'turn' ? turnKey(tx, { ...keys, now }) : putKeys(tx, keys));
 }
 
-async function turnKey(
-  tx: Tx,
-  input: { copyId: Uuid; version: number; keys: readonly CopyKey[]; now: Date },
-): Promise<void> {
-  const { copyId, version, now } = input;
+async function turnKey(tx: Tx, input: NewKeys & { now: Date }): Promise<void> {
+  const { id: copyId, version, keyHash, now } = input;
   await takeKeys(tx, { copyId, stay: [], now });
   // index: chat_copies_pkey
   await tx.execute<never>(
-    sql`update chat_copies set version = ${version}, turn_due = false, updated_at = ${at(now)}
+    sql`update chat_copies set version = ${version}, key_hash = ${bytesParam(bytesOfHex(keyHash))},
+                               turn_due = false, updated_at = ${at(now)}
         where id = ${copyId}::uuid`,
   );
   await putKeys(tx, input);
@@ -410,20 +419,20 @@ async function takeKeys(
 
 async function insertCopy(
   tx: Tx,
-  input: { id: Uuid; accountId: Uuid; identity: Hash; keys: readonly CopyKey[]; now: Date },
+  input: NewKeys & { accountId: Uuid; identity: Hash; now: Date },
 ): Promise<void> {
-  const { id, accountId, identity, keys, now } = input;
+  const { id, version, keyHash, accountId, identity, now } = input;
   await tx.execute<never>(
-    sql`insert into chat_copies (id, account_id, identity, version, created_at, updated_at)
-        values (${id}::uuid, ${accountId}::uuid, ${bytesParam(bytesOfHex(identity))}, 1,
-                ${at(now)}, ${at(now)})`,
+    sql`insert into chat_copies (id, account_id, identity, version, key_hash, created_at, updated_at)
+        values (${id}::uuid, ${accountId}::uuid, ${bytesParam(bytesOfHex(identity))}, ${version},
+                ${bytesParam(bytesOfHex(keyHash))}, ${at(now)}, ${at(now)})`,
   );
-  await putKeys(tx, { copyId: id, version: 1, keys });
+  await putKeys(tx, input);
 }
 
 async function putKeys(
   tx: Tx,
-  { copyId, version, keys }: { copyId: Uuid; version: number; keys: readonly CopyKey[] },
+  { id: copyId, version, keys }: Omit<NewKeys, 'keyHash'>,
 ): Promise<void> {
   for (const { to, sealed } of keys) {
     // index: chat_copy_keys_pkey
@@ -510,13 +519,13 @@ export async function beginCopy(
     return judged;
   }
   if (current !== null) {
-    await turnKey(tx, { copyId: current.id, version, keys, now });
+    await turnKey(tx, { ...judged.new, now });
     return { ok: true };
   }
   if ((await countAside(tx, accountId, now)) >= COPIES_ASIDE_MAX) {
     return { ok: false, code: 'copy_full' };
   }
-  await insertCopy(tx, { id: judged.id, accountId, identity, keys, now });
+  await insertCopy(tx, { ...judged.new, accountId, identity, now });
   return { ok: true };
 }
 

@@ -265,6 +265,7 @@ export const chatCopies = pgTable('chat_copies', {
   identity: bytea('identity').notNull(),
   state: text('state').notNull().default('current'),
   version: integer('version').notNull(),
+  keyHash: bytea('key_hash').notNull(),
   highest: integer('highest').notNull().default(0),
   bytes: bigint('bytes', { mode: 'number' }).notNull().default(0),
   turnDue: boolean('turn_due').notNull().default(false),

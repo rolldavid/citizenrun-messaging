@@ -52,7 +52,13 @@ export type CheckedList = {
  * key: the newest one that its maker knew. The piece with the number 0 is the front.
  */
 export type CheckedSealed = { copy: Uuid; version: number; by: Uuid } & (
-  | { is: 'key'; to: Uuid; front: { revision: number; hash: Hash } | null }
+  | {
+      is: 'key';
+      to: Uuid;
+      /** Of the public key of that version: one for everybody. */
+      keyHash: Hash;
+      front: { revision: number; hash: Hash } | null;
+    }
   | { is: 'piece'; number: number; revision: number }
 );
 
