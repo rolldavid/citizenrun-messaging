@@ -36,12 +36,13 @@ final class Passkey: NSObject, ASAuthorizationControllerDelegate,
     }
   }
 
+  // Both ask for the face, the finger or the code of the phone, whatever the request says.
   private func asking(
     _ request: PasskeyRequest, with provider: ASAuthorizationPlatformPublicKeyCredentialProvider
   ) -> ASAuthorizationRequest {
     let wanted = provider.createCredentialAssertionRequest(challenge: request.challenge)
     wanted.allowedCredentials = Self.named(request.credentials)
-    wanted.userVerificationPreference = .init(rawValue: request.verification)
+    wanted.userVerificationPreference = .required
     if #available(iOS 18.0, *) {
       wanted.prf = .inputValues(.saltInput1(PasskeyRequest.salt))
     }
@@ -55,7 +56,7 @@ final class Passkey: NSObject, ASAuthorizationControllerDelegate,
     let wanted = provider.createCredentialRegistrationRequest(
       challenge: request.challenge, name: person.name, userID: person.id)
     wanted.displayName = person.displayName
-    wanted.userVerificationPreference = .init(rawValue: request.verification)
+    wanted.userVerificationPreference = .required
     if #available(iOS 17.4, *) {
       wanted.excludedCredentials = Self.named(request.credentials)
     }
@@ -99,7 +100,7 @@ final class Passkey: NSObject, ASAuthorizationControllerDelegate,
   private static func asked(_ given: ASAuthorizationPlatformPublicKeyCredentialAssertion)
     -> PasskeyAnswer
   {
-    var secret: Data?
+    var secret: PasskeySecret?
     if #available(iOS 18.0, *) { secret = given.prf.map { bytes($0.first) } }
     return PasskeyAnswer(
       credential: given.credentialID,
@@ -115,7 +116,7 @@ final class Passkey: NSObject, ASAuthorizationControllerDelegate,
   private static func made(
     _ given: ASAuthorizationPlatformPublicKeyCredentialRegistration, _ attestation: Data
   ) -> PasskeyAnswer {
-    var secret: Data?
+    var secret: PasskeySecret?
     var canGive = false
     if #available(iOS 18.0, *), let prf = given.prf {
       secret = prf.first.map(bytes)
@@ -130,8 +131,8 @@ final class Passkey: NSObject, ASAuthorizationControllerDelegate,
       canGiveSecret: canGive || secret != nil)
   }
 
-  private static func bytes(_ key: SymmetricKey) -> Data {
-    key.withUnsafeBytes { Data($0) }
+  private static func bytes(_ key: SymmetricKey) -> PasskeySecret {
+    PasskeySecret(key.withUnsafeBytes { Data($0) })
   }
   private static func attachment(of given: ASAuthorizationPlatformPublicKeyCredentialAssertion)
     -> String?

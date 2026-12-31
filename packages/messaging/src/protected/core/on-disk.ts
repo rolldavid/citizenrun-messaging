@@ -34,14 +34,16 @@ export function onDisk(ask: Ask, directory: () => Promise<string>): FilesOnDisk 
     const folder = `${await directory()}/${name === 'disk.seal' ? 'sealed' : 'opened'}`;
     const begun = await ask<Begun>(name, { from: path, folder, ...more });
     try {
+      mustGoOn();
       for (;;) {
-        mustGoOn();
         const { doneBytes, done } = await ask<Step>('disk.step', { job: begun.job });
         progress?.(doneBytes, begun.readBytes);
+        // Also after the last step: the module takes a whole file away as well.
+        mustGoOn();
         if (done !== null) return { ...begun, file: addressOf(done.file), handle: done.handle };
       }
     } catch (error) {
-      // After a failure it is gone already, and this changes nothing.
+      // After a failure of its own it is gone already, and this changes nothing.
       await ask('disk.stop', { job: begun.job }).catch(() => undefined);
       throw error;
     }

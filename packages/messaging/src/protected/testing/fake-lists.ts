@@ -113,27 +113,38 @@ export const isFull = (devices: readonly ListedDevice[]): boolean =>
   PROTECTED_LIMITS.devicesPerAccount;
 
 /**
- * Whether a device may do this without the touch of a passkey: it takes off itself and whoever came after it,
- * and all else once it is on the list for some time. `time`: the latest one of the list.
+ * Whether a device may do this without the touch of a passkey: it takes off itself, whoever came after it and
+ * the passkeys that such a one added, and all else but a passkey once it is on the list for some time. `time`:
+ * the latest one of the list.
  */
 export function isFree(
+  entries: readonly Entry[],
   devices: readonly ListedDevice[],
   signer: ListedDevice,
   { action, device, gone }: Pick<Entry, 'action' | 'device' | 'gone'>,
   time: number,
 ): boolean {
   if (signer.deviceClass === 'recovery') return true;
+  if (action === 'recovery_remove') {
+    const added = entries.find((entry) => entry.device === device);
+    return added !== undefined && cameAt(entries, added.by) > cameAt(entries, signer.device);
+  }
   if (time - signer.since >= PROTECTED_LIMITS.newDeviceNoticeSeconds) return true;
   const order = devices.map((one) => one.device);
   const isNotAfter = (of: Uuid | null): boolean =>
     of === null || !order.includes(of) || order.indexOf(of) >= order.indexOf(signer.device);
   if (action === 'remove') return isNotAfter(device);
   if (action === 'swap') return isNotAfter(gone);
-  if (action === 'recovery_add') {
-    return devices.find(({ deviceClass }) => deviceClass !== 'recovery') === signer;
-  }
-  return action !== 'recovery_remove';
+  return action !== 'recovery_add' || cameAt(entries, signer.device) === 1;
 }
+/** The number of the entry with which a device came. New keys do not make it a later one. */
+export function cameAt(entries: readonly Entry[], device: Uuid): number {
+  const entry = entries.find((one) => one.device === device && isComing(one.action));
+  if (entry === undefined) return Number.MAX_SAFE_INTEGER;
+  return entry.action === 'replace' ? cameAt(entries, entry.by) : entry.number;
+}
+const isComing = (action: Entry['action']): boolean =>
+  action !== 'remove' && action !== 'recovery_remove';
 
 /** The devices after the last entry. Refuses a list that the real core would refuse. */
 export function devicesOf(entries: readonly Entry[]): ListedDevice[] {
@@ -141,7 +152,7 @@ export function devicesOf(entries: readonly Entry[]): ListedDevice[] {
   let previous: Entry | null = null;
   let time = 0;
   if ((entries.at(-1)?.number ?? 0) > PROTECTED_LIMITS.listEntries) return refuse('list_full');
-  for (const entry of entries) {
+  for (const [at, entry] of entries.entries()) {
     const isFirst = previous === null;
     if (
       isFirst !== (entry.action === 'first') ||
@@ -160,7 +171,7 @@ export function devicesOf(entries: readonly Entry[]): ListedDevice[] {
       devices.some((one) => one.device === entry.touchedBy && one.deviceClass === 'recovery');
     const isAllowed =
       entry.touchedBy === null
-        ? signer === undefined || isFree(devices, signer, entry, time)
+        ? signer === undefined || isFree(entries.slice(0, at), devices, signer, entry, time)
         : isTouched;
     if (!isAllowed) return refuse('list_invalid');
     const added: ListedDevice = {
@@ -197,7 +208,7 @@ export function devicesOf(entries: readonly Entry[]): ListedDevice[] {
           goes.deviceClass === 'recovery' ||
           goes === signer ||
           !isRight ||
-          !isFull(devices)
+          (entry.action === 'swap' && !isFull(devices))
         ) {
           return refuse('list_invalid');
         }

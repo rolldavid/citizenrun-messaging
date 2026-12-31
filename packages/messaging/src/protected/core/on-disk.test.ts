@@ -82,6 +82,17 @@ describe('a file from disk to disk', () => {
     });
     await expect(work).rejects.toMatchObject(refused('file_cancelled'));
     expect(stopped.names()).toEqual(['disk.seal', 'disk.step', 'disk.stop']);
+    // During the last step, when the file is whole.
+    const last = new AbortController();
+    const atTheEnd = await phone([whole(null)]);
+    const opened = atTheEnd.onDisk.open(HANDLE, 'file:///a', {
+      progress: () => {
+        last.abort();
+      },
+      signal: last.signal,
+    });
+    await expect(opened).rejects.toMatchObject(refused('file_cancelled'));
+    expect(atTheEnd.names()).toEqual(['disk.open', 'disk.step', 'disk.stop']);
     const late = await phone([]);
     await expect(
       late.onDisk.open(HANDLE, 'file:///a', { signal: stop.signal }),

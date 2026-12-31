@@ -665,13 +665,17 @@ impl Core {
     /// number, so whoever holds this one can show two.
     pub fn list_release(&mut self, entry: &[u8]) -> Result<()> {
         let hash = Hex(lists::hash_of(&self.crypto, entry)?);
-        if self.device.released.contains(&hash) {
-            return Ok(());
-        }
+        let is_known = self.device.released.contains(&hash);
         if self.device.signed.as_ref().is_none_or(|s| s.hash != hash) {
-            return Err(Error::ListInvalid);
+            return if is_known {
+                Ok(())
+            } else {
+                Err(Error::ListInvalid)
+            };
         }
+        // The same words may have been signed and given up before.
         self.device.signed = None;
+        self.device.released.retain(|one| *one != hash);
         self.device.released.push(hash);
         let over = self.device.released.len().saturating_sub(RELEASED);
         self.device.released.drain(..over);

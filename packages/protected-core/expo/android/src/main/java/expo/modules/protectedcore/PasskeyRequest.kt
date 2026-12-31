@@ -8,22 +8,32 @@ internal object PasskeyRequest {
   /** `protected-chat recovery v1`, the same on every system. */
   private const val SALT = "cHJvdGVjdGVkLWNoYXQgcmVjb3ZlcnkgdjE"
 
-  fun asking(options: String): String = whole(options) { it.isThere("rpId") }
+  /** The face, the finger or the code of the phone, whatever the request says. */
+  private const val VERIFICATION = "userVerification"
+  private const val REQUIRED = "required"
+  private const val SELECTION = "authenticatorSelection"
 
-  fun making(options: String): String = whole(options) { given ->
-    val user = given.optJSONObject("user")
-    given.optJSONObject("rp")?.isThere("id") == true &&
-      user?.isThere("id") == true &&
-      user.isThere("name")
+  fun asking(options: String): String =
+    whole(options) { it.isThere("rpId") }.put(VERIFICATION, REQUIRED).toString()
+
+  fun making(options: String): String {
+    val given = whole(options) { given ->
+      val user = given.optJSONObject("user")
+      given.optJSONObject("rp")?.isThere("id") == true &&
+        user?.isThere("id") == true &&
+        user.isThere("name")
+    }
+    val chosen = given.optJSONObject(SELECTION) ?: JSONObject()
+    return given.put(SELECTION, chosen.put(VERIFICATION, REQUIRED)).toString()
   }
 
-  private fun whole(options: String, isWhole: (JSONObject) -> Boolean): String {
+  private fun whole(options: String, isWhole: (JSONObject) -> Boolean): JSONObject {
     val given = objectOf(options)
     if (given == null || !given.isThere("challenge") || !isWhole(given)) {
       throw CodeException("malformed")
     }
     val salt = JSONObject().put("eval", JSONObject().put("first", SALT))
-    return given.put("extensions", JSONObject().put("prf", salt)).toString()
+    return given.put("extensions", JSONObject().put("prf", salt))
   }
 }
 

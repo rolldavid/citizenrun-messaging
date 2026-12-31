@@ -2,7 +2,7 @@
 //! steps, and between two of them the device answers other calls. What it writes has another name until
 //! the end is proven, and goes away when that never comes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -25,6 +25,8 @@ const FULL: &str = "storage_full";
 /// A megabyte: a hundredth of a second, and 250 steps for the largest file.
 const PIECES_IN_A_STEP: usize = 16;
 const TAG: usize = 16;
+/// So many files that are whole can still be stopped, more than are worked on at once.
+const ENDED: usize = 16;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -172,9 +174,12 @@ fn read(from: &Path) -> Result<(File, u64)> {
     }
 }
 
-/// The files on their way, by their numbers in the core.
+/// The files on their way, by their numbers in the core, and the last ones that came to their end.
 #[derive(Default)]
-pub struct Disk(BTreeMap<u32, Job>);
+pub struct Disk {
+    jobs: BTreeMap<u32, Job>,
+    ended: VecDeque<(u32, PathBuf)>,
+}
 
 impl Disk {
     pub fn call(&mut self, core: &mut Core, name: &str, input: Value) -> Result<Value> {
@@ -204,7 +209,12 @@ impl Disk {
             "disk.stop" => {
                 let Which { job } = given(input)?;
                 core.file_cancel(job);
-                self.0.remove(&job);
+                self.jobs.remove(&job);
+                // Whoever stops during the last step wants no file either.
+                if let Some(at) = self.ended.iter().position(|(ended, _)| *ended == job) {
+                    let ended = self.ended.remove(at);
+                    let _ = ended.map(|(_, file)| fs::remove_file(file));
+                }
                 Value::Null
             }
             _ => return Err(Error::Internal.code()),
@@ -216,23 +226,25 @@ impl Disk {
 
     fn add(&mut self, core: &mut Core, stream: u32, job: Result<Job>) -> Result<()> {
         let job = job.inspect_err(|_| core.file_cancel(stream))?;
-        self.0.insert(stream, job);
+        self.jobs.insert(stream, job);
         Ok(())
     }
     /// After a failure the file is given up, and what was written of it is gone.
     fn step(&mut self, core: &mut Core, stream: u32) -> Result<Value> {
-        let mut job = self.0.remove(&stream).ok_or(Error::Internal.code())?;
+        let mut job = self.jobs.remove(&stream).ok_or(Error::Internal.code())?;
         job.step(core, stream)
             .inspect_err(|_| core.file_cancel(stream))?;
         let done = job.bytes - job.left;
         if job.left > 0 {
-            self.0.insert(stream, job);
+            self.jobs.insert(stream, job);
             return Ok(json!({ "doneBytes": done, "done": null }));
         }
         let file = job.to.clone();
         let handle = job
             .end(core, stream)
             .inspect_err(|_| core.file_cancel(stream))?;
+        self.ended.truncate(ENDED - 1);
+        self.ended.push_front((stream, file.clone()));
         Ok(json!({ "doneBytes": done, "done": { "handle": handle, "file": file } }))
     }
 }

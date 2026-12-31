@@ -585,7 +585,7 @@ function fakeCore(
       const { listEntries, listReserve } = PROTECTED_LIMITS;
       if (entry.number > listEntries - listReserve && !isForAll) return refuse('list_full');
       if (signer !== undefined && entry.touchedBy === null) {
-        if (!isFree(devices, signer, entry, time)) refuse('passkey_needed');
+        if (!isFree(own.entries, devices, signer, entry, time)) refuse('passkey_needed');
       }
       devicesOf([...own.entries, entry]);
       own.signed = entry;

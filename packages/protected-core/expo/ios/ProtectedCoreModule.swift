@@ -51,10 +51,8 @@ public final class ProtectedCoreModule: Module {
     }
   }
 
-  /// The secret stays here under a name, and JavaScript gets the name.
+  /// The secret stays here under a name, and JavaScript gets the name. What nobody keeps is wiped as it goes.
   private func keep(_ given: PasskeyAnswer) throws -> String {
-    var given = given
-    defer { given.secret?.resetBytes(in: 0..<(given.secret?.count ?? 0)) }
     let held = given.secret.flatMap {
       secrets.keep(credential: given.credential, output: $0, now: Self.clock)
     }

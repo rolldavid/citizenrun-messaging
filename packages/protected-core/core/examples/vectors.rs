@@ -57,11 +57,15 @@ fn main() {
     let [phones, tablets] = [[1; 32], [2; 32]].map(|seed| c.hpke_keys(&seed).unwrap().public);
     let mut kinds = [None, Some(NO_LIST), Some(identity), Some([7; 48])].map(|expects| {
         add.expects = expects;
-        // What the key of the copy is sealed for, of both: the list looks at the length alone.
+        // What the key of the copy is sealed for, of both.
         add.copy = expects.map(|_| tablets.clone());
         add.signer_copy = expects.map(|_| phones.clone());
         add.sign(&c, &keys, Some(&other)).unwrap()
     });
+    // Of the right length, and nothing can be sealed for it.
+    add.expects = Some(identity);
+    add.copy = Some(vec![0xff; tablets.len()]);
+    let useless = add.sign(&c, &keys, Some(&other)).unwrap();
     let add = std::mem::take(&mut kinds[2]);
     let [silent, unknown, _, of_another] = kinds;
     list.next(&c, &add).unwrap();
@@ -99,6 +103,47 @@ fn main() {
         };
         let touch = touch.map(|_| &its_keys);
         by_tablet.put(&c, &other, None, touch).unwrap()
+    });
+    // A list from before the passkeys: neither device named a key for the copy. The phone adds a passkey and
+    // names its own with it, and seals the first key of the copy for the two that have one.
+    let mut before = List::begin(&c, account, &first).unwrap();
+    before.next(&c, &silent).unwrap();
+    let mut of_before = entry(
+        Some(&before),
+        Action::RecoveryAdd,
+        passkey,
+        Class::Recovery,
+        &its_keys,
+    );
+    of_before.expects = Some(identity);
+    of_before.copy = Some(tablets.clone());
+    of_before.signer_copy = Some(phones.clone());
+    let of_before = of_before.sign(&c, &keys, Some(&its_keys)).unwrap();
+    before.next(&c, &of_before).unwrap();
+    let its_copy = CopyKey::new(&c, before.number()).unwrap();
+    let its_copy = [(&phone, &phones[..]), (&passkey, &tablets[..])]
+        .map(|to| hex(&its_copy.seal(&c, &before, to, (&phone, &keys)).unwrap()));
+    // Eight days later the tablet adds a passkey. The phone came before it and takes that one off without a
+    // touch; the tablet cannot.
+    let time = TIME + 8 * 86_400;
+    let mut of_tablet = list.clone();
+    let mut tablet_adds = entry(
+        Some(&list),
+        Action::RecoveryAdd,
+        passkey,
+        Class::Recovery,
+        &its_keys,
+    );
+    (tablet_adds.by, tablet_adds.time) = (tablet, time);
+    tablet_adds.expects = Some(identity);
+    tablet_adds.copy = Some(tablets.clone());
+    let tablet_adds = tablet_adds.sign(&c, &other, Some(&its_keys)).unwrap();
+    of_tablet.next(&c, &tablet_adds).unwrap();
+    let takes_off = [(phone, &keys), (tablet, &other)].map(|(by, signs)| {
+        let away = Action::RecoveryRemove;
+        let entry = entry(Some(&of_tablet), away, passkey, Class::Recovery, &its_keys);
+        let entry = Entry { by, time, ..entry };
+        hex(&entry.put(&c, signs, None, None).unwrap())
     });
     let remove = entry(Some(&list), Action::Remove, tablet, Class::Web, &other)
         .sign(&c, &keys, None)
@@ -181,6 +226,17 @@ fn main() {
             "withoutTouch": hex(&with_touch[0]),
             "withTouch": hex(&with_touch[1]),
             "earlierAdd": hex(&silent),
+            "uselessAdd": hex(&useless),
+            "passkeyOfTablet": {
+                "time": time,
+                "entry": hex(&tablet_adds),
+                "offByPhone": takes_off[0],
+                "offByTablet": takes_off[1],
+            },
+            "listOfBefore": {
+                "entries": [hex(&first), hex(&silent), hex(&of_before)],
+                "copyKeys": its_copy,
+            },
             "unknownAdd": hex(&unknown),
             "addOfAnother": hex(&of_another),
             "proof": {

@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
 use crate::limits::*;
 use crate::lists::{Class, List};
-use crate::names::{Name, SUITE};
+use crate::names::{takes_sealed, Name, SUITE};
 use crate::state::{DeviceState, NamedState, Saved};
 use crate::text::{
     open_part, read_content, written_content, LogState, Marked, Meaning, Seen, Text, TextAt,
@@ -2778,7 +2778,9 @@ impl Core {
             return Err(Error::BindingMismatch);
         }
         if let Some(leaf) = commit.update_path_leaf_node() {
-            if leaf_of(leaf.credential(), leaf.signature_key().as_slice())? != by {
+            let is_right = leaf_of(leaf.credential(), leaf.signature_key().as_slice())? == by
+                && takes_sealed(&self.crypto, leaf)?;
+            if !is_right {
                 return Err(Error::ChangeRefused);
             }
         }

@@ -265,6 +265,17 @@ mod tests {
             ask(&device, "disk.stop", json!({ "job": begun["job"] })).unwrap();
         }
         assert!(out.names().is_empty());
+        // Stopped during its last step: the file is whole, and goes all the same. What was there before stays.
+        let begun = open(&device).unwrap();
+        whole(&device, &begun).unwrap();
+        let begun = open(&device).unwrap();
+        whole(&device, &begun).unwrap();
+        assert_eq!(out.names().len(), 2);
+        for _ in 0..2 {
+            ask(&device, "disk.stop", json!({ "job": begun["job"] })).unwrap();
+            assert_eq!(out.names().len(), 1);
+        }
+        std::fs::remove_file(out.path(&out.names()[0])).unwrap();
         open(&device).unwrap();
         assert_eq!((out.names().len(), part(&out)), (1, 1));
         drop(device);

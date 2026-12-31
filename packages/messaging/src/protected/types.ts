@@ -90,6 +90,8 @@ export const PROTECTED_LIMITS = {
    * 64 KB, and base64 and the request come on top. A piece in its index takes 56 bytes.
    */
   archiveFrontBytes: 46 * KB,
+  /** The last version a key of the copy can have. */
+  copyVersions: 256,
   /** So long the core keeps what a passkey gave, unless it was let go before. */
   passkeyHeldSeconds: 120,
 } as const;
@@ -330,7 +332,10 @@ export const PROTECTED_ERRORS = [
   'archive_damaged',
   /** The server gave an older state of the copy than this device or its key knows, or there is a newer one. */
   'archive_older',
-  /** The front would be larger than `archiveFrontBytes`: texts have to move from it into a piece. */
+  /**
+   * The front would be larger than `archiveFrontBytes`: texts have to move from it into a piece. From `turn`:
+   * the key has had its last version, `copyVersions`. `begin` starts a new copy then.
+   */
   'archive_full',
   /**
    * This device cannot open the key of the copy, or has none of now. Taking a device off works all the same.
@@ -397,7 +402,7 @@ export type ListAction =
   | 'swap'
   | 'recovery_add'
   | 'recovery_remove'
-  /** A device that comes back with the passkey takes the place of another in a full list. */
+  /** A device that comes back with the passkey takes the place of another, also where there is room. */
   | 'recovery_replace';
 
 /** An entry, read. `bytes` stay what counts. */
@@ -1159,10 +1164,10 @@ export type HeldPasskey = Uuid;
  * "With the touch of a passkey": its signing key signs the same entry beside the device. `held` is what was
  * touched, `passkey` the `sealed` of its `SealedPasskey`, as the server has it.
  *
- * Who came first wins. A device takes off itself and every one that came after it, whenever it wants. For an
- * earlier one, and for a passkey, it has to be on the list for `newDeviceNoticeSeconds`, or a passkey of the
- * list is touched. A passkey is added by the first device of the list as well. Without that the call is
- * `passkey_needed`.
+ * Who came first wins. A device takes off itself, every one that came after it, and the passkeys that such a
+ * later one added, whenever it wants. Any other passkey goes with a touch alone. For an earlier device, and to
+ * add a passkey, it has to be on the list for `newDeviceNoticeSeconds`, or a passkey of the list is touched.
+ * The device that began the list adds one without that. Else the call is `passkey_needed`.
  */
 export type PasskeyTouch = { held: HeldPasskey; passkey: Uint8Array };
 
@@ -1192,13 +1197,23 @@ export type ArchiveLine =
 export type ArchiveFront = {
   data: string;
   revision: number;
-  /** The pieces that belong to it, the highest number first. */
+  /**
+   * The pieces, the highest number first. Those that an older front named stay, though this one leaves them
+   * out: no device takes one away. The server may not have such a one any more.
+   */
   pieces: readonly { number: number; revision: number }[];
   /**
    * A device of the list signed this one, and nobody can read it: `data` is empty, and `pieces` are those
-   * known before. The next front comes after it all the same, written from what this device has.
+   * known before. The next front comes after it all the same, written from what this device has. From
+   * `restore` also when no key opened anything: this device made the next one then, and what was written
+   * before stays with the server until a key of before turns up.
    */
   isDamaged: boolean;
+  /**
+   * From `restore`, `readFormer` and `turn`: something newer was given or named, and nothing here opens it, or
+   * the server did not give it. The newest texts may be missing, and the person is told so.
+   */
+  isBehind: boolean;
 };
 
 export type RecoveryView = {
@@ -1211,7 +1226,9 @@ export type RecoveryView = {
     isChecked: boolean;
   }[];
   /**
-   * The copy as this device knows it. `isKeyOld`: somebody went from the list since, or it never counted.
+   * The copy as this device knows it. `isKeyOld`: before this device writes it has to `turn` the key, for
+   * somebody went from the list since, a device made it that came onto the list after this one, it lacks an
+   * older version that this device has, or it never counted.
    * `front`: the revision of the newest front this device read or knows to be taken, null before that.
    */
   copy: { version: number; isKeyOld: boolean; front: number | null } | null;
@@ -1224,12 +1241,12 @@ export type GivenBack = {
   /** `sealed` of `SealedPasskey`. */
   passkey: Uint8Array;
   /**
-   * The keys of the copy that were sealed for this passkey, the newest first, each with the version that the
-   * server names beside it. Empty when there is no copy. The newest that opens counts, so that one that a
-   * thief made for nobody hides nothing.
+   * The keys that were sealed for this passkey, the newest first, each with the version that the server names
+   * beside it, all of one copy. Empty when there is no copy. Give all there are, up to `copyVersions`: every
+   * one that opens counts, so that one that a thief made hides nothing.
    */
   copies: readonly { version: number; sealed: Uint8Array }[];
-  /** The newest first. Empty when there is none. */
+  /** The one that counts first, then the ones before. Empty when there is none. */
   fronts: readonly Uint8Array[];
 };
 
@@ -1559,23 +1576,26 @@ export interface ProtectedCore {
       now: UnixSeconds,
     ): Promise<Moved & { opens: boolean }>;
     /**
-     * Takes one passkey off the list. With the last one the server sets the copy aside. `touch` may be the
-     * one of the very passkey that goes.
+     * Takes one passkey off the list, with a touch, but for one that a later device added: `PasskeyTouch`.
+     * With the last one the server sets the copy aside. `touch` may be the one of the very passkey that goes.
      */
     remove(device: Uuid, now: UnixSeconds, touch?: PasskeyTouch | null): Promise<EntryWithCopy>;
 
     /**
      * The key of the copy as the server has it for this device: after a linking, after another device has
      * taken somebody off, and whenever the server names another version than `state`. It says as well that a
-     * copy this device began has been taken.
+     * copy this device began has been taken, and whether the server took the keys that went with an entry: it
+     * may have taken the entry alone. When it is `copy_key_unavailable`, or `isKeyOld` stands in `state` after
+     * it, `turn` comes next.
      */
     open(sealed: Uint8Array, now: UnixSeconds): Promise<Moved>;
     /**
-     * The next version of the key for everybody on the list, without an entry: somebody went from the list and
-     * nobody has made one since (`isKeyOld`), or the newest does not open here. `from` is the version that the
-     * server has, `front` its newest front, null when there is none; what the front says is answered. The new
-     * key counts after `open` with the own one, once the server has taken it. When another device was faster
-     * the server refuses, and its key is opened in place of this one.
+     * The next version of the key for everybody on the list, without an entry: the one there is counts as old
+     * here (`isKeyOld`), or does not open. `from` is the version that the server has, `front` the front that
+     * counts there, null when there is none; what the front says is answered. The new key counts after `open`
+     * with the own one, once the server has taken it. When another device was faster the server refuses, and
+     * its key is opened in place of this one. A device that opened nothing yet needs `front`, or an `open`
+     * before, for it says which copy it is.
      */
     turn(given: {
       from: number;
@@ -1620,15 +1640,16 @@ export interface ProtectedCore {
      * taken the entry this may be called as often as needed, also with a longer list, and it gives the same
      * entry. For another `gone` the first one is given up with `lists.release`, else it is `entry_pending`.
      * `list_older`: the server gave a shorter list than the copy knows, and nothing was signed. When the key
-     * is due, this device makes the next one with its entry. After `lists.accepted` the device is `active`
-     * and reads the pieces, the newest first.
+     * is due, or none opens, this device makes the next one with its entry. After `lists.accepted` the device
+     * is `active` and reads the pieces, the newest first.
      */
     restore(
       held: HeldPasskey,
       given: GivenBack & {
         /**
-         * The one device the person gives up for this one. Only a full list allows it, and wants it:
-         * without it `restore` throws `too_many_devices` there.
+         * The one device that goes in the same entry. A full list wants it: without it `restore` throws
+         * `too_many_devices` there. Where there is room it is for a device the person does not know: that one
+         * came before this one, and could take it off again.
          */
         gone?: Uuid | null;
       },
