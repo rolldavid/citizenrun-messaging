@@ -656,8 +656,13 @@ export class Reader {
       for (const waiting of await this.#kept.waiting(chat)) {
         // A text that was taken back before is still taken back for everybody.
         if (!isShown(waiting.content)) continue;
-        if (waiting.sealed === null) move.dropOutgoing(waiting.message);
-        else {
+        if (waiting.sealed === null) {
+          move.dropOutgoing(waiting.message);
+          // The server said no to it, which need not be true: should it come it is not shown.
+          if (waiting.state === 'refused') {
+            move.put('notes', keyOfDropped(waiting.message), 'dropped', 0, true);
+          }
+        } else {
           // It may have arrived. The server is asked before it is forgotten.
           move.putOutgoing({ ...waiting, isDropped: true });
           move.put('notes', keyOfDropped(waiting.message), 'dropped', 0, true);
