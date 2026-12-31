@@ -2086,7 +2086,8 @@ export class Engine {
     );
     const unread = others.filter(({ line }) => line.type === 'text' && isOnScreen(line)).length;
     // Behind the last one that is shown there may be one that is not, and was read all the same.
-    const last = unread === 0 ? (others.at(-1)?.order ?? 0) : 0;
+    // The lines of a chat this one has followed stand below 0.
+    const last = unread === 0 ? (others.at(-1)?.order ?? readPlace) : readPlace;
     move.changeChat(chat, { readPlace: Math.max(readPlace, last), unread });
   }
   /** The newest text of the other one that was seen, above the place seen before. */
