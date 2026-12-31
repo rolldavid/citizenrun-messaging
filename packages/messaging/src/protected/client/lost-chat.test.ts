@@ -323,6 +323,28 @@ describe('a text its author took back', () => {
       expect(await read(ben, ann)).toContain('other: (removed)');
     },
   );
+  it.each([true, false])(
+    'is gone for the other one, though the word was refused before the chat was lost: they write first %s',
+    async (isBen) => {
+      const { ann, ben, chat } = await pair();
+      const three = await ann.write(chat, 'three');
+      await rounds(ben);
+      world.office.fault = (route, device) =>
+        device === ann.id && route.endsWith('/texts') ? new ServerRefusal(404, 'not_found') : null;
+      await ann.engine.remove(chat, three);
+      await hours(12, ann);
+      const waiting = await ann.engine.kept.outgoing(chat);
+      expect(waiting.map(({ content, state }) => [content.t, state])).toEqual([
+        ['remove', 'refused'],
+      ]);
+      world.office.fault = () => null;
+      lose();
+      await (isBen ? ben : ann).write(chat, 'hello');
+      await hours(3, ann, ben);
+      expect(await read(ben, ann)).not.toContain('other: three');
+      expect(await ann.engine.kept.outgoing(await chatWith(ann, ben))).toEqual([]);
+    },
+  );
   it('is gone under every id it was sent with', async () => {
     const { ann, ben, chat } = await pair();
     const pin = await ann.write(chat, 'my PIN is 1234');

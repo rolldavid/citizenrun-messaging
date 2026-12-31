@@ -3933,7 +3933,9 @@ export class Engine {
     if (this.#kept.blocked.has(other)) return [];
     const now = this.#host.now();
     const { list } = await this.#core.lists.contact(other, now);
-    const onTheWay = takenBack(await move.waiting(chat));
+    const waiting = await move.waiting(chat);
+    // One that was refused goes no more by itself, and what it was refused for may be over with the chat.
+    const onTheWay = takenBack(waiting.filter(({ state }) => state !== 'refused'));
     const words = (await this.#removed(move, row)).flatMap((one) => {
       const { message, removedAt, writtenFor, sealedFor } = one;
       const isRecent = now - removedAt <= CLIENT_PACE.wordsAgainSeconds;
@@ -3941,7 +3943,13 @@ export class Engine {
       const word = { t: 'remove', message } as const;
       return [{ ...waitsNew(chat, writtenFor, this.#host.newMessageId(), word), time: now }];
     });
-    return words.slice(-CLIENT_PACE.wordsAgainAtOnce);
+    const again = words.slice(-CLIENT_PACE.wordsAgainAtOnce);
+    const said = takenBack(again);
+    for (const { message, content, state } of waiting) {
+      const isSaid = content.t === 'remove' && said.has(content.message);
+      if (isSaid && state === 'refused') move.dropOutgoing(message);
+    }
+    return again;
   }
   /** What this person took back in a chat of two, the oldest first, also what was deleted here since. */
   async #removed(move: Move, row: ChatRow): Promise<RemovedText[]> {
