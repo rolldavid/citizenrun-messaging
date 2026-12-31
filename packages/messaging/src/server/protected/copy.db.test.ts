@@ -20,6 +20,7 @@ import {
   readHeldCopyPiece,
   readListOfCopy,
   removeCopyPieces,
+  setAsideWithoutPasskey,
   settleCopyPiece,
   writeCopyPieces,
 } from './copy.ts';
@@ -33,6 +34,7 @@ import type { Phone } from './testing/world.ts';
 const db = protectedDatabase();
 const { addEntry, resetIdentity, replayEntry, startCopy } = deviceLists(host);
 /** As the database gives them back. */
+const IN_30_DAYS = new Date(NOW.getTime() + 30 * 24 * 60 * 60 * 1_000);
 const bytes = (...of: number[]): Uint8Array => Buffer.from(of);
 const idOf = (one: Phone): Uuid => one.core.device.device;
 /** Which passkey, by a number. */
@@ -93,7 +95,11 @@ const start = (one: Phone, keys = keysFor(1, idOf(one)), now = NOW) =>
   );
 const read = (one: Phone, reader: CopyReader = { device: idOf(one) }, now = NOW) =>
   readCopies(db(), { accountId: one.account, reader, now });
-const byPasskey = (n = 1): CopyReader => ({ credential: passkeyOf(n).credential });
+const byPasskey = (n = 1): CopyReader => ({
+  credential: passkeyOf(n).credential,
+  isRemoved: false,
+});
+const byRemoved = (n = 1): CopyReader => ({ ...byPasskey(n), isRemoved: true });
 
 const piece = (number: number, revision: number, key: number, ...data: number[]) => ({
   number,
@@ -324,6 +330,48 @@ describe('the keys of a copy', () => {
       { asideUntil: null },
       { asideUntil: until },
     ]);
+  });
+
+  it('are never given to a removed passkey while the copy counts, and once it is set aside', async () => {
+    const { one, key } = await withCopy();
+    const [copy] = await read(one, byPasskey());
+    // The seal is there, and it is not what holds it back.
+    expect(copy).toMatchObject({ to: key, asideUntil: null });
+    expect(await read(one, byRemoved())).toEqual([]);
+    await sign(one, { action: 'recovery_remove', device: key });
+    expect(await read(one, byRemoved())).toMatchObject([
+      { id: copy?.id, signingKey: passkeyOf(1).sealed, asideUntil: IN_30_DAYS },
+    ]);
+    expect(await read(one, byRemoved(), IN_30_DAYS)).toEqual([]);
+  });
+
+  it('are set aside when the last passkey is removed without a device', async () => {
+    const { one, key } = await withCopy();
+    const second = randomUUID();
+    const add = { action: 'recovery_add', device: second, passkey: passkeyOf(2) } as const;
+    await sign(one, { ...add, copy: { version: 1, from: 1, keys: keysFor(5, second) } });
+    const remove = (...of: number[]) =>
+      db().transaction((tx) =>
+        setAsideWithoutPasskey(tx, {
+          accountId: one.account,
+          removed: of.map((n) => passkeyOf(n).credential),
+          now: NOW,
+        }),
+      );
+    // The other one still opens it.
+    expect(await remove(1)).toBe(false);
+    expect(await read(one, byPasskey(2))).toMatchObject([{ asideUntil: null }]);
+    expect(await remove(1, 2)).toBe(true);
+    expect(await remove(1, 2)).toBe(false);
+    expect(await read(one)).toEqual([]);
+    for (const [n, to] of [
+      [1, key],
+      [2, second],
+    ] as const) {
+      expect(await read(one, byRemoved(n))).toMatchObject([
+        { to, signingKey: passkeyOf(n).sealed, asideUntil: IN_30_DAYS },
+      ]);
+    }
   });
 
   it('set aside by a device again and again push out none that was set aside before', async () => {

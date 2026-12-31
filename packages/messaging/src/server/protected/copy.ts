@@ -322,6 +322,35 @@ export async function beginCopy(
   return { ok: true };
 }
 
+/**
+ * After a person took a passkey off their account, for which a sign-in is enough and no device signs: when
+ * none is left that opens the copy that counts, it is set aside, so that the removed one still brings it back.
+ * `removed`: the credentials of all that were taken off. Whether the copy was set aside.
+ */
+export async function setAsideWithoutPasskey(
+  tx: Tx,
+  { accountId, removed, now }: { accountId: Uuid; removed: readonly Uint8Array[]; now: Date },
+): Promise<boolean> {
+  const current = await holdCopy(tx, accountId);
+  if (current === null) {
+    return false;
+  }
+  // index: chat_copies_pkey, chat_copy_keys_pkey, chat_passkey_keys_pkey
+  const rows = await tx.execute<{ credential: Uint8Array }>(
+    sql`select p.credential from chat_copies c join chat_copy_keys k on k.copy_id = c.id
+        join chat_passkey_keys p
+          on p.account_id = c.account_id and p.identity = c.identity and p.key_id = k.to_id
+        where c.id = ${current.id}::uuid`,
+    'objects',
+  );
+  const gone = new Set(removed.map(hexOf));
+  if (rows.length === 0 || rows.some(({ credential }) => !gone.has(hexOf(credential)))) {
+    return false;
+  }
+  await setAside(tx, current, now);
+  return true;
+}
+
 /** One without a piece holds nothing: it goes. */
 async function setAside(tx: Tx, { id, bytes }: Current, now: Date): Promise<void> {
   // index: chat_copy_pieces_held
@@ -698,8 +727,11 @@ export async function settleCopyPiece(
   return { ok: true, added: 1, replaced: 0, bytes: front.data.length };
 }
 
-/** Who asks: a device on the list, or a session that has just proved a passkey. */
-export type CopyReader = { device: Uuid } | { credential: Uint8Array };
+/**
+ * Who asks: a device on the list, or a session that has just proved a passkey. `isRemoved`: the person took
+ * that passkey off their account, so it opens what was set aside and never the copy that counts.
+ */
+export type CopyReader = { device: Uuid } | { credential: Uint8Array; isRemoved: boolean };
 export type StoredCopy = CopyState & {
   id: Uuid;
   identity: Hash;
@@ -722,10 +754,13 @@ export async function readCopies(
   input: { accountId: Uuid; reader: CopyReader; now: Date },
 ): Promise<StoredCopy[]> {
   const { accountId, reader, now } = input;
+  const isAside = sql`(c.state = 'aside'
+    and c.aside_at > ${at(now)} - make_interval(days => ${COPY_ASIDE_DAYS}))`;
   const isTheirs =
     'device' in reader
-      ? sql`k.to_id = ${reader.device}::uuid`
-      : sql`p.credential = ${bytesParam(reader.credential)}`;
+      ? sql`k.to_id = ${reader.device}::uuid and c.state = 'current'`
+      : sql`p.credential = ${bytesParam(reader.credential)}
+            and ${reader.isRemoved ? isAside : sql`(c.state = 'current' or ${isAside})`}`;
   // index: chat_copies_current, chat_copies_aside, chat_copy_keys_pkey, chat_passkey_keys_pkey,
   // chat_copy_pieces_number
   const rows = await db.execute<
@@ -750,9 +785,6 @@ export async function readCopies(
         left join chat_passkey_keys p
           on p.account_id = c.account_id and p.identity = c.identity and p.key_id = k.to_id
         where ${isTheirs} and c.account_id = ${accountId}::uuid
-          and (c.state = 'current'
-            or (${'credential' in reader}::boolean
-              and c.aside_at > ${at(now)} - make_interval(days => ${COPY_ASIDE_DAYS})))
         order by c.aside_at desc nulls first`,
     'objects',
   );
