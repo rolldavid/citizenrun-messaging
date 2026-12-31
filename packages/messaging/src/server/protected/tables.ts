@@ -319,6 +319,8 @@ export const chatStores = pgTable(
   {
     accountId: uuid('account_id').notNull(),
     id: uuid('id').notNull(),
+    /** The session that had its part last. It may be over. */
+    sessionId: uuid('session_id'),
     asideAt: time('aside_at'),
     asideIdentity: bytea('aside_identity'),
     /** When it last asked for its part while it was set aside. */

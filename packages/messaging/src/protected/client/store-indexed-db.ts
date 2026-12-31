@@ -14,7 +14,7 @@ export interface IdbRequest<T> extends Settled {
   readonly error: { readonly name: string } | null;
 }
 export interface IdbOpenRequest extends IdbRequest<IdbDatabase> {
-  readonly transaction: { abort(): void; objectStore(name: string): IdbObjectStore } | null;
+  readonly transaction: Upgrade | null;
   onupgradeneeded: unknown;
 }
 export interface IdbObjectStore {
@@ -75,6 +75,15 @@ const MOVED_VERSION = STORE_VERSION + 1;
 const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
   one.length === two.length && one.every((byte, at) => byte === two[at]);
 
+/** Both are in the order of their keys. */
+const isUntouched = (now: readonly StoreRow[], then: readonly StoreRow[]): boolean =>
+  now.length === then.length &&
+  now.every((row, at) => {
+    const other = then[at];
+    return other !== undefined && row.key === other.key && isSame(row.bytes, other.bytes);
+  });
+
+type Upgrade = { abort(): void; objectStore(name: string): IdbObjectStore };
 type Second = { key: typeof SECOND; store: string; version: number; sealed: Uint8Array };
 
 function codeOf(error: { readonly name: string } | null): StoreErrorCode {
@@ -241,6 +250,7 @@ async function move(
     ]);
     if (sealed === undefined) return null;
     const moved: StoreChange[] = [];
+    const read = new Map<string, readonly StoreRow[]>();
     const taken = {
       ...rows,
       write: (all: readonly StoreChange[]) => {
@@ -251,22 +261,33 @@ async function move(
     const outer = sealedStore(taken, webSealer(crypto, await readWebKey(crypto, bytes)), true);
     bytes.fill(0);
     for (const table of TABLES) {
-      const all = await settled(
-        database.transaction([table], 'readonly').objectStore(table).getAll(),
-      );
-      await outer.write(
-        all.map((value) => {
-          const { key, ...row } = rowOf(value);
-          return { table, key, row };
-        }),
-      );
+      const all = (
+        await settled(database.transaction([table], 'readonly').objectStore(table).getAll())
+      ).map(rowOf);
+      read.set(table, all);
+      await outer.write(all.map(({ key, ...row }) => ({ table, key, row })));
     }
     database.close();
-    const whole = await openAt(host, name, MOVED_VERSION, (transaction) => {
+    const lay = (transaction: Upgrade): void => {
       for (const { table, key, row } of moved) transaction.objectStore(table).put({ key, ...row });
       const keys = transaction.objectStore(KEYS);
       keys.put({ key: SECOND, store, version, sealed } satisfies Second);
       keys.delete(NEXT);
+    };
+    const whole = await openAt(host, name, MOVED_VERSION, (transaction) => {
+      let left = TABLES.length;
+      for (const table of TABLES) {
+        const there = transaction.objectStore(table).getAll();
+        there.onsuccess = () => {
+          try {
+            // Another page wrote after they were read here: what it wrote is not given up for this.
+            if (!isUntouched(there.result.map(rowOf), read.get(table) ?? [])) transaction.abort();
+            else if ((left -= 1) === 0) lay(transaction);
+          } catch {
+            transaction.abort();
+          }
+        };
+      }
     });
     return { database: whole, given: first };
   } catch {
@@ -295,7 +316,7 @@ async function openAt(
   host: Pick<IdbHost, 'factory'>,
   name: string,
   version: number,
-  how: 'found' | 'made' | ((transaction: { objectStore(name: string): IdbObjectStore }) => void),
+  how: 'found' | 'made' | ((transaction: Upgrade) => void),
 ): Promise<IdbDatabase> {
   const opening = host.factory.open(name, version);
   let isOld = false;

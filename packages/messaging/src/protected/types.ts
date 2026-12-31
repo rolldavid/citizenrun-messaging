@@ -98,6 +98,8 @@ export const PROTECTED_LIMITS = {
   storeAsideSeconds: 30 * DAY,
   /** Browsers of one account whose stores the server knows. One more keeps its chats without its part. */
   storesPerAccount: 500,
+  /** With those a restored server hears of again: after a backup it does not know them all. */
+  storesKnownPerAccount: 1_000,
 } as const;
 
 /** The most bytes of each thing that travels. Whatever is larger is refused before it is read. */

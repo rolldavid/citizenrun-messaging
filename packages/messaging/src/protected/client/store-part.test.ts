@@ -272,6 +272,55 @@ describe('a store with the server’s part', () => {
     }
   });
 
+  it('does not move over what another page wrote meanwhile', async () => {
+    const host = browser();
+    await before(host);
+    const { second } = server();
+    // Without locks another page may have it open: it writes after the rows were read here.
+    const { factory } = host;
+    let isDue = true;
+    const watched: IdbHost = {
+      ...host,
+      factory: {
+        deleteDatabase: (name) => factory.deleteDatabase(name),
+        open(name, version) {
+          if (version === STORE_VERSION || !isDue) return factory.open(name, version);
+          isDue = false;
+          const outside = {} as ReturnType<typeof factory.open>;
+          const written = files(host, (database) =>
+            settledOf(
+              database
+                .transaction(['texts'], 'readwrite')
+                .objectStore('texts')
+                .put({ key: 'late', group: '', order: 2, bytes: new Uint8Array(40) }),
+            ),
+          );
+          void written.then(() => {
+            const opening = factory.open(name, version);
+            const hand = (what: 'onsuccess' | 'onerror' | 'onupgradeneeded') => {
+              (opening as unknown as Record<string, unknown>)[what] = (event: unknown) => {
+                Object.defineProperties(outside, {
+                  result: { get: () => opening.result, configurable: true },
+                  error: { get: () => opening.error, configurable: true },
+                  transaction: { get: () => opening.transaction, configurable: true },
+                });
+                (outside[what] as ((event: unknown) => void) | undefined)?.(event);
+              };
+            };
+            for (const what of ['onsuccess', 'onerror', 'onupgradeneeded'] as const) hand(what);
+          });
+          return outside;
+        },
+      },
+    };
+    const store = await indexedDbStore(watched, NAME, second);
+    await isAllThere(store);
+    await store.close();
+    const there = await files(host);
+    expect(there.version).toBe(STORE_VERSION);
+    expect(there.texts.map(({ key }) => key)).toEqual(['a', 'late']);
+  });
+
   it('stays closed without the part, and loses nothing', async () => {
     const host = browser();
     await before(host);
