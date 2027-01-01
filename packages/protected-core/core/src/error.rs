@@ -25,6 +25,8 @@ errors! {
     NotAMember = "not_a_member",
     ChangeRefused = "change_refused",
     NotInvited = "not_invited",
+    // A yes to an invitation that is not the one that is open now.
+    RequestChanged = "request_changed",
     RoleNotGiven = "role_not_given",
     // A period of a group with people or roles that do not follow from those known here.
     RosterDiffers = "roster_differs",

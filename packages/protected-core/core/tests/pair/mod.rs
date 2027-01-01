@@ -272,7 +272,17 @@ pub fn pair() -> (Phone, Phone, Queue) {
 
 pub fn accepted() -> (Phone, Phone, Queue) {
     let (ann, mut ben, queue) = pair();
-    ben.core.chat_accept(&CHAT.0, now()).unwrap();
+    ben.core
+        .chat_accept(
+            &CHAT.0,
+            ben.core
+                .chat_status(&CHAT.0, None, now())
+                .unwrap()
+                .brief
+                .request,
+            now(),
+        )
+        .unwrap();
     ben.keep();
     (ann, ben, queue)
 }

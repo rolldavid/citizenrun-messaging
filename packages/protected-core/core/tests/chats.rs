@@ -23,7 +23,17 @@ fn two_people_write_the_second_after_accepting() {
     queue.text(&hello);
     assert_eq!(bodies(&ben.read(&queue)), ["hello"]);
     assert_eq!(ben.seal(2, "too early").err(), Some(Error::Held));
-    ben.core.chat_accept(&CHAT.0, now()).unwrap();
+    ben.core
+        .chat_accept(
+            &CHAT.0,
+            ben.core
+                .chat_status(&CHAT.0, None, now())
+                .unwrap()
+                .brief
+                .request,
+            now(),
+        )
+        .unwrap();
     queue.text(&ben.seal(2, "hello back").unwrap());
     // Ann reads her own text at its place, too.
     assert_eq!(bodies(&ann.read(&queue)), ["hello", "hello back"]);

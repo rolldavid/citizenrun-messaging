@@ -10,6 +10,7 @@ import {
   ProtectedError,
   type ChatBinding,
   type ChatBrief,
+  type ChatRequest,
   type ChatStatus,
   type ContactView,
   type DeviceClass,
@@ -107,6 +108,27 @@ export function fittingDevices(
     .toSorted((a, b) => a.count - b.count)
     .slice(0, room)
     .map(({ ref }) => ref);
+}
+
+/** The people and roles a change names without the newcomers that do not fit, and who these are. */
+export function fittingPeople(
+  there: readonly Uuid[],
+  asked: ChangeInput['roster'],
+  most: number,
+): { fit: ChangeInput['roster']; waiting: Uuid[] } {
+  const gone = new Set(asked.filter(({ role }) => role === null).map(({ account }) => account));
+  const people = new Set(there.filter((account) => !gone.has(account)));
+  const fit: ChangeInput['roster'][number][] = [];
+  const waiting: Uuid[] = [];
+  for (const one of asked) {
+    if (one.role === null || people.has(one.account) || people.size < most) {
+      if (one.role !== null) people.add(one.account);
+      fit.push(one);
+    } else {
+      waiting.push(one.account);
+    }
+  }
+  return { fit, waiting };
 }
 
 const GROUP_ROOM = [PROTECTED_LIMITS.groupDevices, PROTECTED_LIMITS.groupPeople] as const;
@@ -237,6 +259,8 @@ type StoredChat = {
   state: 'starting' | 'active' | 'broken' | 'out';
   /** Somebody else began this chat or put the person into it. Only the person's yes ends that. */
   waitsForYes: boolean;
+  /** The place at which this device was let in, while the yes is open. */
+  askedAt?: number;
   running: number;
   /** Own texts that were not read back yet, with their running numbers. */
   onTheirWay: { message: Uuid; running: number }[];
@@ -784,6 +808,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return !change.remove.every(onlyLeaves);
   };
 
+  const requestOf = (chat: StoredChat): ChatRequest | null =>
+    chat.waitsForYes ? { period: chat.binding.period, place: chat.askedAt ?? 0 } : null;
+
   const wholeOf = (chatId: Uuid, now: number, room: readonly Uuid[] | null = null): ChatStatus => {
     const chat = chatOf(chatId);
     const waitsFor = waits(chat, now);
@@ -804,6 +831,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return plain({
       chat: chatId,
       state,
+      request: requestOf(chat),
       period: chat.binding.period,
       epoch: chat.epoch,
       place: chat.place,
@@ -826,11 +854,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
   };
 
   const briefOf = (chatId: Uuid, now: number): ChatBrief => {
-    const { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt } = wholeOf(
-      chatId,
-      now,
-    );
-    return { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
+    const { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt } =
+      wholeOf(chatId, now);
+    return { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
   };
 
   const readPackage = (one: DevicePackage, now: number): Member => {
@@ -1004,6 +1030,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     remove: DeviceRef[],
     roster: RosterMember[] | null,
     unusable: UnusableDevice[] = [],
+    waiting: Uuid[] = [],
     word: Pick<ChangeInput, 'invites' | 'rolesGiven'> = {},
   ): Moved & { prepared: PreparedChange } => {
     if (add.length > PROTECTED_LIMITS.addPerChange) {
@@ -1050,6 +1077,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             ? toBytes({ is: 'roster', people: plain(people) as RosterMember[] } satisfies Roster)
             : null,
         unusable,
+        waiting,
         isRenewal: add.length + remove.length === 0 && roster === null,
       },
     };
@@ -2006,9 +2034,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             status: briefOf(join.expected.chat, join.now),
           };
         }),
-      acceptRequest: (chat, now) =>
+      acceptRequest: (chat, request, now) =>
         call(() => {
-          chatOf(chat).waitsForYes = false;
+          const found = chatOf(chat);
+          const open = requestOf(found);
+          const isOther = request?.period !== open?.period || request?.place !== open?.place;
+          if (open !== null && isOther) return refuse('request_changed');
+          found.waitsForYes = false;
+          delete found.askedAt;
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
         }),
       change: (change) =>
@@ -2022,22 +2055,34 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           if (chat.pending !== null) {
             return refuse('change_pending');
           }
+          const { fit: asked, waiting } =
+            chat.binding.kind === 'group'
+              ? fittingPeople(
+                  chat.binding.roster.map((person) => person.account),
+                  change.roster,
+                  PROTECTED_LIMITS.groupPeople,
+                )
+              : { fit: change.roster, waiting: [] };
+          const packages = change.add.filter((one) => !waiting.includes(one.account));
+          if (waiting.length > 0 && asked.length + packages.length + change.remove.length === 0) {
+            return refuse('too_many_people');
+          }
           let roster: RosterMember[] | null = null;
-          for (const { account: of, role } of change.roster) {
+          for (const { account: of, role } of asked) {
             const others: RosterMember[] = (roster ?? chat.binding.roster).filter(
               (person) => person.account !== of,
             );
             const before = chat.binding.roster;
             roster = role === null ? others : [...others, withList(of, role, change.now, before)];
           }
-          const { good: added, unusable } = readPackages(change.add, change.now);
+          const { good: added, unusable } = readPackages(packages, change.now);
           // Somebody who was to be taken in again by a bad package stays.
           const bad = new Set(unusable.map(keyOf));
           const remove = (plain(change.remove) as DeviceRef[]).filter(
             (one) => !bad.has(keyOf(one)),
           );
           const [first] = unusable;
-          if (first !== undefined && added.length + remove.length + change.roster.length === 0) {
+          if (first !== undefined && added.length + remove.length + asked.length === 0) {
             return refuse(first.error);
           }
           // What does not fit stays out, but for a device that only comes back.
@@ -2050,11 +2095,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             chat.binding.kind === 'group' ? fittingDevices(named, stay, ...GROUP_ROOM) : named;
           const fit = new Set(fitting.map(keyOf));
           const come = added.filter((one) => isBack(one) || fit.has(keyOf(one)));
-          if (change.add.length > 0 && come.length + remove.length + change.roster.length === 0) {
+          if (packages.length > 0 && come.length + remove.length + asked.length === 0) {
             return refuse('too_many_devices');
           }
           const people = refreshed(chat, change.now, roster);
-          return prepare(change.chat, chat, come, remove, people, unusable, change);
+          return prepare(change.chat, chat, come, remove, people, unusable, waiting, change);
         }),
       absent: (of, devices, now, stopped) =>
         call(() => {
@@ -2499,6 +2544,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     }
     const isByOthers = binding.kind !== 'own' && tree.by.account !== account;
     const isPutIn = isByOthers && old !== undefined && !hasSaidSo && wasOut(old, binding);
+    const waitsForYes = old === undefined ? isByOthers : old.waitsForYes || isPutIn;
     const at = tree.members.findIndex(isMine);
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
     chats.set(binding.chat, {
@@ -2508,7 +2554,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       place: join.place,
       members: tree.members,
       state: 'active',
-      waitsForYes: old === undefined ? isByOthers : old.waitsForYes || isPutIn,
+      waitsForYes,
+      ...(waitsForYes ? { askedAt: join.place } : {}),
       running: old?.running ?? 0,
       onTheirWay: [],
       markKeys: old?.markKeys ?? {},

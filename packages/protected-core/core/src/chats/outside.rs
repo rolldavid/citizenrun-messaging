@@ -737,7 +737,16 @@ fn brings_in(is_good: bool) {
             now: now(),
         };
         phones[who].chat_join(join).unwrap();
-        phones[who].chat_accept(&CHAT.0, now()).unwrap();
+        let shown = phones[who]
+            .chat_status(&CHAT.0, None, now())
+            .unwrap()
+            .brief
+            .request;
+        // The record names the invitation as long as it is open, and not a day longer.
+        let notes = |core: &Core| serde_json::to_value(&core.chat(&CHAT.0).unwrap().meta).unwrap();
+        assert_eq!(notes(&phones[who])["asked_at"], 1);
+        phones[who].chat_accept(&CHAT.0, shown, now()).unwrap();
+        assert_eq!(notes(&phones[who]).get("asked_at"), None);
     }
     let good = package(&mut phones[3]);
     let none = vec![0xff; key_of(&good.package.0).len()];

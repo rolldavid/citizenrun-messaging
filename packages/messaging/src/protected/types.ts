@@ -283,6 +283,8 @@ export const PROTECTED_ERRORS = [
   'change_refused',
   /** Somebody new stands in the roster of a group whom the person of this device did not name in `invites`. */
   'not_invited',
+  /** A yes to another invitation than the one that is open now: show that one, and ask again. */
+  'request_changed',
   /** Somebody gets a role in a group that the person of this device did not name in `rolesGiven`. */
   'role_not_given',
   // A period of a group with people or roles that do not follow from those known here.
@@ -621,6 +623,11 @@ export type PreparedChange = {
   roster: Uint8Array | null;
   /** Devices of `add` whose package brings nobody in. Everybody else comes in without them. */
   unusable: readonly UnusableDevice[];
+  /**
+   * People of `roster` who are not in it, for the group has no room for them: those named first came in. They are
+   * named again once there is room. When nothing else is in the change it is `too_many_people`.
+   */
+  waiting: readonly Uuid[];
   /** One higher with each text or change of this device in this chat. */
   sendNumber: number;
   /** Nothing but new keys. Of these the server takes `renewalsPerDay` in one chat, then says `later`. */
@@ -736,9 +743,17 @@ export type NeededChange = {
 export type StoppedAccount = { account: Uuid; isClosed: boolean };
 
 /** What comes back with every call. */
+/**
+ * An invitation: the period, and the place in the queue at which this device was let in. Place 0: this was stored
+ * by an older version, which did not note it.
+ */
+export type ChatRequest = { period: number; place: number };
+
 export type ChatBrief = {
   chat: Uuid;
   state: ChatState;
+  /** What the person is asked, in every state, as long as they have not said yes. */
+  request: ChatRequest | null;
   period: number;
   epoch: number;
   /** The last place read. */
@@ -1490,8 +1505,10 @@ export interface ProtectedCore {
      * The person's own yes to a request or to being in a group, in every state. From here on this device
      * may put something into the queue. Said again, or of a chat that was begun here, it changes nothing.
      * Whoever was out of a group as a person and is put in again is asked anew.
+     * `request`: the one of the status that the person was shown. When another one is open by now this is
+     * `request_changed`, and nothing was said.
      */
-    acceptRequest(chat: Uuid, now: UnixSeconds): Promise<Joined>;
+    acceptRequest(chat: Uuid, request: ChatRequest | null, now: UnixSeconds): Promise<Joined>;
     /** Without anything to add or remove it renews the keys. */
     change(input: ChangeInput): Promise<Prepared>;
     /**

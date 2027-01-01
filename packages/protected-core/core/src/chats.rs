@@ -123,6 +123,9 @@ struct Meta {
     /// Somebody else began this chat of two or put the person into this group, and the person has not said
     /// yes. Only their yes ends it: no state of the chat and no period does.
     waits_for_yes: bool,
+    /// The place at which this device was let in, while the yes is open. Not there in a record of an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked_at: Option<u64>,
     renew_at: u64,
     /// While an own start waits for the server: the chat as it counts until then.
     #[serde(default)]
@@ -459,6 +462,8 @@ pub struct PreparedChange {
     /// The roster it leads to, when people or roles change and no invitation brings it.
     pub roster: Option<Raw>,
     pub unusable: Vec<Unusable>,
+    /// Who is not in it for want of room, in the order they were named.
+    pub waiting: Vec<Uid>,
     pub send_number: u32,
     pub is_renewal: bool,
 }
@@ -489,9 +494,18 @@ pub struct Waits {
     pub reason: HeldReason,
     pub account: Option<Uid>,
 }
+/// An invitation: the period, and the place in the queue at which this device was let in. 0: a record of an older
+/// version does not say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    pub period: u32,
+    pub place: u64,
+}
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatBrief {
+    /// What the person is asked, as long as they have not said yes.
+    pub request: Option<Request>,
     pub chat: Uid,
     pub state: ChatState,
     pub period: u32,
@@ -716,6 +730,30 @@ fn that_fit<T>(mut added: Vec<(T, Name)>, stays: &BTreeSet<Name>, most: Room) ->
     added
 }
 
+/// The people and roles a change names, without the newcomers a group has no room for, and who these are. The
+/// first named come first. Whoever goes with the same change makes room, wherever it names them.
+fn people_that_fit(
+    before: &Roster,
+    asked: &[RoleChange],
+    most: usize,
+) -> (Vec<RoleChange>, Vec<Uid>) {
+    let mut there: BTreeSet<Id> = before.0.keys().copied().collect();
+    for one in asked.iter().filter(|one| one.role.is_none()) {
+        there.remove(&one.account.0);
+    }
+    let (mut fit, mut waiting) = (Vec::with_capacity(asked.len()), Vec::new());
+    for one in asked {
+        let is_in = one.role.is_none() || there.contains(&one.account.0);
+        if is_in || there.len() < most {
+            there.extend(one.role.map(|_| one.account.0));
+            fit.push(*one);
+        } else {
+            waiting.push(one.account);
+        }
+    }
+    (fit, waiting)
+}
+
 /// Texts of one epoch come in the order in which they were written, so no key of a skipped one is kept.
 fn ratchet() -> SenderRatchetConfiguration {
     SenderRatchetConfiguration::new(0, 10_000)
@@ -765,6 +803,14 @@ fn roster_views(before: &Roster, after: &Roster) -> Vec<RoleView> {
 }
 
 impl Chat {
+    /// The invitation the person has not said yes to.
+    fn request(&self) -> Option<Request> {
+        self.meta.waits_for_yes.then(|| Request {
+            period: self.binding.period,
+            place: self.meta.asked_at.unwrap_or(0),
+        })
+    }
+
     fn group(&self) -> Result<&MlsGroup> {
         self.group.as_ref().ok_or(Error::NotAMember)
     }
@@ -1211,6 +1257,7 @@ impl Core {
         };
         let brief = ChatBrief {
             chat: Uid(*id),
+            request: chat.request(),
             state,
             period: chat.binding.period,
             epoch: chat.group.as_ref().map_or(0, |g| g.epoch().as_u64()),
@@ -1663,6 +1710,7 @@ impl Core {
             is_behind: false,
             takes: None,
             waits_for_yes: false,
+            asked_at: None,
             renew_at: 0,
             before: None,
         };
@@ -1837,6 +1885,7 @@ impl Core {
         let meta = Meta {
             state: ChatState::Active,
             waits_for_yes,
+            asked_at: waits_for_yes.then_some(input.place),
             place: input.place,
             renew_at,
             ..Self::meta(old, &binding, &roster)?
@@ -1890,8 +1939,21 @@ impl Core {
     }
 
     /// The person said yes. It counts in every state, also when the chat has to begin anew first.
-    pub fn chat_accept(&mut self, id: &Id, now: u64) -> Result<ChatBrief> {
-        self.chat_mut(id)?.meta.waits_for_yes = false;
+    /// The person's yes to what they were shown. In the meantime they may have been taken out and put in again, by
+    /// somebody else and among others: that is another question.
+    pub fn chat_accept(
+        &mut self,
+        id: &Id,
+        request: Option<Request>,
+        now: u64,
+    ) -> Result<ChatBrief> {
+        let chat = self.chat_mut(id)?;
+        let open = chat.request();
+        if open.is_some() && open != request {
+            return Err(Error::RequestChanged);
+        }
+        chat.meta.waits_for_yes = false;
+        chat.meta.asked_at = None;
         self.save_chat(id)?;
         self.brief(id, now)
     }
@@ -1945,7 +2007,16 @@ impl Core {
         if input.add.len() > ADD_PER_CHANGE {
             return Err(Error::TooManyDevices);
         }
-        let packages = self.read_packages(&input.add, input.now)?;
+        let (roster, waiting) = match chat.binding.kind {
+            Kind::Group => people_that_fit(&chat.roster, &input.roster, GROUP_PEOPLE),
+            Kind::Dm | Kind::Own => (input.roster.clone(), Vec::new()),
+        };
+        let comes = |one: &&DevicePackage| !waiting.contains(&one.account);
+        let add: Vec<DevicePackage> = input.add.iter().filter(comes).cloned().collect();
+        if !waiting.is_empty() && roster.is_empty() && add.is_empty() && input.remove.is_empty() {
+            return Err(Error::TooManyPeople);
+        }
+        let packages = self.read_packages(&add, input.now)?;
         let group = chat.group.as_ref().ok_or(Error::NotAMember)?;
         let (added, unusable) = Self::without_shared_keys(group, &input.remove, packages)?;
         // Somebody who was to be taken in again by a bad package stays as they are.
@@ -1955,9 +2026,8 @@ impl Core {
         };
         let remove = input.remove.iter().filter(|one| !is_unusable(one));
         let remove: Vec<DeviceRef> = remove.copied().collect();
-        if !unusable.is_empty() && added.is_empty() && remove.is_empty() && input.roster.is_empty()
-        {
-            return Err(self.why_unusable(&input.add, input.now));
+        if !unusable.is_empty() && added.is_empty() && remove.is_empty() && roster.is_empty() {
+            return Err(self.why_unusable(&add, input.now));
         }
         let members = chat.members()?;
         let mut removed = Vec::new();
@@ -1974,15 +2044,11 @@ impl Core {
         let there = members.iter().filter(is_there);
         let there = there.map(|(_, leaf)| leaf.name).collect();
         let added = that_fit(added, &there, Room::of(chat.binding.kind));
-        if added.is_empty()
-            && !input.add.is_empty()
-            && removed.is_empty()
-            && input.roster.is_empty()
-        {
+        if added.is_empty() && !add.is_empty() && removed.is_empty() && roster.is_empty() {
             return Err(Error::TooManyDevices);
         }
         let mut after = chat.roster.clone();
-        for RoleChange { account, role } in &input.roster {
+        for RoleChange { account, role } in &roster {
             match role {
                 None => after.0.remove(&account.0),
                 Some(role) => {
@@ -2130,6 +2196,7 @@ impl Core {
             removed: remove,
             roster,
             unusable,
+            waiting,
             send_number,
         })
     }
@@ -3138,8 +3205,11 @@ fn takes_sealed_above(crypto: &Crypto, group: &MlsGroup, commit: &StagedCommit) 
     }
     let tree = commit
         .export_ratchet_tree(crypto.0.crypto(), group.export_ratchet_tree())
-        .map_err(failed)?
-        .ok_or(Error::Internal)?;
+        .map_err(failed)?;
+    // Whom the change takes out is shown none, and seals nothing for anybody here any more.
+    let Some(tree) = tree else {
+        return Ok(true);
+    };
     let tree = tree.tls_serialize_detached().map_err(failed)?;
     let mut new = branch_keys(&tree)?.into_iter();
     Ok(new.all(|key| known.contains(key) || crypto.can_seal_for(key)))

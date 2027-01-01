@@ -24,6 +24,7 @@ import {
   fakeLogProof,
   fakeLogState,
   fittingDevices,
+  fittingPeople,
   heirIn,
   nextSince,
   readFake,
@@ -39,6 +40,10 @@ const TWO = [
   { account: ANN, role: 'member' },
   { account: BEN, role: 'member' },
 ] as const;
+
+/** The person says yes to what is open now. */
+const saysYes = async ({ chats }: ProtectedCore, chat: Uuid) =>
+  chats.acceptRequest(chat, (await chats.status(chat, NOW)).request, NOW);
 
 const say = (body: string): ProtectedContent => ({ t: 'text', body, files: [] });
 let count = 0;
@@ -301,7 +306,7 @@ async function three() {
       expected: { chat: group, kind: 'group', period: 1, people: null },
       now: NOW,
     });
-    one.keep((await one.core.chats.acceptRequest(group, NOW)).writes);
+    one.keep((await saysYes(one.core, group)).writes);
   }
   return { server, ann, ben, cat, group };
 }
@@ -376,6 +381,22 @@ it('names of the missing devices those that fit, one of each person first', () =
   expect(fittingDevices([ann, ben], stay, 5, 5)).toEqual([]);
 });
 
+it('chooses whom a full group takes in, in the order they are named', () => {
+  const [member, out] = [
+    (account: Uuid) => ({ account, role: 'member' as const }),
+    { account: BEN, role: null },
+  ];
+  const asked = [member(CAT), { account: ANN, role: 'admin' as const }, member(CHAT)];
+  expect(fittingPeople([ANN, BEN], asked, 3)).toEqual({ fit: asked.slice(0, 2), waiting: [CHAT] });
+  expect(fittingPeople([ANN, BEN], asked, 4)).toEqual({ fit: asked, waiting: [] });
+  // Whoever goes makes room, wherever the change names them.
+  expect(fittingPeople([ANN, BEN], [...asked, out], 3)).toEqual({
+    fit: [...asked, out],
+    waiting: [],
+  });
+  expect(fittingPeople([ANN, BEN], [member(CAT)], 2)).toEqual({ fit: [], waiting: [CAT] });
+});
+
 describe('the core of tests', () => {
   it('says what it is, on itself and on its bytes', async () => {
     const { ann, server } = await pair();
@@ -391,7 +412,7 @@ describe('the core of tests', () => {
     await ann.send(CHAT, say('Hello Ben ✓'));
     expect(bodies(await ben.read(CHAT))).toEqual(['Hello Ben ✓']);
     await expect(ben.send(CHAT, say('too early'))).rejects.toMatchObject({ code: 'held' });
-    await ben.core.chats.acceptRequest(CHAT, NOW);
+    await saysYes(ben.core, CHAT);
     await ben.send(CHAT, say('Hi'));
     expect(bodies(await ann.read(CHAT))).toEqual(['Hello Ben ✓', 'Hi']);
   });
@@ -445,7 +466,7 @@ describe('the core of tests', () => {
     await expect(begin(ben, ann, 4)).rejects.toMatchObject({ code: 'held' });
 
     // The yes counts while the chat has to begin anew, and harms nothing when it is said again.
-    for (const one of [ben, ben, ann]) await one.core.chats.acceptRequest(CHAT, NOW);
+    for (const one of [ben, ben, ann]) await saysYes(one.core, CHAT);
     expect((await ben.core.chats.status(CHAT, NOW)).state).toBe('broken');
     const fourth = await begin(ben, ann, 4);
     await ben.send(CHAT, say('with the start'));
@@ -470,7 +491,7 @@ describe('the core of tests', () => {
         NOW,
       );
     };
-    ben.keep((await chats.acceptRequest(CHAT, NOW)).writes);
+    ben.keep((await saysYes(ben.core, CHAT)).writes);
     const whole = await chats.openPage(good, NOW);
     expect(bodies([...whole.items])).toEqual(['one', 'two', 'three', 'four', 'five']);
     expect(whole).toMatchObject({ stopped: null, status: { place: places.at(-1) } });
@@ -583,7 +604,7 @@ describe('the core of tests', () => {
 
   it('links a second device by code; the chat needs a change before anything is sent', async () => {
     const { ann, ben, server } = await pair();
-    await ben.core.chats.acceptRequest(CHAT, NOW);
+    await saysYes(ben.core, CHAT);
     const tablet = await device(server, ANN);
     // The server gives a list of its own: that lets nobody in, and this device signs for no other one.
     const deceived = await device(server, ANN);
@@ -720,7 +741,7 @@ describe('the core of tests', () => {
 
   it('a device that lost a change is taken in again and goes on counting', async () => {
     const { ann, ben, server } = await pair();
-    await ben.core.chats.acceptRequest(CHAT, NOW);
+    await saysYes(ben.core, CHAT);
     await ben.send(CHAT, say('before'));
     await ann.read(CHAT);
     // Only a device that cannot follow has something to take as it is.
@@ -752,7 +773,7 @@ describe('the core of tests', () => {
 
   it('a text says which one its author had read last', async () => {
     const { ann, ben, server } = await pair();
-    await ben.core.chats.acceptRequest(CHAT, NOW);
+    await saysYes(ben.core, CHAT);
     const first = await ann.send(CHAT, say('Shall I keep the house?'));
     await ben.read(CHAT);
     // Ann goes on before the answer is there. The server gives both their places.
@@ -778,7 +799,7 @@ describe('the core of tests', () => {
 
   it('says what was read of the other person and how much of theirs was missing', async () => {
     const { ann, ben } = await pair();
-    await ben.core.chats.acceptRequest(CHAT, NOW);
+    await saysYes(ben.core, CHAT);
     const words = (chat: Uuid, content = say('on')) => ({
       ...{ chat, message: newId(), time: NOW, replyTo: null, content, files: [] },
     });
@@ -818,7 +839,7 @@ describe('the core of tests', () => {
       now: NOW,
     });
     ann.keep(joined.writes);
-    await ann.core.chats.acceptRequest(next, NOW);
+    await saysYes(ann.core, next);
     const envelope = async (place: number) => {
       const { message, envelope: bytes } = await ben.core.chats.seal(words(next));
       return { chat: next, period: 1, place, kind: 'text' as const, message, bytes };
@@ -1141,7 +1162,7 @@ describe('the core of tests', () => {
     const expected = { chat: group, kind: 'group' as const, period: 1, people: null };
     const back = { ...cutFor(prepared.invitation, cat), place, expected, now: NOW };
     cat.keep((await cat.core.chats.join(back)).writes);
-    cat.keep((await cat.core.chats.acceptRequest(group, NOW)).writes);
+    cat.keep((await saysYes(cat.core, group)).writes);
     for (const words of ['four', 'five']) await cat.send(group, say(words));
     const items = await ben.read(group);
     expect(bodies(items)).toEqual(['four', 'five']);
@@ -1305,7 +1326,7 @@ describe('the core of tests', () => {
     cat.keep((await back()).writes);
     await isAsked();
     // Her yes lasts through a loss, and not through being out.
-    cat.keep((await cat.core.chats.acceptRequest(group, NOW)).writes);
+    cat.keep((await saysYes(cat.core, group)).writes);
     cat.keep((await cat.core.chats.skip(group, place + 1, true, NOW)).writes);
     cat.keep((await (await putIn(null))()).writes);
     expect((await cat.core.chats.status(group, NOW)).state).toBe('active');
@@ -1313,6 +1334,19 @@ describe('the core of tests', () => {
     await cat.read(group);
     cat.keep((await anew()).writes);
     await isAsked();
+    // A yes to that one counts no more once she was taken out and put in again, in the same period.
+    const shown = (await cat.core.chats.status(group, NOW)).request;
+    expect(shown).toEqual({ period: 1, place });
+    const other = await putIn('member');
+    await cat.read(group);
+    cat.keep((await other()).writes);
+    for (const late of [shown, null]) {
+      const yes = cat.core.chats.acceptRequest(group, late, NOW);
+      await expect(yes).rejects.toMatchObject({ code: 'request_changed' });
+    }
+    await isAsked();
+    const { status } = await saysYes(cat.core, group);
+    expect(status).toMatchObject({ state: 'active', request: null });
     expect((await ben.core.chats.status(group, NOW)).state).not.toBe('request');
   });
 

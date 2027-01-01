@@ -107,7 +107,10 @@ await goesOnWith(before, [ann, ben, cat]);
 // The texts themselves have a later format: the older core says so, and goes on behind them.
 same('Ben is told of the text', await read(chat, ben), ['too_new']);
 same('and in the request', await read(asked, ben), ['too_new']);
-await ben.ask('chats.acceptRequest', { chat: asked.chat });
+// What this one noted of the open request the older one passes over, and it takes the yes.
+const open = (await ben.ask('chats.status', { chat: asked.chat })).value;
+same('the older one shows the request', open.state, 'request');
+await ben.ask('chats.acceptRequest', { chat: asked.chat, request: open.request ?? null });
 await asked.write(ben, 'Yes');
 same('Cat reads', await read(asked, cat), ['Yes']);
 await chat.write(ann, 'three');
@@ -117,8 +120,26 @@ same('Ann reads in the older one', await read(chat, ann), ['too_new', 'three', '
 await read(chat, ben);
 await note();
 same('Ann reads her own', await read(own, ann), ['own_summary']);
+// A request that came in the older one has no place in this one. It is shown like any other.
+const late = new Chat('dm');
+const begun = await cat.ask('chats.start', {
+  ...{ chat: late.chat, kind: 'dm', period: 1, previousPlace: null },
+  roster: [cat, ann].map(({ account }) => ({ account, role: 'member' })),
+  packages: [await ann.package()],
+  invites: [ann.account],
+});
+await cat.ask('chats.started', { chat: late.chat, attempt: begun.prepared.attempt });
+await ann.ask('chats.join', late.joinInput(begun.prepared.invitation, ann, 1));
+ann.read.set(late.chat, 1);
 // And forward again.
 await goesOnWith(now, [ann, ben, cat]);
+const shown = (await ann.ask('chats.status', { chat: late.chat })).value;
+same('what this one shows of it', [shown.state, shown.request.period], ['request', 1]);
+const { status } = await ann.ask('chats.acceptRequest', {
+  chat: late.chat,
+  request: shown.request,
+});
+same('and it takes the yes', [status.state, status.request], ['active', null]);
 await chat.change(ann);
 await read(chat, ann);
 await chat.write(ann, 'five');

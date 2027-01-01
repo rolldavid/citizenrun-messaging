@@ -494,7 +494,7 @@ export class Engine {
           throw new ProtectedError('binding_mismatch');
         }
         if (status.state === 'request' && !known.isRequest) {
-          ({ status } = move.took(await this.#core.chats.acceptRequest(chat, now)));
+          ({ status } = move.took(await this.#core.chats.acceptRequest(chat, status.request, now)));
         }
         this.#reader.joined(move, known, status, people, now);
       });
@@ -632,7 +632,11 @@ export class Engine {
         return;
       }
       await this.#kept.open(chat);
-      const { status } = move.took(await this.#core.chats.acceptRequest(chat, this.#host.now()));
+      // The one the person saw when they pressed.
+      const { request } = row.status ?? { request: null };
+      const { status } = move.took(
+        await this.#core.chats.acceptRequest(chat, request, this.#host.now()),
+      );
       move.changeChat(chat, { status, isRequest: false });
     });
     void this.#guarded(() => this.#inTurn(chat, () => this.#work(chat, false)));

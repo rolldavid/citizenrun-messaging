@@ -251,8 +251,8 @@ fn join(mut core: Core, invitation: &Invitation, place: u64) -> Reader {
     let device = core.name().device;
     let ours = invitation.devices.iter().position(|d| d.device.0 == device);
     let input = join_input(invitation, ours.unwrap(), place, (CHAT, Kind::Group));
-    core.chat_join(input).unwrap();
-    core.chat_accept(&CHAT.0, now()).unwrap();
+    let shown = core.chat_join(input).unwrap().request;
+    core.chat_accept(&CHAT.0, shown, now()).unwrap();
     Reader { core, place }
 }
 fn weigh(invitation: &Invitation, pieces_before: Option<&Invitation>) {

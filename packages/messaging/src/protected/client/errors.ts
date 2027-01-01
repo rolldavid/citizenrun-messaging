@@ -43,6 +43,7 @@ const STEPS: Record<ProtectedErrorCode, Step> = {
   link_expired: 'pass',
   too_many_devices: 'pass',
   too_many_people: 'pass',
+  request_changed: 'pass',
   list_older: 'learn',
   list_invalid: 'learn',
   log_proof_invalid: 'learn',
