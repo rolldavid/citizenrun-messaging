@@ -8,6 +8,7 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
+import { AskedError } from './one-of-many.ts';
 import { isSame } from './bytes.ts';
 import { everythingFor } from './archive.ts';
 import type { Kept, Move } from './kept.ts';
@@ -128,6 +129,8 @@ export class DeviceSetup {
   /** By the server's word there is no list, and nobody has said here that one may be begun. */
   hasNoList = false;
   #mayBegin: boolean;
+  /** The person has said that a list is to begin here. */
+  #isWanted = false;
   /** By the server's word alone, and for the choice of a page alone. */
   hasReader = false;
   hasPasskey: boolean | null = null;
@@ -589,16 +592,23 @@ export class DeviceSetup {
   /**
    * "Start fresh": a new identity for an account whose devices are all lost, with this one as its first.
    * One that is in use begins anew when its list exists in two versions, and keeps what it has read.
-   * The entry is stored before it leaves, so that one whose answer was lost is known again.
+   * The entry is stored before it leaves, so that one whose answer was lost is known again. `isFirst`: the person
+   * begins where there is no list. Nothing is given up by that, whatever another device has done meanwhile.
    */
-  async startFresh(): Promise<void> {
+  async startFresh(isFirst = false): Promise<void> {
     // The keys of a device that was taken off cannot come back: they are erased first.
     if (OUT.includes(this.state)) throw new ProtectedError('device_not_active');
+    // What the person was shown when they pressed: that there is no list, or that there is one they give up.
+    let isOfNone = isFirst || this.seen.hasNoList;
     if ((await this.ready()) && !this.isListForged) return;
     if (this.hasNoList) {
+      isOfNone = true;
       this.#mayBegin = true;
+      this.#isWanted = true;
       if (await this.ready()) return;
     }
+    // Another device has begun the list since. Nobody has said that it is to be given up.
+    if (isOfNone && (isFirst || !this.isListForged)) throw new AskedError('begun_elsewhere');
     if (!this.isListForged && this.state !== 'new' && this.state !== 'linking') {
       throw new ProtectedError('device_not_active');
     }
@@ -693,7 +703,9 @@ export class DeviceSetup {
       if (entry === null) return false;
     }
     if (entry === null) {
-      if (!this.#mayBegin) {
+      // A passkey for the chats of an account without a list: somebody had chats there, and a list that begins by
+      // itself would hide it. What the server does not say is no "there is none".
+      if (!this.#mayBegin || (this.hasPasskey !== false && !this.#isWanted)) {
         this.hasNoList = true;
         return false;
       }
