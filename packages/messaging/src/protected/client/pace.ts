@@ -191,8 +191,12 @@ export const CLIENT_PACE = {
   linkAskSeconds: 5,
   /** So long the server waits to hear what this device has. Several chats go together. */
   reportAfterSeconds: 5,
-  /** So many people of the chats are held against the log on one day, and each of them once a day at most. */
-  logNamesPerDay: 50,
+  /**
+   * So many people are held against the log again on one day, each of them once a day at most: those of the chats of
+   * two, and over all groups together the others. A proof has 5.4 KB, and a group may have a thousand people.
+   */
+  logPairsPerDay: 50,
+  logMembersPerDay: 50,
   logAgainSeconds: 24 * 3_600,
   /** Somebody the log does not confirm is asked for again after the first of these, and then after the last. */
   logDoubtSeconds: [600, 3 * 3_600],

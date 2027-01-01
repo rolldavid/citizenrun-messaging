@@ -33,7 +33,7 @@ const OPEN = `${GROUP}/open`;
 const openKey = (account: Uuid): string => `${OPEN}/${account}`;
 
 /** Names asked for on one day. */
-type Today = { since: UnixSeconds; names: number };
+type Today = { since: UnixSeconds; pairs: number; members: number };
 const TODAY = `${GROUP}/today`;
 /** The last look at the own name. `missingSince`: the log has answered since, and never had this name. */
 type OwnLook = {
@@ -64,6 +64,21 @@ const isOver = (since: UnixSeconds, seconds: number, now: UnixSeconds): boolean 
 
 /** `isOpen`: the log has not confirmed all of it. */
 type Due = { account: Uuid; isPair: boolean; asked: Asked; isOpen: boolean };
+
+/**
+ * Of the people of groups: whoever the log did not confirm the last time, and who has written since. At least half of
+ * the day is for the others, whoever was asked for the longest ago first, or nobody would ever come to them.
+ */
+function ofGroups(due: readonly Due[], left: number): Due[] {
+  const isDoubted = ({ asked }: Due): boolean => asked.doubts > 0;
+  const isFirst = (one: Due): boolean => isDoubted(one) || one.asked.wroteAt != null;
+  const first = due
+    .filter(isFirst)
+    .toSorted((one, two) => Number(isDoubted(two)) - Number(isDoubted(one)));
+  const others = due.filter((one) => !isFirst(one));
+  const some = first.slice(0, left - Math.min(others.length, Math.ceil(left / 2)));
+  return [...some, ...others.slice(0, left - some.length)];
+}
 
 export class KeyLog {
   readonly #core: ProtectedCore;
@@ -208,16 +223,25 @@ export class KeyLog {
   async #today(): Promise<Today> {
     const now = this.#now();
     const noted = (await this.#kept.get('notes', TODAY)) as Today | null;
-    return noted === null || isOver(noted.since, DAY, now) ? { since: now, names: 0 } : noted;
+    return noted === null || isOver(noted.since, DAY, now)
+      ? { since: now, pairs: 0, members: 0 }
+      : noted;
+  }
+  #leftOf({ pairs, members }: Today): { pairs: number; members: number } {
+    return {
+      pairs: Math.max(0, CLIENT_PACE.logPairsPerDay - pairs),
+      members: Math.max(0, CLIENT_PACE.logMembersPerDay - members),
+    };
   }
   async #nextDue(): Promise<UnixSeconds> {
     const now = this.#now();
-    const ends = (await this.#people()).map(
-      (one) => Math.min(one.asked.at, now) + this.#pauseOf(one),
-    );
     const today = await this.#today();
-    const isFull = today.names >= CLIENT_PACE.logNamesPerDay;
-    const people = isFull ? [today.since + DAY] : ends;
+    const { pairs, members } = this.#leftOf(today);
+    const people = (await this.#people()).map((one) =>
+      (one.isPair ? pairs : members) > 0
+        ? Math.min(one.asked.at, now) + this.#pauseOf(one)
+        : today.since + DAY,
+    );
     const own = (await this.#kept.get('notes', OWN)) as OwnLook | null;
     const named = (await this.#namedDue()) ?? now + DAY;
     return Math.min(
@@ -242,13 +266,21 @@ export class KeyLog {
   }
   async #lookAtPeople(asked: ReadonlySet<Uuid>): Promise<void> {
     const today = await this.#today();
-    const left = Math.max(0, CLIENT_PACE.logNamesPerDay - today.names);
-    const due = this.#dueOf(await this.#people())
-      .filter(({ account }) => !asked.has(account))
-      .slice(0, left);
+    const left = this.#leftOf(today);
+    const all = this.#dueOf(await this.#people()).filter(({ account }) => !asked.has(account));
+    const pairs = all.filter(({ isPair }) => isPair).slice(0, left.pairs);
+    const members = ofGroups(
+      all.filter(({ isPair }) => !isPair),
+      left.members,
+    );
+    const due = [...pairs, ...members];
     if (due.length === 0) return;
     await this.#kept.move((move) => {
-      move.put('notes', TODAY, '', 0, { ...today, names: today.names + due.length });
+      move.put('notes', TODAY, '', 0, {
+        ...today,
+        pairs: today.pairs + pairs.length,
+        members: today.members + members.length,
+      } satisfies Today);
       return Promise.resolve();
     });
     const confirmed = new Set<Uuid>();

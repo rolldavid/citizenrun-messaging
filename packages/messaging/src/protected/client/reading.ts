@@ -10,6 +10,7 @@ import type {
   Uuid,
 } from '../types.ts';
 import { isSameText, isShown, readContent } from './content.ts';
+import { noteWriter } from './asked.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
 import { putErrand } from './errands.ts';
@@ -383,6 +384,9 @@ export class Reader {
         await this.#compareOrder(move, chat, item);
         await this.#hadRead(move, chat, item);
         if (item.from.account !== this.#core.device.account) await this.hasAnswered(move, chat);
+        if (row?.kind === 'group' && item.from.account !== this.#core.device.account) {
+          await noteWriter(move, item.from.account, this.#now());
+        }
         if (row?.kind === 'own') await this.#ownNote(move, item);
         else await this.#text(move, chat, at, item);
         return;

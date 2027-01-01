@@ -299,6 +299,7 @@ export class Lists {
         const { contact, isProved } = move.took(await this.#core.lists.learn(given));
         if (this.#hasLog) {
           const isHandleProved = handle === null ? null : contact.log?.isHandleOpen === false;
+          const proven = handle?.handle;
           if (said !== null) Object.assign(said, { isListProved: isProved, isHandleProved });
           if (isProved) this.#onProof(account);
           // A proof that names an entry of before is one as well: that list is late, and looked at again soon.
@@ -307,8 +308,9 @@ export class Lists {
           // Where the handle counts as well, a look at the list alone is no whole one.
           if (handle !== null || said !== null || (isProved && !this.#isInPair(account))) {
             const doubts = isConfirmed ? 0 : asked.doubts + 1;
-            const confirmed = isHandleProved === true ? handle?.handle : asked.handle;
-            putAsked(move, account, { ...asked, at: now, doubts, handle: confirmed ?? null });
+            const confirmed = isHandleProved === true ? proven : asked.handle;
+            const handle = confirmed ?? null;
+            putAsked(move, account, { ...asked, at: now, doubts, handle, wroteAt: null });
           }
           if ((before.log?.says === 'differs') !== (contact.log?.says === 'differs')) {
             await this.standAgain(move, account);

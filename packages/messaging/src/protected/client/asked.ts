@@ -12,6 +12,8 @@ export type Asked = {
   handle: string | null;
   /** One the server named in place of the one on the screen. This device took it over once. */
   told: string | null;
+  /** When this person first wrote in a group since then. Absent, or null: not since. */
+  wroteAt?: UnixSeconds | null;
 };
 const NOBODY: Asked = { at: 0, doubts: 0, handle: null, told: null };
 /** This device has made the first list of the account, and the log has not yet said whether there was one before. */
@@ -21,6 +23,11 @@ const keyOf = (account: Uuid): string => `${GROUP}/${account}`;
 
 export const askedOf = async (from: Pick<Kept, 'get'>, account: Uuid): Promise<Asked> =>
   ((await from.get('notes', keyOf(account))) as Asked | null) ?? NOBODY;
+/** Somebody in a group has written: they are among the first to be held against the log again. */
+export async function noteWriter(move: Move, account: Uuid, at: UnixSeconds): Promise<void> {
+  const asked = await askedOf(move, account);
+  if (asked.wroteAt == null) putAsked(move, account, { ...asked, wroteAt: at });
+}
 export const putAsked = (move: Move, account: Uuid, asked: Asked): void => {
   move.put('notes', keyOf(account), GROUP, 0, asked);
 };

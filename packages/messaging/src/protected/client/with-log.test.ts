@@ -6,10 +6,12 @@ import { fakeHash, fakeLogState } from '../testing/fake-core.ts';
 import { kit } from '../testing/kit.ts';
 import { Office } from '../testing/office.ts';
 import type { SignedLogStateAnswer, Uuid } from '../types.ts';
-import { toBase64Url } from './bytes.ts';
+import { noteWriter } from './asked.ts';
+import { fromBase64Url, toBase64Url } from './bytes.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 import { CLIENT_PACE } from './pace.ts';
+import { newChat } from './rows.ts';
 
 // The server keeps a log of keys, and these applications carry its public keys. Honest people see nothing of it, a
 // log that says nothing stops nobody, and a server that shows somebody another list than the log is found out.
@@ -173,12 +175,82 @@ describe('the log of keys while all is well', () => {
     );
     await ann.restart();
     const names = async () =>
-      ((await ann.engine.kept.get('notes', 'log/today')) as { names: number }).names;
+      ((await ann.engine.kept.get('notes', 'log/today')) as { pairs: number }).pairs;
     for (let hour = 0; hour < 48; hour += 1) {
       await goesBy(HOUR, ann);
-      expect(await names()).toBeLessThanOrEqual(CLIENT_PACE.logNamesPerDay);
+      expect(await names()).toBeLessThanOrEqual(CLIENT_PACE.logPairsPerDay);
     }
     for (const account of [...others, ben.account]) expect(asked).toContain(account);
+  });
+});
+
+describe('the people of a large group', () => {
+  /** This device knows their lists. None of them is in a chat of two with Ann. */
+  async function group(count: number): Promise<{ ann: Device; people: Uuid[] }> {
+    world.office.log = log;
+    const people: Uuid[] = [];
+    for (let at = 0; at < count; at += 1) people.push((await device(`p${String(at)}`)).account);
+    for (const one of world.devices) one.kill();
+    const ann = await device('ann');
+    await world.pass(5 * MINUTE);
+    const { core, kept } = ann.engine;
+    for (const account of people) {
+      const entries = (world.office.people.get(account)?.entries ?? []).map(
+        (entry) => fromBase64Url(entry) ?? new Uint8Array(),
+      );
+      const given = { account, entries, proof: null, handle: null, now: world.office.now };
+      await kept.move(async (move) => move.took(await core.lists.learn(given)));
+    }
+    await kept.move((move) => {
+      const row = newChat(world.newId(), 'group');
+      move.putChat({ ...row, people: [ann.account, ...people] });
+      return Promise.resolve();
+    });
+    return { ann, people };
+  }
+  /** Of each day, whom the log confirmed. */
+  function counts(ann: Device): () => Uuid[] {
+    let asked: Uuid[] = [];
+    lyingServer(
+      world,
+      (account, route, answer: { lists?: { account: Uuid; proof: unknown }[] }) => {
+        if (account === ann.account && route === 'POST /chat-identities')
+          for (const one of answer.lists ?? [])
+            if (one.proof !== null && one.account !== ann.account) asked.push(one.account);
+        return answer;
+      },
+    );
+    return () => {
+      const all = asked;
+      asked = [];
+      return all;
+    };
+  }
+
+  it('are spread over the days, whoever was asked for the longest ago first', async () => {
+    const { ann, people } = await group(70);
+    const asked = counts(ann);
+    await ann.restart();
+    await goesBy(23 * HOUR, ann);
+    const first = asked();
+    expect(first.length).toBe(CLIENT_PACE.logMembersPerDay);
+    await goesBy(2 * HOUR, ann);
+    const second = asked();
+    expect(second.length).toBeGreaterThanOrEqual(20);
+    expect(new Set([...first, ...second]).size).toBe(people.length);
+  });
+
+  it('come first when they have written, and leave half of the day to the others', async () => {
+    const { ann, people } = await group(130);
+    const asked = counts(ann);
+    await ann.engine.kept.move(async (move) => {
+      for (const account of people.slice(60)) await noteWriter(move, account, world.office.now);
+    });
+    await ann.restart();
+    await goesBy(23 * HOUR, ann);
+    const first = asked();
+    const writers = first.filter((account) => people.indexOf(account) >= 60);
+    expect([first.length, writers.length]).toEqual([50, 25]);
   });
 });
 
