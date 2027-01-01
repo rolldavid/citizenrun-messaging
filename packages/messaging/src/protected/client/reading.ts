@@ -18,6 +18,7 @@ import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
 import {
   UNPLACED,
+  restsForAnswer,
   CHANGE_IS_IN,
   TAKEN_BACK,
   hasMark,
@@ -378,6 +379,7 @@ export class Reader {
         }
         await this.#compareOrder(move, chat, item);
         await this.#hadRead(move, chat, item);
+        if (item.from.account !== this.#core.device.account) await this.hasAnswered(move, chat);
         if (row?.kind === 'own') await this.#ownNote(move, item);
         else await this.#text(move, chat, at, item);
         return;
@@ -587,6 +589,13 @@ export class Reader {
     if (isOther || isElsewhere || at >= place) move.changeChat(chat, { orderDiffersAt: place });
   }
 
+  /** The other one has said yes. What rested for that goes. */
+  async hasAnswered(move: Move, chat: Uuid): Promise<void> {
+    if (move.chat(chat)?.hasOutgoing !== true) return;
+    for (const row of await move.waiting(chat)) {
+      if (restsForAnswer(row)) move.putOutgoing({ ...row, state: 'not_sent', refusal: null });
+    }
+  }
   /**
    * How far the other one of two people had read when they wrote this. The word stands inside the text, so
    * no server makes it say more. Where another text stands at that place here, it says nothing. Nor does a

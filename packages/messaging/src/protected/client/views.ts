@@ -24,7 +24,15 @@ import type {
   WaitReason,
 } from './rows.ts';
 import type { Why } from './rests.ts';
-import { hasMark, isAsked, isDeclined, isOnScreen, keyOfText, onScreen } from './rows.ts';
+import {
+  hasMark,
+  isAsked,
+  isDeclined,
+  isOnScreen,
+  keyOfText,
+  onScreen,
+  restsForAnswer,
+} from './rows.ts';
 
 // What a screen draws of the protected chats: plain data, times in seconds, no key and no handle of the
 // core. Words, names and pictures of people are the application's.
@@ -519,6 +527,9 @@ async function textView(
   const isOwn = from === kept.core.device.account;
   const isHidden = kept.blocked.has(from);
   const waiting = place === null ? outgoing.find((one) => one.message === message) : undefined;
+  const isOver = kept.chats.get(chat)?.isOver === true;
+  const isGivenUp = (word: OutgoingRow): boolean =>
+    word.state === 'refused' && (isOver || !restsForAnswer(word));
   const removing = isOwn
     ? outgoing.find(({ content: word }) => word.t === 'remove' && word.message === message)
     : undefined;
@@ -559,6 +570,6 @@ async function textView(
     isSeen: state === 'sent' && !mayBeUnread && place !== null && seen !== null && place <= seen,
     waitsFor: waiting?.waitsFor?.reason ?? null,
     refusal: waiting?.refusal ?? null,
-    removal: removing === undefined ? null : removing.state === 'refused' ? 'refused' : 'waiting',
+    removal: removing === undefined ? null : isGivenUp(removing) ? 'refused' : 'waiting',
   };
 }

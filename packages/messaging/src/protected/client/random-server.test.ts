@@ -264,6 +264,8 @@ const HARDLY = ['honest: a text is sent again', 'no answer: POST /chat-queues/{i
 
 /** How many runs ended with somebody who had to press "Send again", and how often in each kind of run. */
 let pressed = 0;
+/** Of these, the runs with an honest server: with one that lies hardly anybody has to. */
+let honestPressed = 0;
 const presses = { honest: 0, lying: 0 };
 /** Of one run, the most there were. */
 let mostPresses = 0;
@@ -271,6 +273,7 @@ let mostAt = 0;
 /** More than that is a fault, whatever the server did: a person presses it for a few texts, and seldom. */
 const PRESSES_A_RUN = 12;
 const PRESSED_OF_100 = 8;
+const HONEST_PRESSED_OF_100 = 12;
 /** Runs from before this event came: they stay what they were. */
 const SET_BACK = 'has less of the chat again';
 
@@ -1122,12 +1125,6 @@ async function run(seed: number, story: string[], isFromBefore: boolean): Promis
       const isRefused = !isTrue && line.isOwn && line.state === 'refused';
       // A request takes three texts. Whoever wrote more was told so, and sends them after the answer.
       const isTooMany = isTrue && line.isOwn && line.refusal === 'awaiting_reply';
-      // So is the word that takes one of the three back.
-      if (isTrue && line.isOwn && line.removal === 'refused') {
-        did(`${server}: a text of a request is taken back after the answer`);
-        await chatsOf(who.engine).remove({ chat: who.shown(chat), message: line.message });
-        continue;
-      }
       if (!line.mayBeUnread && !isRefused && !isTooMany) continue;
       if (!isTrue && !last.includes(body)) continue;
       if (isTooMany) {
@@ -1145,6 +1142,7 @@ async function run(seed: number, story: string[], isFromBefore: boolean): Promis
     }
   }
   if (pressedHere > 0) pressed += 1;
+  if (pressedHere > 0 && isTrue) honestPressed += 1;
   if (pressedHere > mostPresses) [mostPresses, mostAt] = [pressedHere, seed];
   for (let hour = 0; hour < 4; hour += 1) {
     for (const who of both) {
@@ -1308,14 +1306,17 @@ describe('a server that lies at random, and is honest again', () => {
     expect(due.filter((what) => !happened.has(what))).toEqual([]);
   });
   it('makes nobody press "Send again" often', () => {
+    const honest = Array.from({ length: COUNT }, (_, at) => FROM + at).filter((at) => at % 3 === 0);
     console.info(
-      `${String(pressed)} of ${String(COUNT)} runs needed "Send again": ` +
+      `${String(pressed)} of ${String(COUNT)} runs needed "Send again", ${String(honestPressed)} of ${String(honest.length)} honest ones: ` +
         `${String(presses.honest)} presses with an honest server, ${String(presses.lying)} with one that lies, ` +
         `${String(mostPresses)} at most in one run (seed ${String(mostAt)})`,
     );
     expect(mostPresses).toBeLessThanOrEqual(PRESSES_A_RUN);
     // Of a few runs the share says nothing.
-    if (COUNT >= 1_000) expect((pressed / COUNT) * 100).toBeLessThanOrEqual(PRESSED_OF_100);
+    if (COUNT < 1_000) return;
+    expect((pressed / COUNT) * 100).toBeLessThanOrEqual(PRESSED_OF_100);
+    expect((honestPressed / honest.length) * 100).toBeLessThanOrEqual(HONEST_PRESSED_OF_100);
   });
 });
 
