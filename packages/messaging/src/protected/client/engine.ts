@@ -405,7 +405,6 @@ export class Engine {
         copy: () => this.#copy(),
         copied: () => this.#copying ?? Promise.resolve(),
         triesCopyAgain: () => this.rests.went('copy', core.device.account),
-        isOffline: () => this.#state === 'offline',
         isClosed: () => this.#isClosed,
         soon: (work) => {
           host.later(0, () => void this.#guarded(work));

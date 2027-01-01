@@ -134,6 +134,12 @@ export interface ProtectedChats {
    * `withoutCopy`. Whether another device or a passkey is there at all is for the page to look at before.
    */
   leave: (ask: { withoutCopy: boolean }) => Promise<null>;
+  /**
+   * "Cancel" after `leave`, also when that has failed: without it the wish stays, and goes on by itself. `isLeaving`
+   * false: the wish is gone, and a `leave` that still waits fails with `stays`. True: the change may be at the
+   * server already, and nobody can take it back. This one goes then (news: `left`).
+   */
+  stay: (ask: null) => Promise<{ isLeaving: boolean }>;
 
   // The sealed copy and its passkeys. `secret` is of a touch that the page has just proved to the server. It
   // crosses between the pages of this browser and is stored nowhere. Its bytes are overwritten as soon as
@@ -309,6 +315,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.places.leave(withoutCopy);
       return null;
     },
+    stay: async () => ({ isLeaving: await engine.places.stay() }),
     async copy() {
       const { recovery, isComing, isBehind, isDamaged, isFull, closed } =
         await engine.places.copy();
@@ -419,6 +426,7 @@ const QUESTIONS = {
   devices: true,
   removeDevice: true,
   leave: true,
+  stay: true,
   copy: true,
   comeBack: true,
   addPasskey: true,

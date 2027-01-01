@@ -16,6 +16,13 @@ import type { PasskeyCheck, Touch } from './touch.ts';
 export const NAMES = 'device-names';
 /** Devices the person takes off, until it is done. */
 const LEAVING = 'leaving';
+const keyOf = (device: Uuid): string => `${LEAVING}/${device}`;
+/** The person has taken the wish to leave back. */
+class Stays extends AskedError {
+  constructor() {
+    super('stays');
+  }
+}
 
 /** What of the rounds and of the chats this needs. */
 export type PlacesWith = {
@@ -31,7 +38,6 @@ export type PlacesWith = {
   copied: () => Promise<void>;
   /** What went wrong with the copy keeps nobody from trying at once. */
   triesCopyAgain: () => void;
-  isOffline: () => boolean;
   isClosed: () => boolean;
   /** After what is under way: the end waits for that. */
   soon: (work: () => Promise<void>) => void;
@@ -51,6 +57,8 @@ export class OwnPlaces {
   readonly #onNews: (news: { type: 'devices' | 'copy' | 'left' }) => void;
   readonly #with: PlacesWith;
   #ending: Promise<void> | null = null;
+  /** The presses of "Remove from here" that wait for an answer: "Cancel" ends them. */
+  readonly #presses = new Set<() => void>();
   #toldOfOwn: { devices: string; copy: string } | null = null;
 
   constructor(input: {
@@ -101,20 +109,61 @@ export class OwnPlaces {
    * `copy_behind` when a passkey is on the list, and something of here is not in the copy.
    */
   async leave(withoutCopy: boolean): Promise<void> {
+    let cancel = (): void => undefined;
+    const isCancelled = new Promise<never>((_, reject) => {
+      cancel = () => {
+        reject(new Stays());
+      };
+    });
+    this.#presses.add(cancel);
+    try {
+      await Promise.race([
+        this.#leaveNow(withoutCopy, () => this.#presses.has(cancel)),
+        isCancelled,
+      ]);
+    } finally {
+      this.#presses.delete(cancel);
+    }
+  }
+  async #leaveNow(withoutCopy: boolean, isMeant: () => boolean): Promise<void> {
     await this.mustBeActive();
     if (!withoutCopy && (await this.copy()).recovery.passkeys.length > 0) {
       await this.#with.copied();
+      this.#with.triesCopyAgain();
       await this.#with.copy();
       const { recovery, isFilling, isFull } = await this.copy();
       const isThere = ['ready', 'stale'].includes(recovery.state) && !isFilling && !isFull;
       if (!isThere || this.#archive.dueSince !== null) {
-        throw this.#with.isOffline() ? new PostError('no_answer') : new AskedError('copy_behind');
+        // Without a connection as well: the person has to know it before anything goes.
+        throw new AskedError('copy_behind');
       }
     }
     const { device } = this.#core.device;
-    await this.#wantsGone(device);
-    await this.#removeNow(device);
+    await this.#wantsGone(device, isMeant);
+    try {
+      await this.#removeNow(device);
+    } catch (error) {
+      if (!isLasting(error)) this.#with.wantRound();
+      throw error;
+    }
     await this.#hasLeft();
+  }
+  /**
+   * "Cancel" after `leave`. False: the wish is gone, and nothing goes by itself. True: the change is signed and may
+   * be at the server, where nobody can take it back, so this device goes.
+   */
+  async stay(): Promise<boolean> {
+    const { device } = this.#core.device;
+    for (const cancel of this.#presses) cancel();
+    this.#presses.clear();
+    if (this.#ending !== null) return true;
+    await this.#steps.giveUpUntaken(device);
+    return this.#kept.move(async (move) => {
+      if (this.#ending !== null || (await this.#steps.isRemoving(move, device))) return true;
+      if (await this.#isOffByWish()) return true;
+      move.put('notes', keyOf(device), '', 0, null);
+      return false;
+    });
   }
   /** This device is off the list, and the person wanted that here. */
   async #isOffByWish(): Promise<boolean> {
@@ -135,9 +184,10 @@ export class OwnPlaces {
     });
     return this.#ending;
   }
-  #wantsGone(device: Uuid): Promise<void> {
+  #wantsGone(device: Uuid, isMeant: () => boolean = () => true): Promise<void> {
     return this.#kept.move((move) => {
-      move.put('notes', `${LEAVING}/${device}`, LEAVING, 0, device);
+      if (!isMeant()) return Promise.reject(new Stays());
+      move.put('notes', keyOf(device), LEAVING, 0, device);
       return Promise.resolve();
     });
   }
@@ -147,7 +197,7 @@ export class OwnPlaces {
       try {
         await this.#removeNow(device);
       } catch (error) {
-        if (!isLasting(error)) throw error;
+        if (!isLasting(error) && !(error instanceof Stays)) throw error;
       }
     }
   }
@@ -167,25 +217,33 @@ export class OwnPlaces {
     }
   }
   async #removeNow(device: Uuid): Promise<void> {
+    const isSelf = device === this.#core.device.device;
     const wantsNoMore = (): Promise<void> =>
       this.#kept.move((move) => {
-        move.put('notes', `${LEAVING}/${device}`, '', 0, null);
+        move.put('notes', keyOf(device), '', 0, null);
         return Promise.resolve();
       });
-    const isThere = async (): Promise<boolean> =>
-      (await this.#core.lists.own(this.#now()))?.devices.some((one) => one.device === device) ===
-      true;
+    const isThere = async (): Promise<boolean> => {
+      if (isSelf) {
+        // What is signed cannot be taken back. So nothing is while the server does not answer.
+        this.#devices.doubt();
+        await this.#devices.ready();
+      }
+      const own = await this.#core.lists.own(this.#now());
+      return own?.devices.some((one) => one.device === device) === true;
+    };
     await this.#seeCopy();
     try {
       await this.#steps.do(async (move) => {
+        if (isSelf && (await move.get('notes', keyOf(device))) === null) throw new Stays();
         const { entry, copy } = move.took(
           await this.#touch.sign((touch) => this.#core.lists.remove(device, this.#now(), touch)),
         );
-        return { do: 'remove', entry, copy };
+        return { do: 'remove', entry, copy, device };
       }, isThere);
       await this.#touch.letGo();
       // The wish to leave stands until nothing is left here, also when the application is closed in between.
-      if (device !== this.#core.device.device) await wantsNoMore();
+      if (!isSelf) await wantsNoMore();
     } catch (error) {
       // A no is a no: the person hears it, and presses again if they still want it.
       if (isLasting(error)) await wantsNoMore();
