@@ -174,6 +174,10 @@ describe('the server’s part of the key of a browser', () => {
     expect(await ask(ann, randomUUID(), { version: 2 })).toEqual({ state: 'none' });
     expect(await partOf(ann, store, { version: 2 })).toBe(part);
     expect((await everywhere(ann)).stores).toHaveLength(all);
+    // Those that are over take no room, and no row goes.
+    expect(await ask(ann, randomUUID(), { now: days(29) })).toEqual({ state: 'none' });
+    expect(await ask(ann, randomUUID(), { now: days(30) })).toMatchObject({ state: 'open' });
+    expect(await ask(ann, store, { version: 2, now: days(30) })).toEqual({ state: 'over' });
   });
 });
 

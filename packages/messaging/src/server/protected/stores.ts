@@ -83,7 +83,7 @@ export async function givePart(
   let row = await read();
   if (row === undefined) {
     const { storesPerAccount: few, storesKnownPerAccount: all } = PROTECTED_LIMITS;
-    if (!(await hasRoom(tx, accountId, isFirst ? few : all))) return { state: 'none' };
+    if (!(await hasRoom(tx, accountId, isFirst ? few : all, now))) return { state: 'none' };
     await tx.execute<never>(
       sql`insert into chat_stores (account_id, id) values (${accountId}::uuid, ${store}::uuid)
           on conflict (account_id, id) do nothing`,
@@ -108,10 +108,13 @@ export async function givePart(
   return { state: 'open', version, part: partOf(key, accountId, store) };
 }
 
-async function hasRoom(tx: Tx, accountId: Uuid, most: number): Promise<boolean> {
+/** Those that are over take no room: else somebody with a session could use it up for good. */
+async function hasRoom(tx: Tx, accountId: Uuid, most: number, now: Date): Promise<boolean> {
   // index: chat_stores_pkey
   const [row] = await tx.execute<{ count: number }>(
-    sql`select count(*)::int as count from chat_stores where account_id = ${accountId}::uuid`,
+    sql`select count(*)::int as count from chat_stores
+        where account_id = ${accountId}::uuid
+          and (aside_at is null or aside_at > ${at(after(now, -PROTECTED_LIMITS.storeAsideSeconds))})`,
     'objects',
   );
   return (row?.count ?? 0) < most;

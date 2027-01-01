@@ -96,7 +96,10 @@ export const PROTECTED_LIMITS = {
   passkeyHeldSeconds: 120,
   /** So long the server still gives its part of a store that was set aside, after a proof. */
   storeAsideSeconds: 30 * DAY,
-  /** Browsers of one account whose stores the server knows. One more keeps its chats without its part. */
+  /**
+   * Browsers of one account whose stores the server knows, but for those that are over. One more keeps its
+   * chats without its part.
+   */
   storesPerAccount: 500,
   /** With those a restored server hears of again: after a backup it does not know them all. */
   storesKnownPerAccount: 1_000,
