@@ -129,8 +129,7 @@ describe('somebody else came back with the passkey', () => {
         () => 'removed',
         (error: unknown) => (error as { reason?: string }).reason ?? String(error),
       );
-  const touches = (who: Device) =>
-    chatsOf(who.engine).checkPasskey({ secret: who.touch(1) });
+  const touches = (who: Device) => chatsOf(who.engine).checkPasskey({ secret: who.touch(1) });
 
   it('goes at once when the person presses again after a touch, and reads nothing from then on', async () => {
     const { ann, ben, other, chat } = await comes();

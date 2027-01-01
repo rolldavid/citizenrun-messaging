@@ -177,6 +177,24 @@ export class Archive {
   get isLooked(): boolean {
     return this.#isLooked;
   }
+  #lookedAt: UnixSeconds | null = null;
+  /**
+   * When to look once more although nothing has changed here. After a return another device may still have had
+   * something that was in no piece yet, and nobody says so. Null: no more.
+   */
+  get looksAgainAt(): UnixSeconds | null {
+    const cameAt = this.#note?.cameAt ?? null;
+    if (cameAt === null) return null;
+    const times = CLIENT_PACE.copyLooksAfterReturn.map((after) => cameAt + after);
+    return times.find((one) => one > (this.#lookedAt ?? 0)) ?? null;
+  }
+  /** Right after a return another device may be writing what this one has just read: "ready" is said after that. */
+  #isFirstLookDue(): boolean {
+    const cameAt = this.#note?.cameAt ?? null;
+    const [first, , last] = CLIENT_PACE.copyLooksAfterReturn;
+    if (cameAt === null || this.#now() - cameAt > last) return false;
+    return this.looksAgainAt === cameAt + first;
+  }
   /** Pieces to read once more, whatever is known of them: a write to them had no good answer. */
   readonly #doubtful = new Set<number>();
   /** A front is to be written although no piece has changed. */
@@ -219,7 +237,7 @@ export class Archive {
     return {
       recovery: await this.#kept.look(() => this.#core.recovery.state(this.#now())),
       isFilling: this.#note?.fill != null,
-      isComing: this.#note?.cameAt != null && this.#doubtful.size > 0,
+      isComing: this.#note?.cameAt != null && (this.#doubtful.size > 0 || this.#isFirstLookDue()),
       isBehind: this.#note?.isBehind ?? false,
       isDamaged: this.#note?.isDamaged ?? false,
       closed: [...this.#pieces.values()].filter(({ closed }) => closed !== null).length,
@@ -340,6 +358,7 @@ export class Archive {
       if (await this.#opens(there)) {
         await this.#settleDoubts(there.copy);
         this.#isLooked = true;
+        this.#lookedAt = this.#now();
         return;
       }
       const front = there.fronts[0]?.bytes ?? null;
@@ -555,7 +574,8 @@ export class Archive {
         this.#lines.set(number, { revision, lines });
         await this.#holds(move, { number, revision }, lines);
         const cameAt = this.#note?.cameAt ?? null;
-        if (isNew && cameAt !== null) await this.#takeOver(move, lines, cameAt);
+        // Another device may have put in later what stood only there.
+        if (cameAt !== null) await this.#takeOver(move, lines, cameAt, isNew);
       });
     try {
       await this.#withNewList(take);
@@ -571,8 +591,13 @@ export class Archive {
     this.#doubtful.delete(number);
   }
   /** What stood on the devices of before stands here from now on. Whatever is here already stays as it is. */
-  async #takeOver(move: Move, lines: readonly ArchiveLine[], cameAt: UnixSeconds): Promise<void> {
-    const contacts = lines.flatMap((line) => (line.a === 'contact' ? [line.note] : []));
+  async #takeOver(
+    move: Move,
+    lines: readonly ArchiveLine[],
+    cameAt: UnixSeconds,
+    isNew: boolean,
+  ): Promise<void> {
+    const contacts = lines.flatMap((line) => (isNew && line.a === 'contact' ? [line.note] : []));
     if (contacts.length > 0) {
       move.took(await this.#core.lists.recall(contacts, false));
       const names = contacts.flatMap(({ account, handle, name }) =>
@@ -582,12 +607,14 @@ export class Archive {
     }
     recallChats(
       move,
-      lines.flatMap((line) => (line.a === 'chat' ? [line.note] : [])),
+      lines.flatMap((line) => (isNew && line.a === 'chat' ? [line.note] : [])),
     );
     for (const [at, line] of lines.entries()) {
-      if (line.a !== 'text' || !isFromBefore(line.line, cameAt)) continue;
+      if (line.a !== 'text') continue;
       const chat = this.#kept.chatOf(line.line.chat);
       if ((await recallText(move, chat, line.line, at)) !== 'deleted') continue;
+      // A later one is another device's, and stays in the copy.
+      if (!isFromBefore(line.line, cameAt)) continue;
       const id = idOf(line);
       const due: DueNote = { id, key: line.line.message, mark: this.#newId() };
       move.put('notes', `${DUE}/${id}`, DUE, line.line.time, due);
@@ -711,9 +738,7 @@ export class Archive {
     const held: DueNote[] = [];
     const said = this.#hasNotes ? await this.#planNotes(plan) : [];
     if (plan.isFull) rows = [];
-    for (const { value } of rows) {
-      const due = value as DueNote;
-      const row = (await this.#kept.get('texts', due.key)) as Line | null;
+    for (const { due, row } of await this.#inOrder(rows)) {
       if (row?.type === 'text' && isInCopy(row) && due.id === idOfText(row)) {
         const line = { a: 'text', line: lineOf(row) } as const;
         if (!this.#hasSame(due.id, row) && !(await this.#planLine(plan, line, false))) break;
@@ -733,6 +758,21 @@ export class Archive {
     }
     await this.#send(plan, { done, held, said });
     return true;
+  }
+  /** With the texts they name. Those of the same second stand as the chat has them: the copy knows no places. */
+  async #inOrder(
+    rows: readonly { order: number; value: unknown }[],
+  ): Promise<{ due: DueNote; row: Line | null }[]> {
+    const all: { due: DueNote; row: Line | null; time: number; place: number }[] = [];
+    for (const { order, value } of rows) {
+      const due = value as DueNote;
+      const row = (await this.#kept.get('texts', due.key)) as Line | null;
+      const place = row?.type === 'text' ? (row.place ?? Infinity) : Infinity;
+      all.push({ due, row, time: order, place });
+    }
+    return all.sort(
+      (one, two) => one.time - two.time || (one.place === two.place ? 0 : one.place - two.place),
+    );
   }
   async #settle(move: Move, { done, held, said }: Settled): Promise<void> {
     for (const one of said) move.put('notes', `${SAID}/${one.id}`, SAID, 0, one);

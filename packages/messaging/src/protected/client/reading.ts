@@ -17,6 +17,8 @@ import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
 import {
+  AGAIN,
+  NO_DEVICE,
   UNPLACED,
   restsForAnswer,
   CHANGE_IS_IN,
@@ -24,6 +26,7 @@ import {
   hasMark,
   isAsked,
   isOnScreen,
+  keyOfAgain,
   keyOfMissing,
   keyOfNote,
   markOf,
@@ -31,7 +34,7 @@ import {
   writtenForIn,
 } from './rows.ts';
 import type { ChatRow, Line, NoteRow, RemovedText, TextRow } from './rows.ts';
-import { unsureAfterEnd } from './unsure.ts';
+import { unsureAfterEnd, unsureAfterReturn } from './unsure.ts';
 
 // What came is opened in the order of its places, and stored with the state of the keys in one
 // transaction. A place is passed once and for all: either its text is stored, or a line says what is
@@ -51,9 +54,9 @@ const DELETED = 'deleted';
 /** Whether this is the text that is named so. */
 const isNamed = (text: TextRow, message: Uuid, mark: Hash | null): boolean =>
   text.message === message && hasMark(text, mark, 'dm');
-const AGAIN = 'again';
-/** Under which id somebody has sent a text a second time that is not here. */
-const keyOfAgain = (by: Uuid, message: Uuid): string => `${AGAIN}/${by}/${message}`;
+/** Taken over from the sealed copy, and not read in the chat. */
+const isFromCopy = ({ contentHash, from, place }: TextRow): boolean =>
+  contentHash === null && from.device === NO_DEVICE && place !== null;
 export const REMOVED = 'removed';
 /** When a word that takes a text back was said again, and how often because the other one missed something. */
 export type Said = { at: UnixSeconds; missed: number };
@@ -76,7 +79,7 @@ export type Halt =
 /** What the own devices tell each other. The engine reads it. */
 export type OwnNote = (move: Move, text: OpenedText) => Promise<void>;
 /** The other one of two people has missed something this person wrote in this chat after that time. */
-export type HasMissed = (move: Move, chat: Uuid, since: UnixSeconds) => Promise<void>;
+export type HasMissed = (move: Move, chat: Uuid, since: UnixSeconds | null) => Promise<void>;
 
 export class Reader {
   readonly #core: ProtectedCore;
@@ -386,6 +389,7 @@ export class Reader {
       }
       case 'change':
         this.#change(move, chat, at, item);
+        await this.#cameBack(move, chat, item);
         return;
       case 'out':
         move.changeChat(chat, { pending: null, trouble: 'not_in' });
@@ -393,6 +397,25 @@ export class Reader {
         return;
       case 'unreadable':
         this.#note(move, { type: 'unreadable', chat, place, at });
+    }
+  }
+
+  /**
+   * A device of the other one is in the chat from here on that none of their devices has let in: a passkey did.
+   * Nobody can say whether another one of theirs ever had what was sent before, nor the words that took texts back.
+   */
+  async #cameBack(move: Move, chat: Uuid, { added, place }: OpenedChange): Promise<void> {
+    const self = this.#core.device.account;
+    if (move.chat(chat)?.kind !== 'dm') return;
+    for (const { account, device } of added) {
+      if (account === self) continue;
+      const { list } = await this.#core.lists.contact(account, this.#now());
+      const devices = list?.devices ?? [];
+      const by = devices.find((one) => one.device === device)?.addedBy;
+      const isLetIn = by === undefined || by === device || devices.some((one) => one.device === by);
+      if (isLetIn) continue;
+      await unsureAfterReturn(move, chat, place);
+      await this.#hasMissed(move, chat, null);
     }
   }
 
@@ -440,8 +463,15 @@ export class Reader {
       return;
     }
     if (place <= (move.chat(chat)?.cleared ?? 0)) return;
-    const { key, row: known } = await move.textOf(chat, from.account, message);
     const { contentHash, mark } = text;
+    const { key, row: here } = await move.textOf(chat, from.account, message);
+    // The copy was faster than the chat: the same text stands where the chat has it.
+    const isCopied = here !== null && isFromCopy(here) && isSameText(here.content, content);
+    if (isCopied && !isOnScreen(here)) {
+      move.putText({ ...here, contentHash, ...withMark(here, mark) }, here.place ?? place);
+      return;
+    }
+    const known = isCopied ? null : here;
     if (known?.place === place) {
       // An own text whose place the server's answer has told already.
       move.putText({ ...known, contentHash, ...withMark(known, mark) }, place);

@@ -348,6 +348,11 @@ export type TextRow = {
   /** Of an own text: when it was first taken back here. */
   removedAt?: UnixSeconds;
 };
+/** Nobody can say any more from which device a text of the sealed copy came. */
+export const NO_DEVICE: Uuid = '00000000-0000-0000-0000-000000000000';
+export const AGAIN = 'again';
+/** Under which id somebody has sent a text a second time that is not here. */
+export const keyOfAgain = (by: Uuid, message: Uuid): string => `${AGAIN}/${by}/${message}`;
 /** A text that was sent a second time is shown once. */
 export const isOnScreen = ({ sentAgainAs, isRepeat }: TextRow): boolean =>
   sentAgainAs === undefined && isRepeat !== true;

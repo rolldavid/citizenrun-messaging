@@ -173,6 +173,8 @@ export class Engine {
   /** The sealed copy is brought up to date, beside the rounds. */
   #copying: Promise<void> | null = null;
   #cancelCopy: (() => void) | null = null;
+  /** What is planned is only one more look. */
+  #isLookPlanned = false;
   readonly #onNews: (news: EngineNews) => void;
   /** Work on one chat never overlaps. */
   readonly #turns = new Map<Uuid, Promise<unknown>>();
@@ -787,6 +789,8 @@ export class Engine {
       await Promise.race([this.#meeting, wanted]);
       this.#onRoundWanted = null;
     }
+    await this.places.leaveWanted();
+    if (await this.places.endsSoon()) return;
     this.#reportLater();
     this.#copyLater();
     await this.places.tellOfOwn();
@@ -803,15 +807,23 @@ export class Engine {
    */
   #copyLater(): void {
     const { account } = this.#core.device;
-    if (this.#isClosed || this.#copying !== null || this.#cancelCopy !== null) return;
+    if (this.#isClosed || this.#copying !== null) return;
+    if (this.#cancelCopy !== null && !this.#isLookPlanned) return;
     if (this.#devices.state !== 'active' || this.rests.isResting('copy', account)) return;
     const since = this.#archive.dueSince;
-    if (since === null && this.#archive.isLooked) return;
+    const again = this.#archive.looksAgainAt;
+    if (since === null && this.#archive.isLooked && again === null) return;
     const place = Math.max(0, this.#devicePlace);
     const wait = CLIENT_PACE.copyAfterSeconds + place * CLIENT_PACE.copyAfterOthersSeconds;
-    const left = Math.min(wait, (since ?? this.now()) + wait - this.now());
+    const isForAnother = since === null && this.#archive.isLooked && again !== null;
+    const left = isForAnother
+      ? again - this.now()
+      : Math.min(wait, (since ?? this.now()) + wait - this.now());
+    this.#cancelCopy?.();
+    this.#isLookPlanned = isForAnother;
     this.#cancelCopy = this.#host.later(Math.max(0, left), () => {
       this.#cancelCopy = null;
+      if (isForAnother) this.#archive.doubt();
       void this.#copy();
     });
   }
@@ -825,16 +837,21 @@ export class Engine {
         own?.devices.findIndex(({ device }) => device === this.#core.device.device) ?? 0;
       await this.#byItself('copy', account, () => this.#archive.bringUpToDate());
     };
+    let hasFailed = false;
     this.#copying ??= run()
       .finally(() => this.places.tellOfOwn())
-      .catch((error: unknown) =>
-        this.#guarded(() => {
+      .catch((error: unknown) => {
+        hasFailed = true;
+        return this.#guarded(() => {
           throw error;
-        }),
-      )
+        });
+      })
       .finally(() => {
         this.#copying = null;
-        if (this.#archive.dueSince !== null) this.#copyLater();
+        // What stops everything has its pause. The round after it comes back to the copy.
+        if (hasFailed) return;
+        if (this.#archive.dueSince !== null || this.#archive.looksAgainAt !== null)
+          this.#copyLater();
       });
     return this.#copying;
   }

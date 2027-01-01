@@ -1,7 +1,8 @@
 import type { HistoryLine, OwnChatNote, UnixSeconds, Uuid } from '../types.ts';
 import { fromBase64Url } from './bytes.ts';
+import { isSameText } from './content.ts';
 import type { Move } from './kept.ts';
-import { newChat, writtenForIn } from './rows.ts';
+import { NO_DEVICE, isOnScreen, keyOfAgain, newChat, writtenForIn } from './rows.ts';
 import type { ChatRow, TextRow } from './rows.ts';
 
 // What a device that came back takes over from the sealed copy: the chats first, so that nobody who writes is
@@ -9,8 +10,6 @@ import type { ChatRow, TextRow } from './rows.ts';
 
 /** Texts from the copy have no place in the chat as it is now. They stand above all of it, by their time. */
 const ABOVE_ALL = 10_000_000_000;
-/** Nobody can say any more from which device a text of before came. */
-const NO_DEVICE: Uuid = '00000000-0000-0000-0000-000000000000';
 
 /** Null: there is nobody in it who could be named. */
 function chatFrom(note: OwnChatNote): ChatRow | null {
@@ -62,6 +61,13 @@ export async function recallText(
   if (row.cleared > 0 || row.isCopyCleared === true) return 'deleted';
   const known = await move.textOf(chat, line.from, line.message);
   if (known.row !== null) return 'here';
+  // Its author has sent it once more, and that one was faster than the copy.
+  const second = (await move.get('notes', keyOfAgain(line.from, line.message))) as Uuid | null;
+  if (second !== null) {
+    const { row: later } = await move.textOf(chat, line.from, second);
+    if (later !== null && isOnScreen(later) && isSameText(later.content, line.content))
+      return 'here';
+  }
   const { message, time, replyTo, replyMark = null, mark = null, content } = line;
   const isOwn = line.from === account;
   const order = time - ABOVE_ALL + Math.min(at, 9_999) / 10_000;
