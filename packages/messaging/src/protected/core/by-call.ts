@@ -220,6 +220,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
       },
       log: {
         lookup: (name, proof, now) => ask('log.lookup', { name, proof, now }),
+        missed: (account, of, now) => ask('log.missed', { account, of, now }),
         own: (name, proof, now) => ask('log.own', { name, proof, now }),
         unsettled: () => value('log.unsettled'),
         checked: (name) => value('log.checked', { name }),

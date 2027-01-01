@@ -98,15 +98,7 @@ impl<'a> Claimed<'a> {
 }
 
 impl Shelf {
-    /// `is_named`: whether the log, or without a log the server, says that the account has this identity.
-    pub fn told(
-        mut self,
-        crypto: &Crypto,
-        account: Id,
-        entries: &[Raw],
-        is_named: impl Fn(&Hash) -> bool,
-        now: u64,
-    ) -> Result<Told> {
+    pub fn told(mut self, crypto: &Crypto, account: Id, entries: &[Raw], now: u64) -> Result<Told> {
         let entries = entries.iter().map(|bytes| Claimed::read(crypto, bytes));
         let entries = entries.collect::<Result<Vec<_>>>()?;
         let Some(newest) = entries.last().map(|one| one.identity) else {
@@ -171,9 +163,6 @@ impl Shelf {
         }
         if kept.is_none() && !of_it[0].is_first {
             return Err(Error::ListInvalid);
-        }
-        if !is_named(&newest) {
-            return Err(Error::LogProofInvalid);
         }
         let is_back = kept.is_some() || ended.is_some();
         let seen = ended.as_ref().map_or(0, |past| past.number);

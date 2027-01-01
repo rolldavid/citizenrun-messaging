@@ -523,6 +523,8 @@ pub struct SealedText {
 pub enum HeldReason {
     ListsMissing,
     Fraud,
+    /// The log of keys names other devices than the server.
+    LogDiffers,
     NoProtectedDevice,
     DeviceWaiting,
 }
@@ -1220,7 +1222,9 @@ impl Core {
                 // Nothing is known of this person yet: nobody is taken out for that.
                 None => stays.extend(theirs().map(|leaf| leaf.name)),
                 Some(list) => {
-                    wanted.extend(list.chatting().map(|d| Name {
+                    // While the log names others, none of theirs comes in that is not there.
+                    let may_come = !self.differs(account);
+                    wanted.extend(list.chatting().filter(|_| may_come).map(|d| Name {
                         account: *account,
                         device: d.device,
                     }));
@@ -1276,6 +1280,7 @@ impl Core {
             let contact = self.known.contacts.get(account);
             let reason = match contact {
                 Some(contact) if contact.record.fraud => HeldReason::Fraud,
+                Some(_) if self.differs(account) => HeldReason::LogDiffers,
                 None if is_dm => HeldReason::ListsMissing,
                 Some(contact) if contact.list.chatting().next().is_none() => {
                     HeldReason::NoProtectedDevice
@@ -1470,6 +1475,9 @@ impl Core {
             account: one.account.0,
             device: one.device.0,
         };
+        if self.differs(&asked.account) {
+            return Err(Error::Held);
+        }
         self.known_package(&one.package.0, &asked, now)
     }
     /// The first reason, when nothing is left to do.
@@ -1600,6 +1608,9 @@ impl Core {
             if roster.0.insert(one.account.0, person).is_some() {
                 return Err(Error::Malformed);
             }
+        }
+        if input.kind == Kind::Dm && roster.0.keys().any(|one| self.differs(one)) {
+            return Err(Error::Held);
         }
         let own = self.name();
         let unbound = Binding {

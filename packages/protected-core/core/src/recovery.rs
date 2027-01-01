@@ -17,12 +17,13 @@ use crate::copy::{
     add_older, check_lines, copy_of, front_plain, CopyKey, Named, Piece, SealedKey, Seed, Shelf,
     FRONT,
 };
-use crate::core::{Core, SignedEntry};
+use crate::core::{Core, InLog, LogSays, Said, SignedEntry};
 use crate::crypto::{Crypto, Key, Sealed};
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
 use crate::limits::{max, ARCHIVE_STALE, CONTRACT_VERSION, COPY_COUNT_MAX, PASSKEY_HELD};
 use crate::lists::{claims, hash_of, sign_comer, Action, Class, Comer, Entry, List};
+use crate::log::{LogName, LogProof, LogValue};
 use crate::state::{DeviceState, Keys};
 use crate::wire::{Format, Hash, Id, Reader, Writer};
 
@@ -250,6 +251,8 @@ pub struct WrittenPiece {
 /// What the server gives a device that comes back with a passkey.
 pub struct Given<'a> {
     pub entries: Vec<Raw>,
+    /// What the log of keys has under the own account, if it was there.
+    pub proof: Option<LogProof>,
     /// The sealed signing key.
     pub passkey: &'a [u8],
     /// The key of the copy as it was sealed for this passkey, with the version it is of, and the front:
@@ -1300,6 +1303,7 @@ impl Core {
         let opened = open_key(&self.crypto, &account, given.passkey, passkey)?;
         let mut list = List::new_here(&self.crypto, account, &given.entries, now)?;
         self.is_no_shorter(&list)?;
+        self.is_as_logged(&list, given.proof.as_ref(), now)?;
         let found = self.open_all(&list, &opened, passkey, &given)?;
         let own = self.device.device.0;
         let keys = self.device.keys.pair()?;
@@ -1346,6 +1350,24 @@ impl Core {
         self.save_recovery()?;
         self.note_signed(&entry)?;
         Ok(Restored { entry, copy, front })
+    }
+
+    /// Somebody without any other device has no memory of the list. The log has one: an older list, or another
+    /// one, is not signed for. What the log did not sign holds nobody up.
+    fn is_as_logged(&mut self, list: &List, proof: Option<&LogProof>, now: u64) -> Result<()> {
+        let account = Uid(self.known.account);
+        let said = self.said(&LogName::Account { account }, proof, now)?;
+        let mut log = InLog::default();
+        said.of_list(list, &mut log, now);
+        let is_of_it = |value: &LogValue| matches!(value, LogValue::Account { identity, .. } if identity.0 == list.identity);
+        match (&said, proof) {
+            (Said::Split, _) => Err(Error::LogSplit),
+            // None yet is no other one: an account can be so new that no entry was written.
+            (Said::Value(Some(value)), _) if !is_of_it(value) => Err(Error::ListOlder),
+            _ if log.says(list.number()) == LogSays::Differs => Err(Error::ListOlder),
+            (Said::Value(_), Some(proof)) => self.learn_state(proof.signed.state),
+            _ => Ok(()),
+        }
     }
 
     /// Made a second time: nothing the server showed before is missing now, but for the own entry, which it

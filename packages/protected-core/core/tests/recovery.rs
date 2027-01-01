@@ -287,23 +287,28 @@ fn the_server_cannot_put_in_a_list_or_a_key_of_its_own() {
     // The same passkey on two lists, and each part of one with the rest of the other.
     let mixed = [
         Given {
+            proof: None,
             entries: others.entries.clone(),
             ..world.given(by)
         },
         Given {
+            proof: None,
             passkey: &others.passkeys[&other],
             ..world.given(by)
         },
         Given {
+            proof: None,
             copies: vec![(1, &others.keys[&other])],
             ..world.given(by)
         },
         Given {
+            proof: None,
             fronts: vec![&others.pieces[&0].bytes.0],
             ..world.given(by)
         },
         // The key of another own device.
         Given {
+            proof: None,
             copies: vec![(1, &world.keys[&world.id(0)])],
             ..world.given(by)
         },
@@ -315,6 +320,7 @@ fn the_server_cannot_put_in_a_list_or_a_key_of_its_own() {
     refused(
         &mut new,
         Given {
+            proof: None,
             copies: Vec::new(),
             ..world.given(by)
         },
@@ -323,6 +329,7 @@ fn the_server_cannot_put_in_a_list_or_a_key_of_its_own() {
     refused(
         &mut new,
         Given {
+            proof: None,
             entries: world.entries[..1].to_vec(),
             ..world.given(by)
         },
@@ -333,6 +340,7 @@ fn the_server_cannot_put_in_a_list_or_a_key_of_its_own() {
     let last = forged[0].0.len() - 40;
     forged[0].0[last] ^= 1;
     let given = Given {
+        proof: None,
         entries: forged,
         ..world.given(by)
     };
@@ -449,6 +457,7 @@ fn an_old_state_as_a_whole_is_not_seen_by_somebody_without_a_device() {
     let mut new = device(ANN);
     let held = hold(&mut new, 9);
     let given = Given {
+        proof: None,
         fronts: vec![&front],
         ..world.given(by)
     };
@@ -663,6 +672,7 @@ fn what_a_removed_device_writes_with_the_help_of_the_server_counts_nothing() {
     let mut new = device(ANN);
     let held = hold(&mut new, 9);
     let given = Given {
+        proof: None,
         fronts: vec![&front],
         ..world.given(by)
     };
@@ -814,6 +824,7 @@ fn a_key_that_opens_nothing_takes_nobodys_copy_away() {
     let held = hold(&mut new, 9);
     let newest = world.keys[&by].clone();
     let given = |copies| Given {
+        proof: None,
         copies,
         ..world.given(by)
     };
@@ -868,6 +879,7 @@ fn a_touch_gives_the_key_to_a_device_that_is_there() {
     let mut new = device(ANN);
     let held = hold(&mut new, 9);
     let given = Given {
+        proof: None,
         copies: Vec::new(),
         fronts: Vec::new(),
         ..world.given(by)
@@ -1171,6 +1183,7 @@ fn the_copy_of_a_former_identity_is_read_and_never_written() {
     false_one.front(0, "false");
     let held = hold(core, 9);
     let given = Given {
+        proof: None,
         passkey: &world.passkeys[&by],
         ..false_one.given(other)
     };

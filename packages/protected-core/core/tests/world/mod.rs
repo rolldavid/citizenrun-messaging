@@ -151,6 +151,7 @@ impl World {
         let keys = self.keys.get(&by).into_iter();
         let front = self.pieces.get(&0).into_iter();
         Given {
+            proof: None,
             entries: self.entries.clone(),
             passkey: &self.passkeys[&by],
             copies: keys.map(|key| (self.version, &key[..])).collect(),

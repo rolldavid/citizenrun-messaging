@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::copy::Seed;
 use crate::crypto::{Crypto, Key};
 use crate::error::{Error, Result};
+use crate::in_log::InLog;
 use crate::json::{Hex, Raw, Uid};
 use crate::pack::{pack, unpack};
 use crate::text::LogState;
@@ -165,6 +166,9 @@ pub struct ContactRecord {
     /// Identities before those: the end of each list alone.
     #[serde(default)]
     pub past: Vec<Past>,
+    /// What the log of keys said of this person.
+    #[serde(default)]
+    pub log: InLog,
 }
 /// What another own device, or the copy, says of a person this device never met. The first list that comes is
 /// held against it.

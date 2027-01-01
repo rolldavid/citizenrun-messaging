@@ -7,6 +7,7 @@ import {
   type EntryWithCopy,
   type GivenBack,
   type ListAction,
+  type LogProof,
   type PasskeySecret,
   type PasskeyTouch,
   type ProtectedCore,
@@ -532,6 +533,8 @@ export type RecoveryHost = {
   /** The entry this device signed last, when it stands behind these. */
   pendingOn: (entries: readonly Entry[]) => Entry | null;
   signed: (entry: Entry) => SignedEntry;
+  /** Throws when the log of keys names another list of the own account than this one. */
+  mustBeAsLogged: (entries: readonly Entry[], proof: LogProof | null, now: number) => void;
   /** A device that comes back stands on this list from here on, and waits. */
   waitsOn: (entries: Entry[]) => void;
   keep: (key: string, value: unknown) => StateWrite;
@@ -1173,6 +1176,7 @@ export function fakeRecovery(host: RecoveryHost) {
           if (now_ === undefined) return refuse('list_older');
           if (entryHash(now_) !== entryHash(one)) return refuse('list_fraud');
         }
+        host.mustBeAsLogged(entries, given.proof ?? null, now);
         const { key, newest, isSplit, shelf, front, writtenAt } = openAll(entries, sealed, given);
         const next = kept.copy?.next ?? null;
         const gone = given.gone ?? null;
