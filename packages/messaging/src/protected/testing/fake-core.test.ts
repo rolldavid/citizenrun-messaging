@@ -1354,6 +1354,18 @@ describe('the core of tests', () => {
     await isAsked();
     const { status } = await saysYes(cat.core, group);
     expect(status).toMatchObject({ state: 'active', request: null });
+    // Her device is out and has read it. That she was taken out and put in again after that, under the same
+    // number, is hidden by no false place: the epoch of the group says it.
+    await putIn(null);
+    await cat.read(group);
+    const read = place;
+    const last = await putIn('member');
+    place = read + 1;
+    cat.keep((await last()).writes);
+    await isAsked();
+    await expect(
+      cat.core.chats.acceptRequest(group, status.said ?? null, NOW),
+    ).rejects.toMatchObject({ code: 'request_changed' });
     expect((await ben.core.chats.status(group, NOW)).state).not.toBe('request');
   });
 

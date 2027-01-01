@@ -82,7 +82,7 @@ struct SealedView {
 struct PersonView {
     account: String,
     role: Role,
-    since: u32,
+    since: u64,
 }
 
 fn js<T>(result: Result<T>) -> std::result::Result<T, JsError> {

@@ -1890,7 +1890,7 @@ fn whoever_begins_a_period_goes_by_their_own_roster() {
     let roles = [Role::Owner, Role::Admin, Role::Member, Role::Admin];
     let told = |world: &mut World, by: usize, roles: &[Role]| {
         let people = roles.iter().enumerate().map(|(who, role)| RoleOf {
-            since: Some(9 - who as u32),
+            since: Some(9 - who as u64),
             ..role_of(who, *role)
         });
         let others = (0..roles.len()).filter(|who| *who != by);
@@ -2522,7 +2522,7 @@ impl OldPhone {
     fn start(
         &mut self,
         by: usize,
-        roles: &[(Role, u32)],
+        roles: &[(Role, u64)],
         period: u32,
         with_old: bool,
     ) -> StartInput {
@@ -2553,7 +2553,7 @@ impl OldPhone {
     fn begins(
         &mut self,
         by: usize,
-        roles: &[(Role, u32)],
+        roles: &[(Role, u64)],
         period: u32,
         with_old: bool,
     ) -> Invitation {
@@ -2576,7 +2576,7 @@ impl OldPhone {
             .unwrap();
     }
 }
-const AS_BEFORE: [(Role, u32); 4] = [
+const AS_BEFORE: [(Role, u64); 4] = [
     (Role::Owner, 1),
     (Role::Member, 1),
     (Role::Member, 1),
@@ -2709,9 +2709,9 @@ fn a_yes_counts_also_while_an_own_start_waits() {
 fn nobody_brings_a_number_more_than_a_million_above_the_place() {
     // The server's numbers count for whoever has no roster. Our own program begins with none that nobody
     // would take, and whoever comes in looks at which place that is.
-    const ROOM: u32 = 1_000_000;
+    const ROOM: u64 = 1_000_000;
     for (since, after, is_right) in [
-        (u32::MAX, 1, false),
+        (u64::from(u32::MAX), 1, false),
         (ROOM + 3, 1, false),
         (ROOM + 2, 1, true),
         (ROOM + 9, 8, true),
@@ -2746,10 +2746,55 @@ fn nobody_brings_a_number_more_than_a_million_above_the_place() {
         assert!(is_right);
         let made = made.invitation.unwrap();
         if since > ROOM {
-            let low = world.join_period(BEN, &made, u64::from(since - ROOM) - 1, 2);
+            let low = world.join_period(BEN, &made, since - ROOM - 1, 2);
             assert_eq!(low, Err(Error::ChangeRefused));
         }
         world.join_period(BEN, &made, after + 1, 2).unwrap();
+    }
+}
+
+/// After a restore the places begin far above 32 bits. A number may follow them there, and there is always a next one.
+#[test]
+fn a_number_goes_on_where_the_places_of_a_restored_server_are() {
+    const FAR: u64 = 18_000_000_000;
+    let highest = FAR + 1 + 1_000_000;
+    for (since, is_right) in [
+        (u64::from(u32::MAX), true),
+        (highest, true),
+        (highest + 1, false),
+        (1 << 53, false),
+    ] {
+        let mut world = World::new(4);
+        let role = |who, role| RoleOf {
+            since: Some(since),
+            ..role_of(who, role)
+        };
+        let input = StartInput {
+            chat: CHAT,
+            kind: Kind::Group,
+            period: 2,
+            roster: vec![role(ANN, Role::Owner), role(BEN, Role::Member)],
+            packages: vec![world.package(BEN)],
+            previous_place: Some(FAR),
+            is_accepted: true,
+            invites: everybody(),
+            roles_given: every_role(),
+            now: now(),
+        };
+        let own = world.phones[ANN].chat_start(input);
+        let Ok((made, _)) = own else {
+            assert_eq!((own.err(), is_right), (Some(Error::ChangeRefused), false));
+            continue;
+        };
+        assert!(is_right);
+        let roster = made.invitation.as_ref().unwrap().roster.clone();
+        let roster = Roster::read(&roster.0).unwrap();
+        assert!(roster.0.values().all(|one| one.since == since));
+        assert_eq!(roster.next_since(), since + 1);
+        world
+            .join_period(BEN, &made.invitation.unwrap(), FAR + 1, 2)
+            .unwrap();
+        assert_eq!(world.status(BEN).binding.roster[0].since, since);
     }
 }
 
@@ -2759,7 +2804,7 @@ fn everybody_has_the_first_number_when_a_group_begins() {
     let mut world = World::new(4);
     let roles = [Role::Owner, Role::Member, Role::Member];
     let people = roles.iter().enumerate().map(|(who, role)| RoleOf {
-        since: Some(u32::MAX),
+        since: Some(u64::from(u32::MAX)),
         ..role_of(who, *role)
     });
     // Our own program gives no other, whatever it is told.
@@ -3274,7 +3319,7 @@ impl World {
         let prepared = self.change(by, input).unwrap();
         (prepared.invitation.unwrap(), self.queue.len() as u64)
     }
-    fn number(&self, by: usize, who: usize) -> u32 {
+    fn number(&self, by: usize, who: usize) -> u64 {
         let roster = self.status(by).binding.roster;
         let mut roster = roster.iter();
         roster.find(|one| one.account == id(who)).unwrap().since
@@ -3303,6 +3348,68 @@ impl World {
     }
     fn hears(&mut self, who: usize, said: Option<Request>) -> Result<ChatBrief, Error> {
         self.phones[who].chat_accept(&CHAT.0, said, now())
+    }
+}
+
+/// His device alone goes out and comes in with one change, which he reads. Then he is taken out as a person and put
+/// in again, and gets the same number. At which place that was is the server's word, and the keys know better.
+#[test]
+fn a_false_place_does_not_hide_that_somebody_was_out() {
+    for (by, lie) in [(ANN, Some(0)), (ANN, Some(1)), (BEN, Some(1)), (ANN, None)] {
+        let mut world = World::with_dan();
+        let yes = world.said(DAN);
+        let before = world.number(ANN, DAN);
+        let again = ChangeInput {
+            add: vec![world.package(DAN)],
+            remove: vec![world.device(DAN)],
+            ..nothing()
+        };
+        world.change(ANN, again).unwrap();
+        for who in [ANN, BEN] {
+            world.read(who);
+        }
+        world.next(DAN).unwrap();
+        assert_eq!(world.status(DAN).brief.state, ChatState::Out);
+        let read = world.queue.len() as u64;
+        world.takes_out(ANN, DAN);
+        for who in [ANN, BEN] {
+            world.read(who);
+        }
+        let (invitation, true_place) = world.invites(by, DAN);
+        for who in [ANN, BEN] {
+            world.read(who);
+        }
+        assert_eq!(world.number(ANN, DAN), before);
+        let place = lie.map_or(true_place, |lie| read + lie);
+        world.put_in(DAN, &invitation, place, 1);
+        assert_eq!(world.status(DAN).brief.state, ChatState::Request);
+        let old = world.hears(DAN, yes);
+        assert_eq!(old.map(|_| ()), Err(Error::RequestChanged));
+    }
+}
+
+/// The same change brings the device back: then nothing was missed, and nobody is asked. With a text in between
+/// neither, for a text takes nobody out.
+#[test]
+fn a_device_that_one_change_takes_out_and_in_is_not_asked() {
+    for is_later in [false, true] {
+        let mut world = World::with_dan();
+        let again = ChangeInput {
+            add: vec![world.package(DAN)],
+            remove: vec![world.device(DAN)],
+            ..nothing()
+        };
+        let prepared = world.change(ANN, again).unwrap();
+        world.read(ANN);
+        world.next(DAN).unwrap();
+        let place = world.queue.len() as u64;
+        if is_later {
+            world.write(ANN, "meanwhile").unwrap();
+            world.read(ANN);
+        }
+        let invitation = prepared.invitation.unwrap();
+        world.put_in(DAN, &invitation, place, 1);
+        assert_eq!(world.status(DAN).brief.state, ChatState::Active);
     }
 }
 
