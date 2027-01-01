@@ -8,6 +8,7 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
+import { isSame } from './bytes.ts';
 import { everythingFor } from './archive.ts';
 import type { Kept, Move } from './kept.ts';
 import { checkable } from './log-keys.ts';
@@ -17,9 +18,6 @@ import type { Post, StoredCopy } from './post.ts';
 import { newChat } from './rows.ts';
 import type { ChatRow } from './rows.ts';
 import type { DeviceStore } from './store.ts';
-
-const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
-  one.length === two.length && one.every((byte, at) => byte === two[at]);
 
 /** So long after a return the server lets nobody else change the list. */
 const PROTECTED_AFTER_RETURN = 3_600;

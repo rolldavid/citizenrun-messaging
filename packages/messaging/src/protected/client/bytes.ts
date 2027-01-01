@@ -83,3 +83,6 @@ export function fromBase64Url(text: string): Uint8Array | null {
   }
   return bytes;
 }
+
+export const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
+  one.length === two.length && one.every((byte, at) => byte === two[at]);

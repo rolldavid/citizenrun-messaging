@@ -5,7 +5,6 @@ import type {
   ChatBrief,
   ChatStatus,
   Comparison,
-  CopyKeys,
   DevicePackage,
   DeviceRef,
   LinkRequestView,
@@ -13,11 +12,9 @@ import type {
   OpenCore,
   OpenedText,
   PasskeySecret,
-  PreparedChange,
   ProtectedContent,
   ProtectedCore,
   RosterMember,
-  SealedPasskey,
   SealedText,
   UnixSeconds,
   Uuid,
@@ -39,6 +36,7 @@ import { LiveCore } from './live-core.ts';
 import { LOG_KEYS } from './log-keys.ts';
 import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
+import { OwnSteps } from './own-steps.ts';
 import { numberOfNext } from './periods.ts';
 import { PAUSES, PostError, ServerFault, TOO_OLD, isWaitAfterReturn, stopsAll } from './post.ts';
 import { Rests, inParts, pauseUntil } from './rests.ts';
@@ -169,6 +167,7 @@ export class Engine {
   readonly #errands: Errands;
   readonly #archive: Archive;
   readonly #touch: Touch;
+  readonly #steps: OwnSteps;
   /** The sealed copy is brought up to date, beside the rounds. */
   #copying: Promise<void> | null = null;
   #ending: Promise<void> | null = null;
@@ -219,8 +218,6 @@ export class Engine {
   #cancelAsk: (() => void) | null = null;
   /** When chats of strangers were taken in last. */
   #strangers: UnixSeconds[] = [];
-  /** Until when the server lets nobody but a device that has just come back change the list. */
-  #changesFrom: UnixSeconds | null = null;
   #isClosed = false;
   /** Where this device stands on the own list: the first one writes the copy, most often. */
   #devicePlace = 0;
@@ -357,6 +354,24 @@ export class Engine {
     kept.isNotOpened = (chat) => this.rests.isSaid(chat);
     kept.whyOf = (chat) => this.rests.whyOf(chat);
     this.#errands = new Errands(kept, post, this.rests);
+    this.#steps = new OwnSteps({
+      ...{ core, kept, post, now, devices: this.#devices },
+      with: {
+        own: () => this.#own,
+        inTurn: (chat, work) => this.#inTurn(chat, work),
+        work: (chat) => this.#work(chat, false),
+        readLists: (chat) => this.#lists.read(chat),
+        readFirst: (chat) => this.#readFirst(chat),
+        attemptOf: (change) => this.#attemptOf(change),
+        bringUpToDate: (move) => {
+          this.#bringUpToDate(move);
+        },
+        welcome: (move, own) => this.#welcome(move, own),
+        retryLater: (after) => {
+          this.#retryLater(after);
+        },
+      },
+    });
     this.#touch = new Touch({
       ...{ recovery: core.recovery, now },
       check: (held) => this.#archive.check(held),
@@ -404,7 +419,8 @@ export class Engine {
     const { freshFrom, wantsSignIn, hasNoList } = this.#devices;
     const link = { state, hasOthers, hasReader, hasPasskey, hasCodeFailed };
     const list = { listEntries, isClockWrong, isListForged, listChangedAt };
-    const changesFrom = (this.#changesFrom ?? 0) > this.now() ? this.#changesFrom : null;
+    const from = this.#steps.changesFrom;
+    const changesFrom = (from ?? 0) > this.now() ? from : null;
     return { ...link, ...list, hasNoList, freshFrom, wantsSignIn, changesFrom };
   }
   now(): UnixSeconds {
@@ -614,7 +630,7 @@ export class Engine {
     await this.#archive.recall();
     const { account } = this.#core.device;
     await this.#byItself('own_step', this.#own ?? account, async () => {
-      await this.#notingTheHour(() => this.#settleOwnStep());
+      await this.#steps.notingTheHour(() => this.#steps.settle());
       await this.#removeWanted();
     });
     if (await this.#endsSoon()) return;
@@ -3198,7 +3214,7 @@ export class Engine {
   /** "Connect", after the person has unlocked this device. */
   async connect(request: Uuid): Promise<void> {
     await this.#mayAddDevice();
-    await this.#ownStep(async (move, own) => {
+    await this.#steps.do(async (move, own) => {
       const { entry, answer, ownChange, copy } = move.took(
         await this.#core.link.approve(request, this.now()),
       );
@@ -3310,7 +3326,7 @@ export class Engine {
       true;
     await this.#seeCopy();
     try {
-      await this.#ownStep(async (move) => {
+      await this.#steps.do(async (move) => {
         const { entry, copy } = move.took(
           await this.#touch.sign((touch) => this.#core.lists.remove(device, this.now(), touch)),
         );
@@ -3322,19 +3338,6 @@ export class Engine {
     } catch (error) {
       // A no is a no: the person hears it, and presses again if they still want it.
       if (isLasting(error)) await wantsNoMore();
-      throw error;
-    }
-  }
-  /** Nothing of the list is changed before that hour is over. */
-  async #notingTheHour<T>(work: () => Promise<T>): Promise<T> {
-    try {
-      const done = await work();
-      this.#changesFrom = null;
-      return done;
-    } catch (error) {
-      if (isWaitAfterReturn(error)) {
-        this.#changesFrom = this.now() + (error.afterSeconds ?? CLIENT_PACE.namedPauseSeconds);
-      }
       throw error;
     }
   }
@@ -3396,7 +3399,7 @@ export class Engine {
     const held = await holdSecret(this.#core.recovery, secret, this.now());
     try {
       const added: { passkey: Uuid | null } = { passkey: null };
-      await this.#ownStep(async (move) => {
+      await this.#steps.do(async (move) => {
         const made = move.took(
           await this.#touch.sign((touch) => this.#core.recovery.create(held, this.now(), touch)),
         );
@@ -3433,7 +3436,7 @@ export class Engine {
         ({ device }) => device === passkey,
       );
     await this.#seeCopy();
-    await this.#ownStep(async (move) => {
+    await this.#steps.do(async (move) => {
       const { entry, copy } = move.took(
         await this.#touch.sign((touch) => this.#core.recovery.remove(passkey, this.now(), touch)),
       );
@@ -3485,9 +3488,8 @@ export class Engine {
     return returned && { until: returned.until, passkey: await this.#passkeyOfReturn() };
   }
   /** The passkey that is being taken off: the server has not said yes yet. */
-  async leavingPasskey(): Promise<Uuid | null> {
-    const step = (await this.#kept.get('notes', OWN_STEP)) as OwnStep | null;
-    return step?.do === 'remove' ? (step.off ?? null) : null;
+  leavingPasskey(): Promise<Uuid | null> {
+    return this.#steps.leavingPasskey();
   }
   /** What a screen shows of the own devices and of the copy has changed: each page is told once. */
   async #tellOfOwn(): Promise<void> {
@@ -3511,181 +3513,33 @@ export class Engine {
     return this.#archive.view();
   }
 
-  /**
-   * Changes the own list, one step at a time: signed and stored, then sent. The server takes a step whole
-   * or not at all, and what it says of the list decides when an answer is lost.
-   *
-   * One number of a list has one entry: whoever signs two, for whatever reason, stands there as somebody
-   * whose list was forged. So the same bytes go again until the server has answered, and one it has
-   * refused is given up only when the person asks for something once more.
-   */
-  async #ownStep(
-    sign: (move: Move, own: Uuid) => Promise<SignedStep>,
-    isWanted: () => Promise<boolean> = () => Promise.resolve(true),
-  ): Promise<void> {
-    const own = this.#own;
-    if (own === null) throw new ProtectedError('device_not_active');
-    const work = async (): Promise<void> => {
-      await this.#settleStep(own).catch((error: unknown) => {
-        if (!isRefused(error)) throw error;
-      });
-      for (let tries = 0; tries < CLIENT_PACE.triesInARow; tries += 1) {
-        // Keys of the own group that are on their way go first.
-        await this.#work(own, false);
-        const { lists = 0, newestLists = 0 } = this.#kept.chats.get(own) ?? {};
-        if (newestLists > lists) await this.#lists.read(own);
-        if (!(await isWanted())) return;
-        const step = await this.#kept.move(async (move): Promise<OwnStep> => {
-          // Whoever came back beside another device waits for it to be let in, and may change the list before.
-          if (move.chat(own)?.status != null) await this.#kept.open(own);
-          await this.#giveUpRefused(move);
-          const list = await this.#core.lists.own(this.now());
-          const signed = { ...(await sign(move, own)), expected: list?.number ?? 0 };
-          move.put('notes', OWN_STEP, '', 0, signed);
-          return signed;
-        });
-        if (await this.#sendStep(own, step)) return;
-      }
-      throw new PostError('later');
-    };
-    await this.#notingTheHour(() => this.#inTurn(own, work));
-  }
-  /** A step from before the application ended, or one the server had no time for. */
-  async #settleOwnStep(): Promise<void> {
-    const own = this.#own;
-    if (own === null || (await this.#kept.get('notes', OWN_STEP)) === null) return;
-    await this.#inTurn(own, () => this.#settleStep(own));
-  }
-  /** Whether the step that is under way was taken. Throws while nobody can say. */
-  async #settleStep(own: Uuid): Promise<boolean> {
-    const step = (await this.#kept.get('notes', OWN_STEP)) as OwnStep | null;
-    if (step === null) return false;
-    return (await this.#lookForStep(own, step)) ?? this.#sendStep(own, step);
-  }
-  /** What the list says of a step: it is there, another one has its number, or (null) neither. */
-  async #lookForStep(own: Uuid, step: OwnStep): Promise<boolean | null> {
-    this.#devices.doubt();
-    await this.#devices.ready();
-    const taken = this.#devices.entries[step.expected];
-    if (taken === undefined) return null;
-    const isIt = isSame(taken, step.entry);
-    if (isIt) await this.#tookStep(own, step, false);
-    else await this.#dropStep(own, step, false);
-    return isIt;
-  }
-  /** True: taken. False: another device was faster. It throws when it was refused, or goes again later. */
-  async #sendStep(own: Uuid, first: OwnStep): Promise<boolean> {
-    let step = first;
-    for (let tries = 0; tries < CLIENT_PACE.triesInARow; tries += 1) {
-      try {
-        if (step.do === 'let_in') await this.#post.letIn(step.request, step);
-        else await this.#post.entry(step.entry, step.expected, step);
-      } catch (error) {
-        if (!(error instanceof PostError)) throw error;
-        if (error.code === 'refused') await this.#dropStep(own, step, true);
-        if (error.code !== 'no_answer' && error.code !== 'read_first') throw error;
-        const found = await this.#lookForStep(own, step);
-        if (found !== null) return found;
-        if (error.code === 'no_answer') continue;
-        // The list is what it was: another change of the own group came first.
-        await this.#readFirst(own);
-        if (step.do === 'let_in') step = await this.#makeAgain(own, step);
-        continue;
-      }
-      await this.#tookStep(own, step, true);
-      return true;
-    }
-    throw new PostError('later');
-  }
-  /** The same entry, with a change of the own group as it is now. */
-  async #makeAgain(own: Uuid, step: OwnStep & { do: 'let_in' }): Promise<OwnStep> {
-    try {
-      return await this.#kept.move(async (move) => {
-        await this.#kept.open(own);
-        move.took(await this.#core.chats.dropped(own, this.#attemptOf(step.ownChange)));
-        const { entry, answer, ownChange, copy } = move.took(
-          await this.#core.link.approve(step.request, this.now()),
-        );
-        const lists = move.chat(own)?.lists ?? 0;
-        const again = { ...step, entry, answer, ownChange, copy, lists };
-        move.put('notes', OWN_STEP, '', 0, again);
-        return again;
-      });
-    } catch (error) {
-      // The time of the code is over, or the application was closed since: nobody answers it any more.
-      if (error instanceof ProtectedError) await this.#dropStep(own, step, true);
-      throw error;
-    }
-  }
-  /** `isRefused`: its number is still free, and the core signs nothing else for it unless it is told to. */
-  #dropStep(own: Uuid, step: OwnStep, isRefused: boolean): Promise<void> {
-    return this.#kept.move(async (move) => {
-      if (!(await isStep(move, step))) return;
-      move.put('notes', OWN_STEP, '', 0, null);
-      const { entry, expected } = step;
-      if (isRefused) move.put('notes', REFUSED_STEP, '', 0, { entry, expected });
-      if (step.do !== 'let_in') return;
-      await this.#kept.open(own);
-      move.took(await this.#core.chats.dropped(own, this.#attemptOf(step.ownChange)));
-    });
-  }
-  /** The person asks once more after a no. Never by itself: "refused" is only the word of the server. */
-  async #giveUpRefused(move: Move): Promise<void> {
-    const refused = (await move.get('notes', REFUSED_STEP)) as RefusedStep | null;
-    if (refused === null) return;
-    move.put('notes', REFUSED_STEP, '', 0, null);
-    const list = await this.#core.lists.own(this.now());
-    if (list?.number !== refused.expected) return;
-    try {
-      move.took(await this.#core.lists.release(refused.entry));
-    } catch (error) {
-      // One of a version before, of which the core knows nothing.
-      if (!(error instanceof ProtectedError) || error.code !== 'list_invalid') throw error;
-    }
-  }
-  /** `isNews`: this device has not read it in its list yet. */
-  async #tookStep(own: Uuid, step: OwnStep, isNews: boolean): Promise<void> {
-    await this.#kept.move(async (move) => {
-      if (!(await isStep(move, step))) return;
-      if (isNews) move.took(await this.#core.lists.accepted(step.entry));
-      move.put('notes', OWN_STEP, '', 0, null);
-      if (step.do === 'remove') this.#bringUpToDate(move);
-      if (step.do !== 'let_in') return;
-      // The new device waits for these words.
-      const before = await this.#kept.outgoing(own);
-      const number = before.at(-1)?.number ?? 0;
-      const chats = [...this.#kept.chats.values()].filter(({ kind }) => kind !== 'own').length;
-      // Whom this person has accepted already does not ask on the new device.
-      const open = [...this.#kept.chats.values()].filter(
-        (row) => row.kind === 'dm' && row.status !== null && !row.waitsForYes && !row.isOver,
-      );
-      const words = [
-        this.#nameWord(),
-        ...open.flatMap((row) => {
-          const person = this.#again.otherOf(row);
-          return person === null ? [] : [acceptedNote(row, person)];
-        }),
-        { t: 'own_summary', contacts: 0, chats } as const,
-      ];
-      for (const [at, word] of words.entries()) {
-        await this.#tellOwn(move, own, word, number + 1 + at);
-      }
-    });
-    if (step.do !== 'let_in') return;
-    try {
-      await this.#readFirst(own);
-    } catch (error) {
-      // The device is in. What it needs is told with the next round.
-      if (!(error instanceof PostError)) throw error;
-      this.#retryLater(error.afterSeconds);
-    }
-  }
   #nameWord(): ProtectedContent {
     const { device } = this.#core.device;
     return { t: 'own_device', device, name: this.#host.deviceName };
   }
   #tellOwn(move: Move, chat: Uuid, content: ProtectedContent, number: number): Promise<void> {
     return this.#put(move, { chat, message: this.#host.newMessageId(), content }, number);
+  }
+  async #welcome(move: Move, own: Uuid): Promise<void> {
+    // The new device waits for these words.
+    const before = await this.#kept.outgoing(own);
+    const number = before.at(-1)?.number ?? 0;
+    const chats = [...this.#kept.chats.values()].filter(({ kind }) => kind !== 'own').length;
+    // Whom this person has accepted already does not ask on the new device.
+    const open = [...this.#kept.chats.values()].filter(
+      (row) => row.kind === 'dm' && row.status !== null && !row.waitsForYes && !row.isOver,
+    );
+    const words = [
+      this.#nameWord(),
+      ...open.flatMap((row) => {
+        const person = this.#again.otherOf(row);
+        return person === null ? [] : [acceptedNote(row, person)];
+      }),
+      { t: 'own_summary', contacts: 0, chats } as const,
+    ];
+    for (const [at, word] of words.entries()) {
+      await this.#tellOwn(move, own, word, number + 1 + at);
+    }
   }
   /** Every chat is brought to the own list, although nobody writes. */
   #bringUpToDate(move: Move): void {
@@ -5115,11 +4969,8 @@ export class Engine {
 
 /** Names of the person's devices, as each told the others. */
 const NAMES = 'device-names';
-const OWN_STEP = 'own-step';
-const REFUSED_STEP = 'refused-step';
 /** Devices the person takes off, until it is done. */
 const LEAVING = 'leaving';
-type RefusedStep = { entry: Uint8Array; expected: number };
 const isRefused = (error: unknown): boolean =>
   error instanceof PostError && error.code === 'refused';
 /** An answer that asking again would not change. */
@@ -5128,30 +4979,6 @@ const isLasting = (error: unknown): boolean =>
   (error instanceof ProtectedError &&
     error.code !== 'entry_pending' &&
     !['locked', 'reload'].includes(stepAfter(error.code)));
-type SignedStep =
-  | {
-      do: 'let_in';
-      request: Uuid;
-      entry: Uint8Array;
-      answer: Uint8Array;
-      ownChange: PreparedChange;
-      lists: number;
-      /** Absent in one of a version before. */
-      copy?: CopyKeys | null;
-    }
-  | { do: 'remove'; entry: Uint8Array; copy?: CopyKeys | null; off?: Uuid }
-  | { do: 'passkey'; entry: Uint8Array; copy: CopyKeys | null; passkey: SealedPasskey };
-/** `expected`: the number of the entry before it. */
-type OwnStep = SignedStep & { expected: number };
-
-const isSame = (one: Uint8Array, two: Uint8Array): boolean =>
-  one.length === two.length && one.every((byte, at) => byte === two[at]);
-
-/** The step that is under way is still this one. */
-const isStep = async (move: Move, step: OwnStep): Promise<boolean> => {
-  const now = (await move.get('notes', OWN_STEP)) as OwnStep | null;
-  return now !== null && isSame(now.entry, step.entry);
-};
 
 /** A version 7 uuid, as the server reads it. */
 const MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
