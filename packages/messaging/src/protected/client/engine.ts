@@ -673,6 +673,15 @@ export class Engine {
     // Without a list of the chats the ones that are known go on all the same.
     const known = this.#isWell ? news.map(({ chat }) => chat) : [...this.#kept.chats.keys()];
     await unlessRefused(() => this.#fetch(known, !this.#isWell));
+    // The group of the own devices follows their list, although nobody writes in it: one that came back with a
+    // passkey waits for that.
+    await this.#kept.move((move) => {
+      const row = this.#own === null ? null : move.chat(this.#own);
+      if (row?.status?.state === 'active' && row.newestLists > row.lists && row.trouble === null) {
+        move.changeChat(row.chat, { wantsChange: true });
+      }
+      return Promise.resolve();
+    });
     let renewals = 0;
     const work = [...this.#kept.chats.values()].map((row) => {
       const isDue = this.#isRenewalDue(row);
@@ -1691,6 +1700,11 @@ export class Engine {
           ({ status } = move.took(await this.#core.chats.acceptRequest(chat, now)));
         }
         await this.#reader.joined(move, known, status, inside, now);
+        // The others bring it into the chats once they have heard its name.
+        if (isOwn && known.kind === 'own') {
+          const before = await this.#kept.outgoing(chat);
+          await this.#tellOwn(move, chat, this.#nameWord(), (before.at(-1)?.number ?? 0) + 1);
+        }
         await this.#sayAgain(move, chat);
         await this.#reader.clearDue(move, chat);
       });
@@ -3321,7 +3335,8 @@ export class Engine {
         if (newestLists > lists) await this.#lists.read(own);
         if (!(await isWanted())) return;
         const step = await this.#kept.move(async (move): Promise<OwnStep> => {
-          await this.#kept.open(own);
+          // Whoever came back beside another device waits for it to be let in, and may change the list before.
+          if (move.chat(own)?.status != null) await this.#kept.open(own);
           await this.#giveUpRefused(move);
           const list = await this.#core.lists.own(this.now());
           const signed = { ...(await sign(move, own)), expected: list?.number ?? 0 };
@@ -3523,10 +3538,19 @@ export class Engine {
     const at = devices.findIndex(({ device }) => device === word.device);
     const added = devices[at];
     if (added === undefined) return;
-    if (added.addedBy === self) {
+    // One that came back with a passkey was let in by nobody, and any other device brings it in.
+    const cameBack = !devices.some(
+      ({ device }) => device === added.addedBy && device !== added.device,
+    );
+    if (added.addedBy === self || (cameBack && isNew)) {
       // It is here, and has left packages. Whoever let it in brings it into the chats.
       this.#bringUpToDate(move);
-    } else if (isNew && at > devices.findIndex(({ device }) => device === self)) {
+    }
+    if (
+      added.addedBy !== self &&
+      isNew &&
+      at > devices.findIndex(({ device }) => device === self)
+    ) {
       // It has not heard this one's name yet; whoever let it in has told theirs.
       const before = await this.#kept.outgoing(own);
       await this.#tellOwn(move, own, this.#nameWord(), (before.at(-1)?.number ?? 0) + 1);
