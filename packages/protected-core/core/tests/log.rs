@@ -5,14 +5,16 @@ use std::collections::HashMap;
 use openmls_basic_credential::SignatureKeyPair;
 use protected_core::binding::{Kind, Role};
 use protected_core::chats::*;
-use protected_core::core::{Core, HandleProof, LearnInput, OwnLog};
+use protected_core::core::{
+    Core, HandleProof, InLogView, LearnInput, Learned, LogSays, Named, OwnLog,
+};
 use protected_core::crypto::Crypto;
 use protected_core::error::{Error, Result};
 use protected_core::json::{Hex, Raw, Uid};
-use protected_core::limits::{DAY, LOG_STATE_FRESH};
+use protected_core::limits::{DAY, LOG_MISSES, LOG_MISS_APART, LOG_STATE_FRESH};
 use protected_core::lists::{hash_of, Class};
 use protected_core::log::*;
-use protected_core::recovery::PasskeySecret;
+use protected_core::recovery::{Given, PasskeySecret, RecoverySetup, Restored};
 use protected_core::text::LogState;
 use protected_core::wire::id_of;
 use protected_core::wire::Hash;
@@ -195,8 +197,8 @@ impl Phone {
             list_hash: Hex(self.hash(number)),
         })
     }
-    fn learn(&mut self, from: &Phone, proof: Option<LogProof>) -> Result<()> {
-        self.learn_of(from.of, from.entries.clone(), proof, None)
+    fn learn(&mut self, from: &Phone, proof: Option<LogProof>) -> Result<Learned> {
+        self.learn_of(from.of, from.entries.clone(), proof, None, now())
     }
     fn learn_of(
         &mut self,
@@ -204,15 +206,22 @@ impl Phone {
         entries: Vec<Raw>,
         proof: Option<LogProof>,
         handle: Option<HandleProof>,
-    ) -> Result<()> {
-        let input = LearnInput {
+        now: u64,
+    ) -> Result<Learned> {
+        self.core.learn(LearnInput {
             account: of,
             entries,
             proof,
             handle,
-            now: now(),
-        };
-        self.core.learn(input).map(|_| ())
+            now,
+        })
+    }
+    /// What the log says of Ben, as this device shows it.
+    fn says(&self) -> LogSays {
+        self.in_log().says
+    }
+    fn in_log(&self) -> InLogView {
+        self.core.contact(&BEN.0, now()).log.unwrap()
     }
     fn own(&mut self, proof: &LogProof) -> Result<OwnLog> {
         let name = account(self.of);
@@ -220,62 +229,99 @@ impl Phone {
         Ok(result)
     }
     /// Another entry of the own list: a recovery key needs no second device.
-    fn grow(&mut self) {
-        let passkey = PasskeySecret::Prf {
-            credential: "Y3JlZGVudGlhbA".into(),
-            output: Raw(vec![9; 32]),
-        };
+    fn grow(&mut self) -> RecoverySetup {
         let made = {
-            let held = self.core.recovery_hold(&passkey, now()).unwrap().0;
+            let held = self.core.recovery_hold(&passkey(), now()).unwrap().0;
             self.core.recovery_create(&held, None, now())
         }
         .unwrap();
-        self.core
-            .list_accepted(&made.made.signed.entry, now())
-            .unwrap();
-        self.entries.push(Raw(made.made.signed.entry));
+        self.takes(&made.made.signed.entry);
+        made
     }
+    fn package(&mut self) -> DevicePackage {
+        let (package, _, _) = self.core.packages(1, false, now()).unwrap().remove(0);
+        DevicePackage {
+            account: self.of,
+            device: Uid(self.core.name().device),
+            package: Raw(package),
+        }
+    }
+    fn takes(&mut self, entry: &[u8]) {
+        self.core.list_accepted(entry, now()).unwrap();
+        self.entries.push(Raw(entry.to_vec()));
+    }
+}
+fn passkey() -> PasskeySecret {
+    PasskeySecret::Prf {
+        credential: "credential".into(),
+        output: Raw(vec![9; 32]),
+    }
+}
+/// A new device comes by the passkey. `shown`: the list the server gives it.
+fn comes_back(
+    core: &mut Core,
+    made: &RecoverySetup,
+    shown: &[Raw],
+    proof: Option<LogProof>,
+) -> Result<Restored> {
+    let (held, _) = core.recovery_hold(&passkey(), now()).unwrap();
+    let copy = made.made.copy.as_ref().unwrap();
+    let key = copy.keys.iter().find(|one| one.to == made.passkey.device);
+    let given = Given {
+        entries: shown.to_vec(),
+        proof,
+        passkey: &made.passkey.sealed.0,
+        copies: vec![(copy.version, &key.unwrap().sealed.0[..])],
+        fronts: Vec::new(),
+    };
+    core.recovery_restore(&held, given, None, now())
+}
+
+/// A server with a clock that the scene moves.
+fn at(server: &mut Server, time: u64) -> u64 {
+    server.time = time;
+    server.next();
+    time
+}
+fn handle_of(server: &Server, name: &str, value: Option<LogValue>) -> Option<HandleProof> {
+    Some(HandleProof {
+        handle: name.to_owned(),
+        proof: Some(server.lookup(&handle(name), value)),
+    })
 }
 
 #[test]
-fn the_first_keys_of_a_person_count_when_the_log_names_them() {
+fn what_the_log_did_not_sign_stops_nobody() {
     let server = Server::new();
-    let (mut ann, ben) = (Phone::new(&server, ANN), Phone::new(&server, BEN));
-    let ben_is = account(BEN);
-    let named = server.lookup(&ben_is, ben.value(1));
-
-    assert_eq!(ann.learn(&ben, None), Err(Error::LogProofInvalid));
-    let other = Phone::new(&server, BEN);
-    let false_one = server.lookup(&ben_is, other.value(1));
-    assert_eq!(
-        ann.learn(&ben, Some(false_one)),
-        Err(Error::LogProofInvalid)
-    );
-    let gone = server.lookup(&ben_is, None);
-    assert_eq!(ann.learn(&ben, Some(gone)), Err(Error::LogProofInvalid));
-    let of_ann = server.lookup(&account(ANN), ben.value(1));
-    assert_eq!(ann.learn(&ben, Some(of_ann)), Err(Error::LogProofInvalid));
-
-    // The handle has to lead to the same account.
-    let by = |value| {
-        Some(HandleProof {
-            handle: "ben".to_owned(),
-            proof: server.lookup(&handle("ben"), value),
-        })
-    };
-    let entries = ben.entries.clone();
-    for value in [None, holds(ANN)] {
-        let learned = ann.learn_of(BEN, entries.clone(), Some(named.clone()), by(value));
-        assert_eq!(learned, Err(Error::LogProofInvalid));
+    let ben = Phone::new(&server, BEN);
+    let good = server.lookup(&account(BEN), ben.value(1));
+    let mut unsigned = good.clone();
+    unsigned.signed.signature.0[9] ^= 1;
+    let mut unknown = good.clone();
+    unknown.signed.signer.0[0] ^= 1;
+    let mut broken = good.clone();
+    broken.bytes.0.truncate(5);
+    let of_another = server.lookup(&account(ANN), ben.value(1));
+    let proofs = [unsigned, unknown, broken, of_another];
+    for proof in proofs.into_iter().map(Some).chain([None]) {
+        let mut ann = Phone::new(&server, ANN);
+        let learned = ann.learn(&ben, proof).unwrap();
+        assert!(!learned.is_proved);
+        assert_eq!(ann.says(), LogSays::Silent);
+        assert!(ann.core.log_newest().is_none());
+        // Also an entry more, and another identity.
+        let fresh = Phone::new(&server, BEN);
+        ann.learn(&fresh, None).unwrap();
+        assert_eq!(ann.says(), LogSays::Silent);
     }
-    assert!(ann.core.log_newest().is_none());
-    ann.learn_of(BEN, entries, Some(named), by(holds(BEN)))
-        .unwrap();
+    let mut ann = Phone::new(&server, ANN);
+    assert!(ann.learn(&ben, Some(good)).unwrap().is_proved);
+    assert_eq!(ann.says(), LogSays::Agrees);
     assert_eq!(ann.core.log_newest(), Some(server.state));
 }
 
 #[test]
-fn a_list_is_as_new_as_the_log_says() {
+fn a_list_that_lacks_what_the_log_names_differs_until_it_is_there() {
     let mut server = Server::new();
     let (mut ann, mut ben) = (Phone::new(&server, ANN), Phone::new(&server, BEN));
     ann.learn(&ben, Some(server.lookup(&account(BEN), ben.value(1))))
@@ -286,19 +332,268 @@ fn a_list_is_as_new_as_the_log_says() {
 
     // The server keeps the new entry back, and the log says that there is one.
     let newest = server.lookup(&account(BEN), ben.value(2));
-    let kept_back = ann.learn_of(BEN, old, Some(newest.clone()), None);
-    assert_eq!(kept_back, Err(Error::ListOlder));
-    // An entry that did not reach the log yet is one all the same.
-    let behind = server.lookup(&account(BEN), ben.value(1));
-    ann.learn(&ben, Some(behind)).unwrap();
-    ann.learn(&ben, Some(newest)).unwrap();
-    // The log names another entry under a number that is known: there are two lists.
+    ann.learn_of(BEN, old, Some(newest.clone()), None, now())
+        .unwrap();
+    assert_eq!(ann.says(), LogSays::Differs);
+    // A server that falls silent now has not taken it back.
+    ann.learn_of(BEN, Vec::new(), None, None, now()).unwrap();
+    assert_eq!(ann.says(), LogSays::Differs);
+    ann.learn(&ben, Some(newest.clone())).unwrap();
+    assert_eq!(ann.says(), LogSays::Agrees);
+
+    // The log names another entry under a number that is known.
     let mut other = ben.value(2);
     if let Some(LogValue::Account { list_hash, .. }) = &mut other {
         *list_hash = Hex([1; 48]);
     }
     let two = server.lookup(&account(BEN), other);
-    assert_eq!(ann.learn(&ben, Some(two)), Err(Error::ListFraud));
+    ann.learn(&ben, Some(two)).unwrap();
+    assert_eq!(ann.says(), LogSays::Differs);
+    ann.learn(&ben, Some(newest)).unwrap();
+    assert_eq!(ann.says(), LogSays::Agrees);
+}
+
+#[test]
+fn an_entry_that_the_log_does_not_have_yet_is_not_confirmed_and_stops_nobody_for_a_day() {
+    let mut server = Server::new();
+    let (mut ann, mut ben) = (Phone::new(&server, ANN), Phone::new(&server, BEN));
+    ben.grow();
+    let begun = now();
+    let behind = |server: &Server, ben: &Phone| server.lookup(&account(BEN), ben.value(1));
+    ann.learn(&ben, Some(behind(&server, &ben))).unwrap();
+    assert_eq!(ann.says(), LogSays::Silent);
+    // A minute later it is there.
+    let whole = server.lookup(&account(BEN), ben.value(2));
+    ann.learn(&ben, Some(whole)).unwrap();
+    assert_eq!(ann.says(), LogSays::Agrees);
+    // And if it never comes, although the log goes on.
+    for hours in [0, 8, 16] {
+        let time = at(&mut server, begun + hours * 3_600);
+        let proof = behind(&server, &ben);
+        ann.learn_of(BEN, Vec::new(), Some(proof), None, time)
+            .unwrap();
+        assert_eq!(ann.says(), LogSays::Silent);
+    }
+    let time = at(&mut server, begun + DAY + 60);
+    let proof = behind(&server, &ben);
+    ann.learn_of(BEN, Vec::new(), Some(proof), None, time)
+        .unwrap();
+    assert_eq!(ann.says(), LogSays::Differs);
+}
+
+#[test]
+fn a_new_identity_may_be_a_day_ahead_of_the_log() {
+    let mut server = Server::new();
+    let before = Phone::new(&server, BEN);
+    let begun = now();
+    // Named is the one before, or nobody: a name that was given up.
+    for named in [before.value(1), None] {
+        let mut ann = Phone::new(&server, ANN);
+        ann.learn(&before, Some(server.lookup(&account(BEN), before.value(1))))
+            .unwrap();
+        let ben = Phone::new(&server, BEN);
+        let look = |server: &Server| Some(server.lookup(&account(BEN), named));
+        for hours in [0, 1, 12, 23] {
+            let time = at(&mut server, begun + hours * 3_600);
+            let learned = ann
+                .learn_of(BEN, ben.entries.clone(), look(&server), None, time)
+                .unwrap();
+            assert!(learned.is_proved);
+            assert_eq!(ann.says(), LogSays::Silent);
+        }
+        let mut late = ann.core.contact(&BEN.0, now()).log.unwrap();
+        assert_eq!(late.says, LogSays::Silent);
+        let time = at(&mut server, begun + 25 * 3_600 + 60);
+        ann.learn_of(BEN, Vec::new(), look(&server), None, time)
+            .unwrap();
+        late = ann.in_log();
+        assert_eq!(late.says, LogSays::Differs);
+        // Another identity again does not begin the day anew.
+        let third = Phone::new(&server, BEN);
+        ann.learn_of(BEN, third.entries.clone(), look(&server), None, time + 60)
+            .unwrap();
+        assert_eq!(ann.says(), LogSays::Differs);
+        let time = at(&mut server, time + 120);
+        let found = server.lookup(&account(BEN), third.value(1));
+        ann.learn_of(BEN, Vec::new(), Some(found), None, time)
+            .unwrap();
+        assert_eq!(ann.says(), LogSays::Agrees);
+        server.time = now();
+    }
+}
+
+#[test]
+fn a_handle_has_its_day_as_well_and_is_asked_for_once() {
+    let mut server = Server::new();
+    let begun = now();
+    // Somebody else had it a minute ago, or nobody.
+    for value in [holds(ANN), None] {
+        let (mut ann, ben) = (Phone::new(&server, ANN), Phone::new(&server, BEN));
+        let named = |server: &Server| Some(server.lookup(&account(BEN), ben.value(1)));
+        let by = handle_of(&server, "ben", value);
+        ann.learn_of(BEN, ben.entries.clone(), named(&server), by, begun)
+            .unwrap();
+        assert!(ann.in_log().is_handle_open);
+        assert_eq!(ann.says(), LogSays::Silent);
+        // What the list says does not answer for the handle.
+        for hours in [9, 18, 27] {
+            let time = at(&mut server, begun + hours * 3_600);
+            let by = handle_of(&server, "ben", value);
+            ann.learn_of(BEN, Vec::new(), named(&server), by, time)
+                .unwrap();
+            let over = hours > 24;
+            let says = [LogSays::Silent, LogSays::Differs][usize::from(over)];
+            assert_eq!(ann.says(), says);
+        }
+        let time = at(&mut server, begun + 28 * 3_600);
+        let by = handle_of(&server, "ben", holds(BEN));
+        ann.learn_of(BEN, Vec::new(), named(&server), by, time)
+            .unwrap();
+        assert_eq!(ann.says(), LogSays::Agrees);
+        assert!(!ann.in_log().is_handle_open);
+        server.time = now();
+    }
+    // Asked for while the log is silent: it stays open. Never asked for, as in a group: it is not missed.
+    let (mut ann, ben) = (Phone::new(&server, ANN), Phone::new(&server, BEN));
+    let named = Some(server.lookup(&account(BEN), ben.value(1)));
+    let wanted = HandleProof {
+        handle: "ben".to_owned(),
+        proof: None,
+    };
+    ann.learn_of(BEN, ben.entries.clone(), named.clone(), Some(wanted), begun)
+        .unwrap();
+    assert_eq!(
+        (ann.says(), ann.in_log().is_handle_open),
+        (LogSays::Silent, true)
+    );
+    let mut cat = Phone::new(&server, Uid(id_of([7; 16])));
+    cat.learn(&ben, named).unwrap();
+    assert_eq!(
+        (cat.says(), cat.in_log().is_handle_open),
+        (LogSays::Agrees, false)
+    );
+}
+
+#[test]
+fn silence_about_one_name_counts_after_a_day_and_three_misses() {
+    let mut server = Server::new();
+    let ben = Phone::new(&server, BEN);
+    let begun = now();
+    let good = |server: &Server| Some(server.lookup(&account(BEN), ben.value(1)));
+    let misses = |ann: &mut Phone, server: &mut Server, hours: &[u64], of: Named| {
+        for hour in hours {
+            let time = at(server, begun + hour * 3_600);
+            // The log is there for somebody else.
+            let proof = server.lookup(&account(ANN), ann.value(1));
+            ann.core.log_lookup(&account(ANN), &proof, time).unwrap();
+            ann.core.log_missed(&BEN.0, of, time).unwrap();
+        }
+        ann.says()
+    };
+    let met = |server: &mut Server| {
+        server.time = begun;
+        let mut ann = Phone::new(server, ANN);
+        ann.learn(&ben, None).unwrap();
+        ann
+    };
+    let list = Named::List;
+    // Less than a day, or too few, or all at one moment.
+    for hours in [
+        &[0, 6, 12, 23][..],
+        &[0, 30],
+        &[0, 0, 0, 24],
+        &[0, 1, 2, 25],
+    ] {
+        let mut ann = met(&mut server);
+        let says = misses(&mut ann, &mut server, hours, list);
+        assert_eq!(says, LogSays::Silent, "{hours:?}");
+    }
+    let mut ann = met(&mut server);
+    let says = misses(&mut ann, &mut server, &[0, 12, 25], list);
+    assert_eq!(says, LogSays::Differs);
+    // It is over with the next proof that holds.
+    let time = at(&mut server, begun + 26 * 3_600);
+    ann.learn_of(BEN, Vec::new(), good(&server), None, time)
+        .unwrap();
+    assert_eq!(ann.says(), LogSays::Agrees);
+    // And the day begins anew.
+    let says = misses(&mut ann, &mut server, &[27, 31, 35, 50], list);
+    assert_eq!(says, LogSays::Silent);
+    let says = misses(&mut ann, &mut server, &[52], list);
+    assert_eq!(says, LogSays::Differs);
+
+    // The same for the handle, and only where one was asked for.
+    let mut ann = met(&mut server);
+    let handle = Named::Handle;
+    let says = misses(&mut ann, &mut server, &[0, 12, 25], handle);
+    assert_eq!(says, LogSays::Silent);
+    let wanted = HandleProof {
+        handle: "ben".to_owned(),
+        proof: None,
+    };
+    ann.learn_of(BEN, Vec::new(), good(&server), Some(wanted), server.time)
+        .unwrap();
+    let says = misses(&mut ann, &mut server, &[26, 40, 51], handle);
+    assert_eq!(says, LogSays::Differs);
+    assert_eq!((LOG_MISSES, LOG_MISS_APART), (3, 3 * 3_600));
+}
+
+#[test]
+fn a_log_that_is_silent_for_everybody_is_missed_by_nobody() {
+    let server = Server::new();
+    let (mut ann, ben) = (Phone::new(&server, ANN), Phone::new(&server, BEN));
+    ann.learn(&ben, None).unwrap();
+    let begun = now();
+    // No state at all, and then one that was the last for days.
+    for (first, hours) in [(None, 0), (Some(()), 7)] {
+        if first.is_some() {
+            let proof = server.lookup(&account(ANN), ann.value(1));
+            ann.core.log_lookup(&account(ANN), &proof, begun).unwrap();
+        }
+        for times in 0..5 {
+            let time = begun + (hours + times * 24) * 3_600;
+            ann.core.log_missed(&BEN.0, Named::List, time).unwrap();
+        }
+        assert_eq!(ann.says(), LogSays::Silent);
+    }
+    // And a device without the keys of a log says nothing about it.
+    let key = Zeroizing::new([5; 32]);
+    let mut core = Core::open(ANN.0, Class::Ios, key, Vec::new(), None).unwrap();
+    core.begin(now()).unwrap();
+    let entries = ben.entries.clone();
+    let input = |proof| LearnInput {
+        account: BEN,
+        entries: entries.clone(),
+        proof,
+        handle: None,
+        now: now(),
+    };
+    let proof = server.lookup(&account(BEN), ben.value(1));
+    let refused = core.learn(input(Some(proof))).map(|_| ());
+    assert_eq!(refused, Err(Error::LogProofInvalid));
+    core.learn(input(None)).unwrap();
+    assert!(core.contact(&BEN.0, now()).log.is_none());
+}
+
+#[test]
+fn a_clock_that_was_wrong_makes_nobody_wait_for_ever() {
+    let mut server = Server::new();
+    let (mut ann, ben) = (Phone::new(&server, ANN), Phone::new(&server, BEN));
+    ann.learn(&ben, None).unwrap();
+    let begun = now();
+    // A year ahead, and then right again: the day counts from then on.
+    for (hours, says) in [
+        (365 * 24, LogSays::Silent),
+        (0, LogSays::Silent),
+        (12, LogSays::Silent),
+        (25, LogSays::Differs),
+    ] {
+        let time = at(&mut server, begun + hours * 3_600);
+        let proof = server.lookup(&account(ANN), ann.value(1));
+        ann.core.log_lookup(&account(ANN), &proof, time).unwrap();
+        ann.core.log_missed(&BEN.0, Named::List, time).unwrap();
+        assert_eq!(ann.says(), says, "{hours}");
+    }
 }
 
 #[test]
@@ -334,7 +629,7 @@ fn a_state_counts_with_the_signature_of_the_log_alone() {
 }
 
 #[test]
-fn an_old_state_is_asked_for_again_and_another_one_is_two_logs() {
+fn an_old_state_says_nothing_and_another_one_is_two_logs() {
     let mut server = Server::new();
     let (mut ann, ben) = (Phone::new(&server, ANN), Phone::new(&server, BEN));
     let before = server.lookup(&account(BEN), ben.value(1));
@@ -343,26 +638,33 @@ fn an_old_state_is_asked_for_again_and_another_one_is_two_logs() {
         .unwrap();
     let newest = ann.core.log_newest();
     // Older than what is known, and older than half a day would be.
-    assert_eq!(ann.learn(&ben, Some(before)), Err(Error::ListOlder));
+    assert!(!ann.learn(&ben, Some(before)).unwrap().is_proved);
     server.time = now() - LOG_STATE_FRESH - 60;
     let old = server.lookup(&account(BEN), ben.value(1));
-    assert_eq!(ann.learn(&ben, Some(old)), Err(Error::ListOlder));
+    assert!(!ann.learn(&ben, Some(old)).unwrap().is_proved);
     server.time = now() - LOG_STATE_FRESH + 60;
     let late = server.lookup(&account(BEN), ben.value(1));
-    ann.learn(&ben, Some(late)).unwrap();
+    assert!(ann.learn(&ben, Some(late)).unwrap().is_proved);
+    assert_eq!(ann.says(), LogSays::Agrees);
     // From before the first state the application knows, and another one in its place.
     let mut cat = Phone::new(&server, Uid(id_of([7; 16])));
     server.state = state(2, 2);
     let early = server.lookup(&account(BEN), ben.value(1));
-    assert_eq!(cat.learn(&ben, Some(early)), Err(Error::ListOlder));
+    assert!(!cat.learn(&ben, Some(early)).unwrap().is_proved);
+    assert_eq!(cat.says(), LogSays::Silent);
     server.state = state(3, 4);
     let other = server.lookup(&account(BEN), ben.value(1));
-    assert_eq!(cat.learn(&ben, Some(other)), Err(Error::LogSplit));
-    // The same epoch with another root, signed by the log itself.
+    cat.learn(&ben, Some(other)).unwrap();
+    assert_eq!(cat.says(), LogSays::Differs);
+    // The same epoch with another root, signed by the log itself. That stays, whatever comes after it.
     server.state = state(11, 99);
     let split = server.lookup(&account(BEN), ben.value(1));
-    assert_eq!(ann.learn(&ben, Some(split)), Err(Error::LogSplit));
+    ann.learn(&ben, Some(split)).unwrap();
     assert_eq!(ann.core.log_newest(), newest);
+    server.state = state(12, 12);
+    let good = server.lookup(&account(BEN), ben.value(1));
+    ann.learn(&ben, Some(good)).unwrap();
+    assert_eq!(ann.says(), LogSays::Differs);
 }
 
 #[test]
@@ -492,6 +794,13 @@ fn a_handle_may_have_been_another_persons_before() {
     let (result, _) = core.log_own(&handle("ann"), &proof, now()).unwrap();
     assert_eq!(result, OwnLog::ForeignEntry);
 }
+fn member(account: Uid, role: Role) -> RoleOf {
+    RoleOf {
+        account,
+        role,
+        since: None,
+    }
+}
 /// Ann and Ben in one chat, each with the state of their own log.
 fn chat(kind: Kind, server: &mut Server) -> (Phone, Phone) {
     let other = state(server.state.epoch, 77);
@@ -508,12 +817,6 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
     in_one_chat(kind, ann, ben)
 }
 fn in_one_chat(kind: Kind, mut ann: Phone, mut ben: Phone) -> (Phone, Phone) {
-    let (package, _, _) = ben.core.packages(1, false, now()).unwrap().remove(0);
-    let role = |account, role| RoleOf {
-        account,
-        role,
-        since: None,
-    };
     let lead = if kind == Kind::Group {
         Role::Owner
     } else {
@@ -523,12 +826,8 @@ fn in_one_chat(kind: Kind, mut ann: Phone, mut ben: Phone) -> (Phone, Phone) {
         chat: CHAT,
         kind,
         period: 1,
-        roster: vec![role(ANN, lead), role(BEN, Role::Member)],
-        packages: vec![DevicePackage {
-            account: BEN,
-            device: Uid(ben.core.name().device),
-            package: Raw(package),
-        }],
+        roster: vec![member(ANN, lead), member(BEN, Role::Member)],
+        packages: vec![ben.package()],
         previous_place: None,
         is_accepted: false,
         invites: vec![BEN],
@@ -569,7 +868,10 @@ fn in_one_chat(kind: Kind, mut ann: Phone, mut ben: Phone) -> (Phone, Phone) {
     (ann, ben)
 }
 fn seal(from: &mut Phone, place: u64) -> Raw {
-    let sealed = from.core.chat_seal(SealInput {
+    try_seal(from, place).unwrap().envelope
+}
+fn try_seal(from: &mut Phone, place: u64) -> Result<SealedText> {
+    from.core.chat_seal(SealInput {
         chat: CHAT,
         message: Uid(id_of([place as u8; 16])),
         time: now(),
@@ -577,8 +879,7 @@ fn seal(from: &mut Phone, place: u64) -> Raw {
         reply_mark: None,
         content: json!({ "t": "text", "body": "hello", "files": [] }).to_string(),
         files: Vec::new(),
-    });
-    sealed.unwrap().envelope
+    })
 }
 fn open(to: &mut Phone, place: u64, bytes: &Raw) -> Result<(Item, u64)> {
     let envelope = Envelope {
@@ -680,6 +981,197 @@ fn whoever_named_another_root_is_told_when_the_log_answers() {
     }
 }
 
+/// How a chat of these two stands for Ann.
+fn stands(ann: &Phone) -> (ChatState, Option<HeldReason>, Option<Uid>) {
+    let brief = ann.core.brief(&CHAT.0, now()).unwrap();
+    let waits = brief.waits_for.first();
+    let of = waits.and_then(|waits| waits.account);
+    (brief.state, waits.map(|waits| waits.reason), of)
+}
+
+#[test]
+fn a_chat_of_two_stops_while_the_log_names_another_list_and_goes_on_by_itself() {
+    let mut server = Server::new();
+    let (mut ann, mut ben) = chat_with(Kind::Dm, &mut server, state(11, 77));
+    let old = ben.entries.clone();
+    ben.grow();
+    server.next();
+    let newest = server.lookup(&account(BEN), ben.value(2));
+    ann.learn_of(BEN, old, Some(newest.clone()), None, now())
+        .unwrap();
+    assert_eq!(
+        stands(&ann),
+        (ChatState::Held, Some(HeldReason::LogDiffers), Some(BEN))
+    );
+    let sealed = try_seal(&mut ann, 2);
+    assert_eq!(sealed.err(), Some(Error::Held));
+    // And no way around by a chat begun anew.
+    let begun = ann.core.chat_start(StartInput {
+        chat: CHAT,
+        kind: Kind::Dm,
+        period: 2,
+        roster: [ANN, BEN].map(|who| member(who, Role::Member)).to_vec(),
+        packages: vec![ben.package()],
+        previous_place: Some(1),
+        is_accepted: true,
+        invites: vec![BEN],
+        roles_given: Vec::new(),
+        now: now(),
+    });
+    assert_eq!(begun.err(), Some(Error::Held));
+    // What Ben writes is read meanwhile.
+    let bytes = seal(&mut ben, 2);
+    let (item, _) = open(&mut ann, 2, &bytes).unwrap();
+    assert!(matches!(item, Item::Text { .. }));
+
+    ann.learn(&ben, Some(newest)).unwrap();
+    assert_eq!(stands(&ann), (ChatState::Active, None, None));
+    seal(&mut ann, 3);
+}
+
+#[test]
+fn two_signed_roots_stop_a_chat_of_two_for_good() {
+    let mut server = Server::new();
+    let (mut ann, ben) = chat_with(Kind::Dm, &mut server, state(11, 77));
+    server.state = state(10, 66);
+    let other = server.lookup(&account(BEN), ben.value(1));
+    ann.learn(&ben, Some(other)).unwrap();
+    assert_eq!(ann.says(), LogSays::Differs);
+    server.state = state(12, 12);
+    let good = server.lookup(&account(BEN), ben.value(1));
+    ann.learn(&ben, Some(good)).unwrap();
+    assert_eq!(stands(&ann).1, Some(HeldReason::LogDiffers));
+}
+
+/// Both in one answer: one for the handle and one for the list.
+#[test]
+fn two_roots_in_one_answer_are_two_logs() {
+    let mut server = Server::new();
+    let (mut ann, ben) = (Phone::new(&server, ANN), Phone::new(&server, BEN));
+    let by_handle = handle_of(&server, "ben", holds(BEN));
+    server.state = state(server.state.epoch, 66);
+    let proof = server.lookup(&account(BEN), ben.value(1));
+    ann.learn_of(BEN, ben.entries.clone(), Some(proof), by_handle, now())
+        .unwrap();
+    assert_eq!(ann.says(), LogSays::Differs);
+}
+
+#[test]
+fn a_group_goes_on_and_takes_in_no_new_device_of_whoever_differs() {
+    let mut server = Server::new();
+    let (mut ann, mut ben) = chat_with(Kind::Group, &mut server, state(11, 77));
+    let made = ben.grow();
+    let mut tablet = server.open(BEN);
+    let back = comes_back(&mut tablet, &made, &ben.entries, None).unwrap();
+    ben.takes(&back.entry);
+    tablet.list_accepted(&back.entry, now()).unwrap();
+    server.next();
+    let needed = |ann: &Phone| {
+        let status = ann.core.chat_status(&CHAT.0, None, now()).unwrap();
+        status
+            .needed
+            .map(|needed| (needed.add.len(), needed.remove.len()))
+    };
+
+    // The log names one entry more than the server shows, and the server shows the tablet.
+    let mut more = ben.value(3);
+    if let Some(LogValue::Account { number, .. }) = &mut more {
+        *number = 4;
+    }
+    let more = server.lookup(&account(BEN), more);
+    ann.learn(&ben, Some(more)).unwrap();
+    assert_eq!(ann.says(), LogSays::Differs);
+    assert_eq!(stands(&ann), (ChatState::Active, None, None));
+    assert_eq!(needed(&ann), None);
+    seal(&mut ann, 2);
+    let (package, _, _) = tablet.packages(1, false, now()).unwrap().remove(0);
+    let package = DevicePackage {
+        account: BEN,
+        device: Uid(tablet.name().device),
+        package: Raw(package),
+    };
+    let add = || ChangeInput {
+        chat: CHAT,
+        add: vec![package.clone()],
+        remove: Vec::new(),
+        roster: Vec::new(),
+        invites: Vec::new(),
+        roles_given: Vec::new(),
+        now: now(),
+    };
+    assert!(ann.core.chat_change(add()).is_err());
+
+    let whole = server.lookup(&account(BEN), ben.value(3));
+    ann.learn(&ben, Some(whole)).unwrap();
+    assert_eq!(needed(&ann), Some((1, 0)));
+    let change = ann.core.chat_change(add()).unwrap();
+    assert!(change.invitation.is_some());
+}
+
+#[test]
+fn at_the_way_back_nothing_is_signed_against_the_word_of_the_log() {
+    let mut server = Server::new();
+    let mut ben = Phone::new(&server, BEN);
+    let made = ben.grow();
+    let old = ben.entries.clone();
+    let named = server.lookup(&account(BEN), ben.value(2));
+    let mut tablet = server.open(BEN);
+    let back = comes_back(&mut tablet, &made, &old, None).unwrap();
+    ben.takes(&back.entry);
+
+    // The server shows the list and the copy of before the tablet.
+    let longer = server.lookup(&account(BEN), ben.value(3));
+    let mut another = ben.value(2);
+    if let Some(LogValue::Account { list_hash, .. }) = &mut another {
+        *list_hash = Hex([3; 48]);
+    }
+    let another = server.lookup(&account(BEN), another);
+    let stranger = Phone::new(&server, BEN);
+    let identity = server.lookup(&account(BEN), stranger.value(1));
+    let first = server.keys().first;
+    let refused = [
+        (longer, Error::ListOlder),
+        (another, Error::ListOlder),
+        (identity, Error::LogBehind),
+    ];
+    let mut core = server.open(BEN);
+    core.take_writes();
+    for (proof, error) in refused {
+        let came = comes_back(&mut core, &made, &old, Some(proof));
+        assert_eq!(came.err(), Some(error));
+        assert!(core.take_writes().is_empty(), "nothing is left of it");
+    }
+    let state_now = server.state;
+    server.state = state(first.epoch, 99);
+    let two = server.lookup(&account(BEN), ben.value(2));
+    let came = comes_back(&mut core, &made, &old, Some(two));
+    assert_eq!(came.err(), Some(Error::LogSplit));
+    server.state = state_now;
+    // With the true list it comes in, and knows the state from then on.
+    let came = comes_back(&mut core, &made, &old, Some(named));
+    assert!(came.is_ok());
+    assert_eq!(core.log_newest(), Some(server.state));
+}
+
+/// The log is silent, behind, or has no entry of an account this new: nobody waits for it at the way back.
+#[test]
+fn a_log_that_says_nothing_keeps_nobody_from_coming_back() {
+    let mut server = Server::new();
+    let mut ben = Phone::new(&server, BEN);
+    let made = ben.grow();
+    let name = account(BEN);
+    let behind = server.lookup(&name, ben.value(1));
+    let none = server.lookup(&name, None);
+    let mut unsigned = server.lookup(&name, ben.value(1));
+    unsigned.signed.signature.0[3] ^= 1;
+    server.time = now() - 2 * DAY;
+    let old = server.lookup(&name, ben.value(1));
+    for proof in [None, Some(behind), Some(none), Some(unsigned), Some(old)] {
+        let mut core = server.open(BEN);
+        comes_back(&mut core, &made, &ben.entries, proof).unwrap();
+    }
+}
+
 #[test]
 fn what_one_person_names_never_stands_against_the_word_of_the_log() {
     let mut server = Server::new();
@@ -722,6 +1214,177 @@ fn a_state_named_in_a_text_is_settled_by_the_log() {
     let mut unsigned = good;
     unsigned.state = state(8, 8);
     assert_eq!(ann.core.log_settle(&unsigned), Err(Error::LogProofInvalid));
+}
+
+/// The server shows a false identity for 22 hours, the true one for a moment, then another false one.
+#[test]
+fn false_identities_by_turns_have_one_day_together() {
+    let mut server = Server::new();
+    let ben = Phone::new(&server, BEN);
+    let mut ann = Phone::new(&server, ANN);
+    let begun = now();
+    let named = |server: &Server| Some(server.lookup(&account(BEN), ben.value(1)));
+    ann.learn(&ben, named(&server)).unwrap();
+    for day in 0..4 {
+        let other = Phone::new(&server, BEN);
+        for hours in [0, 4, 8, 12, 16, 20, 22] {
+            let time = at(&mut server, begun + day * DAY + hours * 3_600 + 60);
+            ann.learn_of(BEN, other.entries.clone(), named(&server), None, time)
+                .unwrap();
+            let is_over = day > 0;
+            let says = if is_over {
+                LogSays::Differs
+            } else {
+                LogSays::Silent
+            };
+            assert_eq!(ann.says(), says, "day {day}, hour {hours}");
+        }
+        let time = at(&mut server, begun + day * DAY + 23 * 3_600);
+        ann.learn_of(BEN, ben.entries.clone(), named(&server), None, time)
+            .unwrap();
+        assert_eq!(ann.says(), LogSays::Agrees);
+    }
+}
+
+/// Who really begins anew, several days running, has the whole day each time: the log named each of them.
+#[test]
+fn whoever_begins_anew_each_day_is_confirmed_each_day() {
+    let mut server = Server::new();
+    let ben = Phone::new(&server, BEN);
+    let mut ann = Phone::new(&server, ANN);
+    let begun = now();
+    ann.learn(&ben, Some(server.lookup(&account(BEN), ben.value(1))))
+        .unwrap();
+    let mut named = ben.value(1);
+    for day in 0..6 {
+        let new = Phone::new(&server, BEN);
+        for (seconds, says) in [(60, LogSays::Silent), (120, LogSays::Agrees)] {
+            let time = at(&mut server, begun + day * DAY + seconds);
+            let proof = Some(server.lookup(&account(BEN), named));
+            ann.learn_of(BEN, new.entries.clone(), proof, None, time)
+                .unwrap();
+            assert_eq!(ann.says(), says);
+            named = new.value(1);
+        }
+    }
+}
+
+/// A chat that the log stopped is not opened by showing yet another identity.
+#[test]
+fn another_identity_does_not_end_what_the_log_said() {
+    let mut server = Server::new();
+    let (mut ann, mut ben) = chat_with(Kind::Dm, &mut server, state(11, 77));
+    let old = ben.entries.clone();
+    ben.grow();
+    server.next();
+    let newest = |server: &Server, ben: &Phone| server.lookup(&account(BEN), ben.value(2));
+    let held = (ChatState::Held, Some(HeldReason::LogDiffers), Some(BEN));
+    ann.learn_of(BEN, old, Some(newest(&server, &ben)), None, now())
+        .unwrap();
+    assert_eq!(stands(&ann), held);
+    for other in [Phone::new(&server, BEN), Phone::new(&server, BEN)] {
+        ann.learn_of(
+            BEN,
+            other.entries.clone(),
+            Some(newest(&server, &ben)),
+            None,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(stands(&ann), held);
+    }
+    // One that the log names ends it: then it is the person who began anew.
+    let new = Phone::new(&server, BEN);
+    server.next();
+    let proof = server.lookup(&account(BEN), new.value(1));
+    ann.learn(&new, Some(proof)).unwrap();
+    assert_eq!(ann.says(), LogSays::Agrees);
+}
+
+/// The log signed a time that lies ahead: it is no word about now, neither today nor when that day comes near.
+#[test]
+fn a_state_from_far_ahead_says_nothing_about_now() {
+    let mut server = Server::new();
+    let ben = Phone::new(&server, BEN);
+    let mut ann = Phone::new(&server, ANN);
+    server.time = now() + 400 * DAY;
+    let far = server.lookup(&account(BEN), ben.value(1));
+    for days in [0, 300, 399] {
+        let time = now() + days * DAY;
+        let learned = ann
+            .learn_of(BEN, ben.entries.clone(), Some(far.clone()), None, time)
+            .unwrap();
+        assert!(!learned.is_proved, "after {days} days");
+    }
+    assert_eq!(ann.says(), LogSays::Silent);
+}
+
+/// A new period is made of those who were in the group. Who differs stays, and brings no new device.
+#[test]
+fn a_new_period_keeps_whoever_differs() {
+    let mut server = Server::new();
+    let (mut ann, mut ben) = chat_with(Kind::Group, &mut server, state(11, 77));
+    let package = ben.package();
+    ben.grow();
+    let newest = server.lookup(&account(BEN), ben.value(2));
+    ann.learn_of(BEN, Vec::new(), Some(newest), None, now())
+        .unwrap();
+    assert_eq!(ann.says(), LogSays::Differs);
+    let start = |packages: Vec<DevicePackage>| StartInput {
+        chat: CHAT,
+        kind: Kind::Group,
+        period: 2,
+        roster: vec![member(ANN, Role::Owner), member(BEN, Role::Member)],
+        packages,
+        previous_place: Some(1),
+        is_accepted: true,
+        invites: Vec::new(),
+        roles_given: Vec::new(),
+        now: now(),
+    };
+    let (made, _) = ann.core.chat_start(start(vec![package])).unwrap();
+    assert!(made.invitation.is_some());
+}
+
+/// Opens the same store with other keys of the log, as an app of another version does.
+fn opened_with(ann: &mut Phone, log: Log) {
+    let mut store = std::collections::BTreeMap::new();
+    for write in ann.core.take_writes() {
+        match write.value {
+            Some(value) => drop(store.insert(write.key, value)),
+            None => drop(store.remove(&write.key)),
+        }
+    }
+    let records = store
+        .into_iter()
+        .filter(|(key, _)| !key.starts_with("chat/"))
+        .map(|(key, value)| protected_core::core::Record { key, value });
+    let records = records.collect();
+    let key = Zeroizing::new([5; 32]);
+    ann.core = Core::open(ANN.0, Class::Ios, key, records, Some(log)).unwrap();
+    ann.core.begin(now()).unwrap();
+}
+
+/// What one log signed says nothing about another: its numbers begin again, and its roots are others.
+#[test]
+fn a_log_begun_anew_is_another_log_and_no_lie() {
+    let mut server = Server::new();
+    let (mut ann, ben) = chat_with(Kind::Dm, &mut server, state(11, 77));
+    assert_eq!(ann.says(), LogSays::Agrees);
+    server.vrf = [77; 32];
+    let keys = LogKeys {
+        first: state(1, 101),
+        ..server.keys()
+    };
+    opened_with(&mut ann, Log::with(&keys, Box::new(Reads)).unwrap());
+    assert_eq!(ann.says(), LogSays::Silent);
+    assert_eq!(ann.core.log_newest(), None);
+    for epoch in [4, 10, 12] {
+        server.state = state(epoch, 140 + epoch as u8);
+        let found = server.lookup(&account(BEN), ben.value(1));
+        assert!(ann.learn(&ben, Some(found)).unwrap().is_proved);
+        assert_eq!(ann.says(), LogSays::Agrees, "epoch {epoch}");
+    }
 }
 
 // ------------------------------------------------------------------------------ the proofs of akd

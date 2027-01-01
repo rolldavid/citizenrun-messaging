@@ -70,6 +70,18 @@ import {
   type Book,
   type Entry,
 } from './fake-lists.ts';
+import {
+  agree,
+  answerHandle,
+  isLate,
+  isNewIdentity,
+  isUnnamed,
+  missedHandle,
+  nothingInLog,
+  saysOf,
+  viewInLog,
+  type InLog,
+} from './fake-in-log.ts';
 import { fakeRecovery } from './fake-recovery.ts';
 
 export { FAKE_MARK, fakeHash, forgeFake, readFake } from './fake-lists.ts';
@@ -257,6 +269,8 @@ const markOf = ({ from, message, replyTo, replyMark, files, content, markKey }: 
     JSON.stringify([markKey, from.account, message, replyTo, replyMark, files, plain(content)]),
   );
 type Handle = { is: 'handle'; bytes: number; hash: string };
+/** What a proof says of a name. `split`: it stands on a state of which the log signed another one. */
+type Said = { is: 'nothing' } | { is: 'split' } | { is: 'value'; value: LogValue | null };
 type Proof = {
   is: 'proof';
   name: LogName;
@@ -333,6 +347,7 @@ type StoredContact = Book & {
   firstSeen: number;
   /** `isOver`: this person had another identity since. `turns`: how many the own account had by then. */
   compared: Compared | null;
+  log?: InLog;
 };
 /** Former identities whose list is held against whatever comes, and how many are remembered at all. */
 const [WHOLE_LISTS, IDENTITIES] = [5, 1_005];
@@ -362,6 +377,10 @@ type StoredDevice = {
   /** Those that have brought this device in once. Their keys are gone; the last one's stay. */
   usedPackages: number[];
   log: LogState[];
+  /** The log those are of, by its own key. What one log signed says nothing about another. */
+  logOf?: string;
+  /** When the log last gave this device something that holds. */
+  logHeardAt?: number;
   unsettled: NamedLogState[];
   /** How many entries of a name were checked: of the account, and of one handle. */
   checked: { account: number | null; handle: { handle: string; count: number } | null };
@@ -522,6 +541,9 @@ function fakeCore(
     sign: (...of) => sign(...of),
     pendingOn: (entries) => pendingOn(entries),
     signed: (entry) => signed(entry),
+    mustBeAsLogged: (...of) => {
+      mustBeAsLogged(...of);
+    },
     waitsOn: (entries) => {
       Object.assign(own, { entries, state: 'waiting', identity: entries[0]?.identity ?? null });
     },
@@ -551,6 +573,14 @@ function fakeCore(
     }
   }
   own.lost.push(...lost.map((key) => key.slice(8)));
+  const logNow = input.log?.vrf.join();
+  const isNewLog = logNow !== undefined && own.logOf !== logNow;
+  if (isNewLog) {
+    const nothing = { log: [], unsettled: [], checked: { account: null, handle: null } };
+    Object.assign(own, { ...nothing, logOf: logNow });
+    delete own.logHeardAt;
+    for (const contact of contacts.values()) delete contact.log;
+  }
 
   const ownRecord = (): StateWrite => keep('device', own);
   const chatRecord = (chat: Uuid): StateWrite => keep(`chat/${chat}/group`, chats.get(chat));
@@ -643,6 +673,7 @@ function fakeCore(
         firstSeen: null,
         compared: null,
         isOwnSecond: of === account && own.isOwnSecond,
+        log: null,
       };
     }
     const list = listOf(contact.entries, now);
@@ -670,6 +701,10 @@ function fakeCore(
                 contact.compared.own === own.entries.at(-1)?.identity,
             },
       isOwnSecond: false,
+      log:
+        input.log === null || list === null
+          ? null
+          : viewInLog(contact.log ?? nothingInLog(), list.number),
     };
   };
 
@@ -708,6 +743,16 @@ function fakeCore(
       )
       .map((person) => person.account);
   const isFraud = (of: Uuid): boolean => contacts.get(of)?.fraud === true;
+  /** The log names other devices of this person than the server. */
+  const isOtherInLog = (of: Uuid): boolean => {
+    const contact = contacts.get(of);
+    const last = contact?.entries.at(-1);
+    return (
+      input.log !== null &&
+      last !== undefined &&
+      saysOf(contact?.log ?? nothingInLog(), last.number) === 'differs'
+    );
+  };
 
   const waits = (chat: StoredChat, now: number): ChatStatus['waitsFor'] => {
     const reasons: { reason: HeldReason; account: Uuid | null }[] = [];
@@ -733,9 +778,11 @@ function fakeCore(
           ? 'lists_missing'
           : contact.state === 'fraud'
             ? 'fraud'
-            : contact.list?.devices.length === 0 || !isReachable(chat, person.account, now)
-              ? 'no_protected_device'
-              : null;
+            : isOtherInLog(person.account)
+              ? 'log_differs'
+              : contact.list?.devices.length === 0 || !isReachable(chat, person.account, now)
+                ? 'no_protected_device'
+                : null;
       if (reason !== null) {
         reasons.push({ reason, account: person.account });
       }
@@ -811,7 +858,8 @@ function fakeCore(
         const ref = { account: person.account, device };
         wanted.add(keyOf(ref));
         const isIn = chat.members.some((member) => keyOf(member) === keyOf(ref));
-        if (!isIn && !chat.absent.includes(keyOf(ref))) {
+        // While the log names others, none of theirs comes in that is not there.
+        if (!isIn && !isOtherInLog(ref.account) && !chat.absent.includes(keyOf(ref))) {
           missing.push(ref);
         }
       }
@@ -933,7 +981,10 @@ function fakeCore(
 
   /** With which package a device is brought in. */
   const packageOf = new WeakMap<Member, number>();
-  const readPackage = (one: DevicePackage, now: number): Member => {
+  /** Who was in the chat before, by `inside`, stays in it also in a new period. */
+  const readPackage = (one: DevicePackage, inside: readonly DeviceRef[], now: number): Member => {
+    const isIn = inside.some((member) => keyOf(member) === keyOf(one));
+    if (isOtherInLog(one.account) && !isIn) return refuse('held');
     const found = fromBytes<Package>(one.package, 'package');
     const list = listFor(found.account, now);
     // Under the name they were asked for.
@@ -949,12 +1000,16 @@ function fakeCore(
     return member;
   };
   /** Those that bring their device in, and the others with the reason. */
-  const readPackages = (packages: readonly DevicePackage[], now: number) => {
+  const readPackages = (
+    packages: readonly DevicePackage[],
+    inside: readonly DeviceRef[],
+    now: number,
+  ) => {
     const good: Member[] = [];
     const unusable: UnusableDevice[] = [];
     for (const one of packages) {
       try {
-        good.push(readPackage(one, now));
+        good.push(readPackage(one, inside, now));
       } catch (error) {
         if (!(error instanceof ProtectedError)) throw error;
         unusable.push({ account: one.account, device: one.device, error: error.code });
@@ -1241,7 +1296,10 @@ function fakeCore(
     const { first } = checkSigned(proof);
     notSplit(proof.state);
     const newest = Math.max(first.epoch, own.log.at(-1)?.epoch ?? 0);
-    if (proof.state.epoch < newest || now - proof.time > PROTECTED_LIMITS.logStateFreshSeconds) {
+    if (
+      proof.state.epoch < newest ||
+      Math.abs(now - proof.time) > PROTECTED_LIMITS.logStateFreshSeconds
+    ) {
       return refuse('list_older');
     }
     const found = fromBytes<Proof>(proof.bytes, 'proof');
@@ -1252,6 +1310,55 @@ function fakeCore(
       return refuse('log_proof_invalid');
     }
     return found;
+  };
+  /** What a proof says, if anything: what the log did not sign, or signed long ago, is nothing. */
+  const provenOf = (name: LogName, proof: LogProof | null, now: number): Said => {
+    if (proof === null) return { is: 'nothing' };
+    if (input.log === null) return refuse('log_proof_invalid');
+    try {
+      return { is: 'value', value: checkProof(name, proof, now).values.at(-1)?.value ?? null };
+    } catch (error) {
+      if (!(error instanceof ProtectedError)) throw error;
+      if (error.code === 'log_split') return { is: 'split' };
+      if (['log_proof_invalid', 'list_older'].includes(error.code)) return { is: 'nothing' };
+      throw error;
+    }
+  };
+  const listSaid = (log: InLog, said: Said, entries: readonly Entry[], now: number): void => {
+    if (said.is === 'nothing') return;
+    if (said.is === 'split') {
+      log.isSplit = true;
+      return;
+    }
+    const { value } = said;
+    const last = entries.at(-1);
+    if (last === undefined) return;
+    if (value?.type !== 'account' || value.identity !== last.identity) {
+      isUnnamed(log, last.identity, now);
+      return;
+    }
+    const entry = entries.find((one) => one.number === value.number);
+    if (entry === undefined || entryHash(entry) !== value.listHash) log.isOther = true;
+    else if (entry === last) agree(log, last.identity, value.number, now);
+    else isLate(log, last.identity, now);
+  };
+  const handleSaid = (log: InLog, said: Said, of: Uuid, now: number): void => {
+    if (said.is === 'nothing') log.handle ??= { isAgreed: false, doubt: null };
+    else if (said.is === 'split') log.isSplit = true;
+    else answerHandle(log, said.value?.type === 'handle' && said.value.account === of, now);
+  };
+  /** A list older than what the log names, or another one, is not signed for at the way back. */
+  const mustBeAsLogged = (entries: readonly Entry[], proof: LogProof | null, now: number): void => {
+    const said = provenOf({ type: 'account', account }, proof, now);
+    if (said.is === 'split') return refuse('log_split');
+    if (said.is === 'nothing' || proof === null) return;
+    const last = entries.at(-1);
+    const isOfIt = said.value?.type === 'account' && said.value.identity === last?.identity;
+    const log = nothingInLog();
+    listSaid(log, said, entries, now);
+    if (said.value !== null && !isOfIt) return refuse('log_behind');
+    if (log.isOther) return refuse('list_older');
+    learnState(proof.state);
   };
   const checkedOf = (name: LogName): number | null => {
     if (name.type === 'account') {
@@ -1307,6 +1414,7 @@ function fakeCore(
           (value?.type === 'account' && value.listHash === entryHash(last)) ||
           proof.time - last.time < PROTECTED_LIMITS.ownEntryInLogSeconds;
     learnState(proof.state);
+    own.logHeardAt = now;
     if (checked !== null || from >= 0) {
       if (name.type === 'account') {
         own.checked.account = values.length;
@@ -1530,50 +1638,39 @@ function fakeCore(
       if (entries.some((entry) => entry.account !== learnt.account)) {
         return refuse('list_invalid');
       }
-      const newestOf = (name: LogName, proof: LogProof) =>
-        checkProof(name, proof, learnt.now).values.at(-1)?.value;
-      if (learnt.handle !== null) {
-        const name: LogName = { type: 'handle', handle: learnt.handle.handle };
-        const value = newestOf(name, learnt.handle.proof);
-        if (value?.type !== 'handle' || value.account !== learnt.account) {
-          return refuse('log_proof_invalid');
-        }
-      }
-      let named: Extract<LogValue, { type: 'account' }> | null = null;
-      if (learnt.proof !== null) {
-        const value = newestOf({ type: 'account', account: learnt.account }, learnt.proof);
-        named = value?.type === 'account' ? value : refuse('log_proof_invalid');
-      }
-      // Before there is a log, the word of the server has to do.
-      const isNamed = (identity: string): boolean =>
-        named === null ? input.log === null : named.identity === identity;
+      const { handle } = learnt;
+      const byHandle =
+        handle === null
+          ? null
+          : provenOf({ type: 'handle', handle: handle.handle }, handle.proof, learnt.now);
+      // The two proofs of one answer can be of two logs as well.
+      const [one, two] = [handle?.proof?.state, learnt.proof?.state];
+      const isSplit =
+        byHandle?.is === 'value' && one?.epoch === two?.epoch && one?.root !== two?.root;
+      const proven = provenOf(
+        { type: 'account', account: learnt.account },
+        learnt.proof,
+        learnt.now,
+      );
+      const said: Said = isSplit && proven.is === 'value' ? { is: 'split' } : proven;
       const isOwn = learnt.account === account;
       if (isOwn && own.entries.length === 0) return refuse('device_not_active');
       const before = isOwn ? own : contacts.get(learnt.account);
       const { book, former, news, isChanged } = told(
         before,
         entries,
-        isNamed,
         learnt.now,
         isOwn ? 0 : WHOLE_LISTS,
       );
       const newest = book.entries.at(-1);
-      if (named !== null && newest !== undefined && !book.fraud) {
-        const { identity, number, listHash } = named;
-        if (identity !== newest.identity) {
-          return refuse('list_invalid');
-        }
-        if (number > newest.number) {
-          return refuse('list_older');
-        }
-        const entry = book.entries.find((one) => one.number === number);
-        if (entry === undefined || entryHash(entry) !== listHash) {
-          return refuse('list_fraud');
-        }
-      }
-      for (const proof of [learnt.handle?.proof, learnt.proof]) {
-        if (proof) {
+      const proofs = [
+        { proof: handle?.proof, of: byHandle },
+        { proof: learnt.proof, of: said },
+      ];
+      for (const { proof, of } of proofs) {
+        if (proof && of?.is === 'value') {
           learnState(proof.state);
+          own.logHeardAt = learnt.now;
         }
       }
       if (isOwn) {
@@ -1594,7 +1691,7 @@ function fakeCore(
         }
         const writes = setOwn({ ...book, former });
         writes.push(ownRecord());
-        return { writes, contact: viewContact(account, learnt.now), news };
+        return { writes, contact: viewContact(account, learnt.now), news, isProved: false };
       }
       const known = contacts.get(learnt.account);
       const word = known === undefined ? recalled.get(learnt.account) : undefined;
@@ -1609,12 +1706,17 @@ function fakeCore(
       const isNew = isChanged || isOther || own.lost.includes(learnt.account);
       own.lost = own.lost.filter((one) => one !== learnt.account);
       const compared = known?.compared ?? word?.compared ?? null;
+      const log = plain(known?.log ?? nothingInLog());
+      if (isChanged) isNewIdentity(log);
+      listSaid(log, said, book.entries, learnt.now);
+      if (byHandle !== null) handleSaid(log, byHandle, learnt.account, learnt.now);
       contacts.set(learnt.account, {
         ...book,
         former,
         changedAt: isNew ? learnt.now : (known?.changedAt ?? null),
         firstSeen: isNew ? learnt.now : (known?.firstSeen ?? word?.firstSeen ?? learnt.now),
         compared: compared && { ...compared, isOver: compared.isOver || isNew },
+        log,
       });
       return {
         writes: [
@@ -1624,6 +1726,7 @@ function fakeCore(
         ],
         contact: viewContact(learnt.account, learnt.now),
         news,
+        isProved: said.is === 'value',
       };
     });
 
@@ -1635,7 +1738,6 @@ function fakeCore(
   const told = (
     known: (Book & { former: Former[] }) | undefined,
     entries: readonly Entry[],
-    isNamed: (identity: string) => boolean,
     now: number,
     /** Of the former ones before these the end alone counts, so an answer has to bring all of it. */
     wholeLists: number,
@@ -1697,7 +1799,6 @@ function fakeCore(
     const isWhole = back !== undefined && at >= former.length - wholeLists;
     const first = entries.find(({ identity }) => identity === newest);
     if (!isWhole && first?.action !== 'first') return refuse('list_invalid');
-    if (!isNamed(newest)) return refuse('log_proof_invalid');
     const book: Book = { entries: isWhole ? back.entries : [], fraud: false };
     if (add(book, back?.entries.length ?? 0) && back !== undefined) return refuse('list_fraud');
     const end = back?.entries.at(-1);
@@ -1767,7 +1868,8 @@ function fakeCore(
         const isLinkOver = own.link !== null && isOver(own.link.offer, now);
         if (isLinkOver) own.link = null;
         const writes: StateWrite[] = lost.splice(0).map((key) => ({ key, value: null }));
-        if (!isKnown || isLinkOver || writes.length > 0) writes.push(ownRecord());
+        if (!isKnown || isLinkOver || isNewLog || writes.length > 0) writes.push(ownRecord());
+        if (isNewLog) writes.push(...[...contacts.keys()].map(contactRecord));
         isKnown = true;
         return { writes, state: own.state, list: listOf(own.entries, now) };
       }),
@@ -2142,7 +2244,13 @@ function fakeCore(
             mustBeGiven(start.chat, others, [], start);
           }
           checkNumbers(begun.binding, place);
-          const { good, unusable } = readPackages(start.packages, start.now);
+          const isOther = start.roster.some((person) => isOtherInLog(person.account));
+          if (start.kind === 'dm' && isOther) return refuse('held');
+          const { good, unusable } = readPackages(
+            start.packages,
+            start.kind === 'group' ? (old?.members ?? []) : [],
+            start.now,
+          );
           const fitting =
             start.kind === 'group' ? fittingDevices(good, [me()], ...GROUP_ROOM) : good;
           const fit = new Set(fitting.map(keyOf));
@@ -2247,7 +2355,7 @@ function fakeCore(
             const before = chat.binding.roster;
             roster = role === null ? others : [...others, withList(of, role, change.now, before)];
           }
-          const { good: added, unusable } = readPackages(packages, change.now);
+          const { good: added, unusable } = readPackages(packages, [], change.now);
           // Nobody is taken out who is not in it, or who has a place there: in a chat of two only whom the
           // lists take out, or who comes back by the same change.
           const due = new Set(
@@ -2523,7 +2631,24 @@ function fakeCore(
         call(() => {
           const value = checkProof(name, proof, now).values.at(-1)?.value;
           learnState(proof.state);
+          own.logHeardAt = now;
           return { writes: [ownRecord()], value: value ?? null };
+        }),
+      missed: (of, what, now) =>
+        call(() => {
+          const { logHeardAt: heard } = own;
+          const isThere =
+            input.log !== null &&
+            heard !== undefined &&
+            Math.abs(now - heard) <= PROTECTED_LIMITS.logStateFreshSeconds;
+          const contact = contacts.get(of);
+          if (!isThere || contact === undefined) {
+            return { writes: [], contact: viewContact(of, now) };
+          }
+          contact.log ??= nothingInLog();
+          if (what === 'list') isUnnamed(contact.log, contact.entries.at(-1)?.identity ?? '', now);
+          else missedHandle(contact.log, now);
+          return { writes: [contactRecord(of)], contact: viewContact(of, now) };
         }),
       own: (name, proof, now) => call(() => checkOwn(name, proof, now)),
       checked: (name) => call(() => checkedOf(name)),
@@ -2746,7 +2871,7 @@ function fakeCore(
     }
     if (used !== undefined) own.usedPackages.push(used);
     const isByOthers = binding.kind !== 'own' && tree.by.account !== account;
-    const isAnew = old !== undefined && wasOut(old, binding, tree.epoch);
+    const isAnew = old !== undefined && wasOut(old, binding, tree.epoch, join.place);
     const isPutIn = isByOthers && !hasSaidSo && isAnew;
     const waitsForYes = old === undefined ? isByOthers : old.waitsForYes || isPutIn;
     const at = tree.members.findIndex(isMine);
@@ -2794,7 +2919,7 @@ function fakeCore(
     forgetShown(binding.chat);
   }
   /** Whether the person was out of a group since, or may have been: a number can come again. */
-  function wasOut(old: StoredChat, next: ChatBinding, epoch: number): boolean {
+  function wasOut(old: StoredChat, next: ChatBinding, epoch: number, place: number): boolean {
     const { kind, roster } = next;
     const own = (people: People) => people.find((person) => person.account === account);
     const [before, now] = [own(old.binding.roster), own(roster)];
@@ -2803,11 +2928,14 @@ function fakeCore(
     const isSame = before.role === now.role || old.leaving.includes(account);
     if (before.since !== now.since && isSame) return true;
     // The first number is given once. Any other can be a new one, unless every change up to here was read. Within
-    // a period the epoch says so, for a place is the server's word.
+    // a period the epoch says so, for a place is the server's word. Places far above, or below, tell of a server that
+    // was set back: a change can be lost whose epoch comes again.
     const known = old.outAt ?? old.epoch;
     const isNext =
       next.period === old.binding.period
-        ? epoch === known || epoch === known + 1
+        ? (epoch === known || epoch === known + 1) &&
+          place >= old.place &&
+          place - old.place <= 4_294_967_295
         : next.previousPlace === old.place;
     return now.since > 1 && !(isNext && old.state !== 'broken' && !old.isBehind);
   }

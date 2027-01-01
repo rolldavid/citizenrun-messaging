@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::copy::Seed;
 use crate::crypto::{Crypto, Key};
 use crate::error::{Error, Result};
+use crate::in_log::InLog;
 use crate::json::{Hex, Raw, Uid};
 use crate::pack::{pack, unpack};
 use crate::text::{LogState, RootStart};
@@ -101,6 +102,9 @@ pub struct DeviceRecord {
     pub expects: Option<Hex<48>>,
     pub entries: Vec<Raw>,
     pub states: Vec<LogState>,
+    /// The log those are of. What one log signed says nothing about another.
+    #[serde(default)]
+    pub states_of: Option<Hex<32>>,
     /// What others named and this device never saw: one word for each person in each chat.
     pub unsettled: Vec<NamedState>,
     /// The number of the newest entry in the log that was checked, of the account and of one handle.
@@ -172,6 +176,9 @@ pub struct ContactRecord {
     /// Identities before those: the end of each list alone.
     #[serde(default)]
     pub past: Vec<Past>,
+    /// What the log of keys said of this person.
+    #[serde(default)]
+    pub log: InLog,
 }
 /// What another own device, or the copy, says of a person this device never met. The first list that comes is
 /// held against it.

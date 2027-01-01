@@ -67,6 +67,9 @@ export const PROTECTED_LIMITS = {
   ownEntryInLogSeconds: 2 * DAY,
   /** An older log state says nothing about now: the server is asked again. An honest log signs each hour. */
   logStateFreshSeconds: 6 * HOUR,
+  /** So often the log has to be silent about one name, so far apart and for a day, before it counts. */
+  logMisses: 3,
+  logMissApartSeconds: 3 * HOUR,
   /** So long the server may take to settle a state that somebody named. Then it counts as another log. */
   namedStateSeconds: 1 * DAY,
   deviceProofSeconds: 600,
@@ -245,7 +248,12 @@ export type ChatState =
   | 'out';
 
 export type HeldReason =
-  'lists_missing' | 'fraud' | 'log_old' | 'no_protected_device' | 'device_waiting';
+  | 'lists_missing'
+  | 'fraud'
+  /** The log of keys names other devices of this person than the server. It ends by itself once both agree. */
+  | 'log_differs'
+  | 'no_protected_device'
+  | 'device_waiting';
 
 /** What the sender sees of a text. `sent` means that it reached the server and no more. */
 export type OutgoingState =
@@ -351,6 +359,8 @@ export const PROTECTED_ERRORS = [
   'link_mismatch',
   'log_proof_invalid',
   'log_split',
+  /** The log does not name the identity of the own list yet. In some minutes it can. */
+  'log_behind',
   'file_damaged',
   /** The file to read is not there, or it changed while it was read. */
   'file_missing',
@@ -496,6 +506,24 @@ export type ContactView = {
    * gave up with `lists.release`. It can explain them and excludes nothing.
    */
   isOwnSecond: boolean;
+  /** Null for the own account, for somebody without a list, and when `OpenInput.log` is null: then nothing is checked. */
+  log: ListInLog | null;
+};
+
+/**
+ * `silent`: the log did not confirm this list, or not yet, and stops nobody. `differs`: it names another list, or has
+ * nothing that holds under this one name for a day while it answers for others.
+ */
+export type LogSays = 'agrees' | 'silent' | 'differs';
+/** What the log of keys says of a person's list and handle. */
+export type ListInLog = {
+  says: LogSays;
+  /** When it last named the list, whether or not an entry came since. */
+  agreedAt: UnixSeconds | null;
+  /** When it last said something else or nothing, although it was there. Null: nothing is open. */
+  missedAt: UnixSeconds | null;
+  /** The handle was asked for and is not confirmed yet. */
+  isHandleOpen: boolean;
 };
 
 export type LearnInput = {
@@ -503,17 +531,22 @@ export type LearnInput = {
   /** Every entry this device does not have yet, in order. Of a new identity, all. */
   entries: readonly Uint8Array[];
   /**
-   * The account's newest list in the log. Null is allowed for more devices of a known identity, and for
-   * everything while there is no log (`OpenInput.log` is null); a proof is refused then.
+   * The account's newest list in the log, or null when there is none. Nothing is refused for what it says or for a
+   * proof that does not hold: `contact.log` of the answer tells. Without `OpenInput.log` a proof is refused.
    */
   proof: LogProof | null;
-  /** With the first keys of a person: the handle on the screen and its entry. */
-  handle: { handle: string; proof: LogProof } | null;
+  /** With the first keys of a person: the handle on the screen and its entry, null when the server gave none. */
+  handle: { handle: string; proof: LogProof | null } | null;
   now: UnixSeconds;
 };
 
 /** What changed. Nobody is told of the devices of a contact; the own ones get a notice. */
-export type LearnedList = Moved & { contact: ContactView; news: readonly ListEntryView[] };
+export type LearnedList = Moved & {
+  contact: ContactView;
+  news: readonly ListEntryView[];
+  /** There was a proof of the list that holds now, whatever it says. False for the own account. */
+  isProved: boolean;
+};
 
 export type SignedEntry = Moved & { entry: Uint8Array; view: ListEntryView };
 
@@ -1349,6 +1382,12 @@ export type GivenBack = {
   copies: readonly { version: number; sealed: Uint8Array }[];
   /** The one that counts first, then the ones before. Empty when there is none. */
   fronts: readonly Uint8Array[];
+  /**
+   * For `restore`: what the log has under the own account. Does it name a longer list than `entries` or another one,
+   * nothing is signed (`list_older`), and neither when it names another identity (`log_behind`): try again in some
+   * minutes. Left out or null: the log was not there, and nobody waits.
+   */
+  proof?: LogProof | null;
 };
 
 export type RecoveredDevice = Moved & {
@@ -1816,6 +1855,16 @@ export interface ProtectedCore {
       proof: LogProof,
       now: UnixSeconds,
     ): Promise<Moved & { value: LogValue | null }>;
+    /**
+     * The server had nothing that holds under this name, and after that a proof for another one that does. A day
+     * and `logMisses` of them, `logMissApartSeconds` apart, count as `differs`. Without anything from the log in the
+     * last hours it changes nothing. Never for "too many requests", which the server says without a name.
+     */
+    missed(
+      account: Uuid,
+      of: 'list' | 'handle',
+      now: UnixSeconds,
+    ): Promise<Moved & { contact: ContactView }>;
     /**
      * The daily look at the own account and handle, with a proof of type `history`. `list_older`: the
      * log has an entry of the own list that this device has not learned. It learns the own list and asks

@@ -7,6 +7,7 @@ import type {
   DevicePackage,
   Envelope,
   Invitation,
+  LogKeys,
   LogName,
   LogProof,
   LogState,
@@ -31,7 +32,7 @@ import {
   nextSince,
   readFake,
 } from './fake-core.ts';
-import { addPasskey, touch } from './passkeys.ts';
+import { addPasskey, hold, keyFor, touch } from './passkeys.ts';
 
 const ANN = '00000000-0000-4000-8000-00000000000a';
 const BEN = '00000000-0000-4000-8000-00000000000b';
@@ -1372,6 +1373,13 @@ describe('the core of tests', () => {
     await expect(
       cat.core.chats.acceptRequest(group, status.said ?? null, NOW),
     ).rejects.toMatchObject({ code: 'request_changed' });
+    // Places that go on far above tell of a server that was set back: a change may be lost.
+    cat.keep((await saysYes(cat.core, group)).writes);
+    const after = await putIn(null);
+    await cat.read(group);
+    place += 18_000_000_000;
+    cat.keep((await after()).writes);
+    await isAsked();
     expect((await ben.core.chats.status(group, NOW)).state).not.toBe('request');
   });
 
@@ -1790,21 +1798,12 @@ describe('the core of tests', () => {
     ]);
   });
 
-  it('a new identity counts once the log names it, and holds nothing back', async () => {
+  it('a new identity that the log names holds nothing back', async () => {
     const { ann, server } = await pair();
     const { code } = await ann.core.numbers.make(BEN, NOW);
     await ann.core.numbers.confirm(BEN, code, NOW);
     const other = await device(server, BEN);
     const reset = await other.core.lists.reset(NOW + 5);
-    const given = {
-      account: BEN,
-      entries: [reset.entry],
-      handle: null,
-      now: NOW + 7,
-    };
-    await expect(ann.core.lists.learn({ ...given, proof: null })).rejects.toMatchObject({
-      code: 'log_proof_invalid',
-    });
     server.entries.set(BEN, []);
     await other.publish(reset.entry);
     const { contact } = await ann.learn(BEN);
@@ -1826,6 +1825,244 @@ describe('the core of tests', () => {
       needed: {
         add: [other.core.device].map(({ account, device: id }) => ({ account, device: id })),
       },
+    });
+  });
+
+  describe('the log of keys', () => {
+    const DAY = 86_400;
+    /** Ben's list as the server of this test shows it, and a proof of what the log names. */
+    const told = async () => {
+      const { ann, ben, server } = await pair();
+      const shown = server.entries.get(BEN) ?? [];
+      const learn = async (now: number, proof: LogProof | null, entries = shown) => {
+        const learned = await ann.core.lists.learn({
+          account: BEN,
+          entries,
+          proof,
+          handle: null,
+          now,
+        });
+        ann.keep(learned.writes);
+        return learned;
+      };
+      /** At any time, with a state of its own. */
+      const at = (now: number): LogProof => {
+        server.epoch += 1;
+        const { type, bytes } = ann.proof(BEN);
+        return { ...fakeLogState(server.state, now), type, bytes };
+      };
+      const says = async () => (await ann.core.lists.contact(BEN, NOW)).log?.says;
+      return { ann, ben, server, shown, learn, at, says };
+    };
+
+    it('stops nobody for what it did not sign, or not yet', async () => {
+      const { ann, server, learn, at, says } = await told();
+      const good = at(NOW);
+      for (const proof of [
+        null,
+        { ...good, time: NOW + 1 },
+        { ...good, signer: fakeHash('another') },
+        ann.proof(ANN),
+      ]) {
+        const fresh = await device(server, BEN);
+        const reset = await fresh.core.lists.reset(NOW + 5);
+        const learned = await learn(NOW, proof, [reset.entry]);
+        expect(learned).toMatchObject({ isProved: false, contact: { log: { says: 'silent' } } });
+        expect((await ann.core.chats.status(CHAT, NOW)).waitsFor).toEqual([]);
+      }
+      expect(await says()).toBe('silent');
+    });
+
+    it('stops a chat of two while it names another list, until both agree', async () => {
+      const { ann, ben, shown, learn, at, says } = await told();
+      await learn(NOW, at(NOW));
+      expect(await says()).toBe('agrees');
+      const old = [...shown];
+      await ben.publish((await addPasskey(ben.core, 1, NOW)).entry);
+      await learn(NOW, at(NOW), old);
+      expect(await says()).toBe('differs');
+      const held = { state: 'held', waitsFor: [{ reason: 'log_differs', account: BEN }] };
+      expect(await ann.core.chats.status(CHAT, NOW)).toMatchObject(held);
+      await expect(ann.send(CHAT, say('no'))).rejects.toMatchObject({ code: 'held' });
+      // A server that falls silent now has not taken it back.
+      await learn(NOW, null, []);
+      expect(await says()).toBe('differs');
+      ben.keep((await saysYes(ben.core, CHAT)).writes);
+      await ben.send(CHAT, say('still read'));
+      expect(bodies(await ann.read(CHAT))).toEqual(['still read']);
+      await learn(NOW, at(NOW), ben.server.entries.get(BEN));
+      expect(await says()).toBe('agrees');
+      await ann.send(CHAT, say('on'));
+    });
+
+    it('may lack an entry or be silent about one name for a day', async () => {
+      const { ann, learn, at, says } = await told();
+      const missed = async (now: number) => {
+        await ann.core.log.lookup({ type: 'account', account: ANN }, ofAnn(now), now);
+        ann.keep((await ann.core.log.missed(BEN, 'list', now)).writes);
+      };
+      const ofAnn = (now: number): LogProof => {
+        at(now);
+        return { ...ann.proof(ANN), ...fakeLogState(ann.server.state, now) };
+      };
+      await learn(NOW, at(NOW));
+      for (const hours of [0, 1, 2, 23]) await missed(NOW + hours * 3_600);
+      expect(await says()).toBe('silent');
+      await missed(NOW + DAY + 1);
+      expect(await says()).toBe('silent');
+      await missed(NOW + DAY + 4 * 3_600);
+      expect(await says()).toBe('differs');
+      await learn(NOW + DAY + 4 * 3_600, at(NOW + DAY + 4 * 3_600));
+      expect(await says()).toBe('agrees');
+    });
+
+    it('keeps a device from signing for an older list at the way back, and is not waited for', async () => {
+      const { ben, server, shown } = await told();
+      const { copy, entry, passkey: made } = await addPasskey(ben.core, 1, NOW);
+      await ben.publish(entry);
+      const old = [...(server.entries.get(BEN) ?? [])];
+      const given = {
+        entries: old,
+        passkey: made.sealed,
+        copies: [{ version: copy?.version ?? 0, sealed: keyFor(copy, made.device) }],
+        fronts: [],
+      };
+      const agreed = ben.proof(BEN);
+      const comes = async (proof: LogProof | null, entries = old) => {
+        const { core } = await device(server, BEN);
+        return core.recovery.restore(await hold(core, 1, NOW), { ...given, entries, proof }, NOW);
+      };
+      for (const proof of [null, agreed, { ...agreed, signer: fakeHash('another') }]) {
+        expect((await comes(proof)).entry.length).toBeGreaterThan(0);
+      }
+      await ben.publish((await addPasskey(ben.core, 2, NOW)).entry);
+      await expect(comes(ben.proof(BEN))).rejects.toMatchObject({ code: 'list_older' });
+      const anew = (await (await device(server, BEN)).core.lists.reset(NOW + 5)).entry;
+      server.entries.set(BEN, [anew]);
+      await expect(comes(ben.proof(BEN))).rejects.toMatchObject({ code: 'log_behind' });
+      expect(shown.length).toBeLessThan(old.length);
+      const other = { ...agreed, ...fakeLogState({ epoch: 0, root: fakeHash('two') }, NOW) };
+      await expect(comes(other)).rejects.toMatchObject({ code: 'log_split' });
+    });
+
+    it('gives false identities by turns one day together', async () => {
+      const { server, shown, learn, at, says } = await told();
+      for (const day of [0, 1, 2]) {
+        const other = await (await device(server, BEN)).core.lists.reset(NOW + day);
+        for (const hours of [0, 4, 8, 12, 16, 20]) {
+          const now = NOW + day * DAY + hours * 3_600 + 60;
+          await learn(now, at(now), [other.entry]);
+          expect(await says(), `day ${String(day)}, hour ${String(hours)}`).toBe(
+            day === 0 ? 'silent' : 'differs',
+          );
+        }
+        const now = NOW + day * DAY + 23 * 3_600;
+        await learn(now, at(now), shown);
+        expect(await says()).toBe('agrees');
+      }
+    });
+
+    it('is not taken back by showing yet another identity', async () => {
+      const { ben, server, shown, learn, at, says } = await told();
+      await learn(NOW, at(NOW));
+      const old = [...shown];
+      await ben.publish((await addPasskey(ben.core, 1, NOW)).entry);
+      await learn(NOW, at(NOW), old);
+      const other = await (await device(server, BEN)).core.lists.reset(NOW + 5);
+      await learn(NOW, at(NOW), [other.entry]);
+      expect(await says()).toBe('differs');
+    });
+
+    it('confirms whoever begins anew each day', async () => {
+      const { server, learn, at, says } = await told();
+      for (const day of [0, 1, 2, 3]) {
+        const now = NOW + day * DAY;
+        const made = await (await device(server, BEN)).core.lists.reset(now);
+        await learn(now, at(now), [made.entry]);
+        expect(await says()).toBe('silent');
+        server.entries.set(BEN, [made.entry]);
+        await learn(now + 60, at(now + 60), [made.entry]);
+        expect(await says()).toBe('agrees');
+      }
+    });
+
+    it('says nothing about now with a state from far ahead', async () => {
+      const { learn, at } = await told();
+      const far = at(NOW + 400 * DAY);
+      for (const days of [0, 300, 399]) {
+        const learned = await learn(NOW + days * DAY, far);
+        expect(learned).toMatchObject({ isProved: false, contact: { log: { agreedAt: NOW } } });
+      }
+    });
+
+    it('is forgotten with the keys of another log', async () => {
+      const { ann, learn, at } = await told();
+      const { writes } = await ann.core.log.lookup({ type: 'account', account: BEN }, at(NOW), NOW);
+      ann.keep(writes);
+      await learn(NOW, at(NOW));
+      const reopen = (log: LogKeys) =>
+        fakeCores()({
+          account: ANN,
+          deviceClass: 'ios',
+          keep: 'trusted',
+          records: [...ann.store].map(([key, value]) => ({ key, value })),
+          log,
+        });
+      const same = await reopen(LOG);
+      expect((await same.lists.contact(BEN, NOW)).log?.says).toBe('agrees');
+      expect(await same.log.newest()).not.toBeNull();
+      const other = { epoch: 0, root: fakeHash('a root of theirs') };
+      const core = await reopen(fakeLogKeys(other, new Uint8Array(32).fill(7)));
+      expect((await core.lists.contact(BEN, NOW)).log?.says).toBe('silent');
+      expect(await core.log.newest()).toBeNull();
+      const { writes: kept } = await core.begin(NOW);
+      expect(kept.map(({ key }) => key)).toEqual(
+        expect.arrayContaining(['device', `contact/${BEN}`]),
+      );
+    });
+
+    it('takes nobody out of a group in a new period', async () => {
+      const { ann, ben, cat, group, server } = await three();
+      const packages: StartInput['packages'][number][] = [];
+      for (const one of [ben, cat]) {
+        const made = await one.core.packages.make(1, false, NOW);
+        const bytes = made.packages[0]?.package ?? new Uint8Array();
+        packages.push({ ...one.core.device, package: bytes });
+      }
+      const old = [...(server.entries.get(BEN) ?? [])];
+      await ben.publish((await addPasskey(ben.core, 1, NOW)).entry);
+      server.epoch += 1;
+      const input = { account: BEN, entries: old, proof: ann.proof(BEN), handle: null, now: NOW };
+      const { contact } = await ann.core.lists.learn(input);
+      expect(contact.log?.says).toBe('differs');
+      const begin = (chat: Uuid, period: number, previousPlace: number | null) =>
+        ann.begin({
+          chat,
+          kind: 'group',
+          period,
+          roster: [
+            { account: ANN, role: 'owner' },
+            { account: BEN, role: 'member' },
+            { account: CAT, role: 'member' },
+          ],
+          packages,
+          previousPlace,
+          invites: [BEN, CAT],
+          now: NOW,
+        });
+      const invited = ({ prepared }: Awaited<ReturnType<typeof begin>>) =>
+        (prepared.invitation?.devices ?? []).map(({ account }) => account).sort();
+      expect(invited(await begin(group, 2, 1))).toEqual([BEN, CAT].sort());
+      expect(invited(await begin(newId(), 1, null))).toEqual([CAT]);
+    });
+
+    it('is missed by nobody when it is silent for everybody', async () => {
+      const { ann, learn, at, says } = await told();
+      await learn(NOW, at(NOW));
+      for (const hours of [7, 20, 40, 60]) {
+        await ann.core.log.missed(BEN, 'list', NOW + hours * 3_600);
+      }
+      expect(await says()).toBe('agrees');
     });
   });
 

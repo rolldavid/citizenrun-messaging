@@ -11,7 +11,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::chats::{
     ChangeInput, DeviceRef, Envelope, JoinInput, Request, SealInput, StartInput, Stopped,
 };
-use crate::core::{Core, LearnInput, RecallNote, Record};
+use crate::core::{Core, LearnInput, Named, RecallNote, Record};
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
 use crate::limits::COUNT_MAX;
@@ -262,7 +262,11 @@ impl Core {
             }
             "lists.learn" => {
                 let learned = self.learn(read::<LearnInput>(input)?)?;
-                Ok(json!({ "contact": answer(learned.contact)?, "news": answer(learned.news)? }))
+                Ok(json!({
+                    "contact": answer(learned.contact)?,
+                    "news": answer(learned.news)?,
+                    "isProved": learned.is_proved,
+                }))
             }
             "lists.recall" => {
                 let of: Recall = read(input)?;
@@ -552,6 +556,11 @@ impl Core {
                 let of: OfLog = read(input)?;
                 Ok(json!({ "value": answer(self.log_lookup(&of.name, &of.proof, of.now)?)? }))
             }
+            "log.missed" => {
+                let of: Missed = read(input)?;
+                let contact = self.log_missed(&of.account.0, of.of, of.now)?;
+                Ok(json!({ "contact": answer(contact)? }))
+            }
             "log.own" => {
                 let of: OfLog = read(input)?;
                 let (result, values) = self.log_own(&of.name, &of.proof, of.now)?;
@@ -585,6 +594,12 @@ impl Core {
 struct Recall {
     notes: Vec<RecallNote>,
     is_former: bool,
+}
+#[derive(Deserialize)]
+struct Missed {
+    account: Uid,
+    of: Named,
+    now: u64,
 }
 #[derive(Deserialize)]
 struct Hold {
@@ -638,12 +653,15 @@ struct Back {
     copies: Vec<OldKey>,
     fronts: Vec<Raw>,
     gone: Option<Uid>,
+    #[serde(default)]
+    proof: Option<LogProof>,
     now: u64,
 }
 impl Back {
     fn given(&mut self) -> Given<'_> {
         Given {
             entries: std::mem::take(&mut self.entries),
+            proof: self.proof.take(),
             passkey: &self.passkey.0,
             copies: self
                 .copies

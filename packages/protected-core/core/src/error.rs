@@ -53,6 +53,7 @@ errors! {
     LinkMismatch = "link_mismatch",
     LogProofInvalid = "log_proof_invalid",
     LogSplit = "log_split",
+    LogBehind = "log_behind",
     FileDamaged = "file_damaged",
     PasskeyNeeded = "passkey_needed",
     ArchiveDamaged = "archive_damaged",

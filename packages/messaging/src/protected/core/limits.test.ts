@@ -60,6 +60,8 @@ const SAME: Record<string, number> = {
   PACKAGES_AT_ONCE: LIMITS.packagesPerCall,
   OWN_ENTRY_IN_LOG: LIMITS.ownEntryInLogSeconds,
   LOG_STATE_FRESH: LIMITS.logStateFreshSeconds,
+  LOG_MISSES: LIMITS.logMisses,
+  LOG_MISS_APART: LIMITS.logMissApartSeconds,
   FILES_PER_TEXT: LIMITS.filesPerText,
   KEYS_PER_TEXT: 2 * LIMITS.filesPerText,
   TEXT_SIGNS: LIMITS.textCharacters,

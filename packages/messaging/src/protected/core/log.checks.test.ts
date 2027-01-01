@@ -109,16 +109,20 @@ describe('the real core and the real log', () => {
     );
     const before = await lookup(nameOf(BEN));
     const learned = await learn(ann, ben, 'ben');
-    expect(learned.contact.list?.number).toBe(1);
-    await expect(
-      ann.core.lists.learn({
-        account: BEN,
-        entries: [bensFirst.entry],
-        proof: await lookup(nameOf(ANN)),
-        handle: null,
-        now: NOW,
-      }),
-    ).rejects.toMatchObject({ code: 'log_proof_invalid' });
+    const agrees = { says: 'agrees', missedAt: null, isHandleOpen: false };
+    expect(learned).toMatchObject({
+      isProved: true,
+      contact: { list: { number: 1 }, log: agrees },
+    });
+    // The proof of another name says nothing of this one, and takes nothing back.
+    const astray = await ann.core.lists.learn({
+      account: BEN,
+      entries: [bensFirst.entry],
+      proof: await lookup(nameOf(ANN)),
+      handle: null,
+      now: NOW,
+    });
+    expect(astray).toMatchObject({ isProved: false, contact: { log: agrees } });
 
     // Ben's list grows. The server may not keep that back once the log has it.
     const second = await addPasskey(ben.core, 1, log.clock.now);
@@ -126,9 +130,12 @@ describe('the real core and the real log', () => {
     const { list } = await ben.core.lists.contact(BEN, NOW);
     const { identity, number, hash } = there(list);
     await write([nameOf(BEN), { type: 'account', identity, number, listHash: hash }]);
-    await expect(learn(ann, ben)).rejects.toMatchObject({ code: 'list_older' });
+    expect((await learn(ann, ben)).contact.log?.says).toBe('differs');
     ben.entries.push({ ...bensFirst, entry: second.entry });
-    expect((await learn(ann, ben)).contact.list?.number).toBe(2);
+    expect((await learn(ann, ben)).contact).toMatchObject({ list: { number: 2 }, log: agrees });
+    const missed = await ann.core.log.missed(BEN, 'list', log.clock.now);
+    expect(missed.contact.log).toMatchObject({ says: 'silent', missedAt: log.clock.now });
+    expect((await learn(ann, ben)).contact.log).toMatchObject(agrees);
     // The proof from before is a true one, and says nothing about now.
     await expect(ann.core.log.lookup(nameOf(BEN), before, log.clock.now)).rejects.toMatchObject({
       code: 'list_older',
