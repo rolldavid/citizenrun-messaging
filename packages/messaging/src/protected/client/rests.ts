@@ -30,7 +30,9 @@ export type Failing =
   /** The server names the chat no more, and was asked whether it still has it. */
   | 'missing'
   /** The list of the own devices. It goes by the own chat, and says nothing of that chat's texts. */
-  | 'own_step';
+  | 'own_step'
+  /** The sealed copy, by the account. */
+  | 'copy';
 
 /**
  * Chats on which the server fails, or about which it says what makes no sense. Each rests by itself, a
@@ -217,6 +219,23 @@ export class Rests {
   #rest(rest: Rest): Rest {
     this.#all.set(`${rest.what}/${rest.chat}`, rest);
     return rest;
+  }
+  /** The same chat goes on under another id. What was in vain counts there, and it is tried there once at once. */
+  moved(from: Uuid, to: Uuid): Rest[] {
+    const all = [...this.#all.values()].filter(({ chat }) => chat === from);
+    return all.map((rest) => {
+      this.#all.delete(`${rest.what}/${from}`);
+      return this.#rest({
+        ...rest,
+        chat: to,
+        ...(rest.isSaid === true ? {} : { until: Math.min(rest.until, this.#now()) }),
+      });
+    });
+  }
+  /** Its rest is over, and how often it came to nothing stays counted. */
+  mayBeNow(what: Failing, chat: Uuid): void {
+    const rest = this.#all.get(`${what}/${chat}`);
+    if (rest !== undefined) rest.until = Math.min(rest.until, this.#now());
   }
   /** False when nothing was wrong before. */
   went(what: Failing, chat: Uuid): boolean {

@@ -249,7 +249,7 @@ type Text = {
   read: OpenedText['authorRead'];
   readOfOther: OpenedText['readOfOther'];
   missedOfOther: number;
-  logState: LogState | null;
+  logWord: LogWord | null;
 };
 /** Author, id and all a text says, with the key of this one message. */
 const markOf = ({ from, message, replyTo, replyMark, files, content, markKey }: Text): string =>
@@ -409,9 +409,13 @@ const SIGNER = fakeHash('the key of the log');
 export const isInTime = (expiresAt: UnixSeconds, now: UnixSeconds): boolean =>
   now < expiresAt && now >= expiresAt - PROTECTED_LIMITS.packageLastsSeconds - 2 * DAY;
 
+/** A state as a text names it: of which log, and how its root begins. */
+type LogWord = { log: string; epoch: number; root: LogState['root'] };
+const logMarkOf = ({ vrf }: LogKeys): string => fakeHash(vrf.join()).slice(0, 8);
+const startOf = ({ root }: LogState): string => root.slice(0, 56);
 /** What an app carries of a log of tests. */
-export const fakeLogKeys = (first: LogState): LogKeys => ({
-  vrf: new Uint8Array(32),
+export const fakeLogKeys = (first: LogState, vrf = new Uint8Array(32)): LogKeys => ({
+  vrf,
   first,
   signers: [toBytes({ is: 'signer', key: SIGNER })],
 });
@@ -1189,9 +1193,19 @@ function fakeCore(
       refuse('log_split');
     }
   };
-  const hear = (state: LogState, chat: Uuid, account: Uuid, now: UnixSeconds): void => {
-    notSplit(state);
-    if (own.log.some((one) => one.epoch === state.epoch)) return;
+  const wordNow = (): LogWord | null => {
+    const newest = own.log.at(-1);
+    if (input.log === null || newest === undefined) return null;
+    return { log: logMarkOf(input.log), epoch: newest.epoch, root: startOf(newest) };
+  };
+  const hear = (word: LogWord, chat: Uuid, account: Uuid, now: UnixSeconds): void => {
+    // Theirs is another version of the application, which goes by another log.
+    if (input.log === null || word.log !== logMarkOf(input.log)) return;
+    const { epoch, root } = word;
+    const known = [...own.log, input.log.first].find((one) => one.epoch === epoch);
+    if (known !== undefined && startOf(known) !== root) refuse('log_split');
+    if (known !== undefined) return;
+    const state = { epoch, root };
     const isSame = (one: NamedLogState): boolean => one.chat === chat && one.account === account;
     const since = own.unsettled.find(isSame)?.since ?? now;
     own.unsettled = [
@@ -1202,7 +1216,7 @@ function fakeCore(
   const learnState = (state: LogState): void => {
     notSplit(state);
     own.unsettled = own.unsettled.filter(
-      (one) => one.state.epoch !== state.epoch || one.state.root !== state.root,
+      (one) => one.state.epoch !== state.epoch || one.state.root !== startOf(state),
     );
     if (!own.log.some((one) => one.epoch === state.epoch)) {
       own.log = [...own.log, state].sort((one, two) => one.epoch - two.epoch);
@@ -1357,8 +1371,8 @@ function fakeCore(
       chat.heard[keyOf(text.from)] = Math.max(heard, text.running);
       return refuse('wants_to_leave');
     }
-    if (text.logState !== null) {
-      hear(text.logState, chatId, text.from.account, now);
+    if (text.logWord !== null) {
+      hear(text.logWord, chatId, text.from.account, now);
     }
     if (text.from.device === me().device) {
       chat.onTheirWay = chat.onTheirWay.filter(({ message }) => message !== text.message);
@@ -1393,7 +1407,6 @@ function fakeCore(
       authorRead: text.read,
       readOfOther: isDm ? text.readOfOther : null,
       missedOfOther: isDm ? text.missedOfOther : 0,
-      logState: text.logState,
       newerLists: text.ownList > (listFor(text.from.account, now)?.number ?? 0),
       isFormer:
         listFor(text.from.account, now)?.devices.every(
@@ -2041,7 +2054,7 @@ function fakeCore(
         call(() => {
           const record = records.find((one) => one.key === `chat/${chat}/group`);
           if (record === undefined) {
-            return refuse('unknown_chat');
+            return refuse('state_damaged');
           }
           const kept = read(record) as StoredChat;
           chats.set(chat, kept);
@@ -2058,6 +2071,9 @@ function fakeCore(
           if (start.kind === 'dm' && start.roster.length !== 2) {
             return refuse('binding_mismatch');
           }
+          const inside = start.roster.map((person) => person.account);
+          if (new Set(inside).size !== inside.length) return refuse('malformed');
+          if (start.period < 1 || !inside.includes(account)) return refuse('binding_mismatch');
           const place = (start.previousPlace ?? 0) + 1;
           const old = settledOf(chats.get(start.chat));
           if (old !== undefined) {
@@ -2184,6 +2200,8 @@ function fakeCore(
         }),
       join: (join) =>
         call(() => {
+          // The real one opens no invitation, and uses up no keys, while its device is on no list.
+          if (own.state !== 'active' && own.state !== 'waiting') refuse('device_not_active');
           joinChat(join);
           return {
             writes: [ownRecord(), chatRecord(join.expected.chat)],
@@ -2230,6 +2248,18 @@ function fakeCore(
             roster = role === null ? others : [...others, withList(of, role, change.now, before)];
           }
           const { good: added, unusable } = readPackages(packages, change.now);
+          // Nobody is taken out who is not in it, or who has a place there: in a chat of two only whom the
+          // lists take out, or who comes back by the same change.
+          const due = new Set(
+            (wholeOf(change.chat, change.now, null).needed?.remove ?? []).map(keyOf),
+          );
+          for (const one of (plain(change.remove) as DeviceRef[]).map(keyOf)) {
+            if (!chat.members.some((member) => keyOf(member) === one))
+              return refuse('not_a_member');
+            const comes = change.add.some((back) => keyOf(back) === one);
+            const isDue = comes || due.has(one) || chat.binding.kind === 'group';
+            if (!isDue) return refuse('change_refused');
+          }
           // Somebody who was to be taken in again by a bad package stays.
           const bad = new Set(unusable.map(keyOf));
           const remove = (plain(change.remove) as DeviceRef[]).filter(
@@ -2343,7 +2373,7 @@ function fakeCore(
             read: chat.lastText,
             readOfOther: chat.readOfOther,
             missedOfOther: chat.missedOfOther,
-            logState: own.log.at(-1) ?? null,
+            logWord: wordNow(),
           };
           return {
             writes: [chatRecord(seal.chat)],
@@ -2426,6 +2456,7 @@ function fakeCore(
         }),
       forget: (chat) =>
         call(() => {
+          chatOf(chat);
           chats.delete(chat);
           return { writes: [{ key: `chat/${chat}/group`, value: null }] };
         }),
@@ -2685,6 +2716,7 @@ function fakeCore(
     if (binding.contractVersion > PROTECTED_LIMITS.contractVersion) {
       refuse('too_new');
     }
+    if (join.place < 1) refuse('wrong_period');
     // The real one checks every device against its person's list. In a group that may come later.
     const isUnknown =
       binding.kind !== 'group' &&

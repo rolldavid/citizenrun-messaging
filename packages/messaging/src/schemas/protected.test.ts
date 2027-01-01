@@ -185,6 +185,16 @@ describe('the shapes of protected chats', () => {
     }
   });
 
+  it('take pieces of the copy only with the front that names them, which may come alone', () => {
+    const { ProtectedCopyPiecesBodySchema: body } = schemas;
+    const piece = (number: number) => ({ number, revision: 1, key: 1, data: 'AQ' });
+    const takes = (...numbers: number[]) =>
+      body.safeParse({ pieces: numbers.map((number) => piece(number)) }).success;
+    expect([takes(0), takes(1, 0), takes(0, 1), takes(1, 2, 3, 0)]).toEqual(Array(4).fill(true));
+    expect([takes(), takes(1), takes(1, 2), takes(1, 2, 3, 4)]).toEqual(Array(4).fill(false));
+    expect(takes(1, 2, 3, 4, 0)).toBe(false);
+  });
+
   it('take ten files with a small picture each into one text', () => {
     const { ProtectedTextBodySchema: body } = schemas;
     const files = (n: number) => ({ ...text, files: Array.from({ length: n }, () => id) });

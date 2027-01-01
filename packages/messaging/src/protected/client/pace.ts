@@ -9,6 +9,8 @@ export const CLIENT_PACE = {
   answersPerRound: 40,
   /** Chats that are written to at the same time. */
   chatsAtOnce: 4,
+  /** So long packages that the server has not taken are given again. Then others are made. */
+  packagesAgainSeconds: 24 * 3_600,
   /** Tries of one text or change in a row while others are faster. Then it waits its turn. */
   triesInARow: 6,
   /**
@@ -16,6 +18,8 @@ export const CLIENT_PACE = {
    * waits for one is "not sent". Between them pass the waits of `retrySeconds`.
    */
   refusalsInARow: 3,
+  /** So often a change is refused as one of other keys before the chat begins a new period: the better part of a minute. */
+  otherKeysInARow: 6,
   /** After so long without another one they are forgotten. */
   refusalsLastSeconds: 24 * 3_600,
   /**
@@ -37,6 +41,8 @@ export const CLIENT_PACE = {
   stepsInARow: 500,
   /** Cores that are opened anew without one move that went well between them. */
   coresInARow: 3,
+  /** So many ids of texts on their way fit into one word about a deleted conversation. */
+  onTheirWayInAWord: 200,
   /** The longest pause a server can name: it holds back nothing for longer without being asked again. */
   namedPauseSeconds: 3_600,
   /** Waits before the next round after no answer came; the last one is repeated. */
@@ -122,11 +128,15 @@ export const CLIENT_PACE = {
    */
   wordsAgainSeconds: 30 * 24 * 3_600,
   wordsAgainAtOnce: 50,
+  /** So often a word goes once more because the other one missed something. */
+  wordsAgainMost: 3,
   /**
    * The server names a chat no more. So long after it was asked whether it still has it, it is asked again,
    * while texts stand there that nobody has answered.
    */
   missingAgainSeconds: 8 * 3_600,
+  /** The same question again when the server gave no answer to it several times in a row. */
+  unansweredSeconds: 3_600,
   /** Questions to the server whom this person has blocked, without an answer yet. */
   blockedAsksAtOnce: 10,
   /** An id from further ahead was made by nobody. */
@@ -154,6 +164,23 @@ export const CLIENT_PACE = {
   answerBytes: 4 * 1024 * 1024,
   /** An invitation into a chat of two people. An honest one is far smaller. */
   invitationBytes: 1024 * 1024,
+  /** So long after a change it goes into the sealed copy: others that follow go with it. */
+  copyAfterSeconds: 10,
+  /** Each device of the person waits so much longer than the one before it on the list: most often one writes. */
+  copyAfterOthersSeconds: 20,
+  /** New keys of the copy in a row, before the server is left alone for a while. */
+  copyTurnsInARow: 3,
+  /** Lines of a piece as JSON: sealed it still goes with a request itself. */
+  copyPieceBytes: 40 * 1024,
+  /** The server takes four with the front, and so many bytes together. */
+  copyPiecesPerWrite: 2,
+  copyWriteBytes: 128 * 1024,
+  /** Looks at the copy after a return, in seconds since then. */
+  copyLooksAfterReturn: [60, 300, 3_600, 6 * 3_600, 24 * 3_600, 7 * 24 * 3_600],
+  copyLinesAtOnce: 200,
+  copyPiecesAtOnce: 10,
+  /** Keys and fronts of the sealed copy, or a page of its pieces. */
+  copyAnswerBytes: 8 * 1024 * 1024,
   /** Into a group, and an answer with envelopes, one of which may be a change of a large group. */
   largeAnswerBytes: 36 * 1024 * 1024,
   /** The same for a part of a large group, which may weigh much. */

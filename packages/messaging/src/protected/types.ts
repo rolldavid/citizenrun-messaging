@@ -82,6 +82,8 @@ export const PROTECTED_LIMITS = {
   deviceNameCharacters: 60,
   /** Each may have a small picture of its own, so a text has twice as many handles at most. */
   filesPerText: 10,
+  /** How many of the texts it was sent as before one names. */
+  textsBefore: 4,
   filePieceBytes: 64 * KB,
   /** The largest file before it is encrypted. The application may allow less for a kind. */
   fileBytes: 250 * MB,
@@ -965,8 +967,6 @@ export type OpenedText = {
    * that this device does not know yet has arrived.
    */
   missedOfOther: number;
-  /** The newest log state the sender has seen; compared already when this device knew that epoch. */
-  logState: LogState | null;
   /** The sender's own list is newer than the one known here: it is fetched before anything is sent. */
   newerLists: boolean;
   /**
@@ -1037,8 +1037,19 @@ export type ProtectedFile = {
  */
 export type Stored = { stored?: readonly Uuid[] };
 
+/**
+ * Another text of the same author, by its id and its mark: "Send again" under one that may not have been read
+ * names it. Whoever has both and finds the same words in them shows one. A version that does not know this
+ * shows both.
+ */
+export type TextBefore = { message: Uuid; mark: Hash | null };
 export type ProtectedContent =
-  | ({ t: 'text'; body: string | null; files: readonly ProtectedFile[] } & Stored)
+  | ({
+      t: 'text';
+      body: string | null;
+      files: readonly ProtectedFile[];
+      again?: readonly TextBefore[];
+    } & Stored)
   /** `user`: the profile of a member. Where a press leads is built from kind, slug and id alone. */
   | {
       t: 'shared';
@@ -1077,9 +1088,11 @@ export type ProtectedContent =
   | { t: 'own_read'; chats: readonly { chat: Uuid; place: number }[] }
   /**
    * "Delete conversation": up to the place this device had read itself. Another device does it once it has
-   * read that far, never before: the place is no reason to keep back what comes.
+   * read that far, never before: the place is no reason to keep back what comes. `onTheirWay`: own texts
+   * that were deleted with it before anybody knew whether they had arrived. Wherever they come, they are
+   * not shown. Absent in the word of an older version.
    */
-  | { t: 'own_cleared'; chat: Uuid; place: number }
+  | { t: 'own_cleared'; chat: Uuid; place: number; onTheirWay?: readonly Uuid[] }
   | { t: 'own_draft'; chat: Uuid; body: string | null; time: UnixSeconds }
   /** History for a new device, the newest first: a file of `HistoryLine`s, one JSON object a line. */
   | ({ t: 'own_history'; request: Uuid; part: number; parts: number } & Stored)
@@ -1114,6 +1127,12 @@ export type OwnChatNote = {
   isRequest: boolean;
   /** As in `ChatBrief`: only the person's own yes ends it, also on a device that comes back. */
   waitsForYes: boolean;
+  /**
+   * The invitation the person said yes to, as the device they pressed on had it. None when they said it before
+   * that device was in the chat, and not there from an older version. In a chat of two the yes is to the
+   * person, and counts whatever stands here.
+   */
+  request?: ChatRequest | null;
   /** Who is in it, so that a device that comes back can name the chat before it is in it again. */
   people: readonly Uuid[];
   readPlace: number;
@@ -1345,15 +1364,16 @@ export type RecoveredDevice = Moved & {
 // ---------------------------------------------------------------------------------------------------
 // The log
 
-/** A state as the log signed it. The core checks the signature and nobody else has to. */
 /** What somebody named in a text. It is that person's word: the log has not confirmed it. */
 export type NamedLogState = {
+  /** Of the log this application goes by. Of the root a text says the first 28 bytes. */
   state: LogState;
   chat: Uuid;
   account: Uuid;
   /** Since when a word of this person waits for the log. */
   since: UnixSeconds;
 };
+/** A state as the log signed it. The core checks the signature and nobody else has to. */
 export type SignedLogState = {
   state: LogState;
   /** When this was the newest state, by the log's word. */

@@ -37,6 +37,8 @@ async function movedOn(): Promise<{ ann: Device; old: Device; fresh: Device; cha
   await world.settled();
   await old.write(chat, 'two');
   await rounds(ann);
+  // The laptop asks the server nothing more: it would hear there that it is on no list now, and stop.
+  world.office.fault = (_route, device) => (device === old.id ? 'lost' : null);
   const fresh = await world.device('ben', 'New phone');
   await fresh.engine.startFresh();
   await world.settled();
@@ -135,6 +137,8 @@ async function takeOut(ann: Device, by: Device, chat: Uuid): Promise<() => void>
   await stranger.begin(office.now);
   const { entry } = await stranger.lists.first(office.now);
   say([toBase64Url(entry)], 9_000);
+  // Only a server that lies gives her the change that took her out: the real one names one list to all.
+  office.givesToAnyone = true;
   await rounds(by);
   await by.write(chat, 'five');
   await world.pass(60);

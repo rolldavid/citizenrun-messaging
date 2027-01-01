@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { fromUtf8, toBase64Url, toUtf8 } from './bytes.ts';
 import { indexedDbStore, storeNumber } from './store-indexed-db.ts';
 import type { IdbDatabase, IdbHost } from './store-indexed-db.ts';
-import { askedEarly, askedParts } from './store-part.ts';
+import { askedEarly, askedParts, passkeyStore } from './store-part.ts';
 import type { PasskeyKey, SecondKey, StorePart } from './store-part.ts';
 import { STORE_VERSION, StoreError } from './store.ts';
 import type { DeviceStore, StoreChange } from './store.ts';
@@ -545,6 +545,42 @@ describe('a store with a passkey', () => {
     says.answer = null;
     const again = await indexedDbStore(host, NAME, second);
     expect(await wordsOf(again, 'texts', 'b')).toBe('two');
+  });
+
+  it('opens after one touch, and keeps nothing of it', async () => {
+    const { host, says, store } = await moved();
+    await store.forPasskeys?.(['one'], sealFor(['one']));
+    await store.close();
+    says.answer = () => ({ state: 'aside' });
+    for (const [mine, fails] of [
+      ['one', null],
+      ['two', 'part_wrong'],
+    ] as const) {
+      const held: string[] = [];
+      const secret = { type: 'prf', credential: 'YQ', output: partOf(7) } as const;
+      const opened = passkeyStore({
+        host,
+        name: NAME,
+        secret,
+        now: () => 1_000,
+        core: {
+          recovery: {
+            hold: ({ type }) => {
+              held.push(type);
+              return Promise.resolve({ held: mine, credential: 'YQ' });
+            },
+            openHere: (_, name, sealed) => touched(mine).open(name, sealed),
+            letGo: (one) => {
+              held.push(one);
+              return Promise.resolve();
+            },
+          },
+        },
+      });
+      if (fails === null) await isAllThere(await opened);
+      else await expect(opened).rejects.toEqual(new StoreError(fails));
+      expect([held, [...secret.output]]).toEqual([['prf', mine], [...partOf(0)]]);
+    }
   });
 
   it('writes when a passkey came or went, and forgets the one that went', async () => {

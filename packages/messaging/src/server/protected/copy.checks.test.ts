@@ -2,9 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { kit, useKit } from '../../protected/testing/kit.ts';
 import { addPasskey, hold, keyFor, touch } from '../../protected/testing/passkeys.ts';
+import { PROTECTED_BYTES_MAX, PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { ArchivePiece, CopyKeys, SignedEntry } from '../../protected/types.ts';
 import { user } from '../store/testing/world.ts';
 import {
+  COPY_SMALL_BYTES,
+  COPY_WRITE_BYTES,
   readCopies,
   readCopyFronts,
   readCopyPieces,
@@ -149,6 +152,47 @@ it('is taken from the real core, and nothing that no device sealed for its place
   const off = await core.recovery.remove(setup.passkey.device, at, by);
   expect(await enter(off)).toEqual({ ok: true, number: 4 });
   expect(await readCopies(db(), { accountId, reader: { device: deviceId }, now })).toEqual([]);
+});
+
+it('leaves room in one write for the largest piece and the largest front there can be', async () => {
+  const at = kit().start();
+  const account = await user(db());
+  const core = await kit().cores(1)({
+    ...{ account, deviceClass: 'ios', keep: 'trusted', records: [], log: null },
+  });
+  await core.lists.accepted((await core.lists.first(at)).entry);
+  await core.lists.accepted((await addPasskey(core, 1, at)).entry);
+  await core.recovery.seen(null, at);
+
+  // However many pieces it names and whatever the client puts into it, a front ends here.
+  const front = async (length: number) =>
+    (await core.recovery.front('a'.repeat(length), at).catch(() => null))?.bytes.length ?? null;
+  let [fits, over] = [0, PROTECTED_LIMITS.archiveFrontBytes];
+  while (over - fits > 1) {
+    const middle = Math.floor((fits + over) / 2);
+    if ((await front(middle)) === null) over = middle;
+    else fits = middle;
+  }
+  const { archiveFrontBytes, archivePieceBytes } = PROTECTED_LIMITS;
+  expect(await front(fits)).toBe(archiveFrontBytes);
+  expect(await front(over)).toBeNull();
+
+  const piece = async (length: number) => {
+    const lines = [{ text: 'a'.repeat(length) }] as never;
+    return (await core.recovery.piece({ number: 1, revision: 1, lines }, at)).bytes.length;
+  };
+  const sealing = (await piece(60_000)) - 60_000;
+  expect(sealing).toBeLessThan(4 * 1_024);
+  expect(await piece(COPY_SMALL_BYTES - sealing)).toBe(COPY_SMALL_BYTES);
+  expect(archivePieceBytes).toBeGreaterThan(COPY_SMALL_BYTES);
+
+  const margin = 32 * 1_024;
+  expect(COPY_SMALL_BYTES + archiveFrontBytes + margin).toBeLessThan(COPY_WRITE_BYTES);
+  // The schema takes a front as large as a piece. That would fit as well.
+  expect(COPY_SMALL_BYTES + PROTECTED_BYTES_MAX.copyPiece + margin).toBe(COPY_WRITE_BYTES);
+  // What a client plans: 128 KB of plain lines and the front of before, in at most two pieces.
+  const grown = 2 * 56;
+  expect(128 * 1_024 + 2 * sealing + grown).toBeLessThan(COPY_WRITE_BYTES);
 });
 
 it('lets one stolen device keep nobody away who comes back with the passkey, with a second one or without', async () => {

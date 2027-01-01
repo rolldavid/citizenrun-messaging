@@ -1,7 +1,8 @@
-import { ProtectedError } from '../types.ts';
+import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type {
   ContactView,
   LinkRequestView,
+  PasskeySecret,
   ProtectedContent,
   UnixSeconds,
   Uuid,
@@ -14,9 +15,12 @@ import type { Engine as AskedEngine, OneOfMany } from './one-of-many.ts';
 import { PostError } from './post.ts';
 import { StoreError } from './store.ts';
 import type { ChatOnScreen, LineStand } from './rows.ts';
+import { forgetSecret } from './touch.ts';
+import type { PasskeyCheck } from './touch.ts';
 import { listView, peopleOf, threadView } from './views.ts';
 import type {
   ChatView,
+  CopyView,
   DeviceView,
   NumbersView,
   PersonView,
@@ -118,8 +122,53 @@ export interface ProtectedChats {
   connect: (ask: { request: Uuid }) => Promise<null>;
   /** The person's own, in the order in which they came. */
   devices: (ask: null) => Promise<DeviceView[]>;
-  /** Not this one: that is signing out. Fails with `change_refused` while this one is new itself. */
+  /**
+   * Not this one: that is signing out. Fails with `passkey_needed` while this one is new and the other was there
+   * first: nothing waits for it then. The person touches a passkey (`checkPasskey`) and presses again. Fails with `change_refused` while this one is new itself. */
   removeDevice: (ask: { device: Uuid }) => Promise<null>;
+
+  /**
+   * Takes this one off the list, and everything of the chats with it. The other devices keep theirs. Answered once
+   * nothing is left here; the page then closes the chats (news: `left`). Without a connection it waits, and goes by
+   * itself. Fails with `copy_behind` when something of here is not in the copy yet: ask the person, and then with
+   * `withoutCopy`. Whether another device or a passkey is there at all is for the page to look at before.
+   */
+  leave: (ask: { withoutCopy: boolean }) => Promise<null>;
+  /**
+   * "Cancel" after `leave`, also when that has failed: without it the wish stays, and goes on by itself. `isLeaving`
+   * false: the wish is gone, and a `leave` that still waits fails with `stays`. True: the change may be at the
+   * server already, and nobody can take it back. This one goes then (news: `left`).
+   */
+  stay: (ask: null) => Promise<{ isLeaving: boolean }>;
+
+  // The sealed copy and its passkeys. `secret` is of a touch that the page has just proved to the server. It
+  // crosses between the pages of this browser and is stored nowhere. Its bytes are overwritten as soon as
+  // the core has them, also those of the one who asks: whoever asks again needs another touch. Each of these
+  // fails with `passkey_cancelled` when two minutes were not enough, or the page that ran the chats has gone.
+
+  copy: (ask: null) => Promise<CopyView>;
+  /**
+   * On a device without chats. Answered once the people and the chats are there; the texts follow, the newest
+   * first. `gone`: the device whose place it takes. Without it nobody goes, or with a full list the one that
+   * was away the longest. Fails with `archive_damaged` or `passkey_needed` for a passkey that opens nothing.
+   */
+  comeBack: (ask: {
+    secret: PasskeySecret;
+    gone: Uuid | null;
+  }) => Promise<{ passkey: Uuid | null }>;
+  /** Puts a passkey on the list and sees it open the copy. See `needsTouch` before it is made. */
+  addPasskey: (ask: { secret: PasskeySecret }) => Promise<PasskeyCheck>;
+  /**
+   * Whether one of the list opens the copy. For two minutes this touch also stands beside one change that needs
+   * it. `passkey` is null for one that is on no list any more: it can do nothing.
+   */
+  checkPasskey: (ask: { secret: PasskeySecret }) => Promise<PasskeyCheck>;
+  /** Fails with `passkey_needed` like `removeDevice`. With the last one the copy goes. */
+  removePasskey: (ask: { passkey: Uuid }) => Promise<null>;
+  /** "Done", once the person has looked at their devices after a return. */
+  settleReturn: (ask: null) => Promise<null>;
+  /** "Try again": looks at the copy on the server anew. What came of it is in `copy`. */
+  seeCopy: (ask: null) => Promise<null>;
 
   /**
    * When the application has opened or comes to the front again, when the network is back, and with each
@@ -163,12 +212,12 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await isAlsoNamed(kept, account),
     );
   return {
-    device: () =>
-      Promise.resolve({
-        account: core.device.account,
-        ...engine.device,
-        round: engine.state,
-      }),
+    device: async () => ({
+      account: core.device.account,
+      ...engine.device,
+      returned: await engine.places.returned(),
+      round: engine.state,
+    }),
     list: () => kept.look(() => listView(kept)),
     async thread({ chat, before, limit }) {
       if (before === null) engine.opened(engine.shownAs(chat));
@@ -245,8 +294,9 @@ export function chatsOf(engine: Engine): ProtectedChats {
       return null;
     },
     async devices() {
-      const { list, lastSeen, names } = await engine.devices();
-      return (list?.devices ?? []).map(({ device, deviceClass, since, isNew }) => ({
+      const { list, lastSeen, names, leaving } = await engine.places.devices();
+      return (list?.devices ?? []).map(({ device, deviceClass, since, isNew, addedBy }) => ({
+        addedBy,
         device,
         deviceClass,
         name: names.get(device) ?? null,
@@ -254,10 +304,44 @@ export function chatsOf(engine: Engine): ProtectedChats {
         since,
         lastSeenOn: lastSeen.find((one) => one.device === device)?.on ?? null,
         isNew,
+        isLeaving: leaving.includes(device),
       }));
     },
     async removeDevice({ device }) {
-      await engine.removeDevice(device);
+      await engine.places.removeDevice(device);
+      return null;
+    },
+    async leave({ withoutCopy }) {
+      await engine.places.leave(withoutCopy);
+      return null;
+    },
+    stay: async () => ({ isLeaving: await engine.places.stay() }),
+    async copy() {
+      const { recovery, isComing, isBehind, isDamaged, isFull, closed } =
+        await engine.places.copy();
+      const leaving = await engine.places.leavingPasskey();
+      const own = (await core.lists.own(engine.now()))?.devices ?? [];
+      const self = own.find(({ device }) => device === core.device.device);
+      return {
+        state: recovery.state,
+        passkeys: recovery.passkeys.map((one) => ({ ...one, isLeaving: one.device === leaving })),
+        needsTouch: self?.isNew === true && self.addedBy !== self.device,
+        ...{ isComing, isBehind, isDamaged, isFull, closed },
+      };
+    },
+    comeBack: async ({ secret, gone }) => ({ passkey: await engine.places.comeBack(secret, gone) }),
+    addPasskey: ({ secret }) => engine.places.addPasskey(secret),
+    checkPasskey: ({ secret }) => engine.places.checkPasskey(secret),
+    async removePasskey({ passkey }) {
+      await engine.places.removePasskey(passkey);
+      return null;
+    },
+    async settleReturn() {
+      await engine.places.settleReturn();
+      return null;
+    },
+    async seeCopy() {
+      await engine.places.seeCopy();
       return null;
     },
     async sync() {
@@ -341,6 +425,15 @@ const QUESTIONS = {
   connect: true,
   devices: true,
   removeDevice: true,
+  leave: true,
+  stay: true,
+  copy: true,
+  comeBack: true,
+  addPasskey: true,
+  checkPasskey: true,
+  removePasskey: true,
+  settleReturn: true,
+  seeCopy: true,
   sync: true,
   inFront: true,
   heard: true,
@@ -353,8 +446,17 @@ const QUESTIONS = {
 export function chatsThrough(pages: Pick<OneOfMany, 'ask'>): ProtectedChats {
   const ask =
     (name: string) =>
-    (input: unknown): Promise<unknown> =>
-      pages.ask(name, input);
+    (input: unknown): Promise<unknown> => {
+      const secret = (input as { secret?: PasskeySecret } | null)?.secret;
+      if (secret === undefined) return pages.ask(name, input);
+      return pages.ask(name, input, {
+        forSeconds: PROTECTED_LIMITS.passkeyHeldSeconds,
+        code: 'passkey_cancelled',
+        forget: () => {
+          forgetSecret(secret);
+        },
+      });
+    };
   return Object.fromEntries(
     Object.keys(QUESTIONS).map((name) => [name, ask(name)]),
   ) as unknown as ProtectedChats;

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { AskedError, oneOfMany, processLocks } from './one-of-many.ts';
+import { StoreError } from './store.ts';
 import type { Channel, Engine, Locks, OneOfMany, PagesHost } from './one-of-many.ts';
 
 // Node has the locks and the channels of a browser: the pages of these tests meet over the real ones.
@@ -14,6 +15,12 @@ const { locks, openChannel } = ((): { locks: Locks; openChannel: (name: string) 
   };
 })();
 
+const later: PagesHost['later'] = (seconds, work) => {
+  const timer = setTimeout(work, seconds * 1_000);
+  return () => {
+    clearTimeout(timer);
+  };
+};
 let count = 0;
 const pages: OneOfMany[] = [];
 afterEach(async () => {
@@ -41,7 +48,7 @@ function world(host: Partial<PagesHost> = {}) {
   ) => {
     const heard: unknown[] = [];
     const one = oneOfMany({
-      host: { locks, openChannel, newId: () => `${who} ${(count += 1)}`, ...host },
+      host: { locks, openChannel, later, newId: () => `${who} ${(count += 1)}`, ...host },
       name,
       open: async (tell) => {
         await open();
@@ -67,6 +74,17 @@ function world(host: Partial<PagesHost> = {}) {
 }
 
 describe('one engine for all pages', () => {
+  it('says to every page why the store does not open', async () => {
+    const { page } = world();
+    const closed = (): Promise<never> => Promise.reject(new StoreError('part_aside'));
+    const [first, second] = [page('first', undefined, closed), page('second', undefined, closed)];
+    const why = { code: 'part_aside' };
+    await Promise.all([
+      expect(first.ask('list', null)).rejects.toMatchObject(why),
+      expect(second.ask('list', null)).rejects.toMatchObject(why),
+    ]);
+  });
+
   it('runs in one page, and answers every page', async () => {
     const { page, did, most } = world();
     const [first, second] = [page('first'), page('second')];
@@ -206,5 +224,112 @@ describe('one engine for all pages', () => {
     expect(await asked).toEqual(['third', 'list', 3]);
     await expect(second.ask('list', 2)).rejects.toEqual(new AskedError('closed'));
     expect([did, most()]).toEqual([['first opens', 'first closes', 'third opens'], 1]);
+  });
+});
+
+describe('a question that holds a secret', () => {
+  const secretOf = () => Uint8Array.of(1, 2, 3);
+  const once = (secret: Uint8Array, forSeconds = 60) => ({
+    ...{ forSeconds, code: 'too_late' },
+    forget: () => {
+      secret.fill(0);
+    },
+  });
+
+  it('is overwritten where it was asked as soon as the engine has it', async () => {
+    const { page } = world();
+    let given: unknown;
+    let answer: (what: string) => void = () => undefined;
+    const first = page('first', (_, input) => {
+      given = input;
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    });
+    await until(() => first.isHolder());
+    const secret = secretOf();
+    const asked = page('second').ask('open', { secret }, once(secret));
+    await until(() => given !== undefined);
+    await until(() => secret.every((byte) => byte === 0));
+    expect(given).toEqual({ secret: secretOf() });
+    // Another page that opens changes nothing for it.
+    page('third');
+    await pause();
+    answer('opened');
+    expect(await asked).toBe('opened');
+  });
+
+  it('is asked of no second engine', async () => {
+    const { page } = world();
+    const first = page('first', () => new Promise(() => undefined));
+    const again: string[] = [];
+    await until(() => first.isHolder());
+    const second = page('second', (question) => {
+      again.push(question);
+      return Promise.resolve(question);
+    });
+    const secret = secretOf();
+    const asked = second.ask('open', { secret }, once(secret)).catch((error: unknown) => error);
+    const other = page('third').ask('list', null);
+    await until(() => secret.every((byte) => byte === 0));
+    await first.close();
+    expect(await other).toBe('list');
+    expect(await asked).toEqual(new AskedError('too_late'));
+    expect(again).toEqual(['list']);
+  });
+
+  it('is done once, also when the engine is heard of while the question is on its way', async () => {
+    for (let time = 0; time < 20; time += 1) {
+      const { page } = world();
+      let times = 0;
+      const first = page('first', () => Promise.resolve((times += 1)));
+      const secret = secretOf();
+      expect(await page('second').ask('open', { secret }, once(secret))).toBe(1);
+      await pause();
+      expect([first.isHolder(), times]).toEqual([true, 1]);
+    }
+  });
+
+  it('waits for an engine, and not without an end', async () => {
+    const { page } = world();
+    let open: () => void = () => undefined;
+    const first = page('first', undefined, () => new Promise((resolve) => (open = resolve)));
+    const [late, soon] = [secretOf(), secretOf()];
+    const second = page('second');
+    const given = first.ask('open', { secret: soon }, once(soon));
+    await expect(second.ask('open', { secret: late }, once(late, 0.05))).rejects.toMatchObject({
+      code: 'too_late',
+    });
+    expect([...late]).toEqual([0, 0, 0]);
+    open();
+    expect(await given).toEqual(['first', 'open', { secret: secretOf() }]);
+  });
+});
+
+describe('a page beside one of an older version', () => {
+  it('asks again when that one begins to run the engine', async () => {
+    const { page, name } = world();
+    // The older page holds the lock, and says that it is here without saying who it is.
+    let release = (): void => undefined;
+    const held = locks.request(
+      name,
+      { ifAvailable: true },
+      () => new Promise<void>((resolve) => (release = resolve)),
+    );
+    const old = openChannel(name);
+    const asked: string[] = [];
+    old.onmessage = ({ data }: { data: unknown }) => {
+      const message = data as { is: string; id: string; name: string };
+      if (message.is === 'ask') asked.push(message.name);
+      if (message.is === 'ask' && asked.length > 1)
+        old.postMessage({ is: 'answer', id: message.id, answer: 'from the older page' });
+    };
+    const answer = page('new').ask('list', null);
+    await until(() => asked.length === 1);
+    old.postMessage({ is: 'here', shared: null });
+    expect(await answer).toBe('from the older page');
+    old.close();
+    release();
+    await held;
   });
 });

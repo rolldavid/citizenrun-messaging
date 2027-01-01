@@ -9,6 +9,7 @@ import type {
   ProtectedContent,
   UnixSeconds,
   Uuid,
+  RecoveryState,
 } from '../types.ts';
 import { isShown } from './content.ts';
 import type { Kept } from './kept.ts';
@@ -23,7 +24,15 @@ import type {
   WaitReason,
 } from './rows.ts';
 import type { Why } from './rests.ts';
-import { hasMark, isAsked, isDeclined, keyOfText, onScreen } from './rows.ts';
+import {
+  hasMark,
+  isAsked,
+  isDeclined,
+  isOnScreen,
+  keyOfText,
+  onScreen,
+  restsForAnswer,
+} from './rows.ts';
 
 // What a screen draws of the protected chats: plain data, times in seconds, no key and no handle of the
 // core. Words, names and pictures of people are the application's.
@@ -33,6 +42,11 @@ export type ThisDevice = {
   state: DeviceState;
   /** The account has devices, and this one is none of them: it can be added. */
   hasOthers: boolean;
+  /**
+   * The server says that this account has no devices yet, and nobody can check that. With `startFresh` this one
+   * begins the list. Whoever has used private chats before has a passkey or another device, and not that.
+   */
+  hasNoList: boolean;
   /**
    * One of the account's devices is a phone, which can read the code of this one. The server says so and
    * nobody has checked it: it only decides which page is shown. Nothing is sent, opened or trusted
@@ -61,8 +75,22 @@ export type ThisDevice = {
    * change of keys as well. A fresh start of this device does not set it. Null: it never happened.
    */
   listChangedAt: UnixSeconds | null;
+  /**
+   * Somebody came back with a passkey: until then only that device changes the list. What this person has pressed
+   * here waits, and goes by itself. Null: nothing waits for it.
+   */
+  changesFrom: UnixSeconds | null;
+  /** The same for "Start fresh" on this device. */
+  freshFrom: UnixSeconds | null;
+  /** The time for that is over, and the server wants a new sign-in: then `startFresh` once more. */
+  wantsSignIn: boolean;
   /** Somebody answered the code of this device, and it did not fit: nothing was connected. */
   hasCodeFailed: boolean;
+  /**
+   * This device came back with a passkey, and nobody has said "Done" since (`settleReturn`): "Are these still
+   * yours?" Until then it alone changes the list. `passkey`: the one it came back with.
+   */
+  returned: { until: UnixSeconds; passkey: Uuid | null } | null;
   /** How the last round with the server ended. */
   round: 'ready' | 'offline' | 'full' | 'locked' | 'device' | 'failed';
 };
@@ -79,6 +107,40 @@ export type DeviceView = {
   lastSeenOn: string | null;
   /** In its first days it cannot remove the ones before it. */
   isNew: boolean;
+  /** The person takes it off here, and the server has not taken that yet: "Being removed". */
+  isLeaving: boolean;
+  /** Who put it on the list: itself, another device, or the passkey it came back with. */
+  addedBy: Uuid;
+};
+
+/** The sealed copy of the chats on the server, and the passkeys that open it. */
+export type CopyView = {
+  state: RecoveryState;
+  /** Those on the list. */
+  passkeys: readonly {
+    device: Uuid;
+    since: UnixSeconds;
+    /** The device that added it. */
+    addedBy: Uuid;
+    /** False: nobody has seen it open the copy. `checkPasskey` says whether it does. */
+    isChecked: boolean;
+    /** The person takes it off here, and the server has not taken that yet. */
+    isLeaving: boolean;
+  }[];
+  /**
+   * This device is new, and another one was there first: adding a passkey wants the touch of one on the list
+   * (`checkPasskey`) before. Without one on the list it can wait or be done on the older device.
+   */
+  needsTouch: boolean;
+  /** Texts of before are still on their way from the copy to this device. */
+  isComing: boolean;
+  /** The newest texts may be missing in it. */
+  isBehind: boolean;
+  isDamaged: boolean;
+  /** It has no more room: what is written now is not in it. */
+  isFull: boolean;
+  /** Parts that do not open here. They are tried again with every new key. */
+  closed: number;
 };
 
 export type ChatView = {
@@ -380,7 +442,7 @@ export async function threadView(
   const seen = view.isRequest || row === undefined ? null : await seenUpTo(kept, row);
   const lines: LineView[] = [];
   for (const { order, line } of rows) {
-    if (line.type === 'text' && line.sentAgainAs !== undefined) continue;
+    if (line.type === 'text' && !isOnScreen(line)) continue;
     lines.push(
       line.type === 'text'
         ? await textView(kept, order, line, outgoing, page, seen)
@@ -465,6 +527,9 @@ async function textView(
   const isOwn = from === kept.core.device.account;
   const isHidden = kept.blocked.has(from);
   const waiting = place === null ? outgoing.find((one) => one.message === message) : undefined;
+  const isOver = kept.chats.get(chat)?.isOver === true;
+  const isGivenUp = (word: OutgoingRow): boolean =>
+    word.state === 'refused' && (isOver || !restsForAnswer(word));
   const removing = isOwn
     ? outgoing.find(({ content: word }) => word.t === 'remove' && word.message === message)
     : undefined;
@@ -505,6 +570,6 @@ async function textView(
     isSeen: state === 'sent' && !mayBeUnread && place !== null && seen !== null && place <= seen,
     waitsFor: waiting?.waitsFor?.reason ?? null,
     refusal: waiting?.refusal ?? null,
-    removal: removing === undefined ? null : removing.state === 'refused' ? 'refused' : 'waiting',
+    removal: removing === undefined ? null : isGivenUp(removing) ? 'refused' : 'waiting',
   };
 }

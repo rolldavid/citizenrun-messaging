@@ -4,7 +4,7 @@ The messaging code of CitizenRun as a package of its own: direct messages, priva
 
 It holds the rules and the shapes of messaging and nothing of the application round it. Accounts, sessions, routes, the database connection, push credentials, people and public records stay in the application, which passes in what the package needs.
 
-Messages are not end-to-end encrypted yet. Encryption is being built in `packages/protected-core` and `packages/messaging/src/protected`; no release contains it, and nobody outside has examined it. See `SECURITY.md`.
+End-to-end encryption is being built in `packages/protected-core` and `packages/messaging/src/protected`. No release contains it. Previews do, and a test site uses it for chats between two people; every other chat can be read by the server that hosts it. Nobody outside the project has examined the encryption, and it follows a draft of a standard. Do not rely on it for a real conversation yet. See `SECURITY.md`.
 
 ## Layout
 
@@ -15,14 +15,14 @@ Messages are not end-to-end encrypted yet. Encryption is being built in `package
 
 ## Working on it
 
-You need Node (the version in `.nvmrc`) and pnpm.
+You need Node (the version in `.nvmrc`), pnpm, and `cargo` from rustup, which says which libraries are compiled in.
 
 ```sh
 pnpm install
 pnpm verify
 ```
 
-`pnpm verify` runs the formatter, the linter, the types, the tests, the licence check, the content check and the release check.
+`pnpm verify` runs the formatter, the linter, the types, the tests, the licence check, the check of the notices, the content check and the release check.
 
 The tests of the store need a Postgres server, as the application's version 17, and an account that may create databases:
 
@@ -40,4 +40,4 @@ An application installs one exact tarball and keeps its checksum in its lockfile
 
 ## Licence
 
-Apache License 2.0, see `LICENSE` and `NOTICE`. Where each file came from is in `PROVENANCE.md`. The licence grants no rights to the project's name or logo.
+Apache License 2.0, see `LICENSE` and `NOTICE`. Where each file came from is in `PROVENANCE.md`. The libraries of other people that are compiled in, with their licences, are in `THIRD_PARTY_NOTICES.txt`; `pnpm gen:notices` writes it after a change of a `Cargo.lock`, and every package carries it. The licence grants no rights to the project's name or logo.

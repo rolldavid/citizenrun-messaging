@@ -275,6 +275,8 @@ export class Kept {
   readonly #owed = new Map<string, StateWrite>();
   #turn: Promise<unknown> = Promise.resolve();
   onStored: (chats: readonly Uuid[]) => void = () => undefined;
+  /** Sees what a move has written before it is stored, and may add to it. */
+  onChange: (move: Move) => Promise<void> = () => Promise.resolve();
   /** The server fails on this chat again and again, or what it says of it makes no sense. */
   isNotOpened: (chat: Uuid) => boolean = () => false;
   /** What the texts of a chat wait for, and since when. Set by the engine. */
@@ -457,6 +459,7 @@ export class Kept {
       const move = new Move(this);
       try {
         const given = await work(move);
+        await this.onChange(move);
         await this.#store.write(this.#changesOf(move));
         this.#owed.clear();
         // Only a move that took something from the core says that it works.

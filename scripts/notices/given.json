@@ -1,0 +1,239 @@
+{
+  "rust": {
+    "version": "1.101.0",
+    "license": "(MIT OR Apache-2.0) AND Unicode-3.0 AND Apache-2.0 WITH LLVM-exception",
+    "texts": ["rust-MIT.txt", "Unicode-3.0.txt", "LLVM-exception.txt"],
+    "libraries": [
+      {
+        "name": "addr2line",
+        "version": "0.27.1",
+        "license": "Apache-2.0 OR MIT",
+        "file": "rust-addr2line.txt"
+      },
+      {
+        "name": "adler2",
+        "version": "2.0.1",
+        "license": "0BSD OR MIT OR Apache-2.0",
+        "file": "rust-adler2.txt"
+      },
+      {
+        "name": "cfg-if",
+        "version": "1.0.4",
+        "license": "MIT OR Apache-2.0",
+        "file": "rust-cfg-if.txt"
+      },
+      {
+        "name": "dlmalloc",
+        "version": "0.2.14",
+        "license": "MIT OR Apache-2.0",
+        "file": "rust-dlmalloc.txt"
+      },
+      {
+        "name": "gimli",
+        "version": "0.34.0",
+        "license": "MIT OR Apache-2.0",
+        "file": "rust-gimli.txt"
+      },
+      {
+        "name": "hashbrown",
+        "version": "0.17.1",
+        "license": "MIT OR Apache-2.0",
+        "file": "rust-hashbrown.txt"
+      },
+      {
+        "name": "libc",
+        "version": "0.2.191",
+        "license": "MIT OR Apache-2.0",
+        "file": "rust-libc.txt"
+      },
+      {
+        "name": "memchr",
+        "version": "2.8.3",
+        "license": "Unlicense OR MIT",
+        "file": "rust-memchr.txt"
+      },
+      {
+        "name": "miniz_oxide",
+        "version": "0.9.1",
+        "license": "MIT OR Zlib OR Apache-2.0",
+        "file": "rust-miniz_oxide.txt"
+      },
+      {
+        "name": "object",
+        "version": "0.39.1",
+        "license": "Apache-2.0 OR MIT",
+        "file": "rust-object.txt"
+      },
+      {
+        "name": "rustc-demangle",
+        "version": "0.1.28",
+        "license": "MIT OR Apache-2.0",
+        "file": "rust-rustc-demangle.txt"
+      }
+    ]
+  },
+  "crates": [
+    {
+      "name": "akd",
+      "version": "0.13.1",
+      "texts": [
+        {
+          "file": "akd-MIT.txt",
+          "from": "https://github.com/facebook/akd/blob/eccacc1a792e189a57f95e7acb8648c07be84eb0/LICENSE-MIT"
+        },
+        {
+          "file": "akd-APACHE.txt",
+          "from": "https://github.com/facebook/akd/blob/eccacc1a792e189a57f95e7acb8648c07be84eb0/LICENSE-APACHE"
+        }
+      ]
+    },
+    {
+      "name": "akd_core",
+      "version": "0.13.1",
+      "texts": [
+        {
+          "file": "akd-MIT.txt",
+          "from": "https://github.com/facebook/akd/blob/eccacc1a792e189a57f95e7acb8648c07be84eb0/LICENSE-MIT"
+        },
+        {
+          "file": "akd-APACHE.txt",
+          "from": "https://github.com/facebook/akd/blob/eccacc1a792e189a57f95e7acb8648c07be84eb0/LICENSE-APACHE"
+        }
+      ]
+    },
+    {
+      "name": "hpke-rs",
+      "version": "0.8.3",
+      "texts": [
+        {
+          "file": "MPL-2.0.txt",
+          "from": "https://www.mozilla.org/media/MPL/2.0/index.txt"
+        }
+      ]
+    },
+    {
+      "name": "hpke-rs-crypto",
+      "version": "0.8.1",
+      "texts": [
+        {
+          "file": "MPL-2.0.txt",
+          "from": "https://www.mozilla.org/media/MPL/2.0/index.txt"
+        }
+      ]
+    },
+    {
+      "name": "hpke-rs-rust-crypto",
+      "version": "0.8.1",
+      "texts": [
+        {
+          "file": "MPL-2.0.txt",
+          "from": "https://www.mozilla.org/media/MPL/2.0/index.txt"
+        }
+      ]
+    },
+    {
+      "name": "jni",
+      "version": "0.22.5",
+      "texts": [
+        {
+          "file": "jni-MIT.txt",
+          "from": "https://github.com/jni-rs/jni-rs/blob/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-MIT"
+        },
+        {
+          "file": "jni-APACHE.txt",
+          "from": "https://github.com/jni-rs/jni-rs/blob/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-APACHE"
+        }
+      ]
+    },
+    {
+      "name": "libcrux-intrinsics",
+      "version": "0.0.11",
+      "texts": [
+        {
+          "file": "libcrux-APACHE.txt",
+          "from": "https://github.com/celabshq/libcrux/blob/764247886d3fdd0868e9f3af5fc8120c2debfd94/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "libcrux-secrets",
+      "version": "0.0.9",
+      "texts": [
+        {
+          "file": "libcrux-APACHE.txt",
+          "from": "https://github.com/celabshq/libcrux/blob/764247886d3fdd0868e9f3af5fc8120c2debfd94/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "libcrux-sha3",
+      "version": "0.0.13",
+      "texts": [
+        {
+          "file": "libcrux-APACHE.txt",
+          "from": "https://github.com/celabshq/libcrux/blob/764247886d3fdd0868e9f3af5fc8120c2debfd94/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "libcrux-traits",
+      "version": "0.0.11",
+      "texts": [
+        {
+          "file": "libcrux-APACHE.txt",
+          "from": "https://github.com/celabshq/libcrux/blob/764247886d3fdd0868e9f3af5fc8120c2debfd94/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "openmls",
+      "version": "0.10.0",
+      "texts": [
+        {
+          "file": "openmls.txt",
+          "from": "https://github.com/openmls/openmls/blob/b6ba93c45caede1161d2397e1d346b819ba53d1c/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "openmls_basic_credential",
+      "version": "0.7.0",
+      "texts": [
+        {
+          "file": "openmls.txt",
+          "from": "https://github.com/openmls/openmls/blob/b6ba93c45caede1161d2397e1d346b819ba53d1c/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "openmls_memory_storage",
+      "version": "0.7.0",
+      "texts": [
+        {
+          "file": "openmls.txt",
+          "from": "https://github.com/openmls/openmls/blob/b6ba93c45caede1161d2397e1d346b819ba53d1c/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "openmls_rust_crypto",
+      "version": "0.7.0",
+      "texts": [
+        {
+          "file": "openmls.txt",
+          "from": "https://github.com/openmls/openmls/blob/b6ba93c45caede1161d2397e1d346b819ba53d1c/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "openmls_traits",
+      "version": "0.7.0",
+      "texts": [
+        {
+          "file": "openmls.txt",
+          "from": "https://github.com/openmls/openmls/blob/b6ba93c45caede1161d2397e1d346b819ba53d1c/LICENSE"
+        }
+      ]
+    }
+  ]
+}

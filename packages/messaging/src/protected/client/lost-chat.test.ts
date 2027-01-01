@@ -798,6 +798,37 @@ describe('a chat that the server gives back', () => {
       }
     },
   );
+  // The order is that in which they came, and nothing of it is missing. Below the last "(restarted)" it is
+  // the one they were written in.
+  it('after the other one was away: "restarted" stands between a later text and an older one', async () => {
+    const { ann, ben, chat } = await pair();
+    const first = [...world.office.chats].filter(([, { kind }]) => kind === 'dm');
+    ben.kill();
+    await ann.write(chat, 'three');
+    lose();
+    await world.pass(25 * HOUR);
+    // A text of yesterday does not go once more by itself.
+    await ann.write(chat, 'four');
+    await hours(1, ann);
+    await ben.restart();
+    await hours(1, ben, ann);
+    lose();
+    for (const [id, one] of first) world.office.chats.set(id, one);
+    await hours(2, ann, ben);
+    await ann.write(chat, 'five');
+    await hours(12, ann, ben);
+    expect(await ben.reads(await chatWith(ben, ann))).toEqual([
+      'other: one',
+      'me: two',
+      '(restarted)',
+      'other: four',
+      '(restarted)',
+      'other: three',
+      'other: five',
+    ]);
+    const shown = (await read(ann, ben)).filter((line) => line.startsWith('me: '));
+    expect(shown.map((line) => line.slice(4, 9).trim())).toEqual(['one', 'three', 'four', 'five']);
+  });
   it('instead of one that holds the word of a text taken back: the word goes once more', async () => {
     const { ann, ben, chat } = await pair();
     // Nothing on her device says any more that he has answered.

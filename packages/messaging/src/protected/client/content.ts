@@ -1,5 +1,5 @@
 import { PROTECTED_LIMITS } from '../types.ts';
-import type { ProtectedContent, ProtectedFile, Uuid } from '../types.ts';
+import type { ProtectedContent, ProtectedFile, TextBefore, Uuid } from '../types.ts';
 
 // What another device wrote is signed by it, and may still be anything: the application of the sender may
 // be another one. Only what is known is taken over, and nothing beside it.
@@ -67,7 +67,7 @@ export type OwnWord = Extract<
 export type OwnAccepted = { t: 'own_chat'; chat: Uuid; person: Uuid };
 export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
   if (!isFields(value)) return null;
-  const { t, contacts, chats, device, name, chat, place } = value;
+  const { t, contacts, chats, device, name, chat, place, onTheirWay } = value;
   if (t === 'own_summary')
     return isCount(contacts) && isCount(chats) ? { t, contacts, chats } : null;
   if (t === 'own_chat') {
@@ -75,7 +75,11 @@ export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
     const { chat: id, person } = chat;
     return isId(id) && isId(person) ? { t, chat: id, person } : null;
   }
-  if (t === 'own_cleared') return isId(chat) && isCount(place) ? { t, chat, place } : null;
+  if (t === 'own_cleared') {
+    if (!isId(chat) || !isCount(place)) return null;
+    const ids = Array.isArray(onTheirWay) ? onTheirWay.filter(isId) : [];
+    return { t, chat, place, onTheirWay: ids };
+  }
   return t === 'own_device' && isId(device) && isText(name, DEVICE_NAME)
     ? { t, device, name }
     : null;
@@ -98,6 +102,27 @@ const isWholeIn = (value: unknown): boolean =>
 export const maySend = (content: ProtectedContent, files: number): boolean =>
   isWholeIn(content) && readContent(content, files) !== null;
 
+/** Which texts one names that it was sent as before. Whatever else stands there says nothing. */
+const readBefore = (value: unknown): TextBefore[] => {
+  if (!Array.isArray(value) || value.length > PROTECTED_LIMITS.textsBefore) return [];
+  return value.flatMap((one): TextBefore[] => {
+    if (!isFields(one)) return [];
+    const { message, mark } = one;
+    return isId(message) && (mark === null || isText(mark, HASH)) ? [{ message, mark }] : [];
+  });
+};
+/** What a text names that is sent once more: this one, and those it named itself. */
+export const namesBefore = (
+  one: TextBefore,
+  { again = [] }: { again?: readonly TextBefore[] },
+): readonly TextBefore[] => [...again, one].slice(-PROTECTED_LIMITS.textsBefore);
+/** Whether two texts say the same. Only then may one stand for the other. */
+export const isSameText = (one: ProtectedContent | null, two: ProtectedContent | null): boolean =>
+  one?.t === 'text' &&
+  two?.t === 'text' &&
+  one.body === two.body &&
+  JSON.stringify(one.files) === JSON.stringify(two.files);
+
 /** What people write to each other. `null` when it is something else, or not whole. */
 export function readContent(value: unknown, handles: number): ProtectedContent | null {
   if (!isFields(value)) return null;
@@ -109,7 +134,9 @@ export function readContent(value: unknown, handles: number): ProtectedContent |
       const read = files.map((file) => fileOf(file, handles));
       const known = read.filter((file) => file !== null);
       if (known.length !== read.length || known.length > PROTECTED_LIMITS.filesPerText) return null;
-      return body === null && known.length === 0 ? null : { t, body, files: known };
+      if (body === null && known.length === 0) return null;
+      const again = readBefore(value['again']);
+      return { t, body, files: known, ...(again.length === 0 ? {} : { again }) };
     }
     case 'shared': {
       const { kind, id } = value;

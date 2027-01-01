@@ -45,6 +45,25 @@ pub struct LogState {
     pub root: Hex<32>,
 }
 
+/// A state of the log as a text names it. Together both parts take the 32 bytes that stood there for a root when
+/// no application had a log yet: one of then reads such a text and passes over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogWord {
+    pub epoch: u64,
+    /// Which log it is of: the start of the SHA-384 of its own key. A log that is begun anew is another one.
+    pub log: [u8; 4],
+    pub root: RootStart,
+}
+/// The first 28 bytes of a root. Two that differ and begin alike take about 2^112 tries.
+pub type RootStart = Hex<28>;
+impl LogState {
+    pub fn start(&self) -> RootStart {
+        let mut start = [0; 28];
+        start.copy_from_slice(&self.root.0[..28]);
+        Hex(start)
+    }
+}
+
 /// The place, the id and the mark of a text. A text before version 3 has no mark and names none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextAt {
@@ -83,7 +102,7 @@ pub struct Text {
     pub before: u32,
     pub own_list: (u32, Hash),
     pub seen: Seen,
-    pub log: Option<LogState>,
+    pub log: Option<LogWord>,
     pub files: Vec<FileKey>,
     pub body: Vec<u8>,
     /// Random bytes of this message, the same when it is sealed again. None before version 3.
@@ -113,9 +132,13 @@ impl Text {
             .files
             .iter()
             .fold(Writer::default(), |w, file| file.write(w));
-        let log = self
-            .log
-            .map(|log| Writer::default().u64(log.epoch).raw(&log.root.0).done());
+        let log = self.log.map(|word| {
+            Writer::default()
+                .u64(word.epoch)
+                .raw(&word.log)
+                .raw(&word.root.0)
+                .done()
+        });
         let version = match (self.seen, self.mark_key) {
             (Seen::Place(_), _) => 1,
             (Seen::Text(_), None) => 2,
@@ -219,8 +242,9 @@ impl Text {
                 })?)
             },
             log: r.opt(|r| {
-                Ok(LogState {
+                Ok(LogWord {
                     epoch: within(r.u64()?, TURN_MAX)?,
+                    log: r.array()?,
                     root: Hex(r.array()?),
                 })
             })?,

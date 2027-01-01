@@ -58,9 +58,16 @@ export type ChatRow = {
    */
   spare: { packages: readonly DevicePackage[]; since: UnixSeconds } | null;
   trouble: ChatTrouble | null;
+  /**
+   * The conversation was deleted here. What the sealed copy still brings of it stays away, also when no place was
+   * known at that time.
+   */
+  isCopyCleared?: boolean;
   /** The version of its people's lists this device has read, and the newest it heard of. */
   lists: number;
   newestLists: number;
+  /** The lowest number the server takes for the next period, after a restore; missing or null: one more. */
+  nextPeriod?: number | null;
   /** A text came since the keys of the chat were renewed. */
   wantsRenewal: boolean;
   /** Its devices are to be brought to the lists although nobody writes. */
@@ -89,6 +96,11 @@ export type ChatRow = {
    * newest text, and up to which place it had read them.
    */
   missed?: Readonly<Record<Uuid, { count: number; place: number }>>;
+  /**
+   * Of each device of the other one: how many it had missed when words that take a text back went once more
+   * because of it. Not the same as `missed`, which says of how many texts a line here has warned.
+   */
+  missedWords?: Readonly<Record<Uuid, number>>;
   /** In a chat of two: the text up to which this person has read, as far as any device knows. */
   read: Uuid | null;
   /** The same of the other one. */
@@ -321,6 +333,8 @@ export type TextRow = {
   isUnsure?: 'keys' | 'end' | 'place' | null;
   /** It was sent again under this id, and is not shown any more. */
   sentAgainAs?: Uuid;
+  /** Its author has sent it before, and the text from then is shown here. This one is not. */
+  isRepeat?: true;
   /** Where it stands in its chat while it waits to go once more: there again, should it not go. */
   stood?: {
     chat: Uuid;
@@ -334,6 +348,14 @@ export type TextRow = {
   /** Of an own text: when it was first taken back here. */
   removedAt?: UnixSeconds;
 };
+/** Nobody can say any more from which device a text of the sealed copy came. */
+export const NO_DEVICE: Uuid = '00000000-0000-0000-0000-000000000000';
+export const AGAIN = 'again';
+/** Under which id somebody has sent a text a second time that is not here. */
+export const keyOfAgain = (by: Uuid, message: Uuid): string => `${AGAIN}/${by}/${message}`;
+/** A text that was sent a second time is shown once. */
+export const isOnScreen = ({ sentAgainAs, isRepeat }: TextRow): boolean =>
+  sentAgainAs === undefined && isRepeat !== true;
 /**
  * The person took a text back and has deleted the conversation since. No word of the text is here: only what
  * it takes to say once more that it was taken back, should the server have lost that.
@@ -437,6 +459,8 @@ export type OutgoingRow = {
    * there. It keeps its id, by which whoever had it knows it again: with the day it can go no more.
    */
   goesAgain?: boolean;
+  /** Of a word that takes a text back: so often it came to a place that others had passed, and was said again. */
+  saidAgain?: number;
   replyTo: Uuid | null;
   /** As this device knew it when the answer was written: the text may be gone from here by then. */
   replyMark?: Hash | null;
@@ -450,3 +474,12 @@ export type OutgoingRow = {
 
 /** Texts without a place stand after all others. */
 export const UNPLACED = 1e15;
+
+/** A request takes so many texts, and no more before the other one has answered. */
+export const AWAITING_REPLY = 'awaiting_reply';
+/**
+ * A word that takes back a text of a request counts as one more text, and there may be no room for it. It
+ * rests until the other one has answered: nothing is asked meanwhile, and the texts behind it do not wait.
+ */
+export const restsForAnswer = ({ state, refusal, content }: OutgoingRow): boolean =>
+  state === 'refused' && refusal === AWAITING_REPLY && content.t === 'remove';

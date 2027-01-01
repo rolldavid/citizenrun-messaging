@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, posix, relative, sep } from 'node:path';
+import { NOTICES } from './content.ts';
 import { PACKAGE_DIR, ROOT, output } from './repo.ts';
 import { tarball } from './tarball.ts';
 
@@ -105,6 +106,7 @@ export function build(preview: string | null = null): Build {
       ['README.md', readFileSync(join(PACKAGE_DIR, 'README.md'))],
       ['LICENSE', readFileSync(join(ROOT, 'LICENSE'))],
       ['NOTICE', readFileSync(join(ROOT, 'NOTICE'))],
+      [NOTICES, readFileSync(join(ROOT, NOTICES))],
     ]);
     for (const entry of readdirSync(folder, { recursive: true, withFileTypes: true })) {
       if (entry.isFile()) {

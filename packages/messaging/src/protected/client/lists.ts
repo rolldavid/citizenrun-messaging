@@ -185,10 +185,12 @@ export class Lists {
     { was, now }: { was: Hash | null; now: Hash | null },
     at: UnixSeconds,
   ): Promise<void> {
-    for (const { chat, kind, people, status } of this.#kept.chats.values()) {
-      if (status === null || !people.includes(by)) continue;
+    for (const { chat, kind, people, status, outside } of this.#kept.chats.values()) {
+      // A device that came back has the texts of before, and is in none of its chats yet.
+      const stands = status ?? outside;
+      if (stands === null || !people.includes(by)) continue;
       // No two lines have the same order, also when several people have new ones at once.
-      const place = status.place + 0.25 + people.indexOf(by) / 20_000;
+      const place = stands.place + 0.25 + people.indexOf(by) / 20_000;
       const isPair = kind === 'dm' && by !== this.#core.device.account;
       if (isPair) await unsureAfterKeys(move, chat, { was, now });
       const note: NoteRow = { type: 'new_keys', chat, place, at, by, was };

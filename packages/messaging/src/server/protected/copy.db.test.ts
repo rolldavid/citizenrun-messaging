@@ -633,8 +633,8 @@ describe('the keys of a copy', () => {
     // Whoever went has nothing more of it, and nothing is written that they could open.
     expect(await read(one, { device: tablet })).toEqual([]);
     expect(await read(one)).toMatchObject([{ version: COPY_VERSIONS_MAX, isDue: true }]);
-    const next = piece(1, 2, COPY_VERSIONS_MAX);
-    expect(await write(one, next)).toMatchObject(no('copy_missing'));
+    const next = [piece(1, 2, COPY_VERSIONS_MAX), piece(0, 2, COPY_VERSIONS_MAX)];
+    expect(await write(one, ...next)).toMatchObject(no('copy_missing'));
   });
 
   it('go on in a new copy after the last one, with the full one set aside', async () => {
@@ -908,7 +908,7 @@ describe('the pieces of a copy', () => {
       [piece(2, 1, 1, 3), piece(0, 2, 1, 4)],
       [piece(3, 1, 1, 3), piece(0, 3, 1, 4)],
       [piece(2, 1, 2, 3), piece(0, 3, 1, 4)],
-      [piece(2, 1, 1, 3), piece(2, 1, 1, 3)],
+      [piece(2, 1, 1, 3), piece(2, 1, 1, 3), piece(0, 3, 1, 4)],
     ]) {
       expect(await write(one, ...pieces)).toEqual(moved);
     }
@@ -921,6 +921,33 @@ describe('the pieces of a copy', () => {
       replaced: 0,
       bytes: 0,
     });
+  });
+
+  it('go only with the front that names them, which may come alone', async () => {
+    const { one } = await withCopy();
+    const stored = () =>
+      db().execute<{ number: number; revision: number; data: Uint8Array }>(
+        sql`select number, revision, data from chat_copy_pieces where state = 'stored' order by number`,
+        'objects',
+      );
+    await write(one, piece(1, 1, 1, 11), piece(0, 2, 1, 2));
+    const before = [await stored(), await read(one)];
+    // A new one, one in the place of another, and both.
+    for (const pieces of [
+      [piece(2, 1, 1, 21)],
+      [piece(1, 2, 1, 12)],
+      [piece(1, 2, 1, 12), piece(2, 1, 1, 21)],
+    ]) {
+      expect(await write(one, ...pieces)).toEqual({ ...no('copy_invalid'), state: null });
+      expect([await stored(), await read(one)]).toEqual(before);
+    }
+    expect(await write(one)).toMatchObject(no('copy_invalid'));
+    expect(await write(one, piece(0, 3, 1, 3))).toMatchObject({ ok: true, added: 1 });
+    expect(await write(one, piece(1, 2, 1, 12), piece(0, 4, 1, 4))).toMatchObject({ ok: true });
+    expect(await stored()).toEqual([
+      { number: 0, revision: 4, data: bytes(4) },
+      { number: 1, revision: 2, data: bytes(12) },
+    ]);
   });
 
   it('are replaced so that nothing of the one before is left', async () => {
@@ -1036,15 +1063,15 @@ describe('the pieces of a copy', () => {
 
   it('go whole when somebody deletes, and their numbers do not come again', async () => {
     const { one } = await withCopy();
-    await write(one, ...[1, 2, 3].map((n) => piece(n, 1, 1, n, n)));
+    await write(one, ...[1, 2, 3].map((n) => piece(n, 1, 1, n, n)), piece(0, 2, 1, 1));
     const { object } = await hold(one, { number: 4 });
-    expect(await arrived(one, { number: 4 }, piece(0, 2, 1, 2))).toMatchObject({ ok: true });
-    expect(await takeAway(one, [2, 4], piece(0, 2, 1, 9))).toMatchObject(no('copy_moved'));
-    const front = piece(0, 3, 1, 3);
+    expect(await arrived(one, { number: 4 }, piece(0, 3, 1, 2))).toMatchObject({ ok: true });
+    expect(await takeAway(one, [2, 4], piece(0, 3, 1, 9))).toMatchObject(no('copy_moved'));
+    const front = piece(0, 4, 1, 3);
     expect(await takeAway(one, [2, 4], front)).toEqual({ ok: true });
     expect(await takeAway(one, [2, 4], front)).toEqual({ ok: true });
     const [copy] = await read(one);
-    expect(copy).toMatchObject({ highest: 4, revisions: { front: 3, highest: null } });
+    expect(copy).toMatchObject({ highest: 4, revisions: { front: 4, highest: null } });
     const copyId = copy?.id ?? '';
     const { pieces, more } = await readCopyPieces(db(), {
       copyId,
@@ -1062,27 +1089,29 @@ describe('the pieces of a copy', () => {
     expect(await drop(NOW)).toEqual([object]);
     // What was left of them is written behind the others.
     for (const number of [2, 4]) {
-      expect(await write(one, piece(number, 1, 1, 1))).toMatchObject(no('copy_moved'));
+      const again = [piece(number, 1, 1, 1), piece(0, 5, 1, 4)];
+      expect(await write(one, ...again)).toMatchObject(no('copy_moved'));
       expect(await hold(one, { number })).toMatchObject(no('copy_moved'));
     }
-    expect(await write(one, piece(5, 1, 1, 1), piece(0, 4, 1, 4))).toMatchObject({ ok: true });
+    expect(await write(one, piece(5, 1, 1, 1), piece(0, 5, 1, 4))).toMatchObject({ ok: true });
   });
 
   it('are not more than a copy may have', async () => {
     const { one } = await withCopy();
     await db().execute(sql`update chat_copies set bytes = ${COPY_BYTES_MAX - 1}`);
-    expect(await write(one, piece(1, 1, 1, 1, 2))).toMatchObject(no('copy_full'));
+    const larger = [piece(1, 1, 1, 1, 2), piece(0, 2, 1, 1)];
+    expect(await write(one, ...larger)).toMatchObject(no('copy_full'));
     expect(await hold(one, { number: 1, bytes: 2 })).toMatchObject(no('copy_full'));
     // One that is replaced by one as long takes no more room.
     expect(await write(one, piece(0, 2, 1, 1))).toMatchObject({ ok: true });
     await db().execute(sql`update chat_copies set bytes = 1, highest = ${COPY_PIECES_MAX}`);
-    const over = piece(COPY_PIECES_MAX + 1, 1, 1, 1);
-    expect(await write(one, over)).toMatchObject(no('copy_full'));
+    const over = [piece(COPY_PIECES_MAX + 1, 1, 1, 1), piece(0, 3, 1, 1)];
+    expect(await write(one, ...over)).toMatchObject(no('copy_full'));
   });
 
   it('are read the newest first, a few at a time', async () => {
     const { one } = await withCopy();
-    await write(one, ...[1, 2, 3, 4].map((n) => piece(n, 1, 1, n, n, n)));
+    await write(one, ...[1, 2, 3, 4].map((n) => piece(n, 1, 1, n, n, n)), piece(0, 2, 1, 1));
     const [{ id: copyId, highest } = { id: '', highest: 0 }] = await read(one);
     const page = async (before: number, limit: number, most: number) => {
       const { pieces, more } = await readCopyPieces(db(), {
@@ -1307,8 +1336,10 @@ describe('what no device of the list sealed', () => {
       const lines = { number: n + 1, revision: 1, lines: [] };
       const { bytes: sealed, ...place } = await core.recovery.piece(lines, SECONDS);
       const wrong = changed(sealed, 'piece', (it) => (it.by = randomUUID()));
-      expect(await put({ ...place, bytes: wrong })).toMatchObject(no('copy_invalid'));
-      expect(await put({ ...place, bytes: sealed })).toMatchObject({ ok: true });
+      const front = await core.recovery.front(`piece ${String(n)}`, SECONDS);
+      expect(await put({ ...place, bytes: wrong }, front)).toMatchObject(no('copy_invalid'));
+      expect(await put({ ...place, bytes: sealed }, front)).toMatchObject({ ok: true });
+      await core.recovery.taken(front.revision);
       const [kept] = await db().execute<{ state: Uint8Array | null }>(
         sql`select list_state as state from chat_identities where ${of}`,
         'objects',

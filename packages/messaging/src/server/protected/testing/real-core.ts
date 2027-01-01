@@ -89,6 +89,21 @@ export const realKit: Kit = {
       return { ...list.newest, identity: list.identity };
     });
   },
+  sealed: (account, entries, bytes) => {
+    let list = null;
+    let current: Uint8Array[] = [];
+    for (const entry of entries) {
+      try {
+        list = builtChecks.checkList(account, [...current, entry], Number.MAX_SAFE_INTEGER);
+        current = [...current, entry];
+      } catch {
+        list = builtChecks.checkList(account, [entry], Number.MAX_SAFE_INTEGER);
+        current = [entry];
+      }
+    }
+    if (list === null) throw new Error('There is no list.');
+    return builtChecks.checkSealed(list.state, bytes);
+  },
   forged: forgedList,
   proof: null,
 };

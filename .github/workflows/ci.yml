@@ -17,7 +17,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     services:
       postgres:
         # 17-alpine
@@ -39,6 +39,15 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # For the notices: cargo says what is compiled in, and where its texts are. It builds nothing.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-notices-${{ hashFiles('packages/*/Cargo.lock', 'packages/*/rust/Cargo.lock') }}
+      - run: rustup toolchain install
+        working-directory: packages/protected-core
       - run: pnpm verify
       - run: pnpm test:db
         env:

@@ -22,7 +22,12 @@ import type { SealedCheck } from './identities.ts';
 /** A piece in the row itself. A larger one is an object the device uploads. */
 export const COPY_SMALL_BYTES = PROTECTED_BYTES_MAX.copyPiece;
 export const COPY_PIECES_PER_WRITE = 4;
-export const COPY_WRITE_BYTES = 128 * 1024;
+/**
+ * What the pieces of one write weigh together. A piece goes only with the front that names it, so the largest of
+ * both have to fit, with room to spare: a write refused for its size would come again just as large, and
+ * nothing more would get into that copy. A client plans with the plain lines, and sealing adds 4 KB to each.
+ */
+export const COPY_WRITE_BYTES = 160 * 1024;
 /** A whole copy. */
 export const COPY_PIECES_MAX = 32_768;
 export const COPY_BYTES_MAX = 1024 * 1024 * 1024;
@@ -861,6 +866,10 @@ export async function writeCopyPieces(
 ): Promise<Written | NotWritten> {
   const { now } = input;
   const pieces = [...input.pieces].sort((one, two) => one.number - two.number);
+  if (pieces[0]?.number !== 0) {
+    // Without its front nobody finds a piece again once the device that wrote it is lost.
+    return { ok: false, code: 'copy_invalid', state: null };
+  }
   const writing = await holdToWrite(tx, input);
   if ('ok' in writing) {
     return writing;

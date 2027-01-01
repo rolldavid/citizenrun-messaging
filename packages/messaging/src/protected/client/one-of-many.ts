@@ -1,3 +1,5 @@
+import { StoreError } from './store.ts';
+
 // One core for an account and a device, however many pages are open. Two cores that both go on from the
 // same stored keys use a key twice. So one page holds the lock and runs the engine, and the others ask
 // it over a channel between the pages. When that page goes, the next one takes the lock, opens the
@@ -25,7 +27,16 @@ export type PagesHost = {
   /** `null` where there is only one page, as on a phone. */
   openChannel: ((name: string) => Channel) | null;
   newId: () => string;
+  /** Calls once after so many seconds; the answer takes it back. */
+  later: (seconds: number, work: () => void) => () => void;
 };
+
+/**
+ * A question with something in it that must not stay: it is asked of one engine and no second one. `forget`
+ * overwrites it, as soon as an engine has it, or after so many seconds without one. The question fails with `code`
+ * then, and also when that engine goes before it has answered.
+ */
+export type AskedOnce = { forSeconds: number; forget: () => void; code: string };
 
 /** What the one that runs answers to the rest. Both ways carry plain data only. */
 export interface Engine {
@@ -34,7 +45,7 @@ export interface Engine {
 }
 export interface OneOfMany {
   /** Asks the engine, here or in another page. */
-  ask(name: string, input: unknown): Promise<unknown>;
+  ask(name: string, input: unknown, once?: AskedOnce): Promise<unknown>;
   /** Whether the engine runs here. */
   isHolder(): boolean;
   close(): Promise<void>;
@@ -53,20 +64,24 @@ export class AskedError extends Error {
 }
 
 type Message =
-  | { is: 'ask'; id: string; name: string; input: unknown }
+  /** `isOnce`: it is done once, however often it arrives. */
+  | { is: 'ask'; id: string; name: string; input: unknown; isOnce: boolean }
+  /** The engine that runs under that name has the question. */
+  | { is: 'begun'; id: string; by: string }
   | { is: 'answer'; id: string; answer: unknown }
   | { is: 'failure'; id: string; code: string; detail: unknown }
   | { is: 'news'; news: unknown }
   /** A new page, which wants what all of them share. */
   | { is: 'hello' }
   /** A page runs the engine: whatever is unanswered is asked again. */
-  | { is: 'here'; shared: unknown }
+  | { is: 'here'; shared: unknown; by: string }
   /** The engine could not be opened. */
   | { is: 'not_here'; code: string };
 
 type Asked = {
   name: string;
   input: unknown;
+  once: (AskedOnce & { by: string | null; cancel: () => void }) | null;
   resolve: (answer: unknown) => void;
   reject: (error: AskedError) => void;
 };
@@ -86,7 +101,9 @@ export function oneOfMany(input: {
   const unanswered = new Map<string, Asked>();
   // Questions of other pages that are being answered: one that is asked again is not begun again.
   const underway = new Set<string>();
+  const doneOnce = new Set<string>();
   const ending = new AbortController();
+  const self = host.newId();
   let engine: Engine | null = null;
   let release: (() => void) | null = null;
   let isClosed = false;
@@ -94,24 +111,51 @@ export function oneOfMany(input: {
   const post = (message: Message): void => {
     if (!isClosed) channel?.postMessage(message);
   };
+  const ask = (id: string, { name: question, input: about, once }: Asked): void => {
+    post({ is: 'ask', id, name: question, input: about, isOnce: once !== null });
+  };
   const sayHere = (): void => {
-    post({ is: 'here', shared: shared?.give() ?? null });
+    post({ is: 'here', shared: shared?.give() ?? null, by: self });
   };
   const failureOf = (error: unknown): { code: string; detail: unknown } =>
-    // The words of anything unforeseen stay here: they may hold what was asked.
+    // Why a store does not open is for the page to say. The words of anything unforeseen stay here: they may hold what was asked.
     error instanceof AskedError
       ? { code: error.code, detail: error.detail }
-      : { code: 'failed', detail: null };
+      : error instanceof StoreError
+        ? { code: error.code, detail: null }
+        : { code: 'failed', detail: null };
   const settle = (id: string, how: (asked: Asked) => void): void => {
     const asked = unanswered.get(id);
     if (asked === undefined) return;
     unanswered.delete(id);
+    asked.once?.cancel();
+    if (asked.once?.by === null) asked.once.forget();
     how(asked);
+  };
+  /** That engine has what was asked: nothing of it stays here. */
+  const begun = (id: string, by: string): void => {
+    const asked = unanswered.get(id);
+    if (asked?.once == null || asked.once.by !== null) return;
+    asked.once.by = by;
+    asked.once.cancel();
+    asked.input = null;
+    // An engine of this page takes the thing itself, and overwrites it once it is where it belongs.
+    if (by !== self) asked.once.forget();
+  };
+  /** What only the engine before had goes to no other one: whoever asked has to ask anew. */
+  const wasOfAnother = (id: string, { once }: Asked, now: string): boolean => {
+    if (once === null || once.by === null || once.by === now) return false;
+    settle(id, ({ reject }) => {
+      reject(new AskedError(once.code));
+    });
+    return true;
   };
   const answerHere = (id: string, running: Engine): void => {
     const asked = unanswered.get(id);
-    if (asked === undefined) return;
-    running.answer(asked.name, asked.input).then(
+    if (asked === undefined || wasOfAnother(id, asked, self)) return;
+    const { name: question, input: about } = asked;
+    begun(id, self);
+    running.answer(question, about).then(
       (answer) => {
         settle(id, ({ resolve }) => {
           resolve(answer);
@@ -138,8 +182,10 @@ export function oneOfMany(input: {
     switch (message.is) {
       case 'ask': {
         const { id } = message;
-        if (engine === null || underway.has(id)) return;
+        if (engine === null || underway.has(id) || doneOnce.has(id)) return;
         underway.add(id);
+        if (message.isOnce) doneOnce.add(id);
+        post({ is: 'begun', id, by: self });
         engine
           .answer(message.name, message.input)
           .then(
@@ -153,6 +199,9 @@ export function oneOfMany(input: {
           .finally(() => underway.delete(id));
         return;
       }
+      case 'begun':
+        begun(message.id, message.by);
+        return;
       case 'answer':
         settle(message.id, ({ resolve }) => {
           resolve(message.answer);
@@ -171,8 +220,11 @@ export function oneOfMany(input: {
         return;
       case 'here':
         shared?.take(message.shared);
-        for (const [id, asked] of unanswered) {
-          post({ is: 'ask', id, name: asked.name, input: asked.input });
+        for (const [id, asked] of [...unanswered]) {
+          // A page of an older version does not say who it is, and that is not the one that has begun it.
+          if (asked.once !== null && asked.once.by === message.by) continue;
+          if (wasOfAnother(id, asked, message.by)) continue;
+          ask(id, asked);
         }
         return;
       case 'not_here':
@@ -225,16 +277,26 @@ export function oneOfMany(input: {
 
   return {
     isHolder: () => engine !== null,
-    ask: (question, about) =>
+    ask: (question, about, once) =>
       new Promise((resolve, reject) => {
         if (isClosed || ending.signal.aborted) {
+          once?.forget();
           reject(new AskedError('closed'));
           return;
         }
         const id = host.newId();
-        unanswered.set(id, { name: question, input: about, resolve, reject });
+        const giveUp = (): void => {
+          settle(id, () => {
+            reject(new AskedError(once?.code ?? 'failed'));
+          });
+        };
+        const asked: Asked = { name: question, input: about, once: null, resolve, reject };
+        if (once !== undefined) {
+          asked.once = { ...once, by: null, cancel: host.later(once.forSeconds, giveUp) };
+        }
+        unanswered.set(id, asked);
         if (engine !== null) answerHere(id, engine);
-        else post({ is: 'ask', id, name: question, input: about });
+        else ask(id, asked);
       }),
     async close() {
       if (!ending.signal.aborted) {

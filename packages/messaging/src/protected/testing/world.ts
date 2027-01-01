@@ -1,3 +1,4 @@
+import { toBase64Url } from '../client/bytes.ts';
 import { Engine } from '../client/engine.ts';
 import type { EngineNews } from '../client/engine.ts';
 import { httpPost } from '../client/http-post.ts';
@@ -6,7 +7,7 @@ import type { ChatOnScreen, Line } from '../client/rows.ts';
 import { memoryStore } from '../client/store-memory.ts';
 import type { DeviceStore } from '../client/store.ts';
 import { ProtectedError } from '../types.ts';
-import type { OpenCore, ProtectedContent, ProtectedCore, Uuid } from '../types.ts';
+import type { OpenCore, PasskeySecret, ProtectedContent, ProtectedCore, Uuid } from '../types.ts';
 import { kit } from './kit.ts';
 import { Office, messageIdAt } from './office.ts';
 import type { OfficeOfTests } from './office.ts';
@@ -183,6 +184,15 @@ export class Device {
   coreBreaks = (): boolean => false;
   /** How often each function of the core was called, by its last name. */
   readonly calls = new Map<string, number>();
+  #proved: { credential: string; touch: number } | null = null;
+  /** The passkey of that number is touched: the server has the proof, and the page the secret. */
+  touch(byte: number): PasskeySecret {
+    const credential = toBase64Url(Uint8Array.of(byte));
+    this.#proved = { credential, touch: (this.#proved?.touch ?? 0) + 1 };
+    return { type: 'prf', credential, output: new Uint8Array(32).fill(byte) };
+  }
+  /** This page has just made the account. */
+  mayBegin = true;
   /** Another core than the others have: an older application, until it is opened with the newer one. */
   openCore: OpenCore | null = null;
   /** How often a core was opened. */
@@ -191,6 +201,7 @@ export class Device {
   /** What was read and written since the system had its last turn. */
   #inARow = 0;
   #engine: Engine | null = null;
+  #last: Engine | null = null;
 
   constructor(world: WorldAt<OfficeOfTests>, account: Uuid, name = 'iPhone') {
     this.world = world;
@@ -199,6 +210,10 @@ export class Device {
     this.account = account;
   }
 
+  /** The one of now, or the last one there was: a request of a page that has ended may still arrive. */
+  get lastEngine(): Engine | null {
+    return this.#last;
+  }
   get engine(): Engine {
     if (this.#engine === null) throw new Error('This device is not open.');
     return this.#engine;
@@ -278,6 +293,7 @@ export class Device {
       account,
       session: this.session,
       device: () => this.#engine?.core.device.device ?? '',
+      passkey: () => this.#proved,
       onFrame: (frame) => {
         const engine = life.isOver ? null : this.#engine;
         if (engine === null) return;
@@ -311,9 +327,13 @@ export class Device {
         onUnforeseen: (error) => world.unforeseen.push(error),
         deviceName: this.name,
       },
-      { account, deviceClass: 'ios', onNews: (news) => this.news.push(news) },
+      {
+        ...{ account, deviceClass: 'ios', mayBegin: this.mayBegin },
+        onNews: (news) => this.news.push(news),
+      },
     );
     this.#engine = engine;
+    this.#last = engine;
     return engine;
   }
 

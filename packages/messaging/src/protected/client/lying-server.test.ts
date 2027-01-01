@@ -4,6 +4,7 @@ import { ACCEPT } from '../testing/office.ts';
 import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { fromBase64Url } from './bytes.ts';
+import { toBase64Url } from './bytes.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 import type { Move } from './kept.ts';
@@ -1344,5 +1345,72 @@ describe('a yes that the server denies after it has lost the chat', () => {
       await ben.engine.look();
     }
     expect(await ben.reads(await ben.engine.begin(ann.account))).toContain('other: three');
+  });
+});
+
+describe('a period that never was', () => {
+  it.each([
+    ['as the next one', 2],
+    ['as one far ahead', 40],
+  ])('keeps nobody out once the server is honest again: %s', async (_name, period) => {
+    const { ann, ben } = await people();
+    const chat = await pair(ann, ben);
+    await ben.write(chat, 'second');
+    await world.pass(60);
+    const there = world.office.chats.get(chat);
+    if (there === undefined) throw new Error('The server has no such chat.');
+    const before = there.envelopes.length;
+    const place = (there.envelopes.at(-1)?.place ?? 0) + 1;
+    const empty = { message: null, bytes: null, removeHash: null, at: world.office.now };
+    there.envelopes.push({ ...empty, kind: 'start', place, period, epoch: 1 });
+    await ann.engine.look();
+    await world.pass(600);
+    there.envelopes.splice(before, 1);
+    await ann.write(chat, 'from her');
+    for (let hour = 0; hour < 48; hour += 1) {
+      for (const who of [ann, ben]) await who.engine.look();
+      await world.pass(3_600);
+    }
+    await ben.write(chat, 'from him');
+    await world.pass(3_600);
+    expect(await ben.reads(chat)).toContain('other: from her');
+    expect(await ann.reads(chat)).toContain('other: from him');
+  });
+
+  it('keeps nobody out whose invitation to one that did begin is gone', async () => {
+    const { ann, ben } = await people();
+    const chat = await pair(ann, ben);
+    await ben.write(chat, 'second');
+    await world.pass(60);
+    const there = world.office.chats.get(chat);
+    if (there === undefined) throw new Error('The server has no such chat.');
+    const { id } = ann;
+    ann.kill();
+    // A change nobody can read: he begins the next period, and invites her.
+    const place = (there.envelopes.at(-1)?.place ?? 0) + 1;
+    const { period, epoch } = there;
+    const bytes = toBase64Url(new Uint8Array(300).fill(7));
+    const at = world.office.now;
+    there.envelopes.push({
+      ...{ kind: 'change', message: null, removeHash: null },
+      ...{ place, period, epoch, bytes, at },
+    });
+    await ben.write(chat, 'in the next one');
+    for (let hour = 0; hour < 3; hour += 1) {
+      await ben.engine.look();
+      await world.pass(3_600);
+    }
+    expect(world.office.chats.get(chat)?.period).toBe(period + 1);
+    world.office.chats.get(chat)?.invitations.delete(id);
+    await ann.restart();
+    await ann.write(chat, 'from her');
+    for (let hour = 0; hour < 48; hour += 1) {
+      for (const who of [ann, ben]) await who.engine.look();
+      await world.pass(3_600);
+    }
+    await ben.write(chat, 'from him');
+    await world.pass(3_600);
+    expect(await ben.reads(chat)).toContain('other: from her');
+    expect(await ann.reads(chat)).toContain('other: from him');
   });
 });

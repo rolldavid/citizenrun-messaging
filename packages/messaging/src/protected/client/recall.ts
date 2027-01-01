@@ -1,0 +1,95 @@
+import type { HistoryLine, OwnChatNote, UnixSeconds, Uuid } from '../types.ts';
+import { fromBase64Url } from './bytes.ts';
+import { isSameText } from './content.ts';
+import type { Move } from './kept.ts';
+import { NO_DEVICE, isOnScreen, keyOfAgain, newChat, writtenForIn } from './rows.ts';
+import type { ChatRow, TextRow } from './rows.ts';
+
+// What a device that came back takes over from the sealed copy: the chats first, so that nobody who writes is
+// a stranger, and then the texts, the newest first.
+
+/** Texts from the copy have no place in the chat as it is now. They stand above all of it, by their time. */
+const ABOVE_ALL = 10_000_000_000;
+
+/** Null: there is nobody in it who could be named. */
+function chatFrom(note: OwnChatNote): ChatRow | null {
+  const { chat, kind, people, person, period, isRequest, waitsForYes, readPlace } = note;
+  if (kind === 'own' || (kind === 'dm' && person === null)) return null;
+  return {
+    ...newChat(chat, kind),
+    ...{ people, isRequest, waitsForYes, readPlace },
+    isAccepted: !waitsForYes,
+    outside: { period, place: 0 },
+  };
+}
+/**
+ * The chats as the copy names them. The server had the later one of two with one person last, and the id of the
+ * other one leads there. One that is here already stays as it is.
+ */
+export function recallChats(move: Move, notes: readonly OwnChatNote[]): void {
+  const withPerson = new Map<Uuid, Uuid>();
+  for (const { kind, person, chat } of notes) {
+    if (kind === 'dm' && person !== null) withPerson.set(person, chat);
+  }
+  for (const note of notes) {
+    if (move.chat(note.chat) !== null) continue;
+    const row = chatFrom(note);
+    if (row === null) continue;
+    const later = note.person === null ? undefined : withPerson.get(note.person);
+    if (note.kind !== 'dm' || later === undefined || later === note.chat) move.putChat(row);
+  }
+  for (const { chat, kind, person } of notes) {
+    const later = kind === 'dm' && person !== null ? withPerson.get(person) : undefined;
+    const isLed = later !== undefined && later !== chat && move.chat(chat) === null;
+    if (isLed && move.leadOf(chat) === null && move.chat(later) !== null)
+      move.leaveFor(chat, later);
+  }
+}
+
+/** One text of the copy, into the chat it stands in now. `at`: how far down it was in its piece. */
+export async function recallText(
+  move: Move,
+  chat: Uuid,
+  line: HistoryLine,
+  at: number,
+): Promise<'taken' | 'here' | 'deleted' | 'unknown'> {
+  const row = move.chat(chat);
+  const { account } = move.device;
+  if (row === null || row.kind === 'own') return 'unknown';
+  if (!row.people.includes(line.from)) return 'unknown';
+  // The conversation was deleted here since this device came back.
+  if (row.cleared > 0 || row.isCopyCleared === true) return 'deleted';
+  const known = await move.textOf(chat, line.from, line.message);
+  if (known.row !== null) return 'here';
+  // Its author has sent it once more, and that one was faster than the copy.
+  const second = (await move.get('notes', keyOfAgain(line.from, line.message))) as Uuid | null;
+  if (second !== null) {
+    const { row: later } = await move.textOf(chat, line.from, second);
+    if (later !== null && isOnScreen(later) && isSameText(later.content, line.content))
+      return 'here';
+  }
+  const { message, time, replyTo, replyMark = null, mark = null, content } = line;
+  const isOwn = line.from === account;
+  const order = time - ABOVE_ALL + Math.min(at, 9_999) / 10_000;
+  const text: TextRow = {
+    type: 'text',
+    ...{ key: known.key, chat, message, time, replyTo, replyMark, content },
+    from: { account: line.from, device: NO_DEVICE },
+    place: order,
+    files: line.files.flatMap((file) => fromBase64Url(file) ?? []),
+    state: isOwn ? 'sent' : 'read',
+    contentHash: null,
+    ...(mark === null ? {} : { marks: [mark] }),
+    removeToken: null,
+    writtenFor: isOwn ? writtenForIn(row, account) : null,
+  };
+  move.putText(text, order);
+  if (row.last === null || row.last.place < order) {
+    const last = { message, from: line.from, time, place: order, content };
+    move.changeChat(chat, { last });
+  }
+  return 'taken';
+}
+/** Whether a text can no longer come to this device in any other way. */
+export const isFromBefore = (line: HistoryLine, cameAt: UnixSeconds): boolean =>
+  line.time <= cameAt;

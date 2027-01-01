@@ -58,7 +58,7 @@ export function checkedPackage(
   }
 }
 
-export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'newId'>) {
+export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'emit' | 'newId'>) {
   /** Stores what the device sent. The newest `packagesPerDevice` stay, and the newest last resort one. */
   async function storePackages(
     tx: Tx,
@@ -111,8 +111,10 @@ export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'newId'>) {
             order by expires_at desc, id offset ${PROTECTED_LIMITS.packagesPerDevice})`,
     );
     if (!before && packages.length > 0) {
-      // Nobody could bring it into a chat until now.
+      // Nobody could bring it into a chat until now. The others were told of its entry, and may have
+      // looked before this.
       await noteAccountMoved(tx, device.accountId);
+      await host.emit(tx, { t: 'chat_devices', u: device.accountId });
     }
     return { ok: true, left: await countPackages(tx, device.id, now) };
   }

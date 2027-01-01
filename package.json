@@ -16,12 +16,14 @@
     "test:db": "vitest run --config vitest.db.config.ts",
     "test:checks": "vitest run --config vitest.checks.config.ts",
     "check:licenses": "node scripts/check-licenses.ts",
+    "check:notices": "node scripts/notices.ts --check",
+    "gen:notices": "node scripts/notices.ts",
     "check:content": "node scripts/check-content.ts",
     "check:release": "node scripts/check-release.ts",
     "compare:source": "node scripts/compare-source.ts",
     "pack:release": "node scripts/pack-release.ts",
     "pack:preview": "node scripts/pack-preview.ts",
-    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm check:licenses && pnpm check:content && pnpm check:release"
+    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm check:licenses && pnpm check:notices && pnpm check:content && pnpm check:release"
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",

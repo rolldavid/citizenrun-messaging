@@ -67,6 +67,8 @@ async function lies(of: Uuid): Promise<{ begin: () => void; end: () => void }> {
   const { entry } = await stranger.lists.first(office.now);
   return {
     begin: () => {
+      // Only a server that lies gives the change to a device that stands on no list any more.
+      office.givesToAnyone = true;
       say([Buffer.from(entry).toString('base64url')], 9_000);
     },
     end: () => {
@@ -189,9 +191,8 @@ describe('a request nobody has accepted', () => {
     await ben.engine.kept.move(async (move) => {
       await ben.engine.kept.open(chat);
       const now = world.office.now;
-      const { chats } = ben.engine.core;
-      const { request } = await chats.status(chat, now);
-      const { status } = move.took(await chats.acceptRequest(chat, request, now));
+      const { request } = await ben.engine.core.chats.status(chat, now);
+      const { status } = move.took(await ben.engine.core.chats.acceptRequest(chat, request, now));
       move.changeChat(chat, { status, isRequest: false, isAccepted: true });
       move.changeChat(chat, { isAccepted: false });
     });
