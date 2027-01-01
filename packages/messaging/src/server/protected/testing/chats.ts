@@ -281,7 +281,7 @@ export async function joinRoom(
       sql`insert into room_members (room_id, user_id, entry, role)
           values (${room}::uuid, ${account}::uuid, 'invite', ${role})`,
     );
-    await noteRoomMoved(tx, room);
+    await noteRoomMoved(tx, room, [account]);
   });
 }
 

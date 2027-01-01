@@ -616,7 +616,8 @@ export class Desk implements OfficeOfTests {
       const queue = await readQueueOfDevice(this.db, { ...at, queueId: id, sees });
       if (queue === null) no('not_found');
       const known = query['known'];
-      const asked = { viewer: me.account, now: this.#date() };
+      const onlyMoved = query['only'] === 'moved';
+      const asked = { viewer: me.account, now: this.#date(), onlyMoved };
       return readPeople(this.db, id, known === undefined ? null : Number(known), asked);
     },
     'POST /chat-queues/envelopes': async (me, { body }) => {
