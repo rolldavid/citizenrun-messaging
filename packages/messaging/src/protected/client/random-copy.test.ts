@@ -7,7 +7,7 @@ import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 
 // Two devices write one sealed copy while requests and answers are lost, pages end in the middle and one of the
-// two is taken off. A piece goes only with the front that names it (D-1244): one that no front names is there
+// two is taken off. A piece goes only with the front that names it: one that no front names is there
 // and lost to everybody, once the device that wrote it has gone. So in the end a passkey alone, with no device
 // left, has to bring back every text. A run is told by its seed. More of them: PROTECTED_SEEDS=1000:500.
 

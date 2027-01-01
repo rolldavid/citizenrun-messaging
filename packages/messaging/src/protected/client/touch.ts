@@ -70,7 +70,7 @@ export class Touch {
    */
   async sign<T>(signed: (touch: PasskeyTouch | null) => Promise<T>): Promise<T> {
     const held = this.#held;
-    if (held === null || held.until <= this.#now()) return signed(null);
+    if (held === null || !this.isHeld()) return signed(null);
     try {
       return await signed(held.touch);
     } catch (error) {
@@ -78,6 +78,11 @@ export class Touch {
       if (!isOfTouch) throw error;
       return signed(null);
     }
+  }
+
+  /** Somebody has touched one for the next change. */
+  isHeld(): boolean {
+    return this.#held !== null && this.#held.until > this.#now();
   }
 
   /** The change it was for is done, or another one is touched. */

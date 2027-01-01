@@ -65,6 +65,8 @@ describe('the touch of a passkey', () => {
 
   it('takes a passkey off the list, also the very one that was touched', async () => {
     const { phone } = await two();
+    // After the hour in which only the one that came back changes the list.
+    await world.pass(3_600);
     expect(await phone.engine.places.addPasskey(phone.touch(2))).toMatchObject({ opens: true });
     await world.pass(60);
     const [first = '', second = ''] = await passkeysOf(phone);
@@ -109,6 +111,8 @@ describe('the touch of a passkey', () => {
 
   it('keeps nobody from what the device may do alone, whatever the server gives for it', async () => {
     const { phone, web } = await two();
+    // After the hour in which only the one that came back changes the list.
+    await world.pass(3_600);
     for (const row of world.office.copies.passkeysOf(phone.account)) row.sealed = 'AAAA';
     await phone.engine.places.checkPasskey(phone.touch(1));
     await chatsOf(phone.engine).removeDevice({ device: web.id });

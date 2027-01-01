@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
+import type { Uuid } from '../types.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 
@@ -102,6 +103,119 @@ describe('taking a device off in the hour after somebody came back', () => {
     // The person presses once more.
     await chatsOf(ann.engine).removeDevice({ device: web.id });
     expect(await listOf(ann)).toEqual([ann.id]);
+  });
+});
+
+describe('somebody else came back with the passkey', () => {
+  /** Ann reads at her phone. Two weeks later a browser is on her list that is not hers. */
+  async function comes(): Promise<{ ann: Device; ben: Device; other: Device; chat: Uuid }> {
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await world.pass(60);
+    await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
+    await ann.engine.places.addPasskey(ann.touch(1));
+    await world.pass(14 * 24 * HOUR);
+    const other = await world.device('ann', 'Other');
+    await other.engine.places.comeBack(other.touch(1), null);
+    await world.pass(120);
+    expect(await listOf(ann)).toEqual([ann.id, other.id]);
+    return { ann, ben, other, chat };
+  }
+  const removes = (who: Device, one: Device): Promise<string> =>
+    chatsOf(who.engine)
+      .removeDevice({ device: one.id })
+      .then(
+        () => 'removed',
+        (error: unknown) => (error as { reason?: string }).reason ?? String(error),
+      );
+  const touches = (who: Device) => chatsOf(who.engine).checkPasskey({ secret: who.touch(1) });
+
+  it('goes at once when the person presses again after a touch, and reads nothing from then on', async () => {
+    const { ann, ben, other, chat } = await comes();
+    expect(await removes(ann, other)).toBe('wait_after_return');
+    await ben.write(chat, 'before');
+    await world.pass(60);
+    expect(await other.reads(chat)).toContain('other: before');
+    expect(await touches(ann)).toMatchObject({ opens: true });
+    expect(await removes(ann, other)).toBe('removed');
+    await world.pass(60);
+    expect(await listOf(ann)).toEqual([ann.id]);
+    expect(await leavingOf(ann)).toEqual([]);
+    await ben.write(chat, 'after');
+    await world.pass(HOUR);
+    expect(await other.reads(chat)).not.toContain('other: after');
+    expect(await ann.reads(chat)).toEqual(['me: one', 'other: before', 'other: after']);
+  });
+  it('goes after a touch also when the application was closed since the first press', async () => {
+    const { ann, other } = await comes();
+    expect(await removes(ann, other)).toBe('wait_after_return');
+    await ann.restart();
+    await touches(ann);
+    expect(await removes(ann, other)).toBe('removed');
+    expect(await listOf(ann)).toEqual([ann.id]);
+  });
+  it('goes by itself after the hour when nobody touches a passkey, under the entry it was signed in', async () => {
+    const { ann, other } = await comes();
+    expect(await removes(ann, other)).toBe('wait_after_return');
+    expect(await removes(ann, other)).toBe('wait_after_return');
+    await world.pass(HOUR - 600);
+    expect(await listOf(ann)).toEqual([ann.id, other.id]);
+    await world.pass(900);
+    expect(await listOf(ann)).toEqual([ann.id]);
+  });
+  it('forgets nothing that waits behind the one with a touch', async () => {
+    const ann = await world.device('ann');
+    const web = await link(ann, 'Browser');
+    await ann.engine.places.addPasskey(ann.touch(1));
+    await world.pass(14 * 24 * HOUR);
+    const other = await world.device('ann', 'Other');
+    await other.engine.places.comeBack(other.touch(1), null);
+    await world.pass(120);
+    expect(await removes(ann, web)).toBe('wait_after_return');
+    await touches(ann);
+    expect(await removes(ann, other)).toBe('removed');
+    await world.pass(60);
+    expect(await listOf(ann)).toEqual([ann.id, web.id]);
+    expect(await leavingOf(ann)).toEqual([web.id]);
+    await world.pass(HOUR);
+    expect(await listOf(ann)).toEqual([ann.id]);
+  });
+  it('makes the next key of the copy after the hour, and does not ask for it again and again', async () => {
+    const ann = await world.device('ann');
+    const web = await link(ann, 'Browser');
+    await ann.engine.places.addPasskey(ann.touch(1));
+    await world.pass(14 * 24 * HOUR);
+    const other = await world.device('ann', 'Other');
+    await other.engine.places.comeBack(other.touch(1), null);
+    other.kill();
+    await world.pass(60);
+    await chatsOf(web.engine).leave({ withoutCopy: true });
+    world.office.asked();
+    await world.pass(HOUR - 120);
+    const asked = world.office.asked(ann.account).filter((route) => route === 'POST /chat-copy');
+    expect(asked.length).toBeLessThanOrEqual(2);
+    expect((await ann.engine.places.copy()).recovery.state).toBe('unavailable_here');
+    await world.pass(HOUR);
+    expect((await ann.engine.places.copy()).recovery.state).toBe('ready');
+  });
+  it('lets a passkey that waits to go wait on behind it', async () => {
+    const { ann, other } = await comes();
+    await touches(other);
+    await other.engine.places.addPasskey(other.touch(2));
+    await world.pass(60);
+    const { passkeys } = (await ann.engine.places.copy()).recovery;
+    const added = passkeys.find(({ addedBy }) => addedBy === other.id)?.device ?? '';
+    await expect(ann.engine.places.removePasskey(added)).rejects.toMatchObject({
+      reason: 'wait_after_return',
+    });
+    expect(await ann.engine.places.leavingPasskey()).toBe(added);
+    await touches(ann);
+    expect(await removes(ann, other)).toBe('removed');
+    expect(await ann.engine.places.leavingPasskey()).toBe(added);
+    await world.pass(HOUR + 60);
+    expect((await ann.engine.places.copy()).recovery.passkeys).toHaveLength(1);
+    expect(await ann.engine.places.leavingPasskey()).toBe(null);
   });
 });
 
