@@ -1366,6 +1366,13 @@ describe('the core of tests', () => {
     await expect(
       cat.core.chats.acceptRequest(group, status.said ?? null, NOW),
     ).rejects.toMatchObject({ code: 'request_changed' });
+    // Places that go on far above tell of a server that was set back: a change may be lost.
+    cat.keep((await saysYes(cat.core, group)).writes);
+    const after = await putIn(null);
+    await cat.read(group);
+    place += 18_000_000_000;
+    cat.keep((await after()).writes);
+    await isAsked();
     expect((await ben.core.chats.status(group, NOW)).state).not.toBe('request');
   });
 

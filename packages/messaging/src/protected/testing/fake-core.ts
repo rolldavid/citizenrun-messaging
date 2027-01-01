@@ -2689,7 +2689,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       refuse('wrong_period');
     }
     const isByOthers = binding.kind !== 'own' && tree.by.account !== account;
-    const isAnew = old !== undefined && wasOut(old, binding, tree.epoch);
+    const isAnew = old !== undefined && wasOut(old, binding, tree.epoch, join.place);
     const isPutIn = isByOthers && !hasSaidSo && isAnew;
     const waitsForYes = old === undefined ? isByOthers : old.waitsForYes || isPutIn;
     const at = tree.members.findIndex(isMine);
@@ -2736,7 +2736,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     forgetShown(binding.chat);
   }
   /** Whether the person was out of a group since, or may have been: a number can come again. */
-  function wasOut(old: StoredChat, next: ChatBinding, epoch: number): boolean {
+  function wasOut(old: StoredChat, next: ChatBinding, epoch: number, place: number): boolean {
     const { kind, roster } = next;
     const own = (people: People) => people.find((person) => person.account === account);
     const [before, now] = [own(old.binding.roster), own(roster)];
@@ -2745,11 +2745,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const isSame = before.role === now.role || old.leaving.includes(account);
     if (before.since !== now.since && isSame) return true;
     // The first number is given once. Any other can be a new one, unless every change up to here was read. Within
-    // a period the epoch says so, for a place is the server's word.
+    // a period the epoch says so, for a place is the server's word. Places far above, or below, tell of a server that
+    // was set back: a change can be lost whose epoch comes again.
     const known = old.outAt ?? old.epoch;
     const isNext =
       next.period === old.binding.period
-        ? epoch === known || epoch === known + 1
+        ? (epoch === known || epoch === known + 1) &&
+          place >= old.place &&
+          place - old.place <= 4_294_967_295
         : next.previousPlace === old.place;
     return now.since > 1 && !(isNext && old.state !== 'broken' && !old.isBehind);
   }

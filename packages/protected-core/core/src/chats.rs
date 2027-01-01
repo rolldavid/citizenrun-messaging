@@ -1964,7 +1964,7 @@ impl Core {
         // Somebody new asks first. A chat that is known goes on as it was, and so do the own devices. Whoever
         // was out of a group as a person is asked anew.
         let is_by_others = binding.kind != Kind::Own && by.name.account != own.account;
-        let is_anew = self.is_put_in_anew(&binding, &roster, &own.account, epoch)?;
+        let is_anew = self.is_put_in_anew(&binding, &roster, &own.account, (epoch, input.place))?;
         let is_put_in = is_by_others && !has_said_so && is_anew;
         let waits_for_yes = old
             .as_ref()
@@ -2012,7 +2012,7 @@ impl Core {
         binding: &Binding,
         roster: &Roster,
         own: &Id,
-        epoch: u64,
+        (epoch, place): (u64, u64),
     ) -> Result<bool> {
         let Some(chat) = self.chats.get(&binding.chat) else {
             return Ok(false);
@@ -2032,7 +2032,8 @@ impl Core {
         }
         // The first number is given once, to those with whom the group began. Any other may be a new one, also
         // when it is the same, unless this device has read every change up to here. Within a period the keys vouch
-        // for that, by the epoch: a place is the server's word.
+        // for that, by the epoch: a place is the server's word. But places that go on far above, or below, tell of a
+        // server that was set back, and with it a change can be lost whose epoch comes again.
         let is_next = if binding.period == chat.binding.period {
             // While an own start waits, the group at hand is that of the next period, and says nothing here.
             let at_hand = self.chats.get(&binding.chat);
@@ -2043,7 +2044,8 @@ impl Core {
                 .out_at
                 .or(of_group.map(|group| group.epoch().as_u64()));
             let after = known.and_then(|known| epoch.checked_sub(known));
-            after.is_some_and(|after| after <= 1)
+            let on = place.checked_sub(chat.meta.place);
+            after.is_some_and(|after| after <= 1) && on.is_some_and(|on| on <= u32::MAX.into())
         } else {
             binding.previous_place == Some(chat.meta.place)
         };
