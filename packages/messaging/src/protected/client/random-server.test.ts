@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { ProtectedRoutes, Uuid } from '../types.ts';
 import { kit } from '../testing/kit.ts';
 import { ACCEPT } from '../testing/office.ts';
+import { randomFrom } from '../testing/random.ts';
+import type { Random } from '../testing/random.ts';
 import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import { chatsOf } from './chats.ts';
@@ -27,7 +29,6 @@ type Fetched = ProtectedRoutes['POST /chat-queues/envelopes']['answer'];
 type Invitation = ProtectedRoutes['GET /chat-queues/{id}/invitation']['answer'];
 type Queues = ProtectedRoutes['GET /chat-queues']['answer'];
 type Packages = ProtectedRoutes['POST /chat-packages']['answer'];
-type Random = { (below: number): number; of: <T>(all: readonly T[]) => T };
 
 const MINUTE = 60;
 const DAY = 86_400;
@@ -35,23 +36,6 @@ const [FROM = 1, COUNT = 50] = (process.env['PROTECTED_SEEDS'] ?? '')
   .split(':')
   .map(Number)
   .filter(Boolean);
-
-/** The same numbers for the same seed. */
-function randomFrom(seed: number): Random {
-  let state = seed >>> 0;
-  const next = (below: number): number => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let mixed = Math.imul(state ^ (state >>> 15), state | 1);
-    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
-    return ((mixed ^ (mixed >>> 14)) >>> 0) % below;
-  };
-  const of = <T>(all: readonly T[]): T => {
-    const one = all[next(all.length)];
-    if (one === undefined) throw new Error('nothing to take from');
-    return one;
-  };
-  return Object.assign(next, { of });
-}
 
 /** What a server can do to an answer that brings envelopes. */
 const ENVELOPES: Record<
