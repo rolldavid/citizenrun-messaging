@@ -313,7 +313,7 @@ function unconfirmedOf(why: Why | null): ChatView['unconfirmed'] {
 }
 /** What stands still for a reason of its own, in the words of the core. */
 function standingOf(
-  { status, trouble, isNew, outside, isOver }: ChatRow,
+  { status, trouble, isNew, outside, isOver, isGone = false }: ChatRow,
   asks: boolean,
   { other, why }: { other: Uuid | null; why: Why | null },
 ): Pick<ChatView, 'state' | 'waitsFor'> {
@@ -334,7 +334,9 @@ function standingOf(
     return { state: asks ? 'request' : isOpen ? 'active' : 'starting', waitsFor: [] };
   }
   if (asks) return { state: 'request', waitsFor: [] };
-  return { state: status.state, waitsFor: status.waitsFor };
+  const waitsFor = status.waitsFor.filter(({ reason }) => !isGone || reason !== 'log_differs');
+  const isOnlyGone = waitsFor.length === 0 && status.waitsFor.length > 0;
+  return { state: isOnlyGone ? 'active' : status.state, waitsFor };
 }
 
 /** A text on its way. Whatever holds it up, it waits, until the person is asked. */

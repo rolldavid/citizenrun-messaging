@@ -1267,7 +1267,12 @@ function fakeCore(
     if (proof.state.epoch < newest || now - proof.time > PROTECTED_LIMITS.logStateFreshSeconds) {
       return refuse('list_older');
     }
-    const found = fromBytes<Proof>(proof.bytes, 'proof');
+    let found: Proof;
+    try {
+      found = fromBytes<Proof>(proof.bytes, 'proof');
+    } catch {
+      return refuse('log_proof_invalid');
+    }
     if (
       JSON.stringify(found.name) !== JSON.stringify(name) ||
       JSON.stringify(found.state) !== JSON.stringify(proof.state)

@@ -61,6 +61,12 @@ export type ChatRow = {
   spare: { packages: readonly DevicePackage[]; since: UnixSeconds } | null;
   trouble: ChatTrouble | null;
   /**
+   * In a chat of two: the account of the other one is closed, by the server's word. The log has given up its name
+   * then, which is no lie, and no line says so. Nothing is written to it meanwhile, as for any list that the log
+   * does not confirm.
+   */
+  isGone?: boolean;
+  /**
    * The conversation was deleted here. What the sealed copy still brings of it stays away, also when no place was
    * known at that time.
    */

@@ -29,6 +29,7 @@ import { PROTECTED_LIMITS } from '../types.ts';
 import { Gate } from './gate.ts';
 import { OfficeCopies } from './office-copy.ts';
 import type { CopyReader } from './office-copy.ts';
+import type { LogOfTests } from './log-of-tests.ts';
 import { answerOf, kit } from './kit.ts';
 import type { Prove } from './kit.ts';
 
@@ -160,6 +161,10 @@ export class Office implements OfficeOfTests {
   /** Whether the log of keys is on, and who gets its proofs. `prove` makes them. */
   proves: 'never' | 'when_asked' | 'always' = 'never';
   prove: Prove = kit().proof;
+  /** A log that keeps what it is told. Where there is one, the proofs are its own, for whoever asks for them. */
+  log: LogOfTests | null = null;
+  /** What each account is called, for that log. */
+  readonly handles = new Map<Uuid, string>();
   /** Who blocked whom. */
   readonly blocks = new Set<string>();
   /** Devices whose session is known to be theirs. */
@@ -226,7 +231,9 @@ export class Office implements OfficeOfTests {
           this.#gate.take(account, route, sent, this.now);
           this.#endRequests();
           if (handler === undefined) return refuse(404, 'not_found');
+          this.#toldLog();
           const answer: unknown = handler(me, { id, query: sent.query, body: sent.body });
+          this.#toldLog();
           return this.#gate.say(route, answer);
         };
         const onNo = (): void => {
@@ -368,7 +375,38 @@ export class Office implements OfficeOfTests {
     if (prove === null || views.length === 0) return null;
     return answerOf(prove(account, views, this.now));
   }
-  #lists(account: Uuid, known: number, identity: Hash | null, isAsked = false): DeviceListAnswer {
+  /** What stands on this server now. The log writes it in its own time. */
+  #toldLog(): void {
+    const isThere = (account: Uuid): boolean => this.stopped.get(account)?.isClosed !== true;
+    const accounts = [...this.people.keys()].filter(isThere);
+    const handles = [...this.handles].filter(([account]) => isThere(account));
+    this.log?.sees(
+      new Map(accounts.map((account) => [account, this.#viewsOf(account)])),
+      new Map(handles.map(([account, handle]) => [account, handle.toLowerCase()])),
+      this.now,
+    );
+  }
+  #proofsOf(
+    account: Uuid,
+    { proofs, handles }: { proofs: boolean; handles: boolean },
+  ): Pick<DeviceListAnswer, 'proof' | 'handleProof' | 'provenHandle'> {
+    const { log, now } = this;
+    if (log === null) return { proof: this.#proof(account, proofs), handleProof: null };
+    if (!proofs) return { proof: null, handleProof: null };
+    const handle = handles ? this.handles.get(account)?.toLowerCase() : undefined;
+    const ofHandle = handle === undefined ? null : log.proof({ type: 'handle', handle }, now);
+    return {
+      proof: log.proof({ type: 'account', account }, now),
+      handleProof: ofHandle,
+      ...(ofHandle !== null && { provenHandle: handle }),
+    };
+  }
+  #lists(
+    account: Uuid,
+    known: number,
+    identity: Hash | null,
+    asks = { proofs: false, handles: false },
+  ): DeviceListAnswer {
     const views = this.#viewsOf(account);
     const current = views.at(-1)?.view.identity ?? '';
     return {
@@ -379,8 +417,7 @@ export class Office implements OfficeOfTests {
           ({ view }) => view.identity === current && (identity !== current || view.number > known),
         )
         .map(({ entry }) => entry),
-      proof: this.#proof(account, isAsked),
-      handleProof: null,
+      ...this.#proofsOf(account, asks),
     };
   }
 
@@ -764,10 +801,23 @@ export class Office implements OfficeOfTests {
             !this.#isBlocked(account, me.account) || this.#isInOneChat(account, me.account),
         )
         .map(({ account, known, identity }) => {
-          const isAsked = 'proofs' in body && body.proofs === true;
-          return this.#lists(account, known, identity, isAsked);
+          const { proofs = false, handles } = body;
+          return this.#lists(account, known, identity, { proofs, handles });
         }),
     }),
+    'GET /chat-log/state': (_me, { query }) => {
+      const epoch = 'epoch' in query ? Number(query.epoch) : null;
+      if (this.log?.isOn !== true) return refuse(503, 'unavailable');
+      return this.log.state(epoch, this.now) ?? refuse(404, 'not_found');
+    },
+    'GET /chat-log/own': (me) => {
+      if (this.log?.isOn !== true) return refuse(503, 'unavailable');
+      const account = this.log.proof({ type: 'account', account: me.account }, this.now);
+      if (account === null) return refuse(404, 'not_found');
+      const handle = this.handles.get(me.account)?.toLowerCase();
+      const ofHandle = handle === undefined ? null : { type: 'handle' as const, handle };
+      return { account, handle: ofHandle === null ? null : this.log.proof(ofHandle, this.now) };
+    },
     'POST /chat-packages': (me, { body }) => {
       this.#mustBeActive(me);
       if (!body.devices.every(({ account }) => this.#mayBeAdded(me, body.chat, account))) {

@@ -7,7 +7,14 @@ import type { ChatOnScreen, Line } from '../client/rows.ts';
 import { memoryStore } from '../client/store-memory.ts';
 import type { DeviceStore } from '../client/store.ts';
 import { ProtectedError } from '../types.ts';
-import type { OpenCore, PasskeySecret, ProtectedContent, ProtectedCore, Uuid } from '../types.ts';
+import type {
+  LogKeys,
+  OpenCore,
+  PasskeySecret,
+  ProtectedContent,
+  ProtectedCore,
+  Uuid,
+} from '../types.ts';
 import { kit } from './kit.ts';
 import { Office, messageIdAt } from './office.ts';
 import type { OfficeOfTests } from './office.ts';
@@ -193,6 +200,8 @@ export class Device {
   }
   /** This page has just made the account. */
   mayBegin = true;
+  /** What this application carries of the log of keys. */
+  logKeys: LogKeys | null = null;
   /** Another core than the others have: an older application, until it is opened with the newer one. */
   openCore: OpenCore | null = null;
   /** How often a core was opened. */
@@ -326,6 +335,7 @@ export class Device {
         newMessageId: () => world.newMessage(),
         onUnforeseen: (error) => world.unforeseen.push(error),
         deviceName: this.name,
+        logKeys: this.logKeys,
       },
       {
         ...{ account, deviceClass: 'ios', mayBegin: this.mayBegin },

@@ -116,7 +116,7 @@ export class KeyLog {
    * silent. Nobody is told more than that.
    */
   async isUnproved({ account, log }: ContactView): Promise<boolean> {
-    if (!this.#hasKeys || log === null) return false;
+    if (!this.#hasKeys || log === null || this.#isGone(account)) return false;
     if (log.says === 'differs') return true;
     const words = await this.#words();
     if (words.some((word) => word.account === account && word.isOther)) return true;
@@ -304,20 +304,35 @@ export class KeyLog {
         throw error;
       }
       // Blocked, closed or suspended: then the chat has ended as well, and nobody waits for that list.
-      of ??= (await this.#goesOn(account)) ? ['list'] : [];
+      if (of?.length !== 0) {
+        const goesOn = await this.#goesOn(account);
+        of ??= goesOn ? ['list'] : [];
+      }
       if (of.length > 0) await this.#putOpen(account, of);
     }
     if (doubtful.length > 0 && (await this.#open()).length > 0) await this.#answers();
   }
-  /** Whether the server still has a chat with this person, by its own word. */
+  #isGone(account: Uuid): boolean {
+    return [...this.#kept.chats.values()].some(
+      ({ kind, people, isGone }) => kind === 'dm' && isGone === true && people.includes(account),
+    );
+  }
+  /** Whether the server still has a chat with this person, by its own word. It also says whose account is closed. */
   async #goesOn(account: Uuid): Promise<boolean> {
     const rows = [...this.#kept.chats.values()].filter(
       ({ kind, people, isNew }) => kind !== 'own' && !isNew && people.includes(account),
     );
-    for (const { chat } of rows) {
+    for (const { chat, kind } of rows) {
       try {
         const news = await this.#post.people(chat, 0);
         const person = news?.people.find((one) => one.account === account);
+        const isGone = person?.stopped === 'closed';
+        if (kind === 'dm' && (this.#kept.chats.get(chat)?.isGone ?? false) !== isGone) {
+          await this.#kept.move((move) => {
+            move.changeChat(chat, { isGone });
+            return Promise.resolve();
+          });
+        }
         if (person?.stopped === null) return true;
       } catch (error) {
         if (!(error instanceof PostError) || error.code !== 'refused') throw error;

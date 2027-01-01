@@ -134,6 +134,8 @@ const ROUTES: Partial<Record<ProtectedRoute, Shape>> = {
     body: shapes.ProtectedReportBodySchema,
     answer: shapes.ProtectedReportTakenSchema,
   },
+  'GET /chat-log/state': { kind: 'read' },
+  'GET /chat-log/own': { kind: 'read' },
   'GET /messages/{id}/state': { kind: 'read', answer: shapes.ProtectedMessageStateSchema },
 };
 
@@ -162,6 +164,8 @@ export class Gate {
   /** What a real server would say: nothing beside the shape of the answer. */
   say(route: ProtectedRoute, answer: unknown): unknown {
     const said: unknown = JSON.parse(JSON.stringify(answer ?? null));
+    // The package has no shape for the routes of the log: they belong to the application.
+    if (route.startsWith('GET /chat-log/')) return said;
     return ROUTES[route]?.answer?.parse(said) ?? null;
   }
 }
