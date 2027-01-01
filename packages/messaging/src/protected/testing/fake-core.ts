@@ -2551,7 +2551,8 @@ function fakeCore(
           ? fromBytes<Text>(envelope.bytes, 'text').from
           : null,
       };
-      if (envelope.kind === 'change') {
+      // A device that was taken out waits to be let in, whatever the others change meanwhile.
+      if (envelope.kind === 'change' && chat.state !== 'out') {
         chat.state = 'broken';
       }
     }
