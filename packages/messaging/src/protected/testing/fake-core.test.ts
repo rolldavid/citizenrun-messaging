@@ -1967,6 +1967,36 @@ describe('the core of tests', () => {
       expect(await says()).toBe('differs');
     });
 
+    it('confirms each handle by itself, and gives false ones one day together', async () => {
+      const { ann, server, shown, at } = await told();
+      const asks = async (hour: number, name: string, of: Uuid | null) => {
+        const now = NOW + hour * 3_600;
+        const proof = at(now);
+        const handle = name.toLowerCase();
+        const value = { type: 'handle', account: of ?? BEN } as const;
+        const named = fakeLogProof(
+          { type: 'handle', handle },
+          [{ value, epoch: 1 }],
+          server.state,
+          now,
+        );
+        const given = { handle: name, proof: of === null ? null : named };
+        const input = { account: BEN, entries: shown, proof, handle: given, now };
+        ann.keep((await ann.core.lists.learn(input)).writes);
+        ann.keep((await ann.core.log.missed(BEN, 'handle', now)).writes);
+        const { log } = await ann.core.lists.contact(BEN, now);
+        return `${log?.says ?? ''} ${String(log?.isHandleOpen)}`;
+      };
+      expect(await asks(0, 'ben', BEN)).toBe('agrees false');
+      expect(await asks(1, 'Ben', null)).toBe('agrees false');
+      expect(await asks(2, 'cat', null)).toBe('silent true');
+      expect(await asks(14, 'cat', ANN)).toBe('silent true');
+      expect(await asks(20, 'ben', BEN)).toBe('agrees false');
+      expect(await asks(21, 'dog', null)).toBe('silent true');
+      expect(await asks(27, 'cat', null)).toBe('differs true');
+      expect(await asks(28, 'ben', BEN)).toBe('agrees false');
+    });
+
     it('confirms whoever begins anew each day', async () => {
       const { server, learn, at, says } = await told();
       for (const day of [0, 1, 2, 3]) {

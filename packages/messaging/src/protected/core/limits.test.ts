@@ -62,6 +62,7 @@ const SAME: Record<string, number> = {
   LOG_STATE_FRESH: LIMITS.logStateFreshSeconds,
   LOG_MISSES: LIMITS.logMisses,
   LOG_MISS_APART: LIMITS.logMissApartSeconds,
+  LOG_DOUBT_KEPT: LIMITS.logDoubtKeptSeconds,
   FILES_PER_TEXT: LIMITS.filesPerText,
   KEYS_PER_TEXT: 2 * LIMITS.filesPerText,
   TEXT_SIGNS: LIMITS.textCharacters,

@@ -474,6 +474,62 @@ fn a_handle_has_its_day_as_well_and_is_asked_for_once() {
     );
 }
 
+/// What a chat shows of a person is the server's word. Only the handle it shows now is held against the log, and
+/// what the log said of another one is no answer.
+#[test]
+fn another_handle_has_to_be_confirmed_anew() {
+    let mut server = Server::new();
+    let begun = now();
+    let ben = Phone::new(&server, BEN);
+    // `None`: the server gives no proof for it.
+    let asks = |ann: &mut Phone, server: &mut Server, hour: u64, name: &str, of: Option<Uid>| {
+        let time = at(server, begun + hour * 3_600);
+        let named = Some(server.lookup(&account(BEN), ben.value(1)));
+        let proof = of.map(|of| server.lookup(&handle(name), holds(of)));
+        let by = HandleProof {
+            handle: name.to_owned(),
+            proof,
+        };
+        let entries = ben.entries.clone();
+        ann.learn_of(BEN, entries, named, Some(by), time).unwrap();
+        ann.core.log_missed(&BEN.0, Named::Handle, time).unwrap();
+        (ann.says(), ann.in_log().is_handle_open)
+    };
+    let agreed = (LogSays::Agrees, false);
+    let open = (LogSays::Silent, true);
+    let differs = (LogSays::Differs, true);
+    for of in [None, Some(ANN)] {
+        let mut ann = Phone::new(&server, ANN);
+        assert_eq!(asks(&mut ann, &mut server, 0, "ben", Some(BEN)), agreed);
+        // Silence about one that the log has confirmed says nothing, and neither does the way it is written.
+        assert_eq!(asks(&mut ann, &mut server, 1, "Ben", None), agreed);
+        assert_eq!(asks(&mut ann, &mut server, 2, "cat", of), open);
+        assert_eq!(asks(&mut ann, &mut server, 14, "cat", of), open);
+        // By turns with the true one, and with a third: it stays the same day.
+        assert_eq!(asks(&mut ann, &mut server, 20, "ben", Some(BEN)), agreed);
+        assert_eq!(asks(&mut ann, &mut server, 21, "dog", of), open);
+        assert_eq!(asks(&mut ann, &mut server, 27, "cat", of), differs);
+        // It ends with what the log confirms.
+        assert_eq!(asks(&mut ann, &mut server, 28, "ben", Some(BEN)), agreed);
+        // Whoever has another one each week has a day each time.
+        let mut ann = Phone::new(&server, ANN);
+        assert_eq!(asks(&mut ann, &mut server, 30, "ben", Some(BEN)), agreed);
+        for (week, name) in [(1, "benny"), (2, "benji"), (3, "benno")] {
+            let hour = week * 168;
+            assert_eq!(asks(&mut ann, &mut server, hour, name, None), open);
+            let later = asks(&mut ann, &mut server, hour + 5, name, Some(BEN));
+            assert_eq!(later, agreed, "{name}");
+        }
+        server.time = now();
+    }
+    // The one on the screen went to somebody else.
+    let mut ann = Phone::new(&server, ANN);
+    assert_eq!(asks(&mut ann, &mut server, 0, "ben", Some(BEN)), agreed);
+    assert_eq!(asks(&mut ann, &mut server, 24, "ben", Some(ANN)), open);
+    assert_eq!(asks(&mut ann, &mut server, 36, "ben", Some(ANN)), open);
+    assert_eq!(asks(&mut ann, &mut server, 49, "ben", Some(ANN)), differs);
+}
+
 #[test]
 fn silence_about_one_name_counts_after_a_day_and_three_misses() {
     let mut server = Server::new();
@@ -1266,6 +1322,37 @@ fn whoever_begins_anew_each_day_is_confirmed_each_day() {
             assert_eq!(ann.says(), says);
             named = new.value(1);
         }
+    }
+}
+
+/// Twice within minutes, so that the log never names the first one. It is no reason against whoever does it again in
+/// another season.
+#[test]
+fn a_doubt_that_was_laid_aside_is_forgotten_after_a_month() {
+    let mut server = Server::new();
+    let begun = now();
+    for (days, says) in [
+        (29, LogSays::Differs),
+        (32, LogSays::Silent),
+        (300, LogSays::Silent),
+    ] {
+        server.time = begun;
+        let (mut ann, ben) = (Phone::new(&server, ANN), Phone::new(&server, BEN));
+        ann.learn(&ben, Some(server.lookup(&account(BEN), ben.value(1))))
+            .unwrap();
+        let [first, second, third] = [(); 3].map(|()| Phone::new(&server, BEN));
+        for (one, named, seconds) in [
+            (&first, ben.value(1), 60),
+            (&second, second.value(1), 180),
+            (&third, second.value(1), days * DAY),
+            (&third, second.value(1), days * DAY + 4 * 3_600),
+        ] {
+            let time = at(&mut server, begun + seconds);
+            let proof = Some(server.lookup(&account(BEN), named));
+            ann.learn_of(BEN, one.entries.clone(), proof, None, time)
+                .unwrap();
+        }
+        assert_eq!(ann.says(), says, "{days}");
     }
 }
 

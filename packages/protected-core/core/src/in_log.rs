@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::json::Hex;
-use crate::limits::{DAY, LOG_MISSES, LOG_MISS_APART};
+use crate::limits::{DAY, LOG_DOUBT_KEPT, LOG_MISSES, LOG_MISS_APART};
 use crate::wire::Hash;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -73,10 +73,45 @@ fn miss(doubt: &mut Option<Doubt>, now: u64) {
     });
 }
 
+/// One that was laid aside, unless it is long over: then it says nothing of whoever begins anew today.
+fn of_late(unnamed: Option<Doubt>, now: u64) -> Option<Doubt> {
+    unnamed.filter(|doubt| now.abs_diff(doubt.counted_at) <= LOG_DOUBT_KEPT)
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default)]
 struct OfHandle {
+    /// The hash of the one that was asked for last, in lower case.
+    of: Option<Hex<48>>,
     is_agreed: bool,
     doubt: Option<Doubt>,
+    /// As of the list: which one the doubt is about, and the doubt about one that went again before the log had
+    /// named it.
+    doubted: Option<Hex<48>>,
+    unnamed: Option<Doubt>,
+}
+impl OfHandle {
+    /// What the log said of another handle is no answer about this one.
+    fn turn_to(&mut self, of: &Hash, now: u64) {
+        if self.of.is_some_and(|known| known.0 == *of) {
+            return;
+        }
+        self.of = Some(Hex(*of));
+        self.is_agreed = false;
+        self.doubt = self.doubt.or(of_late(self.unnamed.take(), now));
+    }
+    fn agree(&mut self) {
+        self.is_agreed = true;
+        if let Some(doubt) = self.doubt.take() {
+            if self.doubted.take() != self.of {
+                self.unnamed = Some(doubt);
+            }
+        }
+    }
+    fn miss(&mut self, now: u64) {
+        self.is_agreed = false;
+        miss(&mut self.doubt, now);
+        self.doubted = self.of;
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default)]
@@ -101,7 +136,7 @@ impl InLog {
     pub fn says(&self, number: u32) -> LogSays {
         let handle = self.handle.unwrap_or(OfHandle {
             is_agreed: true,
-            doubt: None,
+            ..OfHandle::default()
         });
         let is_over = |doubt: Option<Doubt>| doubt.is_some_and(|doubt| doubt.is_over);
         if self.is_other || self.is_split || is_over(self.doubt) || is_over(handle.doubt) {
@@ -152,30 +187,29 @@ impl InLog {
         self.is_split = true;
     }
     /// The list of another identity. What the log said was of the one before.
-    pub fn is_new_identity(&mut self) {
+    pub fn is_new_identity(&mut self, now: u64) {
         self.agreed = None;
-        self.doubt = self.doubt.or(self.unnamed.take());
+        self.doubt = self.doubt.or(of_late(self.unnamed.take(), now));
     }
 
-    pub fn want_handle(&mut self) {
-        self.handle.get_or_insert_default();
+    /// `of`: the hash of the handle on the screen, in lower case.
+    pub fn want_handle(&mut self, of: &Hash, now: u64) {
+        self.handle.get_or_insert_default().turn_to(of, now);
     }
-    pub fn answer_handle(&mut self, is_theirs: bool, now: u64) {
+    pub fn answer_handle(&mut self, of: &Hash, is_theirs: bool, now: u64) {
         let handle = self.handle.get_or_insert_default();
+        handle.turn_to(of, now);
         if is_theirs {
-            *handle = OfHandle {
-                is_agreed: true,
-                doubt: None,
-            };
-        } else if !handle.is_agreed {
-            miss(&mut handle.doubt, now);
+            handle.agree();
+        } else {
+            handle.miss(now);
         }
     }
     /// The log is there and has nothing that holds under this name.
     pub fn missed(&mut self, identity: &Hash, of: Named, now: u64) {
         match (of, &mut self.handle) {
             (Named::List, _) => self.is_unnamed(identity, now),
-            (Named::Handle, Some(handle)) if !handle.is_agreed => miss(&mut handle.doubt, now),
+            (Named::Handle, Some(handle)) if !handle.is_agreed => handle.miss(now),
             (Named::Handle, _) => {}
         }
     }
