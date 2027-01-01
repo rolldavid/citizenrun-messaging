@@ -164,6 +164,11 @@ export class Engine {
    * tell where it truly ends.
    */
   readonly #headsSince = new Map<Uuid, number>();
+  /**
+   * Where the newest list of the server says that a chat ends, which may be before a place it has named. Only
+   * for the way into a chat that did not open: whatever was deleted or declined goes by the highest one.
+   */
+  readonly #endsNow = new Map<Uuid, number>();
   /** Their next period has begun at a place this device had passed, and it is not in it yet. */
   readonly #toBeLetIn = new Set<Uuid>();
   /** Chats this very application cannot read any further. The next one that is opened tries again. */
@@ -393,6 +398,8 @@ export class Engine {
   /** An answer may be older than a frame that came while it was on its way. */
   #knowHead(chat: Uuid, head: number): void {
     this.#heads.set(chat, Math.max(head, this.#heads.get(chat) ?? 0));
+    const now = this.#endsNow.get(chat);
+    if (now !== undefined) this.#endsNow.set(chat, Math.max(head, now));
     const since = this.#headsSince.get(chat);
     if (since !== undefined) this.#headsSince.set(chat, Math.max(head, since));
   }
@@ -567,8 +574,7 @@ export class Engine {
     news = news.filter((one) => this.#isHeard(one));
     for (const { chat, head } of news) {
       this.#knowHead(chat, head);
-      // One this device is not in may be shorter than it was. What it begins there goes behind the end of now.
-      if (this.#kept.chats.get(chat)?.status == null) this.#heads.set(chat, head);
+      this.#endsNow.set(chat, head);
     }
     for (const one of news) {
       const { chat, head } = one;
@@ -3542,7 +3548,11 @@ export class Engine {
   #throughNextPeriod(row: ChatRow): Partial<ChatRow> {
     const { chat, notJoined, unopened, passedInvitation } = row;
     const known = row.outside ?? unopened;
-    const place = Math.max(known?.place ?? 0, this.#heads.get(chat) ?? 0);
+    const now = this.#endsNow.get(chat);
+    const place =
+      now === undefined
+        ? Math.max(known?.place ?? 0, this.#heads.get(chat) ?? 0)
+        : Math.max(unopened?.place ?? 0, now);
     return {
       trouble: null,
       outside: known === null ? null : { ...known, place },
