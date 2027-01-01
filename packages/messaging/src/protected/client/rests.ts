@@ -230,6 +230,11 @@ export class Rests {
       });
     });
   }
+  /** Its rest is over, and how often it came to nothing stays counted. */
+  mayBeNow(what: Failing, chat: Uuid): void {
+    const rest = this.#all.get(`${what}/${chat}`);
+    if (rest !== undefined) rest.until = Math.min(rest.until, this.#now());
+  }
   /** False when nothing was wrong before. */
   went(what: Failing, chat: Uuid): boolean {
     this.#doubts.delete(`${what}/${chat}`);

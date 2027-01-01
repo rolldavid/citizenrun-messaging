@@ -133,6 +133,8 @@ export const CLIENT_PACE = {
    * while texts stand there that nobody has answered.
    */
   missingAgainSeconds: 8 * 3_600,
+  /** The same question again when the server gave no answer to it several times in a row. */
+  unansweredSeconds: 3_600,
   /** Questions to the server whom this person has blocked, without an answer yet. */
   blockedAsksAtOnce: 10,
   /** An id from further ahead was made by nobody. */

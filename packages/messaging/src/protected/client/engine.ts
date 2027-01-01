@@ -175,6 +175,8 @@ export class Engine {
   readonly #periodsNow = new Map<Uuid, number>();
   /** Their next period has begun at a place this device had passed, and it is not in it yet. */
   readonly #toBeLetIn = new Set<Uuid>();
+  /** The server was asked whether they end earlier there, and has not answered since. */
+  readonly #unanswered = new Set<Uuid>();
   /** Chats this very application cannot read any further. The next one that is opened tries again. */
   readonly #needUpdate = new Set<Uuid>();
   readonly #heardOf = new Set<Uuid>();
@@ -905,9 +907,20 @@ export class Engine {
         return;
       }
     } else {
-      const { head = place } = (await this.#arrivedIn(chat, place)) ?? {};
-      if (head >= place) return;
-      end = Math.min(said, head);
+      this.#unanswered.delete(chat);
+      let there: number;
+      try {
+        there = (await this.#arrivedIn(chat, place))?.head ?? place;
+      } catch (error) {
+        // As above: what is written here is refused as long as this device believes in the later end.
+        const { unansweredSeconds } = CLIENT_PACE;
+        const pause = isEnough ? unansweredSeconds : null;
+        this.#noteRest('missing', chat, this.rests.putOff('missing', chat, pause));
+        this.#unanswered.add(chat);
+        throw error;
+      }
+      if (there >= place) return;
+      end = Math.min(said, there);
     }
     const isDone = await this.#kept.still(row, async (move, now) => {
       if (now.status === null) return;
@@ -4492,6 +4505,8 @@ export class Engine {
   async #arrivedIn(chat: Uuid, after: number) {
     const { chats, broken } = await this.#post.arrived([{ chat, after }]);
     if (broken.length > 0) throw new ServerFault();
+    // The server answers again. Whether the chat ends earlier there is asked with the next round.
+    if (this.#unanswered.delete(chat)) this.rests.mayBeNow('missing', chat);
     return chats[0];
   }
   /** Reads a chat to its end, within its turn. */

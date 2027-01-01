@@ -700,6 +700,28 @@ describe('a server that has only the older part of a chat', () => {
     expect(his).toEqual(['other: meanwhile', 'other: after']);
     expect(await ben.reads(chat)).toContain('me: after');
   });
+  it.each(['unanswered', 'lost'] as const)(
+    'has less of it and does not say what it has for an hour (%s): what is written after that hour goes out',
+    async (fault) => {
+      const { ann, ben, chat } = await pair();
+      const { chats } = world.office;
+      const before = structuredClone(chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      for (const one of ['1', '2', '3']) await ann.write(chat, `before ${one}`);
+      await hours(1, ann, ben);
+      chats.set(chat, before);
+      world.office.fault = (route) => (route === 'POST /chat-queues/envelopes' ? fault : null);
+      for (let quarter = 0; quarter < 4; quarter += 1) {
+        for (const who of [ann, ben]) await who.engine.look();
+        await world.pass(900);
+      }
+      world.office.fault = () => null;
+      await ann.write(chat, 'after');
+      await hours(2, ann, ben);
+      expect(await ann.reads(chat)).toContain('me: after');
+      expect(await ben.reads(chat)).toContain('other: after');
+    },
+  );
   it('has less of it, and she first names a text whose place its author does not know', async () => {
     const { ann, ben, chat } = await pair();
     const { chats } = world.office;
