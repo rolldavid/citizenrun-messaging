@@ -528,6 +528,31 @@ describe('the copy of the chats', () => {
     expect((await world.read(fresh, 2)).lines).toEqual([next]);
   });
 
+  it('empties no number that another device has written into since its lines were joined', async () => {
+    const { world, phone } = await World.begin();
+    const { passkey: by } = await world.addPasskey(phone, 1);
+    await world.writes(phone, 1, [LINE]);
+    await world.writes(phone, 2, [OTHER]);
+    await world.front(phone, 'small ones');
+    const { phone: other } = await world.comesBack(by.device, 1);
+    await world.writes(phone, 1, [LINE, OTHER]);
+    await world.front(phone, 'joined');
+    await other.does((core) => core.recovery.seen(world.bytes(0), now));
+    const next = lineOf('00000000-0000-4000-8000-000000000003');
+    await world.writes(other, 2, [OTHER, next]);
+    await world.front(other, 'a new one');
+
+    // The server refuses this request, for its front is not the next one any more.
+    const empty = { number: 2, revision: 2, lines: [] };
+    await phone.does((core) => core.recovery.piece(empty, now));
+    await phone.does((core) => core.recovery.seen(world.bytes(0), now));
+    await world.found(phone, 2);
+    await expect(phone.core.recovery.piece(empty, now)).rejects.toMatchObject(
+      refused('archive_older'),
+    );
+    expect(await world.read(phone, 2)).toMatchObject({ revision: 2, lines: [OTHER, next] });
+  });
+
   it('takes new texts under the numbers it has when its front is full', async () => {
     const { world, phone } = await World.begin();
     await world.addPasskey(phone, 1);
