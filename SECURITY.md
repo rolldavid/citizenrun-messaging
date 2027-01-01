@@ -10,18 +10,23 @@ The project has one maintainer. You will hear back once the report has been read
 
 ## What this code protects today
 
-Messages handled by this package are **not end-to-end encrypted**. The server that hosts it can read them.
+There are two kinds of chats in this package.
 
-End-to-end encryption is being built in this repository. `packages/messaging/PROTECTED.md` says what it will do, what it will not do, and which library does each step. As it stands:
+- **Ordinary chats**, among them every discussion, are **not end-to-end encrypted**. The server that hosts them can read them.
+- **Protected chats** are end-to-end encrypted: made to be readable only on the devices of the people in them. No release contains them. Previews do, and a test site uses them for chats between two people.
 
-- It is unfinished, and no release contains it.
-- Nobody outside the project has examined it, or the way it uses the libraries.
-- It builds on a draft standard for its algorithms, and on libraries whose own pages have to be read for what they say about their state.
-- `src/protected/testing/` holds a core for tests that protects nothing. The build leaves it out.
-- Nothing under `prototype/` is part of a build or a release.
+**Do not rely on protected chats for a real conversation yet:**
 
-Do not rely on any of it for a real conversation.
+- Nobody outside the project has examined the code, the design or the way it uses the libraries.
+- The set of algorithms follows a draft of a standard, not a finished one. It can still change, and older chats may then have to begin anew.
+- In a browser the code comes from the server at every visit. Whoever controls that server can send other code.
+- The server sees who is in a chat, when something is sent, and how large it is.
+- Work is going on: groups, files, a second device and the way back after a lost device are not finished.
+
+`packages/messaging/PROTECTED.md` says what protected chats do, what they do not do, and which library does each step. The libraries have pages of their own that say what state they are in.
+
+Two folders protect nothing: `src/protected/testing/` holds a core for tests, which a release leaves out and a preview has under an entry of its own, and nothing under `prototype/` is part of a build.
 
 ## Supported versions
 
-Fixes are made for the newest release.
+Fixes are made for the newest release and the newest preview.
