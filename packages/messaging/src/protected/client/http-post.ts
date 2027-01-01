@@ -155,10 +155,19 @@ const stoppedAs = (person: {
   if (person.isClosed && person.isSuspended === false) return 'closed';
   return person.isClosed || person.isSuspended === true ? 'suspended' : null;
 };
-const proofOf = (proof: LogProofAnswer | null): LogProof | null =>
-  proof === null
-    ? null
-    : { ...proof, bytes: bytesOf(proof.bytes), signature: bytesOf(proof.signature) };
+/** One that cannot be read says nothing, as none would: the list beside it may be good. */
+const proofOf = (proof: LogProofAnswer | null): LogProof | null => {
+  if (proof === null) return null;
+  try {
+    const { type, state, time, signer } = proof;
+    const signed = { state: { epoch: state.epoch, root: state.root }, time, signer };
+    const isSigned = [state.epoch, time].every(Number.isSafeInteger) && typeof signer === 'string';
+    if (!isSigned || !['lookup', 'history'].includes(type)) return null;
+    return { type, ...signed, bytes: bytesOf(proof.bytes), signature: bytesOf(proof.signature) };
+  } catch {
+    return null;
+  }
+};
 const startedOf = (route: ProtectedRoute, queue: unknown): ChatNews => {
   if (!isQueue(queue)) throw new ServerFault(null, route);
   return newsOf(queue);
@@ -484,25 +493,28 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
       );
       return { lists: answer.lists, people };
     },
-    async lists(known) {
+    async lists(known, { proofs, handles } = { proofs: false, handles: false }) {
       const people = known.map(({ account, identity, number }) => ({
         account,
         identity,
         known: number,
       }));
       const route = 'POST /chat-identities';
-      const answer = await send(route, { body: { people, handles: false } });
+      const answer = await send(route, {
+        body: { people, handles, ...(proofs && { proofs }) },
+      });
       const lists: PersonsLists[] = [];
       const broken: Uuid[] = [];
       for (const row of rowsOf(route, answer.lists)) {
         try {
           if (!isList(row)) throw new ServerFault(null, route);
-          const { account, entries, proof } = row;
+          const { account, entries, proof, handleProof, provenHandle } = row;
+          const isNamed = typeof provenHandle === 'string';
           lists.push({
             account,
             entries: entries.map(bytesOf),
             proof: proofOf(proof),
-            handle: null,
+            handle: isNamed ? { handle: provenHandle, proof: proofOf(handleProof) } : null,
           });
         } catch {
           const account = nameIn(row, 'account');
@@ -528,6 +540,23 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
         }
         return { account, device, package: bytesOf(bytes) };
       });
+    },
+
+    async ownInLog({ account, handle }) {
+      const route = 'GET /chat-log/own';
+      const query = { ...(account !== null && { account }), ...(handle !== null && { handle }) };
+      const answer = await send(route, { query });
+      const proof = proofOf(answer.account);
+      if (proof === null) throw new ServerFault(null, route);
+      return { account: proof, handle: proofOf(answer.handle) };
+    },
+    async logState(epoch) {
+      const route = 'GET /chat-log/state';
+      const answer = await send(route, { query: epoch === null ? {} : { epoch } });
+      const proof = proofOf({ ...answer, type: 'lookup', bytes: '' });
+      if (proof === null) throw new ServerFault(null, route);
+      const { state, time, signer, signature } = proof;
+      return { state, time, signer, signature };
     },
 
     async ownDevices() {

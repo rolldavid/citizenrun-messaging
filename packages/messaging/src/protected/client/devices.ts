@@ -11,7 +11,7 @@ import type {
 import { isSame } from './bytes.ts';
 import { everythingFor } from './archive.ts';
 import type { Kept, Move } from './kept.ts';
-import { checkable } from './log-keys.ts';
+import { ownProofOf } from './lists.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError, isWaitAfterReturn } from './post.ts';
 import type { Post, StoredCopy } from './post.ts';
@@ -99,6 +99,7 @@ export class DeviceSetup {
   readonly #post: Post;
   readonly #now: () => UnixSeconds;
   readonly #newId: () => Uuid;
+  readonly #hasLog: boolean;
   #isReady = false;
   #doubts = 0;
   #looking: Promise<boolean> | null = null;
@@ -153,6 +154,8 @@ export class DeviceSetup {
     post: Post;
     now: () => UnixSeconds;
     newId: () => Uuid;
+    /** Whether this application has the keys of the log. */
+    hasLog: boolean;
     cameBack: (move: Move) => void;
     /** Whether this device begins a list by itself where the server says that there is none. */
     mayBegin: boolean;
@@ -165,6 +168,7 @@ export class DeviceSetup {
     this.#post = input.post;
     this.#now = input.now;
     this.#newId = input.newId;
+    this.#hasLog = input.hasLog;
   }
 
   /**
@@ -300,7 +304,7 @@ export class DeviceSetup {
     await this.#ofNow(account, () =>
       this.#kept.move(async (move) => {
         const now = this.#now();
-        const input = { account, entries, proof: checkable(proof), handle: null, now };
+        const input = { account, entries, proof: this.#hasLog ? proof : null, handle: null, now };
         move.took(await this.#core.lists.learn(input));
       }),
     );
@@ -432,10 +436,18 @@ export class DeviceSetup {
     const now = copies.find(({ isAside }) => !isAside) ?? null;
     let takes = gone;
     for (let tries = 0; tries < CLIENT_PACE.triesInARow; tries += 1) {
+      // Asked before the list: one that changes in between is then only ahead of the log.
+      const { account } = this.#core.device;
+      const proof = this.#hasLog
+        ? await ownProofOf(this.#post, { account, identity: null, number: 0 })
+        : null;
       const { entries, lastSeen } = await this.#post.ownDevices();
       let coming: ComingBack;
       try {
-        coming = await this.#signBack(held, { signingKeys, now, entries, gone: takes });
+        coming = await this.#signBack(held, {
+          ...{ signingKeys, now, entries, proof },
+          gone: takes,
+        });
       } catch (error) {
         const isFull = error instanceof ProtectedError && error.code === 'too_many_devices';
         const away = takes === null && isFull ? longestAway(lastSeen) : null;
@@ -465,10 +477,11 @@ export class DeviceSetup {
       signingKeys: readonly { sealed: Uint8Array }[];
       now: StoredCopy | null;
       entries: readonly Uint8Array[];
+      proof: LogProof | null;
       gone: Uuid | null;
     },
   ): Promise<ComingBack> {
-    const { signingKeys, now, entries, gone } = given;
+    const { signingKeys, now, entries, proof, gone } = given;
     let first: unknown = new ProtectedError('passkey_needed');
     for (const [at, { sealed: passkey }] of signingKeys.entries()) {
       try {
@@ -480,7 +493,7 @@ export class DeviceSetup {
             await this.#core.recovery.restore(
               held,
               {
-                ...{ entries, passkey, gone },
+                ...{ entries, passkey, proof, gone },
                 copies: now?.keys.map(({ version, sealed }) => ({ version, sealed })) ?? [],
                 fronts: now?.fronts.map(({ bytes }) => bytes) ?? [],
               },

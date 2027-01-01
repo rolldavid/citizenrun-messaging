@@ -1,0 +1,24 @@
+import type { UnixSeconds, Uuid } from '../types.ts';
+import type { Kept, Move } from './kept.ts';
+
+// When the log of keys was asked about somebody, and what this device still waits for.
+
+/** When somebody was asked for last, and what is known of the handle. */
+export type Asked = {
+  at: UnixSeconds;
+  /** Questions in a row that confirmed nothing. */
+  doubts: number;
+  /** The handle the log has under this account, in lower case. */
+  handle: string | null;
+  /** One the server named in place of the one on the screen. This device took it over once. */
+  told: string | null;
+};
+const NOBODY: Asked = { at: 0, doubts: 0, handle: null, told: null };
+const GROUP = 'log/asked';
+const keyOf = (account: Uuid): string => `${GROUP}/${account}`;
+
+export const askedOf = async (from: Pick<Kept, 'get'>, account: Uuid): Promise<Asked> =>
+  ((await from.get('notes', keyOf(account))) as Asked | null) ?? NOBODY;
+export const putAsked = (move: Move, account: Uuid, asked: Asked): void => {
+  move.put('notes', keyOf(account), GROUP, 0, asked);
+};

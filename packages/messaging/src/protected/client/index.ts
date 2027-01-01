@@ -6,6 +6,8 @@ export { Engine } from './engine.ts';
 export type { EngineHost, EngineNews, EngineState } from './engine.ts';
 export { AnswerTooLarge, ServerRefusal, httpPost } from './http-post.ts';
 export type { HttpPostHost, PostRequest } from './http-post.ts';
+export { logKeysFrom } from './log-keys.ts';
+export type { PrintedLogKeys } from './log-keys.ts';
 export { AskedError, oneOfMany, processLocks } from './one-of-many.ts';
 export type { Channel, Engine as AskedEngine, Locks, OneOfMany, PagesHost } from './one-of-many.ts';
 export type { ChatOnScreen, LineStand, WaitReason } from './rows.ts';

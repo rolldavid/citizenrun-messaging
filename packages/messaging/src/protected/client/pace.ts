@@ -189,4 +189,18 @@ export const CLIENT_PACE = {
   linkAskSeconds: 5,
   /** So long the server waits to hear what this device has. Several chats go together. */
   reportAfterSeconds: 5,
+  /** So many people of the chats are held against the log on one day, and each of them once a day at most. */
+  logNamesPerDay: 50,
+  logAgainSeconds: 24 * 3_600,
+  /** Somebody the log does not confirm is asked for again after the first of these, and then after the last. */
+  logDoubtSeconds: [600, 3 * 3_600],
+  /** So many of them are asked for one by one in a look. */
+  logAloneAtOnce: 10,
+  /** Two looks at the log are never closer together. */
+  logLookAgainSeconds: 60,
+  /** While the log gives nothing that holds, it is asked again so often. */
+  logSilentSeconds: 3_600,
+  /** The same for the states that others have named, and so many of them at once. */
+  logNamedSeconds: 6 * 3_600,
+  logNamedAtOnce: 10,
 } as const;

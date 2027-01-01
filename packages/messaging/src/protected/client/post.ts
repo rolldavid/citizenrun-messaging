@@ -7,6 +7,7 @@ import type {
   JoinInput,
   LearnInput,
   LogProof,
+  SignedLogState,
   PreparedChange,
   PreparedStart,
   ProtectedCore,
@@ -310,8 +311,14 @@ export interface Post {
     chat: Uuid,
     since: number,
   ): Promise<{ lists: number; people: readonly PersonOfChat[] } | null>;
-  /** What is new of the lists of these people. Who has no protected device is left out. */
-  lists(known: readonly KnownList[]): Promise<{
+  /**
+   * What is new of the lists of these people. Who has no protected device is left out. `proofs`: what the log of
+   * keys says of them as well, for a core that has its keys. `handles`: of the handle each has now, too.
+   */
+  lists(
+    known: readonly KnownList[],
+    ask?: { proofs: boolean; handles: boolean },
+  ): Promise<{
     lists: readonly PersonsLists[];
     /** Whose list makes no sense, or is longer than any may be. */
     broken: readonly Uuid[];
@@ -325,6 +332,17 @@ export interface Post {
     devices: readonly DeviceRef[],
     request: Uuid,
   ): Promise<readonly DevicePackage[]>;
+
+  /**
+   * What the log has under the own account and handle since the entries that were checked. `refused` with
+   * `not_found`: the account is not in it yet.
+   */
+  ownInLog(checked: { account: number | null; handle: number | null }): Promise<{
+    account: LogProof;
+    handle: LogProof | null;
+  }>;
+  /** A state the log has signed, the newest for null. `refused` with `not_found`: it has none of that epoch. */
+  logState(epoch: number | null): Promise<SignedLogState>;
 
   // This account's own devices
   ownDevices(): Promise<OwnDevices>;

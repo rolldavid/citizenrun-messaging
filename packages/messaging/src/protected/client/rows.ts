@@ -21,6 +21,8 @@ export type ChatTrouble =
   | 'update'
   /** Two contradicting answers about somebody's devices. */
   | 'stopped'
+  /** The other one goes by another log of keys than this device. */
+  | 'other_log'
   /** This device is not in the chat. */
   | 'not_in';
 
@@ -430,6 +432,7 @@ export type WaitReason =
   | 'request'
   | 'update'
   | 'stopped'
+  | 'other_log'
   | 'not_in';
 
 /** A text that has to leave, or a word to the other devices that no screen shows. */

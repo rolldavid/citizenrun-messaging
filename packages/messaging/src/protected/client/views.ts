@@ -83,6 +83,11 @@ export type ThisDevice = {
    * yours?" Until then it alone changes the list. `passkey`: the one it came back with.
    */
   returned: { until: UnixSeconds; passkey: Uuid | null } | null;
+  /**
+   * What the log of keys says of this account. `not_there_yet`: for days it does not have the newest device.
+   * `foreign_entry`: it has one that no device of this list made. No screen says either yet. Null: not known.
+   */
+  ownInLog: 'fine' | 'not_there_yet' | 'foreign_entry' | null;
   /** How the last round with the server ended. */
   round: 'ready' | 'offline' | 'full' | 'locked' | 'device' | 'failed';
 };
@@ -278,6 +283,11 @@ export type PersonView = {
   alsoNamed: boolean;
   /** What `sawNames` was told. Null: nothing yet. */
   named: NamesView | null;
+  /**
+   * The log of keys was asked about this person's devices and has not confirmed them: "Not confirmed yet", in the
+   * details of a chat and nowhere else. False while the application carries no keys of the log.
+   */
+  isUnproved: boolean;
 };
 
 export type ThreadView = {
@@ -305,6 +315,7 @@ function unconfirmedOf(why: Why | null): ChatView['unconfirmed'] {
 function standingOf(
   { status, trouble, isNew, outside, isOver }: ChatRow,
   asks: boolean,
+  { other, why }: { other: Uuid | null; why: Why | null },
 ): Pick<ChatView, 'state' | 'waitsFor'> {
   // It can be written to: the next text begins another one.
   if (isOver && asks) return { state: 'request', waitsFor: [] };
@@ -313,6 +324,10 @@ function standingOf(
   if (trouble === 'stopped') {
     return { state: 'held', waitsFor: [{ reason: 'fraud', account: null }] };
   }
+  const differs = { state: 'held', waitsFor: [{ reason: 'log_differs', account: other }] } as const;
+  if (trouble === 'other_log') return differs;
+  // The first text of a chat waits for the same.
+  if (status === null && why?.reason === 'log_differs') return differs;
   if (status === null) {
     // Not in it yet, but it can be written to: the first text brings the keys.
     const isOpen = isNew || outside !== null;
@@ -363,7 +378,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     room,
     other,
     people,
-    ...standingOf(row, asks),
+    ...standingOf(row, asks, { other, why: kept.whyOf(chat) }),
     isNotOpened: !row.isOver && row.trouble === null && kept.isNotOpened(chat),
     unconfirmed: waiting === undefined ? null : unconfirmedOf(kept.whyOf(chat)),
     isTooOld: row.trouble === 'update',

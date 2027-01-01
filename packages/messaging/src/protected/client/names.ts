@@ -31,7 +31,9 @@ export async function noteNames(
     move.put('notes', keyOf(account), GROUP, 0, names);
   }
 }
-const plain = (handle: string): string => handle.trim().replace(/^@/, '').toLowerCase();
+/** As the log has it. */
+export const plainHandle = (handle: string): string =>
+  handle.trim().replace(/^@/, '').toLowerCase();
 /**
  * Whether this device knows another account under the same handle, now or when it was first shown. A
  * handle belongs to one account, so one of the two is not who it seems to be, or has taken it over.
@@ -39,13 +41,13 @@ const plain = (handle: string): string => handle.trim().replace(/^@/, '').toLowe
 export async function isAlsoNamed(kept: Kept, account: Uuid): Promise<boolean> {
   const own = await namesOf(kept, account);
   if (own === null) return false;
-  const mine = [own.first, own.now].map(({ handle }) => plain(handle));
+  const mine = [own.first, own.now].map(({ handle }) => plainHandle(handle));
   for (const { key, value } of await kept.list('notes', GROUP)) {
     if (key === keyOf(account)) continue;
     const { first, now } = value as NamesView;
-    if ([first, now].some(({ handle }) => mine.includes(plain(handle)))) return true;
+    if ([first, now].some(({ handle }) => mine.includes(plainHandle(handle)))) return true;
   }
   return false;
 }
-export const namesOf = (kept: Kept, account: Uuid): Promise<NamesView | null> =>
+export const namesOf = (kept: Pick<Kept, 'get'>, account: Uuid): Promise<NamesView | null> =>
   kept.get('notes', keyOf(account)) as Promise<NamesView | null>;

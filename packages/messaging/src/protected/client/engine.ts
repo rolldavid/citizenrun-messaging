@@ -5,6 +5,9 @@ import type {
   ChatBrief,
   ChatRequest,
   ChatStatus,
+  ContactView,
+  LogKeys,
+  OwnLogCheck,
   Comparison,
   DevicePackage,
   DeviceRef,
@@ -31,7 +34,7 @@ import type { Move } from './kept.ts';
 import { requestOf } from './link-code.ts';
 import { Lists } from './lists.ts';
 import { LiveCore } from './live-core.ts';
-import { LOG_KEYS } from './log-keys.ts';
+import { KeyLog } from './log.ts';
 import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { OwnSteps } from './own-steps.ts';
@@ -91,6 +94,8 @@ export type EngineHost = {
   onUnforeseen: (error: unknown) => void;
   /** "iPhone" or "Chrome on Mac": what the person's other devices call this one. 60 letters at most. */
   deviceName: string;
+  /** The public keys of this server's log of keys, as `logKeysFrom` reads them. Without them nothing is checked. */
+  logKeys?: LogKeys | null;
 };
 export type EngineNews =
   /** Something of these chats was stored. */
@@ -160,6 +165,10 @@ export class Engine {
   readonly #kept: Kept;
   readonly #post: Post;
   readonly #lists: Lists;
+  readonly #log: KeyLog;
+  /** The log of keys is asked beside the rounds. */
+  #asking: Promise<void> | null = null;
+  #cancelAsking: (() => void) | null = null;
   readonly #reader: Reader;
   readonly #again: Again;
   readonly #devices: DeviceSetup;
@@ -262,7 +271,7 @@ export class Engine {
         // Records nobody will read again need no key that is kept.
         keep: host.store.lasts ? 'trusted' : 'session',
         records: records.map(({ key, bytes }) => ({ key, value: bytes })),
-        log: LOG_KEYS,
+        log: host.logKeys ?? null,
       };
     });
     const { core } = live;
@@ -277,6 +286,7 @@ export class Engine {
     );
     await engine.#fromTooOld();
     await engine.#archive.begin();
+    await engine.#log.begin();
     return engine;
   }
   /** Versions before took it for a no to the text that the server wanted a newer one, and asked the person. */
@@ -325,9 +335,22 @@ export class Engine {
         this.#devices.doubt();
         await this.#devices.ready();
       },
+      hasLog: host.logKeys != null,
+      onProof: (account) => {
+        this.#log.heard(account);
+      },
+      standsAgain: (move, row) => this.#standsAgain(move, row),
       hasOtherKeys: async (move, chat) => {
         // A word for the keys of before could not go while the others were named.
         if (move.chat(chat)?.isOver === false) await this.#again.sayAgain(move, chat);
+      },
+    });
+    this.#log = new KeyLog({
+      ...{ core, kept, post, now, lists: this.#lists },
+      hasKeys: host.logKeys != null,
+      readOwnList: async () => {
+        this.#devices.doubt();
+        await this.#devices.ready();
       },
     });
     this.#reader = new Reader({
@@ -340,6 +363,7 @@ export class Engine {
     this.#devices = new DeviceSetup({
       ...{ core, kept, store: host.store, post, now, mayBegin },
       newId: host.newId,
+      hasLog: host.logKeys != null,
       cameBack: (move) => {
         this.#archive.cameBack(move);
       },
@@ -437,7 +461,7 @@ export class Engine {
     | 'listChangedAt'
     | 'freshFrom'
     | 'wantsSignIn'
-  > & { changesFrom: UnixSeconds | null } {
+  > & { changesFrom: UnixSeconds | null; ownInLog: OwnLogCheck['result'] | null } {
     const { state, hasOthers, hasReader, hasPasskey, hasCodeFailed } = this.#devices;
     const { listEntries, isClockWrong, isListForged, listChangedAt } = this.#devices;
     const { freshFrom, wantsSignIn, hasNoList } = this.#devices;
@@ -445,7 +469,17 @@ export class Engine {
     const list = { listEntries, isClockWrong, isListForged, listChangedAt };
     const from = this.#steps.changesFrom;
     const changesFrom = (from ?? 0) > this.now() ? from : null;
-    return { ...link, ...list, hasNoList, freshFrom, wantsSignIn, changesFrom };
+    const ownInLog = this.#log.own;
+    return { ...link, ...list, hasNoList, freshFrom, wantsSignIn, changesFrom, ownInLog };
+  }
+  /** See `PersonView.isUnproved`. */
+  isUnproved(contact: ContactView): Promise<boolean> {
+    return this.#log.isUnproved(contact);
+  }
+  /** What the screen calls somebody may have changed: their handle is held against the log. */
+  sawNames(): void {
+    this.#log.lookSoon();
+    this.#askLog();
   }
   now(): UnixSeconds {
     return this.#host.now();
@@ -513,10 +547,12 @@ export class Engine {
     this.#cancelReport?.();
     this.#cancelAsk?.();
     this.#cancelCopy?.();
+    this.#cancelAsking?.();
     this.#onRoundWanted?.();
     await this.#round;
     await this.#meeting;
     await this.#copying;
+    await this.#asking;
     await Promise.all(this.#turns.values());
     await this.#kept.settled();
   }
@@ -788,6 +824,7 @@ export class Engine {
     }
     this.#reportLater();
     this.#copyLater();
+    this.#askLog();
     await this.places.tellOfOwn();
     const pause = this.rests.nextAfter(begun);
     if (pause !== null) this.#roundIn(pause);
@@ -836,6 +873,40 @@ export class Engine {
         if (this.#archive.dueSince !== null) this.#copyLater();
       });
     return this.#copying;
+  }
+
+  /** Beside the rounds as well. Whatever fails in it is asked for again later, and nobody is told of it. */
+  #askLog(): void {
+    if (this.#isClosed || !this.#isWell || this.#asking !== null) return;
+    if (this.#devices.state !== 'active') return;
+    this.#cancelAsking?.();
+    this.#cancelAsking = null;
+    this.#asking = this.#log
+      .look()
+      .then((seconds) => {
+        if (this.#isClosed || seconds === null) return;
+        this.#cancelAsking = this.#host.later(Math.max(1, seconds), () => {
+          this.#cancelAsking = null;
+          this.#askLog();
+        });
+      })
+      .catch((error: unknown) =>
+        this.#guarded(() => {
+          throw error;
+        }),
+      )
+      .finally(() => {
+        this.#asking = null;
+      });
+  }
+  /** What the log says of somebody has changed. A chat of two stands for it or goes on; a group never stands. */
+  async #standsAgain(move: Move, { chat, kind, hasOutgoing }: ChatRow): Promise<void> {
+    if (kind === 'group') move.changeChat(chat, { wantsChange: true });
+    else {
+      await this.#kept.open(chat);
+      move.stands(chat, briefOf(await this.#core.chats.status(chat, this.now())));
+    }
+    if (kind === 'group' || hasOutgoing) this.#wantRound();
   }
 
   /** What chats have to tell the server, each in its turn. */
@@ -1570,7 +1641,7 @@ export class Engine {
         await this.#stopFor(was, 'update');
         return false;
       case 'stop':
-        await this.#stopFor(was, 'stopped');
+        await this.#stopFor(was, halt.isOtherLog === true ? 'other_log' : 'stopped');
         return false;
       case 'reload':
         if (isSecond) return pass();
@@ -2755,6 +2826,15 @@ export class Engine {
     if (wait?.reason === 'lists_missing' && (await this.#lists.read(chat, true)) === 'held') {
       throw this.#withoutList(row.people);
     }
+    if (wait?.reason === 'log_differs' && wait.account !== null) {
+      // It may have been settled since: then the chat goes on with this very text.
+      await this.#lists.meet(wait.account);
+      const again = await this.#kept.move(async () => {
+        await this.#kept.open(chat);
+        return this.#core.chats.status(chat, this.#host.now());
+      });
+      if (again.waitsFor[0]?.reason !== 'log_differs') return 'went';
+    }
     if (wait !== undefined) throw new Waits(wait.reason, wait.account);
     if (status.needed !== null || isRenewal) return this.#change(status);
     if (next !== undefined && !now.wantsChange) {
@@ -3851,6 +3931,8 @@ export class Engine {
       if (learned === null) throw new Waits('no_protected_device', person);
       if (learned === 'stopped') throw new Waits('stopped', person);
       if (learned === 'held') throw this.#withoutList([person]);
+      const { log } = await this.#core.lists.contact(person, this.#host.now());
+      if (log?.says === 'differs') throw new Waits('log_differs', person);
     }
     if (person !== null && before !== null) await this.#mustBeNamedThere(chat, person);
     if (person !== null && first?.goesAgain !== undefined) {

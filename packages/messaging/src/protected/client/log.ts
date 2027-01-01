@@ -1,0 +1,544 @@
+import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
+import type {
+  ContactView,
+  LogName,
+  LogProof,
+  NamedLogState,
+  OwnLogCheck,
+  ProtectedCore,
+  UnixSeconds,
+  Uuid,
+} from '../types.ts';
+import { askedOf } from './asked.ts';
+import type { Asked } from './asked.ts';
+import type { Kept, Move } from './kept.ts';
+import type { Lists } from './lists.ts';
+import { namesOf, plainHandle } from './names.ts';
+import { CLIENT_PACE } from './pace.ts';
+import { PostError, ServerFault } from './post.ts';
+import type { Post } from './post.ts';
+import type { ChatRow } from './rows.ts';
+
+// The log of keys as this device asks it: whose list and handle are due, its own once a day, and the states that
+// others named. The core judges every answer, and the texts of nobody wait for one.
+
+const GROUP = 'log';
+const DAY = 86_400;
+/**
+ * Questions for one name alone that came to nothing. Each is one miss as soon as the log confirms anything else
+ * after it, in this look or a later one: then it is there, and silent about this name.
+ */
+type Open = { account: Uuid; of: readonly ('list' | 'handle')[] };
+const OPEN = `${GROUP}/open`;
+const openKey = (account: Uuid): string => `${OPEN}/${account}`;
+
+/** Names asked for on one day. */
+type Today = { since: UnixSeconds; names: number };
+const TODAY = `${GROUP}/today`;
+/** The last look at the own name. `missingSince`: the log has answered since, and never had this name. */
+type OwnLook = {
+  at: UnixSeconds;
+  result: OwnLogCheck['result'] | null;
+  missingSince: UnixSeconds | null;
+};
+const OWN = `${GROUP}/own`;
+const NAMED_AT = `${GROUP}/named-at`;
+/** A state that somebody named and the log did not give, or gave another root of. */
+type Word = {
+  chat: Uuid;
+  account: Uuid;
+  since: UnixSeconds;
+  count: number;
+  countedAt: UnixSeconds;
+  isOther: boolean;
+  /** The log has signed another root of that epoch: nothing that comes after takes this back. */
+  isForGood: boolean;
+};
+const WORDS = `${GROUP}/words`;
+const wordKey = (chat: Uuid, account: Uuid): string => `${WORDS}/${chat}/${account}`;
+
+/** A time that lies ahead was noted by a clock that was wrong. */
+const isOver = (since: UnixSeconds, seconds: number, now: UnixSeconds): boolean =>
+  since > now || now - since >= seconds;
+
+/** `isOpen`: the log has not confirmed all of it. */
+type Due = { account: Uuid; isPair: boolean; asked: Asked; isOpen: boolean };
+
+export class KeyLog {
+  readonly #core: ProtectedCore;
+  readonly #kept: Kept;
+  readonly #post: Post;
+  readonly #lists: Lists;
+  readonly #now: () => UnixSeconds;
+  readonly #hasKeys: boolean;
+  /** Another device of this person may have changed the own list: it is read again. */
+  readonly #readOwnList: () => Promise<void>;
+  #nextAt: UnixSeconds = 0;
+  /** It gave nothing that holds the last time. Then it is asked for the own name first. */
+  #isSilent = false;
+  /** Whom the log has confirmed something about since the last question. */
+  readonly #heard = new Set<Uuid>();
+  /** What the log says of this account, for the screens. */
+  own: OwnLogCheck['result'] | null = null;
+
+  constructor(input: {
+    core: ProtectedCore;
+    kept: Kept;
+    post: Post;
+    lists: Lists;
+    now: () => UnixSeconds;
+    hasKeys: boolean;
+    readOwnList: () => Promise<void>;
+  }) {
+    this.#core = input.core;
+    this.#kept = input.kept;
+    this.#post = input.post;
+    this.#lists = input.lists;
+    this.#now = input.now;
+    this.#hasKeys = input.hasKeys;
+    this.#readOwnList = input.readOwnList;
+  }
+  /** A proof that holds, with any list this device has read. */
+  heard(account: Uuid): void {
+    this.#heard.add(account);
+  }
+  async begin(): Promise<void> {
+    if (!this.#hasKeys) return;
+    this.own = ((await this.#kept.get('notes', OWN)) as OwnLook | null)?.result ?? null;
+  }
+  /** Something may be due sooner than it was: the next round looks. */
+  lookSoon(): void {
+    this.#nextAt = 0;
+  }
+
+  /**
+   * Whether the devices of somebody are not confirmed: the log was asked, and does not stand behind them or is
+   * silent. Nobody is told more than that.
+   */
+  async isUnproved({ account, log }: ContactView): Promise<boolean> {
+    if (!this.#hasKeys || log === null) return false;
+    if (log.says === 'differs') return true;
+    const words = await this.#words();
+    if (words.some((word) => word.account === account && word.isOther)) return true;
+    const asked = await askedOf(this.#kept, account);
+    // The first answer is a moment away.
+    if (asked.at === 0 && !this.#isSilent) return false;
+    return log.says !== 'agrees' || (asked.handle !== null && (await this.#wantsHandle(account)));
+  }
+
+  /**
+   * At the end of a round. Nothing of it stops a round, and whatever fails is asked for another time. Gives the
+   * seconds until the next look.
+   */
+  async look(): Promise<number | null> {
+    if (!this.#hasKeys) return null;
+    const now = this.#now();
+    const { logLookAgainSeconds, logSilentSeconds } = CLIENT_PACE;
+    // A clock that went back waits for nothing that was noted before.
+    if (this.#nextAt > now && this.#nextAt - now <= DAY) return this.#nextAt - now;
+    try {
+      await this.#countOpen(await this.#open());
+      const people = await this.#people();
+      const wasOpen = new Set((await this.#open()).map(({ account }) => account));
+      // Whoever it was silent about comes first: else a server could be silent from there on each time.
+      const again = this.#dueOf(people.filter(({ account }) => wasOpen.has(account)));
+      await this.#askAlone(again);
+      const isThere = !this.#isSilent || (await this.#answers());
+      if (isThere) {
+        await this.#lookAtPeople(new Set(again.map(({ account }) => account)));
+        await this.#lookAtOwn();
+        await this.#settleNamed();
+      }
+      const next = this.#isSilent ? now + logSilentSeconds : await this.#nextDue();
+      this.#nextAt = Math.max(next, now + logLookAgainSeconds);
+    } catch (error) {
+      if (!(error instanceof PostError)) throw error;
+      this.#nextAt = now + logSilentSeconds;
+    }
+    return this.#nextAt - now;
+  }
+
+  // ------------------------------------------------------------------------------------------- people
+
+  /** Those of the own chats whose list this device knows, chats of two first. */
+  async #people(): Promise<Due[]> {
+    const pairs = new Set<Uuid>();
+    const others = new Set<Uuid>();
+    const self = this.#core.device.account;
+    for (const { kind, people, isOver: hasEnded } of this.#kept.chats.values()) {
+      if (kind === 'own' || hasEnded) continue;
+      for (const account of people) {
+        if (account !== self && !this.#kept.blocked.has(account)) {
+          (kind === 'dm' ? pairs : others).add(account);
+        }
+      }
+    }
+    const all: Due[] = [];
+    for (const account of new Set([...pairs, ...others])) {
+      const { log } = await this.#core.lists.contact(account, this.#now());
+      if (log === null) continue;
+      const isPair = pairs.has(account);
+      const asked = await askedOf(this.#kept, account);
+      const isOpen = log.says !== 'agrees' || (isPair && (await this.#wantsHandle(account)));
+      all.push({ account, isPair, asked, isOpen });
+    }
+    return all;
+  }
+  #pauseOf({ isOpen, asked }: Due): number {
+    const { logAgainSeconds, logDoubtSeconds } = CLIENT_PACE;
+    if (!isOpen) return logAgainSeconds;
+    const step = Math.min(asked.doubts, logDoubtSeconds.length) - 1;
+    return logDoubtSeconds[Math.max(0, step)] ?? logAgainSeconds;
+  }
+  async #wantsHandle(account: Uuid): Promise<boolean> {
+    const names = await namesOf(this.#kept, account);
+    return (
+      names !== null &&
+      (await askedOf(this.#kept, account)).handle !== plainHandle(names.now.handle)
+    );
+  }
+  async #today(): Promise<Today> {
+    const now = this.#now();
+    const noted = (await this.#kept.get('notes', TODAY)) as Today | null;
+    return noted === null || isOver(noted.since, DAY, now) ? { since: now, names: 0 } : noted;
+  }
+  async #nextDue(): Promise<UnixSeconds> {
+    const now = this.#now();
+    const ends = (await this.#people()).map(
+      (one) => Math.min(one.asked.at, now) + this.#pauseOf(one),
+    );
+    const today = await this.#today();
+    const isFull = today.names >= CLIENT_PACE.logNamesPerDay;
+    const people = isFull ? [today.since + DAY] : ends;
+    const own = (await this.#kept.get('notes', OWN)) as OwnLook | null;
+    return Math.min(now + DAY, ...people, Math.min(own?.at ?? now, now) + this.#ownPause(own));
+  }
+
+  /** Those whose time has come, chats of two first and then whoever was asked for the longest ago. */
+  #dueOf(people: readonly Due[]): Due[] {
+    const now = this.#now();
+    return people
+      .filter((one) => isOver(one.asked.at, this.#pauseOf(one), now))
+      .toSorted(
+        (one, two) =>
+          Number(two.isPair) - Number(one.isPair) ||
+          one.asked.at - two.asked.at ||
+          (one.account < two.account ? -1 : 1),
+      );
+  }
+  async #lookAtPeople(asked: ReadonlySet<Uuid>): Promise<void> {
+    const today = await this.#today();
+    const left = Math.max(0, CLIENT_PACE.logNamesPerDay - today.names);
+    const due = this.#dueOf(await this.#people())
+      .filter(({ account }) => !asked.has(account))
+      .slice(0, left);
+    if (due.length === 0) return;
+    await this.#kept.move((move) => {
+      move.put('notes', TODAY, '', 0, { ...today, names: today.names + due.length });
+      return Promise.resolve();
+    });
+    const confirmed = new Set<Uuid>();
+    for (const isPair of [true, false]) {
+      const { peoplePerRequest } = PROTECTED_LIMITS;
+      const part = due.filter((one) => one.isPair === isPair).map(({ account }) => account);
+      for (let at = 0; at < part.length; at += peoplePerRequest) {
+        const said = await this.#ask(part.slice(at, at + peoplePerRequest), isPair);
+        for (const [account, of] of said) if (of.length === 0) confirmed.add(account);
+      }
+    }
+    const doubtful = due.filter(({ account }) => !confirmed.has(account));
+    await this.#askAlone(doubtful.slice(0, CLIENT_PACE.logAloneAtOnce));
+    if (doubtful.length > 0 && this.#heard.size === 0) await this.#answers();
+  }
+
+  async #open(): Promise<Open[]> {
+    return (await this.#kept.list('notes', OPEN)).map(({ value }) => value as Open);
+  }
+  /** One request. What of each person was not confirmed by it; whoever is not in the answer is not in this. */
+  async #ask(accounts: readonly Uuid[], withHandles: boolean): Promise<Map<Uuid, Open['of']>> {
+    const before = await this.#open();
+    this.#heard.clear();
+    const said = new Map<Uuid, Open['of']>();
+    for (const [account, checked] of await this.#lists.check(accounts, withHandles)) {
+      const list = checked.isListProved ? [] : (['list'] as const);
+      said.set(account, [
+        ...list,
+        ...(checked.isHandleProved === false ? (['handle'] as const) : []),
+      ]);
+    }
+    const isConfirmed = ({ account }: Open): boolean => said.get(account)?.length === 0;
+    for (const one of before.filter(isConfirmed)) await this.#putOpen(one.account, null);
+    await this.#countOpen(before.filter((one) => !isConfirmed(one)));
+    return said;
+  }
+  #putOpen(account: Uuid, of: Open['of'] | null): Promise<void> {
+    return this.#kept.move((move) => {
+      move.put('notes', openKey(account), OPEN, 0, of === null ? null : { account, of });
+      return Promise.resolve();
+    });
+  }
+  /** Each was asked before the log last confirmed something. About another name that is an answer to it. */
+  async #countOpen(open: readonly Open[]): Promise<void> {
+    for (const { account, of } of open) {
+      if (![...this.#heard].some((one) => one !== account)) continue;
+      await this.#kept.move(async (move) => {
+        for (const what of of) move.took(await this.#core.log.missed(account, what, this.#now()));
+        await this.#lists.standAgain(move, account);
+        move.put('notes', openKey(account), OPEN, 0, null);
+      });
+    }
+  }
+  /**
+   * Silence about one name alone is none of the log. Each is asked for by itself, and what does not come stays
+   * open until the log confirms something else. "Too many" and a slow log are silent for everybody.
+   */
+  async #askAlone(doubtful: readonly Due[]): Promise<void> {
+    for (const { account, isPair } of doubtful) {
+      let of: Open['of'] | undefined;
+      try {
+        of = (await this.#ask([account], isPair)).get(account);
+      } catch (error) {
+        // An answer that never comes is none, also when it is this name alone that it does not come for.
+        const isNoAnswer = error instanceof PostError && error.code === 'no_answer';
+        if (isNoAnswer) await this.#putOpen(account, ['list']);
+        throw error;
+      }
+      // Blocked, closed or suspended: then the chat has ended as well, and nobody waits for that list.
+      of ??= (await this.#goesOn(account)) ? ['list'] : [];
+      if (of.length > 0) await this.#putOpen(account, of);
+    }
+    if (doubtful.length > 0 && (await this.#open()).length > 0) await this.#answers();
+  }
+  /** Whether the server still has a chat with this person, by its own word. */
+  async #goesOn(account: Uuid): Promise<boolean> {
+    const rows = [...this.#kept.chats.values()].filter(
+      ({ kind, people, isNew }) => kind !== 'own' && !isNew && people.includes(account),
+    );
+    for (const { chat } of rows) {
+      try {
+        const news = await this.#post.people(chat, 0);
+        const person = news?.people.find((one) => one.account === account);
+        if (person?.stopped === null) return true;
+      } catch (error) {
+        if (!(error instanceof PostError) || error.code !== 'refused') throw error;
+      }
+    }
+    return false;
+  }
+  /** Whether it gives a proof that holds for the own name, which the server always shows to its person. */
+  async #answers(): Promise<boolean> {
+    const open = await this.#open();
+    const proof = await this.#lists.ownProof();
+    this.#isSilent = proof === null || !(await this.#holds(proof));
+    if (this.#isSilent) return false;
+    this.#heard.add(this.#core.device.account);
+    await this.#countOpen(open);
+    return true;
+  }
+  async #holds(proof: LogProof): Promise<boolean> {
+    const name: LogName = { type: 'account', account: this.#core.device.account };
+    try {
+      await this.#kept.move(async (move) =>
+        move.took(await this.#core.log.lookup(name, proof, this.#now())),
+      );
+      return true;
+    } catch (error) {
+      if (error instanceof ProtectedError) return false;
+      throw error;
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------ own name
+
+  #ownPause(look: OwnLook | null): number {
+    if (look === null) return 0;
+    return look.result === null
+      ? PROTECTED_LIMITS.logMissApartSeconds
+      : PROTECTED_LIMITS.ownLogCheckSeconds;
+  }
+  async #lookAtOwn(): Promise<void> {
+    const now = this.#now();
+    const before = (await this.#kept.get('notes', OWN)) as OwnLook | null;
+    if (before !== null && !isOver(before.at, this.#ownPause(before), now)) return;
+    const look = await this.#askForOwn(before, true);
+    await this.#kept.move((move) => {
+      move.put('notes', OWN, '', 0, look);
+      return Promise.resolve();
+    });
+    this.own = look.result;
+  }
+  async #askForOwn(before: OwnLook | null, mayAskAgain: boolean): Promise<OwnLook> {
+    const at = this.#now();
+    const { account } = this.#core.device;
+    const ofAccount: LogName = { type: 'account', account };
+    const names = await namesOf(this.#kept, account);
+    const handle = names === null ? null : plainHandle(names.now.handle);
+    const ofHandle: LogName | null = handle === null ? null : { type: 'handle', handle };
+    const known = {
+      account: await this.#core.log.checked(ofAccount),
+      handle: ofHandle === null ? null : await this.#core.log.checked(ofHandle),
+    };
+    const nothing = { at, result: before?.result ?? null, missingSince: null };
+    let given: Awaited<ReturnType<Post['ownInLog']>>;
+    try {
+      given = await this.#post.ownInLog(known);
+    } catch (error) {
+      if (!(error instanceof PostError) || error.code !== 'refused') throw error;
+      // The name is in no log yet. That is so for a minute, and not for days while the log goes on.
+      if (!(await this.#isStateOfNow())) return nothing;
+      const since = before?.missingSince ?? at;
+      const isLong = isOver(since, PROTECTED_LIMITS.ownEntryInLogSeconds, at) && since <= at;
+      const result = isLong ? 'not_there_yet' : nothing.result;
+      return { at, result, missingSince: Math.min(since, at) };
+    }
+    const check = (name: LogName, proof: LogProof) =>
+      this.#kept.move(async (move) =>
+        move.took(await this.#core.log.own(name, proof, this.#now())),
+      );
+    let result: OwnLogCheck['result'];
+    try {
+      ({ result } = await check(ofAccount, given.account));
+    } catch (error) {
+      if (!(error instanceof ProtectedError)) throw error;
+      if (error.code !== 'list_older') return nothing;
+      // An old state says it as well. Else the log has an entry of the own list that is not known here.
+      if (!(await this.#holds(given.account))) return nothing;
+      result = 'foreign_entry';
+    }
+    // Another device of this person may have begun anew, or have changed the list, a moment ago.
+    if (result === 'foreign_entry' && mayAskAgain) {
+      await this.#readOwnList();
+      return this.#askForOwn(before, false);
+    }
+    if (result === 'fine' && ofHandle !== null && given.handle !== null) {
+      try {
+        ({ result } = await check(ofHandle, given.handle));
+      } catch (error) {
+        // It was changed a moment ago, and the screen has shown the one before last.
+        if (!(error instanceof ProtectedError)) throw error;
+      }
+    }
+    return { at, result, missingSince: null };
+  }
+
+  // ------------------------------------------------------------------------------------ what others saw
+
+  async #words(): Promise<Word[]> {
+    return (await this.#kept.list('notes', WORDS)).map(({ value }) => value as Word);
+  }
+  /** The newest state, when the log signed it and that is not long ago. */
+  async #isStateOfNow(): Promise<boolean> {
+    try {
+      const newest = await this.#post.logState(null);
+      await this.#kept.move(async (move) => move.took(await this.#core.log.settle(newest)));
+      return Math.abs(this.#now() - newest.time) <= PROTECTED_LIMITS.logStateFreshSeconds;
+    } catch (error) {
+      if (error instanceof ServerFault || error instanceof ProtectedError) return false;
+      if (error instanceof PostError && error.code === 'refused') return false;
+      throw error;
+    }
+  }
+  /**
+   * The states that texts named and this device never saw. Most often the other one only asked the log at another
+   * minute, so they go together and a few times a day.
+   */
+  async #settleNamed(): Promise<void> {
+    const now = this.#now();
+    const named = await this.#core.log.unsettled();
+    const words = await this.#words();
+    if (named.length === 0 && words.every(({ isForGood }) => isForGood)) return;
+    const last = ((await this.#kept.get('notes', NAMED_AT)) as UnixSeconds | null) ?? 0;
+    if (!isOver(last, CLIENT_PACE.logNamedSeconds, now)) return;
+    await this.#kept.move((move) => {
+      move.put('notes', NAMED_AT, '', 0, now);
+      return Promise.resolve();
+    });
+    const oldest = named.toSorted((one, two) => one.since - two.since);
+    const epochs = [...new Set(oldest.map(({ state }) => state.epoch))];
+    const missing: number[] = [];
+    for (const epoch of epochs.slice(0, CLIENT_PACE.logNamedAtOnce)) {
+      const isOfIt = ({ state }: NamedLogState): boolean => state.epoch === epoch;
+      try {
+        const state = await this.#post.logState(epoch);
+        if (state.state.epoch !== epoch) throw new ServerFault();
+        await this.#kept.move(async (move) => {
+          const { split } = move.took(await this.#core.log.settle(state));
+          for (const one of split) await this.#isOther(move, one, true);
+        });
+      } catch (error) {
+        if (error instanceof ProtectedError && error.code === 'log_split') {
+          await this.#kept.move(async (move) => {
+            for (const one of named.filter(isOfIt)) await this.#isOther(move, one, true);
+          });
+        } else if (isNothing(error)) missing.push(epoch);
+        else throw error;
+      }
+    }
+    const isThere = missing.length > 0 && (await this.#isStateOfNow());
+    for (const one of named) {
+      if (isThere && missing.includes(one.state.epoch)) await this.#notSettled(one);
+    }
+    await this.#takeBack();
+  }
+  /** The same narrow count as for a name: a day, and three times some hours apart. */
+  async #notSettled(named: NamedLogState): Promise<void> {
+    const now = this.#now();
+    const { logMisses, logMissApartSeconds, namedStateSeconds } = PROTECTED_LIMITS;
+    await this.#kept.move(async (move) => {
+      const { chat, account } = named;
+      const before = (await move.get('notes', wordKey(chat, account))) as Word | null;
+      if (before?.isOther === true) return;
+      const first = { chat, account, since: now, count: 1, countedAt: now };
+      const isNew = before === null || before.countedAt > now;
+      const isCounted = !isNew && now - before.countedAt >= logMissApartSeconds;
+      const word = isNew
+        ? first
+        : isCounted
+          ? { ...before, count: before.count + 1, countedAt: now }
+          : before;
+      const isOther = word.count >= logMisses && now - word.since >= namedStateSeconds;
+      if (isOther) await this.#isOther(move, named, false);
+      else this.#putWord(move, { ...word, isOther: false, isForGood: false });
+    });
+  }
+  #putWord(move: Move, word: Word): void {
+    move.put('notes', wordKey(word.chat, word.account), WORDS, 0, word);
+  }
+  /** This person's device goes by another log. A chat of two stops for it; a group goes on. */
+  async #isOther(
+    move: Move,
+    { chat, account }: Pick<NamedLogState, 'chat' | 'account'>,
+    isForGood: boolean,
+  ): Promise<void> {
+    const now = this.#now();
+    const before = (await move.get('notes', wordKey(chat, account))) as Word | null;
+    const word = before ?? { chat, account, since: now, count: 1, countedAt: now };
+    const isKept = isForGood || before?.isForGood === true;
+    this.#putWord(move, { ...word, isOther: true, isForGood: isKept });
+    const row = move.chat(chat);
+    if (row?.kind === 'dm' && row.trouble === null) {
+      move.changeChat(chat, { trouble: 'other_log' });
+    }
+  }
+  /** What was waited for is settled, and nothing was wrong with it. */
+  async #takeBack(): Promise<void> {
+    const named = await this.#core.log.unsettled();
+    for (const word of await this.#words()) {
+      const isOpen = named.some(
+        ({ chat, account }) => chat === word.chat && account === word.account,
+      );
+      if (isOpen || word.isForGood) continue;
+      await this.#kept.move((move) => {
+        move.put('notes', wordKey(word.chat, word.account), WORDS, 0, null);
+        const row = move.chat(word.chat);
+        if (row?.kind === 'dm' && row.trouble === 'other_log') {
+          move.changeChat(word.chat, { trouble: null } satisfies Partial<ChatRow>);
+        }
+        return Promise.resolve();
+      });
+    }
+  }
+}
+/** The server knows no such thing. */
+const isNothing = (error: unknown): boolean =>
+  error instanceof PostError && error.code === 'refused' && error.reason === 'not_found';

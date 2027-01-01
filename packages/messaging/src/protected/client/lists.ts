@@ -1,9 +1,10 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
-import type { ProtectedCore, UnixSeconds, Uuid, Hash } from '../types.ts';
+import type { LogProof, ProtectedCore, UnixSeconds, Uuid, Hash } from '../types.ts';
 import { stepAfter } from './errors.ts';
 import type { Kept, Move } from './kept.ts';
-import { checkable } from './log-keys.ts';
-import { ServerFault } from './post.ts';
+import { askedOf, putAsked } from './asked.ts';
+import { namesOf, noteNames, plainHandle } from './names.ts';
+import { PostError, ServerFault } from './post.ts';
 import type { KnownList, PersonsLists, Post } from './post.ts';
 import { keyOfNote } from './rows.ts';
 import type { ChatRow, NoteRow, WaitReason } from './rows.ts';
@@ -12,6 +13,9 @@ import { unsureAfterKeys } from './unsure.ts';
 
 /** What came of learning somebody's list. */
 export type Learned = 'known' | 'held' | 'stopped';
+
+/** What the log said of somebody when it was asked. `isHandleProved`: null where nobody asked for the handle. */
+export type Checked = { isListProved: boolean; isHandleProved: boolean | null };
 
 const held = (before: Learned): Learned => (before === 'stopped' ? before : 'held');
 
@@ -29,11 +33,20 @@ export class Lists {
   readonly #refused = new Set<Uuid>();
   /** Those of them for whom the server failed, and gave no list at all. */
   readonly #unanswered = new Set<Uuid>();
+  /** Whether this application has the keys of the log: without them nothing in a proof can be checked. */
+  readonly #hasLog: boolean;
+  /** The log confirmed something about this person. */
+  readonly #onProof: (account: Uuid) => void;
+  /** What the core says of a chat may be another thing now. */
+  readonly #standsAgain: (move: Move, chat: ChatRow) => Promise<void>;
   constructor(input: {
     core: ProtectedCore;
     kept: Kept;
     post: Post;
     now: () => UnixSeconds;
+    hasLog: boolean;
+    onProof: (account: Uuid) => void;
+    standsAgain: (move: Move, chat: ChatRow) => Promise<void>;
     ownMoved: () => Promise<void>;
     hasOtherKeys: (move: Move, chat: Uuid) => Promise<void>;
   }) {
@@ -43,6 +56,9 @@ export class Lists {
     this.#now = input.now;
     this.#ownMoved = input.ownMoved;
     this.#hasOtherKeys = input.hasOtherKeys;
+    this.#hasLog = input.hasLog;
+    this.#onProof = input.onProof;
+    this.#standsAgain = input.standsAgain;
   }
 
   /** The first of them whose list is waited for, and whether it is this device's clock that is wrong. */
@@ -137,18 +153,54 @@ export class Lists {
 
   /** Before the first chat with somebody. Null: this person has no protected device. */
   async meet(account: Uuid): Promise<Learned | null> {
-    const learned = await this.learn([await this.#known(account)]);
+    const learned = await this.learn([await this.#known(account)], true);
     const { identity } = await this.#known(account);
     return identity === null && learned === 'known' ? null : learned;
   }
 
-  async learn(wanted: readonly KnownList[]): Promise<Learned> {
+  /**
+   * Asks the log about people this device knows. Whoever is not in the answer is not in what this gives either, and
+   * neither is one whose list made no sense.
+   */
+  async check(people: readonly Uuid[], withHandles: boolean): Promise<Map<Uuid, Checked>> {
+    const known = await Promise.all(people.map((account) => this.#known(account)));
+    const ask = (some: readonly KnownList[]) =>
+      this.#post.lists(some, { proofs: true, handles: withHandles });
+    const { given, refusal } = await inParts(known, ask);
+    if (given.length === 0 && refusal !== null) throw refusal;
+    const said = new Map<Uuid, Checked>();
+    for (const person of given.flatMap(({ lists }) => lists)) {
+      if (people.includes(person.account)) {
+        said.set(person.account, await this.#hold(person, withHandles));
+      }
+    }
+    return said;
+  }
+  async #hold(person: PersonsLists, withHandle: boolean): Promise<Checked> {
+    const said: Checked = { isListProved: false, isHandleProved: withHandle ? false : null };
+    await this.#take(person, withHandle, said);
+    return said;
+  }
+  /** What the log has of the own list. Whatever goes wrong with it is silence. */
+  async ownProof(): Promise<LogProof | null> {
+    if (!this.#hasLog) return null;
+    const { account } = this.#core.device;
+    const own = await this.#core.lists.own(this.#now());
+    const known = { account, identity: own?.identity ?? null, number: own?.number ?? 0 };
+    return ownProofOf(this.#post, known);
+  }
+
+  /** `isFirst`: somebody this person begins a chat with. Then the handle is asked for as well. */
+  async learn(wanted: readonly KnownList[], isFirst = false): Promise<Learned> {
     const { peoplePerRequest } = PROTECTED_LIMITS;
     let worst: Learned = 'known';
     for (let at = 0; at < wanted.length; at += peoplePerRequest) {
       const part = wanted.slice(at, at + peoplePerRequest);
       const doubtful: KnownList[] = [];
-      const ask = (some: readonly KnownList[]) => this.#post.lists(some);
+      const isNamed = isFirst && (await this.#areNamed(part));
+      const proofs = this.#hasLog;
+      const ask = (some: readonly KnownList[]) =>
+        this.#post.lists(some, { proofs, handles: proofs && isNamed });
       const { given: first, alone, left, refusal } = await inParts(part, ask);
       if (first.length === 0 && part.length > 0) throw refusal ?? new ServerFault();
       // Whose list cannot be read is not written to for now. Nobody else has to wait for it.
@@ -158,20 +210,20 @@ export class Lists {
         worst = held(worst);
       }
       for (const person of first.flatMap(({ lists }) => lists)) {
-        const learned = await this.#take(person);
+        const learned = await this.#take(person, proofs && isNamed);
         if (learned === 'stopped') worst = learned;
         if (learned === 'held')
           doubtful.push({ account: person.account, identity: null, number: 0 });
       }
       // An answer that does not fit is asked for once more, from the beginning.
       if (doubtful.length === 0) continue;
-      const again = await this.#post.lists(doubtful);
+      const again = await ask(doubtful);
       for (const account of again.broken) {
         this.#noAnswerFor(account);
         worst = held(worst);
       }
       for (const person of again.lists) {
-        const learned = await this.#take(person);
+        const learned = await this.#take(person, proofs && isNamed);
         if (learned !== 'known' && worst !== 'stopped') worst = learned;
       }
     }
@@ -199,16 +251,69 @@ export class Lists {
     }
   }
 
-  #take(person: PersonsLists): Promise<Learned> {
+  async #areNamed(people: readonly KnownList[]): Promise<boolean> {
+    const names = await Promise.all(people.map(({ account }) => namesOf(this.#kept, account)));
+    return names.some((one) => one !== null);
+  }
+  #isInPair(account: Uuid): boolean {
+    return [...this.#kept.chats.values()].some(
+      ({ kind, people }) => kind === 'dm' && people.includes(account),
+    );
+  }
+
+  /**
+   * The handle that is held against the log is the one on the screen, and no other that the server names. When it
+   * names another one, somebody has most often changed theirs: the screen gets that one, once. Is the next one the
+   * screen shows another again, it is asked for as it stands, and confirmed by nothing.
+   */
+  async #handleOf(
+    move: Move,
+    { account, handle }: PersonsLists,
+  ): Promise<{ handle: string; proof: LogProof | null } | null> {
+    const names = await namesOf(move, account);
+    if (names === null) return null;
+    const shown = plainHandle(names.now.handle);
+    if (handle === null || handle.handle === shown) {
+      return { handle: shown, proof: handle?.proof ?? null };
+    }
+    const asked = await askedOf(move, account);
+    if (asked.told === handle.handle) return { handle: shown, proof: null };
+    const now = { account, handle: handle.handle, name: names.now.name };
+    await noteNames(move, [now], this.#now());
+    putAsked(move, account, { ...asked, told: handle.handle });
+    return handle;
+  }
+
+  /** `said` is filled in where somebody asks for it. */
+  #take(person: PersonsLists, withHandle: boolean, said: Checked | null = null): Promise<Learned> {
     this.#unanswered.delete(person.account);
     return this.#kept.move(async (move) => {
       try {
         const now = this.#now();
         const before = await this.#core.lists.contact(person.account, now);
-        const { account, entries, handle } = person;
-        const proof = checkable(person.proof);
-        const given = { account, entries, proof, handle: proof === null ? null : handle, now };
-        const { contact } = move.took(await this.#core.lists.learn(given));
+        const { account, entries } = person;
+        // What nothing here can check is left out: the core refuses a list with a proof beside it then.
+        const proof = this.#hasLog ? person.proof : null;
+        const handle = withHandle && this.#hasLog ? await this.#handleOf(move, person) : null;
+        const given = { account, entries, proof, handle, now };
+        const { contact, isProved } = move.took(await this.#core.lists.learn(given));
+        if (this.#hasLog) {
+          const isListProved = isProved && contact.log?.says !== 'differs';
+          const isHandleProved = handle === null ? null : contact.log?.isHandleOpen === false;
+          if (said !== null) Object.assign(said, { isListProved: isProved, isHandleProved });
+          if (isProved) this.#onProof(account);
+          const isConfirmed = isListProved && isHandleProved !== false;
+          const asked = await askedOf(move, account);
+          // Where the handle counts as well, a look at the list alone is no whole one.
+          if (handle !== null || said !== null || (isProved && !this.#isInPair(account))) {
+            const doubts = isConfirmed ? 0 : asked.doubts + 1;
+            const confirmed = isHandleProved === true ? handle?.handle : asked.handle;
+            putAsked(move, account, { ...asked, at: now, doubts, handle: confirmed ?? null });
+          }
+          if ((before.log?.says === 'differs') !== (contact.log?.says === 'differs')) {
+            await this.standAgain(move, account);
+          }
+        }
         this.#kept.fromAhead.delete(person.account);
         this.#refused.delete(person.account);
         const { identityChangedAt } = contact;
@@ -228,5 +333,25 @@ export class Lists {
         return step === 'stop' ? 'stopped' : 'held';
       }
     });
+  }
+
+  /** The log has said something else of this person than before: a chat of two may stand, or go on. */
+  async standAgain(move: Move, account: Uuid): Promise<void> {
+    for (const row of this.#kept.chats.values()) {
+      if (row.kind === 'own' || row.status === null || !row.people.includes(account)) continue;
+      await this.#standsAgain(move, move.chat(row.chat) ?? row);
+    }
+  }
+}
+
+/** Of an account the log is asked for like any other, by whoever it belongs to. */
+export async function ownProofOf(post: Post, known: KnownList): Promise<LogProof | null> {
+  try {
+    const { lists } = await post.lists([known], { proofs: true, handles: false });
+    return lists.find(({ account }) => account === known.account)?.proof ?? null;
+  } catch (error) {
+    // Without a connection, or with a session that is over, the question after this one fails as well.
+    if (error instanceof PostError) return null;
+    throw error;
   }
 }

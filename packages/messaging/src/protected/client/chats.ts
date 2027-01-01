@@ -186,25 +186,27 @@ type Question = keyof ProtectedChats;
 
 const personView = (
   { account, identityChangedAt, compared }: ContactView,
-  named: NamesView | null,
-  alsoNamed: boolean,
+  { named, alsoNamed, isUnproved }: Pick<PersonView, 'named' | 'alsoNamed' | 'isUnproved'>,
 ): PersonView => ({
   named,
   alsoNamed,
   account,
   changedAt: identityChangedAt,
   compared: compared === null ? null : { at: compared.at, stillTrue: compared.stillTrue },
+  isUnproved,
 });
 
 /** The questions, answered by the engine itself. */
 export function chatsOf(engine: Engine): ProtectedChats {
   const { core, kept } = engine;
+  const viewOf = async (contact: ContactView): Promise<PersonView> =>
+    personView(contact, {
+      named: await namesOf(kept, contact.account),
+      alsoNamed: await isAlsoNamed(kept, contact.account),
+      isUnproved: await engine.isUnproved(contact),
+    });
   const personOf = async (account: Uuid): Promise<PersonView> =>
-    personView(
-      await core.lists.contact(account, engine.now()),
-      await namesOf(kept, account),
-      await isAlsoNamed(kept, account),
-    );
+    viewOf(await core.lists.contact(account, engine.now()));
   return {
     device: async () => ({
       account: core.device.account,
@@ -359,6 +361,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
     },
     async sawNames({ people }) {
       await kept.move((move) => noteNames(move, people, engine.now()));
+      engine.sawNames();
       return null;
     },
   };

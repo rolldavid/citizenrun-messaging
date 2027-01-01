@@ -68,7 +68,7 @@ const keyOfDeleted = (account: Uuid, message: Uuid): string => `deleted/${accoun
 
 /** Why reading stands still before a place. */
 export type Halt =
-  | { step: Exclude<Step, 'pass'>; place: number }
+  | { step: Exclude<Step, 'pass'>; place: number; isOtherLog?: boolean }
   /** Somebody began a new period there: this device needs its invitation. */
   | { step: 'join'; place: number; period: number };
 
@@ -192,7 +192,7 @@ export class Reader {
     } catch (error) {
       if (!(error instanceof ProtectedError)) throw error;
       const step = stepAfter(error.code);
-      if (step !== 'pass') return { step, place };
+      if (step !== 'pass') return { step, place, isOtherLog: error.code === 'log_split' };
       await this.pass(move, chat, item);
       return null;
     }
