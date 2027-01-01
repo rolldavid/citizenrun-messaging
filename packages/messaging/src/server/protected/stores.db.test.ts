@@ -15,11 +15,13 @@ import {
   readStoresAside,
   renewStoresAside,
   replayStoresAside,
+  replayStoresBack,
   setStoresAside,
+  settleStoresSince,
   storesOfSession,
   storesOfYes,
 } from './stores.ts';
-import type { PartKeys } from './stores.ts';
+import type { AsideCause, PartKeys } from './stores.ts';
 import { PROTECTED_PART_TABLES } from './tables.ts';
 import { SECONDS, firstPhone, host, phone } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
@@ -71,7 +73,8 @@ const aside = (
   { account }: Session,
   which: Parameters<typeof setStoresAside>[1]['which'],
   now = NOW,
-) => db().transaction((tx) => setStoresAside(tx, { accountId: account, which, now }));
+  cause: AsideCause = null,
+) => db().transaction((tx) => setStoresAside(tx, { accountId: account, which, cause, now }));
 const everywhere = (one: Session, now = NOW) => aside(one, { keep: [] }, now);
 /** The person of this session signs out in it: its row goes, and with it what it asked. */
 const leaves = ({ account, session }: Session) =>
@@ -313,7 +316,9 @@ describe('signing out everywhere', () => {
       );
       ending = db().transaction(async (other) => {
         await other.execute(sql`delete from test_sessions where id = ${ann.session}::uuid`);
-        return setStoresAside(other, { accountId: ann.account, which: { keep: [] }, now: NOW });
+        return setStoresAside(other, {
+          ...{ accountId: ann.account, which: { keep: [] }, cause: null, now: NOW },
+        });
       });
       const { account: accountId, session: sessionId } = ann;
       const asked = {
@@ -387,7 +392,9 @@ describe('after a restore', () => {
       sql`update chat_stores set aside_at = null, aside_identity = null where id = ${known}::uuid`,
     );
     const again = (now: Date) =>
-      db().transaction((tx) => replayStoresAside(tx, { accountId: ann.account, ...said, now }));
+      db().transaction((tx) =>
+        replayStoresAside(tx, { accountId: ann.account, ...said, cause: null, now }),
+      );
     expect(await again(days(28))).toBe(2);
     expect(await again(days(29))).toBe(0);
     for (const store of [known, late]) {
@@ -412,7 +419,7 @@ describe('after a restore', () => {
     const own = randomUUID();
     await partOf(fresh, own);
     const done = await db().transaction((tx) =>
-      replayStoresAside(tx, { accountId: ann.account, ...said, now: NOW }),
+      replayStoresAside(tx, { accountId: ann.account, ...said, cause: null, now: NOW }),
     );
     expect(done).toBe(1);
     expect(await ask(fresh, store, { version: 2 })).toEqual({ state: 'aside' });
@@ -426,7 +433,9 @@ describe('after a restore', () => {
     const store = randomUUID();
     const replay = (stores: Uuid[]) =>
       db().transaction((tx) =>
-        replayStoresAside(tx, { accountId: ann.account, stores, identity: null, now: NOW }),
+        replayStoresAside(tx, {
+          ...{ accountId: ann.account, stores, identity: null, cause: null, now: NOW },
+        }),
       );
     expect(await replay([])).toBe(0);
     expect(await replay([store, store])).toBe(1);
@@ -678,6 +687,122 @@ describe('a browser that a yes let in', () => {
   });
 });
 
+describe('a list that somebody began anew', () => {
+  const freshStart = (one: Session, now: Date) => aside(one, { keep: [] }, now, 'fresh_start');
+  const notMe = ({ account }: Session, since: Date, now: Date) =>
+    db().transaction((tx) => settleStoresSince(tx, { accountId: account, since, now }));
+  const stateOf = async (one: Session, store: Uuid, now: Date) =>
+    (await ask(signedIn(one), store, { version: 2, now })).state;
+  const rowOf = async ({ account }: Session, store: Uuid) => {
+    const [row] = await db().execute<{ cause: string | null; days: number | null }>(
+      sql`select aside_cause as cause,
+                 (extract(epoch from aside_at - ${NOW.toISOString()}::timestamptz) / 86400)::int as days
+          from chat_stores where account_id = ${account}::uuid and id = ${store}::uuid`,
+      'objects',
+    );
+    return row;
+  };
+
+  it('closes the browsers, and "This wasn\'t me" opens those again that were there before', async () => {
+    const ann = await firstPhone(db());
+    const [before, his, hers] = [randomUUID(), randomUUID(), randomUUID()];
+    await partOf(ann, before);
+    await partOf(signedIn(ann), his, { now: days(2) });
+    expect((await freshStart(ann, days(3))).stores.sort()).toEqual([before, his].sort());
+    for (const store of [before, his]) expect(await stateOf(ann, store, days(3))).toBe('aside');
+    await partOf(signedIn(ann), hers, { now: days(4) });
+
+    const done = await notMe(ann, days(1), days(5));
+    expect(done.back).toEqual([before]);
+    expect(done.aside.sort()).toEqual([his, hers].sort());
+    expect(await rowOf(ann, before)).toEqual({ cause: null, days: null });
+    expect(await stateOf(ann, before, days(5))).toBe('open');
+    // Nothing was opened that the stranger knew, and one that was aside already keeps its days.
+    expect(await rowOf(ann, his)).toEqual({ cause: null, days: 3 });
+    expect(await rowOf(ann, hers)).toEqual({ cause: null, days: 5 });
+    for (const store of [his, hers]) expect(await stateOf(ann, store, days(5))).toBe('aside');
+    expect(await notMe(ann, days(1), days(6))).toMatchObject({ aside: [], back: [] });
+  });
+
+  it('opens nothing that the person closed, whichever came first', async () => {
+    const ann = await firstPhone(db());
+    const [first, second, opened] = [randomUUID(), randomUUID(), randomUUID()];
+    await partOf(ann, first);
+    expect((await everywhere(ann, days(2))).stores).toEqual([first]);
+    await partOf(ann, second);
+    await partOf(ann, opened);
+    expect((await freshStart(ann, days(3))).stores.sort()).toEqual([second, opened].sort());
+    // Named again, so that it stands in the log beside the backups, and its days go on.
+    expect((await everywhere(ann, days(4))).stores.sort()).toEqual([second, opened].sort());
+    expect(await rowOf(ann, second)).toEqual({ cause: null, days: 3 });
+    expect((await freshStart(ann, days(5))).stores).toEqual([]);
+    expect(await notMe(ann, days(1), days(6))).toMatchObject({ aside: [], back: [] });
+    for (const store of [first, second]) expect(await stateOf(ann, store, days(6))).toBe('aside');
+  });
+
+  it('takes a yes away, and what that had opened is given back open', async () => {
+    const ann = await firstPhone(db());
+    const store = randomUUID();
+    await partOf(ann, store);
+    await everywhere(ann);
+    await ask(signedIn(ann), store, { version: 2 });
+    expect(await open(ann, store)).toEqual({ ok: true });
+    expect((await freshStart(ann, days(2))).stores).toEqual([store]);
+    expect(await stateOf(ann, store, days(2))).toBe('aside');
+    expect((await notMe(ann, days(1), days(3))).back).toEqual([store]);
+    expect(await stateOf(ann, store, days(3))).toBe('open');
+  });
+
+  it('from before the way was added is not undone, nor what a yes has opened since made less', async () => {
+    const ann = await firstPhone(db());
+    const store = randomUUID();
+    await partOf(ann, store);
+    await freshStart(ann, days(1));
+    await freshStart(ann, days(3));
+    expect(await rowOf(ann, store)).toEqual({ cause: 'fresh_start', days: 1 });
+    expect(await notMe(ann, days(2), days(4))).toMatchObject({ aside: [], back: [] });
+    const browser = signedIn(ann);
+    await ask(browser, store, { version: 2, now: days(4) });
+    expect(await open(ann, store, days(4))).toEqual({ ok: true });
+    const stores = await db().transaction((tx) =>
+      storesOfYes(tx, { accountId: ann.account, sessionId: browser.session }),
+    );
+    await db().transaction((tx) => leaveStores(tx, { accountId: ann.account, stores }));
+    expect(await rowOf(ann, store)).toEqual({ cause: null, days: null });
+  });
+
+  it('comes back from the log of a restore in the order in which it happened', async () => {
+    const ann = await firstPhone(db());
+    const [one, two, unknown] = [randomUUID(), randomUUID(), randomUUID()];
+    for (const store of [one, two]) await partOf(ann, store);
+    const replay = (stores: Uuid[], cause: AsideCause) =>
+      db().transaction((tx) =>
+        replayStoresAside(tx, {
+          ...{ accountId: ann.account, stores, identity: null, cause, now: days(9) },
+        }),
+      );
+    const back = (stores: Uuid[]) =>
+      db().transaction((tx) => replayStoresBack(tx, { accountId: ann.account, stores }));
+    expect(await replay([one, two, unknown], 'fresh_start')).toBe(3);
+    expect(await replay([two], null)).toBe(1);
+    expect(await replay([two], 'fresh_start')).toBe(0);
+    expect(await back([one, two, unknown, randomUUID()])).toBe(2);
+    expect(await back([one, two, unknown])).toBe(0);
+    expect(await stateOf(ann, one, days(9))).toBe('open');
+    expect(await stateOf(ann, two, days(9))).toBe('aside');
+    expect(await back([])).toBe(0);
+  });
+
+  it('touches nobody else', async () => {
+    const [ann, ben] = [await firstPhone(db()), await firstPhone(db())];
+    const store = randomUUID();
+    await partOf(ben, store);
+    await freshStart(ben, days(2));
+    expect(await notMe(ann, days(1), days(3))).toMatchObject({ aside: [], back: [] });
+    expect(await rowOf(ben, store)).toEqual({ cause: 'fresh_start', days: 2 });
+  });
+});
+
 describe('new numbers', () => {
   const few = PROTECTED_LIMITS.newStoresPerDay;
 
@@ -708,7 +833,7 @@ describe('new numbers', () => {
   it('are not those that a restored server hears of from its log', async () => {
     const ann = await firstPhone(db());
     const stores = Array.from({ length: few + 5 }, () => randomUUID());
-    const said = { accountId: ann.account, stores, identity: null, now: NOW };
+    const said = { accountId: ann.account, stores, identity: null, cause: null, now: NOW };
     await db().transaction((tx) => replayStoresAside(tx, said));
     expect(await ask(ann, randomUUID())).toMatchObject({ state: 'open' });
   });

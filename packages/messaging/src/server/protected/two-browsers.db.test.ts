@@ -170,6 +170,7 @@ async function signsOutEverywhere(here: Browser, pages: readonly Device[]): Prom
     setStoresAside(tx, {
       accountId: here.account,
       which: { keep: [keep] },
+      cause: null,
       now: now(),
     }),
   );

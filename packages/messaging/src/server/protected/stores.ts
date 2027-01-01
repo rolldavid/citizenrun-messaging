@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { sql } from 'drizzle-orm';
+import type { SQL } from 'drizzle-orm';
 import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { Uuid } from '../../protected/types.ts';
 import type { Tx } from '../store/database.ts';
@@ -53,6 +54,12 @@ const bytesOrNull = (bytes: Uint8Array | null) =>
   bytes === null ? sql`null::bytea` : bytesParam(bytes);
 
 const asideEnds = (asideAt: Date): Date => after(asideAt, PROTECTED_LIMITS.storeAsideSeconds);
+
+/**
+ * Why a store was set aside: by a list that somebody began anew, or, as null, because its person closed it. Only the
+ * first can be given back without a yes, and a closing of the person always counts more.
+ */
+export type AsideCause = 'fresh_start' | null;
 
 /** One that waits for a yes, and one of the sessions that asked for it. */
 export type StoreAside = {
@@ -270,7 +277,8 @@ export async function leaveStores(
           where account_id = ${accountId}::uuid and id = any(${idList(stores)}) and opened_at is not null
           order by id for update
         )
-        update chat_stores s set aside_at = null, aside_identity = null, opened_at = null
+        update chat_stores s
+        set aside_at = null, aside_identity = null, opened_at = null, aside_cause = null
         from held where s.account_id = ${accountId}::uuid and s.id = held.id
         returning s.id`,
     'objects',
@@ -315,7 +323,8 @@ export async function carryStores(
  * In the transaction that ends sessions, after they are gone. `keep`: "Log out everywhere", and the stores of the
  * page that pressed: the one it names, or else those of `storesOfSession`, and those of `storesOfYes`.
  * `sessionId`: one session was ended from another device. One that is set aside already keeps its own thirty
- * days, and one that a yes had opened gets new ones.
+ * days, and one that a yes had opened gets new ones. What a fresh start had set aside is from now on closed by its
+ * person, when `cause` says so, and keeps its days; a fresh start changes nothing in one that is aside.
  *
  * A backup knows nothing of it, so the application writes the answer beside its backups, sealed, for it
  * names an account; `replayStoresAside` takes it back in after a restore. There is no end to how many it
@@ -323,37 +332,113 @@ export async function carryStores(
  */
 export async function setStoresAside(
   tx: Tx,
-  input: { accountId: Uuid; which: { keep: readonly Uuid[] } | { sessionId: Uuid }; now: Date },
+  input: {
+    accountId: Uuid;
+    which: { keep: readonly Uuid[] } | { sessionId: Uuid };
+    cause: AsideCause;
+    now: Date;
+  },
 ): Promise<{ stores: Uuid[]; identity: Uint8Array | null }> {
-  const { accountId, which, now } = input;
+  const { accountId, which, cause, now } = input;
   const those =
     'sessionId' in which
       ? sql`session_id = ${which.sessionId}::uuid`
       : sql`id <> all(${idList(which.keep)})`;
+  const identity = await identityNow(tx, accountId);
+  const stores = await close(tx, { accountId, those, cause, identity, now });
+  return { stores, identity };
+}
+
+async function identityNow(tx: Tx, accountId: Uuid): Promise<Uint8Array | null> {
   // index: chat_identities_current
   const [current] = await tx.execute<{ identity: Uint8Array }>(
     sql`select identity from chat_identities
         where account_id = ${accountId}::uuid and state = 'current'`,
     'objects',
   );
-  const identity = current?.identity ?? null;
+  return current?.identity ?? null;
+}
+
+/** Open for every session, or for the one that got a yes. */
+const isOpen = sql`(aside_at is null or opened_at is not null)`;
+
+/** Sets `those` of them aside that are open, and takes the other cause off those that are aside by it. */
+async function close(
+  tx: Tx,
+  input: {
+    accountId: Uuid;
+    those: SQL;
+    cause: AsideCause;
+    identity: Uint8Array | null;
+    now: Date;
+  },
+): Promise<Uuid[]> {
+  const { accountId, those, cause, identity, now } = input;
   // index: chat_stores_pkey
-  const gone = await tx.execute<{ id: Uuid }>(
+  const closed = await tx.execute<{ id: Uuid }>(
     sql`with held as (
-          select id from chat_stores
-          where account_id = ${accountId}::uuid
-            and (aside_at is null or opened_at is not null) and ${those}
+          select id, ${isOpen} as open from chat_stores
+          where account_id = ${accountId}::uuid and ${those}
+            and (${isOpen} or (aside_cause is not null and ${cause}::text is null))
           order by id for update
         )
         update chat_stores s
-        set aside_at = ${at(now)}, aside_identity = ${bytesOrNull(identity)}, opened_at = null
+        set aside_at = case when held.open then ${at(now)} else s.aside_at end,
+            aside_identity = case when held.open then ${bytesOrNull(identity)}
+                                  else s.aside_identity end,
+            opened_at = null, aside_cause = ${cause}::text
         from held where s.account_id = ${accountId}::uuid and s.id = held.id
         returning s.id`,
     'objects',
   );
-  const stores = gone.map(({ id }) => id);
+  const stores = closed.map(({ id }) => id);
   await forgetAsks(tx, accountId, stores);
-  return { stores, identity };
+  return stores;
+}
+
+/** Open for every session again. */
+async function giveBack(tx: Tx, accountId: Uuid, those: SQL): Promise<Uuid[]> {
+  // index: chat_stores_pkey
+  const given = await tx.execute<{ id: Uuid }>(
+    sql`with held as (
+          select id from chat_stores
+          where account_id = ${accountId}::uuid and aside_cause = 'fresh_start' and ${those}
+          order by id for update
+        )
+        update chat_stores s
+        set aside_at = null, aside_identity = null, opened_at = null, aside_cause = null
+        from held where s.account_id = ${accountId}::uuid and s.id = held.id
+        returning s.id`,
+    'objects',
+  );
+  const stores = given.map(({ id }) => id);
+  await forgetAsks(tx, accountId, stores);
+  return stores;
+}
+
+/**
+ * For "This wasn't me": `since` is when the first of the ways to sign in was added that are taken off. Stores the
+ * server has known only since then are closed as by their person, for one of them may be the stranger's. Those a
+ * fresh start closed since then are open again. What the person closed stays closed.
+ */
+export async function settleStoresSince(
+  tx: Tx,
+  { accountId, since, now }: { accountId: Uuid; since: Date; now: Date },
+): Promise<{ aside: Uuid[]; back: Uuid[]; identity: Uint8Array | null }> {
+  // All of them at once, by id, so that the two steps below hold them in no other order.
+  await tx.execute<never>(
+    sql`select 1 from chat_stores where account_id = ${accountId}::uuid
+          and (${isOpen} or aside_cause is not null) order by id for update`,
+  );
+  const identity = await identityNow(tx, accountId);
+  const those = sql`known_at >= ${at(since)}`;
+  const aside = await close(tx, { accountId, those, cause: null, identity, now });
+  const back = await giveBack(
+    tx,
+    accountId,
+    sql`aside_at >= ${at(since)} and (known_at is null or known_at < ${at(since)})`,
+  );
+  return { aside, back, identity };
 }
 
 async function forgetAsks(tx: Tx, accountId: Uuid, stores: readonly Uuid[]): Promise<void> {
@@ -368,23 +453,31 @@ async function forgetAsks(tx: Tx, accountId: Uuid, stores: readonly Uuid[]): Pro
 /**
  * After a restore, for each answer of `setStoresAside` that was given since the backup. A store the
  * backup does not have is one again, and set aside. All of them get thirty days from now: one may have
- * been opened again in between, and nobody loses chats by a restore. May be said again.
+ * been opened again in between, and nobody loses chats by a restore. May be said again, and in the order in which
+ * they were given: a closing of the person counts more than a fresh start, whichever comes first.
  */
 export async function replayStoresAside(
   tx: Tx,
-  input: { accountId: Uuid; stores: readonly Uuid[]; identity: Uint8Array | null; now: Date },
+  input: {
+    accountId: Uuid;
+    stores: readonly Uuid[];
+    identity: Uint8Array | null;
+    cause: AsideCause;
+    now: Date;
+  },
 ): Promise<number> {
-  const { accountId, stores, identity, now } = input;
+  const { accountId, stores, identity, cause, now } = input;
   if (stores.length === 0) return 0;
   // index: chat_stores_pkey
   const done = await tx.execute<{ id: Uuid }>(
-    sql`insert into chat_stores as s (account_id, id, aside_at, aside_identity)
-        select ${accountId}::uuid, given.id, ${at(now)}, ${bytesOrNull(identity)}
+    sql`insert into chat_stores as s (account_id, id, aside_at, aside_identity, aside_cause)
+        select ${accountId}::uuid, given.id, ${at(now)}, ${bytesOrNull(identity)}, ${cause}::text
         from (select distinct unnest(${idList(stores)}) as id order by id) given
         on conflict (account_id, id) do update
           set aside_at = excluded.aside_at, aside_identity = excluded.aside_identity,
-              opened_at = null
+              opened_at = null, aside_cause = excluded.aside_cause
           where s.aside_at is null or s.opened_at is not null
+            or (s.aside_cause is not null and excluded.aside_cause is null)
         returning s.id`,
     'objects',
   );
@@ -394,6 +487,18 @@ export async function replayStoresAside(
     done.map(({ id }) => id),
   );
   return done.length;
+}
+
+/**
+ * After a restore, for the stores that `settleStoresSince` gave back since the backup: how many were still aside by
+ * a fresh start. One that the backup does not have is open anyway.
+ */
+export async function replayStoresBack(
+  tx: Tx,
+  { accountId, stores }: { accountId: Uuid; stores: readonly Uuid[] },
+): Promise<number> {
+  if (stores.length === 0) return 0;
+  return (await giveBack(tx, accountId, sql`id = any(${idList(stores)})`)).length;
 }
 
 /**

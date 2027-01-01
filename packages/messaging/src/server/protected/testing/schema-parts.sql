@@ -8,9 +8,12 @@ create table chat_stores (
   aside_identity bytea,
   opened_at timestamptz,
   known_at timestamptz,
+  aside_cause text,
   constraint chat_stores_pkey primary key (account_id, id),
   constraint chat_stores_aside_check
-    check (aside_at is not null or (aside_identity is null and opened_at is null))
+    check (aside_at is not null or (aside_identity is null and opened_at is null)),
+  constraint chat_stores_cause_check
+    check (aside_cause is null or (aside_cause = 'fresh_start' and aside_at is not null))
 );
 
 -- An application with a table of sessions lets a row go with its session.
