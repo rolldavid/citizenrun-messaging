@@ -231,7 +231,7 @@ describe('a store with the server’s part', () => {
   });
 
   it.each(['aside', 'over'] as const)(
-    'stays closed before the move too when it was set %s, and keeps its number',
+    'stays closed before the move too when it was set %s, and changes in its files nothing but the note of it',
     async (state) => {
       const host = browser();
       await before(host);
@@ -250,7 +250,21 @@ describe('a store with the server’s part', () => {
         await expect(indexedDbStore(host, NAME, { open: () => never() })).rejects.toEqual(
           new StoreError('part_missing'),
         );
-        expect(await files(host)).toEqual(was);
+        const isShut = was.keys.map((one) => (one.key === 'next' ? { ...one, isShut: true } : one));
+        expect(await files(host)).toEqual({ ...was, keys: isShut });
+        // Whoever keeps the server's answer away opens nothing with it, and neither does another answer but a part.
+        const silent = [() => new Error('no_answer'), () => ({ state: 'none' }) as const];
+        for (const answer of [
+          ...silent,
+          (given: Asked, n: number) => (n === 1 ? open(given) : new Error()),
+        ]) {
+          says.answer = answer;
+          asked.length = 0;
+          const closed = new StoreError('part_missing');
+          await expect(indexedDbStore(host, NAME, second)).rejects.toEqual(closed);
+          await expect(indexedDbStore(host, NAME)).rejects.toEqual(closed);
+        }
+        expect(await files(host)).toEqual({ ...was, keys: isShut });
       }
       // After a yes it moves under that number, and everything is there.
       const number = asked[0]?.store;
@@ -260,6 +274,30 @@ describe('a store with the server’s part', () => {
       expect(new Set(asked.map(({ store }) => store))).toEqual(new Set([number]));
     },
   );
+
+  it('is open as before once the server gives its part again, also when the move fails then', async () => {
+    const host = browser();
+    await before(host);
+    const { second, says } = server();
+    says.answer = () => ({ state: 'aside' });
+    await expect(indexedDbStore(host, NAME, second)).rejects.toEqual(new StoreError('part_aside'));
+    says.answer = null;
+    const open = host.factory.open.bind(host.factory);
+    const isFull: IdbHost = {
+      ...host,
+      factory: {
+        deleteDatabase: host.factory.deleteDatabase.bind(host.factory),
+        open: (name, version) => {
+          if (version > STORE_VERSION) throw new Error('no room');
+          return open(name, version);
+        },
+      },
+    };
+    const store = await indexedDbStore(isFull, NAME, second);
+    await isAllThere(store);
+    await store.close();
+    expect((await files(host)).keys.some((one) => 'isShut' in one)).toBe(false);
+  });
 
   it('has everything when the move is cut short at any point', async () => {
     // Where the browser refuses, counted over all writes.
