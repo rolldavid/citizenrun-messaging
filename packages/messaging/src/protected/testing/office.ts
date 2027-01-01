@@ -1,6 +1,7 @@
 import {
   MESSAGE_ID_MAX_AGE_HOURS,
   MESSAGE_ID_MAX_FUTURE_MINUTES,
+  REQUEST_MESSAGES_BEFORE_ANSWER,
 } from '../../messages/constants.ts';
 import { fromBase64Url, toBase64Url } from '../client/bytes.ts';
 import { ServerRefusal } from '../client/http-post.ts';
@@ -65,6 +66,7 @@ type Chat = {
   members: DeviceRef[];
   sendNumbers: Map<Uuid, number>;
   invitations: Map<Uuid, Waiting>;
+  /** How far each device that is or was in the group has read. Who is not in here is given nothing. */
   fetched: Map<Uuid, number>;
   since: UnixSeconds;
   /** Of a request: who has not accepted yet, and when that person declined. */
@@ -164,6 +166,11 @@ export class Office implements OfficeOfTests {
     { at: UnixSeconds; answer: ProtectedRoutes['POST /chat-packages']['answer'] }
   >();
   readonly #asked: { account: Uuid; route: string }[] = [];
+  /**
+   * A server that lies: it takes devices that stand on no list any more for active ones, and gives them the
+   * queue of a chat whose groups they are not in. The real one does neither.
+   */
+  givesToAnyone = false;
   /** Waiting requests a list of chats names. The others come when there is room. */
   requestsNamed = 20;
   /** Envelopes in one answer. */
@@ -296,6 +303,7 @@ export class Office implements OfficeOfTests {
     return this.chats.get(chat) ?? refuse(404, 'not_found');
   }
   #mine(me: Session, id: Uuid): Chat {
+    this.#mustBeActive(me);
     const chat = this.#chat(id);
     return chat.people.has(me.account) ? chat : refuse(404, 'not_found');
   }
@@ -355,6 +363,7 @@ export class Office implements OfficeOfTests {
     const { welcome, roster, tree } = invitation;
     for (const { device, secrets } of invitation.devices) {
       chat.invitations.set(device, { place, welcome, roster, tree, secrets });
+      if (!chat.fetched.has(device)) chat.fetched.set(device, place);
       // Its numbers begin again with its keys.
       chat.sendNumbers.delete(device);
     }
@@ -368,17 +377,58 @@ export class Office implements OfficeOfTests {
     this.#keepPieces(invitation?.pieces ?? []);
     if (invitation?.tree.some((hash) => !this.pieces.has(hash))) refuse(409, 'tree_missing');
   }
-  /** Nobody is brought into a chat but the people the server has for it. */
-  #mustBelong({ people }: Chat, invitation: InvitationBody | null): void {
-    if (invitation?.devices.some(({ account }) => !people.has(account))) {
-      refuse(409, 'members_changed');
-    }
+  /** In come devices of the people of a chat that are not inside, out go those that do not belong there. */
+  #mustFit(
+    chat: Pick<Chat, 'people' | 'members'>,
+    me: Session,
+    comers: readonly DeviceRef[],
+    goers: readonly DeviceRef[] = [],
+  ): void {
+    const isWanted = ({ account, device }: DeviceRef): boolean =>
+      chat.people.has(account) && this.devicesOf(account).includes(device);
+    const isInside = (one: DeviceRef): boolean =>
+      chat.members.some(({ device }) => device === one.device);
+    const named = [...comers, ...goers].map(({ device }) => device);
+    const isFit =
+      new Set([...named, me.device()]).size === named.length + 1 &&
+      comers.every((one) => isWanted(one) && !isInside(one)) &&
+      goers.every((one) => isInside(one) && !isWanted(one));
+    if (!isFit) refuse(409, 'members_changed');
+  }
+  /** No text before everybody is in who could be brought in, and nobody who belongs there no more. */
+  #mustBeWhole({ people, members }: Pick<Chat, 'people' | 'members'>): void {
+    const wanted = [...people.keys()].flatMap((account) => this.devicesOf(account));
+    const inside = new Set(members.map(({ device }) => device));
+    const isWhole =
+      [...inside].every((one) => wanted.includes(one)) &&
+      wanted.every((one) => inside.has(one) || (this.packages.get(one) ?? []).length === 0);
+    if (!isWhole) refuse(409, 'members_changed');
+  }
+  #mustStart(chat: Pick<Chat, 'kind' | 'people'>, me: Session, start: StartBody): void {
+    const { invitation, text } = start;
+    const comers = invitation?.devices ?? [];
+    const others = [...chat.people.keys()].filter((one) => one !== me.account);
+    // A chat with somebody who could not read it is none.
+    const isAlone = chat.kind === 'dm' && !comers.some(({ account }) => others.includes(account));
+    if (isAlone) refuse(409, 'members_changed');
+    this.#mustFit({ ...chat, members: [] }, me, comers);
+    const starter = { account: me.account, device: me.device() };
+    if (text !== null) this.#mustBeWhole({ ...chat, members: [starter, ...comers] });
+  }
+  /** A new group has the epoch 0, and 1 once it has brought others in. */
+  #mustBeFirst({ epoch, invitation }: StartBody): void {
+    if (epoch !== (invitation === null ? 0 : 1)) refuse(409, 'epoch_over');
   }
   #begin(chat: Chat, me: Session, body: StartBody): void {
     this.#hasTree(body.invitation);
     chat.period = body.period;
     chat.epoch = body.epoch;
     chat.sendNumbers.delete(me.device());
+    // What waited for the old group is of no use, and who is on no list any more gets nothing.
+    chat.invitations.clear();
+    const all = [...chat.people.keys()].flatMap((one) => this.devicesOf(one));
+    for (const device of chat.fetched.keys())
+      if (!all.includes(device)) chat.fetched.delete(device);
     chat.members = [
       { account: me.account, device: me.device() },
       ...(body.invitation?.devices ?? []).map(({ account, device }) => ({ account, device })),
@@ -392,6 +442,9 @@ export class Office implements OfficeOfTests {
       bytes: null,
       removeHash: null,
     });
+    // Whoever begins it has read up to here.
+    const before = chat.fetched.get(me.device()) ?? place;
+    chat.fetched.set(me.device(), Math.max(before, body.previousPlace ?? 0));
     this.#invite(chat, body.invitation, place);
     if (body.text !== null) this.#text(chat, me, body.text);
   }
@@ -403,6 +456,10 @@ export class Office implements OfficeOfTests {
   #change(chat: Chat, me: Session, body: ChangeBody): number {
     this.#hasTree(body.invitation);
     const gone = new Set(body.removed.map(({ device }) => device));
+    for (const device of gone) {
+      chat.fetched.delete(device);
+      chat.invitations.delete(device);
+    }
     chat.members = [
       ...chat.members.filter(({ device }) => !gone.has(device)),
       ...(body.invitation?.devices ?? []).map(({ account, device }) => ({ account, device })),
@@ -423,7 +480,8 @@ export class Office implements OfficeOfTests {
       : refuse(404, 'not_found');
   }
   #mustBeActive(me: Session): void {
-    const isActive = this.devicesOf(me.account).includes(me.device()) && this.tied.has(me.device());
+    const isListed = this.devicesOf(me.account).includes(me.device()) || this.givesToAnyone;
+    const isActive = isListed && this.tied.has(me.device());
     if (!isActive) refuse(403, 'device_not_active');
   }
   /** Whoever declined a request hears nothing of it any more. */
@@ -445,25 +503,50 @@ export class Office implements OfficeOfTests {
     if (chat !== null) return this.#mine(me, chat).people.has(person);
     return person === me.account || !this.#isBlocked(person, me.account);
   }
-  #check(chat: Chat, me: Session, body: TextBody | ChangeBody): void {
-    this.#mustBeActive(me);
-    // Whoever asked is answered as before: nothing tells them that it was declined.
-    if (chat.declinedAt !== null && chat.asked === me.account) refuse(404, 'not_found');
-    if (chat.kind === 'dm') {
-      const [other] = [...chat.people.keys()].filter((one) => one !== me.account);
-      if (other !== undefined && this.#isBlocked(other, me.account)) refuse(404, 'not_found');
-    }
+  /** Whether this person may write here. It comes before anything about the chat itself. */
+  #mayWrite(chat: Chat, me: Session, isText: boolean): void {
+    if (this.#isHidden(chat, me)) refuse(404, 'not_found');
     if (chat.asked === me.account) refuse(409, 'request_not_accepted');
-    if (!chat.members.some(({ device }) => device === me.device())) refuse(404, 'not_found');
+    // Who asked is answered after a decline as before it.
+    const sent = chat.envelopes.filter(({ kind }) => kind === 'text').length;
+    if (isText && chat.asked !== null && sent >= REQUEST_MESSAGES_BEFORE_ANSWER) {
+      refuse(422, 'awaiting_reply');
+    }
+  }
+  /** What the device has missed, in the order in which the real one looks. */
+  #check(chat: Chat, me: Session, body: TextBody | ChangeBody): void {
     if (body.period !== chat.period) refuse(409, 'period_over');
+    if (!this.#isInside(chat, me)) refuse(403, 'device_not_in_chat');
     if (body.epoch !== chat.epoch) refuse(409, 'epoch_over');
     if (body.sendNumber <= (chat.sendNumbers.get(me.device()) ?? 0)) refuse(409, 'state_old');
     if (body.lists !== this.#versionOf(chat)) refuse(409, 'list_changed');
   }
+  #isInside({ members }: Chat, me: Session): boolean {
+    return members.some(({ device }) => device === me.device());
+  }
+  /** One this person declined, and one with somebody blocked, which comes back afterwards. */
+  #isHidden(chat: Chat, me: Session): boolean {
+    return (
+      this.#hasDeclined(chat, me.account) ||
+      (chat.kind === 'dm' &&
+        [...chat.people.keys()].some((one) => this.#isBlocked(one, me.account)))
+    );
+  }
+  /** Whether this device may read there: one of the group of now or of an older one. */
+  #mayRead(chat: Chat, me: Session): boolean {
+    return (
+      chat.people.has(me.account) &&
+      !this.#hasDeclined(chat, me.account) &&
+      (chat.fetched.has(me.device()) || this.givesToAnyone)
+    );
+  }
   /** An id is made at the time it is sent, so that one is never taken twice. */
-  #checkId(message: Uuid): void {
+  #ageOf(message: Uuid): number {
     const [, high, low] = /^(\w{8})-(\w{4})-7/.exec(message) ?? refuse(400, 'invalid_request');
-    const age = this.now - parseInt(`${high ?? ''}${low ?? ''}`, 16) / 1_000;
+    return this.now - parseInt(`${high ?? ''}${low ?? ''}`, 16) / 1_000;
+  }
+  #checkId(message: Uuid): void {
+    const age = this.#ageOf(message);
     if (age > MESSAGE_ID_MAX_AGE_HOURS * 3_600 || age < -MESSAGE_ID_MAX_FUTURE_MINUTES * 60) {
       refuse(422, 'id_out_of_window');
     }
@@ -575,6 +658,7 @@ export class Office implements OfficeOfTests {
         ({ kind, people }) => kind === 'own' && people.has(me.account),
       );
       if (own === undefined) return refuse(404, 'not_found');
+      this.#mustBeActive(me);
       this.#check(own, me, body.ownChange);
       const place = this.#change(own, me, body.ownChange);
       this.#version += 1;
@@ -649,22 +733,31 @@ export class Office implements OfficeOfTests {
     'POST /protected-chats': (me, { body }) => {
       this.#mustBeActive(me);
       const { chat: id, kind, person, room, start } = body;
+      if (person === me.account) refuse(422, 'cannot_message_self');
       if (person !== null && this.#isBlocked(person, me.account)) refuse(404, 'not_found');
-      const known =
-        this.chats.get(id) ??
-        [...this.chats.values()].find(
-          ({ kind: one, people }) =>
-            one === 'dm' && kind === 'dm' && people.has(me.account) && people.has(person ?? ''),
-        );
-      if (known?.declinedAt != null && known.chat !== id && known.asked === me.account) {
-        this.chats.delete(known.chat);
-      } else if (known !== undefined) {
-        if (known.chat !== id && known.asked === me.account) refuse(409, 'request_not_accepted');
-        return this.#queue(known, me);
+      const same = this.chats.get(id);
+      if (same !== undefined) {
+        // The same start, whose answer was lost. A chat of somebody else is not named.
+        const isOwn = same.fetched.has(me.device()) && !this.#isHidden(same, me);
+        return isOwn ? this.#queue(same, me) : refuse(404, 'not_found');
       }
       if (start.text !== null) this.#checkId(start.text.message);
+      if (start.period !== 1 || start.previousPlace !== null) refuse(409, 'period_over');
+      this.#mustBeFirst(start);
+      const known = [...this.chats.values()].find(
+        ({ kind: one, people }) =>
+          one === 'dm' && kind === 'dm' && people.has(me.account) && people.has(person ?? ''),
+      );
+      if (known !== undefined && this.#hasDeclined(known, me.account)) {
+        this.chats.delete(known.chat);
+      } else if (known !== undefined) {
+        if (known.asked === me.account) refuse(409, 'request_not_accepted');
+        return this.#queue(known, me);
+      }
       this.#version += 1;
-      const people = person === null ? [me.account] : [me.account, person];
+      const all = person === null ? [me.account] : [me.account, person];
+      const people = new Map(all.map((one) => [one, this.#version]));
+      this.#mustStart({ kind, people }, me, start);
       const chat: Chat = {
         chat: id,
         kind,
@@ -674,7 +767,7 @@ export class Office implements OfficeOfTests {
         envelopes: [],
         ended: 0,
         lostChanges: [],
-        people: new Map(people.map((one) => [one, this.#version])),
+        people,
         members: [],
         sendNumbers: new Map(),
         invitations: new Map(),
@@ -691,12 +784,9 @@ export class Office implements OfficeOfTests {
       return this.#queue(chat, me);
     },
     'GET /chat-queues': (me) => {
+      this.#mustBeActive(me);
       const all = [...this.chats.values()].filter(
-        ({ people, asked, declinedAt }) =>
-          people.has(me.account) &&
-          !this.#hasDeclined({ asked, declinedAt }, me.account) &&
-          // A chat with somebody blocked is hidden from both, and comes back afterwards.
-          ![...people.keys()].some((one) => this.#isBlocked(one, me.account)),
+        (chat) => chat.people.has(me.account) && !this.#isHidden(chat, me),
       );
       const waiting = all.filter(({ asked }) => asked === me.account);
       const unnamed = waiting.slice(this.requestsNamed);
@@ -708,6 +798,7 @@ export class Office implements OfficeOfTests {
     },
     'GET /chat-queues/{id}/people': (me, { id, query }) => {
       const chat = this.#mine(me, id);
+      if (this.#isHidden(chat, me)) return refuse(404, 'not_found');
       const lists = this.#versionOf(chat);
       if (Number(query['known'] ?? 0) === lists) return null;
       return {
@@ -724,11 +815,12 @@ export class Office implements OfficeOfTests {
       };
     },
     'POST /chat-queues/envelopes': (me, { body }) => {
+      this.#mustBeActive(me);
       let left = this.answerSize;
       let more = false;
       const queues = body.queues.flatMap(({ chat: id, after }) => {
         const chat = this.chats.get(id);
-        if (!chat?.people.has(me.account) || this.#hasDeclined(chat, me.account)) return [];
+        if (chat === undefined || !this.#mayRead(chat, me)) return [];
         const envelopes: EnvelopeAnswer[] = [];
         for (const one of chat.envelopes) {
           if (one.place <= after) continue;
@@ -749,33 +841,44 @@ export class Office implements OfficeOfTests {
       return { queues, more };
     },
     'POST /chat-queues/{id}/texts': (me, { id, body }) => {
-      const chat = this.#mine(me, id);
-      const known = chat.envelopes.find(({ message }) => message === body.message);
+      this.#mustBeActive(me);
+      const known = this.chats.get(id)?.envelopes.find(({ message }) => message === body.message);
       const createdAt = new Date(this.now * 1_000).toISOString();
-      if (known !== undefined) return { place: known.place, createdAt };
+      if (known !== undefined && this.#chat(id).fetched.has(me.device())) {
+        return { place: known.place, createdAt };
+      }
       this.#checkId(body.message);
+      const chat = this.#mine(me, id);
+      this.#mayWrite(chat, me, true);
       this.#check(chat, me, body);
+      this.#mustBeWhole(chat);
       return { place: this.#text(chat, me, body), createdAt };
     },
     'POST /chat-queues/{id}/changes': (me, { id, body }) => {
       const chat = this.#mine(me, id);
+      this.#mayWrite(chat, me, false);
       this.#check(chat, me, body);
-      this.#mustBelong(chat, body.invitation);
+      this.#mustFit(chat, me, body.invitation?.devices ?? [], body.removed);
       return { place: this.#change(chat, me, body) };
     },
     'POST /chat-queues/{id}/periods': (me, { id, body }) => {
       this.#mustBeActive(me);
+      if (body.text !== null) this.#checkId(body.text.message);
       const chat = this.#mine(me, id);
-      if (body.period !== chat.period + 1 || body.previousPlace !== this.#headOf(chat)) {
-        refuse(409, 'period_over');
-      }
-      this.#mustBelong(chat, body.invitation);
+      this.#mayWrite(chat, me, false);
+      if (body.period !== chat.period + 1) refuse(409, 'period_over');
+      if (body.previousPlace !== this.#headOf(chat)) refuse(409, 'epoch_over');
+      this.#mustBeFirst(body);
+      this.#mustStart(chat, me, body);
       this.#begin(chat, me, body);
       return this.#queue(chat, me);
     },
     'GET /chat-queues/{id}/invitation': (me, { id, query }) => {
-      const found = this.#mine(me, id).invitations.get(me.device());
-      if (found?.place !== Number(query['place'])) return refuse(404, 'not_found');
+      const chat = this.#mine(me, id);
+      const found = chat.invitations.get(me.device());
+      if (found?.place !== Number(query['place']) || !this.#mayRead(chat, me)) {
+        return refuse(404, 'not_found');
+      }
       const { place, welcome, secrets, roster, tree } = found;
       return {
         place,
@@ -786,21 +889,33 @@ export class Office implements OfficeOfTests {
       };
     },
     'POST /chat-queues/{id}/invitation/taken': (me, { id, body }) => {
-      this.#mine(me, id).fetched.set(me.device(), body.place);
+      this.#mustBeActive(me);
+      const invitations = this.chats.get(id)?.invitations;
+      if (invitations?.get(me.device())?.place === body.place) invitations.delete(me.device());
       return null;
     },
     'POST /chat-queues/fetched': (me, { body }) => {
-      for (const { chat, place } of body.queues) {
-        this.#mine(me, chat).fetched.set(me.device(), place);
+      this.#mustBeActive(me);
+      for (const { chat: id, place } of body.queues) {
+        const chat = this.chats.get(id);
+        const before = chat?.fetched.get(me.device());
+        if (chat === undefined || before === undefined) continue;
+        // Never back, and never beyond what there is.
+        chat.fetched.set(me.device(), Math.max(before, Math.min(place, this.#headOf(chat))));
       }
       return null;
     },
     'POST /chat-queues/{id}/read': (me, { id, body }) => {
+      this.#mustBeActive(me);
+      const { message } = body;
+      if (this.#ageOf(message) < -MESSAGE_ID_MAX_FUTURE_MINUTES * 60) {
+        refuse(422, 'id_out_of_window');
+      }
       const chat = this.#mine(me, id);
       const [other] = [...chat.people.keys()].filter((one) => one !== me.account);
-      if (chat.kind !== 'dm' || other === undefined) return refuse(404, 'not_found');
-      if (this.#isBlocked(other, me.account)) return refuse(404, 'not_found');
-      const { message } = body;
+      if (chat.kind !== 'dm' || other === undefined || this.#isHidden(chat, me)) {
+        return refuse(404, 'not_found');
+      }
       if (chat.asked !== null || message <= (chat.read.get(me.account) ?? '')) return null;
       chat.read.set(me.account, message);
       this.#tell(me.account, { type: 'chat_read', chat: id, message, isOwn: true });
@@ -810,18 +925,23 @@ export class Office implements OfficeOfTests {
     'POST /chat-queues/{id}/cleared': (me, { id, body }) => {
       const chat = this.#mine(me, id);
       if (chat.kind !== 'dm') return refuse(404, 'not_found');
+      // A request is declined with it, also when nothing else of it moves.
+      if (chat.asked === me.account) chat.declinedAt ??= this.now;
       const place = Math.min(body.place, this.#headOf(chat));
       if (place <= (chat.cleared.get(me.account) ?? 0)) return null;
       chat.cleared.set(me.account, place);
-      if (chat.asked === me.account) chat.declinedAt = this.now;
       this.#tell(me.account, { type: 'chat_cleared', chat: id, place });
       return null;
     },
+    // The answer is the same whether there was anything.
     'POST /chat-queues/{id}/removals': (me, { id, body }) => {
-      const found = this.#mine(me, id).envelopes.find(({ message }) => message === body.message);
+      this.#mustBeActive(me);
+      const chat = this.chats.get(id);
+      const found = chat?.envelopes.find(({ message }) => message === body.message);
       const hash = kit().hashOf(bytesOf(body.token));
-      if (found?.removeHash !== hash) return refuse(404, 'not_found');
-      found.bytes = null;
+      if (found?.removeHash === hash && chat !== undefined && this.#mayRead(chat, me)) {
+        found.bytes = null;
+      }
       return null;
     },
     'POST /protected-reports': (me, { body }) => {

@@ -100,6 +100,13 @@ const SAID: Readonly<Record<string, readonly [number, string]>> = {
 const no = (code: string): never => refuse(...(SAID[code] ?? ([409, code] as const)));
 const took = <T extends { ok: boolean }>(answer: T): Extract<T, { ok: true }> =>
   answer.ok ? (answer as Extract<T, { ok: true }>) : no((answer as T & { code: string }).code);
+/** Of a write into a chat: whoever writes has a device by then, so it is this chat it is not in. */
+const noInChat = (code: string): never =>
+  code === 'device_not_active' ? refuse(403, 'device_not_in_chat') : no(code);
+const tookInChat = <T extends { ok: boolean }>(answer: T): Extract<T, { ok: true }> =>
+  answer.ok
+    ? (answer as Extract<T, { ok: true }>)
+    : noInChat((answer as T & { code: string }).code);
 const bytesOf = (text: string): Uint8Array => fromBase64Url(text) ?? refuse(400, 'invalid_request');
 const RACE_ATTEMPTS = 3;
 
@@ -326,7 +333,7 @@ export class Desk implements OfficeOfTests {
       try {
         return await this.db.transaction(work);
       } catch (error) {
-        if (error instanceof ChatRefusedError) no(error.refusal.code);
+        if (error instanceof ChatRefusedError) noInChat(error.refusal.code);
         if (error instanceof DeviceIdTakenError) refuse(409, 'id_conflict');
         if (!(error instanceof ChatRaceError)) throw error;
         if (attempt === RACE_ATTEMPTS) refuse(500, 'internal');
@@ -599,7 +606,7 @@ export class Desk implements OfficeOfTests {
         const input = { chat: body.chat, of, device, start, now: this.#date() };
         const begun = await this.#rules.writes.startChat(tx, input);
         const isThere = !begun.ok && begun.code === 'exists';
-        return this.#queue(tx, device, (isThere ? begun : took(begun)).queue.id);
+        return this.#queue(tx, device, (isThere ? begun : tookInChat(begun)).queue.id);
       }),
     'GET /chat-queues': async (me, { query }) => {
       const at = await this.#at(me);
@@ -636,7 +643,7 @@ export class Desk implements OfficeOfTests {
       const stored = await this.#as(me, (tx, device) =>
         this.#rules.writes
           .storeText(tx, { queueId: id, device, text, now: this.#date() })
-          .then(took),
+          .then(tookInChat),
       );
       return { place: stored.place, createdAt: stored.createdAt.toISOString() };
     },
@@ -645,7 +652,7 @@ export class Desk implements OfficeOfTests {
         await this.#keepPieces(tx, body.invitation?.pieces ?? []);
         const change = changeIn(body);
         const input = { queueId: id, device, change, now: this.#date() };
-        return took(await this.#rules.writes.storeChange(tx, input));
+        return tookInChat(await this.#rules.writes.storeChange(tx, input));
       });
       return { place: stored.place };
     },
@@ -654,7 +661,7 @@ export class Desk implements OfficeOfTests {
         await this.#keepPieces(tx, body.invitation?.pieces ?? []);
         const start = startIn(body);
         const input = { queueId: id, device, start, now: this.#date() };
-        took(await this.#rules.writes.startPeriod(tx, input));
+        tookInChat(await this.#rules.writes.startPeriod(tx, input));
         return this.#queue(tx, device, id);
       }),
     'GET /chat-queues/{id}/invitation': async (me, { id, query }) => {

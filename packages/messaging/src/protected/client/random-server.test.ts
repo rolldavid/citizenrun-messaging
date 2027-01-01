@@ -31,7 +31,8 @@ type Random = { (below: number): number; of: <T>(all: readonly T[]) => T };
 
 const MINUTE = 60;
 const DAY = 86_400;
-const [FROM = 1, COUNT = 50] = (process.env['PROTECTED_SEEDS'] ?? '')
+// Sixty: in the first fifty two of the lies that have to happen do not.
+const [FROM = 1, COUNT = 60] = (process.env['PROTECTED_SEEDS'] ?? '')
   .split(':')
   .map(Number)
   .filter(Boolean);
@@ -1135,8 +1136,22 @@ async function run(seed: number, story: string[], isFromBefore: boolean): Promis
       if (line.type !== 'text' || body == null) continue;
       // What a server that lied has left behind can still cost a text: it says so, and goes when asked.
       const isRefused = !isTrue && line.isOwn && line.state === 'refused';
-      if (!line.mayBeUnread && !isRefused) continue;
+      // A request takes three texts. Whoever wrote more was told so, and sends them after the answer.
+      const isTooMany = isTrue && line.isOwn && line.refusal === 'awaiting_reply';
+      // So is the word that takes one of the three back.
+      if (isTrue && line.isOwn && line.removal === 'refused') {
+        did(`${server}: a text of a request is taken back after the answer`);
+        await chatsOf(who.engine).remove({ chat: who.shown(chat), message: line.message });
+        continue;
+      }
+      if (!line.mayBeUnread && !isRefused && !isTooMany) continue;
       if (!isTrue && !last.includes(body)) continue;
+      if (isTooMany) {
+        did(`${server}: a text too many of a request is sent after the answer`);
+        again.add(body);
+        await chatsOf(who.engine).sendAgain({ message: line.message });
+        continue;
+      }
       if (isRefused) did(`${server}: the last text says that it was not sent, and is sent again`);
       else did(`${server}: a text says that it may not have been read, and is sent again`);
       again.add(body);
@@ -1299,7 +1314,7 @@ describe('a server that lies at random, and is honest again', () => {
     const all = [...happened].sort().map(([what, count]) => `${what}: ${String(count)}`);
     console.info(all.join('\n'));
     // The runs of the suite are always the same ones. Of others it takes more, so that it is no chance.
-    const isSuite = FROM === 1 && COUNT === 50;
+    const isSuite = FROM === 1 && COUNT === 60;
     const due = [
       ...(isSuite || COUNT >= 200 ? OFTEN : []),
       ...(COUNT >= 200 ? SELDOM : []),
