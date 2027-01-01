@@ -808,7 +808,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return !change.remove.every(onlyLeaves);
   };
 
-  const requestOf = (chat: StoredChat): ChatRequest | null =>
+  const openRequest = (chat: StoredChat): ChatRequest | null =>
     chat.waitsForYes ? { period: chat.binding.period, place: chat.askedAt ?? 0 } : null;
 
   const wholeOf = (chatId: Uuid, now: number, room: readonly Uuid[] | null = null): ChatStatus => {
@@ -831,7 +831,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return plain({
       chat: chatId,
       state,
-      request: requestOf(chat),
+      request: openRequest(chat),
       period: chat.binding.period,
       epoch: chat.epoch,
       place: chat.place,
@@ -2037,7 +2037,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       acceptRequest: (chat, request, now) =>
         call(() => {
           const found = chatOf(chat);
-          const open = requestOf(found);
+          const open = openRequest(found);
           const isOther = request?.period !== open?.period || request?.place !== open?.place;
           if (open !== null && isOther) return refuse('request_changed');
           found.waitsForYes = false;
