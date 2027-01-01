@@ -633,7 +633,13 @@ async function run(seed: number, story: string[], isFromBefore: boolean): Promis
   const shown = async (
     who: Device,
     of?: Uuid,
-  ): Promise<{ texts: Shown[]; orderDiffers: boolean; restartedAt: number | null }> => {
+  ): Promise<{
+    texts: Shown[];
+    orderDiffers: boolean;
+    restartedAt: number | null;
+    /** A line says that something is missing here, or that the chat began anew. */
+    isWarned: boolean;
+  }> => {
     const thread = await threadOf(who, of ?? (await chatOf(who)));
     let restartedAt: number | null = null;
     const texts = (thread?.lines ?? []).flatMap((line, at, all) => {
@@ -644,7 +650,9 @@ async function run(seed: number, story: string[], isFromBefore: boolean): Promis
       const body = content?.t === 'text' ? (content.body ?? '') : '';
       return [{ body, message, isOwn, state, mayBeUnread }];
     });
-    return { texts, orderDiffers: thread?.chat.orderDiffers === true, restartedAt };
+    const signs = ['missing', 'restarted'];
+    const isWarned = (thread?.lines ?? []).some(({ type }) => signs.includes(type));
+    return { texts, orderDiffers: thread?.chat.orderDiffers === true, restartedAt, isWarned };
   };
   /** Taken back by its author: under each of its ids. */
   const takenBack = new Set<string>();
@@ -730,7 +738,7 @@ async function run(seed: number, story: string[], isFromBefore: boolean): Promis
     );
   };
   const holdsWords = async (who: Device): Promise<void> => {
-    const { texts, orderDiffers, restartedAt } = await shown(who);
+    const { texts, orderDiffers, restartedAt, isWarned } = await shown(who);
     const heard = heardOf.get(who);
     const theirs = texts.filter(({ isOwn }) => !isOwn);
     expect(theirs.filter(({ body }) => heard?.has(body)).map(({ body }) => body)).toEqual([]);
@@ -754,7 +762,9 @@ async function run(seed: number, story: string[], isFromBefore: boolean): Promis
         : [Number(/ (\d+) of /.exec(one.body)?.[1])],
     );
     const inOrder = [...numbers].sort((one, two) => one - two);
-    if (!orderDiffers) expect(numbers).toEqual(inOrder);
+    // Of a server that lies it is enough that this person sees that something is missing or began anew.
+    const isExcused = orderDiffers || (!isTrue && isWarned);
+    if (!isExcused) expect(numbers).toEqual(inOrder);
   };
 
   /** No line stands under a person who did not write it, and nothing in a chat with somebody else. */
