@@ -278,6 +278,30 @@ describe('a piece without an answer', () => {
   });
 });
 
+/** The server gives bytes that are nothing for every piece, and this device comes to look at the newest one. */
+async function unreadable(device: Device, write: () => Promise<unknown>) {
+  const copy = world.office.copies.current(device.account);
+  if (copy === null) throw new Error('there is no copy');
+  const good = new Map([...copy.pieces].filter(([number]) => number !== 0));
+  for (const [number, piece] of good) copy.pieces.set(number, { ...piece, data: 'AAAA' });
+  let left = 1;
+  world.office.fault = (route) =>
+    route === 'POST /chat-copy/pieces' && left-- > 0 ? 'lost' : null;
+  await write();
+  return { copy, good };
+}
+describe('a piece that does not open for a while', () => {
+  it('is said, and what it had is written once more', async () => {
+    const { ann, ben, chat } = await talk();
+    await ann.engine.places.addPasskey(ann.touch(1));
+    await world.pass(60);
+    await unreadable(ann, () => ben.write(chat, 'three'));
+    await world.pass(600);
+    expect(await stateOf(ann)).toMatchObject({ state: 'ready', closed: 1, isFull: false });
+    expect((await inCopy(ann, true)).texts.toSorted()).toEqual(['one', 'three', 'two']);
+  });
+});
+
 describe('two devices and one copy', () => {
   async function two(): Promise<{ ann: Device; web: Device; ben: Device; chat: string }> {
     const { ann, ben, chat } = await talk();

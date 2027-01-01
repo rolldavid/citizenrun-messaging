@@ -116,7 +116,7 @@ const idOfText = ({ from, message }: TextRow): string =>
   idOf({ a: 'text', line: { from: from.account, message } });
 const isClosedBy = (error: unknown): boolean =>
   error instanceof ProtectedError &&
-  ['copy_key_unavailable', 'archive_damaged', 'archive_older'].includes(error.code);
+  ['copy_key_unavailable', 'archive_damaged', 'archive_older', 'malformed'].includes(error.code);
 const hasCode = (error: unknown, ...codes: readonly ProtectedError['code'][]): boolean =>
   error instanceof ProtectedError && codes.includes(error.code);
 /** What another device did first, or what has to be done before. */
