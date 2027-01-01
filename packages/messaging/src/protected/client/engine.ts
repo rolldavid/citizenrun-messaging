@@ -372,6 +372,7 @@ export class Engine {
         retryLater: (after) => {
           this.#retryLater(after);
         },
+        isTouched: () => this.#touch.isHeld(),
       },
     });
     this.#touch = new Touch({

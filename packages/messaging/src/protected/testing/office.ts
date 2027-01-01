@@ -30,7 +30,7 @@ import { Gate } from './gate.ts';
 import { OfficeCopies } from './office-copy.ts';
 import type { CopyReader } from './office-copy.ts';
 import { answerOf, kit } from './kit.ts';
-import type { Prove } from './kit.ts';
+import type { EntryView, Prove } from './kit.ts';
 
 // The server of the client's tests, in memory, with the routes of `ProtectedRoutes`. It keeps the order
 // of a chat, refuses what the real one refuses, and loses any request or any answer a test wants lost.
@@ -86,7 +86,15 @@ const PERIODS_SINCE = Date.UTC(2026, 0, 1) / 1_000;
 /** Where the application keeps what it knows of two people beside their chat. Each chat has its own. */
 const conversationOf = ({ kind, chat }: Chat): Uuid | null =>
   kind === 'dm' ? chat.replace(/^./, 'c') : null;
-type Person = { entries: string[]; version: number };
+type Person = {
+  entries: string[];
+  version: number;
+  /** The device that came back with a passkey last. */
+  returned?: Returned;
+};
+type Returned = { device: Uuid; at: UnixSeconds } | null;
+/** So long nobody but the device that came back changes a list, unless a passkey stands beside it. */
+const RETURN_SECONDS = 3_600;
 type Pairing = {
   account: Uuid;
   device: Uuid;
@@ -133,8 +141,8 @@ export const ACCEPT = 'the application: accept';
 export const BLOCK = 'the application: block';
 export const DOWNLOAD = 'the application: download';
 
-const refuse = (status: number, code: string): never => {
-  throw new ServerRefusal(status, code);
+const refuse = (status: number, code: string, afterSeconds: number | null = null): never => {
+  throw new ServerRefusal(status, code, afterSeconds);
 };
 const bytesOf = (text: string): Uint8Array => fromBase64Url(text) ?? new Uint8Array();
 
@@ -660,12 +668,34 @@ export class Office implements OfficeOfTests {
   }
 
   /** The real check says no to an entry from more than a day ahead. */
-  #mustBeOfNow(account: Uuid, entry: string): void {
+  #mustBeOfNow(account: Uuid, entry: string): EntryView {
     const before = this.people.get(account)?.entries ?? [];
     const view = kit()
       .read(account, [...before, entry].map(bytesOf))
       .at(-1);
-    if ((view?.time ?? 0) > this.now + 86_400) refuse(409, 'list_ahead');
+    if (view === undefined) return refuse(409, 'list_invalid');
+    if (view.time > this.now + 86_400) refuse(409, 'list_ahead');
+    return view;
+  }
+  /** Refuses what has to wait for that hour. The answer: who came back last, with this entry. */
+  #mustBeFree(account: Uuid, view: EntryView): Returned {
+    const returned = this.people.get(account)?.returned ?? null;
+    const isPasskey = (id: Uuid | null): boolean =>
+      this.copies.passkeysOf(account).some((one) => one.id === id && one.goneAt === null);
+    const { action, device, by, touchedBy } = view;
+    if (isPasskey(by)) {
+      const isBack = action === 'add' || action === 'recovery_replace';
+      return isBack ? { device, at: this.now } : returned;
+    }
+    const isAlone = action === 'remove' && device === by;
+    if (!isAlone && !isPasskey(touchedBy)) this.#mustWait(returned, by);
+    const isSame = action === 'replace' && returned?.device === by;
+    return isSame ? { ...returned, device } : returned;
+  }
+  #mustWait(returned: Returned, device: Uuid | null): void {
+    if (returned === null || returned.device === device) return;
+    const left = returned.at + RETURN_SECONDS - this.now;
+    if (left > 0) refuse(429, 'wait_after_return', Math.min(left, RETURN_SECONDS));
   }
 
   readonly #handlers: Handlers = {
@@ -684,23 +714,32 @@ export class Office implements OfficeOfTests {
     'POST /chat-devices/entries': (me, { body }) => {
       const person = this.people.get(me.account) ?? { entries: [], version: 0 };
       if (person.entries.length !== body.expected) refuse(409, 'list_changed');
-      this.#mustBeOfNow(me.account, body.entry);
+      const view = this.#mustBeOfNow(me.account, body.entry);
+      const returned = this.#mustBeFree(me.account, view);
       const entries = [...person.entries, body.entry];
       this.copies.take(me.account, entries, body, false);
       this.#version += 1;
-      this.people.set(me.account, { ...person, entries, version: this.#version });
+      this.people.set(me.account, { entries, version: this.#version, returned });
       this.tied.add(me.device());
       this.#tell(me.account, { type: 'chat_devices' });
       return { number: entries.length };
     },
     'POST /chat-devices/reset': (me, { body }) => {
       const person = this.people.get(me.account) ?? refuse(404, 'not_found');
-      this.#mustBeOfNow(me.account, body.entry);
+      const view = this.#mustBeOfNow(me.account, body.entry);
+      const isOnList = this.tied.has(me.device());
+      this.#mustWait(person.returned ?? null, isOnList ? me.device() : null);
       const entries = [...person.entries, body.entry];
       this.copies.take(me.account, entries, body, true);
       for (const device of this.devicesOf(me.account)) this.tied.delete(device);
       this.#version += 1;
-      this.people.set(me.account, { ...person, entries, version: this.#version });
+      // The rest of that hour goes on for the new list, and for whoever began it.
+      const { returned } = person;
+      const isGoingOn = returned != null && returned.at + RETURN_SECONDS > this.now;
+      this.people.set(me.account, {
+        ...{ entries, version: this.#version },
+        returned: isGoingOn ? { ...returned, device: view.device } : null,
+      });
       for (const { people } of this.chats.values()) {
         if (people.has(me.account)) people.set(me.account, this.#version);
       }
@@ -731,12 +770,13 @@ export class Office implements OfficeOfTests {
       );
       if (own === undefined) return refuse(404, 'not_found');
       this.#mustBeActive(me);
+      const returned = this.#mustBeFree(me.account, this.#mustBeOfNow(me.account, body.entry));
       this.#check(own, me, body.ownChange);
       const entries = [...person.entries, body.entry];
       this.copies.take(me.account, entries, body, false);
       const place = this.#change(own, me, body.ownChange);
       this.#version += 1;
-      this.people.set(me.account, { entries, version: this.#version });
+      this.people.set(me.account, { entries, version: this.#version, returned });
       this.tied.add(pairing.device);
       const expiresAt = this.now + PROTECTED_LIMITS.linkSeconds;
       this.pairings.set(id, { ...pairing, answer: body.answer, place, expiresAt });
@@ -1046,6 +1086,7 @@ export class Office implements OfficeOfTests {
     'POST /chat-copy': (me, { body }) => {
       this.#mustBeActive(me);
       if (!this.hasCopies) refuse(503, 'protected_paused');
+      this.#mustWait(this.people.get(me.account)?.returned ?? null, me.device());
       this.copies.turn(me.account, me.device(), body);
       return null;
     },

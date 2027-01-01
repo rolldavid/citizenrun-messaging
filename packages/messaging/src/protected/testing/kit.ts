@@ -15,6 +15,8 @@ export type EntryView = {
   deviceClass: string;
   by: Uuid;
   gone: Uuid | null;
+  /** The passkey that stands beside the signature. */
+  touchedBy: Uuid | null;
   time: UnixSeconds;
 };
 /** A proof of the key log for the list of an account; null: there is no log. */
