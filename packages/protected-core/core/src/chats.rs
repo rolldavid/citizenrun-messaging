@@ -89,6 +89,29 @@ struct Pending {
     roster: Raw,
 }
 
+/// A state of the group by MLS's own `epoch_authenticator` (RFC 9420, 8.7). All who are in the same state have the
+/// same, and after a server was set back no other state has it. It is for the own devices alone: never in a log or
+/// an error, and printed without what it is.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Moment(Hex<48>);
+impl std::fmt::Debug for Moment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a moment")
+    }
+}
+impl Moment {
+    fn of(group: &MlsGroup) -> Result<Self> {
+        let value = group.epoch_authenticator().as_slice();
+        Ok(Self(Hex(value.try_into().map_err(failed)?)))
+    }
+}
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Entered {
+    place: u64,
+    moment: Moment,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Meta {
     state: ChatState,
@@ -126,6 +149,11 @@ struct Meta {
     /// The place at which this device was let in, while the yes is open. Not there in a record of an older version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked_at: Option<u64>,
+    /// Of a group: the states in which a device of this person came in, as far as this device has read them, the
+    /// newest last. Since the last time the person was out, or may have been. They name what a yes is said to.
+    /// Not there in a record of an older version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    entered: Vec<Entered>,
     renew_at: u64,
     /// While an own start waits for the server: the chat as it counts until then.
     #[serde(default)]
@@ -185,6 +213,12 @@ impl Meta {
             ChatState::Active if self.waits_for_yes => ChatState::Request,
             state => state,
         }
+    }
+    /// A device of the person came in at this place.
+    fn enters(&mut self, place: u64, moment: Moment) {
+        self.entered.push(Entered { place, moment });
+        let too_many = self.entered.len().saturating_sub(ENTERED_KEPT);
+        self.entered.drain(..too_many);
     }
     /// Accounts that are closed for good.
     fn closed(&self) -> Vec<Id> {
@@ -495,17 +529,23 @@ pub struct Waits {
     pub account: Option<Uid>,
 }
 /// An invitation: the period, and the place in the queue at which this device was let in. 0: a record of an older
-/// version does not say.
+/// version does not say. Period and place come again when the server was set back. So in a group `moment` is what
+/// counts, the newest state this device knows in which one of the person's devices came in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub period: u32,
     pub place: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment: Option<Moment>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatBrief {
     /// What the person is asked, as long as they have not said yes.
     pub request: Option<Request>,
+    /// Of a group the person has said yes to: what the other own devices are told, so that nobody asks there.
+    /// Another one when one more of them came in.
+    pub said: Option<Request>,
     pub chat: Uid,
     pub state: ChatState,
     pub period: u32,
@@ -808,7 +848,28 @@ impl Chat {
         self.meta.waits_for_yes.then(|| Request {
             period: self.binding.period,
             place: self.meta.asked_at.unwrap_or(0),
+            moment: self.meta.entered.last().map(|last| last.moment),
         })
+    }
+
+    fn said(&self) -> Option<Request> {
+        let is_open = self.meta.waits_for_yes || self.meta.state == ChatState::Starting;
+        let last = self.meta.entered.last().filter(|_| !is_open)?;
+        Some(Request {
+            period: self.binding.period,
+            place: last.place,
+            moment: Some(last.moment),
+        })
+    }
+
+    /// Whether the yes to `request` is one to what is open here. Each own device came in at its own place, and
+    /// one that came in earlier has read of the later ones: so any of the noted states will do.
+    fn is_open(&self, request: Option<Request>) -> bool {
+        if self.meta.entered.is_empty() {
+            return self.request() == request;
+        }
+        let moment = request.and_then(|request| request.moment);
+        moment.is_some_and(|moment| self.meta.entered.iter().any(|one| one.moment == moment))
     }
 
     fn group(&self) -> Result<&MlsGroup> {
@@ -1258,6 +1319,7 @@ impl Core {
         let brief = ChatBrief {
             chat: Uid(*id),
             request: chat.request(),
+            said: chat.said(),
             state,
             period: chat.binding.period,
             epoch: chat.group.as_ref().map_or(0, |g| g.epoch().as_u64()),
@@ -1636,13 +1698,14 @@ impl Core {
 
         let place = input.previous_place.unwrap_or(0) + 1;
         check_numbers(&binding, &roster, place)?;
+        let was_lost = settled.as_ref().is_some_and(|chat| self.is_lost(chat));
         let old = settled.as_ref().map(|chat| chat.meta.clone());
         let before = settled.map(|chat| Before {
             meta: Box::new(chat.meta),
             records: chat.records.into_iter().map(Raw).collect(),
         });
         let attempt = Uid(self.crypto.id()?);
-        let meta = Meta {
+        let mut meta = Meta {
             attempt: Some(attempt),
             state: ChatState::Starting,
             place,
@@ -1650,6 +1713,12 @@ impl Core {
             before,
             ..Self::meta(old, &binding, &roster)?
         };
+        if input.kind == Kind::Group {
+            if was_lost {
+                meta.entered.clear();
+            }
+            meta.enters(place, Moment::of(&group)?);
+        }
         let epoch = group.epoch().as_u64();
         self.chats.insert(
             id,
@@ -1711,6 +1780,7 @@ impl Core {
             takes: None,
             waits_for_yes: false,
             asked_at: None,
+            entered: Vec::new(),
             renew_at: 0,
             before: None,
         };
@@ -1747,6 +1817,7 @@ impl Core {
             absent: old.absent,
             stopped: old.stopped,
             waits_for_yes: old.waits_for_yes,
+            entered: old.entered,
             ..fresh
         })
     }
@@ -1877,12 +1948,12 @@ impl Core {
         // Somebody new asks first. A chat that is known goes on as it was, and so do the own devices. Whoever
         // was out of a group as a person is asked anew.
         let is_by_others = binding.kind != Kind::Own && by.name.account != own.account;
-        let is_put_in =
-            is_by_others && !has_said_so && self.is_put_in_anew(&binding, &roster, &own.account)?;
+        let is_anew = self.is_put_in_anew(&binding, &roster, &own.account, input.place)?;
+        let is_put_in = is_by_others && !has_said_so && is_anew;
         let waits_for_yes = old
             .as_ref()
             .map_or(is_by_others, |old| old.waits_for_yes || is_put_in);
-        let meta = Meta {
+        let mut meta = Meta {
             state: ChatState::Active,
             waits_for_yes,
             asked_at: waits_for_yes.then_some(input.place),
@@ -1890,6 +1961,13 @@ impl Core {
             renew_at,
             ..Self::meta(old, &binding, &roster)?
         };
+        if binding.kind == Kind::Group {
+            // A yes of before is none to this.
+            if is_anew {
+                meta.entered.clear();
+            }
+            meta.enters(input.place, Moment::of(&group)?);
+        }
         let saved = self.saved_of(&id);
         self.chats.insert(
             id,
@@ -1910,9 +1988,16 @@ impl Core {
         self.brief(&id, input.now)
     }
 
-    /// Whether the person was out of this group since this device last knew it. Not asked when they were shown
-    /// these very people, themselves among them, and said yes.
-    fn is_put_in_anew(&self, binding: &Binding, roster: &Roster, own: &Id) -> Result<bool> {
+    /// Whether the person was out of this group since this device last knew it, or may have been: whoever comes
+    /// back can get the same number, when it was the highest or the server was set back. Not asked when they were
+    /// shown these very people, themselves among them, and said yes.
+    fn is_put_in_anew(
+        &self,
+        binding: &Binding,
+        roster: &Roster,
+        own: &Id,
+        place: u64,
+    ) -> Result<bool> {
         let Some(chat) = self.chats.get(&binding.chat) else {
             return Ok(false);
         };
@@ -1926,7 +2011,19 @@ impl Core {
         // Another number for the same role: gone and come. With another role it may have been given in the
         // group, unless the person had said that they leave.
         let had_left = chat.meta.leaving.contains(&Uid(*own));
-        Ok(before.since != now.since && (before.role == now.role || had_left))
+        if before.since != now.since && (before.role == now.role || had_left) {
+            return Ok(true);
+        }
+        // The first number is given once, to those with whom the group began. Any other may be a new one, also
+        // when it is the same, unless this device has read everything up to here.
+        let read = chat.meta.place;
+        let is_next = if binding.period == chat.binding.period {
+            place.checked_sub(read).is_some_and(|after| after <= 1)
+        } else {
+            binding.previous_place == Some(read)
+        };
+        let has_read_all = is_next && chat.meta.state != ChatState::Broken && !chat.meta.is_behind;
+        Ok(now.since > 1 && !has_read_all)
     }
 
     /// After a join: the packages that are left stay with the device, the rest belongs to the chat.
@@ -1948,8 +2045,7 @@ impl Core {
         now: u64,
     ) -> Result<ChatBrief> {
         let chat = self.chat_mut(id)?;
-        let open = chat.request();
-        if open.is_some() && open != request {
+        if chat.meta.waits_for_yes && !chat.is_open(request) {
             return Err(Error::RequestChanged);
         }
         chat.meta.waits_for_yes = false;
@@ -2549,8 +2645,13 @@ impl Core {
                 // device must not call it missing.
                 chat.meta.heard = heard;
                 chat.meta.missed_of_other = missed_of_other;
-                if envelope.kind == EnvelopeKind::Change && chat.group.is_some() {
-                    chat.meta.state = ChatState::Broken;
+                if envelope.kind == EnvelopeKind::Change {
+                    // Whoever is out stays out, and has missed what the others did meanwhile.
+                    if chat.group.is_some() {
+                        chat.meta.state = ChatState::Broken;
+                    } else {
+                        chat.meta.is_behind = true;
+                    }
                 }
                 let (kind, error) = (kind_name(envelope.kind), error.code());
                 Item::Unreadable {
@@ -2912,6 +3013,9 @@ impl Core {
             chat.meta.state = ChatState::Out;
             chat.meta.outbox.clear();
             // With this it compares when it is taken in again.
+            if !roster.0.contains_key(&own.account) {
+                chat.meta.entered.clear();
+            }
             chat.set(binding, roster);
             return Ok(Item::Out {
                 place,
@@ -2943,6 +3047,11 @@ impl Core {
         chat.meta.absent.retain(|one| !come.contains(one));
         for heard in &mut chat.meta.heard {
             heard.is_anew |= come.contains(&heard.from);
+        }
+        if binding.kind == Kind::Group && added.iter().any(|leaf| leaf.name.account == own.account)
+        {
+            let group = chat.group.as_ref().ok_or(Error::NotAMember)?;
+            chat.meta.enters(place, Moment::of(group)?);
         }
         chat.set(binding, roster);
         Ok(item)
@@ -3107,8 +3216,10 @@ impl Core {
         chat.reads_on()?;
         let was_seen = chat.refused == Some(to) && to == chat.meta.place + 1;
         chat.meta.place = chat.meta.place.max(to);
-        if lost_change && chat.group.is_some() {
-            chat.meta.state = ChatState::Broken;
+        if lost_change {
+            if chat.group.is_some() {
+                chat.meta.state = ChatState::Broken;
+            }
             chat.meta.is_behind |= !was_seen;
         }
         self.save_chat(id)?;
@@ -3185,10 +3296,14 @@ fn hash_of_shown(crypto: &Crypto, roster: &Roster, falls_back: &[FallsBack]) -> 
     crypto.hash(&Writer::default().raw(&people).vec(&all.done()).done())
 }
 
-/// Each step up takes a place of the chat, so no number is higher than the place at which somebody comes in,
-/// and in the first one all are the same. A changed program could else name one from which nobody can count on.
+/// Each step up takes a place of the chat, so in the first period no number is higher than the place at which
+/// somebody comes in, and where it begins all are the same. After the server was set back the next period begins
+/// at a lower place and keeps the numbers: for what was lost there is `NUMBERS_AHEAD`. A changed program could else
+/// name one from which nobody can count on.
 fn check_numbers(binding: &Binding, roster: &Roster, place: u64) -> Result<()> {
-    let is_made_up = |person: &Person| person.since == 0 || u64::from(person.since) > place;
+    let ahead = if binding.period > 1 { NUMBERS_AHEAD } else { 0 };
+    let highest = place.saturating_add(ahead);
+    let is_made_up = |person: &Person| person.since == 0 || u64::from(person.since) > highest;
     if binding.kind == Kind::Group && roster.0.values().any(is_made_up) {
         return Err(Error::ChangeRefused);
     }

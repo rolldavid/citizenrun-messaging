@@ -97,6 +97,26 @@ await cat.ask('chats.started', { chat: asked.chat, attempt: prepared.attempt });
 await ben.ask('chats.join', asked.joinInput(prepared.invitation, ben, 1));
 for (const one of [cat, ben]) one.read.set(asked.chat, 1);
 await ben.package();
+// A group: what is noted of it says which invitation a yes is to. Cat has not said hers yet.
+const room = new Chat('group');
+const opened = await ann.ask('chats.start', {
+  ...{ chat: room.chat, kind: 'group', period: 1, previousPlace: null },
+  roster: [ann, ben, cat].map(({ account }) => ({
+    account,
+    role: account === ann.account ? 'owner' : 'member',
+  })),
+  packages: [await ben.package(), await cat.package()],
+  invites: [ben.account, cat.account],
+});
+await ann.ask('chats.started', { chat: room.chat, attempt: opened.prepared.attempt });
+for (const one of [ben, cat]) {
+  await one.ask('chats.join', room.joinInput(opened.prepared.invitation, one, 1));
+}
+for (const one of [ann, ben, cat]) one.read.set(room.chat, 1);
+await ben.saysYes(room.chat);
+const inRoom = async (one) => (await one.ask('chats.status', { chat: room.chat })).value;
+same('a name for the yes', typeof (await inRoom(cat)).request.moment, 'string');
+same('and for the one that was said', typeof (await inRoom(ben)).said.moment, 'string');
 await chat.write(ann, 'on its way');
 await asked.write(cat, 'Do you know me?');
 await read(asked, cat);
@@ -120,6 +140,13 @@ same('Ann reads in the older one', await read(chat, ann), ['too_new', 'three', '
 await read(chat, ben);
 await note();
 same('Ann reads her own', await read(own, ann), ['own_summary']);
+// The group as well, whose names it does not know.
+same('and the group is a request', (await inRoom(cat)).state, 'request');
+await cat.saysYes(room.chat);
+await room.change(cat);
+for (const one of [ann, ben, cat]) await read(room, one);
+await room.write(ben, 'in the group');
+same('Cat reads in it', await read(room, cat), ['in the group']);
 // A request that came in the older one has no place in this one. It is shown like any other.
 const late = new Chat('dm');
 const begun = await cat.ask('chats.start', {
@@ -140,6 +167,14 @@ const { status } = await ann.ask('chats.acceptRequest', {
   request: shown.request,
 });
 same('and it takes the yes', [status.state, status.request], ['active', null]);
+// The older one has dropped the names, and no yes is open: nothing is asked again.
+for (const one of [ann, ben, cat]) {
+  const { state, request, said } = await inRoom(one);
+  same('the group goes on', [state, request, said], ['active', null, null]);
+}
+await read(room, ben);
+await room.write(cat, 'and on');
+same('Ben reads in the group', await read(room, ben), ['and on']);
 await chat.change(ann);
 await read(chat, ann);
 await chat.write(ann, 'five');

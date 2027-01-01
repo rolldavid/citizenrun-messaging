@@ -31,6 +31,8 @@ export const PROTECTED_LIMITS = {
   groupDevices: 3_000,
   /** Devices added to a running group with one change. A start may bring in all at once. */
   addPerChange: 100,
+  /** So far may the number of a role (`since`) be above the place, after a server was set back. */
+  numbersAhead: 1_000_000,
   /** Keys are renewed after this time, in chats where texts came since. */
   renewAfterSeconds: 14 * DAY,
   /** So many devices renew as soon as they are in. */
@@ -746,14 +748,24 @@ export type StoppedAccount = { account: Uuid; isClosed: boolean };
 /**
  * An invitation: the period, and the place in the queue at which this device was let in. Place 0: this was stored
  * by an older version, which did not note it.
+ * `moment`: of a group, the newest state in which a device of this person came in, by MLS's `epoch_authenticator`.
+ * Period and place come again after the server was set back, and this does not. It is for the own devices alone,
+ * inside the encrypted note between them: never in a log or an error, to the server or to other members. Not there
+ * in a chat of two, nor in what an older version stored.
  */
-export type ChatRequest = { period: number; place: number };
+export type ChatRequest = { period: number; place: number; moment?: Hash };
 
 export type ChatBrief = {
   chat: Uuid;
   state: ChatState;
   /** What the person is asked, in every state, as long as they have not said yes. */
   request: ChatRequest | null;
+  /**
+   * Of a group the person has said yes to: what the other own devices are told, and give to `acceptRequest`.
+   * Another one when one more of them came in: then it is told again. Null in a chat of two, as long as
+   * nobody has said yes here or an own start waits, and where an older version stored the group.
+   */
+  said?: ChatRequest | null;
   period: number;
   epoch: number;
   /** The last place read. */
@@ -1504,9 +1516,11 @@ export interface ProtectedCore {
     /**
      * The person's own yes to a request or to being in a group, in every state. From here on this device
      * may put something into the queue. Said again, or of a chat that was begun here, it changes nothing.
-     * Whoever was out of a group as a person and is put in again is asked anew.
-     * `request`: the one of the status that the person was shown. When another one is open by now this is
-     * `request_changed`, and nothing was said.
+     * Whoever was out of a group as a person and is put in again is asked anew. So is whoever may have been:
+     * this device has missed a change, or the server was set back.
+     * `request`: the one of the status that the person was shown, or what another own device `said`. When
+     * another one is open by now this is `request_changed`, and nothing was said. What another device said may
+     * also name a state this one has not read of yet: it counts here once that was read.
      */
     acceptRequest(chat: Uuid, request: ChatRequest | null, now: UnixSeconds): Promise<Joined>;
     /** Without anything to add or remove it renews the keys. */

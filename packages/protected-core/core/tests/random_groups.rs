@@ -69,6 +69,8 @@ struct Slot {
     to: usize,
     /// At least so far on the chat is: whoever comes in by it is told no lower place.
     place: u64,
+    /// The place its author expected for it: what a period says it begins after.
+    begun_at: u64,
     author: DeviceRef,
     bytes: Raw,
     message: Option<Uid>,
@@ -92,6 +94,8 @@ enum What {
 /// One epoch of one period: whoever is in it holds the same keys.
 #[derive(Default)]
 struct Epoch {
+    /// The one its change was made in, or the one its period was begun from.
+    from: Option<usize>,
     /// Roster and devices as the first device in it saw them. All others have to see the same.
     seen: Option<(String, BTreeSet<DeviceRef>, BTreeSet<Uid>)>,
 }
@@ -127,6 +131,10 @@ struct Book {
     leaving: BTreeSet<Uid>,
     /// Others put the person into it, who has not said yes on this device.
     is_asked: bool,
+    /// The last epoch it has seen, also when that took it out.
+    known: Option<usize>,
+    /// Changes went by while it was out.
+    has_missed: bool,
     /// The people and roles the person said yes to.
     takes: Option<Vec<u8>>,
     /// What the server still has for this device, in the order it will give it.
@@ -234,17 +242,28 @@ fn id(who: usize) -> Uid {
     Uid(id_of([who as u8 + 1; 16]))
 }
 
+/// Every other world has a server that lies.
+fn lies(seed: u64) -> bool {
+    seed % 2 == 1
+}
+
 struct World {
     seed: u64,
     random: Random,
     now: u64,
     /// The server lies.
     is_false: bool,
+    /// Two people are taken out and in all the time, and the server loses something now and then and says so.
+    is_restless: bool,
     devices: Vec<Device>,
     /// The list of each account as the server has it, and the place of its own group.
     lists: Vec<Vec<Raw>>,
     own_places: Vec<u64>,
     epochs: Vec<Epoch>,
+    /// So many things stand in the queue.
+    taken: u64,
+    /// The epochs in which own devices came in, by the name the core has for them.
+    moments: Vec<(Moment, usize)>,
     slots: Vec<Slot>,
     /// The epoch and the period the server's book is in.
     head: usize,
@@ -269,16 +288,19 @@ enum Lie {
 }
 
 impl World {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, is_restless: bool) -> Self {
         let mut world = Self {
             seed,
             random: Random(seed),
             now: start_of_time(),
-            is_false: seed % 2 == 1,
+            is_false: lies(seed),
+            is_restless,
             devices: Vec::new(),
             lists: vec![Vec::new(); PEOPLE],
             own_places: vec![1; PEOPLE],
             epochs: Vec::new(),
+            taken: 0,
+            moments: Vec::new(),
             slots: Vec::new(),
             head: 0,
             period: 0,
@@ -566,14 +588,103 @@ impl World {
             })
             .collect()
     }
-    /// Whether the person was out since: the same role under another number, or any after a `leave`.
-    fn was_out(&self, at: usize, before: &People) -> bool {
+    /// Whether the person was out since: the same role under another number, or any after a `leave`. With the
+    /// same number nobody can say, unless it is the first or the device has read all up to here.
+    fn was_out(&self, at: usize, before: &People, has_read_all: bool) -> bool {
         let own = id(self.devices[at].who);
         let after = self.people_of(at);
         let Some((old, new)) = before.get(&own).zip(after.get(&own)) else {
             return true;
         };
-        old.0 != new.0 && (old.2 == new.2 || self.devices[at].book.leaving.contains(&own))
+        let has_left = self.devices[at].book.leaving.contains(&own);
+        old.0 != new.0 && (old.2 == new.2 || has_left) || new.0 > 1 && !has_read_all
+    }
+    /// What is true: whether the person was in every epoch between these two. None when they are not of one
+    /// line, or nobody has seen one of them.
+    fn stayed(&self, who: usize, known: Option<usize>, to: usize) -> Option<bool> {
+        let (known, mut at) = (known?, to);
+        let mut is_in = true;
+        loop {
+            is_in &= self.epochs[at].seen.as_ref()?.2.contains(&id(who));
+            if at == known {
+                return Some(is_in);
+            }
+            at = self.epochs[at].from?;
+        }
+    }
+    /// Counts who is asked although they have been in it all the time, and finds who is not asked and was out.
+    fn weighs(&mut self, at: usize, before: &Book, to: usize, is_put_in: bool, has_read_all: bool) {
+        let stayed = self.stayed(self.devices[at].who, before.known, to);
+        // Also when it has become honest since: its places went wrong before.
+        let has_lied = lies(self.seed);
+        match (is_put_in, stayed) {
+            (false, Some(false)) if has_lied => {
+                self.count("asked nobody: out and in again, and the server had lied about it")
+            }
+            (false, Some(false)) => self.fail(&format!("{at} was out, and nobody asks")),
+            (true, Some(false)) => self.count("asked anew: was out"),
+            (true, None) => self.count("asked anew: another line of the group"),
+            (true, Some(true)) if before.is_asked => {}
+            (true, Some(true)) if before.stand == Stand::Broken => {
+                self.count("asked twice: a change was lost")
+            }
+            (true, Some(true)) if before.stand == Stand::Out => {
+                self.count("asked twice: the device was out without its person")
+            }
+            (true, Some(true)) if has_lied && !has_read_all => {
+                self.count("asked twice: the server kept something back")
+            }
+            (true, Some(true)) => self.fail(&format!("{at} is asked twice for nothing")),
+            (false, _) => self.count("came in again without a question"),
+        }
+    }
+    /// The epoch of the newest state that the core names here.
+    fn named(&mut self, at: usize) {
+        let brief = self.status(at).brief;
+        let newest = brief.request.or(brief.said).and_then(|one| one.moment);
+        let (Some(moment), Some(epoch)) = (newest, self.devices[at].book.epoch) else {
+            return;
+        };
+        if self.moments.iter().all(|(known, _)| *known != moment) {
+            self.moments.push((moment, epoch));
+        }
+    }
+    /// The other own devices hear of a yes. It counts only where the person has been in it from there on.
+    fn tells_the_others(&mut self, by: usize) {
+        let Some(said) = self.status(by).brief.said else {
+            return;
+        };
+        let (who, now) = (self.devices[by].who, self.now);
+        let found = self.moments.iter().find(|one| Some(one.0) == said.moment);
+        let Some(&(_, epoch)) = found else {
+            self.fail("a yes names a state that nobody has seen");
+        };
+        for at in self.of(who) {
+            if at == by || !self.devices[at].book.is_asked {
+                continue;
+            }
+            let device = &mut self.devices[at];
+            let heard = device.core.chat_accept(&CHAT.0, Some(said), now);
+            device.keep();
+            let known = device.book.known;
+            match heard {
+                Ok(_) => {
+                    self.devices[at].book.is_asked = false;
+                    let stayed = known.and_then(|known| {
+                        let later = self.stayed(who, Some(epoch), known);
+                        later.or_else(|| self.stayed(who, Some(known), epoch))
+                    });
+                    if stayed != Some(true) {
+                        self.fail(&format!("{at} takes the yes of {by} to something else"));
+                    }
+                    self.count("own devices that took the yes of another one");
+                }
+                Err(Error::RequestChanged) => {
+                    self.count("own devices for which it was no yes yet");
+                }
+                Err(error) => self.fail(&format!("{at} hears of a yes: {error:?}")),
+            }
+        }
     }
     fn says_yes(&mut self, at: usize) {
         if self.devices[at].book.is_asked {
@@ -589,6 +700,9 @@ impl World {
             device.keep();
             device.book.is_asked = false;
             self.count("people who said yes");
+            if self.random.is(60) {
+                self.tells_the_others(at);
+            }
         }
     }
     /// Who said that they leave does so in the next period too, but for somebody who came in anew.
@@ -599,6 +713,8 @@ impl World {
     }
     /// Whoever comes into an epoch sees what all others there see. Else the group had split unseen.
     fn sees(&mut self, at: usize) {
+        self.named(at);
+        self.devices[at].book.known = self.devices[at].book.epoch;
         let status = self.status(at);
         let name = self.devices[at].name;
         let devices: BTreeSet<DeviceRef> = status
@@ -722,7 +838,10 @@ impl World {
         }
         let (prepared, _) = self.must("a period is begun", started);
         let to = self.epochs.len();
-        self.epochs.push(Epoch::default());
+        self.epochs.push(Epoch {
+            from: before.known,
+            seen: None,
+        });
         self.slots.push(Slot {
             what: What::Start,
             attempt: Some(prepared.attempt),
@@ -730,6 +849,7 @@ impl World {
             from: before.epoch,
             to,
             place: prepared.place,
+            begun_at: prepared.place,
             author: own,
             bytes: Raw(Vec::new()),
             message: None,
@@ -745,6 +865,7 @@ impl World {
             period,
             place: prepared.place,
             pending: None,
+            has_missed: false,
             ..before.clone()
         };
         for heard in device.book.heard.values_mut() {
@@ -800,13 +921,17 @@ impl World {
             from: book.epoch,
             to,
             place: book.place + 1,
+            begun_at: book.place + 1,
             author: self.devices[at].name,
             bytes: prepared.change,
             message: None,
             invitation: prepared.invitation,
             leaving: book.leaving.clone(),
         });
-        self.epochs.push(Epoch::default());
+        self.epochs.push(Epoch {
+            from: self.devices[at].book.epoch,
+            seen: None,
+        });
         let slot = self.slots.len() - 1;
         let device = &mut self.devices[at];
         device.keep();
@@ -916,6 +1041,7 @@ impl World {
             from: book.epoch,
             to: book.epoch.unwrap(),
             place: book.place + 1,
+            begun_at: book.place + 1,
             author: device.name,
             bytes,
             message: Some(message),
@@ -957,6 +1083,8 @@ impl World {
             if !is_text && (is_next || self.random.is(50)) {
                 (self.head, self.period) = (to, period);
             }
+            self.taken += 1;
+            self.slots[slot].place = self.slots[slot].place.max(self.taken);
             if is_forked {
                 self.count("things taken out of turn");
             }
@@ -976,6 +1104,7 @@ impl World {
                 device.keep();
                 // What came before it is over for this device.
                 device.book.queue.clear();
+                self.named(at);
             } else {
                 // All is as it was, or none of the changes that wait in the queue could be read.
                 let queue = std::mem::take(&mut device.book.queue);
@@ -1104,6 +1233,10 @@ impl World {
             }
         }
         if let Some(slot) = self.devices[at].book.queue.pop_front() {
+            if self.is_restless && self.random.is(3) {
+                self.count("places the server lost");
+                return self.lost_a_change(at);
+            }
             // The records of one call are not stored: the application begins again from those before.
             if self.random.is(5) && self.devices[at].book.stand != Stand::Outside {
                 let before = (
@@ -1140,6 +1273,7 @@ impl World {
             .unwrap();
         device.keep();
         device.book.place = to;
+        device.book.has_missed |= says_change;
         if says_change && device.book.stand == Stand::In {
             device.book.stand = Stand::Broken;
         }
@@ -1199,6 +1333,7 @@ impl World {
         device.core.chat_skip(&CHAT.0, to, true, now).unwrap();
         device.keep();
         device.book.place = to;
+        device.book.has_missed = true;
         if device.book.stand == Stand::In {
             device.book.stand = Stand::Broken;
         }
@@ -1404,6 +1539,8 @@ impl World {
                 device.book = Book {
                     stand: Stand::Out,
                     epoch: None,
+                    known: Some(to),
+                    has_missed: false,
                     pending: None,
                     sent: Vec::new(),
                     ..device.book.clone()
@@ -1437,6 +1574,7 @@ impl World {
             (Some(Item::Unreadable { .. }), Some(why)) => {
                 self.count(why);
                 let book = &mut self.devices[at].book;
+                book.has_missed = true;
                 if book.stand == Stand::In {
                     book.stand = Stand::Broken;
                 }
@@ -1462,8 +1600,12 @@ impl World {
         };
         let inviter = self.slots[slot].author;
         let place = self.slots[slot].place;
-        let place = place.max(self.devices[at].book.place + 1);
+        // The change that took it out and in again is one place, and it has read that.
+        let book = &self.devices[at].book;
+        let is_same = book.stand == Stand::Out && book.known == Some(to);
+        let place = place.max(book.place + u64::from(!is_same));
         let people_before = self.people_of(at);
+        let begun_at = self.slots[slot].begun_at;
         let people = self.slots[slot].invitation.as_ref().unwrap();
         let people = protected_core::binding::Roster::read(&people.roster.0).unwrap();
         let people = people.people_hash(&Default::default()).unwrap().to_vec();
@@ -1498,6 +1640,14 @@ impl World {
                     if !may {
                         self.fail("a device went back to a period of before");
                     }
+                    let before = book.clone();
+                    let is_next = if period == before.period {
+                        place - before.place <= 1
+                    } else {
+                        begun_at == before.place + 1
+                    };
+                    let has_read_all =
+                        is_next && before.stand != Stand::Broken && !before.has_missed;
                     let device = &mut self.devices[at];
                     device.outgoing = None;
                     device.book = Book {
@@ -1506,6 +1656,7 @@ impl World {
                         period,
                         place,
                         pending: None,
+                        has_missed: false,
                         ..device.book.clone()
                     };
                     for heard in self.devices[at].book.heard.values_mut() {
@@ -1515,10 +1666,14 @@ impl World {
                     let is_new = people_before.is_empty();
                     let has_said_so = self.devices[at].book.takes.take() == Some(people);
                     let is_put_in = inviter.account != name.account
-                        && (is_new || self.was_out(at, &people_before) && !has_said_so);
+                        && (is_new
+                            || self.was_out(at, &people_before, has_read_all) && !has_said_so);
                     self.devices[at].book.is_asked |= is_put_in;
                     self.still_leave(at, &people_before);
                     self.sees(at);
+                    if !is_new && !has_said_so && inviter.account != name.account {
+                        self.weighs(at, &before, to, is_put_in, has_read_all);
+                    }
                     if self.random.is(70) {
                         self.says_yes(at);
                     }
@@ -1621,6 +1776,13 @@ impl World {
                     }
                 }
             }
+            45..=56 if self.is_restless => {
+                self.give_all(at);
+                self.says_yes(at);
+                self.lead(at);
+                self.give_all(at);
+            }
+            57..=64 if self.is_restless => self.ask_again(at),
             45..=64 => self.write(at, false),
             65..=84 => {
                 let waiting: Vec<usize> = live
@@ -1711,7 +1873,10 @@ impl World {
             .map(|person| (person.account, person.role))
             .collect();
         let mine = roles[&own];
-        let who = self.random.below(PEOPLE);
+        let who = match self.is_restless {
+            true => self.random.below(2) + 1,
+            false => self.random.below(PEOPLE),
+        };
         let account = id(who);
         let mut input = ChangeInput {
             chat: CHAT,
@@ -1925,6 +2090,7 @@ impl World {
     /// An honest server again. Whoever is in the group by then reads everybody.
     fn end(&mut self) {
         self.is_false = false;
+        self.is_restless = false;
         self.note("the server is honest from here on".to_owned());
         for round in 0..16 {
             self.now += 3_600;
@@ -2071,8 +2237,7 @@ fn join_input(
     }
 }
 
-#[test]
-fn whatever_happens_in_a_group_is_explained() {
+fn runs(is_restless: bool) -> BTreeMap<&'static str, usize> {
     let of = |name: &str| std::env::var(name).ok();
     let (first, last) = of("RANDOM_GROUPS").map_or((1, 6), |seeds| {
         let (first, last) = seeds.split_once('-').expect("first-last");
@@ -2081,7 +2246,7 @@ fn whatever_happens_in_a_group_is_explained() {
     let steps = of("RANDOM_STEPS").map_or(400, |steps| steps.parse().unwrap());
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for seed in first..=last {
-        let mut world = World::new(seed);
+        let mut world = World::new(seed, is_restless);
         for _ in 0..steps {
             world.step();
         }
@@ -2090,7 +2255,19 @@ fn whatever_happens_in_a_group_is_explained() {
             *counts.entry(what).or_default() += count;
         }
     }
-    for (what, count) in counts {
+    for (what, count) in &counts {
         println!("{count:>7}  {what}");
     }
+    counts
+}
+
+#[test]
+fn whatever_happens_in_a_group_is_explained() {
+    runs(false);
+}
+/// Whoever was out is asked, and whoever was in it all the time only after something was lost.
+#[test]
+fn whoever_was_out_in_between_is_asked_again() {
+    let counts = runs(true);
+    assert!(counts["asked anew: was out"] > 0);
 }
