@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SHIPPED, TOOLS, refused, rowsOf, satisfies } from './licenses.ts';
+import { COMPILED, SHIPPED, TOOLS, refused, rowsOf, satisfies } from './licenses.ts';
 
 describe('satisfies', () => {
   it.each([
@@ -11,6 +11,9 @@ describe('satisfies', () => {
     ['AGPL-3.0-only', false],
     ['MPL-2.0', false],
     ['Apache-2.0 WITH LLVM-exception', false],
+    ['CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception', true],
+    ['MIT AND Apache-2.0 WITH LLVM-exception', false],
+    ['MIT WITH', false],
     ['BUSL-1.1', false],
     ['SEE LICENSE IN LICENSE.md', false],
     ['UNLICENSED', false],
@@ -27,6 +30,10 @@ describe('satisfies', () => {
     for (const name of ['GPL-3.0-only', 'AGPL-3.0-only', 'LGPL-3.0-only', 'BUSL-1.1']) {
       expect(satisfies(name, TOOLS), name).toBe(false);
     }
+  });
+
+  it('what is compiled in may have two more licences than the rest of what is shipped', () => {
+    expect([...COMPILED].filter((name) => !SHIPPED.has(name))).toEqual(['MPL-2.0', 'Unicode-3.0']);
   });
 });
 

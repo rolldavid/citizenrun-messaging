@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { importsOf, packageOf, privateIn, problemsOfPackage, undeclared } from './content.ts';
+import {
+  NOTICES,
+  importsOf,
+  packageOf,
+  privateIn,
+  problemsOfPackage,
+  undeclared,
+} from './content.ts';
 
 // Written in two parts, so that this file does not hold what it looks for.
 const join = (...parts: string[]): string => parts.join('');
@@ -76,7 +83,13 @@ type E = import('./e.js').E;`;
 
 describe('a built package', () => {
   const check = (name: string, text: string): string[] =>
-    problemsOfPackage(new Map([[name, Buffer.from(text)]]), new Set(['zod']));
+    problemsOfPackage(
+      new Map([
+        [NOTICES, Buffer.from('MIT')],
+        [name, Buffer.from(text)],
+      ]),
+      new Set(['zod']),
+    );
 
   it('holds code and its papers alone', () => {
     expect(check('dist/rooms/limits.js', 'export const A = 1;\n')).toEqual([]);
@@ -105,5 +118,10 @@ describe('a built package', () => {
 
   it('is no place for data', () => {
     expect(check('dist/a.js', 'x'.repeat(240_001))).toHaveLength(1);
+  });
+
+  it('carries the notices of other people, which are longer than code', () => {
+    expect(check(NOTICES, 'x'.repeat(240_001))).toEqual([]);
+    expect(problemsOfPackage(new Map(), new Set())).toEqual([`${NOTICES} is not in the package`]);
   });
 });
