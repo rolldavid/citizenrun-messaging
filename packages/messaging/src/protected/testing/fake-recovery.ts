@@ -7,6 +7,7 @@ import {
   type EntryWithCopy,
   type GivenBack,
   type ListAction,
+  type Hash,
   type PasskeySecret,
   type PasskeyTouch,
   type ProtectedCore,
@@ -14,7 +15,6 @@ import {
   type StateWrite,
   type Uuid,
 } from '../types.ts';
-import type { SealedView } from './kit.ts';
 import {
   cameAt,
   devicesOf,
@@ -101,6 +101,11 @@ type Stored = {
   isRestoring: boolean;
 };
 
+/** What a server sees of a sealed key or a piece of the copy. */
+export type SealedView = { copy: Uuid; version: number; by: Uuid } & (
+  | { is: 'key'; to: Uuid; keyHash: Hash; front: { revision: number; hash: Hash } | null }
+  | { is: 'piece'; number: number; revision: number }
+);
 type SealedKey = {
   is: 'copy_key';
   account: Uuid;
