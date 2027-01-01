@@ -173,6 +173,7 @@ const newsOf = (queue: QueueAnswer): ChatNews => ({
   conversation: queue.conversationId,
   room: queue.roomId,
   period: queue.period,
+  nextPeriod: queue.nextPeriod ?? null,
   head: queue.head,
   invitedAt: queue.invitedAt,
   isRequest: queue.isRequest,

@@ -161,7 +161,15 @@ export class Reader {
       }
       return null;
     }
-    if (item.period > row.status.period) return { step: 'join', place, period: item.period };
+    if (item.period > row.status.period) {
+      // After a restore of the server numbers are passed over, and this device never heard of the end of
+      // its period. The core takes a later one only for a device that has lost its place.
+      const isNext = item.period === row.status.period + 1;
+      if (!isNext && row.status.state !== 'out') {
+        await this.#skip(move, row, row.status.place, true);
+      }
+      return { step: 'join', place, period: item.period };
+    }
     const isBefore = item.period < row.status.period;
     if (item.type === 'start' || isBefore || row.status.state === 'broken') {
       await this.#skip(move, row, place, false);

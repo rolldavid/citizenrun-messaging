@@ -84,4 +84,24 @@ describe('after a backup was put back', () => {
     await bothWrite(all, ['five', 'six']);
     expect(periodOf(all.chat)).toBeGreaterThan(last);
   });
+
+  it('no number of a lying server ends the chat', async () => {
+    const all = await pair();
+    const { ann, chat } = all;
+    const found = world.office.chats.get(chat);
+    if (found === undefined) throw new Error('The server has no such chat.');
+    await putBack(all, world.office.backupOf(chat));
+    const honest = found.nextPeriod;
+    const last = Number.MAX_SAFE_INTEGER - 1;
+    const now = world.office.chats.get(chat);
+    if (now === undefined) throw new Error('The server has no such chat.');
+    now.nextPeriod = last;
+    await ann.write(chat, 'two');
+    await world.pass(3_600);
+    expect(periodOf(chat)).toBeLessThan(last);
+    expect(ann.chat(chat).pending).toBeNull();
+    now.nextPeriod = honest;
+    await world.pass(3_600);
+    await bothWrite(all, ['three', 'four']);
+  });
 });

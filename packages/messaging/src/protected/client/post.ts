@@ -30,6 +30,8 @@ export type ChatNews = {
   conversation: Uuid | null;
   room: Uuid | null;
   period: number;
+  /** After a restore of the server: the lowest number the next period may have. Null: one more. */
+  nextPeriod: number | null;
   /** The place of the newest envelope. */
   head: number;
   /** A welcome waits for this device at that place. */

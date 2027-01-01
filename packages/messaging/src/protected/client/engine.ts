@@ -39,6 +39,7 @@ import { LiveCore } from './live-core.ts';
 import { LOG_KEYS } from './log-keys.ts';
 import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
+import { numberOfNext } from './periods.ts';
 import { PAUSES, PostError, ServerFault, TOO_OLD, isWaitAfterReturn, stopsAll } from './post.ts';
 import { Rests, inParts, pauseUntil } from './rests.ts';
 import type { Failing, InParts, Rest } from './rests.ts';
@@ -1268,6 +1269,7 @@ export class Engine {
       row.outside?.period === outside?.period &&
       row.outside?.place === outside?.place &&
       row.newestLists === news.lists &&
+      (row.nextPeriod ?? null) === news.nextPeriod &&
       row.conversation === conversation &&
       row.room === news.room &&
       row.isRequest === news.isRequest &&
@@ -1288,6 +1290,7 @@ export class Engine {
       otherRead,
       outside,
       newestLists: Math.max(row.newestLists, news.lists),
+      nextPeriod: news.nextPeriod,
     });
     // Whether anything stands there can only be told by the server while this device has nothing of it.
     if (outside !== null && row.last === null) move.changeChat(news.chat, { isCleared });
@@ -4225,6 +4228,15 @@ export class Engine {
       });
       if (isForOther) return false;
     }
+    // One that was refused may be over already, and nobody brought this device into it.
+    const isRefused = status?.state === 'broken' && this.#refusalsOf(was) !== null;
+    const period = numberOfNext({
+      own: before?.period ?? 0,
+      lowest: before === null ? null : (row.nextPeriod ?? null),
+      named: isRefused ? (this.#periodsNow.get(chat) ?? null) : null,
+      now: this.#host.now(),
+    });
+    if (period === null) throw new Waits('later');
     const devices = await this.#devicesOf(people);
     // The server knows no chat yet that nobody has begun.
     const known = before === null ? null : chat;
@@ -4257,10 +4269,6 @@ export class Engine {
           account: one,
           role: kind === 'dm' ? ('member' as const) : ('owner' as const),
         }));
-        // One that was refused may be over already, and nobody brought this device into it.
-        const isRefused = status?.state === 'broken' && this.#refusalsOf(was) !== null;
-        const named = isRefused ? (this.#periodsNow.get(chat) ?? 0) : 0;
-        const period = Math.max(before?.period ?? 0, named) + 1;
         const input = { chat, kind, period, roster, packages, previousPlace, now };
         const started = move.took(await this.#core.chats.start(input).catch(asUnusable));
         this.#kept.isOpen(chat, true);
