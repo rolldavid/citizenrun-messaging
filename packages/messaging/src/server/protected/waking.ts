@@ -3,7 +3,7 @@ import type { Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
 import { idArray } from '../store/sql.ts';
 import type { ProtectedHost } from './host.ts';
-import { peopleOf } from './queues.ts';
+import { isShown, peopleOf } from './queues.ts';
 
 // Whom to wake, and who may see what. A job that wakes names a person and never a chat, so that a table
 // of jobs does not say who wrote to whom.
@@ -25,6 +25,7 @@ export async function peopleToWake(
   const rows = await tx.execute<{ id: string }>(
     sql`select p.account_id as id from chat_queues q cross join lateral ${peopleOf(sql`q`)} p
         where q.id = ${input.queueId}::uuid and p.account_id <> ${input.from}::uuid
+          and ${isShown(sql`q`)}
           and not ${mutedBy(sql`p.account_id`)}
         order by 1`,
     'objects',
@@ -47,7 +48,7 @@ export async function sessionsToWake(db: Db | Tx, accountId: string): Promise<Uu
             select 1 from chat_cursors k join chat_queues q on q.id = k.queue_id
             left join conversations c on c.id = q.conversation_id
             where k.device_id = d.id and k.fetched_place < q.head_place
-              and (c.id is null or c.status = 'active')
+              and (c.id is null or c.status = 'active') and ${isShown(sql`q`)}
               and exists (select 1 from ${peopleOf(sql`q`)} p where p.account_id = ${a})
               and not ${mutedBy(a)}
               and exists (select 1 from chat_envelopes e
@@ -87,7 +88,7 @@ export async function peopleShared(
           where c.user_b = ${a} and ${sees(accountId, sql`c.user_a`)}
           union all
           select q.* from room_members m join chat_queues q on q.room_id = m.room_id
-          where m.user_id = ${a} and m.status = 'active')
+          where m.user_id = ${a} and m.status = 'active' and ${isShown(sql`q`)})
         select distinct p.account_id as id from chats q cross join lateral ${peopleOf(sql`q`)} p
         where p.account_id = any(${idArray(input.people)})`,
     'objects',
@@ -103,7 +104,8 @@ export async function peopleAmong(
   // index: chat_queues_pkey
   const rows = await db.execute<{ id: string }>(
     sql`select p.account_id as id from chat_queues q cross join lateral ${peopleOf(sql`q`)} p
-        where q.id = ${input.queueId}::uuid and p.account_id = any(${idArray(input.people)})`,
+        where q.id = ${input.queueId}::uuid and p.account_id = any(${idArray(input.people)})
+          and ${isShown(sql`q`)}`,
     'objects',
   );
   return rows.map(({ id }) => id);

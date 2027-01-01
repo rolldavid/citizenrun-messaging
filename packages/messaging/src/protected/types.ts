@@ -61,6 +61,8 @@ export const PROTECTED_LIMITS = {
   /** Chats named in one request for envelopes, or in one that says what was fetched. */
   queuesPerRequest: 200,
   packageLastsSeconds: 84 * DAY,
+  /** One that ends sooner is refused: each that follows on none stirs all chats of its account. */
+  packageLastsAtLeastSeconds: DAY,
   ownLogCheckSeconds: DAY,
   contactLogCheckSeconds: 3 * DAY,
   /** So long the log may lack the newest own entry before the person is warned. */
@@ -2509,9 +2511,23 @@ export type ProtectedRoutes = {
   };
   /** Null when `known` is still the number. */
   'GET /chat-queues/{id}/people': {
-    query: { known?: number };
+    query: {
+      known?: number;
+      /** Of a group, with `known`: only the people of whom something moved since, and all the invited. */
+      only?: 'moved';
+    };
     answer: {
       lists: number;
+      /**
+       * There when only those who moved are named: who has left since. Whoever is in neither stands as this
+       * device knows them.
+       */
+      gone?: readonly Uuid[] | undefined;
+      /**
+       * With `gone`: how many are in the group then, without the invited. Whoever comes to another number asks
+       * again without `known`.
+       */
+      count?: number | undefined;
       people: readonly {
         account: Uuid;
         /** `invited`: for those alone who lead the group. Such an invitation does not raise `lists`. */
@@ -2533,7 +2549,10 @@ export type ProtectedRoutes = {
          * admin takes the person out with an ordinary change; until then the others write on.
          */
         isClosed: boolean;
-        /** The same until the suspension is over. A suspended owner stays the owner. Missing: no. */
+        /**
+         * The same until the suspension is over. A suspended owner stays the owner. Missing: no, or whoever asks
+         * is a member, who is not told.
+         */
         isSuspended?: boolean | undefined;
       }[];
     } | null;

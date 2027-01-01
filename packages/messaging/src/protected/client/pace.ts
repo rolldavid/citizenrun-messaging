@@ -175,6 +175,8 @@ export const CLIENT_PACE = {
   /** The server takes four with the front, and so many bytes together. */
   copyPiecesPerWrite: 2,
   copyWriteBytes: 128 * 1024,
+  /** Looks at the copy after a return, in seconds since then. */
+  copyLooksAfterReturn: [60, 300, 3_600, 6 * 3_600, 24 * 3_600, 7 * 24 * 3_600],
   copyLinesAtOnce: 200,
   copyPiecesAtOnce: 10,
   /** Keys and fronts of the sealed copy, or a page of its pieces. */

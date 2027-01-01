@@ -92,6 +92,12 @@ export function peopleOf(q: SQL): SQL {
     ) p join users u on u.id = p.account_id and (u.status = 'active' or ${q}.kind <> 'group'))`;
 }
 
+/** SQL: the chat of the row `q` is no group that the platform has hidden. Of one nothing is handed out. */
+export function isShown(q: SQL): SQL {
+  // index: rooms_pkey
+  return sql`not exists (select 1 from rooms r where r.id = ${q}.room_id and r.state = 'hidden')`;
+}
+
 /** SQL: the devices that belong into the group of the row `q`, as `(device_id, account_id)`. */
 function wantedIn(q: SQL): SQL {
   // index: chat_devices_account
@@ -228,6 +234,37 @@ async function move(tx: Tx, which: SQL): Promise<string[]> {
 }
 
 /**
+ * Notes for held groups of whom something moved with the number of `lists` they have now: of these
+ * accounts, or of all. Nobody who is going gets an entry by it.
+ */
+export async function notePeopleMoved(
+  tx: Tx,
+  queueIds: readonly string[],
+  who: readonly string[] | null,
+): Promise<void> {
+  if (queueIds.length === 0) {
+    return;
+  }
+  const groups = sql`q.id = any(${idArray(queueIds)}) and q.kind = 'group'`;
+  // index: chat_people_pkey, chat_queues_pkey
+  await tx.execute<never>(
+    sql`update chat_people p set moved = q.lists from chat_queues q
+        where ${groups} and p.queue_id = q.id and p.moved is distinct from q.lists
+          and (${who === null} or p.account_id = any(${idArray(who ?? [])}))`,
+  );
+  if (who !== null) {
+    // index: chat_people_pkey, chat_queues_pkey, users_pkey
+    await tx.execute<never>(
+      sql`insert into chat_people (queue_id, account_id, moved)
+          select q.id, u.id, q.lists from chat_queues q join users u on u.id = any(${idArray(who)})
+          where ${groups} and u.status in ('active', 'suspended')
+          order by q.id, u.id
+          on conflict do nothing`,
+    );
+  }
+}
+
+/**
  * Notes for held groups where they stood when somebody was suspended or left the room, and when that is
  * over which places their devices are never given. The changes among them they still get, to follow the
  * keys. `accountId` null: of everybody with a device there.
@@ -264,16 +301,26 @@ async function settlePause(
  * let back in, or closes the account; a change of the device list does it by itself.
  */
 export async function noteAccountMoved(tx: Tx, accountId: string): Promise<void> {
-  await settlePause(tx, await move(tx, queuesOf(accountId)), accountId);
+  const moved = await move(tx, queuesOf(accountId));
+  await notePeopleMoved(tx, moved, [accountId]);
+  await settlePause(tx, moved, accountId);
 }
 
-/** Somebody came into a group, left it or has another role. In the transaction that did it. */
-export async function noteRoomMoved(tx: Tx, roomId: string): Promise<void> {
+/**
+ * Somebody came into a group, left it or has another role. In the transaction that did it. `who`: these
+ * accounts and nobody else. Without it every device reads all people of the group again.
+ */
+export async function noteRoomMoved(
+  tx: Tx,
+  roomId: string,
+  who: readonly string[] | null = null,
+): Promise<void> {
   // index: chat_queues_room
   const moved = await move(
     tx,
     sql`(select q.id from chat_queues q where q.room_id = ${roomId}::uuid)`,
   );
+  await notePeopleMoved(tx, moved, who);
   await settlePause(tx, moved, null);
 }
 
@@ -365,11 +412,31 @@ export type PersonInChat = {
   /** The account is being closed for good. It gives and gets nothing in a group, and is taken out of it. */
   isClosed: boolean;
   /** The same until that is over. Whoever owns the group stays its owner. */
-  isSuspended: boolean;
+  isSuspended?: boolean;
+};
+
+/** What a device asks of the people in a chat. */
+export type PeopleAsked = {
+  viewer: string;
+  now: Date;
+  /** In a group, with a number it knows: only those of whom something moved since. */
+  onlyMoved?: boolean;
+};
+
+export type PeopleInChat = {
+  lists: number;
+  people: PersonInChat[];
+  /**
+   * There when only those are named of whom something moved, and all who are invited: who of the others has
+   * left since. `count`: how many are in the group then, without the invited. Whoever comes to another
+   * number asks for all of them.
+   */
+  gone?: Uuid[];
+  count?: number;
 };
 
 /** SQL: whom a group has invited, for a viewer who leads it. */
-function invitedTo(queueId: string, asked: { viewer: string; now: Date } | null): SQL {
+function invitedTo(queueId: string, asked: PeopleAsked | null): SQL {
   if (asked === null) {
     return sql`select null::uuid, null::uuid, null::text, null::text where false`;
   }
@@ -389,18 +456,26 @@ function invitedTo(queueId: string, asked: { viewer: string; now: Date } | null)
  * Who is in a chat and with which devices, as the server knows it; the lists themselves say what
  * counts. Null when nothing moved since `known`. Somebody in the group who is not named here has left,
  * or the account is no more. To a `viewer` who leads a group it names the invited too, as long as they look
- * open to those who lead it, also one who declined; an invitation does not raise `lists`.
+ * open to those who lead it, also one who declined; an invitation does not raise `lists`. To them alone
+ * it says who is suspended, for they take the devices out. Without a `viewer` it says all.
  */
 export async function readPeople(
   db: Db | Tx,
   queueId: string,
   known: number | null,
-  asked: { viewer: string; now: Date } | null = null,
-): Promise<{ lists: number; people: PersonInChat[] } | null> {
+  asked: PeopleAsked | null = null,
+): Promise<PeopleInChat | null> {
   const queue = await readQueue(db, queueId);
   if (queue === null || queue.lists === known) {
     return null;
   }
+  const isPart = asked?.onlyMoved === true && known !== null && queue.kind === 'group';
+  // Somebody it knows may have moved once more with the very number it read, so that one counts too.
+  const isNamed = isPart
+    ? sql`(p.role = 'invited' or not exists (
+            select 1 from chat_people said
+            where said.queue_id = p.queue_id and said.account_id = p.id and said.moved < ${known}))`
+    : sql`true`;
   // index: chat_queues_pkey, room_members_room, users_pkey, chat_identities_current,
   // chat_devices_account, chat_cursors_pkey, chat_key_packages_next, chat_people_pkey
   const people = await db.execute<PersonInChat>(
@@ -417,7 +492,11 @@ export async function readPeople(
                      order by k.device_id) as devices,
                array(select d.id::text from chat_devices d
                      where d.account_id = p.id and d.status = 'active' and p.role <> 'invited'
-                       and not ${hasPackage(sql`d.id`)}
+                       and (not ${hasPackage(sql`d.id`)}
+                            or p.status = 'suspended'
+                               and not exists (select 1 from chat_cursors k
+                                               where k.queue_id = p.queue_id and k.device_id = d.id
+                                                 and k.status = 'active'))
                      order by d.id) as absent
         from (
           select q.id as queue_id, m.user_id as id, m.role, u.status
@@ -431,8 +510,61 @@ export async function readPeople(
           union all
           ${invitedTo(queueId, asked)}) p
         left join chat_identities i on i.account_id = p.id and i.state = 'current'
+        where ${isNamed}
         order by p.id`,
     'objects',
   );
-  return { lists: queue.lists, people };
+  const told = (await mayHearOfAll(db, queue, asked)) ? people : people.map(withoutSuspension);
+  return isPart
+    ? { lists: queue.lists, people: told, ...(await readGone(db, queueId, known)) }
+    : { lists: queue.lists, people: told };
+}
+
+/** Whoever leads a group hears who is suspended, and nobody else in it. */
+async function mayHearOfAll(
+  db: Db | Tx,
+  { kind, roomId }: Queue,
+  asked: PeopleAsked | null,
+): Promise<boolean> {
+  if (asked === null || kind !== 'group') {
+    return true;
+  }
+  // index: room_members_pkey
+  const [lead] = await db.execute<{ one: number }>(
+    sql`select 1 as one from room_members
+        where room_id = ${roomId}::uuid and user_id = ${asked.viewer}::uuid
+          and status = 'active' and role in ('owner', 'admin')`,
+    'objects',
+  );
+  return lead !== undefined;
+}
+
+/** Somebody who is gone for good is no secret: that one is not suspended. */
+function withoutSuspension({ isSuspended, ...person }: PersonInChat): PersonInChat {
+  return person.isClosed ? { ...person, isSuspended: isSuspended === true } : person;
+}
+
+/** Who has left a group since a number of `lists`, and how many are in it. */
+async function readGone(
+  db: Db | Tx,
+  queueId: string,
+  known: number,
+): Promise<{ gone: Uuid[]; count: number }> {
+  // index: chat_people_pkey, chat_queues_pkey, room_members_pkey
+  const gone = await db.execute<{ id: string }>(
+    sql`select p.account_id as id from chat_people p join chat_queues q on q.id = p.queue_id
+        where p.queue_id = ${queueId}::uuid and p.moved >= ${known}
+          and not exists (select 1 from room_members m
+                          where m.room_id = q.room_id and m.user_id = p.account_id
+                            and m.status = 'active')
+        order by 1`,
+    'objects',
+  );
+  // index: chat_queues_pkey, room_members_room
+  const [inside] = await db.execute<{ n: number }>(
+    sql`select count(*)::int as n from chat_queues q join room_members m on m.room_id = q.room_id
+        where q.id = ${queueId}::uuid and m.status = 'active'`,
+    'objects',
+  );
+  return { gone: gone.map(({ id }) => id), count: inside?.n ?? 0 };
 }

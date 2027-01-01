@@ -221,7 +221,9 @@ export function oneOfMany(input: {
       case 'here':
         shared?.take(message.shared);
         for (const [id, asked] of [...unanswered]) {
-          if (asked.once?.by === message.by || wasOfAnother(id, asked, message.by)) continue;
+          // A page of an older version does not say who it is, and that is not the one that has begun it.
+          if (asked.once !== null && asked.once.by === message.by) continue;
+          if (wasOfAnother(id, asked, message.by)) continue;
           ask(id, asked);
         }
         return;

@@ -49,6 +49,24 @@ export async function unsureAfterLoss(move: Move, chat: Uuid): Promise<void> {
     if (line.removedAt === undefined) move.putText({ ...line, isUnsure: 'end' }, order);
   }
 }
+/**
+ * A passkey brought the other one back at `place`, and another device of theirs may be lost with what it had not
+ * read. What they have read since then says nothing of texts from before: this device may hear of it first.
+ */
+export async function unsureAfterReturn(move: Move, chat: Uuid, place: number): Promise<void> {
+  const row = move.chat(chat);
+  if (row?.kind !== 'dm') return;
+  const { otherRead } = row;
+  const { row: read } =
+    otherRead === null ? { row: null } : await move.textOf(chat, move.device.account, otherRead);
+  const isFromBefore = read?.place != null && read.place < place;
+  const all = await unanswered(move, isFromBefore ? row : { ...row, otherRead: null });
+  for (const { order, line } of all) {
+    if (line.removedAt === undefined && order < place) {
+      move.putText({ ...line, isUnsure: 'end' }, order);
+    }
+  }
+}
 /** Own texts the server took, and of which the other one has not said that they had read them. */
 export async function unanswered(
   move: Move,

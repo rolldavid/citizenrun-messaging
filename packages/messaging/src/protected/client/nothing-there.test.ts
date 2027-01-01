@@ -51,3 +51,51 @@ describe('an account of which the server says that it has no devices', () => {
     expect(await stateOf(web)).toMatchObject({ state: 'new', hasOthers: true, hasNoList: false });
   });
 });
+
+describe('what a page is told of this device while the server is asked once more', () => {
+  const seen = async (who: Device, work: () => Promise<unknown>) => {
+    const all = new Set<string>();
+    world.office.fault = () => {
+      all.add(JSON.stringify(who.engine.device));
+      return null;
+    };
+    const before = JSON.stringify(who.engine.device);
+    const running = work();
+    for (let n = 0; n < 200; n += 1) {
+      all.add(JSON.stringify(who.engine.device));
+      await Promise.resolve();
+    }
+    await running;
+    world.office.fault = () => null;
+    all.delete(before);
+    all.delete(JSON.stringify(who.engine.device));
+    return [...all];
+  };
+  it('is the last answer, until the new one is there', async () => {
+    const ann = await world.device('ann', 'iPhone', older);
+    await chatsOf(ann.engine).sync(null);
+    expect(await stateOf(ann)).toMatchObject({ state: 'new', hasNoList: true });
+    expect(await seen(ann, () => chatsOf(ann.engine).sync(null))).toEqual([]);
+    expect(await stateOf(ann)).toMatchObject({ state: 'new', hasNoList: true });
+  });
+  it('is the last answer also when no new one comes', async () => {
+    const ann = await world.device('ann', 'iPhone', older);
+    await chatsOf(ann.engine).sync(null);
+    world.office.fault = () => 'lost';
+    await chatsOf(ann.engine).sync(null);
+    expect(await stateOf(ann)).toMatchObject({ state: 'new', hasNoList: true });
+  });
+  it('comes with news when it changes, and with none when it does not', async () => {
+    const ann = await world.device('ann', 'iPhone', older);
+    await world.pass(60);
+    const count = (): number => ann.news.filter(({ type }) => type === 'devices').length;
+    const before = count();
+    await chatsOf(ann.engine).sync(null);
+    expect(count()).toBe(before);
+    // Another device begins the list.
+    await world.device('ann', 'Phone');
+    await chatsOf(ann.engine).sync(null);
+    expect(await stateOf(ann)).toMatchObject({ hasOthers: true, hasNoList: false });
+    expect(count()).toBe(before + 1);
+  });
+});

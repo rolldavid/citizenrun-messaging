@@ -17,12 +17,13 @@ import type { PgInstant } from '../store/params.ts';
 import { roomWrites } from '../store/send.ts';
 import { idArray } from '../store/sql.ts';
 import type { ActiveDevice } from './sessions.ts';
-import { bytesOfHex, bytesParam } from './bytes.ts';
+import { after, bytesOfHex, bytesParam } from './bytes.ts';
 import type { ProtectedHost, RosterPerson } from './host.ts';
 import {
   emitQueue,
   holdQueue,
   isNamed,
+  notePeopleMoved,
   peopleOf,
   readPlaces,
   readQueue,
@@ -99,6 +100,8 @@ export type WriteRefusal =
   /** These pieces have to be sent as well. */
   | { ok: false; code: 'tree_missing'; missing: Hash[] }
   | { ok: false; code: 'cannot_write'; refusal: SendRefusal }
+  /** Another device begins a new period of this group. Worth another try after so many seconds. */
+  | { ok: false; code: 'later'; afterSeconds: number }
   | {
       ok: false;
       code:
@@ -145,6 +148,10 @@ const PERIODS_AHEAD = 1_000;
  * those that take a device in again, and the periods somebody begins.
  */
 export const SHARE_OF_ONE = { renewals: 4, changes: 10 } as const;
+
+/** So long a group is held for a new period, and so long after that began it can be held again. */
+const HELD_SECONDS = 2 * 60;
+const HELD_AGAIN_SECONDS = 10 * 60;
 
 /**
  * Whether more devices come into a group than have a place there: the rule by which the core picks those
@@ -216,13 +223,14 @@ export function protectedWrites(
 
   /**
    * Whether this person may write here, and whether it is a request. It holds the conversation of two
-   * people, and comes before the queue is held.
+   * people, and comes before the queue is held. `isChange`: of the keys alone, which goes on while the
+   * application has switched sending off, for it takes a lost device out.
    */
   async function mayWrite(
     tx: Tx,
-    input: { queue: Queue; accountId: string; isText: boolean; now: Date },
+    input: { queue: Queue; accountId: string; isText: boolean; isChange?: boolean; now: Date },
   ): Promise<May | WriteRefusal> {
-    const { queue, accountId, isText, now } = input;
+    const { queue, accountId, isText, isChange = false, now } = input;
     if (queue.conversationId !== null) {
       const row = await loadConversationForViewer(tx, {
         viewerId: accountId,
@@ -270,7 +278,13 @@ export function protectedWrites(
         return no('not_found');
       }
       const refusal = refusalOf(
-        { ...facts, sendsOpen: await isOpen(tx, 'protected_groups_open') },
+        {
+          ...facts,
+          sendsOpen: await isOpen(
+            tx,
+            isChange ? 'protected_changes_open' : 'protected_groups_open',
+          ),
+        },
         { record: null, movedTo: null },
       );
       return refusal === null
@@ -291,6 +305,28 @@ export function protectedWrites(
       'objects',
     );
     return row === undefined ? null : { ...row, sendNumber: Number(row.sendNumber) };
+  }
+
+  /** Why a device has to wait in a held group: another one begins a new period there. Null: it has not to. */
+  async function waitsFor(
+    tx: Tx,
+    { queue, deviceId, now }: { queue: Queue; deviceId: string; now: Date },
+  ): Promise<WriteRefusal | null> {
+    if (queue.kind !== 'group') {
+      return null;
+    }
+    // index: chat_queues_pkey
+    const [held] = await tx.execute<{ since: PgInstant }>(
+      sql`select held_since as since from chat_queues
+          where id = ${queue.id}::uuid and held_for <> ${deviceId}::uuid
+            and held_since > ${at(after(now, -HELD_SECONDS))}`,
+      'objects',
+    );
+    if (held === undefined) {
+      return null;
+    }
+    const left = HELD_SECONDS - (now.getTime() - toDate(held.since).getTime()) / 1000;
+    return { ok: false, code: 'later', afterSeconds: Math.ceil(left) };
   }
 
   /** What a device has missed in a held queue; null when it has missed nothing. */
@@ -435,6 +471,10 @@ export function protectedWrites(
     }
     if (queue === null) {
       return no('not_found');
+    }
+    const wait = await waitsFor(tx, { queue, deviceId: device.id, now });
+    if (wait !== null) {
+      return wait;
     }
     const stored = await writeText(tx, { queue, device, role: may.role, text, now });
     if (stored.ok) {
@@ -750,13 +790,17 @@ export function protectedWrites(
       return no('protected_paused');
     }
     const { accountId } = device;
-    const may = await mayWrite(tx, { queue: seen, accountId, isText: false, now });
+    const may = await mayWrite(tx, { queue: seen, accountId, isText: false, isChange: true, now });
     if (!may.ok) {
       return may;
     }
     const queue = await holdQueue(tx, queueId);
     if (queue === null) {
       return no('not_found');
+    }
+    const wait = await waitsFor(tx, { queue, deviceId: device.id, now });
+    if (wait !== null) {
+      return wait;
     }
     const late = missed(queue, await readCursor(tx, queueId, device.id), change);
     if (late !== null) {
@@ -800,8 +844,11 @@ export function protectedWrites(
       if (isRenewal && !(await countRenewal(tx, queueId, now))) {
         return no('later');
       }
-      // One that puts the book right costs its sender alone, for the others have to be able to do it too.
-      if (!isRenewal && !(isGroup && isRepair) && !(await countChange(tx, queueId, now))) {
+      // One that puts the book right costs its sender alone, for the others have to be able to do it too. So
+      // does one of roles: nobody in the group may use up what it takes to take a role away.
+      const isOfRoles = roster !== null && may.role !== 'member';
+      const isOfOne = isGroup && (isRepair || isOfRoles);
+      if (!isRenewal && !isOfOne && !(await countChange(tx, queueId, now))) {
         return no('too_many_changes');
       }
     }
@@ -836,6 +883,10 @@ export function protectedWrites(
     }
     if (people !== null) {
       await keepRoster(tx, queueId, people);
+    }
+    if (added.length + removed.length > 0) {
+      const who = [...added, ...removed].map(({ account }) => account);
+      await notePeopleMoved(tx, [queueId], [...new Set(who)]);
     }
     await settleChangeDue(tx, queueId);
     await emitQueue(tx, host, queue, { place, isText: false });
@@ -896,7 +947,7 @@ export function protectedWrites(
     await tx.execute<never>(
       sql`update chat_queues
           set period = ${start.period}, next_period = null, epoch = ${start.epoch}, head_place = ${place},
-              renewals_first = case when kind = 'group' then 0 else renewals_first end
+              renewals_first = case when kind = 'group' then 0 else renewals_first end, held_for = null
           where id = ${q}`,
     );
     // What waited for the old group is of no use. Who belongs into the chat may still fetch from it.
@@ -915,6 +966,7 @@ export function protectedWrites(
     if (people !== null) {
       await keepRoster(tx, queueId, people);
     }
+    await notePeopleMoved(tx, [queueId], null);
     await settleChangeDue(tx, queueId);
     if (text === null) {
       return { ok: true, head: place };
@@ -935,6 +987,10 @@ export function protectedWrites(
     // The device that begins it is one of them.
     isInvitationTooLarge(invitation, PROTECTED_LIMITS.groupDevices - 1) ||
     (text !== null && isTextTooLarge(text));
+
+  /** After a restore the devices may be some periods ahead of what the server has. */
+  const isNextPeriod = ({ nextPeriod }: Queue, { period }: StartIn): boolean =>
+    period >= nextPeriod && period < nextPeriod + PERIODS_AHEAD;
 
   /** The device that begins it is in already. */
   const isStartOverfull = ({ invitation }: StartIn, accountId: string): boolean =>
@@ -981,8 +1037,11 @@ export function protectedWrites(
     if (queue === null) {
       return no('not_found');
     }
-    // After a restore the devices may be some periods ahead of what the server has.
-    if (start.period < queue.nextPeriod || start.period >= queue.nextPeriod + PERIODS_AHEAD) {
+    const wait = await waitsFor(tx, { queue, deviceId: device.id, now });
+    if (wait !== null) {
+      return wait;
+    }
+    if (!isNextPeriod(queue, start)) {
       return no('period_over');
     }
     if (start.previousPlace !== queue.head || !hasFirstEpoch(start)) {
@@ -1012,6 +1071,48 @@ export function protectedWrites(
       await host.wake(tx, { queueId: id, kind, place: begun.head, from: accountId });
     }
     return { ok: true, queue: await settled(tx, queueId) };
+  }
+
+  /**
+   * Keeps a group still for a device that began a period too late: a text or a change came in between, and a
+   * group in which much is written would never let it. For two minutes the others get `later`, and their
+   * texts wait with them; once in ten minutes at most. Whoever asks for it has to lead the group, and that
+   * has to be all that was wrong with the start. Call it after `startPeriod` said `epoch_over`, in a
+   * transaction of its own where the first one is taken back.
+   */
+  async function holdForStart(
+    tx: Tx,
+    input: { queueId: string; device: ActiveDevice; start: StartIn; now: Date },
+  ): Promise<boolean> {
+    const { queueId, device, start, now } = input;
+    const { accountId } = device;
+    const seen = await readQueue(tx, queueId);
+    if (seen?.kind !== 'group' || !(await isOpen(tx, 'protected_start_open'))) {
+      return false;
+    }
+    const may = await mayWrite(tx, { queue: seen, accountId, isText: false, now });
+    if (!may.ok || may.role === 'member') {
+      return false;
+    }
+    const queue = await holdQueue(tx, queueId);
+    if (
+      queue === null ||
+      start.previousPlace === null ||
+      start.previousPlace >= queue.head ||
+      !isNextPeriod(queue, start) ||
+      !hasFirstEpoch(start) ||
+      isStartTooLarge(start) ||
+      isStartOverfull(start, accountId)
+    ) {
+      return false;
+    }
+    // index: chat_queues_pkey
+    const held = await tx.execute<never>(
+      sql`update chat_queues set held_for = ${device.id}::uuid, held_since = ${at(now)}
+          where id = ${queueId}::uuid
+            and (held_since is null or held_since <= ${at(after(now, -HELD_AGAIN_SECONDS))})`,
+    );
+    return held.rowCount === 1;
   }
 
   async function otherIn(tx: Tx, queueId: string, accountId: string): Promise<string | null> {
@@ -1264,7 +1365,7 @@ export function protectedWrites(
     return { ok: true };
   }
 
-  return { storeText, storeChange, startPeriod, startChat, mayWriteInto, askAgain };
+  return { storeText, storeChange, startPeriod, holdForStart, startChat, mayWriteInto, askAgain };
 }
 
 /** What a chat is made of: the other person, a group that is there, or the own devices. */
