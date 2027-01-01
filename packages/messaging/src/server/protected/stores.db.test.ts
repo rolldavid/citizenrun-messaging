@@ -8,12 +8,15 @@ import { testDatabase } from '../store/testing/database.ts';
 import { DAY_MS, NOW, later, user } from '../store/testing/world.ts';
 import { deviceLists } from './devices.ts';
 import {
+  carryStores,
   givePart,
+  leaveStores,
   openStore,
   readStoresAside,
   renewStoresAside,
   replayStoresAside,
   setStoresAside,
+  storesOfYes,
 } from './stores.ts';
 import type { PartKeys } from './stores.ts';
 import { PROTECTED_PART_TABLES } from './tables.ts';
@@ -68,7 +71,18 @@ const aside = (
   which: Parameters<typeof setStoresAside>[1]['which'],
   now = NOW,
 ) => db().transaction((tx) => setStoresAside(tx, { accountId: account, which, now }));
-const everywhere = (one: Session, now = NOW) => aside(one, { keep: null }, now);
+const everywhere = (one: Session, now = NOW) => aside(one, { keep: [] }, now);
+/** The person of this session signs out in it: its row goes, and with it what it asked. */
+const leaves = ({ account, session }: Session) =>
+  db().transaction(async (tx) => {
+    const left = await storesOfYes(tx, { accountId: account, sessionId: session });
+    await tx.execute(
+      sql`delete from chat_store_asks
+          where account_id = ${account}::uuid and session_id = ${session}::uuid`,
+    );
+    await leaveStores(tx, { accountId: account, stores: left });
+    return left;
+  });
 const waiting = ({ account, session }: Session, now = NOW) =>
   db().transaction((tx) => readStoresAside(tx, { accountId: account, sessionId: session, now }));
 /** Who asked last, as the question on the screen names it. */
@@ -211,7 +225,7 @@ describe('signing out everywhere', () => {
     const part = await partOf(ann, mine);
     await partOf(ann, other);
     await partOf(ben, his);
-    const done = await aside(ann, { keep: mine });
+    const done = await aside(ann, { keep: [mine] });
     expect(done.stores).toEqual([other]);
     expect(done.identity).toHaveLength(48);
     expect(await partOf(ann, mine)).toBe(part);
@@ -298,7 +312,7 @@ describe('signing out everywhere', () => {
       );
       ending = db().transaction(async (other) => {
         await other.execute(sql`delete from test_sessions where id = ${ann.session}::uuid`);
-        return setStoresAside(other, { accountId: ann.account, which: { keep: null }, now: NOW });
+        return setStoresAside(other, { accountId: ann.account, which: { keep: [] }, now: NOW });
       });
       const { account: accountId, session: sessionId } = ann;
       const asked = {
@@ -427,7 +441,7 @@ describe('after a restore', () => {
     await partOf(ann, over);
     await everywhere(ann);
     for (const store of [late, mine]) await partOf(ann, store, { now: days(10) });
-    await aside(ann, { keep: mine }, days(10));
+    await aside(ann, { keep: [mine] }, days(10));
     await partOf(ben, his);
     await everywhere(ben, days(20));
     // The backup is of the 39th day: one day was left.
@@ -563,8 +577,101 @@ describe('the yes to one session', () => {
   });
 });
 
+describe('a browser that a yes let in', () => {
+  /** With the yes of the phone in its first session after it was set aside. */
+  const letIn = async (ann: Phone, store: Uuid): Promise<Session> => {
+    await partOf(ann, store);
+    await everywhere(ann);
+    const browser = signedIn(ann);
+    await ask(browser, store, { version: 2 });
+    expect(await open(ann, store)).toEqual({ ok: true });
+    await partOf(browser, store, { version: 2 });
+    return browser;
+  };
+
+  it('is one like any other once its own person signs out in it', async () => {
+    const ann = await firstPhone(db());
+    const [store, other] = [randomUUID(), randomUUID()];
+    const browser = await letIn(ann, store);
+    await partOf(ann, other);
+    expect(await leaves(browser)).toEqual([store]);
+    expect(await ask(signedIn(ann), store, { version: 2 })).toMatchObject({ state: 'open' });
+    expect(await ask(signedIn(ann), other, { version: 2 })).toMatchObject({ state: 'open' });
+    // And "Log out everywhere" closes it as it does any other.
+    expect((await everywhere(ann, days(1))).stores.sort()).toEqual([store, other].sort());
+    expect(await ask(signedIn(ann), store, { version: 2, now: days(1) })).toEqual({
+      state: 'aside',
+    });
+  });
+
+  it('stays open where that person signs out everywhere, and no other does', async () => {
+    const ann = await firstPhone(db());
+    const [store, other] = [randomUUID(), randomUUID()];
+    const browser = await letIn(ann, store);
+    await partOf(ann, other);
+    const keep = await leaves(browser);
+    expect((await aside(browser, { keep })).stores).toEqual([other]);
+    expect(await ask(signedIn(ann), store, { version: 2 })).toMatchObject({ state: 'open' });
+    expect(await ask(signedIn(ann), other, { version: 2 })).toEqual({ state: 'aside' });
+  });
+
+  it('stays closed for a session that only asked, and for one of another account', async () => {
+    const [ann, ben] = [await firstPhone(db()), await firstPhone(db())];
+    const store = randomUUID();
+    const browser = await letIn(ann, store);
+    const comer = signedIn(ann);
+    await ask(comer, store, { version: 2 });
+    expect(await leaves(comer)).toEqual([]);
+    expect(await leaves({ account: ben.account, session: browser.session })).toEqual([]);
+    expect(await ask(signedIn(ann), store, { version: 2 })).toEqual({ state: 'aside' });
+  });
+
+  it('is that of the next session where the same person signs in over the one it had', async () => {
+    const ann = await firstPhone(db());
+    const [store, plain] = [randomUUID(), randomUUID()];
+    const browser = await letIn(ann, store);
+    await partOf(browser, plain);
+    const next = signedIn(ann);
+    await db().transaction(async (tx) => {
+      const of = { accountId: ann.account, sessionId: browser.session };
+      const stores = await storesOfYes(tx, of);
+      await tx.execute(
+        sql`delete from chat_store_asks where session_id = ${browser.session}::uuid`,
+      );
+      const pair = { from: browser.session, to: next.session };
+      await carryStores(tx, { accountId: ann.account, ...pair, stores, now: days(1) });
+    });
+    // Nobody is asked again, and it is the yes of that session alone.
+    expect(await ask(next, store, { version: 2, now: days(1) })).toMatchObject({ state: 'open' });
+    expect(await ask(browser, store, { version: 2, now: days(1) })).toEqual({ state: 'aside' });
+    // Ended from another device before that page asked for anything: both of its stores close.
+    const { stores } = await aside(ann, { sessionId: next.session }, days(2));
+    expect(stores.sort()).toEqual([store, plain].sort());
+  });
+
+  it('asks nobody any more once it is open for all', async () => {
+    const ann = await firstPhone(db());
+    const store = randomUUID();
+    const browser = await letIn(ann, store);
+    await ask(signedIn(ann), store, { version: 2 });
+    expect(await waiting(ann)).toHaveLength(1);
+    await leaves(browser);
+    expect(await waiting(ann)).toEqual([]);
+  });
+});
+
 describe('new numbers', () => {
   const few = PROTECTED_LIMITS.newStoresPerDay;
+
+  it('count no more for the day once they were set aside', async () => {
+    const ann = await firstPhone(db());
+    const thief = signedIn(ann);
+    for (let n = 0; n < few; n += 1) await partOf(thief, randomUUID());
+    expect(await ask(ann, randomUUID())).toEqual({ state: 'none' });
+    await everywhere(ann);
+    for (let n = 0; n < few; n += 1) await partOf(ann, randomUUID());
+    expect(await ask(ann, randomUUID())).toEqual({ state: 'none' });
+  });
 
   it('are twenty a day for one account, and those that are known stay out of it', async () => {
     const ann = await firstPhone(db());

@@ -167,7 +167,11 @@ async function signsOutEverywhere(here: Browser, pages: readonly Device[]): Prom
     await page.disk.close();
   }
   const { stores } = await db().transaction((tx) =>
-    setStoresAside(tx, { accountId: here.account, which: { keep }, now: now() }),
+    setStoresAside(tx, {
+      accountId: here.account,
+      which: { keep: [keep] },
+      now: now(),
+    }),
   );
   return stores;
 }
