@@ -46,7 +46,8 @@ export function sumOf(line: ArchiveLine): string {
 const COPIED = 30_000_000_000;
 /** `at`: how far down it stood in its piece. */
 export function orderOfCopied({ chat, time, place }: HistoryLine, into: Uuid, at: number): number {
-  if (place !== undefined && chat === into) return place - COPIED;
+  // One above that is none a server gives, and would let an old text stand below those of now.
+  if (place !== undefined && place > 0 && place < COPIED && chat === into) return place - COPIED;
   return time - 2 * COPIED + Math.min(at, 9_999) / 10_000;
 }
 /** The place the server gave a text in its chat. Null for one from before a loss: the places began again since. */

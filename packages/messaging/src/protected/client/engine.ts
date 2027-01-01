@@ -2973,8 +2973,12 @@ export class Engine {
     const { askAgainAfterSeconds, heldBackSeconds, newIdAfterSeconds } = CLIENT_PACE;
     const isHeldBack = row.waitsFor?.reason === 'keys_later' && age <= heldBackSeconds;
     if (mayGo(row) || isHeldBack) {
-      if (row.sealed !== null || age <= newIdAfterSeconds) return false;
-      await this.#renew(row);
+      if (age <= newIdAfterSeconds) return false;
+      if (row.sealed === null) await this.#renew(row);
+      // As long as nobody has said no to it, it may have arrived under the id it has.
+      else if (row.sealed.isBack !== true) return false;
+      else if (await this.#post.isStored(row.message)) await this.#hasArrived(row);
+      else await this.#notStored(row, { state: 'sending', refusal: null }, row.waitsFor);
       return true;
     }
     if (age <= askAgainAfterSeconds) return false;
