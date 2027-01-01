@@ -102,6 +102,8 @@ export type EngineNews =
   | { type: 'devices' }
   /** What `copy` answers has changed. */
   | { type: 'copy' }
+  /** The person took this device off the list: nothing of the chats is here any more, and the engine is over. */
+  | { type: 'left' }
   /** How the last round with the server ended. */
   | { type: 'state'; state: EngineState };
 export type EngineState =
@@ -168,6 +170,7 @@ export class Engine {
   readonly #touch: Touch;
   /** The sealed copy is brought up to date, beside the rounds. */
   #copying: Promise<void> | null = null;
+  #ending: Promise<void> | null = null;
   #toldOfOwn: { devices: string; copy: string } | null = null;
   #cancelCopy: (() => void) | null = null;
   readonly #onNews: (news: EngineNews) => void;
@@ -598,6 +601,8 @@ export class Engine {
     }
     const { freshFrom } = this.#devices;
     if (freshFrom !== null) this.#roundIn(Math.max(1, freshFrom - this.now()));
+    // The application was closed after the server had said yes.
+    if (await this.#endsSoon()) return;
     if (!isReady) {
       this.#askForAnswer();
       // What a server says once is not the last word: it may name the own list again.
@@ -611,6 +616,7 @@ export class Engine {
       await this.#notingTheHour(() => this.#settleOwnStep());
       await this.#removeWanted();
     });
+    if (await this.#endsSoon()) return;
     const begun = this.#host.now();
     // A no to one question does not keep the texts of the others waiting.
     const refusals: PostError[] = [];
@@ -3201,10 +3207,7 @@ export class Engine {
     await this.#mustBeActive();
     if (device === this.#core.device.device) throw new ProtectedError('change_refused');
     // It is the person's wish, whoever is faster and however long the server lets nobody do it.
-    await this.#kept.move((move) => {
-      move.put('notes', `${LEAVING}/${device}`, LEAVING, 0, device);
-      return Promise.resolve();
-    });
+    await this.#wantsGone(device);
     try {
       await this.#removeNow(device);
     } catch (error) {
@@ -3217,6 +3220,54 @@ export class Engine {
     }
     this.#wantRound();
     void this.sync();
+  }
+  /**
+   * Takes this very device off the list. Once the server has said yes, everything of the chats goes from here, and
+   * this engine is over. The other devices and the copy stay as they are. `withoutCopy` false: it fails with
+   * `copy_behind` when a passkey is on the list, and something of here is not in the copy.
+   */
+  async leave(withoutCopy: boolean): Promise<void> {
+    await this.#mustBeActive();
+    if (!withoutCopy && (await this.copy()).recovery.passkeys.length > 0) {
+      await this.#copying;
+      await this.#copy();
+      const { recovery, isFilling, isFull } = await this.copy();
+      const isThere = ['ready', 'stale'].includes(recovery.state) && !isFilling && !isFull;
+      if (!isThere || this.#archive.dueSince !== null) {
+        throw this.#state === 'offline'
+          ? new PostError('no_answer')
+          : new AskedError('copy_behind');
+      }
+    }
+    const { device } = this.#core.device;
+    await this.#wantsGone(device);
+    await this.#removeNow(device);
+    await this.#hasLeft();
+  }
+  /** This device is off the list, and the person wanted that here. */
+  async #isOffByWish(): Promise<boolean> {
+    const { device } = this.#core.device;
+    const isWanted = (await this.#leaving()).includes(device);
+    const own = await this.#core.lists.own(this.now());
+    return isWanted && own !== null && !own.devices.some((one) => one.device === device);
+  }
+  /** Not within the round, for the end waits for that. */
+  async #endsSoon(): Promise<boolean> {
+    if (!(await this.#isOffByWish())) return false;
+    this.#host.later(0, () => void this.#guarded(() => this.#hasLeft()));
+    return true;
+  }
+  #hasLeft(): Promise<void> {
+    this.#ending ??= this.erase().then(() => {
+      this.#onNews({ type: 'left' });
+    });
+    return this.#ending;
+  }
+  #wantsGone(device: Uuid): Promise<void> {
+    return this.#kept.move((move) => {
+      move.put('notes', `${LEAVING}/${device}`, LEAVING, 0, device);
+      return Promise.resolve();
+    });
   }
   /** Those the person wants gone and that are there still: what stood in the way may be over. */
   async #removeWanted(): Promise<void> {
@@ -3261,7 +3312,8 @@ export class Engine {
         return { do: 'remove', entry, copy };
       }, isThere);
       await this.#touch.letGo();
-      await wantsNoMore();
+      // The wish to leave stands until nothing is left here, also when the application is closed in between.
+      if (device !== this.#core.device.device) await wantsNoMore();
     } catch (error) {
       // A no is a no: the person hears it, and presses again if they still want it.
       if (isLasting(error)) await wantsNoMore();

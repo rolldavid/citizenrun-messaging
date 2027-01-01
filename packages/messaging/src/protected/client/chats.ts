@@ -127,6 +127,14 @@ export interface ProtectedChats {
    * first: nothing waits for it then. The person touches a passkey (`checkPasskey`) and presses again. Fails with `change_refused` while this one is new itself. */
   removeDevice: (ask: { device: Uuid }) => Promise<null>;
 
+  /**
+   * Takes this one off the list, and everything of the chats with it. The other devices keep theirs. Answered once
+   * nothing is left here; the page then closes the chats (news: `left`). Without a connection it waits, and goes by
+   * itself. Fails with `copy_behind` when something of here is not in the copy yet: ask the person, and then with
+   * `withoutCopy`. Whether another device or a passkey is there at all is for the page to look at before.
+   */
+  leave: (ask: { withoutCopy: boolean }) => Promise<null>;
+
   // The sealed copy and its passkeys. `secret` is of a touch that the page has just proved to the server. It
   // crosses between the pages of this browser and is stored nowhere. Its bytes are overwritten as soon as
   // the core has them, also those of the one who asks: whoever asks again needs another touch. Each of these
@@ -297,6 +305,10 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.removeDevice(device);
       return null;
     },
+    async leave({ withoutCopy }) {
+      await engine.leave(withoutCopy);
+      return null;
+    },
     async copy() {
       const { recovery, isComing, isBehind, isDamaged, isFull, closed } = await engine.copy();
       const leaving = await engine.leavingPasskey();
@@ -405,6 +417,7 @@ const QUESTIONS = {
   connect: true,
   devices: true,
   removeDevice: true,
+  leave: true,
   copy: true,
   comeBack: true,
   addPasskey: true,
