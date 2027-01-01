@@ -25,8 +25,8 @@ use crate::state::{DeviceState, NamedState, Saved};
 use crate::text::{
     open_part, read_content, written_content, LogState, Marked, Meaning, Seen, Text, TextAt,
 };
-use crate::tree::{cut_tree, cut_welcome, whole_tree, whole_welcome};
-use crate::wire::{id_text, within, Hash, Id, Writer, SUITE_NUMBER};
+use crate::tree::{branch_keys, cut_tree, cut_welcome, whole_tree, whole_welcome};
+use crate::wire::{id_text, within, Hash, Id, Reader, Writer, SUITE_NUMBER};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1748,9 +1748,9 @@ impl Core {
         let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
             return Err(Error::Malformed);
         };
-        let tree = whole_tree(&input.tree)?;
+        let shown = whole_tree(&input.tree)?;
         let tree =
-            RatchetTreeIn::tls_deserialize_exact_bytes(&tree).map_err(|_| Error::Malformed)?;
+            RatchetTreeIn::tls_deserialize_exact_bytes(&shown).map_err(|_| Error::Malformed)?;
 
         // On a copy of the packages: nothing is used up before all of it holds.
         let provider = OpenMlsRustCrypto::default();
@@ -1793,7 +1793,8 @@ impl Core {
         }
         // Else nobody could renew: every change seals something for each of them.
         let is_good = |member: Member| self.crypto.can_seal_for(&member.encryption_key);
-        if !staged.members().all(is_good) {
+        let mut branches = branch_keys(&shown)?.into_iter();
+        if !staged.members().all(is_good) || !branches.all(|key| self.crypto.can_seal_for(key)) {
             return Err(Error::ChangeRefused);
         }
         let all: Vec<Leaf> = members.iter().map(|(_, leaf)| leaf.clone()).collect();
@@ -2038,15 +2039,13 @@ impl Core {
                     change,
                 ))));
         }
+        let crypto = chat.provider.crypto();
+        #[cfg(test)]
+        let crypto = &outside::Branches::of(crypto);
         let bundle = builder
             .load_psks(chat.provider.storage())
             .map_err(failed)?
-            .build(
-                chat.provider.rand(),
-                chat.provider.crypto(),
-                &signer,
-                |_| true,
-            )
+            .build(chat.provider.rand(), crypto, &signer, |_| true)
             .map_err(|_| Error::ChangeRefused)?
             .stage_commit(&chat.provider)
             .map_err(failed)?;
@@ -2785,7 +2784,7 @@ impl Core {
         if let Some(leaf) = commit.update_path_leaf_node() {
             let is_right = leaf_of(leaf.credential(), leaf.signature_key().as_slice())? == by
                 && takes_sealed(&self.crypto, leaf)?;
-            if !is_right {
+            if !is_right || !takes_sealed_above(&self.crypto, group, commit)? {
                 return Err(Error::ChangeRefused);
             }
         }
@@ -3127,6 +3126,23 @@ fn check_numbers(binding: &Binding, roster: &Roster, place: u64) -> Result<()> {
         return Err(Error::ChangeRefused);
     }
     Ok(())
+}
+
+/// Whether something can be sealed for every new key that a change brings for a branch. MLS compares the keys
+/// above the own device alone. Later changes are sealed for the others too, and one that is none stops them.
+fn takes_sealed_above(crypto: &Crypto, group: &MlsGroup, commit: &StagedCommit) -> Result<bool> {
+    let mut known = BTreeSet::new();
+    for (_, branch) in group.treesync().full_parents() {
+        let branch = branch.tls_serialize_detached().map_err(failed)?;
+        known.insert(Reader::plain(&branch).vec()?.to_vec());
+    }
+    let tree = commit
+        .export_ratchet_tree(crypto.0.crypto(), group.export_ratchet_tree())
+        .map_err(failed)?
+        .ok_or(Error::Internal)?;
+    let tree = tree.tls_serialize_detached().map_err(failed)?;
+    let mut new = branch_keys(&tree)?.into_iter();
+    Ok(new.all(|key| known.contains(key) || crypto.can_seal_for(key)))
 }
 
 /// The roster a change leads to, when the change holds nothing it may not hold.

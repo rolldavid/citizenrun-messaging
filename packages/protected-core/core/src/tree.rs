@@ -124,6 +124,21 @@ pub fn cut_tree(tree: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(low)
 }
 
+/// The public keys of the branches of a tree.
+pub fn branch_keys(tree: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut outer = Reader::plain(tree);
+    let mut r = Reader::plain(outer.vec()?);
+    outer.end()?;
+    let mut keys = Vec::new();
+    while !r.is_empty() {
+        // There is a node, it is a branch, and its key stands first.
+        if let [1, 2, branch @ ..] = node(&mut r)? {
+            keys.push(Reader::plain(branch).vec()?);
+        }
+    }
+    Ok(keys)
+}
+
 pub fn whole_tree(pieces: &[impl AsRef<[u8]>]) -> Result<Vec<u8>> {
     let size: usize = pieces.iter().map(|p| p.as_ref().len()).sum();
     if size > max::TREE || pieces.iter().any(|p| p.as_ref().len() > max::TREE_PIECE) {

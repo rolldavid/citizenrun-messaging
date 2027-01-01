@@ -2,12 +2,19 @@
 //! out about the group: nobody here gives that out, and what such a person sends is refused. And a later
 //! version writes what this one does not know.
 
+use std::cell::Cell;
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use super::*;
 use crate::lists::Class;
 use crate::names::read_package;
 use crate::wire::id_of;
+use openmls_rust_crypto::RustCrypto;
+use openmls_traits::types::{
+    AeadType, CryptoError, ExporterSecret, HashType, HpkeCiphertext, HpkeConfig, HpkeKeyPair,
+    KemOutput,
+};
 use zeroize::Zeroizing;
 
 const CHAT: Uid = Uid(id_of([3; 16]));
@@ -829,5 +836,273 @@ fn a_start_with_a_leaf_nobody_can_seal_for_is_refused() {
         let joined = phones[at].chat_join(join);
         assert_eq!(joined.err(), (!is_good).then_some(Error::ChangeRefused));
         assert_eq!(phones[at].chat(&CHAT.0).is_ok(), is_good);
+    }
+}
+
+/// The algorithms as they are, but for the lowest new key of a branch: a program of somebody's own puts one
+/// there that is none.
+pub(super) struct Branches<'a> {
+    crypto: &'a RustCrypto,
+    is_false: bool,
+    /// The first secret of the path, and what the key of its branch is made from.
+    first: Mutex<(Vec<u8>, Vec<u8>)>,
+}
+thread_local!(static HAS_FALSE_BRANCH: Cell<bool> = const { Cell::new(false) });
+impl<'a> Branches<'a> {
+    pub fn of(crypto: &'a RustCrypto) -> Self {
+        Self {
+            crypto,
+            is_false: HAS_FALSE_BRANCH.get(),
+            first: Mutex::default(),
+        }
+    }
+    fn are_false<T>(is_false: bool, work: impl FnOnce() -> T) -> T {
+        HAS_FALSE_BRANCH.set(is_false);
+        let done = work();
+        HAS_FALSE_BRANCH.set(false);
+        done
+    }
+}
+type Made<T> = std::result::Result<T, CryptoError>;
+impl OpenMlsCrypto for Branches<'_> {
+    fn hkdf_expand(
+        &self,
+        hash: HashType,
+        prk: &[u8],
+        info: &[u8],
+        len: usize,
+    ) -> Made<SecretVLBytes> {
+        let made = self.crypto.hkdf_expand(hash, prk, info, len)?;
+        let is_for = |label: &[u8]| info.windows(label.len()).any(|part| part == label);
+        let mut first = self.first.lock().unwrap();
+        if first.0.is_empty() && is_for(b"MLS 1.0 path") {
+            first.0 = prk.to_vec();
+        }
+        if first.0 == prk && is_for(b"MLS 1.0 node") {
+            first.1 = made.as_slice().to_vec();
+        }
+        Ok(made)
+    }
+    fn derive_hpke_keypair(&self, config: HpkeConfig, ikm: &[u8]) -> Made<HpkeKeyPair> {
+        let mut pair = self.crypto.derive_hpke_keypair(config, ikm)?;
+        if self.is_false && self.first.lock().unwrap().1 == ikm {
+            pair.public.fill(0xff);
+        }
+        Ok(pair)
+    }
+    // All else as it is.
+    fn supports(&self, suite: Ciphersuite) -> Made<()> {
+        self.crypto.supports(suite)
+    }
+    fn supported_ciphersuites(&self) -> Vec<Ciphersuite> {
+        self.crypto.supported_ciphersuites()
+    }
+    fn hkdf_extract(&self, hash: HashType, salt: &[u8], ikm: &[u8]) -> Made<SecretVLBytes> {
+        self.crypto.hkdf_extract(hash, salt, ikm)
+    }
+    fn hmac(&self, hash: HashType, key: &[u8], message: &[u8]) -> Made<SecretVLBytes> {
+        self.crypto.hmac(hash, key, message)
+    }
+    fn hash(&self, hash: HashType, data: &[u8]) -> Made<Vec<u8>> {
+        self.crypto.hash(hash, data)
+    }
+    fn aead_encrypt(
+        &self,
+        alg: AeadType,
+        key: &[u8],
+        data: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+    ) -> Made<Vec<u8>> {
+        self.crypto.aead_encrypt(alg, key, data, nonce, aad)
+    }
+    fn aead_decrypt(
+        &self,
+        alg: AeadType,
+        key: &[u8],
+        data: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+    ) -> Made<Vec<u8>> {
+        self.crypto.aead_decrypt(alg, key, data, nonce, aad)
+    }
+    fn signature_key_gen(&self, alg: SignatureScheme) -> Made<(Vec<u8>, Vec<u8>)> {
+        self.crypto.signature_key_gen(alg)
+    }
+    fn verify_signature(
+        &self,
+        alg: SignatureScheme,
+        data: &[u8],
+        key: &[u8],
+        signature: &[u8],
+    ) -> Made<()> {
+        self.crypto.verify_signature(alg, data, key, signature)
+    }
+    fn sign(&self, alg: SignatureScheme, data: &[u8], key: &[u8]) -> Made<Vec<u8>> {
+        self.crypto.sign(alg, data, key)
+    }
+    fn hpke_seal(
+        &self,
+        config: HpkeConfig,
+        key: &[u8],
+        info: &[u8],
+        aad: &[u8],
+        text: &[u8],
+    ) -> Made<HpkeCiphertext> {
+        self.crypto.hpke_seal(config, key, info, aad, text)
+    }
+    fn hpke_open(
+        &self,
+        config: HpkeConfig,
+        input: &HpkeCiphertext,
+        key: &[u8],
+        info: &[u8],
+        aad: &[u8],
+    ) -> Made<Vec<u8>> {
+        self.crypto.hpke_open(config, input, key, info, aad)
+    }
+    fn hpke_setup_sender_and_export(
+        &self,
+        config: HpkeConfig,
+        key: &[u8],
+        info: &[u8],
+        context: &[u8],
+        len: usize,
+    ) -> Made<(KemOutput, ExporterSecret)> {
+        self.crypto
+            .hpke_setup_sender_and_export(config, key, info, context, len)
+    }
+    fn hpke_setup_receiver_and_export(
+        &self,
+        config: HpkeConfig,
+        enc: &[u8],
+        key: &[u8],
+        info: &[u8],
+        context: &[u8],
+        len: usize,
+    ) -> Made<ExporterSecret> {
+        self.crypto
+            .hpke_setup_receiver_and_export(config, enc, key, info, context, len)
+    }
+    fn hpke_open_psk(
+        &self,
+        config: HpkeConfig,
+        input: &HpkeCiphertext,
+        key: &[u8],
+        info: &[u8],
+        aad: &[u8],
+        psk: &[u8],
+        id: &[u8],
+    ) -> Made<Vec<u8>> {
+        self.crypto
+            .hpke_open_psk(config, input, key, info, aad, psk, id)
+    }
+    fn hpke_seal_psk(
+        &self,
+        config: HpkeConfig,
+        key: &[u8],
+        info: &[u8],
+        aad: &[u8],
+        text: &[u8],
+        psk: &[u8],
+        id: &[u8],
+    ) -> Made<HpkeCiphertext> {
+        self.crypto
+            .hpke_seal_psk(config, key, info, aad, text, psk, id)
+    }
+}
+
+/// How one of them comes in with an invitation.
+fn comes_in(core: &mut Core, invitation: &Invitation, place: u64) -> Result<ChatBrief> {
+    let device = Uid(core.name().device);
+    let ours = invitation.devices.iter().find(|one| one.device == device);
+    core.chat_join(JoinInput {
+        welcome: invitation.welcome.clone(),
+        secrets: ours.unwrap().secrets.clone(),
+        tree: invitation.tree.iter().map(|p| p.bytes.clone()).collect(),
+        roster: invitation.roster.clone(),
+        place,
+        expected: Expected {
+            chat: CHAT,
+            kind: Kind::Group,
+            period: 1,
+            people: None,
+        },
+        now: now(),
+    })
+}
+
+/// A member's own program renews its branches, and the key of the lowest is none. Only the devices below it can
+/// compare that key. All the others would have to seal for it later, and could write no change any more: so they
+/// refuse it as well, and so does whoever comes in and finds it in the tree.
+#[test]
+fn a_change_with_the_key_of_a_branch_nobody_can_seal_for_is_refused() {
+    for is_good in [true, false] {
+        let mut phones = people(5);
+        let role = |who: u8, role| RoleOf {
+            account: Uid(id_of([who; 16])),
+            role,
+            since: None,
+        };
+        let packages = phones[1..4].iter_mut().map(package_of).collect();
+        let (begun, _) = phones[0]
+            .chat_start(StartInput {
+                chat: CHAT,
+                kind: Kind::Group,
+                period: 1,
+                roster: vec![
+                    role(1, Role::Owner),
+                    role(2, Role::Member),
+                    role(3, Role::Member),
+                    role(4, Role::Member),
+                ],
+                packages,
+                previous_place: None,
+                is_accepted: false,
+                invites: (1..=4).map(|who| Uid(id_of([who; 16]))).collect(),
+                roles_given: Vec::new(),
+                now: now(),
+            })
+            .unwrap();
+        phones[0]
+            .chat_started(&CHAT.0, begun.attempt, now())
+            .unwrap();
+        for phone in &mut phones[1..4] {
+            comes_in(phone, begun.invitation.as_ref().unwrap(), 1).unwrap();
+        }
+        // One goes and another comes, so there are new branches and somebody who is shown the whole tree.
+        let of = |who: u8, role| RoleChange {
+            account: Uid(id_of([who; 16])),
+            role,
+        };
+        let input = ChangeInput {
+            chat: CHAT,
+            add: vec![package_of(&mut phones[4])],
+            remove: vec![phones[2].name().into()],
+            roster: vec![of(3, None), of(5, Some(Role::Member))],
+            invites: vec![Uid(id_of([5; 16]))],
+            roles_given: Vec::new(),
+            now: now(),
+        };
+        let made = Branches::are_false(!is_good, || phones[0].chat_change(input)).unwrap();
+        // Ben is below that branch, Dan is not. Ann reads her own as well, or she would be alone in the group.
+        for who in [1, 3, 0] {
+            let change = Envelope {
+                chat: CHAT,
+                period: 1,
+                place: 2,
+                kind: EnvelopeKind::Change,
+                message: None,
+                bytes: made.change.clone(),
+            };
+            let (item, _) = phones[who].chat_open(change, now()).unwrap();
+            assert_eq!(
+                matches!(item, Item::Change { .. }),
+                is_good,
+                "{who}: {item:?}"
+            );
+        }
+        let came = comes_in(&mut phones[4], made.invitation.as_ref().unwrap(), 2);
+        assert_eq!(came.err(), (!is_good).then_some(Error::ChangeRefused));
     }
 }
