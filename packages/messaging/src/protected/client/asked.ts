@@ -14,6 +14,8 @@ export type Asked = {
   told: string | null;
 };
 const NOBODY: Asked = { at: 0, doubts: 0, handle: null, told: null };
+/** This device has made the first list of the account, and the log has not yet said whether there was one before. */
+export const BEGUN = 'log/begun';
 const GROUP = 'log/asked';
 const keyOf = (account: Uuid): string => `${GROUP}/${account}`;
 

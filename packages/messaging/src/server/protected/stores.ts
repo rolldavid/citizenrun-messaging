@@ -18,7 +18,9 @@ import { holdDeviceOfSession } from './sessions.ts';
 //
 // The yes is for one session that asked, and for no other: somebody who copied the browser's files could ask
 // beside its owner. For every other session the store stays aside, and may be asked about at any time.
-// Whoever copied the session with the files is that session for the server.
+// Whoever copied the session with the files is that session for the server. Once the person signs out in the
+// session that has the yes, the store is open as any other is: that person may have no device any more that
+// could say the next one.
 //
 // No row is taken away but with its account, also when its time is over: a store the server does not know
 // counts as one from after a backup, and gets its part.
@@ -199,13 +201,15 @@ const mayBeOpened = (now: Date) =>
 
 /**
  * Those that are over take no room, and only some new ones come in a day: else somebody with a session could
- * use it up for good.
+ * use it up for good. Those that were set aside since are not among these: whoever signs out everywhere gets
+ * rid of what a stranger has used up of the day.
  */
 async function hasRoom(tx: Tx, accountId: Uuid, most: number, now: Date): Promise<boolean> {
   // index: chat_stores_pkey
   const [row] = await tx.execute<{ count: number; fresh: number }>(
     sql`select count(*) filter (where s.aside_at is null or ${mayBeOpened(now)})::int as count,
-               count(*) filter (where s.known_at > ${at(after(now, -DAY_SECONDS))})::int as fresh
+               count(*) filter (where s.aside_at is null
+                                  and s.known_at > ${at(after(now, -DAY_SECONDS))})::int as fresh
         from chat_stores s where s.account_id = ${accountId}::uuid`,
     'objects',
   );
@@ -213,8 +217,85 @@ async function hasRoom(tx: Tx, accountId: Uuid, most: number, now: Date): Promis
 }
 
 /**
- * In the transaction that ends sessions, after they are gone. `keep`: "Log out everywhere", and the store
- * of the page that pressed. `sessionId`: one session was ended from another device. One that is set aside
+ * The stores that a yes has opened for this session. Where its own person signs out in it, here or
+ * everywhere, the application asks for them in the transaction that ends it, once it holds the session's row
+ * (`for update`) and before the row is gone: what was asked and answered goes with it. Then `leaveStores`.
+ */
+export async function storesOfYes(
+  tx: Tx,
+  { accountId, sessionId }: { accountId: Uuid; sessionId: Uuid },
+): Promise<Uuid[]> {
+  // index: chat_store_asks_session
+  const rows = await tx.execute<{ id: Uuid }>(
+    sql`select store_id as id from chat_store_asks
+        where session_id = ${sessionId}::uuid and account_id = ${accountId}::uuid
+          and opened_at is not null order by store_id`,
+    'objects',
+  );
+  return rows.map(({ id }) => id);
+}
+
+/**
+ * These stores are open for every session of the account again, as they were before they were set aside. After
+ * the session is gone that had the yes, and before `setStoresAside`, which keeps them. One that was set aside anew
+ * since the yes stays closed.
+ */
+export async function leaveStores(
+  tx: Tx,
+  { accountId, stores }: { accountId: Uuid; stores: readonly Uuid[] },
+): Promise<void> {
+  if (stores.length === 0) return;
+  // index: chat_stores_pkey
+  const left = await tx.execute<{ id: Uuid }>(
+    sql`with held as (
+          select id from chat_stores
+          where account_id = ${accountId}::uuid and id = any(${idList(stores)}) and opened_at is not null
+          order by id for update
+        )
+        update chat_stores s set aside_at = null, aside_identity = null, opened_at = null
+        from held where s.account_id = ${accountId}::uuid and s.id = held.id
+        returning s.id`,
+    'objects',
+  );
+  await forgetAsks(
+    tx,
+    accountId,
+    left.map(({ id }) => id),
+  );
+}
+
+/**
+ * The same person signed in over the session of this browser, which is gone: what it had is the new one's. So an
+ * end of that one from another device finds the store, and a yes stays one. `stores` are those of `storesOfYes`.
+ */
+export async function carryStores(
+  tx: Tx,
+  input: { accountId: Uuid; from: Uuid; to: Uuid; stores: readonly Uuid[]; now: Date },
+): Promise<void> {
+  const { accountId, from, to, stores, now } = input;
+  // index: chat_stores_pkey
+  await tx.execute<never>(
+    sql`with held as (
+          select id from chat_stores
+          where account_id = ${accountId}::uuid and session_id = ${from}::uuid order by id for update
+        )
+        update chat_stores s set session_id = ${to}::uuid
+        from held where s.account_id = ${accountId}::uuid and s.id = held.id`,
+  );
+  if (stores.length === 0) return;
+  // index: chat_stores_pkey, chat_store_asks_pkey
+  await tx.execute<never>(
+    sql`insert into chat_store_asks (account_id, store_id, session_id, asked_at, opened_at)
+        select s.account_id, s.id, ${to}::uuid, ${at(now)}, ${at(now)} from chat_stores s
+        where s.account_id = ${accountId}::uuid and s.id = any(${idList(stores)})
+          and s.opened_at is not null
+        on conflict (account_id, store_id, session_id) do nothing`,
+  );
+}
+
+/**
+ * In the transaction that ends sessions, after they are gone. `keep`: "Log out everywhere", and the stores
+ * of the page that pressed, which are the one it names and those of `storesOfYes`. `sessionId`: one session was ended from another device. One that is set aside
  * already keeps its own thirty days, and one that a yes had opened gets new ones.
  *
  * A backup knows nothing of it, so the application writes the answer beside its backups, sealed, for it
@@ -223,13 +304,13 @@ async function hasRoom(tx: Tx, accountId: Uuid, most: number, now: Date): Promis
  */
 export async function setStoresAside(
   tx: Tx,
-  input: { accountId: Uuid; which: { keep: Uuid | null } | { sessionId: Uuid }; now: Date },
+  input: { accountId: Uuid; which: { keep: readonly Uuid[] } | { sessionId: Uuid }; now: Date },
 ): Promise<{ stores: Uuid[]; identity: Uint8Array | null }> {
   const { accountId, which, now } = input;
   const those =
     'sessionId' in which
       ? sql`session_id = ${which.sessionId}::uuid`
-      : sql`(${which.keep}::uuid is null or id <> ${which.keep}::uuid)`;
+      : sql`id <> all(${idList(which.keep)})`;
   // index: chat_identities_current
   const [current] = await tx.execute<{ identity: Uint8Array }>(
     sql`select identity from chat_identities

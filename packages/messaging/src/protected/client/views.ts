@@ -96,6 +96,11 @@ export type ThisDevice = {
    * `foreign_entry`: it has one that no device of this list made. No screen says either yet. Null: not known.
    */
   ownInLog: 'fine' | 'not_there_yet' | 'foreign_entry' | null;
+  /**
+   * This device began the private chats of the account because the server knew no devices of it, and the log of keys
+   * knows older ones: they were there. Said like a fresh start. When that was found. Null: not so, or not known.
+   */
+  hadListAt: UnixSeconds | null;
   /** How the last round with the server ended. */
   round: 'ready' | 'offline' | 'full' | 'locked' | 'device' | 'failed';
 };

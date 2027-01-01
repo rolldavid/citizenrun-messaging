@@ -9,7 +9,7 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
-import { askedOf } from './asked.ts';
+import { BEGUN, askedOf } from './asked.ts';
 import type { Asked } from './asked.ts';
 import type { Kept, Move } from './kept.ts';
 import type { Lists } from './lists.ts';
@@ -43,6 +43,7 @@ type OwnLook = {
 };
 const OWN = `${GROUP}/own`;
 const NAMED_AT = `${GROUP}/named-at`;
+const HAD_LIST = `${GROUP}/had-list`;
 /** A state that somebody named and the log did not give, or gave another root of. */
 type Word = {
   chat: Uuid;
@@ -80,6 +81,8 @@ export class KeyLog {
   readonly #heard = new Set<Uuid>();
   /** What the log says of this account, for the screens. */
   own: OwnLogCheck['result'] | null = null;
+  /** See `DevicePageView.hadListAt`. */
+  hadListAt: UnixSeconds | null = null;
 
   constructor(input: {
     core: ProtectedCore;
@@ -105,6 +108,7 @@ export class KeyLog {
   async begin(): Promise<void> {
     if (!this.#hasKeys) return;
     this.own = ((await this.#kept.get('notes', OWN)) as OwnLook | null)?.result ?? null;
+    this.hadListAt = (await this.#kept.get('notes', HAD_LIST)) as UnixSeconds | null;
   }
   /** Something may be due sooner than it was: the next round looks. */
   lookSoon(): void {
@@ -428,7 +432,9 @@ export class KeyLog {
       );
     let result: OwnLogCheck['result'];
     try {
-      ({ result } = await check(ofAccount, given.account));
+      const { values, ...said } = await check(ofAccount, given.account);
+      result = said.result;
+      await this.#noteBefore(values);
     } catch (error) {
       if (!(error instanceof ProtectedError)) throw error;
       if (error.code !== 'list_older') return nothing;
@@ -454,6 +460,25 @@ export class KeyLog {
       }
     }
     return { at, result, missingSince: null };
+  }
+
+  /**
+   * The server said that this account had no list, and this device made the first one. The log never forgets, so it
+   * says whether that was true. Nothing was deleted by it.
+   */
+  async #noteBefore(values: OwnLogCheck['values']): Promise<void> {
+    if ((await this.#kept.get('notes', BEGUN)) === null) return;
+    const now = this.#now();
+    const own = await this.#core.lists.own(now);
+    const hadOne = values.some(
+      ({ value }) => value?.type === 'account' && value.identity !== own?.identity,
+    );
+    await this.#kept.move((move) => {
+      move.put('notes', BEGUN, '', 0, null);
+      if (hadOne) move.put('notes', HAD_LIST, '', 0, now);
+      return Promise.resolve();
+    });
+    if (hadOne) this.hadListAt = now;
   }
 
   // ------------------------------------------------------------------------------------ what others saw

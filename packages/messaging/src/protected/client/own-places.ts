@@ -16,6 +16,8 @@ import type { PasskeyCheck, Touch } from './touch.ts';
 export const NAMES = 'device-names';
 /** Devices the person takes off, until it is done. */
 const LEAVING = 'leaving';
+/** This one goes only with everything of it in the copy: the person was asked nothing. */
+const WHOLE = 'leaves-whole';
 const keyOf = (device: Uuid): string => `${LEAVING}/${device}`;
 /** The person has taken the wish to leave back. */
 class Stays extends AskedError {
@@ -106,7 +108,7 @@ export class OwnPlaces {
   /**
    * Takes this very device off the list. Once the server has said yes, everything of the chats goes from here, and
    * this engine is over. The other devices and the copy stay as they are. `withoutCopy` false: it fails with
-   * `copy_behind` when a passkey is on the list, and something of here is not in the copy.
+   * `copy_behind` when a text waits to be sent, or a passkey is on the list and something is not in the copy.
    */
   async leave(withoutCopy: boolean): Promise<void> {
     let cancel = (): void => undefined;
@@ -127,19 +129,10 @@ export class OwnPlaces {
   }
   async #leaveNow(withoutCopy: boolean, isMeant: () => boolean): Promise<void> {
     await this.mustBeActive();
-    if (!withoutCopy && (await this.copy()).recovery.passkeys.length > 0) {
-      await this.#with.copied();
-      this.#with.triesCopyAgain();
-      await this.#with.copy();
-      const { recovery, isFilling, isFull } = await this.copy();
-      const isThere = ['ready', 'stale'].includes(recovery.state) && !isFilling && !isFull;
-      if (!isThere || this.#archive.dueSince !== null) {
-        // Without a connection as well: the person has to know it before anything goes.
-        throw new AskedError('copy_behind');
-      }
-    }
+    // Without a connection as well: the person has to know it before anything goes.
+    if (!withoutCopy && !(await this.#isAllElsewhere())) throw new AskedError('copy_behind');
     const { device } = this.#core.device;
-    await this.#wantsGone(device, isMeant);
+    await this.#wantsGone(device, isMeant, !withoutCopy);
     try {
       await this.#removeNow(device);
     } catch (error) {
@@ -147,6 +140,34 @@ export class OwnPlaces {
       throw error;
     }
     await this.#hasLeft();
+  }
+  /** A text that is here alone: no other device has it, and no copy. */
+  async #waits(): Promise<boolean> {
+    for (const { chat, kind, hasOutgoing } of this.#kept.chats.values()) {
+      if (kind === 'own' || !hasOutgoing) continue;
+      if ((await this.#kept.outgoing(chat)).some(({ isDropped }) => !isDropped)) return true;
+    }
+    return false;
+  }
+  /** Nothing that was written here waits to be sent, and the copy, where there is one, has the rest. */
+  async #isAllElsewhere(): Promise<boolean> {
+    if (await this.#waits()) return false;
+    if ((await this.copy()).recovery.passkeys.length === 0) return true;
+    await this.#with.copied();
+    this.#with.triesCopyAgain();
+    await this.#with.copy();
+    const { recovery, isFilling, isFull } = await this.copy();
+    const isThere = ['ready', 'stale'].includes(recovery.state) && !isFilling && !isFull;
+    // One may have been written while the copy was on its way.
+    return isThere && !(await this.#waits()) && this.#archive.dueSince === null;
+  }
+  /** The wish of before, at the end of a round: what came and what waited meanwhile goes first. */
+  async leaveWanted(): Promise<void> {
+    const { device } = this.#core.device;
+    if (!(await this.#leaving()).includes(device)) return;
+    const isWhole = (await this.#kept.get('notes', WHOLE)) !== null;
+    if (isWhole && !(await this.#isAllElsewhere())) return;
+    await this.#removeWantedOne(device);
   }
   /**
    * "Cancel" after `leave`. False: the wish is gone, and nothing goes by itself. True: the change is signed and may
@@ -184,23 +205,27 @@ export class OwnPlaces {
     });
     return this.#ending;
   }
-  #wantsGone(device: Uuid, isMeant: () => boolean = () => true): Promise<void> {
+  #wantsGone(device: Uuid, isMeant: () => boolean = () => true, isWhole = false): Promise<void> {
     return this.#kept.move((move) => {
       if (!isMeant()) return Promise.reject(new Stays());
       move.put('notes', keyOf(device), LEAVING, 0, device);
+      if (device === this.#core.device.device) move.put('notes', WHOLE, '', 0, isWhole || null);
       return Promise.resolve();
     });
   }
   /** Those the person wants gone and that are there still: what stood in the way may be over. */
   async removeWanted(): Promise<void> {
     for (const device of await this.#leaving()) {
-      try {
-        const { passkeys } = await this.#core.recovery.state(this.#now());
-        const isPasskey = passkeys.some((one) => one.device === device);
-        await (isPasskey ? this.#removePasskeyNow(device) : this.#removeNow(device));
-      } catch (error) {
-        if (!isLasting(error) && !(error instanceof Stays)) throw error;
-      }
+      if (device !== this.#core.device.device) await this.#removeWantedOne(device);
+    }
+  }
+  async #removeWantedOne(device: Uuid): Promise<void> {
+    try {
+      const { passkeys } = await this.#core.recovery.state(this.#now());
+      const isPasskey = passkeys.some((one) => one.device === device);
+      await (isPasskey ? this.#removePasskeyNow(device) : this.#removeNow(device));
+    } catch (error) {
+      if (!isLasting(error) && !(error instanceof Stays)) throw error;
     }
   }
   async #leaving(): Promise<Uuid[]> {

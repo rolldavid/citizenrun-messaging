@@ -456,7 +456,11 @@ export const ProtectedIdParamsSchema = named('ProtectedIdParams', z.object({ id:
 
 export const ProtectedPeopleQuerySchema = named(
   'ProtectedPeopleQuery',
-  z.object({ known: z.coerce.number().int().min(0).optional() }),
+  z.object({
+    known: z.coerce.number().int().min(0).optional(),
+    /** Of a group, with `known`: only the people of whom something moved since. */
+    only: z.literal('moved').optional(),
+  }),
 );
 /** Null while `known` is still the number. */
 export const ProtectedPeopleSchema = named(
@@ -477,6 +481,10 @@ export const ProtectedPeopleSchema = named(
           since: count.nullable().optional(),
         }),
       ),
+      /** There when only those who moved are named: who has left since. */
+      gone: z.array(id).optional(),
+      /** With `gone`: how many are in the group then, without the invited. */
+      count: count.optional(),
     })
     .nullable(),
 );

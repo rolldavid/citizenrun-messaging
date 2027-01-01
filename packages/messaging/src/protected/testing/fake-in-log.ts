@@ -43,7 +43,9 @@ export const nothingInLog = (): InLog => ({
 const DAY = 86_400;
 /** One that was laid aside, unless it is long over: then it says nothing of whoever begins anew today. */
 const ofLate = (unnamed: Doubt | null, now: UnixSeconds): Doubt | null =>
-  unnamed !== null && Math.abs(now - unnamed.countedAt) <= 30 * DAY ? unnamed : null;
+  unnamed !== null && Math.abs(now - unnamed.countedAt) <= PROTECTED_LIMITS.logDoubtKeptSeconds
+    ? unnamed
+    : null;
 
 export function missed(doubt: Doubt | null, now: UnixSeconds): Doubt {
   if (doubt?.isOver === true) return doubt;

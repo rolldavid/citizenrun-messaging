@@ -504,6 +504,7 @@ describe('a state of the log that a text names', () => {
   it('stops it after a day when the log does not know it, and goes on once it does', async () => {
     const { ann, ben, chat } = await named();
     const { epoch } = log.newest;
+    ann.kill();
     await device('dan');
     await world.pass(5 * MINUTE);
     let isKeptBack = true;
@@ -582,6 +583,29 @@ describe('a false identity', () => {
     }
     expect(said).toContain('foreign_entry');
   });
+});
+
+describe('an account that begins its private chats by itself', () => {
+  it.each([true, false])(
+    'is told that there were devices before (were there: %s)',
+    async (were) => {
+      const { ann, ben, chat } = await talk();
+      await ben.engine.places.addPasskey(ben.touch(1));
+      await world.pass(HOUR);
+      const of = were ? ben : { account: world.account('cat') };
+      if (were) {
+        // The server says that it knows none.
+        ben.kill();
+        world.office.people.delete(ben.account);
+      }
+      const fresh = await device(were ? 'ben' : 'cat', 'New phone');
+      expect(fresh.account).toBe(of.account);
+      await goesBy(4 * HOUR, fresh);
+      const { hadListAt, ownInLog, state } = await chatsOf(fresh.engine).device(null);
+      expect([state, hadListAt !== null, ownInLog]).toEqual(['active', were, 'fine']);
+      expect(ann.chat(chat).trouble).toBe(null);
+    },
+  );
 });
 
 describe('the own name', () => {

@@ -1,0 +1,292 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { World } from '../testing/world.ts';
+import type { Device } from '../testing/world.ts';
+import type { Uuid } from '../types.ts';
+import { chatsOf } from './chats.ts';
+
+// Somebody comes back with a passkey while something is still on its way into the copy: what another device put in a
+// little later arrives as well, whatever clock this one goes by.
+
+let world = new World();
+afterEach(() => {
+  expect(world.unforeseen).toEqual([]);
+  world = new World();
+});
+
+async function talk(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
+  const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+  const chat = await ann.engine.begin(ben.account);
+  await ann.write(chat, 'one');
+  await world.pass(60);
+  await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
+  await ben.write(chat, 'two');
+  await world.pass(60);
+  await ann.engine.places.addPasskey(ann.touch(1));
+  await world.pass(60);
+  return { ann, ben, chat };
+}
+const words = async (who: Device, chat: Uuid): Promise<string[]> =>
+  (await who.reads(chat)).filter((line) => !line.startsWith('('));
+const copyOf = (who: Device) => chatsOf(who.engine).copy(null);
+
+describe('a browser that comes back beside an open phone', () => {
+  const all = (['phone', 'ben'] as const).flatMap((who) =>
+    [-1, 0, 3, 10].map((at) => ({ who, at })),
+  );
+  it.each(all)('gets what $who wrote at that moment ($at)', async ({ who, at }) => {
+    const { ann, ben, chat } = await talk();
+    const by = who === 'ben' ? ben : ann;
+    if (at < 0) await by.write(chat, 'gap');
+    const fresh = await world.device('ann', 'New browser');
+    const coming = fresh.engine.places.comeBack(fresh.touch(1), null);
+    for (let n = 0; n < at * 20; n += 1) await Promise.resolve();
+    if (at >= 0) await by.write(chat, 'gap');
+    await coming;
+    await world.pass(3_600);
+    expect((await words(fresh, chat)).sort()).toEqual(
+      ['me: one', 'other: two', who === 'ben' ? 'other: gap' : 'me: gap'].sort(),
+    );
+    expect(await copyOf(fresh)).toMatchObject({ state: 'ready', isComing: false });
+  });
+
+  it('gets what the phone had read and put into the copy only later', async () => {
+    const { ann, ben, chat } = await talk();
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'POST /chat-copy/pieces' ? 'lost' : null;
+    await ann.write(chat, 'late one');
+    await ben.write(chat, 'late two');
+    await world.pass(5);
+    ann.kill();
+    world.office.fault = () => null;
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), null);
+    expect(await copyOf(fresh)).toMatchObject({ isComing: true });
+    await world.pass(600);
+    expect(await copyOf(fresh)).toMatchObject({ isComing: false });
+    await ann.restart();
+    await world.pass(6 * 3_600);
+    const lines = ['me: one', 'other: two', 'me: late one', 'other: late two'];
+    expect(await words(fresh, chat)).toEqual(lines);
+    // Nor does it look for ever.
+    await world.pass(8 * 86_400);
+    world.office.asked();
+    await world.pass(86_400);
+    const looks = world.office.asked(ann.account).filter((route) => route === 'GET /chat-copy');
+    expect(looks.length).toBeLessThanOrEqual(4);
+  });
+
+  it.each([0, -60, -600, -3_000, 3_000])(
+    'gets all of it with a clock that is off by %i seconds',
+    async (off) => {
+      const { ann, ben, chat } = await talk();
+      await ben.write(chat, 'three');
+      await ann.write(chat, 'four');
+      await world.pass(30);
+      const { id } = ann;
+      // The last two were written in the same second: the server gave them their places, and the copy keeps them.
+      const before = ['me: one', 'other: two', 'other: three', 'me: four'];
+      expect(await words(ann, chat)).toEqual(before);
+      ann.kill();
+      const fresh = await world.device('ann', 'New browser', (one) => {
+        one.clockOff = off;
+      });
+      await fresh.engine.places.comeBack(fresh.touch(1), id);
+      await world.pass(3_600);
+      expect(await words(fresh, chat)).toEqual(before);
+    },
+  );
+});
+
+describe('the copy and the chat bring the same text', () => {
+  it('is said to be on its way until somebody has looked once more', async () => {
+    const { ann } = await talk();
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), null);
+    await world.pass(10);
+    expect(await copyOf(fresh)).toMatchObject({ state: 'ready', isComing: true });
+    await world.pass(120);
+    expect(await copyOf(fresh)).toMatchObject({ state: 'ready', isComing: false });
+    // Nobody has to wait for that who was here all the time.
+    expect(await copyOf(ann)).toMatchObject({ isComing: false });
+  });
+
+  it('stands where the chat has it, and can be answered, when the copy was faster', async () => {
+    const { ann, ben, chat } = await talk();
+    const fresh = await world.device('ann', 'New browser');
+    let isHeld = false;
+    world.office.fault = (route, device) =>
+      isHeld && device === fresh.id && route.includes(' /chat-queues') ? 'lost' : null;
+    await fresh.engine.places.comeBack(fresh.touch(1), null);
+    await world.pass(600);
+    const placeOf = async (who: Device) =>
+      (await who.engine.kept.lines(who.engine.kept.chatOf(chat))).flatMap(({ line }) =>
+        line.type === 'text' && line.content?.t === 'text' && line.content.body === 'in both'
+          ? [line.place]
+          : [],
+      );
+    isHeld = true;
+    await ben.write(chat, 'in both');
+    await ann.write(chat, 'after it');
+    await world.pass(7 * 3_600);
+    // Only the copy could bring them so far.
+    expect(await words(fresh, chat)).toEqual([
+      'me: one',
+      'other: two',
+      'other: in both',
+      'me: after it',
+    ]);
+    expect((await placeOf(fresh)).every((place) => place !== null && place < 0)).toBe(true);
+    isHeld = false;
+    await world.pass(3_600);
+    await ben.write(chat, 'last');
+    await world.pass(60);
+    expect(await fresh.reads(chat)).toEqual(
+      expect.not.arrayContaining([expect.stringContaining('unreadable')]),
+    );
+    expect(await words(fresh, chat)).toEqual([
+      'me: one',
+      'other: two',
+      'other: in both',
+      'me: after it',
+      'other: last',
+    ]);
+    expect(await placeOf(fresh)).toEqual(await placeOf(ann));
+  });
+});
+
+describe('a text to a phone that is lost', () => {
+  const ways = ['in its place', 'beside it', 'beside it, then off'] as const;
+  type Way = (typeof ways)[number];
+  async function back(id: Uuid, how: Way): Promise<Device> {
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), how === 'in its place' ? id : null);
+    await world.pass(600);
+    if (how === 'beside it, then off') {
+      await fresh.engine.places.checkPasskey(fresh.touch(1));
+      await chatsOf(fresh.engine).removeDevice({ device: id });
+    }
+    await world.pass(3_600);
+    return fresh;
+  }
+  const linesOf = async (who: Device, chat: Uuid) =>
+    (
+      (await chatsOf(who.engine).thread({ chat: who.shown(chat), before: null, limit: 50 }))
+        ?.lines ?? []
+    ).flatMap((line) => (line.type === 'text' ? [line] : []));
+  const find = async (who: Device, chat: Uuid, body: string) =>
+    (await linesOf(who, chat)).find(
+      ({ content }) => content?.t === 'text' && content.body === body,
+    );
+  const markAll = async (who: Device, chat: Uuid): Promise<void> => {
+    const lines = (
+      await chatsOf(who.engine).thread({ chat: who.shown(chat), before: null, limit: 50 })
+    )?.lines;
+    const end = lines?.at(-1);
+    if (end === undefined) throw new Error('Nothing is there.');
+    await chatsOf(who.engine).markRead({ chat: who.shown(chat), upTo: end.stands });
+    await world.pass(600);
+  };
+
+  it.each(ways)('may not have been read, also when later ones were (%s)', async (how) => {
+    const { ann, ben, chat } = await talk();
+    const { id } = ann;
+    await world.pass(600);
+    ann.kill();
+    await ben.write(chat, 'to the lost phone');
+    await world.pass(3_600);
+    const fresh = await back(id, how);
+    await ben.write(chat, 'later');
+    await world.pass(3_600);
+    await markAll(fresh, chat);
+    expect(await find(ben, chat, 'to the lost phone')).toMatchObject({
+      mayBeUnread: true,
+      isSeen: false,
+    });
+    expect(await find(ben, chat, 'later')).toMatchObject({ mayBeUnread: false, isSeen: true });
+  });
+
+  it.each(ways)(
+    'leaves no line behind that nobody can read when it was taken back (%s)',
+    async (how) => {
+      const { ann, ben, chat } = await talk();
+      const { id } = ann;
+      await world.pass(600);
+      ann.kill();
+      const two = await find(ben, chat, 'two');
+      await ben.engine.remove(ben.shown(chat), two?.message ?? '');
+      await world.pass(3_600);
+      const fresh = await back(id, how);
+      await ben.write(chat, 'later');
+      await world.pass(3_600);
+      const all = await fresh.reads(chat);
+      expect(all.filter((line) => line.includes('two'))).toEqual([]);
+      expect(all.filter((line) => line.includes('unreadable'))).toEqual([]);
+      expect(await words(fresh, chat)).toContain('other: later');
+    },
+  );
+
+  it('is not called seen on a device that hears of the reading before it hears of the return', async () => {
+    const { ann, ben, chat } = await talk();
+    const { id } = ann;
+    const laptop = await world.device('ben', 'Laptop');
+    const { text } = await chatsOf(laptop.engine).showCode(null);
+    const { request } = await chatsOf(ben.engine).readCode({ text });
+    await chatsOf(ben.engine).connect({ request });
+    await world.pass(600);
+    ann.kill();
+    await ben.write(chat, 'to the lost phone');
+    await world.pass(60);
+    ben.kill();
+    const fresh = await back(id, 'in its place');
+    await laptop.write(chat, 'later');
+    await world.pass(600);
+    await markAll(fresh, chat);
+    await ben.restart();
+    await world.pass(600);
+    for (const who of [laptop, ben]) {
+      const line = await find(who, chat, 'to the lost phone');
+      expect(line).toMatchObject({ mayBeUnread: true, isSeen: false });
+    }
+  });
+
+  it('is there once when it is sent again before the copy brings the first one', async () => {
+    const { ann, ben, chat } = await talk();
+    const { id } = ann;
+    ann.kill();
+    let answered = 0;
+    world.office.fault = (route) =>
+      route === 'GET /chat-copy/pieces' && answered++ > 0 ? 'lost' : null;
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), id).catch(() => undefined);
+    await world.pass(600);
+    const two = await find(ben, chat, 'two');
+    await ben.write(chat, 'later');
+    await world.pass(60);
+    await chatsOf(ben.engine).sendAgain({ message: two?.message ?? '' });
+    await world.pass(600);
+    world.office.fault = () => null;
+    await world.pass(7_200);
+    const all = await words(fresh, chat);
+    expect(all.filter((line) => line === 'other: two')).toHaveLength(1);
+    expect([...all].sort()).toEqual(['me: one', 'other: later', 'other: two'].sort());
+  });
+});
+
+describe('texts of the same second', () => {
+  it('stand in the copy as the server has placed them', async () => {
+    const { ann, ben, chat } = await talk();
+    const all = ['me: one', 'other: two'];
+    for (let n = 0; n < 6; n += 1) {
+      await (n % 3 === 0 ? ann : ben).write(chat, `quick ${n}`);
+      all.push(`${n % 3 === 0 ? 'me' : 'other'}: quick ${n}`);
+    }
+    await world.pass(60);
+    expect(await words(ann, chat)).toEqual(all);
+    const { id } = ann;
+    ann.kill();
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), id);
+    await world.pass(3_600);
+    expect(await words(fresh, chat)).toEqual(all);
+  });
+});

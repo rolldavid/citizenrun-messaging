@@ -66,6 +66,7 @@ export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'emit' | 'newId
   ): Promise<{ ok: true; left: number } | { ok: false; code: PackageRefusal }> {
     const { device, packages, now } = input;
     const latest = after(now, PROTECTED_LIMITS.packageLastsSeconds + CLOCK_AHEAD_SECONDS);
+    const soonest = after(now, PROTECTED_LIMITS.packageLastsAtLeastSeconds);
     const single = packages.filter(({ lastResort }) => !lastResort);
     if (
       single.length > PROTECTED_LIMITS.packagesPerDevice ||
@@ -84,7 +85,7 @@ export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'emit' | 'newId
       const good = checkedPackage(host.checks, owner, one.package, now);
       if (!good.ok) return good;
       const { expiresAt } = good;
-      if (expiresAt <= now || expiresAt > latest) return { ok: false, code: 'clock_wrong' };
+      if (expiresAt < soonest || expiresAt > latest) return { ok: false, code: 'clock_wrong' };
       checked.push({ ...one, expiresAt });
     }
     const before = await hasPackage(tx, device.id, now);

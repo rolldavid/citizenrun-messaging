@@ -305,3 +305,31 @@ describe('a question that holds a secret', () => {
     expect(await given).toEqual(['first', 'open', { secret: secretOf() }]);
   });
 });
+
+describe('a page beside one of an older version', () => {
+  it('asks again when that one begins to run the engine', async () => {
+    const { page, name } = world();
+    // The older page holds the lock, and says that it is here without saying who it is.
+    let release = (): void => undefined;
+    const held = locks.request(
+      name,
+      { ifAvailable: true },
+      () => new Promise<void>((resolve) => (release = resolve)),
+    );
+    const old = openChannel(name);
+    const asked: string[] = [];
+    old.onmessage = ({ data }: { data: unknown }) => {
+      const message = data as { is: string; id: string; name: string };
+      if (message.is === 'ask') asked.push(message.name);
+      if (message.is === 'ask' && asked.length > 1)
+        old.postMessage({ is: 'answer', id: message.id, answer: 'from the older page' });
+    };
+    const answer = page('new').ask('list', null);
+    await until(() => asked.length === 1);
+    old.postMessage({ is: 'here', shared: null });
+    expect(await answer).toBe('from the older page');
+    old.close();
+    release();
+    await held;
+  });
+});

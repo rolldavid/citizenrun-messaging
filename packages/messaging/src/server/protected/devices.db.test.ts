@@ -1165,9 +1165,9 @@ describe('packages', () => {
     expect(await store([endsAt(SECONDS)])).toEqual(clock);
     expect(await countPackages(db(), device.id, NOW)).toBe(0);
     // Its end is what stands in it, whatever is said beside it.
-    const short = { ...endsAt(SECONDS + 2), expiresAt: later(84 * DAY_MS) };
+    const short = { ...endsAt(SECONDS + 2 * 86_400), expiresAt: later(84 * DAY_MS) };
     expect(await store([short])).toEqual({ ok: true, left: 1 });
-    expect(await countPackages(db(), device.id, later(3_000))).toBe(0);
+    expect(await countPackages(db(), device.id, later(2 * DAY_MS + 1_000))).toBe(0);
   });
 });
 
