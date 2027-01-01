@@ -137,7 +137,7 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         start: (input) => ask('chats.start', input),
         started: (chat, attempt, now) => ask('chats.started', { chat, attempt, now }),
         join: (input) => ask('chats.join', input),
-        acceptRequest: (chat, now) => ask('chats.acceptRequest', { chat, now }),
+        acceptRequest: (chat, request, now) => ask('chats.acceptRequest', { chat, request, now }),
         change: (input) => ask('chats.change', input),
         absent: (chat, devices, now, stopped) =>
           ask('chats.absent', { chat, devices, stopped, now }),

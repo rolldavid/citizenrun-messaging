@@ -242,7 +242,8 @@ export class App {
   }
 
   async accept(chat: Uuid): Promise<void> {
-    await this.me.core.chats.acceptRequest(chat, SECONDS);
+    const { request } = await this.me.core.chats.status(chat, SECONDS);
+    await this.me.core.chats.acceptRequest(chat, request, SECONDS);
   }
 
   private async join(chat: Uuid, place: number) {

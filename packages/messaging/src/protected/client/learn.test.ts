@@ -252,7 +252,7 @@ async function write(ada: ProtectedCore, ben: ProtectedCore, number: number, now
     expected: { chat, kind: 'dm', period: 1, people: [ADA, BEN] },
     now,
   });
-  await ben.chats.acceptRequest(chat, now);
+  await ben.chats.acceptRequest(chat, { period: 1, place: 1 }, now);
   for (const [at, [from, to]] of [
     [ada, ben],
     [ben, ada],

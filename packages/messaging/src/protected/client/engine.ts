@@ -3,6 +3,7 @@ import type {
   ChatBinding,
   Hash,
   ChatBrief,
+  ChatRequest,
   ChatStatus,
   Comparison,
   DevicePackage,
@@ -748,6 +749,19 @@ export class Engine {
   }
 
   /**
+   * The core hears the person's yes. `shown`: the invitation they saw. Without one, as in a row an older version
+   * stored, it is the one that is open now.
+   */
+  async #saysYes(
+    move: Move,
+    chat: Uuid,
+    now: number,
+    shown: ChatRequest | null = null,
+  ): Promise<ChatBrief> {
+    const request = shown ?? (await this.#core.chats.status(chat, now)).request;
+    return move.took(await this.#core.chats.acceptRequest(chat, request, now)).status;
+  }
+  /**
    * A request this device has is none any more: the person has accepted it on another one, which says so in
    * the own group. The server's word accepts nobody.
    */
@@ -761,7 +775,7 @@ export class Engine {
       this.#kept.move(async (move) => {
         if (!isAsking()) return;
         await this.#kept.open(chat);
-        const { status } = move.took(await this.#core.chats.acceptRequest(chat, this.now()));
+        const status = await this.#saysYes(move, chat, this.now());
         move.stands(chat, status);
       }),
     );
@@ -1563,7 +1577,7 @@ export class Engine {
         }
         // From then on the core follows what is known here, and never the other way.
         if (status.state === 'request' && !known.waitsForYes) {
-          ({ status } = move.took(await this.#core.chats.acceptRequest(chat, now)));
+          status = await this.#saysYes(move, chat, now, status.request);
         }
         await this.#reader.joined(move, known, status, inside, now);
         await this.#sayAgain(move, chat);
@@ -1844,7 +1858,8 @@ export class Engine {
         return chat;
       }
       await this.#kept.open(chat);
-      const { status } = move.took(await this.#core.chats.acceptRequest(chat, this.#host.now()));
+      const shown = asked.chat === chat ? asked.status?.request : null;
+      const status = await this.#saysYes(move, chat, this.#host.now(), shown);
       move.stands(chat, status);
       move.changeChat(chat, { isRequest: false, isAccepted: true });
       await this.#tellAccepted(move, chat);
@@ -3706,7 +3721,7 @@ export class Engine {
         if (status !== null) await this.#kept.open(chat);
         // Whoever begins a period there waits for no yes. The core is told before, in whatever state it is.
         if (status !== null && kind === 'dm') {
-          move.took(await this.#core.chats.acceptRequest(chat, now));
+          await this.#saysYes(move, chat, now);
         }
         const roster = people.map((one) => ({
           account: one,
@@ -3929,7 +3944,7 @@ export class Engine {
     if (now !== null && isKnown && now.waitsForYes) {
       if (now.status !== null) {
         await this.#kept.open(to);
-        const { status } = move.took(await this.#core.chats.acceptRequest(to, at));
+        const status = await this.#saysYes(move, to, at);
         move.stands(to, status);
       }
       move.changeChat(to, { isAccepted: true, isRequest: false });
@@ -4868,8 +4883,8 @@ class Unusable extends Error {
 }
 /** What a row keeps of it. */
 function briefOf(status: ChatStatus): ChatBrief {
-  const { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt } = status;
-  return { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
+  const { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt } = status;
+  return { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
 }
 const asUnusable = (error: unknown): never => {
   if (!(error instanceof ProtectedError) || stepAfter(error.code) !== 'pass') throw error;

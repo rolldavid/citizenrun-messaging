@@ -117,7 +117,12 @@ fn main() {
         now: now(),
     })
     .unwrap();
-    ben.chat_accept(&CHAT.0, now()).unwrap();
+    ben.chat_accept(
+        &CHAT.0,
+        ben.chat_status(&CHAT.0, None, now()).unwrap().brief.request,
+        now(),
+    )
+    .unwrap();
     let mut bens = Vec::new();
     for number in 0..3_u8 {
         let sealed = ben.chat_seal(SealInput {
