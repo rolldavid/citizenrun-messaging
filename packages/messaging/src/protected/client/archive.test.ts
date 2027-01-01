@@ -212,6 +212,72 @@ describe('a piece and the front that names it', () => {
   });
 });
 
+describe('a piece without an answer', () => {
+  it.each([
+    ['the server has it', 'unanswered'],
+    ['the server never got it', 'lost'],
+  ] as const)('is settled after the application was closed: %s', async (_name, fault) => {
+    const { ann, chat } = await talk();
+    await ann.engine.addPasskey(ann.touch(1));
+    await world.pass(60);
+    world.office.fault = (route) => (route === 'POST /chat-copy/pieces' ? fault : null);
+    await ann.write(chat, 'three');
+    await world.pass(120);
+    ann.kill();
+    world.office.fault = () => null;
+    await ann.restart();
+    await ann.write(chat, 'four');
+    await world.pass(600);
+    expect(await inCopy(ann)).toMatchObject({ texts: ['one', 'two', 'three', 'four'] });
+    expect(await stateOf(ann)).toMatchObject({ state: 'ready', closed: 0, isFull: false });
+  });
+
+  it('is settled too when what the server shows names a place behind the newest list', async () => {
+    const { ann, chat } = await talk();
+    await ann.engine.addPasskey(ann.touch(1));
+    await world.pass(60);
+    const { recovery } = ann.engine.core;
+    const number = Math.max(...(world.office.copies.current(ann.account)?.pieces.keys() ?? []));
+    const before = { found: recovery.found.bind(recovery), state: recovery.state.bind(recovery) };
+    const said: boolean[] = [];
+    recovery.state = async (now) => {
+      const view = await before.state(now);
+      const inDoubt = said.includes(false) ? [] : [number];
+      return view.copy === null ? view : { ...view, copy: { ...view.copy, inDoubt } };
+    };
+    recovery.found = (one, bytes) => {
+      said.push(bytes !== null);
+      if (bytes !== null) return Promise.reject(new ProtectedError('list_older'));
+      return before.found(one, bytes);
+    };
+    // One answer is lost, and it looks again at what there is.
+    let left = 1;
+    world.office.fault = (route) =>
+      route === 'POST /chat-copy/pieces' && left-- > 0 ? 'lost' : null;
+    await ann.write(chat, 'three');
+    await world.pass(600);
+    // Once as it is, once after the own list was asked for, and then it counts as nothing.
+    expect(said).toEqual([true, true, false]);
+    expect(await inCopy(ann)).toMatchObject({ texts: ['one', 'two', 'three'] });
+  });
+
+  it('is said when the front takes no more, and that it is over', async () => {
+    const { ann, chat } = await talk();
+    await ann.engine.addPasskey(ann.touch(1));
+    await world.pass(60);
+    const { recovery } = ann.engine.core;
+    const front = recovery.front.bind(recovery);
+    recovery.front = () => Promise.reject(new ProtectedError('archive_full'));
+    await ann.write(chat, 'three');
+    await world.pass(600);
+    expect(await stateOf(ann)).toMatchObject({ isFull: true });
+    recovery.front = front;
+    await world.pass(3_600);
+    expect(await stateOf(ann)).toMatchObject({ isFull: false });
+    expect(await inCopy(ann)).toMatchObject({ texts: ['one', 'two', 'three'] });
+  });
+});
+
 describe('two devices and one copy', () => {
   async function two(): Promise<{ ann: Device; web: Device; ben: Device; chat: string }> {
     const { ann, ben, chat } = await talk();

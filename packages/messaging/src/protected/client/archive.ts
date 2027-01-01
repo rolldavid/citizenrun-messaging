@@ -92,6 +92,8 @@ export type ArchiveView = {
   isDamaged: boolean;
   /** Pieces that do not open. They are tried again with every new key. */
   closed: number;
+  /** The front takes no more pieces: what is written now is not in the copy. */
+  isFull: boolean;
 };
 export type ArchiveInput = {
   core: ProtectedCore;
@@ -103,6 +105,8 @@ export type ArchiveInput = {
   names: () => Promise<ReadonlyMap<Uuid, string>>;
   /** Something has changed that the copy lacks. */
   onDue: () => void;
+  /** Asks the server for the list of this person's own devices. */
+  readOwnList: () => Promise<void>;
 };
 
 const sizeOf = (lines: readonly ArchiveLine[]): number =>
@@ -112,6 +116,8 @@ const idOfText = ({ from, message }: TextRow): string =>
 const isClosedBy = (error: unknown): boolean =>
   error instanceof ProtectedError &&
   ['copy_key_unavailable', 'archive_damaged', 'archive_older'].includes(error.code);
+const hasCode = (error: unknown, ...codes: readonly ProtectedError['code'][]): boolean =>
+  error instanceof ProtectedError && codes.includes(error.code);
 /** What another device did first, or what has to be done before. */
 const isMoved = (error: unknown): boolean =>
   error instanceof PostError && error.code === 'read_first';
@@ -155,6 +161,10 @@ export class Archive {
   readonly #newId: () => Uuid;
   readonly #names: () => Promise<ReadonlyMap<Uuid, string>>;
   readonly #onDue: () => void;
+  readonly #readOwnList: () => Promise<void>;
+  /** The own list was asked for since the last look. */
+  #hasNewList = false;
+  #isFull = false;
   #note: CopyNote | null = null;
   readonly #pieces = new Map<number, PieceNote>();
   /** In which pieces a line is. */
@@ -185,6 +195,7 @@ export class Archive {
     this.#newId = input.newId;
     this.#names = input.names;
     this.#onDue = input.onDue;
+    this.#readOwnList = input.readOwnList;
   }
 
   async begin(): Promise<void> {
@@ -211,6 +222,7 @@ export class Archive {
       isBehind: this.#note?.isBehind ?? false,
       isDamaged: this.#note?.isDamaged ?? false,
       closed: [...this.#pieces.values()].filter(({ closed }) => closed !== null).length,
+      isFull: this.#isFull,
     };
   }
 
@@ -278,8 +290,9 @@ export class Archive {
         if (this.#isLooked) return;
       } catch (error) {
         this.#isLooked = false;
-        const isKey = error instanceof ProtectedError && error.code === 'copy_key_unavailable';
-        if (!isMoved(error) && !isKey) throw error;
+        // Each of them ends with another look at what the server has.
+        const toLook = ['copy_key_unavailable', 'archive_older', 'piece_in_doubt'] as const;
+        if (!isMoved(error) && !hasCode(error, ...toLook)) throw error;
       }
     }
     throw new ServerFault(null, 'POST /chat-copy/pieces');
@@ -310,6 +323,7 @@ export class Archive {
 
   /** What the server has: the key is opened or turned, and the front is read. */
   async #look(): Promise<void> {
+    this.#hasNewList = false;
     for (let tries = 0; tries < CLIENT_PACE.copyTurnsInARow; tries += 1) {
       const { copies } = await this.#post.copies();
       const there = copies.find(({ isAside }) => !isAside) ?? null;
@@ -318,6 +332,7 @@ export class Archive {
         continue;
       }
       if (await this.#opens(there)) {
+        await this.#settleDoubts(there.copy);
         this.#isLooked = true;
         return;
       }
@@ -332,6 +347,39 @@ export class Archive {
     }
     // It takes the keys and gives others: asked again later and later.
     throw new ServerFault(null, 'POST /chat-copy');
+  }
+  /**
+   * Pieces this device has sent and has no yes for: the core hears of each what the server has, before it makes
+   * another one or a front. That is so after every new start, and nothing is wrong with the copy.
+   */
+  async #settleDoubts(copy: Uuid): Promise<void> {
+    const state = await this.#state();
+    for (const number of state.copy?.inDoubt ?? []) {
+      const { pieces } = await this.#post.copyPieces(copy, number + 1, 1);
+      const there = pieces.find((one) => one.number === number)?.bytes ?? null;
+      const say = (bytes: Uint8Array | null): Promise<void> =>
+        this.#kept.move(async (move) => {
+          move.took(await this.#core.recovery.found(number, bytes));
+        });
+      await this.#withNewList(() => say(there)).catch((error: unknown) => {
+        // By the newest list there is it names a place that is not on it: it is nothing of this person's.
+        if (!hasCode(error, 'list_older')) throw error;
+        return say(null);
+      });
+      // What is in it is read before anything goes there again.
+      this.#doubtful.add(number);
+    }
+  }
+  /** Something names a place behind the own list: the server is asked for that list, once in a look. */
+  async #withNewList<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } catch (error) {
+      if (!hasCode(error, 'list_older') || this.#hasNewList) throw error;
+      this.#hasNewList = true;
+      await this.#readOwnList();
+      return work();
+    }
   }
   /** The server has none, or tells this device of none: then it does not take a new one either. */
   async #beginCopy(): Promise<void> {
@@ -490,8 +538,8 @@ export class Archive {
     const version = this.#note?.version ?? 0;
     const before = this.#pieces.get(number);
     const isNew = before === undefined || before.closed !== null;
-    try {
-      await this.#kept.move(async (move) => {
+    const take = (): Promise<void> =>
+      this.#kept.move(async (move) => {
         if (piece === null) {
           if (this.#isOpen(number)) this.#fillAgain(move);
           this.#putPiece(move, { number, revision: 0, ids: [], closed: null, isGone: true });
@@ -503,8 +551,10 @@ export class Archive {
         const cameAt = this.#note?.cameAt ?? null;
         if (isNew && cameAt !== null) await this.#takeOver(move, lines, cameAt);
       });
+    try {
+      await this.#withNewList(take);
     } catch (error) {
-      if (piece === null || !isClosedBy(error)) throw error;
+      if (piece === null || !(isClosedBy(error) || hasCode(error, 'list_older'))) throw error;
       await this.#kept.move((move) => {
         const ids = this.#pieces.get(number)?.ids ?? [];
         if (this.#isOpen(number)) this.#fillAgain(move);
@@ -795,12 +845,18 @@ export class Archive {
     }));
     const names = Object.fromEntries(await this.#names());
     const data = JSON.stringify({ v: LAYOUT, base, names } satisfies FrontData);
-    const [pieces, front] = await this.#kept.move(async (move) => {
-      const now = this.#now();
-      const all: ArchivePiece[] = [];
-      for (const one of changed) all.push(move.took(await this.#core.recovery.piece(one, now)));
-      return [all, move.took(await this.#core.recovery.front(data, now))] as const;
-    });
+    const [pieces, front] = await this.#kept
+      .move(async (move) => {
+        const now = this.#now();
+        const all: ArchivePiece[] = [];
+        for (const one of changed) all.push(move.took(await this.#core.recovery.piece(one, now)));
+        return [all, move.took(await this.#core.recovery.front(data, now))] as const;
+      })
+      .catch((error: unknown) => {
+        if (hasCode(error, 'archive_full')) this.#isFull = true;
+        throw error;
+      });
+    this.#isFull = false;
     try {
       // Always in one request: a piece that no front names yet is lost to everybody when this device is.
       await this.#post.writeCopy([...pieces, front]);

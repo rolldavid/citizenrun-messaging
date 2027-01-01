@@ -332,6 +332,10 @@ export class Engine {
       onDue: () => {
         this.#copyLater();
       },
+      readOwnList: async () => {
+        this.#devices.doubt();
+        await this.#devices.ready();
+      },
     });
     kept.onStored = (chats) => {
       onNews({ type: 'chats', chats });
