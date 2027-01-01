@@ -24,15 +24,18 @@ let secret = Data((0..<32).map { 200 + $0 })
     try requests()
     try answers()
     try secrets()
+    try given()
     print("the requests for a passkey are right")
   }
 
   static func requests() throws {
-    let asked = try PasskeyRequest(asking: asking)
+    let asked = try PasskeyRequest(asking: asking, isForChats: false)
+    expect(!asked.isForChats, "no secret is asked for")
     expect(asked.challenge == Data([251, 255]) && asked.site == "example.org", "challenge and site")
     expect(asked.credentials == [Data([1, 2])], "credentials")
     expect(asked.person == nil, "nobody new")
-    let made = try PasskeyRequest(making: making)
+    let made = try PasskeyRequest(making: making, isForChats: true)
+    expect(made.isForChats, "a secret is asked for")
     expect(made.challenge == Data([251, 255]) && made.site == "example.org", "challenge and site")
     expect(made.credentials == [Data([3])], "those there already")
     expect(made.person == .init(id: Data([1, 2]), name: "ann", displayName: "Ann"), "the person")
@@ -41,7 +44,7 @@ let secret = Data((0..<32).map { 200 + $0 })
       #"{"challenge":"A+","rpId":"example.org"}"#,
       #"{"challenge":"AQ","rpId":"example.org","allowCredentials":[{"id":"="}]}"#,
     ] {
-      expect(code { _ = try PasskeyRequest(asking: wrong) } == "malformed", wrong)
+      expect(code { _ = try PasskeyRequest(asking: wrong, isForChats: true) } == "malformed", wrong)
     }
     for (part, other) in [
       (#""-_8""#, #""""#), (#""id":"example.org","#, ""), (#""id":"AQI","#, ""),
@@ -49,7 +52,7 @@ let secret = Data((0..<32).map { 200 + $0 })
     ] {
       let wrong = making.replacingOccurrences(of: part, with: other)
       expect(wrong != making, part)
-      expect(code { _ = try PasskeyRequest(making: wrong) } == "malformed", wrong)
+      expect(code { _ = try PasskeyRequest(making: wrong, isForChats: true) } == "malformed", wrong)
     }
   }
 
@@ -98,6 +101,45 @@ let secret = Data((0..<32).map { 200 + $0 })
     }
   }
 
+  /// What is kept of an answer, and that none goes on which has the secret in one of its fields.
+  static func given() throws {
+    let other = Data([9, 9])
+    func answer(
+      credential: Data = Data([1]), clientData: Data = Data([1]), said: PasskeyAnswer.Said, _ secret: PasskeySecret?
+    ) -> PasskeyAnswer {
+      PasskeyAnswer(
+        credential: credential, attachment: nil, clientData: clientData, said: said, secret: secret,
+        canGiveSecret: true)
+    }
+    func fresh() -> PasskeySecret { PasskeySecret(Data(secret.map { $0 })) }
+    func asked(_ data: Data = Data([2]), _ signature: Data = Data([3]), _ person: Data? = nil) -> PasskeyAnswer.Said {
+      .asked(authenticatorData: data, signature: signature, person: person)
+    }
+    var kept = PasskeySecrets()
+    // An ordinary touch keeps nothing, also of a passkey that gives what nobody asked for.
+    let unasked = fresh()
+    expect(try kept.keep(answer(said: asked(), unasked), isForChats: false, now: 0) == nil, "not for the chats")
+    expect(unasked.bytes == Data(count: 32), "and wiped")
+    expect(try kept.keep(answer(said: asked(), nil), isForChats: true, now: 0) == nil, "none was given")
+    expect(try kept.keep(answer(said: asked(), fresh()), isForChats: true, now: 0) != nil, "kept")
+
+    let inside = other + secret + other
+    for (place, build) in [
+      ("the id", { answer(credential: inside, said: asked(), $0) }),
+      ("the words of the page", { answer(clientData: inside, said: asked(), $0) }),
+      ("the signed bytes", { answer(said: asked(inside), $0) }),
+      ("the signature", { answer(said: asked(Data([2]), secret), $0) }),
+      ("the person", { answer(said: asked(Data([2]), Data([3]), inside), $0) }),
+      ("a new one", { answer(said: .made(attestation: inside), $0) }),
+    ] as [(String, (PasskeySecret) -> PasskeyAnswer)] {
+      for isForChats in [true, false] {
+        let mine = fresh()
+        let refused = code { _ = try kept.keep(build(mine), isForChats: isForChats, now: 0) }
+        expect(refused == "passkey_unsupported" && mine.bytes == Data(count: 32), "the secret in \(place)")
+      }
+    }
+  }
+
   static func secrets() throws {
     func input(_ id: String, type: String = "asked") -> String {
       #"{"secret":{"type":"\#(type)","id":"\#(id)"},"now":1800000000}"#
@@ -125,6 +167,11 @@ let secret = Data((0..<32).map { 200 + $0 })
     expect(take(one, at: 130) == "passkey_cancelled", "once")
     let two = kept.keep(credential: Data([1]), output: PasskeySecret(secret), now: 10)!
     expect(take(two, at: 131) == "passkey_cancelled", "two minutes")
+    // By its name alone, and no name is an error: unknown, taken, or of something that was wiped.
+    let four = (0..<2).map { _ in kept.keep(credential: Data([1]), output: PasskeySecret(secret), now: 10)! }
+    for id in [four[0], four[0], one, "", "another"] { kept.forget(id) }
+    expect(take(four[0], at: 10) == "passkey_cancelled", "let go")
+    expect(take(four[1], at: 10) == nil, "and not the other one")
     let three = (0..<3).map { _ in kept.keep(credential: Data([1]), output: PasskeySecret(secret), now: 10)! }
     expect(take(three[0], at: 10) == "passkey_cancelled", "two of them")
     expect(take(three[1], at: 10) == nil, "the one before the last")

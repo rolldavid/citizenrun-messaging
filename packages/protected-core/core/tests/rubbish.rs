@@ -558,7 +558,7 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         (id_of([1; 16]), person(Role::Owner, 0, Some(([7; 48], 3)))),
         (
             id_of([2; 16]),
-            person(Role::Member, u32::MAX, Some(([8; 48], 1))),
+            person(Role::Member, u32::MAX.into(), Some(([8; 48], 1))),
         ),
         (id_of([3; 16]), person(Role::Invited, 9, None)),
     ]));
@@ -604,13 +604,46 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
         }),
         missed_of_other: u32::MAX,
     };
-    let good = [text.bytes(), roster.bytes(), binding.bytes(), change];
+    // A number of 64 bits makes another version of a roster and of a change, and that version holds one.
+    let mut wide = roster.clone();
+    wide.0.get_mut(&id_of([2; 16])).unwrap().since = COUNT_MAX;
+    let wider = roster.change_to(&wide);
+    assert_eq!(roster.changed(&wider), Ok(wide.clone()));
+    assert_eq!(Roster::read(&wide.bytes()), Ok(wide.clone()));
+    for (bytes, version) in [
+        (roster.bytes(), 1),
+        (change.clone(), 1),
+        (wide.bytes(), 2),
+        (wider.clone(), 2),
+    ] {
+        assert_eq!(bytes[2..4], [0, version]);
+    }
+    let long = |bytes: &[u8], since: u64| {
+        let at = |one: &[u8; 8]| *one == COUNT_MAX.to_be_bytes();
+        let at = bytes.windows(8).position(|one| at(one.try_into().unwrap()));
+        let at = at.unwrap();
+        [&bytes[..at], &since.to_be_bytes(), &bytes[at + 8..]].concat()
+    };
+    for since in [u32::MAX.into(), 0, COUNT_MAX + 1, u64::MAX] {
+        let read = Roster::read(&long(&wide.bytes(), since));
+        assert_eq!(read, Err(Error::Malformed));
+        let read = roster.changed(&long(&wider, since));
+        assert_eq!(read, Err(Error::Malformed));
+    }
+    let good = [
+        text.bytes(),
+        roster.bytes(),
+        binding.bytes(),
+        change,
+        wide.bytes(),
+        wider,
+    ];
     // Texts of the versions before, which stay as they are.
     text.mark_key = None;
     let second = text.bytes();
     text.seen = Seen::Place(COUNT_MAX);
     let good = [good.as_slice(), &[second, text.bytes()]].concat();
-    assert!(Text::read(&good[4]).is_ok() && Text::read(&good[5]).is_ok());
+    assert!(Text::read(&good[6]).is_ok() && Text::read(&good[7]).is_ok());
     assert!(Text::read(&good[0]).is_ok() && Roster::read(&good[1]).is_ok());
     assert!(Binding::read(&good[2]).is_ok());
     // What no chat, clock or log can have.

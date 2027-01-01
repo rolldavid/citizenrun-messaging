@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { PROTECTED_LIMITS } from '../../protected/types.ts';
 import type { Uuid } from '../../protected/types.ts';
@@ -8,18 +8,23 @@ import { after, bytesOfHex, bytesParam } from './bytes.ts';
 import { holdDeviceOfSession } from './sessions.ts';
 
 // The server's part of the key of a browser's store. It opens nothing by itself: the other key lies in the
-// browser and cannot be taken out of it. It is worked out each time and stored nowhere, neither here nor
-// there, so whoever has the browser needs a live session of the account as well.
+// browser and cannot be taken out of it. It is worked out each time from the key of the server, the account
+// and the store, and stored nowhere, neither here nor there: whoever has the browser needs a live session of
+// the account as well, and after a restore of the database the part is the same.
 //
 // "Log out everywhere" sets the stores of the other browsers aside instead of having them deleted: for
 // thirty days a device of the list opens them again, and a mere sign-in does not. An end that nobody chose
 // from elsewhere changes nothing: a session that ran out, a sign-out in the browser itself, a ban.
 //
+// The yes is for one session that asked, and for no other: somebody who copied the browser's files could ask
+// beside its owner. For every other session the store stays aside, and may be asked about at any time.
+// Whoever copied the session with the files is that session for the server.
+//
 // No row is taken away but with its account, also when its time is over: a store the server does not know
 // counts as one from after a backup, and gets its part.
 //
-// Locks, after the session's row, which the application holds: the devices of the account, and only then
-// its stores by id.
+// Locks, after the rows of the account and of the session, which the application holds in this order: the
+// devices of the account, only then its stores by id, and after a store who asked for it.
 
 /** The keys of the server, by their versions from 1 on. One that stores were sealed with is never dropped. */
 export type PartKeys = { newest: number; keyOf: (version: number) => Uint8Array | null };
@@ -28,17 +33,16 @@ export type GivenPart =
   { state: 'open'; version: number; part: Uint8Array } | { state: 'aside' | 'over' | 'none' };
 
 const KEY_BYTES = 32;
-const VALUE_BYTES = 32;
-/** Every field after it has a fixed length, so that no two inputs are the same bytes. */
-const LABEL = 'private chats, part of a store, 1\0';
+const DAY_SECONDS = 86_400;
+/** Both ids after it are 16 bytes, so that no two pairs are the same input. */
+const LABEL = 'private chats, part of a store, 2\0';
 
 const idBytes = (id: Uuid): Uint8Array => bytesOfHex(id.replaceAll('-', '').toLowerCase());
 
-function partOf(key: Uint8Array, account: Uuid, value: Uint8Array, store: Uuid): Uint8Array {
+function partOf(key: Uint8Array, account: Uuid, store: Uuid): Uint8Array {
   return createHmac('sha256', key)
     .update(LABEL)
     .update(idBytes(account))
-    .update(value)
     .update(idBytes(store))
     .digest();
 }
@@ -48,9 +52,22 @@ const bytesOrNull = (bytes: Uint8Array | null) =>
 
 const asideEnds = (asideAt: Date): Date => after(asideAt, PROTECTED_LIMITS.storeAsideSeconds);
 
+/** One that waits for a yes, and one of the sessions that asked for it. */
+export type StoreAside = {
+  store: Uuid;
+  asideAt: Date;
+  askedAt: Date;
+  session: Uuid;
+  browser: StoreBrowser | null;
+};
+
+/** For the question on a screen. Short words of the application's own, never what a browser sent. */
+export type StoreBrowser = { name: string; system: string };
+
 /**
- * The part for a store of the account of a live session. The application checks the session and holds its
- * row in the same transaction (`for key share`): else a new store could come in while somebody signs out
+ * The part for a store of the account of a live session. The application holds the account's row (`for no
+ * key update`, as whoever signs out everywhere does first), checks the session and holds its row in the
+ * same transaction (`for key share`): else a new store could come in while somebody signs out
  * everywhere, and stay open. A store the server does not know is one from after the backup that was
  * restored, for no row is ever taken away: it gets its part and is known again.
  */
@@ -63,6 +80,7 @@ export async function givePart(
     store: Uuid;
     version: number | null;
     isFirst: boolean;
+    browser: StoreBrowser | null;
     now: Date;
   },
 ): Promise<GivenPart> {
@@ -74,9 +92,9 @@ export async function givePart(
 
   const read = async () => {
     // index: chat_stores_pkey
-    const [row] = await tx.execute<{ asideAt: Date | null }>(
-      sql`select aside_at as "asideAt" from chat_stores
-          where account_id = ${accountId}::uuid and id = ${store}::uuid`,
+    const [row] = await tx.execute<{ asideAt: Date | null; openedAt: Date | null }>(
+      sql`select aside_at as "asideAt", opened_at as "openedAt" from chat_stores
+          where account_id = ${accountId}::uuid and id = ${store}::uuid for no key update`,
       'objects',
     );
     return row;
@@ -84,71 +102,124 @@ export async function givePart(
   let row = await read();
   if (row === undefined) {
     const { storesPerAccount: few, storesKnownPerAccount: all } = PROTECTED_LIMITS;
-    if (!(await hasRoom(tx, accountId, isFirst ? few : all))) return { state: 'none' };
+    // index: users_pkey. One after the other, or many at once would all be counted as the last one.
     await tx.execute<never>(
-      sql`insert into chat_stores (account_id, id) values (${accountId}::uuid, ${store}::uuid)
+      sql`select 1 from users where id = ${accountId}::uuid for no key update`,
+    );
+    if (!(await hasRoom(tx, accountId, isFirst ? few : all, now))) return { state: 'none' };
+    await tx.execute<never>(
+      sql`insert into chat_stores (account_id, id, known_at)
+          values (${accountId}::uuid, ${store}::uuid, ${at(now)})
           on conflict (account_id, id) do nothing`,
     );
     row = await read();
   }
   if (row !== undefined && row.asideAt !== null) {
-    const asideAt = new Date(row.asideAt);
-    if (asideEnds(asideAt) <= now) return { state: 'over' };
-    await tx.execute<never>(
-      sql`update chat_stores set asked_at = ${at(now)}
-          where account_id = ${accountId}::uuid and id = ${store}::uuid and aside_at is not null`,
-    );
-    return { state: 'aside' };
+    if (!(await hasYes(tx, input))) {
+      if (row.openedAt === null && asideEnds(new Date(row.asideAt)) <= now) {
+        return { state: 'over' };
+      }
+      await noteAsk(tx, input);
+      return { state: 'aside' };
+    }
+    await followList(tx, input);
   }
   // Whose it is now, for the day that session is ended from another device.
   await tx.execute<never>(
     sql`update chat_stores set session_id = ${sessionId}::uuid
-        where account_id = ${accountId}::uuid and id = ${store}::uuid and aside_at is null
+        where account_id = ${accountId}::uuid and id = ${store}::uuid
           and session_id is distinct from ${sessionId}::uuid`,
   );
-  const value = await valueOf(tx, accountId);
-  return { state: 'open', version, part: partOf(key, accountId, value, store) };
+  return { state: 'open', version, part: partOf(key, accountId, store) };
 }
 
-async function hasRoom(tx: Tx, accountId: Uuid, most: number): Promise<boolean> {
-  // index: chat_stores_pkey
-  const [row] = await tx.execute<{ count: number }>(
-    sql`select count(*)::int as count from chat_stores where account_id = ${accountId}::uuid`,
+type OfStore = { accountId: Uuid; sessionId: Uuid; store: Uuid };
+
+/** Whether a device of the list said yes to this session, since the store was set aside. */
+async function hasYes(tx: Tx, { accountId, sessionId, store }: OfStore): Promise<boolean> {
+  // index: chat_store_asks_pkey
+  const rows = await tx.execute<{ one: number }>(
+    sql`select 1 as one from chat_store_asks
+        where account_id = ${accountId}::uuid and store_id = ${store}::uuid
+          and session_id = ${sessionId}::uuid and opened_at is not null`,
     'objects',
   );
-  return (row?.count ?? 0) < most;
+  return rows.length > 0;
 }
 
-/** Made with the first store of an account. Two that come at once get the same one. */
-async function valueOf(tx: Tx, accountId: Uuid): Promise<Uint8Array> {
-  const read = async () => {
-    // index: chat_store_values_pkey
-    const [row] = await tx.execute<{ value: Uint8Array }>(
-      sql`select value from chat_store_values where account_id = ${accountId}::uuid`,
-      'objects',
-    );
-    return row?.value;
-  };
-  const found = await read();
-  if (found !== undefined) return found;
+/**
+ * Notes that this session waits for a yes. With the store's row held, so that no more come in than there is
+ * room for: one more is not asked about, and pushes none out that was there before.
+ */
+async function noteAsk(
+  tx: Tx,
+  {
+    accountId,
+    sessionId,
+    store,
+    browser,
+    now,
+  }: OfStore & { browser: StoreBrowser | null; now: Date },
+): Promise<void> {
+  const [name, system] = [browser?.name ?? null, browser?.system ?? null];
+  // index: chat_store_asks_pkey
   await tx.execute<never>(
-    sql`insert into chat_store_values (account_id, value)
-        values (${accountId}::uuid, ${bytesParam(randomBytes(VALUE_BYTES))})
-        on conflict (account_id) do nothing`,
+    sql`insert into chat_store_asks (account_id, store_id, session_id, asked_at, browser, system)
+        select ${accountId}::uuid, ${store}::uuid, ${sessionId}::uuid, ${at(now)},
+               ${name}::text, ${system}::text
+        where (select count(*) from chat_store_asks
+               where account_id = ${accountId}::uuid and store_id = ${store}::uuid
+                 and session_id <> ${sessionId}::uuid) < ${PROTECTED_LIMITS.askersPerStore}
+        on conflict (account_id, store_id, session_id) do update
+          set asked_at = excluded.asked_at, browser = excluded.browser, system = excluded.system`,
   );
-  const made = await read();
-  if (made === undefined) throw new Error('The value of an account was not stored.');
-  return made;
+}
+
+/**
+ * The session that got the yes has a device on the list of now, which another one may have replaced since:
+ * from here on a device of this list may say the next yes. Else a browser that was let in once would be
+ * shut for good after its next sign-out.
+ */
+async function followList(tx: Tx, { accountId, sessionId, store }: OfStore): Promise<void> {
+  // index: chat_devices_session, chat_identities_current, chat_stores_pkey
+  await tx.execute<never>(
+    sql`update chat_stores s set aside_identity = i.identity from chat_identities i
+        where s.account_id = ${accountId}::uuid and s.id = ${store}::uuid
+          and i.account_id = s.account_id and i.state = 'current'
+          and s.aside_identity is distinct from i.identity
+          and exists (select 1 from chat_devices d
+                      where d.session_id = ${sessionId}::uuid and d.account_id = s.account_id
+                        and d.status = 'active')`,
+  );
+}
+
+/** Aside, and still to be opened: for thirty days, or at any time where a yes was given before. */
+const mayBeOpened = (now: Date) =>
+  sql`(s.aside_at > ${at(after(now, -PROTECTED_LIMITS.storeAsideSeconds))} or s.opened_at is not null)`;
+
+/**
+ * Those that are over take no room, and only some new ones come in a day: else somebody with a session could
+ * use it up for good.
+ */
+async function hasRoom(tx: Tx, accountId: Uuid, most: number, now: Date): Promise<boolean> {
+  // index: chat_stores_pkey
+  const [row] = await tx.execute<{ count: number; fresh: number }>(
+    sql`select count(*) filter (where s.aside_at is null or ${mayBeOpened(now)})::int as count,
+               count(*) filter (where s.known_at > ${at(after(now, -DAY_SECONDS))})::int as fresh
+        from chat_stores s where s.account_id = ${accountId}::uuid`,
+    'objects',
+  );
+  return (row?.count ?? 0) < most && (row?.fresh ?? 0) < PROTECTED_LIMITS.newStoresPerDay;
 }
 
 /**
  * In the transaction that ends sessions, after they are gone. `keep`: "Log out everywhere", and the store
  * of the page that pressed. `sessionId`: one session was ended from another device. One that is set aside
- * already keeps its own thirty days.
+ * already keeps its own thirty days, and one that a yes had opened gets new ones.
  *
  * A backup knows nothing of it, so the application writes the answer beside its backups, sealed, for it
- * names an account; `replayStoresAside` takes it back in after a restore. It names at most
- * `storesKnownPerAccount` stores.
+ * names an account; `replayStoresAside` takes it back in after a restore. There is no end to how many it
+ * names, so an entry of a fixed size takes them in groups. Every yes before it is worth nothing any more.
  */
 export async function setStoresAside(
   tx: Tx,
@@ -170,16 +241,28 @@ export async function setStoresAside(
   const gone = await tx.execute<{ id: Uuid }>(
     sql`with held as (
           select id from chat_stores
-          where account_id = ${accountId}::uuid and aside_at is null and ${those}
+          where account_id = ${accountId}::uuid
+            and (aside_at is null or opened_at is not null) and ${those}
           order by id for update
         )
         update chat_stores s
-        set aside_at = ${at(now)}, asked_at = null, aside_identity = ${bytesOrNull(identity)}
+        set aside_at = ${at(now)}, aside_identity = ${bytesOrNull(identity)}, opened_at = null
         from held where s.account_id = ${accountId}::uuid and s.id = held.id
         returning s.id`,
     'objects',
   );
-  return { stores: gone.map(({ id }) => id), identity };
+  const stores = gone.map(({ id }) => id);
+  await forgetAsks(tx, accountId, stores);
+  return { stores, identity };
+}
+
+async function forgetAsks(tx: Tx, accountId: Uuid, stores: readonly Uuid[]): Promise<void> {
+  if (stores.length === 0) return;
+  // index: chat_store_asks_pkey
+  await tx.execute<never>(
+    sql`delete from chat_store_asks
+        where account_id = ${accountId}::uuid and store_id = any(${idList(stores)})`,
+  );
 }
 
 /**
@@ -194,62 +277,108 @@ export async function replayStoresAside(
   const { accountId, stores, identity, now } = input;
   if (stores.length === 0) return 0;
   // index: chat_stores_pkey
-  const done = await tx.execute<never>(
+  const done = await tx.execute<{ id: Uuid }>(
     sql`insert into chat_stores as s (account_id, id, aside_at, aside_identity)
         select ${accountId}::uuid, given.id, ${at(now)}, ${bytesOrNull(identity)}
         from (select distinct unnest(${idList(stores)}) as id order by id) given
         on conflict (account_id, id) do update
-          set aside_at = excluded.aside_at, aside_identity = excluded.aside_identity, asked_at = null
-          where s.aside_at is null`,
+          set aside_at = excluded.aside_at, aside_identity = excluded.aside_identity,
+              opened_at = null
+          where s.aside_at is null or s.opened_at is not null
+        returning s.id`,
+    'objects',
+  );
+  await forgetAsks(
+    tx,
+    accountId,
+    done.map(({ id }) => id),
+  );
+  return done.length;
+}
+
+/**
+ * After a restore: thirty days from now for every store that was set aside after `asideAfter`, which is
+ * thirty days before the backup. One may have been opened since, and the database does not know it. May be
+ * said again.
+ */
+export async function renewStoresAside(
+  tx: Tx,
+  { asideAfter, now }: { asideAfter: Date; now: Date },
+): Promise<number> {
+  // Read whole: once after a restore, while nobody is served.
+  const done = await tx.execute<never>(
+    sql`update chat_stores set aside_at = ${at(now)}
+        where aside_at > ${at(asideAfter)} and opened_at is null`,
   );
   return done.rowCount ?? 0;
 }
 
-/** The stores that wait for a yes, the one that asked last first. For a session with a listed device. */
+/**
+ * The sessions that wait for a yes, each with its store, the one that asked last first. For a session with
+ * a listed device. The application leaves out those whose session is over, and says when the others signed
+ * in.
+ */
 export async function readStoresAside(
   tx: Tx,
   input: { accountId: Uuid; sessionId: Uuid; now: Date },
-): Promise<{ store: Uuid; asideAt: Date; askedAt: Date }[]> {
+): Promise<StoreAside[]> {
   const { accountId, now } = input;
   if ((await holdDeviceOfSession(tx, input)) === null) return [];
   // index: chat_stores_pkey, chat_identities_current
-  const rows = await tx.execute<{ store: Uuid; asideAt: Date; askedAt: Date }>(
-    sql`select s.id as store, s.aside_at as "asideAt", s.asked_at as "askedAt" from chat_stores s
+  const rows = await tx.execute<
+    Omit<StoreAside, 'browser'> & { name: string | null; system: string | null }
+  >(
+    sql`select s.id as store, s.aside_at as "asideAt", a.asked_at as "askedAt",
+               a.session_id as session, a.browser as name, a.system
+        from chat_stores s
         join chat_identities i on i.account_id = s.account_id and i.state = 'current'
                               and i.identity = s.aside_identity
-        where s.account_id = ${accountId}::uuid and s.asked_at is not null
-          and s.aside_at > ${at(after(now, -PROTECTED_LIMITS.storeAsideSeconds))}
-        order by s.asked_at desc`,
+        join chat_store_asks a on a.account_id = s.account_id and a.store_id = s.id
+                              and a.opened_at is null
+        where s.account_id = ${accountId}::uuid and ${mayBeOpened(now)}
+        order by a.asked_at desc`,
     'objects',
   );
-  return rows.map(({ store, asideAt, askedAt }) => ({
-    store,
-    asideAt: new Date(asideAt),
-    askedAt: new Date(askedAt),
+  return rows.map(({ store, session, asideAt, askedAt, name, system }) => ({
+    ...{ store, session, asideAt: new Date(asideAt), askedAt: new Date(askedAt) },
+    browser: name === null || system === null ? null : { name, system },
   }));
 }
 
 /**
- * Gives a store its part again. Only for a session with a device of the very list that was current when
- * the store was set aside: whoever has the mailbox alone can sign in and begin a new list, and gets
- * nothing by that.
+ * Gives a store its part again, in the session that asked, `forSession`, as the question named it.
+ * Only for a session with a device of the very list that was current when the store was set aside: whoever
+ * has the mailbox alone can sign in and begin a new list, and gets nothing by that. The application makes
+ * sure that `forSession` lives, and holds its row as with the part.
  */
 export async function openStore(
   tx: Tx,
-  input: { accountId: Uuid; sessionId: Uuid; store: Uuid; now: Date },
+  input: { accountId: Uuid; sessionId: Uuid; store: Uuid; forSession: Uuid; now: Date },
 ): Promise<{ ok: true } | { ok: false; code: 'device_not_active' | 'not_found' }> {
-  const { accountId, store, now } = input;
+  const { accountId, store, forSession, now } = input;
   if ((await holdDeviceOfSession(tx, input)) === null) {
     return { ok: false, code: 'device_not_active' };
   }
   // index: chat_stores_pkey, chat_identities_current
-  const opened = await tx.execute<never>(
-    sql`update chat_stores s set aside_at = null, aside_identity = null, asked_at = null
-        from chat_identities i
-        where s.account_id = ${accountId}::uuid and s.id = ${store}::uuid
-          and s.aside_at > ${at(after(now, -PROTECTED_LIMITS.storeAsideSeconds))}
-          and i.account_id = s.account_id and i.state = 'current'
-          and i.identity = s.aside_identity`,
+  const held = await tx.execute<{ one: number }>(
+    sql`select 1 as one from chat_stores s
+        join chat_identities i on i.account_id = s.account_id and i.state = 'current'
+                              and i.identity = s.aside_identity
+        where s.account_id = ${accountId}::uuid and s.id = ${store}::uuid and ${mayBeOpened(now)}
+        for no key update of s`,
+    'objects',
   );
-  return (opened.rowCount ?? 0) === 1 ? { ok: true } : { ok: false, code: 'not_found' };
+  if (held.length === 0) return { ok: false, code: 'not_found' };
+  // index: chat_store_asks_pkey
+  const opened = await tx.execute<never>(
+    sql`update chat_store_asks set opened_at = ${at(now)}
+        where account_id = ${accountId}::uuid and store_id = ${store}::uuid
+          and session_id = ${forSession}::uuid and opened_at is null`,
+  );
+  if ((opened.rowCount ?? 0) === 0) return { ok: false, code: 'not_found' };
+  await tx.execute<never>(
+    sql`update chat_stores set opened_at = ${at(now)}
+        where account_id = ${accountId}::uuid and id = ${store}::uuid`,
+  );
+  return { ok: true };
 }

@@ -28,24 +28,47 @@ impl Role {
 pub struct Person {
     pub role: Role,
     /// Which change of roles gave it: the smaller, the longer in the role. It decides who follows.
-    pub since: u32,
+    pub since: u64,
     /// The list the group goes by: identity and number. None for the invited alone.
     pub list: Option<(Hash, u32)>,
 }
 
 impl Person {
-    fn write(&self, w: Writer) -> Writer {
+    fn is_wide(&self) -> bool {
+        u32::try_from(self.since).is_err()
+    }
+    fn write(&self, w: Writer, version: u16) -> Writer {
         let list = self
             .list
             .map(|(identity, n)| Writer::default().raw(&identity).u32(n).done());
-        w.u8(self.role as u8).u32(self.since).opt(list.as_deref())
+        let w = w.u8(self.role as u8);
+        let w = match version {
+            WIDE => w.u64(self.since),
+            _ => w.u32(self.since as u32),
+        };
+        w.opt(list.as_deref())
     }
-    fn read(r: &mut Reader<'_>) -> Result<Self> {
+    fn read(r: &mut Reader<'_>, version: u16) -> Result<Self> {
         Ok(Self {
             role: Role::read(r.u8()?)?,
-            since: r.u32()?,
+            since: match version {
+                WIDE => r.count()?,
+                _ => r.u32()?.into(),
+            },
             list: r.opt(|r| Ok((r.array()?, r.u32()?)))?,
         })
+    }
+}
+
+/// The version of a roster, and of a change of one, in which the numbers have 64 bits. It is written only where
+/// one of them needs it, and read only there: so every other roster, those of two people above all, stays as it was.
+const WIDE: u16 = 2;
+
+fn version_of<'a>(mut people: impl Iterator<Item = &'a Person>) -> u16 {
+    if people.any(Person::is_wide) {
+        WIDE
+    } else {
+        1
     }
 }
 
@@ -55,20 +78,24 @@ pub struct Roster(pub BTreeMap<Id, Person>);
 
 impl Roster {
     pub fn bytes(&self) -> Vec<u8> {
+        let version = version_of(self.0.values());
         let people = self
             .0
             .iter()
             .fold(Writer::default(), |w, (account, person)| {
-                person.write(w.raw(account))
+                person.write(w.raw(account), version)
             });
-        Writer::new(Format::Roster).vec(&people.done()).done()
+        Writer::of_version(Format::Roster, version)
+            .vec(&people.done())
+            .done()
     }
 
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(Format::Roster, bytes, max::ROSTER)?;
-        let people = r.list(GROUP_PEOPLE, |r| Ok((r.id()?, Person::read(r)?)))?;
+        let (mut r, version) = Reader::up_to(Format::Roster, WIDE, bytes, max::ROSTER)?;
+        let people = r.list(GROUP_PEOPLE, |r| Ok((r.id()?, Person::read(r, version)?)))?;
         r.end()?;
-        if !people.windows(2).all(|two| two[0].0 < two[1].0) {
+        let is_right = version_of(people.iter().map(|(_, person)| person)) == version;
+        if !is_right || !people.windows(2).all(|two| two[0].0 < two[1].0) {
             return Err(Error::Malformed);
         }
         Ok(Self(people.into_iter().collect()))
@@ -87,22 +114,27 @@ impl Roster {
             .filter(|(a, p)| self.0.get(*a) != Some(p))
             .map(|(a, p)| (a, Some(p)));
         let all: BTreeMap<&Id, Option<&Person>> = gone.chain(new).collect();
+        let version = version_of(all.values().copied().flatten());
         let people = all
             .into_iter()
             .fold(Writer::default(), |w, (account, person)| {
-                let person = person.map(|p| p.write(Writer::default()).done());
+                let person = person.map(|p| p.write(Writer::default(), version).done());
                 w.raw(account).opt(person.as_deref())
             });
-        Writer::new(Format::RosterChange).vec(&people.done()).done()
+        Writer::of_version(Format::RosterChange, version)
+            .vec(&people.done())
+            .done()
     }
 
     pub fn changed(&self, change: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(Format::RosterChange, change, max::ROSTER)?;
+        let (mut r, version) = Reader::up_to(Format::RosterChange, WIDE, change, max::ROSTER)?;
         let people = r.list(2 * GROUP_PEOPLE, |r| {
-            Ok((r.array::<16>()?, r.opt(Person::read)?))
+            Ok((r.array::<16>()?, r.opt(|r| Person::read(r, version))?))
         })?;
         r.end()?;
-        if !people.windows(2).all(|two| two[0].0 < two[1].0) {
+        let new = people.iter().filter_map(|(_, person)| person.as_ref());
+        let is_right = version_of(new) == version;
+        if !is_right || !people.windows(2).all(|two| two[0].0 < two[1].0) {
             return Err(Error::Malformed);
         }
         let mut after = self.clone();
@@ -177,10 +209,10 @@ impl Roster {
         all.all(|(account, person)| person.since == self.since_or(next, account, person.role))
     }
     /// The number of somebody whom a change from here gives this role.
-    pub fn since_with(&self, account: &Id, role: Role) -> u32 {
+    pub fn since_with(&self, account: &Id, role: Role) -> u64 {
         self.since_or(self.next_since(), account, role)
     }
-    fn since_or(&self, next: u32, account: &Id, role: Role) -> u32 {
+    fn since_or(&self, next: u64, account: &Id, role: Role) -> u64 {
         let same = self.0.get(account).filter(|old| old.role == role);
         same.map_or(next, |old| old.since)
     }
@@ -213,7 +245,7 @@ impl Roster {
     }
 
     /// The number a change gives to everybody whose role it changes.
-    pub fn next_since(&self) -> u32 {
+    pub fn next_since(&self) -> u64 {
         let last = self.0.values().map(|p| p.since).max();
         last.map_or(1, |last| last.saturating_add(1))
     }

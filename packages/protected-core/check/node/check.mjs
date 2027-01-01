@@ -221,6 +221,8 @@ assert.deepEqual(
   r.people.map(({ role }) => role),
   ['owner', 'admin', 'member', 'invited', 'invited'],
 );
+assert.deepEqual(checks.readRoster(bytes(r.wide)), { people: r.wide_people });
+assert.ok(r.wide_people.some(({ since }) => since === Number.MAX_SAFE_INTEGER));
 const everybody = checks.readRoster(bytes(r.full)).people;
 assert.equal(new Set(everybody.map(({ account }) => account)).size, 1_000);
 for (const { what, code, roster } of r.refused) {

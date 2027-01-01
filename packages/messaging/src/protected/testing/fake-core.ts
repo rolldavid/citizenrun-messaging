@@ -133,6 +133,8 @@ export function fittingPeople(
   return { fit, waiting };
 }
 
+/** States of a group in which own devices came in, the newest ones. */
+const ENTERED_KEPT = 16;
 const GROUP_ROOM = [PROTECTED_LIMITS.groupDevices, PROTECTED_LIMITS.groupPeople] as const;
 
 type Answer = { is: 'answer'; request: Uuid; hash: string; welcome: string; secret: string };
@@ -173,6 +175,7 @@ type Tree = {
   keys: string;
   epoch: number;
   members: Member[];
+  moment: string;
   by: DeviceRef;
 };
 type Roster = { is: 'roster'; people: RosterMember[] };
@@ -275,6 +278,12 @@ type StoredChat = {
   waitsForYes: boolean;
   /** The place at which this device was let in, while the yes is open. */
   askedAt?: number;
+  /** The same for all devices in one state of the group, and for no other state. */
+  moment: string;
+  /** Of a group: the states in which an own device came in, the newest last. */
+  entered: { place: number; moment: string }[];
+  /** The epoch with which this device was taken out. */
+  outAt?: number;
   running: number;
   /** Own texts that were not read back yet, with their running numbers. */
   onTheirWay: { message: Uuid; running: number }[];
@@ -840,8 +849,33 @@ function fakeCore(
     return !change.remove.every(onlyLeaves);
   };
 
-  const openRequest = (chat: StoredChat): ChatRequest | null =>
-    chat.waitsForYes ? { period: chat.binding.period, place: chat.askedAt ?? 0 } : null;
+  const openRequest = (chat: StoredChat): ChatRequest | null => {
+    if (!chat.waitsForYes) return null;
+    const moment = chat.entered.at(-1)?.moment;
+    const { period } = chat.binding;
+    return { period, place: chat.askedAt ?? 0, ...(moment === undefined ? {} : { moment }) };
+  };
+  const saidOf = (chat: StoredChat): ChatRequest | null => {
+    const last = chat.entered.at(-1);
+    if (chat.waitsForYes || chat.state === 'starting' || last === undefined) return null;
+    return { period: chat.binding.period, ...last };
+  };
+  /** Whether a yes to `request` is one to what is open here. */
+  const isOpen = (chat: StoredChat, request: ChatRequest | null): boolean => {
+    if (chat.entered.length > 0) {
+      return chat.entered.some(({ moment }) => moment === request?.moment);
+    }
+    const open = openRequest(chat);
+    return (
+      request?.period === open?.period &&
+      request?.place === open?.place &&
+      request?.moment === undefined
+    );
+  };
+  const enters = (chat: StoredChat, place: number): void => {
+    if (chat.binding.kind !== 'group') return;
+    chat.entered = [...chat.entered, { place, moment: chat.moment }].slice(-ENTERED_KEPT);
+  };
 
   const wholeOf = (chatId: Uuid, now: number, room: readonly Uuid[] | null = null): ChatStatus => {
     const chat = chatOf(chatId);
@@ -864,6 +898,7 @@ function fakeCore(
       chat: chatId,
       state,
       request: openRequest(chat),
+      said: saidOf(chat),
       period: chat.binding.period,
       epoch: chat.epoch,
       place: chat.place,
@@ -886,9 +921,10 @@ function fakeCore(
   };
 
   const briefOf = (chatId: Uuid, now: number): ChatBrief => {
-    const { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt } =
-      wholeOf(chatId, now);
-    return { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
+    const whole = wholeOf(chatId, now);
+    const { chat, state, request, said = null, period, epoch, place } = whole;
+    const { waitsFor, isChangeNeeded, renewAt } = whole;
+    return { chat, state, request, said, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
   };
 
   /** With which package a device is brought in. */
@@ -1016,6 +1052,7 @@ function fakeCore(
       binding: { ...chat.binding, roster: plain(people) },
       members,
       epoch: chat.epoch + 1,
+      moment: fakeHash(JSON.stringify([chat.moment, change.id])),
       anew: [...chat.anew, ...change.added.map(keyOf)],
     };
   };
@@ -1026,8 +1063,10 @@ function fakeCore(
       return null;
     }
     const { roster: people, ...binding } = after.binding;
-    const { epoch, keys, members } = after;
-    const tree = toBytes({ is: 'tree', binding, keys, epoch, members, by: me() } satisfies Tree);
+    const { epoch, keys, members, moment } = after;
+    const tree = toBytes({
+      ...{ is: 'tree', binding, keys, epoch, members, moment, by: me() },
+    } satisfies Tree);
     const roster = toBytes({
       is: 'roster',
       people: plain(people) as RosterMember[],
@@ -1393,19 +1432,23 @@ function fakeCore(
         ...chat,
         binding: { ...chat.binding, roster },
         state: 'out',
+        outAt: after.epoch,
+        entered: roster.some((person) => person.account === account) ? chat.entered : [],
         pending: null,
       });
       return { type: 'out', place: envelope.place, by: change.by };
     }
     // What was known of somebody who is taken out does not hold when they come back.
     const stays = (of: Uuid): boolean => roleOf(after.binding.roster, of) !== null;
-    chats.set(chatId, {
+    const next = {
       ...after,
       leaving: after.leaving.filter(stays),
       stopped: after.stopped.filter((one) => stays(one.account)),
       pending: null,
       renewAt: isOwn ? now + renewEvery(after.members.length) : after.renewAt,
-    });
+    };
+    if (change.added.some((member) => member.account === account)) enters(next, envelope.place);
+    chats.set(chatId, next);
     return {
       type: 'change',
       place: envelope.place,
@@ -2059,6 +2102,8 @@ function fakeCore(
             members: [{ ...me(), deviceClass }],
             state: 'starting',
             waitsForYes: old?.waitsForYes ?? false,
+            moment: fakeHash(JSON.stringify([start.chat, start.period, id()])),
+            entered: old === undefined || isLost(old) ? [] : old.entered,
             running: old?.running ?? 0,
             onTheirWay: [],
             markKeys: old?.markKeys ?? {},
@@ -2110,6 +2155,7 @@ function fakeCore(
                   roster: null,
                   id: id(),
                 });
+          enters(chat, place);
           chats.set(start.chat, chat);
           chat.absent = (needed(chat, start.now)?.add ?? []).map(keyOf);
           return {
@@ -2152,9 +2198,7 @@ function fakeCore(
       acceptRequest: (chat, request, now) =>
         call(() => {
           const found = chatOf(chat);
-          const open = openRequest(found);
-          const isOther = request?.period !== open?.period || request?.place !== open?.place;
-          if (open !== null && isOther) return refuse('request_changed');
+          if (found.waitsForYes && !isOpen(found, request)) return refuse('request_changed');
           found.waitsForYes = false;
           delete found.askedAt;
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
@@ -2357,9 +2401,9 @@ function fakeCore(
           const found = chatOf(chat);
           readsOn(found);
           found.place = Math.max(found.place, toPlace);
-          // One that was taken out has no group that could break.
-          if (lostChange && found.state !== 'out') {
-            found.state = 'broken';
+          if (lostChange) {
+            // One that was taken out has no group that could break.
+            if (found.state !== 'out') found.state = 'broken';
             found.isBehind = true;
           }
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
@@ -2541,9 +2585,13 @@ function fakeCore(
   function readsOn({ state }: StoredChat): void {
     if (state === 'starting') refuse('change_pending');
   }
-  /** Each step up takes a place, so no number is higher than the place at which somebody comes in. */
-  function checkNumbers({ kind, roster }: ChatBinding, place: number): void {
-    const isMadeUp = ({ since }: RosterMember): boolean => since < 1 || since > place;
+  /**
+   * Each step up takes a place, so in the first period no number is higher than the place at which somebody comes
+   * in. After the server was set back the next period begins at a lower place and keeps the numbers.
+   */
+  function checkNumbers({ kind, roster, period }: ChatBinding, place: number): void {
+    const highest = place + (period > 1 ? PROTECTED_LIMITS.numbersAhead : 0);
+    const isMadeUp = ({ since }: RosterMember): boolean => since < 1 || since > highest;
     if (kind === 'group' && roster.some(isMadeUp)) refuse('change_refused');
   }
   function isLost(chat: StoredChat): boolean {
@@ -2599,9 +2647,10 @@ function fakeCore(
           ? fromBytes<Text>(envelope.bytes, 'text').from
           : null,
       };
-      // A device that was taken out waits to be let in, whatever the others change meanwhile.
-      if (envelope.kind === 'change' && chat.state !== 'out') {
-        chat.state = 'broken';
+      if (envelope.kind === 'change') {
+        // Whoever is out stays out, and has missed what the others did meanwhile.
+        if (chat.state === 'out') chat.isBehind = true;
+        else chat.state = 'broken';
       }
     }
     const read = chatOf(envelope.chat);
@@ -2684,14 +2733,18 @@ function fakeCore(
     }
     if (used !== undefined) own.usedPackages.push(used);
     const isByOthers = binding.kind !== 'own' && tree.by.account !== account;
-    const isPutIn = isByOthers && old !== undefined && !hasSaidSo && wasOut(old, binding);
+    const isAnew = old !== undefined && wasOut(old, binding, tree.epoch);
+    const isPutIn = isByOthers && !hasSaidSo && isAnew;
     const waitsForYes = old === undefined ? isByOthers : old.waitsForYes || isPutIn;
     const at = tree.members.findIndex(isMine);
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
-    chats.set(binding.chat, {
+    const joined: StoredChat = {
       binding,
       keys: tree.keys,
       epoch: tree.epoch,
+      moment: tree.moment,
+      // A yes of before is none to this.
+      entered: old === undefined || isAnew ? [] : old.entered,
       sent: old?.sent ?? 0,
       place: join.place,
       members: tree.members,
@@ -2722,17 +2775,28 @@ function fakeCore(
       isBehind: false,
       takes: null,
       before: null,
-    });
+    };
+    enters(joined, join.place);
+    chats.set(binding.chat, joined);
     forgetShown(binding.chat);
   }
-  /** Whether the person was out of a group since. */
-  function wasOut(old: StoredChat, { kind, roster }: ChatBinding): boolean {
+  /** Whether the person was out of a group since, or may have been: a number can come again. */
+  function wasOut(old: StoredChat, next: ChatBinding, epoch: number): boolean {
+    const { kind, roster } = next;
     const own = (people: People) => people.find((person) => person.account === account);
     const [before, now] = [own(old.binding.roster), own(roster)];
     if (kind !== 'group') return false;
     if (before === undefined || now === undefined) return true;
     const isSame = before.role === now.role || old.leaving.includes(account);
-    return before.since !== now.since && isSame;
+    if (before.since !== now.since && isSame) return true;
+    // The first number is given once. Any other can be a new one, unless every change up to here was read. Within
+    // a period the epoch says so, for a place is the server's word.
+    const known = old.outAt ?? old.epoch;
+    const isNext =
+      next.period === old.binding.period
+        ? epoch === known || epoch === known + 1
+        : next.previousPlace === old.place;
+    return now.since > 1 && !(isNext && old.state !== 'broken' && !old.isBehind);
   }
   /**
    * A period gives nobody a role: its people follow from those known here, or the person says yes. In an own

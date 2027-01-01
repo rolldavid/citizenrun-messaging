@@ -6,7 +6,10 @@ tools=$ANDROID_HOME/cmdline-tools/latest/bin
 emulator=$ANDROID_HOME/emulator/emulator
 adb=$ANDROID_HOME/platform-tools/adb
 image='system-images;android-36;google_apis;x86_64'
-boot_seconds=600
+app=org.example.protectedcorecheck
+# One start takes less than a minute as a rule. One that takes this long is given up and made anew.
+boot_seconds=300
+starts=3
 
 npx expo prebuild --platform android --no-install --clean
 (cd android && ./gradlew :app:assembleRelease -PreactNativeArchitectures=x86_64 --no-daemon --quiet)
@@ -22,8 +25,7 @@ yes | "$tools/sdkmanager" "$image" emulator platform-tools > /dev/null || true
 ANDROID_AVD_HOME=$(mktemp -d)
 export ANDROID_AVD_HOME
 log=$ANDROID_AVD_HOME/emulator.log
-echo no | "$tools/avdmanager" create avd --force --name check --package "$image"
-"$emulator" -list-avds
+running=
 
 # On a busy machine adb loses the emulator now and then. A start in which that happened does not count and
 # is made again. A call that has no end while the emulator still answers another one is no such case: the
@@ -47,44 +49,84 @@ EOF
 chmod +x "$ANDROID_AVD_HOME/adb"
 adb=$ANDROID_AVD_HOME/adb
 
-"$emulator" -avd check -no-window -no-audio -no-boot-anim -no-snapshot \
-  -gpu swiftshader_indirect > "$log" 2>&1 &
-running=$!
-
+tell() {
+  echo '--- the end of the log of the emulator'
+  tail -60 "$log" || true
+  echo '--- devices and room on the disk'
+  "$adb" devices || true
+  df -h "$ANDROID_AVD_HOME" || true
+}
+end_emulator() {
+  [ -n "$running" ] || return 0
+  kill "$running" 2> /dev/null || true
+  ending=0
+  while kill -0 "$running" 2> /dev/null && [ "$ending" -lt 30 ]; do
+    sleep 1
+    ending=$((ending + 1))
+  done
+  kill -9 "$running" 2> /dev/null || true
+  wait "$running" 2> /dev/null || true
+  running=
+}
 finish() {
   code=$?
   trap - EXIT
   if [ "$code" -ne 0 ]; then
-    echo '--- the end of the log of the emulator'
-    tail -60 "$log"
-    echo '--- devices and room on the disk'
-    "$adb" devices || true
-    df -h "$ANDROID_AVD_HOME" || true
+    tell
   fi
-  kill "$running" 2> /dev/null || true
-  wait "$running" 2> /dev/null || true
+  end_emulator
   rm -r "$ANDROID_AVD_HOME" || true
   exit "$code"
 }
 trap finish EXIT
 
-waited=0
-until [ "$("$adb" shell getprop sys.boot_completed 2> /dev/null || true)" = 1 ]; do
-  if ! kill -0 "$running" 2> /dev/null; then
-    echo 'the emulator ended by itself'
-    exit 1
-  fi
-  if [ "$waited" -ge "$boot_seconds" ]; then
-    echo "the emulator did not start within $boot_seconds seconds"
-    exit 1
-  fi
-  sleep 2
-  waited=$((waited + 2))
-done
-echo "the emulator started after about $waited seconds"
+boot() { "$adb" shell cat /proc/sys/kernel/random/boot_id; }
+as_root() {
+  "$adb" root || return 1
+  sleep 3
+  LIMIT=120 "$adb" wait-for-device || return 1
+  booted=$(boot)
+  [ -n "$booted" ]
+}
 
-LIMIT=300 "$adb" install android/app/build/outputs/apk/release/app-release.apk
-app=org.example.protectedcorecheck
+# A new emulator, until Android has started in it, obeys as root and has the application.
+start_emulator() {
+  echo no | "$tools/avdmanager" create avd --force --name check --package "$image" || return 1
+  "$emulator" -avd check -no-window -no-audio -no-boot-anim -no-snapshot \
+    -gpu swiftshader_indirect > "$log" 2>&1 &
+  running=$!
+  began=$(date +%s)
+  until [ "$("$adb" shell getprop sys.boot_completed 2> /dev/null || true)" = 1 ]; do
+    if ! kill -0 "$running" 2> /dev/null; then
+      echo 'the emulator ended by itself'
+      return 1
+    fi
+    if [ $(($(date +%s) - began)) -ge "$boot_seconds" ]; then
+      echo "the emulator did not start within $boot_seconds seconds"
+      return 1
+    fi
+    sleep 2
+  done
+  echo "the emulator started after about $(($(date +%s) - began)) seconds"
+  as_root || return 1
+  rm -f "$lost"
+  LIMIT=300 "$adb" install android/app/build/outputs/apk/release/app-release.apk && return 0
+  # Refused by an emulator that is there, it is no fault of the start, and another start hides nothing.
+  [ -s "$lost" ] || exit 1
+  return 1
+}
+
+# Only the start of the machine is made again. What the application does in it counts from its first round.
+start=1
+until start_emulator; do
+  echo "start $start of the emulator failed"
+  [ "$start" -lt "$starts" ] || exit 1
+  tell
+  end_emulator
+  "$adb" kill-server || true
+  start=$((start + 1))
+done
+
 silent=$PWD/silent
 mkdir -p "$silent"
 
@@ -182,13 +224,6 @@ tend() {
   esac
 }
 
-boot() { "$adb" shell cat /proc/sys/kernel/random/boot_id; }
-as_root() {
-  "$adb" root
-  sleep 3
-  LIMIT=120 "$adb" wait-for-device
-  booted=$(boot)
-}
 reach() {
   [ "$("$adb" get-state 2> /dev/null || true)" != device ] || return 0
   echo "round $1, the emulator is not there"
@@ -202,7 +237,6 @@ reach() {
   fi
 }
 
-as_root
 failed=0
 halted=
 again=0

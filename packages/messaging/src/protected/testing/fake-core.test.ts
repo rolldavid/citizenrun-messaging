@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type {
   ChangeInput,
+  ChatRequest,
   StartInput,
   DevicePackage,
   Envelope,
@@ -1103,10 +1104,10 @@ describe('the core of tests', () => {
       missingBefore: 0,
     });
 
-    // Without a roster the server's numbers count, but none is higher than the place of the start.
+    // Without a roster the server's numbers count, but none is a million above the place of the start.
     for (const core of [ann, ben]) core.keep((await core.core.chats.forget(group)).writes);
-    await expect(begin(1, 3)).rejects.toMatchObject({ code: 'change_refused' });
-    await begin(1, 2);
+    await expect(begin(1, 1_000_003)).rejects.toMatchObject({ code: 'change_refused' });
+    await begin(1, 1_000_002);
   });
 
   it('goes by an answer only for what it made last', async () => {
@@ -1331,18 +1332,24 @@ describe('the core of tests', () => {
     const back = await putIn(null);
     cat.keep((await back()).writes);
     await isAsked();
-    // Her yes lasts through a loss, and not through being out.
+    // Her yes lasts while her device reads on, and not through being out. After a loss it cannot tell: her
+    // number is not the first one, and whoever comes again can get the same.
     cat.keep((await saysYes(cat.core, group)).writes);
+    const further = await putIn(null);
+    await cat.read(group);
+    cat.keep((await further()).writes);
+    expect((await cat.core.chats.status(group, NOW)).state).toBe('active');
     cat.keep((await cat.core.chats.skip(group, place + 1, true, NOW)).writes);
     cat.keep((await (await putIn(null))()).writes);
-    expect((await cat.core.chats.status(group, NOW)).state).toBe('active');
+    await isAsked();
+    cat.keep((await saysYes(cat.core, group)).writes);
     const anew = await putIn('member');
     await cat.read(group);
     cat.keep((await anew()).writes);
     await isAsked();
     // A yes to that one counts no more once she was taken out and put in again, in the same period.
     const shown = (await cat.core.chats.status(group, NOW)).request;
-    expect(shown).toEqual({ period: 1, place });
+    expect(shown).toMatchObject({ period: 1, place, moment: expect.any(String) as string });
     const other = await putIn('member');
     await cat.read(group);
     cat.keep((await other()).writes);
@@ -1353,7 +1360,112 @@ describe('the core of tests', () => {
     await isAsked();
     const { status } = await saysYes(cat.core, group);
     expect(status).toMatchObject({ state: 'active', request: null });
+    // Her device is out and has read it. That she was taken out and put in again after that, under the same
+    // number, is hidden by no false place: the epoch of the group says it.
+    await putIn(null);
+    await cat.read(group);
+    const read = place;
+    const last = await putIn('member');
+    place = read + 1;
+    cat.keep((await last()).writes);
+    await isAsked();
+    await expect(
+      cat.core.chats.acceptRequest(group, status.said ?? null, NOW),
+    ).rejects.toMatchObject({ code: 'request_changed' });
     expect((await ben.core.chats.status(group, NOW)).state).not.toBe('request');
+  });
+
+  it('takes a yes only to the invitation it was said to, on whichever own device', async () => {
+    const { server, ann, group } = await three();
+    await ann.taken(group);
+    const phone = await first(server, newId());
+    const { account } = phone.core.device;
+    await phone.learn(ANN);
+    await phone.learn(BEN);
+    await phone.learn(CAT);
+    const own = async (): Promise<Device> => {
+      const made = await device(server, account);
+      const entries = server.entries.get(account) ?? [];
+      const code = await made.core.link.show(NOW, entries);
+      const { request } = await phone.core.link.read(code.text, code.offer, NOW);
+      const approval = await phone.core.link.approve(request, NOW);
+      phone.keep(approval.writes);
+      await phone.publish(approval.entry);
+      const { place } = server.add(account, 'change', approval.ownChange.change);
+      await phone.read(account);
+      const expected = { chat: account, kind: 'own', period: 1, people: [account] } as const;
+      const join = { ...cutFor(approval.ownChange.invitation, made), place, expected };
+      const all = server.entries.get(account) ?? [];
+      const done = await made.core.link.finish(
+        { entries: all, answer: approval.answer, join },
+        NOW,
+      );
+      made.keep(done.writes);
+      await phone.send(account, { t: 'own_summary', contacts: 0, chats: 0 });
+      await phone.read(account);
+      await made.read(account);
+      for (const of of [ANN, BEN, CAT]) await made.learn(of);
+      return made;
+    };
+    const [tablet, laptop] = [await own(), await own()];
+    await tablet.learn(account);
+    await ann.learn(account);
+    const comes = async (one: Device, role: 'member' | null) => {
+      const made = (await one.core.packages.make(1, false, NOW)).packages[0];
+      const change = await ann.core.chats.change({
+        chat: group,
+        add: [{ ...refOf(one), package: made?.package ?? new Uint8Array() }],
+        remove: [],
+        roster: role === null ? [] : [{ account, role }],
+        invites: [account],
+        now: NOW,
+      });
+      ann.keep(change.writes);
+      const { place } = server.add(group, 'change', change.prepared.change);
+      await ann.read(group);
+      const expected = { chat: group, kind: 'group', period: 1, people: null } as const;
+      const invitation = cutFor(change.prepared.invitation, one);
+      one.keep((await one.core.chats.join({ ...invitation, place, expected, now: NOW })).writes);
+      return (await one.core.chats.status(group, NOW)).request;
+    };
+    const hears = (one: Device, said: ChatRequest | null | undefined) =>
+      one.core.chats.acceptRequest(group, said ?? null, NOW);
+    const isOther = { code: 'request_changed' };
+
+    const shown = await comes(phone, 'member');
+    await comes(tablet, null);
+    await comes(laptop, null);
+    await phone.read(group);
+    expect((await phone.core.chats.status(group, NOW)).said).toBeNull();
+    const { status } = await hears(phone, shown);
+    expect(status).toMatchObject({ state: 'active', request: null });
+    for (const one of [tablet, laptop])
+      await expect(hears(one, shown)).rejects.toMatchObject(isOther);
+    await hears(laptop, status.said);
+    // The tablet has to read first that the laptop came in.
+    await expect(hears(tablet, status.said)).rejects.toMatchObject(isOther);
+    await tablet.read(group);
+    expect((await hears(tablet, status.said)).status.state).toBe('active');
+
+    // The server goes back behind a change that took the person out and in: the same place and number.
+    const all = [phone, tablet, laptop];
+    const out = await ann.core.chats.change({
+      chat: group,
+      add: [],
+      remove: all.map(refOf),
+      roster: [{ account, role: null }],
+      now: NOW,
+    });
+    ann.keep(out.writes);
+    const { place } = server.add(group, 'change', out.prepared.change);
+    await ann.read(group);
+    phone.keep((await phone.core.chats.skip(group, place, true, NOW)).writes);
+    const anew = await comes(phone, 'member');
+    expect(anew).toMatchObject({ place: place + 1, moment: expect.any(String) as string });
+    await expect(hears(phone, status.said)).rejects.toMatchObject(isOther);
+    await tablet.read(group);
+    expect((await tablet.core.chats.status(group, NOW)).said ?? null).toBeNull();
+    await hears(phone, anew);
   });
 
   it('lets nobody new into a group whom its own person did not name', async () => {

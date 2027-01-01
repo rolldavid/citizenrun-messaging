@@ -31,6 +31,8 @@ export const PROTECTED_LIMITS = {
   groupDevices: 3_000,
   /** Devices added to a running group with one change. A start may bring in all at once. */
   addPerChange: 100,
+  /** So far may the number of a role (`since`) be above the place, after a server was set back. */
+  numbersAhead: 1_000_000,
   /** Keys are renewed after this time, in chats where texts came since. */
   renewAfterSeconds: 14 * DAY,
   /** So many devices renew as soon as they are in. */
@@ -98,10 +100,17 @@ export const PROTECTED_LIMITS = {
   passkeyHeldSeconds: 120,
   /** So long the server still gives its part of a store that was set aside, after a proof. */
   storeAsideSeconds: 30 * DAY,
-  /** Browsers of one account whose stores the server knows. One more keeps its chats without its part. */
+  /**
+   * Browsers of one account whose stores the server knows, but for those that are over. One more keeps its
+   * chats without its part.
+   */
   storesPerAccount: 500,
   /** With those a restored server hears of again: after a backup it does not know them all. */
   storesKnownPerAccount: 1_000,
+  /** So many new ones an account brings in a day: whoever has a session for a while can not use up the rest. */
+  newStoresPerDay: 20,
+  /** Sessions that wait for a yes for one and the same store. One more is not asked about. */
+  askersPerStore: 10,
 } as const;
 
 /** The most bytes of each thing that travels. Whatever is larger is refused before it is read. */
@@ -141,7 +150,8 @@ export const PROTECTED_FORMATS = {
   deviceName: { number: 1, version: 1 },
   /** Version 2 of an entry with which a device comes onto the list, 1 of every other one. */
   listEntry: { number: 2, version: 2 },
-  roster: { number: 4, version: 1 },
+  /** Version 2 of a roster and of a change of one is written only where a number of a role needs 64 bits. */
+  roster: { number: 4, version: 2 },
   binding: { number: 5, version: 1 },
   /** Versions 1 and 2 are read as well. The part beside the encryption stays at version 1. */
   text: { number: 6, version: 3 },
@@ -155,7 +165,7 @@ export const PROTECTED_FORMATS = {
   record: { number: 15, version: 1 },
   logValue: { number: 16, version: 1 },
   linkOffer: { number: 17, version: 2 },
-  rosterChange: { number: 19, version: 1 },
+  rosterChange: { number: 19, version: 2 },
   logState: { number: 20, version: 1 },
   listHead: { number: 21, version: 1 },
   copyKey: { number: 22, version: 2 },
@@ -759,14 +769,24 @@ export type StoppedAccount = { account: Uuid; isClosed: boolean };
 /**
  * An invitation: the period, and the place in the queue at which this device was let in. Place 0: this was stored
  * by an older version, which did not note it.
+ * `moment`: of a group, the newest state in which a device of this person came in, by MLS's `epoch_authenticator`.
+ * Period and place come again after the server was set back, and this does not. It is for the own devices alone,
+ * inside the encrypted note between them: never in a log or an error, to the server or to other members. Not there
+ * in a chat of two, nor in what an older version stored.
  */
-export type ChatRequest = { period: number; place: number };
+export type ChatRequest = { period: number; place: number; moment?: Hash };
 
 export type ChatBrief = {
   chat: Uuid;
   state: ChatState;
   /** What the person is asked, in every state, as long as they have not said yes. */
   request: ChatRequest | null;
+  /**
+   * Of a group the person has said yes to: what the other own devices are told, and give to `acceptRequest`.
+   * Another one when one more of them came in: then it is told again. Null in a chat of two, as long as
+   * nobody has said yes here or an own start waits, and where an older version stored the group.
+   */
+  said?: ChatRequest | null;
   period: number;
   epoch: number;
   /** The last place read. */
@@ -1540,9 +1560,11 @@ export interface ProtectedCore {
     /**
      * The person's own yes to a request or to being in a group, in every state. From here on this device
      * may put something into the queue. Said again, or of a chat that was begun here, it changes nothing.
-     * Whoever was out of a group as a person and is put in again is asked anew.
-     * `request`: the one of the status that the person was shown. When another one is open by now this is
-     * `request_changed`, and nothing was said.
+     * Whoever was out of a group as a person and is put in again is asked anew. So is whoever may have been:
+     * this device has missed a change, or the server was set back.
+     * `request`: the one of the status that the person was shown, or what another own device `said`. When
+     * another one is open by now this is `request_changed`, and nothing was said. What another device said may
+     * also name a state this one has not read of yet: it counts here once that was read.
      */
     acceptRequest(chat: Uuid, request: ChatRequest | null, now: UnixSeconds): Promise<Joined>;
     /** Without anything to add or remove it renews the keys. */
@@ -1849,17 +1871,29 @@ export type PhoneCore = {
    */
   storeDirectory(): Promise<string>;
   /**
-   * One window for signing in and for the chats, before any core is open. `options` is the request of WebAuthn
+   * One window for signing in and, with `isForChats`, for the chats, before any core is open. Without it the
+   * passkey is asked for no secret, and `secret` is null. `options` is the request of WebAuthn
    * as JSON without `extensions`: the module adds the salt. `answer` is what the passkey says for signing in,
    * as JSON, without the secret: that stays in the module, for one `recovery.hold` and
-   * `passkeyHeldSeconds` at most. `secret` is null when the passkey gave none; signing in works all the same.
+   * `passkeyHeldSeconds` at most, and until `forgetPasskey` or the `close` or `erase` of any core. `secret` is null
+   * when the passkey gave none; signing in works all the same. `passkey_unsupported` also when a passkey puts the
+   * secret into its answer: then nothing is given on.
    */
-  askPasskey(options: string): Promise<PasskeyGiven>;
+  askPasskey(options: string, isForChats: boolean): Promise<PasskeyGiven>;
   /**
    * The same for a new passkey, with the request to make one. `canGiveSecret`: the system says that it can.
-   * When `secret` is null all the same, `askPasskey` asks for it. False also when the system says nothing.
+   * It says so without `isForChats` as well, and makes no secret for it. When `secret` is null all the same,
+   * `askPasskey` asks for it. False also when the system says nothing.
    */
-  makePasskey(options: string): Promise<PasskeyGiven & { canGiveSecret: boolean }>;
+  makePasskey(
+    options: string,
+    isForChats: boolean,
+  ): Promise<PasskeyGiven & { canGiveSecret: boolean }>;
+  /**
+   * Wipes what is kept under this name (`secret.id`) at once: after every use, also of one that failed. A name
+   * that is not known, or that the core has taken, is no error.
+   */
+  forgetPasskey(id: string): Promise<void>;
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -2035,7 +2069,6 @@ export type ProtectedTables = {
     taken_at: Date | null;
   };
   /** Of an application that gives its part of the keys of browsers, as the next one. */
-  chat_store_values: { account_id: Uuid; value: Uint8Array };
   chat_stores: {
     account_id: Uuid;
     id: Uuid;
@@ -2319,12 +2352,30 @@ export type ProtectedRoutes = {
       | { state: 'over' }
       | { state: 'none' };
   };
-  /** For a listed device: the stores set aside that have asked for their part since. */
+  /**
+   * For a listed device: the sessions that wait for the part of a store that was set aside, each with its
+   * store; two for one store are two browsers that want the same. `session` opens nothing, `isMine` says
+   * that it is the one that reads this, `signedInAt` is its sign-in. `browser` is what the browser says of
+   * itself: for the screen, and nothing is decided by it.
+   */
   'GET /protected-stores/aside': {
-    answer: { stores: readonly { store: Uuid; asideAt: string; askedAt: string }[] };
+    answer: {
+      stores: readonly {
+        store: Uuid;
+        asideAt: string;
+        askedAt: string;
+        session: Uuid;
+        isMine: boolean;
+        signedInAt: string;
+        browser: { name: string; system: string } | null;
+      }[];
+    };
   };
-  /** A device that was on the list lets a store have its part again. 403 `device_not_active`. */
-  'POST /protected-stores/{id}/open': { body: null; answer: null };
+  /**
+   * A device that was on the list lets a store have its part again, for the session that was shown and no
+   * other. 403 `device_not_active`, 404 where that one has not asked or is over.
+   */
+  'POST /protected-stores/{id}/open': { body: { session: Uuid }; answer: null };
   'POST /chat-devices/pairings': {
     body: { request: Uuid; offer: Base64Url };
     answer: { expiresAt: string };

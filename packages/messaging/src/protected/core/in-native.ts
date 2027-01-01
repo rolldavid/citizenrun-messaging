@@ -13,9 +13,10 @@ export type NativeCore = {
   storeDirectory: () => Promise<Given>;
   /** With the folders `sealed` and `opened`. A module of before has none. */
   filesDirectory?: () => Promise<Given>;
-  /** `answer` holds what `PhoneCore` gives for these two, as JSON. A module of before has neither. */
-  askPasskey?: (options: string) => Promise<Given>;
-  makePasskey?: (options: string) => Promise<Given>;
+  /** `answer` holds what `PhoneCore` gives for these two, as JSON. A module of before has none of the three. */
+  askPasskey?: (options: string, isForChats: boolean) => Promise<Given>;
+  makePasskey?: (options: string, isForChats: boolean) => Promise<Given>;
+  forgetPasskey?: (id: string) => Promise<Given>;
 };
 
 const answerOf = ({ answer, error }: Given): string => {
@@ -74,7 +75,11 @@ export function phoneCore(native: NativeCore): PhoneCore {
       if (answer === undefined) throw new ProtectedError('internal');
       return answer;
     },
-    askPasskey: (options) => window(native.askPasskey?.(options)),
-    makePasskey: (options) => window(native.makePasskey?.(options)),
+    askPasskey: (options, isForChats) => window(native.askPasskey?.(options, isForChats)),
+    makePasskey: (options, isForChats) => window(native.makePasskey?.(options, isForChats)),
+    async forgetPasskey(id) {
+      const { answer, error } = (await native.forgetPasskey?.(id)) ?? { answer: '' };
+      if (answer === undefined) throw failure(new Error(error ?? 'internal'));
+    },
   };
 }
