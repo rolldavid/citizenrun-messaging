@@ -74,6 +74,7 @@ export async function recallText(
     ...{ key: known.key, chat, message, time, replyTo, replyMark, content },
     from: { account: line.from, device: NO_DEVICE },
     place: order,
+    ...(line.place !== undefined && line.chat === chat ? { givenPlace: line.place } : {}),
     files: line.files.flatMap((file) => fromBase64Url(file) ?? []),
     state: isOwn ? 'sent' : 'read',
     contentHash: null,
