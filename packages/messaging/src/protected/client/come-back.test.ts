@@ -129,6 +129,62 @@ describe('somebody who comes back with a passkey', () => {
   });
 });
 
+describe('somebody who comes back beside a device that is still there', () => {
+  const words = async (who: Device, chat: Uuid): Promise<string[]> =>
+    (await who.reads(chat)).filter((line) => !line.startsWith('('));
+
+  it('is let in by it, and both write, read and delete together', async () => {
+    const { ann, ben, chat } = await talk();
+    const fresh = await back();
+    await world.pass(120);
+    await fresh.write(chat, 'three');
+    await world.pass(120);
+    expect(await words(ben, chat)).toEqual(['other: one', 'me: two', 'other: three']);
+    expect(await words(ann, chat)).toEqual(['me: one', 'other: two', 'me: three']);
+    await ann.write(chat, 'four');
+    await world.pass(120);
+    const all = ['me: one', 'other: two', 'me: three', 'me: four'];
+    expect(await words(fresh, chat)).toEqual(all);
+    const names = (await chatsOf(ann.engine).devices(null)).map(({ name }) => name);
+    expect(names).toEqual(['iPhone', 'New browser']);
+    expect((await chatsOf(fresh.engine).devices(null)).map(({ name }) => name)).toEqual(names);
+    await fresh.engine.deleteChat(fresh.shown(chat));
+    await world.pass(120);
+    expect(await words(ann, chat)).toEqual([]);
+  });
+
+  it('is let in once the other one is opened again', async () => {
+    const { ann, ben, chat } = await talk();
+    ann.kill();
+    const fresh = await back();
+    await fresh.write(chat, 'three');
+    await world.pass(600);
+    expect(await words(fresh, chat)).toEqual(['me: one', 'other: two', 'me: three ...']);
+    await ann.restart();
+    await world.pass(600);
+    expect(await words(ben, chat)).toEqual(['other: one', 'me: two', 'other: three']);
+    expect(await words(ann, chat)).toEqual(['me: one', 'other: two', 'me: three']);
+  });
+
+  it.each([false, true])('takes the lost one off, and writes (opened anew: %s)', async (isAnew) => {
+    const { ann, ben, chat } = await talk();
+    const { id: lost } = ann;
+    ann.kill();
+    const fresh = await back();
+    await world.pass(60);
+    if (isAnew) await fresh.restart();
+    await fresh.engine.checkPasskey(fresh.touch(1));
+    await chatsOf(fresh.engine).removeDevice({ device: lost });
+    await world.pass(60);
+    expect((await chatsOf(fresh.engine).devices(null)).map(({ device }) => device)).toEqual([
+      fresh.id,
+    ]);
+    await fresh.write(chat, 'three');
+    await world.pass(120);
+    expect(await words(ben, chat)).toEqual(['other: one', 'me: two', 'other: three']);
+  });
+});
+
 describe('a way back that is broken off', () => {
   it.each(['lost', 'unanswered'] as const)('has one entry when a request is %s', async (what) => {
     for (let at = 0; at < 14; at += 1) {

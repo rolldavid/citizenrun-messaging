@@ -723,7 +723,10 @@ export class Office implements OfficeOfTests {
         this.chats.get(id) ??
         [...this.chats.values()].find(
           ({ kind: one, people }) =>
-            one === 'dm' && kind === 'dm' && people.has(me.account) && people.has(person ?? ''),
+            one === kind &&
+            people.has(me.account) &&
+            // There is one group of a person's own devices, as there is one chat of two people.
+            (kind === 'own' || (kind === 'dm' && people.has(person ?? ''))),
         );
       if (known?.declinedAt != null && known.chat !== id && known.asked === me.account) {
         this.chats.delete(known.chat);
