@@ -345,6 +345,10 @@ export class Office implements OfficeOfTests {
     const chat = this.#chat(id);
     return chat.people.has(me.account) ? chat : refuse(404, 'not_found');
   }
+  /** Those that are good for one chat each. The last resort one is not counted. */
+  #singlesOf(device: Uuid) {
+    return (this.packages.get(device) ?? []).filter(({ lastResort }) => !lastResort);
+  }
   #versionOf(chat: Chat): number {
     const versions = [...chat.people].map(([account, since]) =>
       Math.max(since, this.people.get(account)?.version ?? 0),
@@ -675,7 +679,7 @@ export class Office implements OfficeOfTests {
         lastSeenOn: null,
         isThis: device === me.device() && this.tied.has(device),
       })),
-      packagesLeft: this.packages.get(me.device())?.length ?? 0,
+      packagesLeft: this.#singlesOf(me.device()).length,
     }),
     'POST /chat-devices/entries': (me, { body }) => {
       const person = this.people.get(me.account) ?? { entries: [], version: 0 };
@@ -750,11 +754,19 @@ export class Office implements OfficeOfTests {
     },
     'POST /chat-devices/packages': (me, { body }) => {
       this.#mustBeActive(me);
-      this.packages.set(me.device(), [
-        ...body.packages,
-        ...(this.packages.get(me.device()) ?? []).filter(({ lastResort }) => !lastResort),
-      ]);
-      return { left: body.packages.length };
+      const isFirst = (this.packages.get(me.device()) ?? []).length === 0;
+      const person = this.people.get(me.account);
+      // Nobody could bring it into a chat until now, and the others may have looked before this.
+      if (isFirst && body.packages.length > 0 && person !== undefined) {
+        this.#version += 1;
+        this.people.set(me.account, { ...person, version: this.#version });
+      }
+      this.packages.set(me.device(), [...body.packages, ...this.#singlesOf(me.device())]);
+      const singles = this.#singlesOf(me.device()).slice(0, PROTECTED_LIMITS.packagesPerDevice);
+      const last = this.packages.get(me.device())?.filter(({ lastResort }) => lastResort) ?? [];
+      this.packages.set(me.device(), [...singles, ...last]);
+      if (isFirst) this.#tell(me.account, { type: 'chat_devices' });
+      return { left: singles.length };
     },
     'POST /chat-identities': (me, { body }) => ({
       lists: body.people
