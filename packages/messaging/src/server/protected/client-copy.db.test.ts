@@ -42,7 +42,11 @@ async function talk(world = newWorld()): Promise<Talk> {
   await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
   await ben.write(chat, 'two');
   await world.pass(60);
-  expect(await ann.engine.places.addPasskey(ann.touch(1))).toBe(true);
+  const added = await ann.engine.places.addPasskey(ann.touch(1));
+  // The very one that is on the list now, and it opens what the server gave back.
+  const { passkeys } = (await ann.engine.places.copy()).recovery;
+  expect(passkeys).toHaveLength(1);
+  expect(added).toEqual({ passkey: passkeys[0]?.device, opens: true });
   await world.pass(60);
   return { world, ann, ben, chat };
 }
@@ -125,6 +129,55 @@ describe('a passkey and the rules of the server', () => {
     await emptyQueue(chat);
     const second = await back(world);
     expect(await textsOf(second, chat)).toEqual(['one', 'two', 'three', 'four']);
+  });
+
+  it('bring somebody back beside a phone that stays, and take it off with a touch', async () => {
+    const { world, ann, ben, chat } = await talk();
+    const fresh = await back(world);
+    // One group of the own devices has both: each has heard the name of the other one in it.
+    const own = await db().execute(
+      sql`select 1 from chat_queues where kind = 'own' and account_id = ${ann.account}::uuid`,
+      'objects',
+    );
+    expect(own).toHaveLength(1);
+    for (const one of [ann, fresh]) {
+      const names = (await chatsOf(one.engine).devices(null)).map(({ name }) => name);
+      expect(names).toEqual(['iPhone', 'New browser']);
+    }
+    await ann.write(chat, 'three');
+    await world.pass(120);
+    await fresh.write(chat, 'four');
+    await world.pass(120);
+    for (const who of [ann, fresh, ben]) {
+      expect(await textsOf(who, chat)).toEqual(['one', 'two', 'three', 'four']);
+    }
+    // What the phone deletes it tells the own devices alone.
+    const eve = await world.device('eve');
+    const other = await ann.engine.begin(eve.account);
+    await ann.write(other, 'hello');
+    await world.pass(120);
+    expect(await textsOf(fresh, other)).toEqual(['hello']);
+    await ann.engine.deleteChat(ann.shown(other));
+    await world.pass(120);
+    expect(await textsOf(fresh, other)).toEqual([]);
+
+    const remove = () => chatsOf(fresh.engine).removeDevice({ device: ann.id });
+    const isOn = async () =>
+      (await chatsOf(fresh.engine).devices(null)).some(({ device }) => device === ann.id);
+    await expect(remove()).rejects.toMatchObject({ code: 'passkey_needed' });
+    expect(await isOn()).toBe(true);
+    expect(await fresh.engine.places.checkPasskey(fresh.touch(1))).toMatchObject({ opens: true });
+    await remove();
+    expect(await isOn()).toBe(false);
+    await world.pass(120);
+    expect(await isIn(ann)).toBe(false);
+    await ben.write(chat, 'five');
+    await world.pass(120);
+    await fresh.write(chat, 'six');
+    await world.pass(120);
+    for (const who of [fresh, ben])
+      expect((await textsOf(who, chat)).slice(-2)).toEqual(['five', 'six']);
+    expect(await ann.reads(chat).catch(() => [])).not.toContain('other: five');
   });
 
   it('give the keys once for each touch, and the pieces as often as they are asked for', async () => {
