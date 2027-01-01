@@ -24,13 +24,11 @@ function serverUrl(database: string): string {
   return url.href;
 }
 
-async function onServer(...lines: string[]): Promise<void> {
+async function onServer(line: string): Promise<void> {
   const client = new pg.Client({ connectionString: serverUrl('postgres') });
   await client.connect();
   try {
-    for (const line of lines) {
-      await client.query(line);
-    }
+    await client.query(line);
   } finally {
     await client.end();
   }
@@ -46,8 +44,9 @@ export class Databases {
   /** An empty database, or a copy of another one as a backup would hold it. */
   async make(copyOf?: string): Promise<{ name: string; pool: pg.Pool }> {
     const name = `keylog_test_${FOLDER}_${String(Date.now())}_${randomBytes(4).toString('hex')}`;
-    await onServer(`CREATE DATABASE ${name}${copyOf === undefined ? '' : ` TEMPLATE ${copyOf}`}`);
+    // Noted before it is there: one whose making was cut off is dropped too.
     this.#made.push(name);
+    await onServer(`CREATE DATABASE ${name}${copyOf === undefined ? '' : ` TEMPLATE ${copyOf}`}`);
     return { name, pool: this.connect(name) };
   }
 
@@ -70,12 +69,16 @@ export class Databases {
     }
   }
 
+  /** All at the same time: each drop waits for the disk. One that fails keeps no other from its end. */
   async end(): Promise<void> {
-    for (const pool of [...this.#open.keys()]) {
-      await this.close(pool);
-    }
     const made = this.#made.splice(0);
-    await onServer(...made.map((name) => `DROP DATABASE IF EXISTS ${name} WITH (FORCE)`));
+    const closed = await Promise.allSettled([...this.#open.keys()].map((pool) => this.close(pool)));
+    const dropped = await Promise.allSettled(
+      made.map((name) => onServer(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`)),
+    );
+    for (const one of [...closed, ...dropped]) {
+      if (one.status === 'rejected') throw one.reason;
+    }
   }
 }
 
