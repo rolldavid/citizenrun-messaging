@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import type { Uuid } from '../types.ts';
-import { chatsOf } from './chats.ts';
+import { askedEngine, chatsOf, chatsThrough } from './chats.ts';
+import type { ProtectedChats } from './chats.ts';
+import { oneOfMany } from './one-of-many.ts';
 
 // A device that is new on the list takes off none that was there first, and adds no passkey: that takes the
 // touch of one that is on the list. The person touches it, and presses again.
@@ -20,7 +22,7 @@ async function two(): Promise<{ phone: Device; web: Device }> {
   const chat = await phone.engine.begin(ben.account);
   await phone.write(chat, 'one');
   await world.pass(60);
-  expect(await phone.engine.addPasskey(phone.touch(1))).toBe(true);
+  expect(await phone.engine.addPasskey(phone.touch(1))).toMatchObject({ opens: true });
   await world.pass(60);
   const web = await world.device('ann', 'Browser');
   await web.engine.comeBack(web.touch(1), null);
@@ -39,7 +41,7 @@ describe('the touch of a passkey', () => {
     await expect(web.engine.addPasskey(web.touch(2))).rejects.toMatchObject(needsTouch);
     const [first] = await passkeysOf(web);
     expect(await web.engine.checkPasskey(web.touch(1))).toEqual({ passkey: first, opens: true });
-    expect(await web.engine.addPasskey(web.touch(2))).toBe(true);
+    expect(await web.engine.addPasskey(web.touch(2))).toMatchObject({ opens: true });
     await world.pass(60);
     expect(await passkeysOf(web)).toHaveLength(2);
     await expect(web.engine.addPasskey(web.touch(3))).rejects.toMatchObject(needsTouch);
@@ -60,7 +62,7 @@ describe('the touch of a passkey', () => {
 
   it('takes a passkey off the list, also the very one that was touched', async () => {
     const { phone } = await two();
-    expect(await phone.engine.addPasskey(phone.touch(2))).toBe(true);
+    expect(await phone.engine.addPasskey(phone.touch(2))).toMatchObject({ opens: true });
     await world.pass(60);
     const [first = '', second = ''] = await passkeysOf(phone);
     await expect(phone.engine.removePasskey(first)).rejects.toMatchObject(needsTouch);
@@ -117,5 +119,91 @@ describe('the touch of a passkey', () => {
     expect(await ann.engine.checkPasskey(ann.touch(1))).toMatchObject({ opens: true });
     await world.pass(60);
     expect((await ann.engine.copy()).recovery.state).toBe('ready');
+  });
+});
+
+describe('the questions about passkeys', () => {
+  /** A page that runs the chats of a device, and another one beside it. */
+  function pagesOf(device: Device): { asks: ProtectedChats; close: () => Promise<void> } {
+    let count = 0;
+    const pages = [0, 1].map(() =>
+      oneOfMany({
+        host: {
+          locks: navigator.locks,
+          openChannel: (name) => new BroadcastChannel(name),
+          newId: () => `${device.id} ${String((count += 1))} ${String(Math.random())}`,
+          later: () => () => undefined,
+        },
+        name: `chats ${device.id}`,
+        open: () =>
+          Promise.resolve({ ...askedEngine(device.engine), close: () => Promise.resolve() }),
+        onNews: () => undefined,
+      }),
+    );
+    const [, second] = pages;
+    if (second === undefined) throw new Error('There is no second page.');
+    return {
+      asks: chatsThrough(second),
+      close: async () => {
+        for (const page of pages) await page.close();
+      },
+    };
+  }
+
+  it('are answered to another page, and leave nothing of the secret there', async () => {
+    const ann = await world.device('ann');
+    const { asks, close } = pagesOf(ann);
+    const secret = ann.touch(1);
+    const { passkey, opens } = await asks.addPasskey({ secret });
+    expect([opens, secret]).toMatchObject([true, { output: new Uint8Array(32) }]);
+    await world.pass(60);
+    expect(await asks.copy(null)).toMatchObject({
+      ...{ state: 'ready', needsTouch: false, isComing: false, isBehind: false, closed: 0 },
+      passkeys: [{ device: passkey, addedBy: ann.id, isChecked: true, isLeaving: false }],
+    });
+    await close();
+    const web = await world.device('ann', 'Browser');
+    const other = pagesOf(web);
+    expect(await other.asks.comeBack({ secret: web.touch(1), gone: null })).toEqual({ passkey });
+    await world.pass(60);
+    const { returned } = await other.asks.device(null);
+    expect(returned).toEqual({ until: expect.any(Number) as number, passkey });
+    expect((await other.asks.copy(null)).needsTouch).toBe(true);
+    const places = await other.asks.devices(null);
+    expect(places.map(({ addedBy }) => addedBy)).toEqual([ann.id, passkey]);
+    await other.asks.settleReturn(null);
+    expect((await other.asks.device(null)).returned).toBeNull();
+    await expect(other.asks.removePasskey({ passkey: passkey ?? '' })).rejects.toMatchObject(
+      needsTouch,
+    );
+    await other.close();
+  });
+
+  it('say what has changed: the devices, or the copy', async () => {
+    const ann = await world.device('ann');
+    await world.pass(60);
+    const kinds = (who: Device) => who.news.splice(0).map(({ type }) => type);
+    kinds(ann);
+    await ann.engine.look();
+    expect(kinds(ann)).not.toContain('devices');
+    await ann.engine.addPasskey(ann.touch(1));
+    await world.pass(60);
+    expect(kinds(ann)).toEqual(expect.arrayContaining(['devices', 'copy']));
+    const web = await world.device('ann', 'Browser');
+    await web.engine.comeBack(web.touch(1), null);
+    await world.pass(60);
+    expect(kinds(ann)).toContain('devices');
+    kinds(web);
+    await web.engine.settleReturn();
+    expect(kinds(web)).toEqual(['devices']);
+  });
+
+  it('look at the copy once more when the person wants it', async () => {
+    const ann = await world.device('ann');
+    await ann.engine.addPasskey(ann.touch(1));
+    await world.pass(60);
+    world.office.asked();
+    await chatsOf(ann.engine).seeCopy(null);
+    expect(world.office.asked()).toContain('GET /chat-copy');
   });
 });

@@ -9,6 +9,7 @@ import type {
   ProtectedContent,
   UnixSeconds,
   Uuid,
+  RecoveryState,
 } from '../types.ts';
 import { isShown } from './content.ts';
 import type { Kept } from './kept.ts';
@@ -77,6 +78,11 @@ export type ThisDevice = {
   wantsSignIn: boolean;
   /** Somebody answered the code of this device, and it did not fit: nothing was connected. */
   hasCodeFailed: boolean;
+  /**
+   * This device came back with a passkey, and nobody has said "Done" since (`settleReturn`): "Are these still
+   * yours?" Until then it alone changes the list. `passkey`: the one it came back with.
+   */
+  returned: { until: UnixSeconds; passkey: Uuid | null } | null;
   /** How the last round with the server ended. */
   round: 'ready' | 'offline' | 'full' | 'locked' | 'device' | 'failed';
 };
@@ -95,6 +101,38 @@ export type DeviceView = {
   isNew: boolean;
   /** The person takes it off here, and the server has not taken that yet: "Being removed". */
   isLeaving: boolean;
+  /** Who put it on the list: itself, another device, or the passkey it came back with. */
+  addedBy: Uuid;
+};
+
+/** The sealed copy of the chats on the server, and the passkeys that open it. */
+export type CopyView = {
+  state: RecoveryState;
+  /** Those on the list. */
+  passkeys: readonly {
+    device: Uuid;
+    since: UnixSeconds;
+    /** The device that added it. */
+    addedBy: Uuid;
+    /** False: nobody has seen it open the copy. `checkPasskey` says whether it does. */
+    isChecked: boolean;
+    /** The person takes it off here, and the server has not taken that yet. */
+    isLeaving: boolean;
+  }[];
+  /**
+   * This device is new, and another one was there first: adding a passkey wants the touch of one on the list
+   * (`checkPasskey`) before. Without one on the list it can wait or be done on the older device.
+   */
+  needsTouch: boolean;
+  /** Texts of before are still on their way from the copy to this device. */
+  isComing: boolean;
+  /** The newest texts may be missing in it. */
+  isBehind: boolean;
+  isDamaged: boolean;
+  /** It has no more room: what is written now is not in it. */
+  isFull: boolean;
+  /** Parts that do not open here. They are tried again with every new key. */
+  closed: number;
 };
 
 export type ChatView = {

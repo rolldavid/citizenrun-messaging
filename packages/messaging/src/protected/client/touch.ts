@@ -14,6 +14,22 @@ export type Checked = PasskeyCheck & { sealed: Uint8Array | null };
 /** What is wrong with the touch, and not with what was asked. */
 const OF_THE_TOUCH = ['archive_damaged', 'passkey_cancelled', 'malformed'];
 
+/** The core has what the passkey gave, and nothing of it stays on this side. */
+export async function holdSecret(
+  recovery: Pick<ProtectedCore['recovery'], 'hold'>,
+  secret: PasskeySecret,
+  now: UnixSeconds,
+): Promise<HeldPasskey> {
+  try {
+    return (await recovery.hold(secret, now)).held;
+  } finally {
+    forgetSecret(secret);
+  }
+}
+export function forgetSecret(secret: PasskeySecret): void {
+  if (secret.type === 'prf') secret.output.fill(0);
+}
+
 export class Touch {
   readonly #recovery: Pick<ProtectedCore['recovery'], 'hold' | 'letGo'>;
   readonly #check: (held: HeldPasskey) => Promise<Checked>;
@@ -34,7 +50,7 @@ export class Touch {
   async take(secret: PasskeySecret): Promise<PasskeyCheck> {
     await this.letGo();
     const until = this.#now() + PROTECTED_LIMITS.passkeyHeldSeconds;
-    const { held } = await this.#recovery.hold(secret, this.#now());
+    const held = await holdSecret(this.#recovery, secret, this.#now());
     let isKept = false;
     try {
       const { passkey, opens, sealed } = await this.#check(held);

@@ -76,7 +76,7 @@ import type {
 import { StoreError } from './store.ts';
 import type { DeviceStore } from './store.ts';
 import { coreSealer, sealedStore } from './store-sealed.ts';
-import { Touch } from './touch.ts';
+import { Touch, holdSecret } from './touch.ts';
 import type { PasskeyCheck } from './touch.ts';
 
 export type EngineHost = {
@@ -98,6 +98,10 @@ export type EngineHost = {
 export type EngineNews =
   /** Something of these chats was stored. */
   | { type: 'chats'; chats: readonly Uuid[] }
+  /** What `devices` answers has changed, or `returned` of this device. */
+  | { type: 'devices' }
+  /** What `copy` answers has changed. */
+  | { type: 'copy' }
   /** How the last round with the server ended. */
   | { type: 'state'; state: EngineState };
 export type EngineState =
@@ -163,6 +167,7 @@ export class Engine {
   readonly #touch: Touch;
   /** The sealed copy is brought up to date, beside the rounds. */
   #copying: Promise<void> | null = null;
+  #toldOfOwn: { devices: string; copy: string } | null = null;
   #cancelCopy: (() => void) | null = null;
   readonly #onNews: (news: EngineNews) => void;
   /** Work on one chat never overlaps. */
@@ -707,6 +712,7 @@ export class Engine {
     }
     this.#reportLater();
     this.#copyLater();
+    await this.#tellOfOwn();
     const pause = this.rests.nextAfter(begun);
     if (pause !== null) this.#roundIn(pause);
     if (this.#kept.isBroken) throw new ProtectedError('internal');
@@ -748,6 +754,7 @@ export class Engine {
           throw error;
         }),
       )
+      .then(() => this.#guarded(() => this.#tellOfOwn()))
       .finally(() => {
         this.#copying = null;
         if (this.#archive.dueSince !== null) this.#copyLater();
@@ -3215,9 +3222,15 @@ export class Engine {
         if (!(error instanceof PostError)) throw error;
       });
     }
+    return { ...(await this.#ownDevices()), lastSeen: this.#devices.lastSeen };
+  }
+  async #ownDevices(): Promise<{
+    list: ListView | null;
+    names: ReadonlyMap<Uuid, string>;
+    leaving: readonly Uuid[];
+  }> {
     return {
       list: await this.#core.lists.own(this.now()),
-      lastSeen: this.#devices.lastSeen,
       leaving: await this.#leaving(),
       names: await this.#deviceNames(),
     };
@@ -3234,13 +3247,13 @@ export class Engine {
 
   /**
    * Puts a passkey onto the list and sees it open the copy. The page has just proved it to the server, with this
-   * very touch. False: it did not open what the server gave back, and `checkPasskey` with another touch says
+   * very touch. `opens` false: it did not open what the server gave back, and `checkPasskey` with another touch says
    * whether it does. The secret is in the core alone, and not longer than this takes. A device that is new on
    * the list fails with `passkey_needed`, unless one that is on it was touched before (`checkPasskey`).
    */
-  async addPasskey(secret: PasskeySecret): Promise<boolean> {
+  async addPasskey(secret: PasskeySecret): Promise<PasskeyCheck> {
     await this.#mayAddDevice();
-    const { held } = await this.#core.recovery.hold(secret, this.now());
+    const held = await holdSecret(this.#core.recovery, secret, this.now());
     try {
       const added: { passkey: Uuid | null } = { passkey: null };
       await this.#ownStep(async (move) => {
@@ -3252,7 +3265,7 @@ export class Engine {
       });
       await this.#touch.letGo();
       const { passkey, opens } = await this.#archive.check(held);
-      return opens && passkey === added.passkey;
+      return { passkey: added.passkey, opens: opens && passkey === added.passkey };
     } finally {
       await this.#core.recovery.letGo(held);
       this.#wantRound();
@@ -3284,7 +3297,7 @@ export class Engine {
       const { entry, copy } = move.took(
         await this.#touch.sign((touch) => this.#core.recovery.remove(passkey, this.now(), touch)),
       );
-      return { do: 'remove', entry, copy };
+      return { do: 'remove', entry, copy, off: passkey };
     }, isThere);
     await this.#touch.letGo();
     this.#archive.doubt();
@@ -3293,10 +3306,10 @@ export class Engine {
   /**
    * Comes back with a passkey that the page has just proved to the server, with this very touch. The people and
    * the chats are there when it is done, and the texts come by themselves, the newest first. `gone`: the device
-   * whose place this one takes, when the person has chosen it.
+   * whose place this one takes, when the person has chosen it. The answer names the passkey.
    */
-  async comeBack(secret: PasskeySecret, gone: Uuid | null): Promise<void> {
-    const { held } = await this.#core.recovery.hold(secret, this.now());
+  async comeBack(secret: PasskeySecret, gone: Uuid | null): Promise<Uuid | null> {
+    const held = await holdSecret(this.#core.recovery, secret, this.now());
     try {
       await this.#devices.comeBack(held, gone);
     } finally {
@@ -3304,6 +3317,54 @@ export class Engine {
     }
     await this.sync();
     void this.#copy();
+    return this.#passkeyOfReturn();
+  }
+  /** The one that put this device on the list. */
+  async #passkeyOfReturn(): Promise<Uuid | null> {
+    const { passkeys } = await this.#core.recovery.state(this.now());
+    const devices = (await this.#core.lists.own(this.now()))?.devices ?? [];
+    const by = devices.find(({ device }) => device === this.#core.device.device)?.addedBy;
+    return passkeys.some(({ device }) => device === by) ? (by ?? null) : null;
+  }
+  /** "Done", after the person has looked at the devices and the passkeys on the list. */
+  async settleReturn(): Promise<void> {
+    await this.#devices.settleReturn();
+    await this.#tellOfOwn();
+  }
+  /** "Try again": the key and the front are looked at anew, and what did not open is tried once more. */
+  async seeCopy(): Promise<void> {
+    await this.#mustBeActive();
+    await this.#copying;
+    this.#archive.doubt();
+    this.rests.went('copy', this.#core.device.account);
+    await this.#copy();
+  }
+  /** Until when this device alone changes the list, and the passkey it came back with. Null after "Done". */
+  async returned(): Promise<{ until: UnixSeconds; passkey: Uuid | null } | null> {
+    const { returned } = this.#devices;
+    return returned && { until: returned.until, passkey: await this.#passkeyOfReturn() };
+  }
+  /** The passkey that is being taken off: the server has not said yes yet. */
+  async leavingPasskey(): Promise<Uuid | null> {
+    const step = (await this.#kept.get('notes', OWN_STEP)) as OwnStep | null;
+    return step?.do === 'remove' ? (step.off ?? null) : null;
+  }
+  /** What a screen shows of the own devices and of the copy has changed: each page is told once. */
+  async #tellOfOwn(): Promise<void> {
+    if (this.#isClosed) return;
+    const { list, leaving, names } = await this.#ownDevices();
+    const copy = await this.copy();
+    const going = await this.leavingPasskey();
+    const { returned } = this.#devices;
+    const now = {
+      devices: JSON.stringify([list?.identity, list?.number, leaving, [...names], returned]),
+      copy: JSON.stringify([copy, going]),
+    };
+    const before = this.#toldOfOwn;
+    this.#toldOfOwn = now;
+    for (const type of ['devices', 'copy'] as const) {
+      if (before !== null && before[type] !== now[type]) this.#onNews({ type });
+    }
   }
   /** What the application shows of the copy and the passkeys. */
   copy(): Promise<ArchiveView> {
@@ -5085,7 +5146,7 @@ type SignedStep =
       /** Absent in one of a version before. */
       copy?: CopyKeys | null;
     }
-  | { do: 'remove'; entry: Uint8Array; copy?: CopyKeys | null }
+  | { do: 'remove'; entry: Uint8Array; copy?: CopyKeys | null; off?: Uuid }
   | { do: 'passkey'; entry: Uint8Array; copy: CopyKeys | null; passkey: SealedPasskey };
 /** `expected`: the number of the entry before it. */
 type OwnStep = SignedStep & { expected: number };

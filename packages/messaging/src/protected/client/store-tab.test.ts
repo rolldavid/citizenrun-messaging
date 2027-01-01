@@ -200,6 +200,8 @@ describe('several tabs', () => {
           locks,
           openChannel: (channel) => new BroadcastChannel(channel),
           newId: () => String((count += 1)),
+          // Nothing is asked here that has an end.
+          later: () => () => undefined,
         },
         name,
         shared: session,

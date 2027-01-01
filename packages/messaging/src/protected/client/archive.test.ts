@@ -64,7 +64,7 @@ describe('the copy of the chats', () => {
   it('is there after a passkey was added, with all that was written before', async () => {
     const { ann } = await talk();
     expect(await stateOf(ann)).toMatchObject({ state: 'only_this_device', front: null });
-    expect(await ann.engine.addPasskey(ann.touch(1))).toBe(true);
+    expect(await ann.engine.addPasskey(ann.touch(1))).toMatchObject({ opens: true });
     await world.pass(60);
     expect(await stateOf(ann)).toMatchObject({ state: 'ready', isFilling: false });
     expect(await inCopy(ann)).toEqual({ texts: ['one', 'two'], chats: 1, contacts: 1 });

@@ -20,4 +20,5 @@ export { removeEndedSession, tabSession } from './store-tab.ts';
 export type { TabHost, TabSession, TabStorage } from './store-tab.ts';
 export { sqliteStore } from './store-sqlite.ts';
 export type { SqliteConnection, SqliteValue } from './store-sqlite.ts';
+export type { PasskeyCheck } from './touch.ts';
 export type * from './views.ts';
