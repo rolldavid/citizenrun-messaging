@@ -42,7 +42,7 @@ async function talk(world = newWorld()): Promise<Talk> {
   await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
   await ben.write(chat, 'two');
   await world.pass(60);
-  expect(await ann.engine.addPasskey(ann.touch(1))).toBe(true);
+  expect(await ann.engine.places.addPasskey(ann.touch(1))).toBe(true);
   await world.pass(60);
   return { world, ann, ben, chat };
 }
@@ -57,7 +57,7 @@ async function connect(world: WorldAt<Desk>, by: Device): Promise<Device> {
 /** A new browser with the passkey and nothing else. */
 async function back(world: WorldAt<Desk>, gone: Uuid | null = null): Promise<Device> {
   const fresh = await world.device('ann', 'New browser');
-  await fresh.engine.comeBack(fresh.touch(1), gone);
+  await fresh.engine.places.comeBack(fresh.touch(1), gone);
   await world.pass(300);
   return fresh;
 }
@@ -159,9 +159,9 @@ describe('a passkey and the rules of the server', () => {
         const fresh = await world.device('ann', 'New browser');
         let left = at;
         world.office.fault = (_, device) => (device !== ben.id && left-- === 0 ? what : null);
-        await fresh.engine.comeBack(fresh.touch(1), null).catch(() => undefined);
+        await fresh.engine.places.comeBack(fresh.touch(1), null).catch(() => undefined);
         world.office.fault = () => null;
-        if (!(await isIn(fresh))) await fresh.engine.comeBack(fresh.touch(1), null);
+        if (!(await isIn(fresh))) await fresh.engine.places.comeBack(fresh.touch(1), null);
         await world.pass(900);
         await ben.write(chat, 'three');
         await world.pass(300);

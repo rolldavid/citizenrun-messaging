@@ -21,7 +21,7 @@ async function talk(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
   await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
   await ben.write(chat, 'two');
   await world.pass(60);
-  await ann.engine.addPasskey(ann.touch(1));
+  await ann.engine.places.addPasskey(ann.touch(1));
   await world.pass(60);
   return { ann, ben, chat };
 }
@@ -29,7 +29,7 @@ const isIn = async (device: Device): Promise<boolean> =>
   (await chatsOf(device.engine).device(null)).state === 'active';
 const back = async (gone: Uuid | null = null): Promise<Device> => {
   const fresh = await world.device('ann', 'New browser');
-  await fresh.engine.comeBack(fresh.touch(1), gone);
+  await fresh.engine.places.comeBack(fresh.touch(1), gone);
   return fresh;
 };
 
@@ -89,7 +89,7 @@ describe('somebody who comes back with a passkey', () => {
     ann.kill();
     world.office.fault = (route) => (route === 'GET /chat-copy/pieces' ? 'lost' : null);
     const fresh = await world.device('ann', 'New browser');
-    await fresh.engine.comeBack(fresh.touch(1), null).catch(() => undefined);
+    await fresh.engine.places.comeBack(fresh.touch(1), null).catch(() => undefined);
     let answered = 0;
     // The people and the chats come, and the texts do not.
     world.office.fault = (route) =>
@@ -116,7 +116,7 @@ describe('somebody who comes back with a passkey', () => {
       await chatsOf(ann.engine).accept({ chat: ann.shown(chat) });
       if (isRead) await ann.write(chat, 'two');
       await world.pass(60);
-      await ann.engine.addPasskey(ann.touch(1));
+      await ann.engine.places.addPasskey(ann.touch(1));
       await world.pass(60);
       ann.kill();
       let answered = 0;
@@ -125,7 +125,7 @@ describe('somebody who comes back with a passkey', () => {
           ? 'lost'
           : null;
       const fresh = await world.device('ann', 'New browser');
-      await fresh.engine.comeBack(fresh.touch(1), null).catch(() => undefined);
+      await fresh.engine.places.comeBack(fresh.touch(1), null).catch(() => undefined);
       await world.settled();
       expect(await chatsOf(fresh.engine).list(null)).toHaveLength(1);
       await fresh.engine.deleteChat(fresh.shown(chat));
@@ -205,7 +205,7 @@ describe('somebody who comes back beside a device that is still there', () => {
     const fresh = await back();
     await world.pass(60);
     if (isAnew) await fresh.restart();
-    await fresh.engine.checkPasskey(fresh.touch(1));
+    await fresh.engine.places.checkPasskey(fresh.touch(1));
     await chatsOf(fresh.engine).removeDevice({ device: lost });
     await world.pass(60);
     expect((await chatsOf(fresh.engine).devices(null)).map(({ device }) => device)).toEqual([
@@ -226,10 +226,10 @@ describe('a way back that is broken off', () => {
       const fresh = await world.device('ann', 'New browser');
       let left = at;
       world.office.fault = (_, device) => (device !== ben.id && left-- === 0 ? what : null);
-      await fresh.engine.comeBack(fresh.touch(1), null).catch(() => undefined);
+      await fresh.engine.places.comeBack(fresh.touch(1), null).catch(() => undefined);
       world.office.fault = () => null;
       if (!(await isIn(fresh))) {
-        await fresh.engine.comeBack(fresh.touch(1), null).catch(() => undefined);
+        await fresh.engine.places.comeBack(fresh.touch(1), null).catch(() => undefined);
       }
       await world.pass(900);
       expect([at, await isIn(fresh)]).toEqual([at, true]);
@@ -249,13 +249,13 @@ describe('a way back that is broken off', () => {
       ann.kill();
       const fresh = await world.device('ann', 'New browser');
       fresh.diesAt = fresh.moments + at;
-      void fresh.engine.comeBack(fresh.touch(1), null).catch(() => undefined);
+      void fresh.engine.places.comeBack(fresh.touch(1), null).catch(() => undefined);
       await world.settled();
       fresh.diesAt = Infinity;
       if (fresh.isOver) await fresh.restart();
       await world.settled();
       if (!(await isIn(fresh))) {
-        await fresh.engine.comeBack(fresh.touch(1), null);
+        await fresh.engine.places.comeBack(fresh.touch(1), null);
       }
       await world.pass(900);
       await ben.write(chat, 'three');

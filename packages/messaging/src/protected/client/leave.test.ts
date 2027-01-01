@@ -21,10 +21,10 @@ async function three(): Promise<Three> {
   await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
   await ben.write(chat, 'two');
   await world.pass(60);
-  await phone.engine.addPasskey(phone.touch(1));
+  await phone.engine.places.addPasskey(phone.touch(1));
   await world.pass(60);
   const web = await world.device('ann', 'Browser');
-  await web.engine.comeBack(web.touch(1), null);
+  await web.engine.places.comeBack(web.touch(1), null);
   await world.pass(300);
   return { phone, web, ben, chat };
 }
@@ -52,7 +52,7 @@ describe('a device that leaves', () => {
     expect(await words(phone, chat)).toEqual(all);
     // The passkey still brings everything back.
     const fresh = await world.device('ann', 'New browser');
-    await fresh.engine.comeBack(fresh.touch(1), null);
+    await fresh.engine.places.comeBack(fresh.touch(1), null);
     await world.pass(60);
     expect(await words(fresh, chat)).toEqual(all);
     // And the browser that left may come back too, as another device.
@@ -67,7 +67,7 @@ describe('a device that leaves', () => {
     await chatsOf(phone.engine).leave({ withoutCopy: false });
     expect(hasLeft(phone)).toBe(true);
     const fresh = await world.device('ann', 'New browser');
-    await fresh.engine.comeBack(fresh.touch(1), null);
+    await fresh.engine.places.comeBack(fresh.touch(1), null);
     await world.pass(60);
     expect(await words(fresh, chat)).toEqual(['me: one', 'other: two']);
   });

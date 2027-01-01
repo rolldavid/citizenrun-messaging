@@ -9,6 +9,7 @@ import type {
 } from '../types.ts';
 import { isSame } from './bytes.ts';
 import type { DeviceSetup } from './devices.ts';
+import { stepAfter } from './errors.ts';
 import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError, isWaitAfterReturn } from './post.ts';
@@ -44,6 +45,12 @@ const isStep = async (move: Move, step: OwnStep): Promise<boolean> => {
 
 const isRefused = (error: unknown): boolean =>
   error instanceof PostError && error.code === 'refused';
+/** An answer that asking again would not change. */
+export const isLasting = (error: unknown): boolean =>
+  isRefused(error) ||
+  (error instanceof ProtectedError &&
+    error.code !== 'entry_pending' &&
+    !['locked', 'reload'].includes(stepAfter(error.code)));
 
 /** What of the chats a step needs. */
 export type StepsWith = {

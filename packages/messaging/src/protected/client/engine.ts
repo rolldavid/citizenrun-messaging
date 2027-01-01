@@ -8,10 +8,8 @@ import type {
   DevicePackage,
   DeviceRef,
   LinkRequestView,
-  ListView,
   OpenCore,
   OpenedText,
-  PasskeySecret,
   ProtectedContent,
   ProtectedCore,
   RosterMember,
@@ -21,7 +19,6 @@ import type {
 } from '../types.ts';
 import { Again, NOT_ACCEPTED, waitsNew } from './again.ts';
 import { Archive } from './archive.ts';
-import type { ArchiveView } from './archive.ts';
 import { DeviceSetup } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
 import type { Errand } from './errands.ts';
@@ -37,6 +34,7 @@ import { LOG_KEYS } from './log-keys.ts';
 import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { OwnSteps } from './own-steps.ts';
+import { NAMES, OwnPlaces } from './own-places.ts';
 import { numberOfNext } from './periods.ts';
 import { PAUSES, PostError, ServerFault, TOO_OLD, isWaitAfterReturn, stopsAll } from './post.ts';
 import { Rests, inParts, pauseUntil } from './rests.ts';
@@ -75,8 +73,7 @@ import type {
 import { StoreError } from './store.ts';
 import type { DeviceStore } from './store.ts';
 import { coreSealer, sealedStore } from './store-sealed.ts';
-import { Touch, holdSecret } from './touch.ts';
-import type { PasskeyCheck } from './touch.ts';
+import { Touch } from './touch.ts';
 
 export type EngineHost = {
   openCore: OpenCore;
@@ -168,10 +165,10 @@ export class Engine {
   readonly #archive: Archive;
   readonly #touch: Touch;
   readonly #steps: OwnSteps;
+  /** The own devices, the copy and its passkeys. */
+  readonly places: OwnPlaces;
   /** The sealed copy is brought up to date, beside the rounds. */
   #copying: Promise<void> | null = null;
-  #ending: Promise<void> | null = null;
-  #toldOfOwn: { devices: string; copy: string } | null = null;
   #cancelCopy: (() => void) | null = null;
   readonly #onNews: (news: EngineNews) => void;
   /** Work on one chat never overlaps. */
@@ -379,13 +376,36 @@ export class Engine {
     this.#archive = new Archive({
       ...{ core, kept, post, now },
       newId: host.newId,
-      names: () => this.#deviceNames(),
+      names: () => this.places.deviceNames(),
       onDue: () => {
         this.#copyLater();
       },
       readOwnList: async () => {
         this.#devices.doubt();
         await this.#devices.ready();
+      },
+    });
+    this.places = new OwnPlaces({
+      ...{ core, kept, now, onNews, deviceName: host.deviceName },
+      ...{ devices: this.#devices, archive: this.#archive, steps: this.#steps, touch: this.#touch },
+      with: {
+        own: () => this.#own,
+        putOff: (own, after) => {
+          this.#noteRest('own_step', own, this.rests.putOff('own_step', own, after));
+        },
+        wantRound: () => {
+          this.#wantRound();
+        },
+        sync: () => this.sync(),
+        copy: () => this.#copy(),
+        copied: () => this.#copying ?? Promise.resolve(),
+        triesCopyAgain: () => this.rests.went('copy', core.device.account),
+        isOffline: () => this.#state === 'offline',
+        isClosed: () => this.#isClosed,
+        soon: (work) => {
+          host.later(0, () => void this.#guarded(work));
+        },
+        erase: () => this.erase(),
       },
     });
     kept.onStored = (chats) => {
@@ -619,7 +639,7 @@ export class Engine {
     const { freshFrom } = this.#devices;
     if (freshFrom !== null) this.#roundIn(Math.max(1, freshFrom - this.now()));
     // The application was closed after the server had said yes.
-    if (await this.#endsSoon()) return;
+    if (await this.places.endsSoon()) return;
     if (!isReady) {
       this.#askForAnswer();
       // What a server says once is not the last word: it may name the own list again.
@@ -631,9 +651,9 @@ export class Engine {
     const { account } = this.#core.device;
     await this.#byItself('own_step', this.#own ?? account, async () => {
       await this.#steps.notingTheHour(() => this.#steps.settle());
-      await this.#removeWanted();
+      await this.places.removeWanted();
     });
-    if (await this.#endsSoon()) return;
+    if (await this.places.endsSoon()) return;
     const begun = this.#host.now();
     // A no to one question does not keep the texts of the others waiting.
     const refusals: PostError[] = [];
@@ -764,7 +784,7 @@ export class Engine {
     }
     this.#reportLater();
     this.#copyLater();
-    await this.#tellOfOwn();
+    await this.places.tellOfOwn();
     const pause = this.rests.nextAfter(begun);
     if (pause !== null) this.#roundIn(pause);
     if (this.#kept.isBroken) throw new ProtectedError('internal');
@@ -806,7 +826,7 @@ export class Engine {
           throw error;
         }),
       )
-      .then(() => this.#guarded(() => this.#tellOfOwn()))
+      .then(() => this.#guarded(() => this.places.tellOfOwn()))
       .finally(() => {
         this.#copying = null;
         if (this.#archive.dueSince !== null) this.#copyLater();
@@ -3204,7 +3224,7 @@ export class Engine {
 
   /** What the camera read. Shown to the person before anything is done. */
   async readCode(text: string): Promise<LinkRequestView> {
-    await this.#mayAddDevice();
+    await this.places.mayAddDevice();
     const request = requestOf(text);
     if (request === null) throw new ProtectedError('malformed');
     const found = await this.#post.pairing(request);
@@ -3213,7 +3233,7 @@ export class Engine {
   }
   /** "Connect", after the person has unlocked this device. */
   async connect(request: Uuid): Promise<void> {
-    await this.#mayAddDevice();
+    await this.places.mayAddDevice();
     await this.#steps.do(async (move, own) => {
       const { entry, answer, ownChange, copy } = move.took(
         await this.#core.link.approve(request, this.now()),
@@ -3224,295 +3244,6 @@ export class Engine {
     this.#wantRound();
     void this.sync();
   }
-  async removeDevice(device: Uuid): Promise<void> {
-    await this.#mustBeActive();
-    if (device === this.#core.device.device) throw new ProtectedError('change_refused');
-    // It is the person's wish, whoever is faster and however long the server lets nobody do it.
-    await this.#wantsGone(device);
-    try {
-      await this.#removeNow(device);
-    } catch (error) {
-      const own = this.#own;
-      if (own !== null && isWaitAfterReturn(error)) {
-        this.#noteRest('own_step', own, this.rests.putOff('own_step', own, error.afterSeconds));
-      }
-      if (!isLasting(error)) this.#wantRound();
-      throw error;
-    }
-    this.#wantRound();
-    void this.sync();
-  }
-  /**
-   * Takes this very device off the list. Once the server has said yes, everything of the chats goes from here, and
-   * this engine is over. The other devices and the copy stay as they are. `withoutCopy` false: it fails with
-   * `copy_behind` when a passkey is on the list, and something of here is not in the copy.
-   */
-  async leave(withoutCopy: boolean): Promise<void> {
-    await this.#mustBeActive();
-    if (!withoutCopy && (await this.copy()).recovery.passkeys.length > 0) {
-      await this.#copying;
-      await this.#copy();
-      const { recovery, isFilling, isFull } = await this.copy();
-      const isThere = ['ready', 'stale'].includes(recovery.state) && !isFilling && !isFull;
-      if (!isThere || this.#archive.dueSince !== null) {
-        throw this.#state === 'offline'
-          ? new PostError('no_answer')
-          : new AskedError('copy_behind');
-      }
-    }
-    const { device } = this.#core.device;
-    await this.#wantsGone(device);
-    await this.#removeNow(device);
-    await this.#hasLeft();
-  }
-  /** This device is off the list, and the person wanted that here. */
-  async #isOffByWish(): Promise<boolean> {
-    const { device } = this.#core.device;
-    const isWanted = (await this.#leaving()).includes(device);
-    const own = await this.#core.lists.own(this.now());
-    return isWanted && own !== null && !own.devices.some((one) => one.device === device);
-  }
-  /** Not within the round, for the end waits for that. */
-  async #endsSoon(): Promise<boolean> {
-    if (!(await this.#isOffByWish())) return false;
-    this.#host.later(0, () => void this.#guarded(() => this.#hasLeft()));
-    return true;
-  }
-  #hasLeft(): Promise<void> {
-    this.#ending ??= this.erase().then(() => {
-      this.#onNews({ type: 'left' });
-    });
-    return this.#ending;
-  }
-  #wantsGone(device: Uuid): Promise<void> {
-    return this.#kept.move((move) => {
-      move.put('notes', `${LEAVING}/${device}`, LEAVING, 0, device);
-      return Promise.resolve();
-    });
-  }
-  /** Those the person wants gone and that are there still: what stood in the way may be over. */
-  async #removeWanted(): Promise<void> {
-    for (const device of await this.#leaving()) {
-      try {
-        await this.#removeNow(device);
-      } catch (error) {
-        if (!isLasting(error)) throw error;
-      }
-    }
-  }
-  async #leaving(): Promise<Uuid[]> {
-    return (await this.#kept.list('notes', LEAVING)).map(({ value }) => value as Uuid);
-  }
-  /**
-   * The new keys name the front this device knows, and the server goes back to that one: what the device that
-   * goes has written since would be lost with it. Whatever fails here keeps nobody on the list.
-   */
-  async #seeCopy(): Promise<void> {
-    try {
-      await this.#copying;
-      await this.#archive.see();
-    } catch {
-      this.#archive.doubt();
-    }
-  }
-  async #removeNow(device: Uuid): Promise<void> {
-    const wantsNoMore = (): Promise<void> =>
-      this.#kept.move((move) => {
-        move.put('notes', `${LEAVING}/${device}`, '', 0, null);
-        return Promise.resolve();
-      });
-    const isThere = async (): Promise<boolean> =>
-      (await this.#core.lists.own(this.now()))?.devices.some((one) => one.device === device) ===
-      true;
-    await this.#seeCopy();
-    try {
-      await this.#steps.do(async (move) => {
-        const { entry, copy } = move.took(
-          await this.#touch.sign((touch) => this.#core.lists.remove(device, this.now(), touch)),
-        );
-        return { do: 'remove', entry, copy };
-      }, isThere);
-      await this.#touch.letGo();
-      // The wish to leave stands until nothing is left here, also when the application is closed in between.
-      if (device !== this.#core.device.device) await wantsNoMore();
-    } catch (error) {
-      // A no is a no: the person hears it, and presses again if they still want it.
-      if (isLasting(error)) await wantsNoMore();
-      throw error;
-    }
-  }
-  async #mustBeActive(): Promise<void> {
-    if (!(await this.#devices.ready()) || this.#devices.state !== 'active') {
-      throw new ProtectedError('device_not_active');
-    }
-  }
-  /** Nothing is added to a list of which there are two versions. */
-  async #mayAddDevice(): Promise<void> {
-    await this.#mustBeActive();
-    if (this.#devices.isListForged) throw new ProtectedError('own_list_fraud');
-  }
-
-  /** What this person's devices are, and when each was there. The latter only with a connection. */
-  async devices(): Promise<{
-    list: ListView | null;
-    lastSeen: readonly { device: Uuid; on: string | null }[];
-    names: ReadonlyMap<Uuid, string>;
-    leaving: readonly Uuid[];
-  }> {
-    if (this.#devices.state === 'active') {
-      this.#devices.doubt();
-      await this.#devices.ready().catch((error: unknown) => {
-        if (!(error instanceof PostError)) throw error;
-      });
-    }
-    return { ...(await this.#ownDevices()), lastSeen: this.#devices.lastSeen };
-  }
-  async #ownDevices(): Promise<{
-    list: ListView | null;
-    names: ReadonlyMap<Uuid, string>;
-    leaving: readonly Uuid[];
-  }> {
-    return {
-      list: await this.#core.lists.own(this.now()),
-      leaving: await this.#leaving(),
-      names: await this.#deviceNames(),
-    };
-  }
-  async #deviceNames(): Promise<ReadonlyMap<Uuid, string>> {
-    const names = await this.#kept.list('notes', NAMES);
-    return new Map([
-      ...names.map(({ value }) => value as [Uuid, string]),
-      [this.#core.device.device, this.#host.deviceName],
-    ]);
-  }
-
-  // The sealed copy, and the passkeys that open it
-
-  /**
-   * Puts a passkey onto the list and sees it open the copy. The page has just proved it to the server, with this
-   * very touch. `opens` false: it did not open what the server gave back, and `checkPasskey` with another touch says
-   * whether it does. The secret is in the core alone, and not longer than this takes. A device that is new on
-   * the list fails with `passkey_needed`, unless one that is on it was touched before (`checkPasskey`).
-   */
-  async addPasskey(secret: PasskeySecret): Promise<PasskeyCheck> {
-    await this.#mayAddDevice();
-    const held = await holdSecret(this.#core.recovery, secret, this.now());
-    try {
-      const added: { passkey: Uuid | null } = { passkey: null };
-      await this.#steps.do(async (move) => {
-        const made = move.took(
-          await this.#touch.sign((touch) => this.#core.recovery.create(held, this.now(), touch)),
-        );
-        added.passkey = made.passkey.device;
-        return { do: 'passkey', entry: made.entry, copy: made.copy, passkey: made.passkey };
-      });
-      await this.#touch.letGo();
-      const { passkey, opens } = await this.#archive.check(held);
-      return { passkey: added.passkey, opens: opens && passkey === added.passkey };
-    } finally {
-      await this.#core.recovery.letGo(held);
-      this.#wantRound();
-    }
-  }
-  /**
-   * A passkey of the list that the page has just proved to the server, with this very touch: whether it opens
-   * the copy. For two minutes it also stands beside this device for one change that takes a touch: removing a
-   * device that was there first, removing a passkey, or adding one.
-   */
-  async checkPasskey(secret: PasskeySecret): Promise<PasskeyCheck> {
-    await this.#mustBeActive();
-    const checked = await this.#touch.take(secret);
-    if (checked.opens) this.#wantRound();
-    return checked;
-  }
-  /**
-   * Takes a passkey off the list, after the touch of any that is on it. Only one that a later device added goes
-   * without. With the last one there is no copy any more.
-   */
-  async removePasskey(passkey: Uuid): Promise<void> {
-    await this.#mustBeActive();
-    const isThere = async (): Promise<boolean> =>
-      (await this.#core.recovery.state(this.now())).passkeys.some(
-        ({ device }) => device === passkey,
-      );
-    await this.#seeCopy();
-    await this.#steps.do(async (move) => {
-      const { entry, copy } = move.took(
-        await this.#touch.sign((touch) => this.#core.recovery.remove(passkey, this.now(), touch)),
-      );
-      return { do: 'remove', entry, copy, off: passkey };
-    }, isThere);
-    await this.#touch.letGo();
-    this.#archive.doubt();
-    this.#wantRound();
-  }
-  /**
-   * Comes back with a passkey that the page has just proved to the server, with this very touch. The people and
-   * the chats are there when it is done, and the texts come by themselves, the newest first. `gone`: the device
-   * whose place this one takes, when the person has chosen it. The answer names the passkey.
-   */
-  async comeBack(secret: PasskeySecret, gone: Uuid | null): Promise<Uuid | null> {
-    const held = await holdSecret(this.#core.recovery, secret, this.now());
-    try {
-      await this.#devices.comeBack(held, gone);
-    } finally {
-      await this.#core.recovery.letGo(held);
-    }
-    await this.sync();
-    void this.#copy();
-    return this.#passkeyOfReturn();
-  }
-  /** The one that put this device on the list. */
-  async #passkeyOfReturn(): Promise<Uuid | null> {
-    const { passkeys } = await this.#core.recovery.state(this.now());
-    const devices = (await this.#core.lists.own(this.now()))?.devices ?? [];
-    const by = devices.find(({ device }) => device === this.#core.device.device)?.addedBy;
-    return passkeys.some(({ device }) => device === by) ? (by ?? null) : null;
-  }
-  /** "Done", after the person has looked at the devices and the passkeys on the list. */
-  async settleReturn(): Promise<void> {
-    await this.#devices.settleReturn();
-    await this.#tellOfOwn();
-  }
-  /** "Try again": the key and the front are looked at anew, and what did not open is tried once more. */
-  async seeCopy(): Promise<void> {
-    await this.#mustBeActive();
-    await this.#copying;
-    this.#archive.doubt();
-    this.rests.went('copy', this.#core.device.account);
-    await this.#copy();
-  }
-  /** Until when this device alone changes the list, and the passkey it came back with. Null after "Done". */
-  async returned(): Promise<{ until: UnixSeconds; passkey: Uuid | null } | null> {
-    const { returned } = this.#devices;
-    return returned && { until: returned.until, passkey: await this.#passkeyOfReturn() };
-  }
-  /** The passkey that is being taken off: the server has not said yes yet. */
-  leavingPasskey(): Promise<Uuid | null> {
-    return this.#steps.leavingPasskey();
-  }
-  /** What a screen shows of the own devices and of the copy has changed: each page is told once. */
-  async #tellOfOwn(): Promise<void> {
-    if (this.#isClosed) return;
-    const { list, leaving, names } = await this.#ownDevices();
-    const copy = await this.copy();
-    const going = await this.leavingPasskey();
-    const { returned } = this.#devices;
-    const now = {
-      devices: JSON.stringify([list?.identity, list?.number, leaving, [...names], returned]),
-      copy: JSON.stringify([copy, going]),
-    };
-    const before = this.#toldOfOwn;
-    this.#toldOfOwn = now;
-    for (const type of ['devices', 'copy'] as const) {
-      if (before !== null && before[type] !== now[type]) this.#onNews({ type });
-    }
-  }
-  /** What the application shows of the copy and the passkeys. */
-  copy(): Promise<ArchiveView> {
-    return this.#archive.view();
-  }
-
   #nameWord(): ProtectedContent {
     const { device } = this.#core.device;
     return { t: 'own_device', device, name: this.#host.deviceName };
@@ -4967,18 +4698,8 @@ export class Engine {
   }
 }
 
-/** Names of the person's devices, as each told the others. */
-const NAMES = 'device-names';
-/** Devices the person takes off, until it is done. */
-const LEAVING = 'leaving';
 const isRefused = (error: unknown): boolean =>
   error instanceof PostError && error.code === 'refused';
-/** An answer that asking again would not change. */
-const isLasting = (error: unknown): boolean =>
-  isRefused(error) ||
-  (error instanceof ProtectedError &&
-    error.code !== 'entry_pending' &&
-    !['locked', 'reload'].includes(stepAfter(error.code)));
 
 /** A version 7 uuid, as the server reads it. */
 const MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;

@@ -209,7 +209,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
     device: async () => ({
       account: core.device.account,
       ...engine.device,
-      returned: await engine.returned(),
+      returned: await engine.places.returned(),
       round: engine.state,
     }),
     list: () => kept.look(() => listView(kept)),
@@ -288,7 +288,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
       return null;
     },
     async devices() {
-      const { list, lastSeen, names, leaving } = await engine.devices();
+      const { list, lastSeen, names, leaving } = await engine.places.devices();
       return (list?.devices ?? []).map(({ device, deviceClass, since, isNew, addedBy }) => ({
         addedBy,
         device,
@@ -302,16 +302,17 @@ export function chatsOf(engine: Engine): ProtectedChats {
       }));
     },
     async removeDevice({ device }) {
-      await engine.removeDevice(device);
+      await engine.places.removeDevice(device);
       return null;
     },
     async leave({ withoutCopy }) {
-      await engine.leave(withoutCopy);
+      await engine.places.leave(withoutCopy);
       return null;
     },
     async copy() {
-      const { recovery, isComing, isBehind, isDamaged, isFull, closed } = await engine.copy();
-      const leaving = await engine.leavingPasskey();
+      const { recovery, isComing, isBehind, isDamaged, isFull, closed } =
+        await engine.places.copy();
+      const leaving = await engine.places.leavingPasskey();
       const own = (await core.lists.own(engine.now()))?.devices ?? [];
       const self = own.find(({ device }) => device === core.device.device);
       return {
@@ -321,19 +322,19 @@ export function chatsOf(engine: Engine): ProtectedChats {
         ...{ isComing, isBehind, isDamaged, isFull, closed },
       };
     },
-    comeBack: async ({ secret, gone }) => ({ passkey: await engine.comeBack(secret, gone) }),
-    addPasskey: ({ secret }) => engine.addPasskey(secret),
-    checkPasskey: ({ secret }) => engine.checkPasskey(secret),
+    comeBack: async ({ secret, gone }) => ({ passkey: await engine.places.comeBack(secret, gone) }),
+    addPasskey: ({ secret }) => engine.places.addPasskey(secret),
+    checkPasskey: ({ secret }) => engine.places.checkPasskey(secret),
     async removePasskey({ passkey }) {
-      await engine.removePasskey(passkey);
+      await engine.places.removePasskey(passkey);
       return null;
     },
     async settleReturn() {
-      await engine.settleReturn();
+      await engine.places.settleReturn();
       return null;
     },
     async seeCopy() {
-      await engine.seeCopy();
+      await engine.places.seeCopy();
       return null;
     },
     async sync() {

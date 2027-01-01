@@ -45,7 +45,7 @@ async function run(seed: number): Promise<void> {
   await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
   await ben.write(chat, 'two');
   await world.pass(60);
-  await ann.engine.addPasskey(ann.touch(1));
+  await ann.engine.places.addPasskey(ann.touch(1));
   await world.pass(60);
 
   // What reaches the server of the copy, and that no piece ever comes without a front.
@@ -167,7 +167,7 @@ async function run(seed: number): Promise<void> {
   for (const device of alive()) device.kill();
   office.chats.get(chat)?.envelopes.splice(0);
   const fresh = await world.device('ann', 'New browser');
-  await fresh.engine.comeBack(fresh.touch(1), null);
+  await fresh.engine.places.comeBack(fresh.touch(1), null);
   await world.pass(900);
   expect(wordsIn(await fresh.reads(chat))).toEqual(truth);
   expect(world.unforeseen).toEqual([]);

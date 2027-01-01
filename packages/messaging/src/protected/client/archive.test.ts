@@ -56,7 +56,7 @@ async function talk(): Promise<{ ann: Device; ben: Device; chat: string }> {
   return { ann, ben, chat };
 }
 const stateOf = async (device: Device) => {
-  const { recovery, ...rest } = await device.engine.copy();
+  const { recovery, ...rest } = await device.engine.places.copy();
   return { ...rest, state: recovery.state, front: recovery.copy?.front ?? null };
 };
 
@@ -64,7 +64,7 @@ describe('the copy of the chats', () => {
   it('is there after a passkey was added, with all that was written before', async () => {
     const { ann } = await talk();
     expect(await stateOf(ann)).toMatchObject({ state: 'only_this_device', front: null });
-    expect(await ann.engine.addPasskey(ann.touch(1))).toMatchObject({ opens: true });
+    expect(await ann.engine.places.addPasskey(ann.touch(1))).toMatchObject({ opens: true });
     await world.pass(60);
     expect(await stateOf(ann)).toMatchObject({ state: 'ready', isFilling: false });
     expect(await inCopy(ann)).toEqual({ texts: ['one', 'two'], chats: 1, contacts: 1 });
@@ -72,7 +72,7 @@ describe('the copy of the chats', () => {
 
   it('takes in what is written later, and once', async () => {
     const { ann, ben, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(60);
     await ann.write(chat, 'three');
     await ben.write(chat, 'four');
@@ -87,7 +87,7 @@ describe('the copy of the chats', () => {
 
   it('loses what is deleted here, or taken back by its author', async () => {
     const { ann, ben, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     const wrong = await ben.write(chat, 'a mistake');
     await world.pass(60);
     expect((await inCopy(ann)).texts).toContain('a mistake');
@@ -101,7 +101,7 @@ describe('the copy of the chats', () => {
 
   it('goes on when an answer was lost, and holds nothing twice', async () => {
     const { ann, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(60);
     for (const what of ['unanswered', 'lost'] as const) {
       let left = 1;
@@ -117,7 +117,7 @@ describe('the copy of the chats', () => {
 
   it('gets the next key when the server says that it is due, and asks no more than it should', async () => {
     const { ann, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(60);
     const copy = world.office.copies.current(ann.account);
     if (copy === null) throw new Error('there is no copy');
@@ -140,7 +140,7 @@ describe('the copy of the chats', () => {
 
   it('is closed for now, and the chats go on', async () => {
     const { ann, ben, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(60);
     world.office.hasCopies = false;
     await ann.write(chat, 'three');
@@ -154,7 +154,7 @@ describe('the copy of the chats', () => {
 
   it('waits for the hour after somebody came back, and says nothing of it', async () => {
     const { ann, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(60);
     const copy = world.office.copies.current(ann.account);
     if (copy === null) throw new Error('there is no copy');
@@ -182,7 +182,7 @@ describe('a piece and the front that names it', () => {
   });
   it('go in one request, however large they are together', async () => {
     const { ann, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(60);
     Object.assign(CLIENT_PACE, { copyWriteBytes: 4_096, copyPieceBytes: 3_000 });
     ann.kill();
@@ -195,7 +195,7 @@ describe('a piece and the front that names it', () => {
   });
   it('are written only after a look at the server when there is a new key', async () => {
     const { ann, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(60);
     const copy = world.office.copies.current(ann.account);
     if (copy === null) throw new Error('there is no copy');
@@ -218,7 +218,7 @@ describe('a piece without an answer', () => {
     ['the server never got it', 'lost'],
   ] as const)('is settled after the application was closed: %s', async (_name, fault) => {
     const { ann, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(60);
     world.office.fault = (route) => (route === 'POST /chat-copy/pieces' ? fault : null);
     await ann.write(chat, 'three');
@@ -234,7 +234,7 @@ describe('a piece without an answer', () => {
 
   it('is settled too when what the server shows names a place behind the newest list', async () => {
     const { ann, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(60);
     const { recovery } = ann.engine.core;
     const number = Math.max(...(world.office.copies.current(ann.account)?.pieces.keys() ?? []));
@@ -263,7 +263,7 @@ describe('a piece without an answer', () => {
 
   it('is said when the front takes no more, and that it is over', async () => {
     const { ann, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(60);
     const { recovery } = ann.engine.core;
     const front = recovery.front.bind(recovery);
@@ -281,7 +281,7 @@ describe('a piece without an answer', () => {
 describe('two devices and one copy', () => {
   async function two(): Promise<{ ann: Device; web: Device; ben: Device; chat: string }> {
     const { ann, ben, chat } = await talk();
-    await ann.engine.addPasskey(ann.touch(1));
+    await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(60);
     const web = await world.device('ann', 'Browser');
     const { text } = await chatsOf(web.engine).showCode(null);
