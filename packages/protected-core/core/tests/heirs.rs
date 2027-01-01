@@ -32,7 +32,7 @@ struct Heir {
 struct Placed {
     account: Uid,
     role: Role,
-    since: u32,
+    since: u64,
 }
 #[derive(Deserialize)]
 struct Change {
@@ -43,7 +43,7 @@ struct Change {
 fn cases() -> Cases {
     serde_json::from_str(include_str!("../../check/heirs.json")).unwrap()
 }
-fn person(role: Role, since: u32) -> Person {
+fn person(role: Role, since: u64) -> Person {
     let list = None;
     Person { role, since, list }
 }

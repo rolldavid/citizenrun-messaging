@@ -110,7 +110,7 @@ enum Stand {
     Out,
 }
 /// Since when somebody is in a group, under which identity and as what.
-type People = BTreeMap<Uid, (u32, Option<Vec<u8>>, Role)>;
+type People = BTreeMap<Uid, (u64, Option<Vec<u8>>, Role)>;
 /// What the book says of one device.
 #[derive(Clone, Default)]
 struct Book {
