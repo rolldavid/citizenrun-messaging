@@ -1076,6 +1076,16 @@ describe('packages', () => {
     expect(await countPackages(db(), one.core.device.device, NOW)).toBe(0);
   });
 
+  it('wake the other devices when they are the first, which may have looked before', async () => {
+    const one = await firstPhone(db());
+    const before = await toldOf(db(), one.account);
+    await fill(one, 1, true);
+    const first = [...before, { t: 'chat_devices', u: one.account }];
+    expect(await toldOf(db(), one.account)).toEqual(first);
+    await fill(one, 1, true);
+    expect(await toldOf(db(), one.account)).toEqual(first);
+  });
+
   it('go to one of many who ask at once', async () => {
     const one = await firstPhone(db());
     await fill(one, 5, false);
