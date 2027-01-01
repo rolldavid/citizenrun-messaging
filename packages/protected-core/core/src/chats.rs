@@ -21,10 +21,8 @@ use crate::json::{Hex, Raw, Uid};
 use crate::limits::*;
 use crate::lists::{Class, List};
 use crate::names::{takes_sealed, Name, SUITE};
-use crate::state::{DeviceState, NamedState, Saved};
-use crate::text::{
-    open_part, read_content, written_content, LogState, Marked, Meaning, Seen, Text, TextAt,
-};
+use crate::state::{DeviceState, Saved};
+use crate::text::{open_part, read_content, written_content, Marked, Meaning, Seen, Text, TextAt};
 use crate::tree::{branch_keys, cut_tree, cut_welcome, whole_tree, whole_welcome};
 use crate::wire::{id_text, within, Hash, Id, Reader, Writer, SUITE_NUMBER};
 
@@ -646,7 +644,6 @@ pub enum Item {
         missed_of_other: u32,
         /// Written by a device that is not on its person's list as this device knows it by now.
         is_former: bool,
-        log_state: Option<LogState>,
         newer_lists: bool,
     },
     Change {
@@ -2410,7 +2407,7 @@ impl Core {
         let own = self.own()?;
         let own_list = (own.number(), own.hash());
         let own_account = own.account;
-        let log = self.log_newest();
+        let log = self.log_word();
         let keys = self.device.keys.pair()?;
         let chat = self.chat(&id)?;
         if self.is_beyond(chat.binding.kind, &chat.roster) {
@@ -2841,13 +2838,8 @@ impl Core {
         if chat.meta.leaving.contains(&from.account) {
             return Err(Error::WantsToLeave);
         }
-        if let Some(state) = text.log {
-            self.hear_state(NamedState {
-                state,
-                chat: Uid(*id),
-                account: from.account,
-                since: now,
-            })?;
+        if let Some(word) = text.log {
+            self.hear_state(word, Uid(*id), from.account, now)?;
         }
         let mut item = self.item(id, envelope.place, message, from, text, missing)?;
         if let Item::Text { is_former: of, .. } = &mut item {
@@ -2914,7 +2906,6 @@ impl Core {
             read_of_other: text.read_of_other.filter(|_| is_dm).map(Box::new),
             missed_of_other: if is_dm { text.missed_of_other } else { 0 },
             is_former: false,
-            log_state: text.log,
             newer_lists: text.own_list.0 > known,
         })
     }

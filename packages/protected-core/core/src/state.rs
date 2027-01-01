@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::in_log::InLog;
 use crate::json::{Hex, Raw, Uid};
 use crate::pack::{pack, unpack};
-use crate::text::LogState;
+use crate::text::{LogState, RootStart};
 use crate::wire::{Format, Id, Writer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,10 +65,17 @@ impl Drop for Keys {
     }
 }
 
+/// An epoch and how its root begins, as a text says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedRoot {
+    pub epoch: u64,
+    pub root: RootStart,
+}
+
 /// A state somebody named in a text. It is that person's word and nothing more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedState {
-    pub state: LogState,
+    pub state: NamedRoot,
     pub chat: Uid,
     pub account: Uid,
     /// Since when a word of this person waits for the log.
