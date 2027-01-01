@@ -501,6 +501,54 @@ describe('a server that has only the older part of a chat', () => {
     },
   );
 
+  // She has heard the number of his period, and for a while no answer brings her what stands in it.
+  it.each([
+    [3, 5],
+    [15, 5],
+    [30, 30],
+  ])(
+    'lets her into the period he began where hers was to begin: after %d s, no answers for %d s',
+    async (after, mute) => {
+      const { ann, ben, chat } = await pair();
+      const before = structuredClone(world.office.chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      for (const text of ['less', 'and less']) await ann.write(chat, text);
+      await world.pass(60);
+      world.office.chats.set(chat, before);
+      world.office.fault = (route, device) => {
+        if (device !== ann.id) return 'lost';
+        // Somebody was faster, as far as she hears.
+        return route.endsWith('/periods') ? new ServerRefusal(409, 'period_over') : null;
+      };
+      await ann.write(chat, 'three');
+      await ann.engine.look();
+      await world.pass(after);
+      expect(ann.chat(chat).status?.state).toBe('broken');
+      expect(ann.chat(chat).refusals?.count).toBeGreaterThan(0);
+      world.office.fault = (route, device) =>
+        device === ann.id && route === 'POST /chat-queues/envelopes' ? 'unanswered' : null;
+      await ben.engine.look();
+      await ben.write(chat, 'four');
+      await world.pass(mute);
+      world.office.fault = () => null;
+      await world.pass(600);
+      await hours(30, ann, ben);
+      await ann.write(chat, 'last of hers');
+      await ben.write(chat, 'last of his');
+      await hours(3, ann, ben);
+      expect(ann.chat(chat).status?.period).toBe(world.office.chats.get(chat)?.period);
+      const his = await ben.reads(chat);
+      expect(his).toContain('other: last of hers');
+      // It stands where he had read another one.
+      expect(his.includes('other: three') || (await unread(ann, chat)).includes('three')).toBe(
+        true,
+      );
+      expect(await ann.reads(chat)).toEqual(
+        expect.arrayContaining(['other: four', 'other: last of his']),
+      );
+    },
+  );
+
   // What Ben had answered before stood far down in the chat. It says nothing of what is written there now.
   it.each([
     ['has less again', 'ann'],
