@@ -19,7 +19,16 @@ export type InLog = {
   /** The log signed two states of one epoch. Nothing that comes after takes that back. */
   isSplit: boolean;
   /** Null where nobody asked for the handle, as of the people of a group. */
-  handle: { isAgreed: boolean; doubt: Doubt | null } | null;
+  handle: OfHandle | null;
+};
+type OfHandle = {
+  /** The one that was asked for last, in lower case. */
+  of: string;
+  isAgreed: boolean;
+  doubt: Doubt | null;
+  /** As of the list: what the doubt is about, and the doubt about one that went again before it was named. */
+  doubted: string | null;
+  unnamed: Doubt | null;
 };
 export const nothingInLog = (): InLog => ({
   agreed: null,
@@ -32,6 +41,9 @@ export const nothingInLog = (): InLog => ({
 });
 
 const DAY = 86_400;
+/** One that was laid aside, unless it is long over: then it says nothing of whoever begins anew today. */
+const ofLate = (unnamed: Doubt | null, now: UnixSeconds): Doubt | null =>
+  unnamed !== null && Math.abs(now - unnamed.countedAt) <= 30 * DAY ? unnamed : null;
 
 export function missed(doubt: Doubt | null, now: UnixSeconds): Doubt {
   if (doubt?.isOver === true) return doubt;
@@ -85,16 +97,35 @@ export function isUnnamed(log: InLog, identity: string, now: UnixSeconds): void 
   log.doubted = identity;
 }
 /** The list of another identity. What the log said was of the one before. */
-export function isNewIdentity(log: InLog): void {
+export function isNewIdentity(log: InLog, now: UnixSeconds): void {
   log.agreed = null;
-  log.doubt ??= log.unnamed;
+  log.doubt ??= ofLate(log.unnamed, now);
   log.unnamed = null;
 }
-export function answerHandle(log: InLog, isTheirs: boolean, now: UnixSeconds): void {
-  log.handle ??= { isAgreed: false, doubt: null };
-  if (isTheirs) log.handle = { isAgreed: true, doubt: null };
-  else missedHandle(log, now);
+/** What the log said of another handle is no answer about this one. */
+export function wantHandle(log: InLog, name: string, now: UnixSeconds): OfHandle {
+  const of = name.toLowerCase();
+  const known = log.handle;
+  if (known?.of === of) return known;
+  const doubt = known?.doubt ?? ofLate(known?.unnamed ?? null, now);
+  const unnamed = known?.doubt == null ? null : known.unnamed;
+  const handle = { of, isAgreed: false, doubt, doubted: known?.doubted ?? null, unnamed };
+  log.handle = handle;
+  return handle;
+}
+export function answerHandle(log: InLog, name: string, isTheirs: boolean, now: UnixSeconds): void {
+  const handle = wantHandle(log, name, now);
+  if (!isTheirs) {
+    handle.isAgreed = false;
+    missedHandle(log, now);
+    return;
+  }
+  const isOfAnother = handle.doubt !== null && handle.doubted !== handle.of;
+  const unnamed = isOfAnother ? handle.doubt : handle.unnamed;
+  Object.assign(handle, { isAgreed: true, doubt: null, doubted: null, unnamed });
 }
 export function missedHandle(log: InLog, now: UnixSeconds): void {
-  if (log.handle?.isAgreed === false) log.handle.doubt = missed(log.handle.doubt, now);
+  if (log.handle?.isAgreed !== false) return;
+  log.handle.doubt = missed(log.handle.doubt, now);
+  log.handle.doubted = log.handle.of;
 }

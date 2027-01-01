@@ -181,15 +181,16 @@ impl Said {
             _ => log.is_unnamed(&list.identity, now),
         }
     }
-    fn of_handle(&self, account: Id, log: &mut InLog, now: u64) {
+    /// `of`: the hash of the handle, in lower case.
+    fn of_handle(&self, of: &Hash, account: Id, log: &mut InLog, now: u64) {
         match self {
-            Self::Nothing => log.want_handle(),
+            Self::Nothing => log.want_handle(of, now),
             Self::Split => log.is_split(),
             Self::Value(value) => {
                 let theirs = Some(LogValue::Handle {
                     account: Uid(account),
                 });
-                log.answer_handle(*value == theirs, now);
+                log.answer_handle(of, *value == theirs, now);
             }
         }
     }
@@ -1149,12 +1150,13 @@ impl Core {
         let by_handle = match &handle {
             None => None,
             Some(HandleProof { handle, proof }) => {
-                let handle = handle.clone();
+                let handle = handle.to_ascii_lowercase();
+                let of = self.crypto.hash(handle.as_bytes())?;
                 let said = self.said(&LogName::Handle { handle }, proof.as_ref(), now)?;
                 if let (Said::Value(_), Some(proof)) = (&said, proof) {
                     states.push(proof.signed.state);
                 }
-                Some(said)
+                Some((of, said))
             }
         };
         let name = LogName::Account {
@@ -1201,11 +1203,11 @@ impl Core {
         let mut log = self.known.contacts.get(&account);
         let mut log = log.take().map(|c| c.record.log).unwrap_or_default();
         if told.changed {
-            log.is_new_identity();
+            log.is_new_identity(now);
         }
         said.of_list(&told.book.list, &mut log, now);
-        if let Some(said) = by_handle {
-            said.of_handle(account, &mut log, now);
+        if let Some((of, said)) = by_handle {
+            said.of_handle(&of, account, &mut log, now);
         }
         let Told {
             book,

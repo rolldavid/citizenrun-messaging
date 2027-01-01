@@ -135,7 +135,11 @@ export class KeyLog {
     const now = this.#now();
     const { logLookAgainSeconds, logSilentSeconds } = CLIENT_PACE;
     // A clock that went back waits for nothing that was noted before.
-    if (this.#nextAt > now && this.#nextAt - now <= DAY) return this.#nextAt - now;
+    if (this.#nextAt > now && this.#nextAt - now <= DAY) {
+      // A text may have named a state since.
+      this.#nextAt = Math.min(this.#nextAt, (await this.#namedDue()) ?? this.#nextAt);
+      if (this.#nextAt > now) return this.#nextAt - now;
+    }
     try {
       await this.#countOpen(await this.#open());
       const people = await this.#people();
@@ -211,7 +215,13 @@ export class KeyLog {
     const isFull = today.names >= CLIENT_PACE.logNamesPerDay;
     const people = isFull ? [today.since + DAY] : ends;
     const own = (await this.#kept.get('notes', OWN)) as OwnLook | null;
-    return Math.min(now + DAY, ...people, Math.min(own?.at ?? now, now) + this.#ownPause(own));
+    const named = (await this.#namedDue()) ?? now + DAY;
+    return Math.min(
+      now + DAY,
+      named,
+      ...people,
+      Math.min(own?.at ?? now, now) + this.#ownPause(own),
+    );
   }
 
   /** Those whose time has come, chats of two first and then whoever was asked for the longest ago. */
@@ -245,6 +255,12 @@ export class KeyLog {
         const said = await this.#ask(part.slice(at, at + peoplePerRequest), isPair);
         for (const [account, of] of said) if (of.length === 0) confirmed.add(account);
       }
+    }
+    // Behind the list for now, or its name given up: then the account may be closed.
+    for (const { account, isPair } of due.slice(0, CLIENT_PACE.logAloneAtOnce)) {
+      if (!isPair || !confirmed.has(account)) continue;
+      const { log } = await this.#core.lists.contact(account, this.#now());
+      if (log !== null && log.says !== 'agrees') await this.#goesOn(account);
     }
     const doubtful = due.filter(({ account }) => !confirmed.has(account));
     await this.#askAlone(doubtful.slice(0, CLIENT_PACE.logAloneAtOnce));
@@ -422,8 +438,12 @@ export class KeyLog {
     }
     // Another device of this person may have begun anew, or have changed the list, a moment ago.
     if (result === 'foreign_entry' && mayAskAgain) {
+      const was = await this.#core.lists.own(this.#now());
       await this.#readOwnList();
-      return this.#askForOwn(before, false);
+      const is = await this.#core.lists.own(this.#now());
+      // The core looks at each entry of the log once. With the same list a second look would pass over this one.
+      const isSame = was?.identity === is?.identity && was?.number === is?.number;
+      if (!isSame) return this.#askForOwn(before, false);
     }
     if (result === 'fine' && ofHandle !== null && given.handle !== null) {
       try {
@@ -494,6 +514,11 @@ export class KeyLog {
       if (isThere && missing.includes(one.state.epoch)) await this.#notSettled(one);
     }
     await this.#takeBack();
+  }
+  async #namedDue(): Promise<UnixSeconds | null> {
+    if ((await this.#core.log.unsettled()).length === 0) return null;
+    const last = ((await this.#kept.get('notes', NAMED_AT)) as UnixSeconds | null) ?? 0;
+    return Math.min(last, this.#now()) + CLIENT_PACE.logNamedSeconds;
   }
   /** The same narrow count as for a name: a day, and three times some hours apart. */
   async #notSettled(named: NamedLogState): Promise<void> {

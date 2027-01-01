@@ -298,11 +298,11 @@ export class Lists {
         const given = { account, entries, proof, handle, now };
         const { contact, isProved } = move.took(await this.#core.lists.learn(given));
         if (this.#hasLog) {
-          const isListProved = isProved && contact.log?.says !== 'differs';
           const isHandleProved = handle === null ? null : contact.log?.isHandleOpen === false;
           if (said !== null) Object.assign(said, { isListProved: isProved, isHandleProved });
           if (isProved) this.#onProof(account);
-          const isConfirmed = isListProved && isHandleProved !== false;
+          // A proof that names an entry of before is one as well: that list is late, and looked at again soon.
+          const isConfirmed = isProved && contact.log?.says === 'agrees';
           const asked = await askedOf(move, account);
           // Where the handle counts as well, a look at the list alone is no whole one.
           if (handle !== null || said !== null || (isProved && !this.#isInPair(account))) {

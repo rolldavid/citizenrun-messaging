@@ -9,7 +9,6 @@ import type {
 } from '../types.ts';
 import type { Engine } from './engine.ts';
 import { isAlsoNamed, namesOf, noteNames } from './names.ts';
-import type { NamesView } from './names.ts';
 import { AskedError } from './one-of-many.ts';
 import type { Engine as AskedEngine, OneOfMany } from './one-of-many.ts';
 import { PostError } from './post.ts';

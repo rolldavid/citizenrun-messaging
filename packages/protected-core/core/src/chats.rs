@@ -2058,7 +2058,7 @@ impl Core {
                 .or(of_group.map(|group| group.epoch().as_u64()));
             let after = known.and_then(|known| epoch.checked_sub(known));
             let on = place.checked_sub(chat.meta.place);
-            after.is_some_and(|after| after <= 1) && on.is_some_and(|on| on <= u64::from(u32::MAX))
+            after.is_some_and(|after| after <= 1) && on.is_some_and(|on| on <= u64::from(u16::MAX))
         } else {
             binding.previous_place == Some(chat.meta.place)
         };

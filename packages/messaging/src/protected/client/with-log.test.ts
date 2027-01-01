@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { LogOfTests, nameKey } from '../testing/log-of-tests.ts';
 import { World, lyingServer } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
-import type { Uuid } from '../types.ts';
+import { fakeHash, fakeLogState } from '../testing/fake-core.ts';
+import { kit } from '../testing/kit.ts';
+import { Office } from '../testing/office.ts';
+import type { SignedLogStateAnswer, Uuid } from '../types.ts';
 import { toBase64Url } from './bytes.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
@@ -52,6 +55,16 @@ async function talk(isLogOn = true): Promise<Talk> {
   await world.pass(HOUR);
   return { ann, ben, chat };
 }
+/** Every device is lost, and a new phone begins a new list. */
+async function beginsAnew(one: Device): Promise<Device> {
+  one.kill();
+  const { length } = world.office.people.get(one.account)?.entries ?? [];
+  const fresh = await device('ben', 'New phone');
+  await fresh.engine.startFresh();
+  await world.settled();
+  expect(world.office.people.get(one.account)?.entries.length).toBe(length + 1);
+  return fresh;
+}
 /** As applications that are open now and then. */
 async function goesBy(seconds: number, ...devices: readonly Device[]): Promise<void> {
   const end = world.office.now + seconds;
@@ -70,9 +83,13 @@ const view = async (reader: Device, chat: Uuid) => {
 };
 const stands = async (reader: Device, chat: Uuid): Promise<boolean> =>
   (await view(reader, chat)).waitsFor.some(({ reason }) => reason === 'log_differs');
-const isTagged = async (reader: Device, of: Device): Promise<boolean> =>
-  reader.engine.isUnproved(await reader.engine.core.lists.contact(of.account, world.office.now));
+const isTagged = async (reader: Device, of: Device): Promise<boolean> => {
+  const c = await reader.engine.core.lists.contact(of.account, world.office.now);
+  return reader.engine.isUnproved(c);
+};
 async function write(from: Device, to: Device, chat: Uuid, words: string): Promise<void> {
+  // A new phone does not know of the yes that was given on the one before.
+  if (from.chat(chat).waitsForYes) await from.engine.accept(chat);
   await from.write(chat, words);
   await world.pass(MINUTE);
   await to.engine.sync();
@@ -137,34 +154,31 @@ describe('the log of keys while all is well', () => {
   });
 
   it('asks for fifty names a day at most, chats of two first', async () => {
-    const { ann, chat } = await talk();
-    const row = ann.chat(chat);
+    const { ann, ben } = await talk();
     // A group of more people than one day asks for, all of whom this device knows.
     const others: Uuid[] = [];
     for (let at = 0; at < 60; at += 1) others.push((await device(`p${String(at)}`)).account);
-    await ann.engine.kept.move(async () => undefined);
-    for (const account of others) await ann.engine.begin(account).catch(() => undefined);
-    expect(row.people.length).toBe(2);
-    await goesBy(DAY, ann);
-    const asked: string[][] = [];
-    const host = world.office.host.bind(world.office);
-    world.office.host = (session) => {
-      const own = host(session);
-      return {
-        ...own,
-        request: (request) => {
-          const { body } = request as { body: { proofs?: boolean; people?: { account: Uuid }[] } };
-          if (session.account === ann.account && body?.proofs === true)
-            asked.push((body.people ?? []).map(({ account }) => account));
-          return own.request(request);
-        },
-      };
-    };
+    for (const account of others) {
+      await ann.write(await ann.engine.begin(account), 'hello');
+      await world.pass(10 * MINUTE);
+    }
+    const asked = new Set<string>();
+    lyingServer(
+      world,
+      (account, route, answer: { lists?: { account: Uuid; proof: unknown }[] }) => {
+        if (account !== ann.account || route !== 'POST /chat-identities') return answer;
+        for (const one of answer.lists ?? []) if (one.proof !== null) asked.add(one.account);
+        return answer;
+      },
+    );
     await ann.restart();
-    await goesBy(DAY - HOUR, ann);
-    const names = new Set(asked.flat().filter((account) => account !== ann.account));
-    expect(names.size).toBeLessThanOrEqual(CLIENT_PACE.logNamesPerDay);
-    expect(names.size).toBeGreaterThan(30);
+    const names = async () =>
+      ((await ann.engine.kept.get('notes', 'log/today')) as { names: number }).names;
+    for (let hour = 0; hour < 48; hour += 1) {
+      await goesBy(HOUR, ann);
+      expect(await names()).toBeLessThanOrEqual(CLIENT_PACE.logNamesPerDay);
+    }
+    for (const account of [...others, ben.account]) expect(asked).toContain(account);
   });
 });
 
@@ -189,7 +203,7 @@ describe('a log that says nothing', () => {
     },
     'signs with another key': () => {
       lyingServer(world, (_account, _route, answer: { lists?: { proof: unknown }[] } | null) => {
-        for (const one of answer?.lists ?? []) {
+        for (const one of Array.isArray(answer?.lists) ? answer.lists : []) {
           if (one.proof !== null)
             Object.assign(one.proof as object, { signer: toBase64Url(new Uint8Array(48).fill(9)) });
         }
@@ -203,7 +217,8 @@ describe('a log that says nothing', () => {
     },
   };
   it.each(Object.keys(silences))('stops nobody, old or new: %s', async (silence) => {
-    const { ann, ben, chat } = await talk();
+    const { ann, ben: old, chat } = await talk();
+    let ben = old;
     silences[silence]?.();
     await ann.restart();
     await ben.restart();
@@ -217,7 +232,7 @@ describe('a log that says nothing', () => {
     await chatsOf(ann.engine).accept({ chat: ann.shown(second) });
     await write(ann, cat, second, 'hello, too');
     // A new identity goes on as well.
-    await ben.engine.startFresh();
+    ben = await beginsAnew(ben);
     await goesBy(2 * DAY, ann, ben, cat);
     await write(ann, ben, chat, 'four');
     await write(ben, ann, chat, 'five');
@@ -227,9 +242,9 @@ describe('a log that says nothing', () => {
   });
 
   it('is asked again when it is back, and nothing was shown', async () => {
-    const { ann, ben, chat } = await talk();
+    const { ann, ben: old, chat } = await talk();
     log.isOn = false;
-    await ben.engine.startFresh();
+    const ben = await beginsAnew(old);
     await goesBy(7 * DAY, ann, ben);
     await write(ben, ann, chat, 'three');
     expect(await isTagged(ann, ben)).toBe(true);
@@ -245,8 +260,6 @@ describe('a log that says nothing', () => {
 describe('a server that shows somebody another list than the log', () => {
   it('hides a device that was taken off: the chat of two stands, and goes on by itself', async () => {
     const { ann, ben, chat } = await talk();
-    await ben.engine.startFresh();
-    await goesBy(DAY, ann, ben);
     const hiding = hides(ann.account, ben.account);
     await ann.restart();
     await goesBy(HOUR, ann);
@@ -270,21 +283,22 @@ describe('a server that shows somebody another list than the log', () => {
     const [ann, ben] = [await device('ann'), await device('ben')];
     await world.pass(HOUR);
     hides(ann.account, ben.account);
+    await ann.restart();
     await ben.engine.places.addPasskey(ben.touch(1));
     await world.pass(HOUR);
     const chat = await ann.engine.begin(ben.account);
     await ann.write(chat, 'one');
     await world.pass(HOUR);
     expect(await stands(ann, chat)).toBe(true);
-    expect(world.office.chats.size).toBe(0);
+    expect([...world.office.chats.values()].map(({ kind }) => kind)).not.toContain('dm');
   });
 });
 
 describe('the log of keys and a new identity', () => {
   it('has nothing to say in the minute before it is written', async () => {
-    const { ann, ben, chat } = await talk();
+    const { ann, ben: old, chat } = await talk();
     log.lag = 30 * MINUTE;
-    await ben.engine.startFresh();
+    const ben = await beginsAnew(old);
     await ann.engine.sync();
     await write(ben, ann, chat, 'three');
     await write(ann, ben, chat, 'four');
@@ -363,7 +377,7 @@ describe('silence about one name alone', () => {
       world.office.stopped.set(ben.account, { isClosed: false, isSuspended: true });
     },
     closed: (_ann, ben) => {
-      world.office.stopped.set(ben.account, { isClosed: true });
+      world.office.stopped.set(ben.account, { isClosed: true, isSuspended: false });
     },
   };
   it.each(Object.keys(honest))('is no lie when the other one is %s', async (why) => {
@@ -391,7 +405,7 @@ describe('the handle on the screen', () => {
   it('is the one that has to be proven, and no other the server names', async () => {
     const { ann, ben, chat } = await talk();
     // The screen says "cat", and the chat is the one with Ben.
-    const saysCat = (): Promise<void> =>
+    const saysCat = (): Promise<unknown> =>
       chatsOf(ann.engine).sawNames({
         people: [{ account: ben.account, handle: 'cat', name: 'Cat' }],
       });
@@ -423,14 +437,16 @@ describe('the log of keys at the way back', () => {
     await ann.engine.places.addPasskey(ann.touch(1));
     await world.pass(HOUR);
     const before = structuredClone(world.office.people.get(ann.account)?.entries ?? []);
-    const copy = structuredClone(world.office.copies.state?.());
+    const copy = structuredClone(world.office.copies.current(ann.account));
     await ann.engine.places.addPasskey(ann.touch(2));
     await world.pass(HOUR);
     ann.kill();
-    expect(copy).toBe(undefined);
     log.isOn = isOn;
     const person = world.office.people.get(ann.account);
     if (person !== undefined) person.entries = before;
+    const now = world.office.copies.current(ann.account);
+    if (now === null || copy === null) throw new Error('There is no copy.');
+    Object.assign(now, copy);
     const fresh = await device('ann', 'New browser');
     const back = fresh.engine.places.comeBack(fresh.touch(1), null);
     if (isOn) await expect(back).rejects.toMatchObject({ code: 'list_older' });
@@ -441,32 +457,147 @@ describe('the log of keys at the way back', () => {
   });
 });
 
-describe('two people who were shown different logs', () => {
-  it('stand for good once the server has signed two roots of one epoch', async () => {
+describe('a state of the log that a text names', () => {
+  /** Ben has asked the log a minute after Ann, and his text names a state she never saw. */
+  async function named(): Promise<Talk> {
     const { ann, ben, chat } = await talk();
-    const other = new LogOfTests(world.office.now, 'the log');
-    void other;
-    lyingServer(world, (account, route, answer: { state?: { root: string } } | null) => {
-      if (account === ann.account && route.startsWith('GET /chat-log/state') && answer?.state)
-        answer.state.root = toBase64Url(new Uint8Array(32).fill(1));
-      return answer;
-    });
+    await device('cat');
+    await world.pass(5 * MINUTE);
+    await ben.write(await ben.engine.begin(world.account('cat')), 'hello');
     await ben.write(chat, 'three');
-    await goesBy(2 * DAY, ann, ben);
-    expect(await stands(ann, chat)).toBe(false);
+    await ann.engine.sync();
+    expect((await ann.engine.core.log.unsettled()).length).toBe(1);
+    return { ann, ben, chat };
+  }
+  const answersStates = (change: (answer: SignedLogStateAnswer) => SignedLogStateAnswer): void => {
+    lyingServer(world, (_account, route, answer: SignedLogStateAnswer) =>
+      route === 'GET /chat-log/state' ? change(answer) : answer,
+    );
+  };
+
+  it('is asked for, and nothing is shown', async () => {
+    const { ann, chat } = await named();
+    await goesBy(DAY, ann);
+    expect(await ann.engine.core.log.unsettled()).toEqual([]);
+    expect(ann.chat(chat).trouble).toBe(null);
   });
 
-  it('do not count a log that is away for a week as another one', async () => {
-    const { ann, ben, chat } = await talk();
-    await ben.engine.startFresh();
-    await world.pass(2 * MINUTE);
-    await ben.engine.sync();
-    await ben.write(chat, 'three');
+  it('stops a chat of two for good when the log has signed another root of it', async () => {
+    const { ann, ben, chat } = await named();
+    const { epoch } = log.newest;
+    answersStates((answer) => {
+      if (answer.state.epoch !== epoch) return answer;
+      const { signature, ...signed } = fakeLogState({ epoch, root: fakeHash('two') }, answer.time);
+      return { ...signed, signature: toBase64Url(signature) };
+    });
+    await ann.restart();
+    await goesBy(DAY, ann, ben);
+    expect(ann.chat(chat).trouble).toBe('other_log');
+    expect(await stands(ann, chat)).toBe(true);
+    expect(await isTagged(ann, ben)).toBe(true);
+    world.office.host = Office.prototype.host.bind(world.office);
+    await ann.restart();
+    await goesBy(2 * DAY, ann, ben);
+    expect(await stands(ann, chat)).toBe(true);
+  });
+
+  it('stops it after a day when the log does not know it, and goes on once it does', async () => {
+    const { ann, ben, chat } = await named();
+    const { epoch } = log.newest;
+    await device('dan');
+    await world.pass(5 * MINUTE);
+    let isKeptBack = true;
+    const host = world.office.host.bind(world.office);
+    world.office.host = (session) => {
+      const own = host(session);
+      return {
+        ...own,
+        request: (request) =>
+          isKeptBack &&
+          request.path === '/chat-log/state' &&
+          request.query['epoch'] === String(epoch)
+            ? Promise.reject(new ServerRefusal(404, 'not_found'))
+            : own.request(request),
+      };
+    };
+    await ann.restart();
+    await goesBy(20 * HOUR, ann, ben);
+    expect(await stands(ann, chat)).toBe(false);
+    await goesBy(DAY, ann, ben);
+    expect(await stands(ann, chat)).toBe(true);
+    isKeptBack = false;
+    await goesBy(7 * HOUR, ann, ben);
+    expect(await stands(ann, chat)).toBe(false);
+    await write(ann, ben, chat, 'four');
+  });
+
+  it('is waited for while the log is away, for a week', async () => {
+    const { ann, ben, chat } = await named();
     log.isOn = false;
     await goesBy(7 * DAY, ann, ben);
     expect(await stands(ann, chat)).toBe(false);
     log.isOn = true;
     await goesBy(DAY, ann, ben);
     expect(ann.chat(chat).trouble).toBe(null);
+    expect(await ann.engine.core.log.unsettled()).toEqual([]);
+  });
+});
+
+describe('a false identity', () => {
+  /** The server writes a list of its own for somebody, with a key of its own. */
+  async function falsely(of: Device): Promise<string> {
+    const input = { account: of.account, deviceClass: 'web', keep: 'session' } as const;
+    const stranger = await kit().cores(900)({ ...input, records: [], log: null });
+    await stranger.begin(world.office.now);
+    return toBase64Url((await stranger.lists.first(world.office.now)).entry);
+  }
+  it('that the log never names stops the chat after a day', async () => {
+    const { ann, ben, chat } = await talk();
+    const entry = await falsely(ben);
+    lyingServer(world, (account, route, answer: never) => {
+      const given = answer as { lists?: unknown; people?: { account: Uuid }[] } | null;
+      if (account !== ann.account || given === null) return answer;
+      if (route === 'POST /chat-identities')
+        for (const one of given.lists as { account: Uuid; entries: string[] }[])
+          if (one.account === ben.account)
+            Object.assign(one, { entries: [entry], identity: kit().hashOf(new Uint8Array()) });
+      return answer;
+    });
+    await ann.restart();
+    await goesBy(2 * DAY, ann, ben);
+    expect(await stands(ann, chat)).toBe(true);
+  });
+
+  it('that the log names is found by the own device of that person', async () => {
+    const { ben } = await talk();
+    log.write(
+      { type: 'account', account: ben.account },
+      { type: 'account', identity: fakeHash('a stranger'), number: 1, listHash: fakeHash('one') },
+      world.office.now,
+    );
+    const said = new Set<unknown>();
+    for (let hour = 0; hour < 30; hour += 1) {
+      await goesBy(HOUR, ben);
+      said.add((await chatsOf(ben.engine).device(null)).ownInLog);
+    }
+    expect(said).toContain('foreign_entry');
+  });
+});
+
+describe('the own name', () => {
+  it('that the log does not have for days is noticed', async () => {
+    const { ann } = await talk();
+    log.leftOut.add(nameKey({ type: 'account', account: ann.account }));
+    await goesBy(4 * DAY, ann);
+    expect((await chatsOf(ann.engine).device(null)).ownInLog).toBe('not_there_yet');
+  });
+
+  it('may be half a day behind in a long queue', async () => {
+    log.lag = 12 * HOUR;
+    const { ann, ben, chat } = await talk();
+    await goesBy(3 * DAY, ann, ben);
+    expect(await stands(ann, chat)).toBe(false);
+    expect(await isTagged(ann, ben)).toBe(false);
+    expect((await chatsOf(ann.engine).device(null)).ownInLog).toBe('fine');
   });
 });

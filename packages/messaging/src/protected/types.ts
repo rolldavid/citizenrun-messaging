@@ -62,7 +62,6 @@ export const PROTECTED_LIMITS = {
   queuesPerRequest: 200,
   packageLastsSeconds: 84 * DAY,
   ownLogCheckSeconds: DAY,
-  contactLogCheckSeconds: 3 * DAY,
   /** So long the log may lack the newest own entry before the person is warned. */
   ownEntryInLogSeconds: 2 * DAY,
   /** An older log state says nothing about now: the server is asked again. An honest log signs each hour. */
