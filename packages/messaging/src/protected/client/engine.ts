@@ -821,12 +821,12 @@ export class Engine {
       await this.#byItself('copy', account, () => this.#archive.bringUpToDate());
     };
     this.#copying ??= run()
+      .finally(() => this.places.tellOfOwn())
       .catch((error: unknown) =>
         this.#guarded(() => {
           throw error;
         }),
       )
-      .then(() => this.#guarded(() => this.places.tellOfOwn()))
       .finally(() => {
         this.#copying = null;
         if (this.#archive.dueSince !== null) this.#copyLater();
