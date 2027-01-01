@@ -58,6 +58,11 @@ export type ChatRow = {
    */
   spare: { packages: readonly DevicePackage[]; since: UnixSeconds } | null;
   trouble: ChatTrouble | null;
+  /**
+   * The conversation was deleted here. What the sealed copy still brings of it stays away, also when no place was
+   * known at that time.
+   */
+  isCopyCleared?: boolean;
   /** The version of its people's lists this device has read, and the newest it heard of. */
   lists: number;
   newestLists: number;

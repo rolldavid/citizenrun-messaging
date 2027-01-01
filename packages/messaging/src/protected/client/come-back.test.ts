@@ -106,6 +106,38 @@ describe('somebody who comes back with a passkey', () => {
     expect(await fresh.reads(chat)).toEqual(['other: three']);
   });
 
+  it.each([true, false])(
+    'may delete it before the server has named it (was read: %s)',
+    async (isRead) => {
+      const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+      const chat = await ben.engine.begin(ann.account);
+      await ben.write(chat, 'one');
+      await world.pass(60);
+      await chatsOf(ann.engine).accept({ chat: ann.shown(chat) });
+      if (isRead) await ann.write(chat, 'two');
+      await world.pass(60);
+      await ann.engine.addPasskey(ann.touch(1));
+      await world.pass(60);
+      ann.kill();
+      let answered = 0;
+      world.office.fault = (route) =>
+        route === 'GET /chat-queues' || (route === 'GET /chat-copy/pieces' && answered++ > 0)
+          ? 'lost'
+          : null;
+      const fresh = await world.device('ann', 'New browser');
+      await fresh.engine.comeBack(fresh.touch(1), null).catch(() => undefined);
+      await world.settled();
+      expect(await chatsOf(fresh.engine).list(null)).toHaveLength(1);
+      await fresh.engine.deleteChat(fresh.shown(chat));
+      world.office.fault = () => null;
+      await world.pass(3_600);
+      expect(await fresh.reads(chat)).toEqual([]);
+      await ben.write(chat, 'three');
+      await world.pass(600);
+      expect(await fresh.reads(chat)).toEqual(['other: three']);
+    },
+  );
+
   it('takes the place of the device that was away the longest when the list is full', async () => {
     const { ann, ben, chat } = await talk();
     const others: Device[] = [];

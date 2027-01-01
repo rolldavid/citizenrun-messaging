@@ -59,7 +59,7 @@ export async function recallText(
   if (row === null || row.kind === 'own') return 'unknown';
   if (!row.people.includes(line.from)) return 'unknown';
   // The conversation was deleted here since this device came back.
-  if (row.cleared > 0) return 'deleted';
+  if (row.cleared > 0 || row.isCopyCleared === true) return 'deleted';
   const known = await move.textOf(chat, line.from, line.message);
   if (known.row !== null) return 'here';
   const { message, time, replyTo, replyMark = null, mark = null, content } = line;

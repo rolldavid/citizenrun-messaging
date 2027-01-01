@@ -2348,13 +2348,15 @@ export class Engine {
       if (row.kind !== 'dm') throw new AskedError('not_of_two_people');
       this.#mustBeAs(of, row);
       // One that could not be opened is declined up to where the server says that it stands.
-      const newest =
-        row.status === null ? Math.max(placeOf(row), this.#heads.get(chat) ?? 0) : placeOf(row);
+      // Until the server has said that, this person had read so far on the device of before.
+      const end = this.#heads.get(chat) ?? row.readPlace;
+      const newest = row.status === null ? Math.max(placeOf(row), end) : placeOf(row);
       const seen = upTo === null || row.status === null ? null : this.#kept.orderIn(chat, upTo);
       // One that waits stands below all others, and does not tell which of them were there to be seen.
       const isPlaced = seen !== null && seen < UNPLACED;
       const place = isPlaced ? Math.min(Math.max(Math.floor(seen), 0), newest) : newest;
       const mayCome = await this.#reader.clear(move, chat, place, true);
+      move.changeChat(chat, { isCopyCleared: true });
       if (row.status === null && place > placeOf(row)) {
         move.changeChat(chat, { isClearedUnopened: true });
       }
