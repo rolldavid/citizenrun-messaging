@@ -18,7 +18,7 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
-import { Again, NOT_ACCEPTED, waitsNew } from './again.ts';
+import { Again, AWAITING_REPLY, NOT_ACCEPTED, waitsNew } from './again.ts';
 import { Archive } from './archive.ts';
 import { DeviceSetup } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
@@ -194,6 +194,8 @@ export class Engine {
   readonly #periodsNow = new Map<Uuid, number>();
   /** Their next period has begun at a place this device had passed, and it is not in it yet. */
   readonly #toBeLetIn = new Set<Uuid>();
+  /** The server was asked whether they end earlier there, and has not answered since. */
+  readonly #unanswered = new Set<Uuid>();
   /** Chats this very application cannot read any further. The next one that is opened tries again. */
   readonly #needUpdate = new Set<Uuid>();
   readonly #heardOf = new Set<Uuid>();
@@ -1108,9 +1110,20 @@ export class Engine {
         return;
       }
     } else {
-      const { head = place } = (await this.#arrivedIn(chat, place)) ?? {};
-      if (head >= place) return;
-      end = Math.min(said, head);
+      this.#unanswered.delete(chat);
+      let there: number;
+      try {
+        there = (await this.#arrivedIn(chat, place))?.head ?? place;
+      } catch (error) {
+        // As above: what is written here is refused as long as this device believes in the later end.
+        const { unansweredSeconds } = CLIENT_PACE;
+        const pause = isEnough ? unansweredSeconds : null;
+        this.#noteRest('missing', chat, this.rests.putOff('missing', chat, pause));
+        this.#unanswered.add(chat);
+        throw error;
+      }
+      if (there >= place) return;
+      end = Math.min(said, there);
     }
     const isDone = await this.#kept.still(row, async (move, now) => {
       if (now.status === null) return;
@@ -1605,7 +1618,9 @@ export class Engine {
       if (pending !== null && pending.way !== 'change') {
         const { prepared } = pending;
         const isIt = prepared.place === place && prepared.period === period;
-        if (isIt && (await this.#isMember(chat))) {
+        // A text may stand there instead, of a period that somebody else has begun under the same number.
+        const isBegun = isIt && (await this.#begunAt(chat, place)) === period;
+        if (isBegun && (await this.#isMember(chat))) {
           // It is this device's own period.
           await this.#started(chat, pending, null);
           return;
@@ -3045,6 +3060,11 @@ export class Engine {
           await this.#sentBack(sent);
           await this.#isNotAccepted(chat);
           throw new Waits('later');
+        } else if (reason === AWAITING_REPLY && (await this.#hasHeardFrom(chat))) {
+          // The server has lost the chat and calls this a request again, which takes a few texts alone.
+          // Whoever has written here before says yes to it by themselves, and then this one goes.
+          await this.#sentBack(sent);
+          throw new Waits('later');
         } else {
           this.#stands.delete(chat);
           await this.#notStored(sent, { state: 'refused', refusal: reason });
@@ -3159,6 +3179,12 @@ export class Engine {
     this.#reportLater();
   }
 
+  /** The other one of two has written here, or in the chat before this one. */
+  async #hasHeardFrom(chat: Uuid): Promise<boolean> {
+    const { account } = this.#core.device;
+    const lines = await this.#kept.lines(chat);
+    return lines.some(({ line }) => line.type === 'text' && line.from.account !== account);
+  }
   /** Nothing was read from that place, and a line says so. */
   async #isEmpty(chat: Uuid, place: number): Promise<boolean> {
     const lines = await this.#kept.lines(chat, { after: place - 1, before: place + 0.1 });
@@ -4540,6 +4566,8 @@ export class Engine {
   async #arrivedIn(chat: Uuid, after: number) {
     const { chats, broken } = await this.#post.arrived([{ chat, after }]);
     if (broken.length > 0) throw new ServerFault();
+    // The server answers again. Whether the chat ends earlier there is asked with the next round.
+    if (this.#unanswered.delete(chat)) this.rests.mayBeNow('missing', chat);
     return chats[0];
   }
   /** Reads a chat to its end, within its turn. */

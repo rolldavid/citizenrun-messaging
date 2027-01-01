@@ -64,6 +64,9 @@ function found(rules: readonly Rule[], name: string, text: string): string[] {
   });
 }
 
+/** The licences of other people's libraries. */
+export const NOTICES = 'THIRD_PARTY_NOTICES.txt';
+
 /** What a tracked file of the repository holds that it must not. */
 export function privateIn(name: string, text: string): string[] {
   return found(PRIVATE, name, text);
@@ -105,8 +108,10 @@ export function undeclared(name: string, text: string, declared: ReadonlySet<str
     .map((specifier) => `${name} imports ${specifier}, which the package does not declare`);
 }
 
-const PACKED = /^(?:package\.json|README\.md|LICENSE|NOTICE|dist\/[\w/-]+(?:\.d)?\.(?:js|ts))$/;
+const PACKED =
+  /^(?:package\.json|README\.md|LICENSE|NOTICE|THIRD_PARTY_NOTICES\.txt|dist\/[\w/-]+(?:\.d)?\.(?:js|ts))$/;
 const FILE_MAX = 240_000;
+const NOTICES_MAX = 600_000;
 const PACKAGE_MAX = 2_500_000;
 
 /** What a built package holds that it must not. */
@@ -116,13 +121,16 @@ export function problemsOfPackage(
 ): string[] {
   const problems: string[] = [];
   let total = 0;
+  if (!files.has(NOTICES)) {
+    problems.push(`${NOTICES} is not in the package`);
+  }
   for (const [name, content] of files) {
-    total += content.length;
+    if (name !== NOTICES) total += content.length;
     // A data file has no place here, whatever is in it.
     if (!PACKED.test(name) || (name.endsWith('.ts') && !name.endsWith('.d.ts'))) {
       problems.push(`${name} is not a kind of file the package may hold`);
     }
-    if (content.length > FILE_MAX) {
+    if (content.length > (name === NOTICES ? NOTICES_MAX : FILE_MAX)) {
       problems.push(`${name} is larger than code of this package should be`);
     }
     const text = content.toString('utf8');

@@ -2,7 +2,7 @@
 
 Rules and shapes of direct messages, private groups and moderated discussions.
 
-Messages are not end-to-end encrypted. That is being built and is in no release; [`PROTECTED.md`](./PROTECTED.md) describes it.
+Ordinary chats are not end-to-end encrypted. Protected chats are, and are in previews only: nobody outside the project has examined them, and nobody should rely on them for a real conversation yet. [`PROTECTED.md`](./PROTECTED.md) describes them.
 
 | Entry                                     | What it holds                                                                             |
 | ----------------------------------------- | ----------------------------------------------------------------------------------------- |

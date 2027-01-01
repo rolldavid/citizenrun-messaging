@@ -172,6 +172,10 @@ describe('linking a second device', () => {
     const invitation = own?.invitations.get(web.id);
     if (invitation === undefined) throw new Error('no invitation');
     own?.invitations.set(other.id, invitation);
+    // The real one names the chat only to a device that is on the list and was brought into it.
+    world.office.givesToAnyone = true;
+    world.office.tied.add(other.id);
+    own?.fetched.set(other.id, invitation.place);
     await other.engine.sync();
     expect(await stateOf(other)).toMatchObject({ state: 'linking', hasCodeFailed: true });
     expect([...other.engine.kept.chats.values()].some(({ status }) => status !== null)).toBe(false);

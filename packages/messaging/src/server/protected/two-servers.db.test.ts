@@ -1,0 +1,422 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { toBase64Url } from '../../protected/client/bytes.ts';
+import { chatsOf } from '../../protected/client/chats.ts';
+import { ServerRefusal } from '../../protected/client/http-post.ts';
+import { kit } from '../../protected/testing/kit.ts';
+import { messageIdAt } from '../../protected/testing/office.ts';
+import type { Office, OfficeOfTests } from '../../protected/testing/office.ts';
+import { World, WorldAt } from '../../protected/testing/world.ts';
+import type { Device } from '../../protected/testing/world.ts';
+import type {
+  ChangeBody,
+  InvitationBody,
+  QueueAnswer,
+  StartBody,
+  TextBody,
+  Uuid,
+} from '../../protected/types.ts';
+import { checksOfTests } from './testing/checks.ts';
+import { Desk } from './testing/desk.ts';
+import { protectedDatabase } from './testing/world.ts';
+
+// Most tests of the client run against a server in memory. What it answers has to be what the rules on a
+// database answer, or those tests are about a server there is not: the same requests go to both here, out of
+// the same state between two people, and the answers and what everybody sees afterwards are compared.
+
+const db = protectedDatabase();
+let worlds = 0;
+const open: WorldAt<OfficeOfTests>[] = [];
+afterEach(() => {
+  for (const world of open.splice(0)) expect(world.unforeseen).toEqual([]);
+});
+
+/** What is so of a chat, whatever anybody is shown of it. */
+type Facts = { period: number; epoch: number; head: number };
+type Side = { world: WorldAt<OfficeOfTests>; factsOf: (chat: Uuid) => Promise<Facts | null> };
+function pretended(): Side {
+  const world = new World();
+  const factsOf = (chat: Uuid): Promise<Facts | null> => {
+    const { chats }: Office = world.office;
+    const found = chats.get(chat);
+    if (found === undefined) return Promise.resolve(null);
+    const { period, epoch, envelopes, ended } = found;
+    return Promise.resolve({ period, epoch, head: envelopes.at(-1)?.place ?? ended });
+  };
+  return { world, factsOf };
+}
+function real(): Side {
+  worlds += 1;
+  const world = new WorldAt(new Desk(db(), kit().start(), checksOfTests()), worlds);
+  const desks = open.flatMap(({ office }) => (office instanceof Desk ? [office] : []));
+  world.office.slowest = () => Math.min(world.office.now, ...desks.map(({ now }) => now));
+  const factsOf = (chat: Uuid): Promise<Facts | null> =>
+    world.office.queue(chat).then(
+      ({ period, epoch, head }) => ({ period, epoch, head }),
+      () => null,
+    );
+  return { world, factsOf };
+}
+
+type Who = 'ann' | 'ben' | 'eve';
+/** Ann has begun the chat with Ben. Eve is nobody in it. */
+type Scene = Side & { chat: Uuid; devices: Record<Who, Device>; lists: number };
+type State = (scene: Omit<Scene, 'lists'>) => Promise<unknown>;
+const accepts: State = async ({ devices: { ben }, chat, world }) => {
+  await ben.engine.accept(chat);
+  await ben.write(chat, 'yes');
+  await world.pass(60);
+};
+const second: State = async (scene) => {
+  const { devices, chat, factsOf, world } = scene;
+  const facts = await factsOf(chat);
+  if (facts === null) throw new Error('There is no chat.');
+  const body = start(scene, 'ann', facts, {});
+  await asks(world, devices.ann, 'POST', `/chat-queues/${chat}/periods`, body);
+};
+const blocks =
+  (by: 'ann' | 'ben', whom: 'ann' | 'ben'): State =>
+  async (scene) => {
+    await accepts(scene);
+    const { devices } = scene;
+    await chatsOf(devices[by].engine).block({ person: devices[whom].account, isBlocked: true });
+  };
+const STATES: Record<string, State> = {
+  'a request without an answer': () => Promise.resolve(),
+  'a request with as many texts as it may have': async ({ devices: { ann }, chat }) => {
+    await ann.write(chat, 'two');
+    await ann.write(chat, 'three');
+  },
+  'a yes': accepts,
+  'a request that was declined': ({ devices: { ben }, chat }) =>
+    chatsOf(ben.engine).deleteChat({ chat: ben.shown(chat) }),
+  'a yes, and then deleted': async (scene) => {
+    await accepts(scene);
+    const { ben } = scene.devices;
+    await chatsOf(ben.engine).deleteChat({ chat: ben.shown(scene.chat) });
+  },
+  'a yes, and then Ben blocked Ann': blocks('ben', 'ann'),
+  'a yes, and then Ann blocked Ben': blocks('ann', 'ben'),
+  'a request that Ben blocked': ({ devices: { ann, ben } }) =>
+    chatsOf(ben.engine).block({ person: ann.account, isBlocked: true }),
+  'a request in its second period, declined': async (scene) => {
+    await second(scene);
+    const { ben } = scene.devices;
+    await chatsOf(ben.engine).deleteChat({ chat: ben.shown(scene.chat) });
+  },
+  'a yes, and a second period': async (scene) => {
+    await accepts(scene);
+    await second(scene);
+  },
+  'a yes, and Ben has other keys': async (scene) => {
+    await accepts(scene);
+    const { devices, world } = scene;
+    // Ann's device has not yet brought him in again.
+    world.office.fault = (route) => (/(changes|periods)$/.test(route) ? 'lost' : null);
+    const before = devices.ben.id;
+    devices.ben = await world.device('ben', 'New phone');
+    await devices.ben.engine.startFresh();
+    await world.settled();
+    world.office.fault = () => null;
+    if (devices.ben.id === before) throw new Error('Ben has the same keys.');
+  },
+};
+
+async function asks(
+  world: WorldAt<OfficeOfTests>,
+  { account, session, lastEngine }: Device,
+  method: 'GET' | 'POST',
+  path: string,
+  body: object | null,
+  query: Record<string, string> = {},
+): Promise<unknown> {
+  const device = (): Uuid => lastEngine?.core.device.device ?? '';
+  const host = world.office.host({ account, session, device, onFrame: () => undefined });
+  return host.request({ method, path, query, body } as Parameters<typeof host.request>[0]);
+}
+
+// Bytes of these requests mean nothing to a server.
+const bytes = (what: string): string => toBase64Url(new TextEncoder().encode(what.padEnd(40, '.')));
+const hash = (what: string) => kit().hashOf(new TextEncoder().encode(what.padEnd(40, '.')));
+const invites = ({ devices }: Pick<Scene, 'devices'>, by: Who): InvitationBody => {
+  const other = by === 'ann' ? devices.ben : devices.ann;
+  const device = other.lastEngine?.core.device.device ?? '';
+  return {
+    welcome: bytes('welcome'),
+    roster: bytes('roster'),
+    devices: [{ account: other.account, device, secrets: bytes('secrets') }],
+    pieces: [bytes('one piece'), bytes('another one')],
+    tree: [hash('one piece'), hash('another one')],
+  };
+};
+type Off = { period?: number; epoch?: number; place?: number; lists?: number; number?: number };
+const text = ({ world, lists }: Scene, { period, epoch }: Facts, off: Off): TextBody => ({
+  message: world.newMessage(),
+  period: period + (off.period ?? 0),
+  epoch: epoch + (off.epoch ?? 0),
+  envelope: bytes('text'),
+  sendNumber: 900 + (off.number ?? 0),
+  lists: lists + (off.lists ?? 0),
+  removeHash: hash('token'),
+  files: [],
+});
+const change = (scene: Scene, facts: Facts, off: Off): ChangeBody => {
+  const { period, epoch, sendNumber, lists } = text(scene, facts, off);
+  const bytesOfIt = { change: bytes('change'), invitation: null, removed: [], isRenewal: true };
+  return { period, epoch, sendNumber, lists, ...bytesOfIt };
+};
+const start = (
+  scene: Omit<Scene, 'lists'>,
+  by: Who,
+  { period, head }: Facts,
+  off: Off,
+): StartBody => ({
+  period: period + 1 + (off.period ?? 0),
+  epoch: 1 + (off.epoch ?? 0),
+  previousPlace: Math.max(0, head + (off.place ?? 0)),
+  invitation: invites(scene, by),
+  text: null,
+});
+
+type Ask = {
+  method?: 'GET';
+  path: string;
+  query?: Record<string, string>;
+  body?: object | null;
+};
+type Question = (scene: Scene, by: Who, facts: Facts) => Ask;
+const OFF: Record<string, Off> = {
+  'as it is': {},
+  'an older period': { period: -1 },
+  'a later period': { period: 1 },
+  'an older epoch': { epoch: -1 },
+  'a later epoch': { epoch: 1 },
+  'an older list': { lists: -1 },
+  'a number that was used': { number: -900 },
+  'an older period, and an older list': { period: -1, lists: -1 },
+  'a later epoch, and a used number': { epoch: 1, number: -900 },
+};
+const STARTS: Record<string, Off> = {
+  'as it is': {},
+  'the period there is': { period: -1 },
+  'the period after the next': { period: 1 },
+  'a place before the end': { place: -1 },
+  'a place behind the end': { place: 1 },
+  'the period there is, at a place before the end': { period: -1, place: -1 },
+  'another epoch': { epoch: 1 },
+};
+const placed = (of: Record<string, number>, name: string, path: string) =>
+  Object.fromEntries(
+    Object.entries(of).map(([what, off]): [string, Question] => [
+      `${name}: ${what}`,
+      ({ chat }, _by, { head }) => {
+        const place = Math.max(0, head + off);
+        return name === 'the invitation'
+          ? { method: 'GET', path: `/chat-queues/${chat}/${path}`, query: { place: `${place}` } }
+          : { path: `/chat-queues/${chat}/${path}`, body: { place } };
+      },
+    ]),
+  );
+const QUESTIONS: Record<string, Question> = {
+  ...Object.fromEntries(
+    Object.entries(OFF).flatMap(([what, off]): [string, Question][] => [
+      [
+        `a text: ${what}`,
+        (scene, _by, facts) => ({
+          path: `/chat-queues/${scene.chat}/texts`,
+          body: text(scene, facts, off),
+        }),
+      ],
+      [
+        `a change: ${what}`,
+        (scene, _by, facts) => ({
+          path: `/chat-queues/${scene.chat}/changes`,
+          body: change(scene, facts, off),
+        }),
+      ],
+    ]),
+  ),
+  ...Object.fromEntries(
+    Object.entries(STARTS).map(([what, off]): [string, Question] => [
+      `a period: ${what}`,
+      (scene, by, facts) => ({
+        path: `/chat-queues/${scene.chat}/periods`,
+        body: start(scene, by, facts, off),
+      }),
+    ]),
+  ),
+  ...placed({ 'at the end': 0, 'before the end': -1, 'behind the end': 1 }, 'deleted', 'cleared'),
+  ...placed({ 'at the end': 0, 'at the beginning': -900 }, 'the invitation', 'invitation'),
+  'a chat of its own id with the same person': (scene, by) => ({
+    path: '/protected-chats',
+    body: {
+      chat: scene.world.newId(),
+      kind: 'dm',
+      person: (by === 'ann' ? scene.devices.ben : scene.devices.ann).account,
+      room: null,
+      start: { ...start(scene, by, { period: 0, epoch: 0, head: 0 }, {}), previousPlace: null },
+    },
+  }),
+  'the same chat once more': (scene, by) => ({
+    path: '/protected-chats',
+    body: {
+      chat: scene.chat,
+      kind: 'dm',
+      person: (by === 'ann' ? scene.devices.ben : scene.devices.ann).account,
+      room: null,
+      start: { ...start(scene, by, { period: 0, epoch: 0, head: 0 }, {}), previousPlace: null },
+    },
+  }),
+  ...Object.fromEntries(
+    Object.entries({ 'at the end': 0, 'before the end': -1, 'behind the end': 1 }).map(
+      ([what, off]): [string, Question] => [
+        `has fetched: ${what}`,
+        ({ chat }, _by, { head }) => ({
+          path: '/chat-queues/fetched',
+          body: { queues: [{ chat, place: Math.max(0, head + off) }] },
+        }),
+      ],
+    ),
+  ),
+  'has taken the invitation at the end': ({ chat }, _by, { head }) => ({
+    path: `/chat-queues/${chat}/invitation/taken`,
+    body: { place: head },
+  }),
+  'a period with a text of last week': (scene, by, facts) => {
+    const message = messageIdAt(scene.world.office.now - 7 * 86_400, scene.world.newId());
+    const first = {
+      ...text(scene, facts, {}),
+      message,
+      period: facts.period + 1,
+      epoch: 1,
+      lists: 0,
+    };
+    return {
+      path: `/chat-queues/${scene.chat}/periods`,
+      body: { ...start(scene, by, facts, {}), text: first },
+    };
+  },
+  'a change that brings in who is inside': (scene, by, facts) => ({
+    path: `/chat-queues/${scene.chat}/changes`,
+    body: { ...change(scene, facts, {}), invitation: invites(scene, by), isRenewal: false },
+  }),
+  'a change that takes out who belongs there': (scene, by, facts) => {
+    const [{ account, device } = { account: '', device: '' }] = invites(scene, by).devices;
+    return {
+      path: `/chat-queues/${scene.chat}/changes`,
+      body: { ...change(scene, facts, {}), removed: [{ account, device }], isRenewal: false },
+    };
+  },
+  'has read a text': ({ chat, world }) => ({
+    path: `/chat-queues/${chat}/read`,
+    body: { message: world.newMessage() },
+  }),
+  'takes back a text that is none': ({ chat, world }) => ({
+    path: `/chat-queues/${chat}/removals`,
+    body: { message: world.newMessage(), token: bytes('token') },
+  }),
+  'who is in it': ({ chat }) => ({ method: 'GET', path: `/chat-queues/${chat}/people` }),
+  'everything in it': ({ chat }) => ({
+    path: '/chat-queues/envelopes',
+    body: { queues: [{ chat, after: 0 }] },
+  }),
+};
+
+const wordOf = (error: unknown): string => {
+  if (!(error instanceof ServerRefusal)) throw error;
+  return `${String(error.status)} ${error.code}`;
+};
+/** Of an answer what both servers must say: no ids, times or bytes, which each makes itself. */
+function saidOf(answer: unknown): unknown {
+  if (answer === null || typeof answer !== 'object') return answer;
+  const { queues, place, people } = answer as {
+    queues?: { envelopes?: object[]; head: number; ended: number; lostChange: boolean }[];
+    place?: number;
+    people?: { devices: unknown[] }[];
+  };
+  if (people !== undefined) return people.map(({ devices }) => devices.length).toSorted();
+  if (queues !== undefined) {
+    return queues.map(({ envelopes = [], head, ended, lostChange }) => [
+      { head, ended, lostChange },
+      envelopes.map((one) => {
+        const { kind, period, epoch, bytes: has } = one as Record<string, unknown>;
+        return [kind, period, epoch, has === null];
+      }),
+    ]);
+  }
+  return place === undefined ? viewOf(answer as QueueAnswer) : { place };
+}
+function viewOf(queue: QueueAnswer) {
+  const { period, epoch, head, ended, fetched, invitedAt, isRequest, cleared, isCleared } = queue;
+  return { period, epoch, head, ended, fetched, invitedAt, isRequest, cleared, isCleared };
+}
+async function sees(scene: Scene, who: Who): Promise<unknown> {
+  const answer = await asks(scene.world, scene.devices[who], 'GET', '/chat-queues', null);
+  const { queues } = answer as { queues: QueueAnswer[] };
+  return queues.filter(({ kind }) => kind === 'dm').map(viewOf);
+}
+
+type Ready = { scene: Scene; facts: Facts };
+/** One of the two servers, with the chat in that state. */
+async function ready(side: Side, state: State): Promise<Ready> {
+  const { world } = side;
+  open.push(world);
+  const devices = {
+    ann: await world.device('ann'),
+    ben: await world.device('ben'),
+    eve: await world.device('eve'),
+  };
+  const chat = await devices.ann.engine.begin(devices.ben.account);
+  await devices.ann.write(chat, 'one');
+  await devices.ben.engine.sync();
+  await world.pass(60);
+  await state({ ...side, chat, devices });
+  await world.settled();
+  // From here on nobody asks anything but this test.
+  for (const device of Object.values(devices)) device.kill();
+  world.office.fault = () => null;
+  const facts = (await side.factsOf(chat)) ?? { period: 0, epoch: 0, head: 0 };
+  const scene: Scene = { ...side, chat, devices, lists: 0 };
+  // Where the chat is hidden another refusal comes before the number of its lists.
+  const known = (await asks(world, devices.ann, 'GET', '/chat-queues', null)) as {
+    queues: QueueAnswer[];
+  };
+  scene.lists = known.queues.find((one) => one.chat === chat)?.lists ?? 1;
+  return { scene, facts };
+}
+type Outcome = { isOver: boolean; said: Record<string, unknown> };
+async function ask({ scene, facts }: Ready, question: Question, by: Who): Promise<Outcome> {
+  const { method = 'POST', path, body = null, query } = question(scene, by, facts);
+  const device = scene.devices[by];
+  const answer = await asks(scene.world, device, method, path, body, query).then(saidOf, wordOf);
+  const after = await scene.factsOf(scene.chat);
+  const [ann, ben] = [await sees(scene, 'ann'), await sees(scene, 'ben')];
+  // A refusal leaves everything as it was, and that is compared as well.
+  const isOver = method === 'POST' && typeof answer !== 'string';
+  return { isOver, said: { facts, answer, after, ann, ben } };
+}
+
+/** Each part of an answer that is not the same, as a line. */
+function differences(name: string, there: Outcome, here: Outcome): string[] {
+  return Object.keys(there.said).flatMap((part) => {
+    const [one, other] = [there, here].map(({ said }) => JSON.stringify(said[part]));
+    return one === other ? [] : [`${name}, ${part}: ${one ?? ''} there, ${other ?? ''} here`];
+  });
+}
+
+describe('the server of the tests and the one there is', () => {
+  const all = Object.entries(STATES).flatMap(([name, state]) =>
+    (['ann', 'ben', 'eve'] as const).map((by) => ({ name, state, by })),
+  );
+  it.each(all)('say the same after $name, to $by', async ({ state, by }) => {
+    const differ: string[] = [];
+    let both: readonly [Ready, Ready] | null = null;
+    for (const [name, question] of Object.entries(QUESTIONS)) {
+      both ??= [await ready(real(), state), await ready(pretended(), state)];
+      const there = await ask(both[0], question, by);
+      const here = await ask(both[1], question, by);
+      differ.push(...differences(name, there, here));
+      if (there.isOver || here.isOver) both = null;
+    }
+    expect(differ).toEqual([]);
+  });
+});

@@ -70,17 +70,28 @@ async function two() {
   const input = { account: ben.account, deviceClass: 'web', keep: 'session' } as const;
   const stranger = await kit().cores(900)({ ...input, records: [], log: null });
   await stranger.begin(world.office.now);
-  const first = Buffer.from((await stranger.lists.first(world.office.now)).entry);
-  return { ann, ben, chat, say, truth: [...truth], false1: [first.toString('base64url')] };
+  const { entry } = await stranger.lists.first(world.office.now);
+  await stranger.lists.accepted(entry);
+  const first = Buffer.from(entry).toString('base64url');
+  const { packages } = await stranger.packages.make(0, true, world.office.now);
+  const [given] = packages;
+  if (given === undefined) throw new Error('no keys');
+  // The false person has keys: what is written meanwhile is for them, and the server takes it.
+  const name = (): void => {
+    const keys = Buffer.from(given.package).toString('base64url');
+    world.office.packages.set(stranger.device.device, [{ package: keys, lastResort: true }]);
+    say([first]);
+  };
+  return { ann, ben, chat, say, truth: [...truth], false1: first, name };
 }
 
 describe('a text that may not have been read', () => {
   it('is one written while the server named a false person, and goes again when asked', async () => {
-    const { ann, ben, chat, say, truth, false1 } = await two();
-    say(false1);
+    const { ann, ben, chat, say, truth, name } = await two();
+    name();
     await ann.write(chat, 'three');
     await world.pass(60);
-    expect((await ownOf(ann, chat)).doubtful).toEqual([]);
+    expect((await ownOf(ann, chat)).sent).toContain('three');
     say(truth);
     await ann.restart();
     await rounds(ann);
@@ -96,6 +107,22 @@ describe('a text that may not have been read', () => {
     const { sent, doubtful } = await ownOf(ann, chat);
     expect(sent.filter((body) => body === 'three')).toHaveLength(1);
     expect(doubtful).not.toContain('three');
+  });
+
+  it('is none that waited while the false person had no keys: the true one reads it', async () => {
+    const { ann, ben, chat, say, truth, false1 } = await two();
+    say([false1]);
+    await ann.write(chat, 'three');
+    await world.pass(60);
+    say(truth);
+    await ann.restart();
+    await rounds(ann);
+    await ann.write(chat, 'four');
+    await world.pass(600);
+    await rounds(ann, ben, ann, ben);
+    const his = (await ben.reads(chat)).filter((line) => line.startsWith('other: '));
+    expect(his).toEqual(['other: one', 'other: three', 'other: four']);
+    expect((await ownOf(ann, chat)).doubtful).toEqual([]);
   });
 
   it('is none that was answered before the person began anew', async () => {

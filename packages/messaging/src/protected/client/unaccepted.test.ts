@@ -67,6 +67,8 @@ async function lies(of: Uuid): Promise<{ begin: () => void; end: () => void }> {
   const { entry } = await stranger.lists.first(office.now);
   return {
     begin: () => {
+      // Only a server that lies gives the change to a device that stands on no list any more.
+      office.givesToAnyone = true;
       say([Buffer.from(entry).toString('base64url')], 9_000);
     },
     end: () => {
