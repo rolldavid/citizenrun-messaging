@@ -16,6 +16,8 @@ export const CLIENT_PACE = {
    * waits for one is "not sent". Between them pass the waits of `retrySeconds`.
    */
   refusalsInARow: 3,
+  /** So often a change is refused as one of other keys before the chat begins a new period: the better part of a minute. */
+  otherKeysInARow: 6,
   /** After so long without another one they are forgotten. */
   refusalsLastSeconds: 24 * 3_600,
   /**
@@ -37,6 +39,8 @@ export const CLIENT_PACE = {
   stepsInARow: 500,
   /** Cores that are opened anew without one move that went well between them. */
   coresInARow: 3,
+  /** So many ids of texts on their way fit into one word about a deleted conversation. */
+  onTheirWayInAWord: 200,
   /** The longest pause a server can name: it holds back nothing for longer without being asked again. */
   namedPauseSeconds: 3_600,
   /** Waits before the next round after no answer came; the last one is repeated. */
@@ -122,6 +126,8 @@ export const CLIENT_PACE = {
    */
   wordsAgainSeconds: 30 * 24 * 3_600,
   wordsAgainAtOnce: 50,
+  /** So often a word goes once more because the other one missed something. */
+  wordsAgainMost: 3,
   /**
    * The server names a chat no more. So long after it was asked whether it still has it, it is asked again,
    * while texts stand there that nobody has answered.

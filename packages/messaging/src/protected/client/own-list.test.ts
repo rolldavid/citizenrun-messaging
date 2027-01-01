@@ -213,3 +213,73 @@ describe('another list in the place of the own one', () => {
     expect(await deviceOf(web)).toMatchObject({ state: 'removed' });
   });
 });
+
+const LISTS = ['/chat-devices', '/chat-identities'];
+describe('a device that is brought in again before it hears the true list of its own person', () => {
+  it('opens the invitation once it has heard it, and not before', async () => {
+    // The false list is told to her a while longer than to anybody else.
+    const lie: { to: Uuid | null; entries: string[] } = { to: null, entries: [] };
+    const { office } = world;
+    const host = office.host.bind(office);
+    office.host = (session) => {
+      const own = host(session);
+      return {
+        ...own,
+        request: async (request) => {
+          const { account } = session;
+          const person = office.people.get(account);
+          const isToldIt = account === lie.to && LISTS.includes(request.path);
+          if (!isToldIt || person === undefined) return own.request(request);
+          office.people.set(account, { ...person, entries: lie.entries });
+          try {
+            return await own.request(request);
+          } finally {
+            office.people.set(account, person);
+          }
+        },
+      };
+    };
+    const { ann, ben, chat, say, truth, false1 } = await two();
+    office.hasFrames = false;
+    Object.assign(lie, { to: ann.account, entries: false1 });
+    say(false1);
+    await ann.engine.heardDevices();
+    await rounds(ann);
+    expect(await deviceOf(ann)).toMatchObject({ state: 'replaced' });
+    // He goes by the false list as well, and takes her device out.
+    await ben.write(chat, 'to nobody she knows');
+    await world.pass(600);
+    await rounds(ben, ben);
+    // He hears the true one. The change that brings her in again is lost, so he begins a new period.
+    say(truth);
+    let isLost = false;
+    office.fault = (route) => {
+      if (isLost) return 'lost';
+      isLost = route.endsWith('/changes');
+      return isLost ? 'unanswered' : null;
+    };
+    await ben.write(chat, 'to her again');
+    await world.pass(120);
+    expect(isLost).toBe(true);
+    const there = office.chats.get(chat);
+    const change = there?.envelopes.at(-1);
+    if (there === undefined || change === undefined) throw new Error('no chat');
+    there.envelopes = there.envelopes.map((one) =>
+      one === change ? { ...one, bytes: null } : one,
+    );
+    office.fault = () => null;
+    // A frame tells her of it. She is still told the false list then.
+    office.hasFrames = true;
+    office.asked();
+    await world.pass(3_600);
+    await rounds(ben);
+    expect(there.period).toBe(2);
+    // It opens once, and would be used up by a device that goes by the false list.
+    expect(office.asked(ann.account).filter((one) => one.endsWith('/invitation'))).toEqual([]);
+    lie.to = null;
+    await world.pass(3 * 3_600);
+    await rounds(ben, ann, ben, ann);
+    await both(ann, ben, chat);
+    expect(await ann.reads(chat)).toContain('other: to her again');
+  });
+});

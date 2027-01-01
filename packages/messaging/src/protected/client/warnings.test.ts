@@ -654,3 +654,32 @@ describe('while protected chats are closed on the server', () => {
     expect((await ben.reads(chat)).at(-1)).toBe('other: not another way');
   });
 });
+
+describe('a server that names a false place for a word that takes a text back', () => {
+  it('has the line where the text is missing, and not below the texts after it', async () => {
+    const { ann, ben, chat } = await two();
+    const mistake = await ann.write(chat, 'a mistake');
+    await rounds(ann, ben, ann);
+    // She has not read this one when she takes hers back, and the server says that her word stands there.
+    await ben.write(chat, 'left out');
+    await rounds(ben);
+    const at = ben.chat(chat).status?.place ?? 0;
+    expect(ann.chat(chat).status?.place).toBe(at - 1);
+    let isSaid = false;
+    lie = (account, route) => {
+      if (isSaid || account !== ann.account || !route.endsWith('/texts')) return undefined;
+      isSaid = true;
+      return { place: at };
+    };
+    await ann.engine.remove(chat, mistake);
+    await rounds(ben);
+    await ben.write(chat, 'after it');
+    await rounds(ben, ann, ann);
+    expect(isSaid).toBe(true);
+    const lines = (await ann.engine.kept.lines(chat)).map(({ line }) => line);
+    const below = lines.slice(lines.findIndex(({ place }) => place !== null && place >= at));
+    expect(below[0]).toMatchObject({ type: 'missing', place: at });
+    expect(lines.filter(({ type }) => type === 'unreadable')).toEqual([]);
+    expect(await ann.reads(chat)).toContain('other: after it');
+  });
+});

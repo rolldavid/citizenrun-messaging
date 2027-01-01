@@ -18,6 +18,7 @@ afterEach(() => {
   expect(world.unforeseen).toEqual([]);
 });
 
+const DAY = 86_400;
 async function pair(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
   const [ann, ben] = [await world.device('ann'), await world.device('ben')];
   const chat = await ann.engine.begin(ben.account);
@@ -46,6 +47,19 @@ async function lose(chat: Uuid): Promise<() => void> {
     }
     world.office.chats.set(chat, before);
   };
+}
+/** The texts on a screen that say of themselves that they may not have been read. */
+async function unread(who: Device, chat: Uuid): Promise<unknown[]> {
+  const thread = await chatsOf(who.engine).thread({
+    chat: who.shown(chat),
+    before: null,
+    limit: 50,
+  });
+  return (thread?.lines ?? []).flatMap((line) =>
+    line.type === 'text' && line.mayBeUnread && line.content?.t === 'text'
+      ? [line.content.body]
+      : [],
+  );
 }
 /** What a device makes of everything the server has in a chat, one after the other as in a queue. */
 async function canRead(who: Device, chat: Uuid): Promise<string[]> {
@@ -209,6 +223,35 @@ describe('a chat the server goes on with again', () => {
     expect(read).not.toContain('an answer');
   });
 
+  // Its invitation does not open for her, and she had heard of its longer form.
+  it('takes the text of somebody who never got in', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const { id: annId } = ann;
+    ann.kill();
+    await lose(chat);
+    await ben.write(chat, 'one more');
+    await hours(1, ben);
+    const [next] = [...chats.values()].filter(({ kind }) => kind === 'dm');
+    const invitation = next?.invitations.get(annId);
+    if (next === undefined || invitation === undefined) throw new Error('She was not invited.');
+    next.invitations.set(annId, { ...invitation, welcome: invitation.roster });
+    const length = next.envelopes.length;
+    for (const one of ['1', '2', '3', '4']) await ben.write(next.chat, `then ${one}`);
+    await world.pass(60);
+    ben.kill();
+    await ann.restart();
+    await hours(2, ann);
+    chats.set(next.chat, { ...next, envelopes: next.envelopes.slice(0, length) });
+    await hours(1, ann);
+    await ann.write(chat, 'from her');
+    await hours(3, ann);
+    // It has left her device, and he need not be there for it.
+    expect(await ann.reads(next.chat)).toContain('me: from her');
+    await ben.restart();
+    await hours(3, ann, ben);
+    expect(await ben.reads(next.chat)).toContain('other: from her');
+  });
   it('is closed to the keys from before a reset', async () => {
     const { ann, ben: old, chat } = await pair();
     const comesBack = await lose(chat);
@@ -458,6 +501,273 @@ describe('a server that has only the older part of a chat', () => {
     },
   );
 
+  // What Ben had answered before stood far down in the chat. It says nothing of what is written there now.
+  it.each([
+    ['has less again', 'ann'],
+    ['has less again', 'ben'],
+    ['loses it', 'ann'],
+    ['loses it', 'ben'],
+    ['stays so, and the other one has a new phone', 'ann'],
+    ['stays so, and the other one has a new phone', 'ben'],
+  ] as const)(
+    'has less of it, and then %s: no text of %s is called sent that nobody has',
+    async (then, name) => {
+      const { ann, ben, chat } = await pair();
+      const writer = name === 'ann' ? ann : ben;
+      let reader = name === 'ann' ? ben : ann;
+      const { chats } = world.office;
+      const before = structuredClone(chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      const again = structuredClone(before);
+      for (const word of ['a', 'b', 'c']) await writer.write(chat, word);
+      await world.pass(30);
+      await reader.write(chat, 'an answer');
+      await world.pass(30);
+      reader.kill();
+      chats.set(chat, before);
+      await hours(3, writer);
+      await writer.write(chat, 'after it');
+      await hours(2, writer);
+      expect(await writer.reads(chat)).toContain('me: after it');
+      if (then === 'has less again') chats.set(chat, again);
+      if (then === 'loses it') chats.delete(chat);
+      if (then === 'stays so, and the other one has a new phone') {
+        reader = await world.device(name === 'ann' ? 'ben' : 'ann', 'New phone');
+        await chatsOf(reader.engine).startFresh(null);
+      } else await reader.restart();
+      await hours(30, writer, reader);
+      // Whether somebody has another phone is asked when there is something to send.
+      await writer.write(writer.engine.kept.chatOf(chat), 'and another');
+      await hours(3, writer, reader);
+      const at = writer.engine.kept.chatOf(chat);
+      const thread = await chatsOf(writer.engine).thread({
+        chat: writer.shown(at),
+        before: null,
+        limit: 50,
+      });
+      const word = (thread?.lines ?? []).find(
+        (line) =>
+          line.type === 'text' && line.content?.t === 'text' && line.content.body === 'after it',
+      );
+      const all = await Promise.all(
+        (await chatsOf(reader.engine).list(null)).map((one) => reader.reads(one.chat)),
+      );
+      const isThere = all.flat().includes('other: after it');
+      const isSaid = word?.type === 'text' && (word.mayBeUnread || word.state !== 'sent');
+      expect(isThere || isSaid).toBe(true);
+    },
+  );
+
+  // Ben's device has read its own word in its place, and Ann was away until another text stood there.
+  const gone = 'has less of it, and a text deleted before is gone for the other one as well';
+  it.each([false, true])(`${gone} (then he deleted the conversation: %s)`, async (isCleared) => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const message = await ben.write(chat, 'a mistake');
+    await world.settled();
+    expect(await ann.reads(chat)).toContain('other: a mistake');
+    const before = structuredClone(chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    ann.kill();
+    await ben.engine.remove(chat, message);
+    await world.settled();
+    world.office.hasFrames = false;
+    chats.set(chat, before);
+    await ben.write(chat, 'instead');
+    await ben.write(chat, 'and this');
+    world.office.hasFrames = true;
+    if (isCleared) await ben.engine.deleteChat(chat);
+    await ann.restart();
+    await hours(2, ann, ben);
+    await ann.write(chat, 'an answer');
+    await hours(2, ann, ben);
+    const isShown = (line: string): boolean => line.includes('a mistake');
+    expect((await ben.reads(chat)).filter(isShown)).toEqual([]);
+    expect((await ann.reads(chat)).filter(isShown)).toEqual([]);
+    // Said once more, and not each time that somebody writes.
+    const place = chats.get(chat)?.envelopes.length ?? 0;
+    await ann.write(chat, 'one');
+    await hours(2, ann, ben);
+    await ann.write(chat, 'two');
+    await hours(2, ann, ben);
+    expect(chats.get(chat)?.envelopes).toHaveLength(place + 2);
+  });
+  // Ann has begun the next period at a place that Ben had passed, and his questions for it get no answer.
+  it('has less of it and faults for an hour: what is written then goes out all the same', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const before = structuredClone(chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    for (const one of ['1', '2', '3', '4', '5']) await ann.write(chat, `before ${one}`);
+    await hours(1, ann, ben);
+    ben.kill();
+    const { period } = before;
+    chats.set(chat, before);
+    await hours(1, ann);
+    expect(chats.get(chat)?.period).toBeGreaterThan(period);
+    world.office.fault = (route) => (route.endsWith('/invitation') ? 'unanswered' : null);
+    await ben.restart();
+    await ben.write(chat, 'meanwhile');
+    for (let quarter = 0; quarter < 4; quarter += 1) {
+      await ben.engine.look();
+      await world.pass(900);
+    }
+    world.office.fault = () => null;
+    await ben.write(chat, 'after');
+    await hours(3, ann, ben);
+    const his = (await ann.reads(chat)).filter((line) => /: (meanwhile|after)$/u.test(line));
+    expect(his).toEqual(['other: meanwhile', 'other: after']);
+    expect(await ben.reads(chat)).toContain('me: after');
+  });
+  it('has less of it, and she first names a text whose place its author does not know', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    await ann.write(chat, 'three');
+    await hours(1, ann, ben);
+    const before = structuredClone(chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    ann.kill();
+    await ben.write(chat, 'lost');
+    chats.set(chat, before);
+    await ann.restart();
+    world.office.fault = (route, device) =>
+      device === ben.id && route === 'POST /chat-queues/{id}/texts' ? 'unanswered' : null;
+    await ben.write(chat, 'seen');
+    await ann.engine.look();
+    await ann.write(chat, 'an answer');
+    await ben.engine.look();
+    world.office.fault = () => null;
+    await hours(1, ann, ben);
+    await ben.write(chat, 'later');
+    await ann.engine.look();
+    await ann.write(chat, 'another');
+    await hours(1, ann, ben);
+    expect(await ann.reads(chat)).not.toContain('other: lost');
+    expect(await unread(ben, chat)).toContain('lost');
+  });
+  // The text that came to the same place has none on his own screen, and it is the one she names.
+  it('has less of it, and a text that another one stands for says that it may not have been read', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const before = structuredClone(chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    ann.kill();
+    await ben.write(chat, 'lost');
+    world.office.hasFrames = false;
+    chats.set(chat, before);
+    await ben.write(chat, 'in its place');
+    world.office.hasFrames = true;
+    await ann.restart();
+    await hours(1, ann, ben);
+    for (const body of ['an answer', 'another']) {
+      await ann.write(chat, body);
+      await hours(1, ann, ben);
+    }
+    expect(await ann.reads(chat)).not.toContain('other: lost');
+    expect(await unread(ben, chat)).toContain('lost');
+  });
+  // The places these get were passed. Two wait together, and the third is written when they have gone.
+  it('has less of it, and what is written then stands and goes on in the order it was written in', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const length = chats.get(chat)?.envelopes.length;
+    for (let one = 0; one < 9; one += 1) await ben.write(chat, `before ${String(one)}`);
+    // None of these goes again: they are of another day.
+    await hours(24, ann, ben);
+    ben.kill();
+    world.office.hasFrames = false;
+    const now = chats.get(chat);
+    if (now === undefined) throw new Error('The server has no such chat.');
+    chats.set(chat, { ...now, envelopes: now.envelopes.slice(0, length) });
+    await Promise.all([ann.write(chat, 'first'), ann.write(chat, 'second')]);
+    await ann.write(chat, 'third');
+    const written = ['first', 'second', 'third'];
+    const those = (lines: string[]): string[] =>
+      lines.map((line) => line.replace(/^\w+: /, '')).filter((line) => written.includes(line));
+    expect(those(await ann.reads(chat))).toEqual(written);
+    world.office.hasFrames = true;
+    await ben.restart();
+    await hours(12, ann, ben);
+    expect(those(await ann.reads(chat))).toEqual(written);
+    // Each of them has come to him, or says that it may not have been read.
+    await ann.write(chat, 'an hour later');
+    await hours(12, ann, ben);
+    const his = those(await ben.reads(chat));
+    const thread = await chatsOf(ann.engine).thread({
+      chat: ann.shown(chat),
+      before: null,
+      limit: 50,
+    });
+    const silent = (thread?.lines ?? []).flatMap((line) => {
+      const body = line.type === 'text' && line.content?.t === 'text' ? line.content.body : null;
+      const isSilent = line.type === 'text' && !line.mayBeUnread && !his.includes(body ?? '');
+      return isSilent && written.includes(body ?? '') ? [body] : [];
+    });
+    expect(silent).toEqual([]);
+  });
+  // As many places as before, and Ben is a change of keys ahead of the server and of Ann.
+  const both = 'has less of it, and the other one wrote since: both read each other again';
+  it.each([false, true])(`${both} (his devices are others now: %s)`, async (isAnother) => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const epochOf = (): number => chats.get(chat)?.epoch ?? 0;
+    const at = epochOf();
+    const before = structuredClone(chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    ann.kill();
+    for (let day = 0; day < 40 && epochOf() === at; day += 1) {
+      await world.pass(DAY);
+      await ben.engine.look();
+      await world.settled();
+    }
+    expect(epochOf()).toBeGreaterThan(at);
+    const lost = (chats.get(chat)?.envelopes.length ?? 0) - before.envelopes.length;
+    chats.set(chat, before);
+    await ann.restart();
+    world.office.hasFrames = false;
+    for (let one = 0; one <= lost; one += 1) await ann.write(chat, `from her ${String(one)}`);
+    await world.settled();
+    world.office.hasFrames = true;
+    if (isAnother) {
+      const web = await world.device('ben', 'Browser');
+      const { text } = await chatsOf(web.engine).showCode(null);
+      const { request } = await chatsOf(ben.engine).readCode({ text });
+      await chatsOf(ben.engine).connect({ request });
+    }
+    await ben.write(chat, 'from him');
+    await hours(12, ann, ben);
+    await ann.write(chat, 'and on');
+    await hours(12, ann, ben);
+    expect(await ann.reads(chat)).toContain('other: from him');
+    expect(await ben.reads(chat)).toContain('other: and on');
+  });
+  // The word that takes it back comes to a place that this device had passed: nobody reads it there again.
+  it.each([true, false])(
+    'has less of it, and a text deleted then is gone for both (the other one had read it: %s)',
+    async (isRead) => {
+      const { ann, ben, chat } = await pair();
+      const { chats } = world.office;
+      const before = structuredClone(chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      if (!isRead) ben.kill();
+      const message = await ann.write(chat, 'a mistake');
+      await world.pass(60);
+      expect(await ann.reads(chat)).toContain('me: a mistake');
+      world.office.hasFrames = false;
+      chats.set(chat, before);
+      await ann.engine.remove(chat, message);
+      await world.pass(60);
+      world.office.hasFrames = true;
+      if (!isRead) await ben.restart();
+      await hours(12, ann, ben);
+      await ann.write(chat, 'afterwards');
+      await hours(12, ann, ben);
+      const isShown = (line: string): boolean => line.includes('a mistake');
+      expect((await ann.reads(chat)).filter(isShown)).toEqual([]);
+      expect((await ben.reads(chat)).filter(isShown)).toEqual([]);
+      expect(await ben.reads(chat)).toContain('other: afterwards');
+    },
+  );
   it('is not asked without end when it says so and gives no other answer', async () => {
     let isLying = false;
     lyingServer(world, (_account, route, answer: { queues?: { head: number }[] }) =>

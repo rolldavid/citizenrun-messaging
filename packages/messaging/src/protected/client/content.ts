@@ -67,7 +67,7 @@ export type OwnWord = Extract<
 export type OwnAccepted = { t: 'own_chat'; chat: Uuid; person: Uuid };
 export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
   if (!isFields(value)) return null;
-  const { t, contacts, chats, device, name, chat, place } = value;
+  const { t, contacts, chats, device, name, chat, place, onTheirWay } = value;
   if (t === 'own_summary')
     return isCount(contacts) && isCount(chats) ? { t, contacts, chats } : null;
   if (t === 'own_chat') {
@@ -75,7 +75,11 @@ export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
     const { chat: id, person } = chat;
     return isId(id) && isId(person) ? { t, chat: id, person } : null;
   }
-  if (t === 'own_cleared') return isId(chat) && isCount(place) ? { t, chat, place } : null;
+  if (t === 'own_cleared') {
+    if (!isId(chat) || !isCount(place)) return null;
+    const ids = Array.isArray(onTheirWay) ? onTheirWay.filter(isId) : [];
+    return { t, chat, place, onTheirWay: ids };
+  }
   return t === 'own_device' && isId(device) && isText(name, DEVICE_NAME)
     ? { t, device, name }
     : null;

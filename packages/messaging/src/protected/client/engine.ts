@@ -22,6 +22,7 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
+import { Again, NOT_ACCEPTED, waitsNew } from './again.ts';
 import { Archive } from './archive.ts';
 import type { ArchiveView } from './archive.ts';
 import { DeviceSetup } from './devices.ts';
@@ -42,7 +43,7 @@ import { PAUSES, PostError, ServerFault, TOO_OLD, isWaitAfterReturn, stopsAll } 
 import { Rests, inParts, pauseUntil } from './rests.ts';
 import type { Failing, InParts, Rest } from './rests.ts';
 import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './post.ts';
-import { Reader, REMOVED } from './reading.ts';
+import { Reader } from './reading.ts';
 import type { Halt } from './reading.ts';
 import { unanswered, unsureAfterEnd, unsureAfterLoss } from './unsure.ts';
 import {
@@ -68,7 +69,6 @@ import type {
   LineStand,
   NoteRow,
   OutgoingRow,
-  RemovedText,
   TextRow,
   WaitReason,
   WrittenFor,
@@ -161,6 +161,7 @@ export class Engine {
   readonly #post: Post;
   readonly #lists: Lists;
   readonly #reader: Reader;
+  readonly #again: Again;
   readonly #devices: DeviceSetup;
   readonly #errands: Errands;
   readonly #archive: Archive;
@@ -182,6 +183,15 @@ export class Engine {
    * tell where it truly ends.
    */
   readonly #headsSince = new Map<Uuid, number>();
+  /**
+   * Where the newest list of the server says that a chat ends, which may be before a place it has named. Only
+   * for the way into a chat that did not open: whatever was deleted or declined goes by the highest one.
+   */
+  readonly #endsNow = new Map<Uuid, number>();
+  /** The period of a chat by the newest list of the server. */
+  readonly #periodsNow = new Map<Uuid, number>();
+  /** Their next period has begun at a place this device had passed, and it is not in it yet. */
+  readonly #toBeLetIn = new Set<Uuid>();
   /** Chats this very application cannot read any further. The next one that is opened tries again. */
   readonly #needUpdate = new Set<Uuid>();
   readonly #heardOf = new Set<Uuid>();
@@ -295,6 +305,15 @@ export class Engine {
     this.#kept = kept;
     this.#post = post;
     this.#onNews = onNews;
+    this.#again = new Again({
+      core,
+      kept,
+      now,
+      newMessageId: () => host.newMessageId(),
+      wantRound: () => {
+        this.#wantRound();
+      },
+    });
     this.#lists = new Lists({
       core,
       kept,
@@ -306,7 +325,7 @@ export class Engine {
       },
       hasOtherKeys: async (move, chat) => {
         // A word for the keys of before could not go while the others were named.
-        if (move.chat(chat)?.isOver === false) await this.#sayAgain(move, chat);
+        if (move.chat(chat)?.isOver === false) await this.#again.sayAgain(move, chat);
       },
     });
     this.#reader = new Reader({
@@ -314,6 +333,7 @@ export class Engine {
       kept,
       now,
       ownNote: (move, text) => this.#ownWord(move, text),
+      hasMissed: (move, chat, since) => this.#again.sayAgain(move, chat, since),
     });
     this.#devices = new DeviceSetup({
       ...{ core, kept, store: host.store, post, now, mayBegin },
@@ -469,6 +489,8 @@ export class Engine {
   /** An answer may be older than a frame that came while it was on its way. */
   #knowHead(chat: Uuid, head: number): void {
     this.#heads.set(chat, Math.max(head, this.#heads.get(chat) ?? 0));
+    const now = this.#endsNow.get(chat);
+    if (now !== undefined) this.#endsNow.set(chat, Math.max(head, now));
     const since = this.#headsSince.get(chat);
     if (since !== undefined) this.#headsSince.set(chat, Math.max(head, since));
   }
@@ -653,10 +675,17 @@ export class Engine {
       }
     });
     news = news.filter((one) => this.#isHeard(one));
-    for (const { chat, head } of news) this.#knowHead(chat, head);
+    for (const { chat, head, period } of news) {
+      this.#knowHead(chat, head);
+      this.#endsNow.set(chat, head);
+      this.#periodsNow.set(chat, period);
+    }
     for (const one of news) {
       const { chat, head } = one;
-      if (head >= (places.get(chat) ?? 0) && !this.#hasPassed(one)) continue;
+      const isNext = this.#hasPassed(one);
+      if (isNext) this.#toBeLetIn.add(chat);
+      else this.#toBeLetIn.delete(chat);
+      if (head >= (places.get(chat) ?? 0) && !isNext) continue;
       await this.#byItself('lost', chat, () => this.#inTurn(chat, () => this.#endsBefore(one)));
     }
     for (const { chat, isAccepted } of [...this.#kept.chats.values()]) {
@@ -975,7 +1004,7 @@ export class Engine {
           if (isThere) return;
           await this.#kept.still(row, async (move, now) => {
             if (!this.#isLeft(now)) return;
-            if (await this.#goAgain(move, chat)) move.changeChat(chat, { isOver: true });
+            if (await this.#again.goAgain(move, chat)) move.changeChat(chat, { isOver: true });
             await unsureAfterLoss(move, chat);
           });
         }),
@@ -1006,7 +1035,18 @@ export class Engine {
     this.#noteRest('missing', chat, this.rests.putOff('missing', chat, pause));
     let end = (invitedAt ?? 1) - 1;
     if (isNext) {
-      if (!(await this.#isInvited(chat, end + 1))) return;
+      let isInvitedThere: boolean;
+      try {
+        isInvitedThere = await this.#isInvited(chat, end + 1);
+      } catch (error) {
+        // No answer is none that lets it rest for hours: whatever is written here waits for it.
+        this.#noteRest('missing', chat, this.rests.putOff('missing', chat, null));
+        throw error;
+      }
+      if (!isInvitedThere) {
+        this.#toBeLetIn.delete(chat);
+        return;
+      }
     } else {
       const { head = place } = (await this.#arrivedIn(chat, place)) ?? {};
       if (head >= place) return;
@@ -1018,15 +1058,23 @@ export class Engine {
       const time = this.#host.now();
       const { status } = move.took(await this.#core.chats.skip(chat, now.status.place, true, time));
       // They stand between that end and what comes behind it, in the order they had.
-      const behind = (await move.lines(chat, { after: end, before: UNPLACED })).filter(
-        ({ line }) => line.place !== null,
+      // So do those of which no place is known.
+      const behind = (await move.lines(chat, { after: end, before: UNPLACED })).sort(
+        (one, two) => one.order - two.order,
       );
+      const movedTo = (at: number): number => end + (at + 1) / (2 * (behind.length + 1));
       for (const [at, { key, line }] of behind.entries()) {
-        const order = end + (at + 1) / (2 * (behind.length + 1));
-        move.put('texts', key, chat, order, { ...line, place: order });
+        const order = movedTo(at);
+        const moved = line.place === null ? line : { ...line, place: order };
+        move.put('texts', key, chat, order, moved);
       }
       const upTo = (at: number): number => Math.min(at, end);
-      const { last, newestOther } = now;
+      // What the other one had answered goes with the lines it counts. Of what comes there now it says nothing.
+      const withLines = (place: number): number => {
+        const last = behind.findLastIndex(({ order }) => order <= place);
+        return last < 0 ? upTo(place) : movedTo(last);
+      };
+      const { last, newestOther, answered, missed } = now;
       move.changeChat(chat, {
         status: { ...status, place: end },
         cleared: upTo(now.cleared),
@@ -1035,13 +1083,31 @@ export class Engine {
         last: last === null ? null : { ...last, place: upTo(last.place) },
         newestOther:
           newestOther === null ? null : { ...newestOther, place: upTo(newestOther.place) },
+        ...(answered === undefined ? {} : { answered: withLines(answered) }),
+        ...(missed === undefined
+          ? {}
+          : {
+              missed: Object.fromEntries(
+                Object.entries(missed).map(([device, { count, place: at }]) => [
+                  device,
+                  { count, place: withLines(at) },
+                ]),
+              ),
+            }),
       });
-      await this.#goAgain(move, chat);
+      await this.#again.goAgain(move, chat);
       await unsureAfterLoss(move, chat);
     });
     if (!isDone) return;
+    this.#toBeLetIn.delete(chat);
     this.#heads.set(chat, said);
     this.#wantRound();
+  }
+  /** Another period has begun: where it is known already, the next round looks at it without the long rest. */
+  #looksAgain(chat: Uuid, { said }: PostError): void {
+    if (said === 'period_over' && this.rests.went('missing', chat)) {
+      this.#noteRest('missing', chat, null);
+    }
   }
   /** It was invited to a later period, at a place it has read something else in. */
   #hasPassed(news: ChatNews): boolean {
@@ -1059,7 +1125,7 @@ export class Engine {
   #hasDoubtful(row: ChatRow): Promise<boolean> {
     return this.#kept.move(async (move) => {
       const since = this.#host.now() - CLIENT_PACE.wordsAgainSeconds;
-      const removed = await this.#removed(move, row);
+      const removed = await this.#again.removed(move, row);
       const isRecent = removed.some(({ removedAt }) => removedAt > since);
       return isRecent || (await unanswered(move, row)).length > 0;
     });
@@ -1465,6 +1531,9 @@ export class Engine {
   async #join(chat: Uuid, place: number, period: number): Promise<void> {
     const was = this.#kept.chats.get(chat);
     if (was === undefined) return;
+    // An invitation opens once. One that comes while this device is not on its own person's list, as far as it
+    // knows, would be refused below and be used up by it. That list may be another one later.
+    if (!(await this.#devices.ready())) throw new ServerFault();
     let invitation: Awaited<ReturnType<Post['invitation']>>;
     try {
       invitation = await this.#post.invitation(chat, place, was.kind);
@@ -1482,7 +1551,11 @@ export class Engine {
       }
       // Nobody brought this device in.
       await this.#giveWay(chat, period);
-      await this.#stopFor(was, 'not_in');
+      if (was.kind === 'dm' && was.status !== null) {
+        // Nobody vouches for a period without an invitation: its number counts for nothing here.
+        const { period: own } = was.status;
+        await this.#kept.still(was, (move) => this.#putBehind(move, chat, own, place));
+      } else await this.#stopFor(was, 'not_in');
       return;
     }
     await this.#giveWay(chat, period);
@@ -1508,17 +1581,21 @@ export class Engine {
         if (trouble !== 'not_in' || row.kind === 'group') {
           move.changeChat(chat, { trouble });
         } else if (row.status !== null) {
-          await this.#kept.open(chat);
-          await this.#reader.leftBehind(move, chat, period, place);
-          // The next period goes on from here. A device that was taken out waits for the others.
-          const isBroken = move.chat(chat)?.status?.state === 'broken';
-          if (isBroken) move.changeChat(chat, { trouble: null });
+          await this.#putBehind(move, chat, period, place);
         } else {
           move.changeChat(chat, { trouble, unopened: { period, place } });
         }
       });
       return;
     }
+  }
+  /** This device was in a chat, and is not in the period that the server names there. */
+  async #putBehind(move: Move, chat: Uuid, period: number, place: number): Promise<void> {
+    await this.#kept.open(chat);
+    await this.#reader.leftBehind(move, chat, period, place);
+    // The next period goes on from here. A device that was taken out waits for the others.
+    const isBroken = move.chat(chat)?.status?.state === 'broken';
+    if (isBroken) move.changeChat(chat, { trouble: null });
   }
   /**
    * The group is not one of the two people the server named. What this person has written there was for
@@ -1547,7 +1624,7 @@ export class Engine {
         if (next === undefined) move.putChat({ ...begunHere(fresh), people });
         // Also what waits there already, and what waits no more.
         for (const { order, line } of own) move.putText({ ...line, chat: to }, order);
-        await this.#putTogether(move, chat, to, next === undefined ? WRONG_PERSON : null);
+        await this.#again.putTogether(move, chat, to, next === undefined ? WRONG_PERSON : null);
       }
       if (hasTexts || isHeld) {
         for (const [from, one] of this.#kept.moved) {
@@ -1712,7 +1789,7 @@ export class Engine {
           const before = await this.#kept.outgoing(chat);
           await this.#tellOwn(move, chat, this.#nameWord(), (before.at(-1)?.number ?? 0) + 1);
         }
-        await this.#sayAgain(move, chat);
+        await this.#again.sayAgain(move, chat);
         await this.#reader.clearDue(move, chat);
       });
       return null;
@@ -2004,7 +2081,7 @@ export class Engine {
       const message = await this.#newestSeen(move, chat, 0);
       if (message !== null) this.#reader.hasRead(move, chat, message);
       // And hears what was taken back in a chat before this one, if the server has lost that.
-      await this.#sayAgain(move, chat);
+      await this.#again.sayAgain(move, chat);
       return chat;
     });
     void this.#guarded(async () => {
@@ -2055,7 +2132,7 @@ export class Engine {
         // The text another chat is to begin with waits there, and not in this one.
         const again = await move.outgoing(id);
         if (again?.goesAgain !== undefined && again.sealed === null) {
-          await this.#letStand(move, again, false);
+          await this.#again.letStand(move, again, false);
         }
         const words = waiting.filter(
           ({ content }) => content.t === 'remove' && content.message === id,
@@ -2271,7 +2348,7 @@ export class Engine {
       // One that waits stands below all others, and does not tell which of them were there to be seen.
       const isPlaced = seen !== null && seen < UNPLACED;
       const place = isPlaced ? Math.min(Math.max(Math.floor(seen), 0), newest) : newest;
-      await this.#reader.clear(move, chat, place, true);
+      const mayCome = await this.#reader.clear(move, chat, place, true);
       if (row.status === null && place > placeOf(row)) {
         move.changeChat(chat, { isClearedUnopened: true });
       }
@@ -2279,12 +2356,15 @@ export class Engine {
         const hiddenTo = Math.max(place + 1, this.#heads.get(chat) ?? 0);
         move.changeChat(chat, { hiddenTo });
       }
-      if (place === 0) return chat;
+      if (place === 0) {
+        if (mayCome.length > 0) await this.#tellCleared(move, chat, place, mayCome);
+        return chat;
+      }
       // Whose chat it is that never opened here, the server alone has said. To clear a stranger's is to
       // decline them, and this person has deleted a conversation with somebody they know.
       if (neverOpened(row) && !isAsked(row) && !row.isRequest) return chat;
       putErrand(move, { do: 'cleared', chat, place });
-      await this.#tellCleared(move, chat, place);
+      await this.#tellCleared(move, chat, place, mayCome);
       return chat;
     });
     void this.#guarded(async () => {
@@ -2295,16 +2375,20 @@ export class Engine {
     });
   }
   /** The other devices of this person hear it from this one. By the server's word they delete nothing. */
-  #tellCleared(move: Move, chat: Uuid, place: number): Promise<void> {
-    return this.#tellOthers(move, { t: 'own_cleared', chat, place });
-  }
-  #otherOf({ people }: ChatRow): Uuid | null {
-    return people.find((one) => one !== this.#core.device.account) ?? null;
+  #tellCleared(
+    move: Move,
+    chat: Uuid,
+    place: number,
+    mayCome: readonly Uuid[] = [],
+  ): Promise<void> {
+    const onTheirWay = mayCome.slice(-CLIENT_PACE.onTheirWayInAWord);
+    const word = { t: 'own_cleared', chat, place } as const;
+    return this.#tellOthers(move, onTheirWay.length === 0 ? word : { ...word, onTheirWay });
   }
   /** Nor do they accept anybody by it. */
   async #tellAccepted(move: Move, chat: Uuid): Promise<void> {
     const row = move.chat(chat);
-    const person = row?.kind === 'dm' ? this.#otherOf(row) : null;
+    const person = row?.kind === 'dm' ? this.#again.otherOf(row) : null;
     if (row !== null && person !== null) await this.#tellOthers(move, acceptedNote(row, person));
   }
   async #tellOthers(move: Move, word: ProtectedContent): Promise<void> {
@@ -2446,7 +2530,7 @@ export class Engine {
       // It was no end after all: somebody is blocked. The next text asks once more.
       await this.#kept.still(row, async (move) => {
         move.changeChat(chat, { isOver: false });
-        await this.#standStill(move, chat);
+        await this.#again.standStill(move, chat);
       });
       if (next?.goesAgain !== undefined) return 'went';
     }
@@ -2538,6 +2622,11 @@ export class Engine {
       if (await this.#isNotToday(next)) return 'went';
       if (!row.isNew && !(await this.#mayBeginAnew(row))) throw new Waits('not_in');
       return tryOf(await this.#begin(row, next));
+    }
+    if (this.#toBeLetIn.has(chat)) {
+      // The server would refuse whatever is sent before that.
+      if (next === undefined) return 'nothing_left';
+      throw new Waits('later');
     }
     if (row.status.state === 'broken') {
       // In a group others are still in it: one of them takes this device in again.
@@ -2678,7 +2767,7 @@ export class Engine {
     if (row.goesAgain !== undefined && row.sealed === null && age > CLIENT_PACE.newIdAfterSeconds) {
       await this.#kept.move(async (move) => {
         const now = await move.stillWaits(row);
-        if (now !== null) await this.#letStand(move, now);
+        if (now !== null) await this.#again.letStand(move, now);
       });
       return true;
     }
@@ -2710,13 +2799,13 @@ export class Engine {
     await this.#hasArrived(row);
     return true;
   }
-  #hasArrived(was: OutgoingRow): Promise<void> {
+  /** `isPassed`: its place is one that this device had read something else in. */
+  #hasArrived(was: OutgoingRow, isPassed = false): Promise<void> {
     return this.#kept.move(async (move) => {
       const { message } = was;
       const now = await move.outgoing(message);
       // It was read in its place meanwhile, or was encrypted once more and is on its way again.
       if (now === null || !isSameEnvelope(now.sealed, was.sealed)) return;
-      const { number } = now;
       // It stands in the queue, where this device reads its place.
       move.dropOutgoing(message);
       const text = await move.ownText(message);
@@ -2725,19 +2814,33 @@ export class Engine {
         // never have read it. While it was on its way it was not said again.
         const period = move.chat(now.chat)?.status?.period;
         const isOver = period !== undefined && period !== was.sealed?.period;
-        if (now.content.t === 'remove' && isOver) await this.#sayAgain(move, now.chat);
+        if (now.content.t !== 'remove') return;
+        // The server may have given the word a place that was passed already, as after it was set back. Whoever
+        // had read something else there does not read it, this device included: so it is said once more.
+        const { message: gone, mark = null } = now.content;
+        await this.#reader.remove(move, now.chat, gone, move.device.account, mark);
+        const { chat, writtenFor, content, saidAgain = 0 } = now;
+        if (isOver) await this.#again.sayAgain(move, chat);
+        else if (isPassed && saidAgain < CLIENT_PACE.refusalsInARow) {
+          const word = waitsNew(chat, writtenFor, this.#host.newMessageId(), content);
+          const last = (await move.waiting(chat)).at(-1)?.number ?? 0;
+          const time = this.#host.now();
+          move.putOutgoing({ ...word, time, number: last + 1, saidAgain: saidAgain + 1 });
+          move.changeChat(chat, { hasOutgoing: true });
+          this.#wantRound();
+        }
         return;
       }
       if (text.stood?.chat === text.chat && move.chat(text.chat)?.isOver === true) {
         // The server has it where it stood. It says so when another chat follows that one, and not before.
         const { isUnsure } = text.stood;
-        this.#standsAgain(move, { ...text, letStandIn: text.chat }, number, isUnsure);
+        await this.#again.standsAgain(move, { ...text, letStandIn: text.chat }, isUnsure);
         return;
       }
       // It stands where the chat had come to. When the queue goes on and it was not there, nobody can say
       // that it was read. Unless this device has read it in this very chat before.
       const isUnsure = text.stoodIn?.includes(text.chat) === true ? null : 'place';
-      this.#standsAgain(move, text, number, isUnsure);
+      await this.#again.standsAgain(move, text, isUnsure);
     });
   }
   /**
@@ -2843,6 +2946,7 @@ export class Engine {
       if (!(error instanceof PostError)) throw error;
       if (error.code === 'read_first') {
         const before = this.#standsOf(chat);
+        this.#looksAgain(chat, error);
         await this.#sentBack(sent);
         await this.#readFirst(chat);
         await this.#nothingNewer(chat, error, sealed.lists);
@@ -2950,7 +3054,7 @@ export class Engine {
       if (!isEmpty) {
         // Something stands before it that was not read yet, or that place was read and held another thing.
         // Where the text stands the queue will tell.
-        await this.#hasArrived(row);
+        await this.#hasArrived(row, place <= known);
         this.#wantRound();
         return;
       }
@@ -2958,7 +3062,10 @@ export class Engine {
     const halt = await this.#kept.move(async (move) => {
       await this.#kept.open(chat);
       const text = await move.ownText(row.message);
-      if (text === null) move.dropOutgoing(row.message);
+      if (text === null) {
+        move.dropOutgoing(row.message);
+        this.#reader.told(move, chat, row.message, place);
+      }
       // The place counts in this chat alone.
       else if (text.chat !== chat) return null;
       else this.#reader.placed(move, text, place);
@@ -3012,43 +3119,19 @@ export class Engine {
         await this.#kept.open(now.chat);
         move.took(await this.#core.chats.unsent(now.chat, now.message));
       }
-      if (now.isDropped) {
-        move.dropOutgoing(now.message);
-        this.#reader.forgetDropped(move, now.message);
-      } else if (now.goesAgain !== undefined && outcome.state !== 'sending') {
-        await this.#letStand(move, now);
+      // Its chat was deleted. That it is not there is so for now: a server may have it again.
+      if (now.isDropped) move.dropOutgoing(now.message);
+      else if (now.goesAgain !== undefined && outcome.state !== 'sending') {
+        await this.#again.letStand(move, now);
       } else move.putOutgoing({ ...now, ...outcome, waitsFor, sealed: null });
     });
-  }
-  /**
-   * One that was to go once more did not. It was sent before, and may not have been read. `isEnd`: it was
-   * no end of the chat after all, so nothing is another thing than it was.
-   */
-  async #letStand(move: Move, { message, number }: OutgoingRow, isEnd = true): Promise<void> {
-    move.dropOutgoing(message);
-    const text = await move.ownText(message);
-    if (text === null) return;
-    const isUnsure = isEnd ? 'end' : (text.stood?.isUnsure ?? null);
-    this.#standsAgain(move, { ...text, letStandIn: text.chat }, number, isUnsure);
-  }
-  /** Where it stood before, or below all that this device has read there. */
-  #standsAgain(move: Move, text: TextRow, number: number, isUnsure: TextRow['isUnsure']): void {
-    const { stood = null, chat } = text;
-    const now = { ...text, state: 'sent' as const, isUnsure: isUnsure ?? null, stood: null };
-    if (stood?.chat === chat) {
-      const { place, contentHash, order } = stood;
-      move.putText({ ...now, place, contentHash }, order);
-      return;
-    }
-    const order = (move.chat(chat)?.status?.place ?? 0) + 0.4 + (number % 1_000) / 10_000;
-    move.putText(now, order);
   }
   /** What goes once more goes only to the identity it was written for. True: it does not go. */
   async #isForOther(move: Move, row: OutgoingRow, reader: Hash | null): Promise<boolean> {
     if (row.goesAgain === undefined) return false;
     const text = await move.ownText(row.message);
     if (text?.sealedFor == null || text.sealedFor === reader) return false;
-    await this.#letStand(move, row);
+    await this.#again.letStand(move, row);
     return true;
   }
 
@@ -3522,7 +3605,7 @@ export class Engine {
       const words = [
         this.#nameWord(),
         ...open.flatMap((row) => {
-          const person = this.#otherOf(row);
+          const person = this.#again.otherOf(row);
           return person === null ? [] : [acceptedNote(row, person)];
         }),
         { t: 'own_summary', contacts: 0, chats } as const,
@@ -3589,6 +3672,7 @@ export class Engine {
         move.changeChat(chat, { clearTo: Math.max(row.clearTo ?? 0, place) });
         await this.#reader.clearDue(move, chat);
       }
+      await this.#reader.dropped(move, chat, word.onTheirWay ?? []);
       return;
     }
     if (word.device !== from.device) return;
@@ -3704,7 +3788,23 @@ export class Engine {
     const isOvertaken = (row.status?.place ?? 0) > behind || knownLists(row) !== lists;
     const isUnknown = refusal.reason === 'not_found' && this.#isGone(row);
     if (!prepared.isRenewal && !isOvertaken && !isUnknown) {
-      await this.#cameToNothing(chat, refusal, drop);
+      const { otherKeysInARow } = CLIENT_PACE;
+      const isLast = (this.#refusalsOf(row)?.count ?? 0) + 1 >= otherKeysInARow;
+      if (refusal.said !== 'epoch_over') await this.#cameToNothing(chat, refusal, drop);
+      if (!isLast) await this.#cameToNothing(chat, refusal, drop, otherKeysInARow);
+      // The server goes by other keys than this device, and has nothing more to read: it was set back, or a
+      // change was kept back. As with a text, the chat begins a new period.
+      await this.#kept.move(async (move) => {
+        await drop(move);
+        const status = move.chat(chat)?.status;
+        if (status == null) return;
+        await this.#kept.open(chat);
+        const broken = move.took(
+          await this.#core.chats.skip(chat, status.place, true, this.#host.now()),
+        );
+        move.changeChat(chat, { status: broken.status, refusals: null });
+      });
+      return 'went';
     }
     await this.#kept.move(drop);
     if (isUnknown) throw refusal;
@@ -3756,9 +3856,10 @@ export class Engine {
     chat: Uuid,
     { route, reason }: PostError,
     also: (move: Move) => Promise<void> = () => Promise.resolve(),
+    most: number = CLIENT_PACE.refusalsInARow,
   ): Promise<never> {
     this.lastRefusal = { chat, route, reason: reason ?? CHANGE_LOST };
-    const { retrySeconds, refusalsInARow } = CLIENT_PACE;
+    const { retrySeconds } = CLIENT_PACE;
     const [count, pause] = await this.#kept.move(async (move) => {
       await also(move);
       const row = move.chat(chat);
@@ -3773,12 +3874,15 @@ export class Engine {
         return [0, rest] as const;
       }
       const tries = ((row === null ? null : this.#refusalsOf(row))?.count ?? 0) + 1;
-      const wait = retrySeconds[Math.min(tries, retrySeconds.length) - 1] ?? 0;
+      // Not longer while the text still waits for it: the server may go by the same keys again at any time.
+      const step =
+        most > CLIENT_PACE.refusalsInARow ? Math.min(tries, CLIENT_PACE.refusalsInARow) : tries;
+      const wait = retrySeconds[Math.min(step, retrySeconds.length) - 1] ?? 0;
       move.changeChat(chat, { refusals: { count: tries, notBefore: this.#host.now() + wait } });
       return [tries, wait] as const;
     });
     if (pause === null) this.#wantRound();
-    if (count < refusalsInARow) throw new Waits('later', null, pause);
+    if (count < most) throw new Waits('later', null, pause);
     throw new PostError('refused', reason ?? CHANGE_LOST, null, route);
   }
   /** Of a chat the server lets not change nothing more is asked before the next text. */
@@ -3813,7 +3917,11 @@ export class Engine {
   #throughNextPeriod(row: ChatRow): Partial<ChatRow> {
     const { chat, notJoined, unopened, passedInvitation } = row;
     const known = row.outside ?? unopened;
-    const place = Math.max(known?.place ?? 0, this.#heads.get(chat) ?? 0);
+    const now = this.#endsNow.get(chat);
+    const place =
+      now === undefined
+        ? Math.max(known?.place ?? 0, this.#heads.get(chat) ?? 0)
+        : Math.max(unopened?.place ?? 0, now);
     return {
       trouble: null,
       outside: known === null ? null : { ...known, place },
@@ -4095,7 +4203,10 @@ export class Engine {
           account: one,
           role: kind === 'dm' ? ('member' as const) : ('owner' as const),
         }));
-        const period = (before?.period ?? 0) + 1;
+        // One that was refused may be over already, and nobody brought this device into it.
+        const isRefused = status?.state === 'broken' && this.#refusalsOf(was) !== null;
+        const named = isRefused ? (this.#periodsNow.get(chat) ?? 0) : 0;
+        const period = Math.max(before?.period ?? 0, named) + 1;
         const input = { chat, kind, period, roster, packages, previousPlace, now };
         const started = move.took(await this.#core.chats.start(input).catch(asUnusable));
         this.#kept.isOpen(chat, true);
@@ -4106,11 +4217,11 @@ export class Engine {
           await this.#kept.follows(move, chat, previous);
           await this.#kept.letGo(previous);
         }
-        const named = next === null ? null : await this.#named(move, next);
+        const content = next === null ? null : await this.#named(move, next);
         const text =
-          named === null
+          content === null
             ? null
-            : await this.#keepSealed(move, named, move.took(await this.#seal(named)), 0);
+            : await this.#keepSealed(move, content, move.took(await this.#seal(content)), 0);
         move.changeChat(chat, {
           pending: {
             way: before === null ? 'start' : 'period',
@@ -4209,7 +4320,7 @@ export class Engine {
     try {
       if (aside?.isRequest === true) {
         // The yes is for the one this text is written to, and for nobody the server calls by that name.
-        const person = this.#otherOf(before);
+        const person = this.#again.otherOf(before);
         if (person !== null) await this.#mustBeNamedThere(chat, person);
         await this.#post.accept(chat, aside.conversation);
       }
@@ -4261,7 +4372,7 @@ export class Engine {
       return;
     }
     await unsureAfterEnd(move, from);
-    const goesAgain = await this.#goAgain(move, from);
+    const goesAgain = await this.#again.goAgain(move, from);
     const before = move.chat(to);
     const hasKeys = before?.status != null;
     const lines = await move.lines(from);
@@ -4376,7 +4487,7 @@ export class Engine {
     await this.#moveTexts(move, from, to, above);
     // What was taken back is said in the one that goes on, if nobody was known well enough before: as when
     // nobody had answered in the one that is over, or in the later one.
-    if (hasKeys && !goesAgain) await this.#sayAgain(move, to);
+    if (hasKeys && !goesAgain) await this.#again.sayAgain(move, to);
   }
   /** The server did not take the chat that was to follow: its text stands in the old one, as before. */
   #giveBack(chat: Uuid, previous: Uuid): Promise<void> {
@@ -4391,7 +4502,6 @@ export class Engine {
       for (const row of await this.#kept.outgoing(chat)) {
         if (row.isDropped) {
           move.dropOutgoing(row.message);
-          this.#reader.forgetDropped(move, row.message);
           continue;
         }
         const text = await move.ownText(row.message);
@@ -4400,7 +4510,7 @@ export class Engine {
         isNoEnd ||= row.goesAgain !== undefined && row.state === 'refused';
       }
       move.dropChat(chat);
-      if (isNoEnd) await this.#standStill(move, previous);
+      if (isNoEnd) await this.#again.standStill(move, previous);
     });
   }
 
@@ -4450,6 +4560,7 @@ export class Engine {
         if (row.previous !== null) await this.#giveBack(chat, row.previous);
         return 'went';
       }
+      this.#looksAgain(chat, error);
       const done = await this.#lostStart(row, pending);
       const now = this.#kept.chats.get(chat);
       const isOvertaken =
@@ -4497,7 +4608,7 @@ export class Engine {
       );
       await this.#reader.joined(move, row, { ...status, place: prepared.place }, row.people, now);
       if (row.previous !== null) await this.#takeOver(move, row.previous, chat);
-      else if (way === 'period') await this.#sayAgain(move, chat);
+      else if (way === 'period') await this.#again.sayAgain(move, chat);
       const { periodSeconds } = CLIENT_PACE;
       const count = (this.#periodsOf(row)?.count ?? 0) + 1;
       const wait = periodSeconds[Math.min(count, periodSeconds.length - 1)] ?? 0;
@@ -4559,14 +4670,20 @@ export class Engine {
         throw error;
       }
     }
+    const next = this.#host.newId();
     const isForgotten = await this.#forget(chat, pending, null, async (move) => {
       if (previous !== null) return;
       const now = move.chat(chat);
       if (now === null) return;
-      const next = this.#host.newId();
       move.putChat({ ...now, chat: next });
       await this.#moveTexts(move, chat, next);
     });
+    if (isForgotten && previous === null) {
+      for (const rest of this.rests.moved(chat, next)) {
+        this.#noteRest(rest.what, chat, null);
+        this.#noteRest(rest.what, next, rest);
+      }
+    }
     if (isForgotten && previous !== null) {
       this.#begunElsewhere.add(previous);
       await this.#giveBack(chat, previous);
@@ -4701,7 +4818,7 @@ export class Engine {
   /** What waits in one chat waits in another, and nothing is left of the first. */
   async #moveTexts(move: Move, from: Uuid, to: Uuid, up = 0): Promise<void> {
     if (!hasSamePeople(move, from, to)) return;
-    await this.#putTogether(move, from, to, null);
+    await this.#again.putTogether(move, from, to, null);
     move.leaveFor(from, to, up);
   }
   /**
@@ -4709,192 +4826,7 @@ export class Engine {
    * before it, so that they read everything in the order it was written in. True when there was any.
    */
   #oldestFirst(chat: Uuid): Promise<boolean> {
-    return this.#kept.move((move) => this.#goAgain(move, chat));
-  }
-  /** What was to go once more stays as it was: the server lets no other chat begin. */
-  async #standStill(move: Move, chat: Uuid): Promise<void> {
-    for (const row of await move.waiting(chat)) {
-      if (row.goesAgain !== undefined && row.sealed === null)
-        await this.#letStand(move, row, false);
-    }
-  }
-  /**
-   * Words that took texts back, of the last weeks: whoever had not fetched one still has the text, and
-   * nobody may have written for days before the loss is noticed. Heard twice they say nothing new.
-   */
-  async #wordsAgain(move: Move, chat: Uuid): Promise<OutgoingRow[]> {
-    const row = move.chat(chat);
-    const other = row?.kind === 'dm' ? this.#otherOf(row) : null;
-    if (row === null || other === null || row.waitsForYes) return [];
-    if (this.#kept.blocked.has(other)) return [];
-    const now = this.#host.now();
-    const { list } = await this.#core.lists.contact(other, now);
-    const waiting = await move.waiting(chat);
-    // One that was refused goes no more by itself, and what it was refused for may be over with the chat.
-    const onTheWay = takenBack(waiting.filter(({ state }) => state !== 'refused'));
-    const words = (await this.#removed(move, row)).flatMap((one) => {
-      const { message, removedAt, writtenFor, sealedFor, mark = null } = one;
-      const isRecent = now - removedAt <= CLIENT_PACE.wordsAgainSeconds;
-      if (!isRecent || onTheWay.has(message) || sealedFor !== (list?.identity ?? null)) return [];
-      const word = { t: 'remove', message, mark } as const;
-      return [{ ...waitsNew(chat, writtenFor, this.#host.newMessageId(), word), time: now }];
-    });
-    const again = words.slice(-CLIENT_PACE.wordsAgainAtOnce);
-    const said = takenBack(again);
-    for (const { message, content, state } of waiting) {
-      const isSaid = content.t === 'remove' && said.has(content.message);
-      if (isSaid && state === 'refused') move.dropOutgoing(message);
-    }
-    return again;
-  }
-  /** What this person took back in a chat of two, the oldest first, also what was deleted here since. */
-  async #removed(move: Move, row: ChatRow): Promise<RemovedText[]> {
-    const person = this.#otherOf(row);
-    if (person === null) return [];
-    const deleted = (await this.#kept.list('notes', REMOVED)).map(
-      ({ value }) => value as RemovedText,
-    );
-    const there = (await move.lines(row.chat)).flatMap(({ line }): RemovedText[] => {
-      if (line.type !== 'text' || line.removedAt === undefined || line.writtenFor === null)
-        return [];
-      const { message, removedAt, writtenFor, sealedFor = null } = line;
-      return [{ message, person, removedAt, writtenFor, sealedFor, mark: markOf(line) }];
-    });
-    const all = [...deleted.filter((one) => one.person === person), ...there];
-    return all.sort((one, two) => one.removedAt - two.removedAt);
-  }
-  /** After a new period: it begins behind whatever waits. */
-  async #sayAgain(move: Move, chat: Uuid): Promise<void> {
-    const words = await this.#wordsAgain(move, chat);
-    if (words.length === 0) return;
-    const last = (await move.waiting(chat)).at(-1)?.number ?? 0;
-    for (const [at, word] of words.entries()) move.putOutgoing({ ...word, number: last + 1 + at });
-    move.changeChat(chat, { hasOutgoing: true });
-    this.#wantRound();
-  }
-  /**
-   * The server has lost a chat, and with it texts the other one may never have had. Those of today go once
-   * more by themselves, under the id they have: whoever had one drops the second. They go only to the
-   * identity they were written for, and none with files, whose bytes may be gone as well. What its author
-   * has taken back does not go, nor anything to somebody who is blocked. They stand before all that waits.
-   */
-  async #goAgain(move: Move, chat: Uuid): Promise<boolean> {
-    const old = move.chat(chat);
-    const now = this.#host.now();
-    const { account } = this.#core.device;
-    const other = old?.people.find((one) => one !== account);
-    // The end of a request without an answer may have been a no. Nothing goes after it.
-    const lines = await move.lines(chat);
-    // Here or in a chat before this one.
-    const isAnswered = lines.some(
-      ({ line }) => line.type === 'text' && line.from.account === other,
-    );
-    const hasAnswered = isAnswered || old?.answered !== undefined;
-    const isKnown = !old?.waitsForYes && (old?.isAccepted === true || hasAnswered);
-    if (other === undefined || !isKnown || this.#kept.blocked.has(other)) return false;
-    const { list } = await this.#core.lists.contact(other, now);
-    const back = takenBack(await move.waiting(chat));
-    let isAny = false;
-    for (const row of await move.waiting(chat)) {
-      if (row.goesAgain === undefined || row.sealed !== null || !back.has(row.message)) continue;
-      await this.#letStand(move, row, false);
-      isAny = true;
-    }
-    const answered = old?.answered ?? 0;
-    const again: {
-      order: number;
-      line: TextRow;
-      content: ProtectedContent;
-      writtenFor: WrittenFor;
-    }[] = [];
-    for (const { order, line } of lines) {
-      if (line.type !== 'text' || line.from.account !== account) continue;
-      const { message, time, content, files, sealedFor = null, isUnsure = null } = line;
-      if (line.removedAt !== undefined) continue;
-      const isDoubtful =
-        isUnsure === 'end' || isUnsure === 'place' || (line.state === 'sent' && order > answered);
-      if (back.has(message) || line.letStandIn === chat) continue;
-      const isOfToday = now - time <= CLIENT_PACE.newIdAfterSeconds;
-      const isTheirs = sealedFor !== null && sealedFor === list?.identity;
-      if (!isDoubtful || !isOfToday || !isTheirs || line.sentAgainAs !== undefined) continue;
-      if (content === null || files.length > 0 || line.writtenFor === null) continue;
-      if ((await move.outgoing(message)) === null) {
-        again.push({ order, line, content, writtenFor: line.writtenFor });
-      }
-    }
-    const words = await this.#wordsAgain(move, chat);
-    if (again.length + words.length === 0) return isAny;
-    // They were written before whatever waits.
-    for (const row of await move.waiting(chat)) {
-      const number = row.number + again.length + words.length;
-      move.putOutgoing({ ...row, number });
-      const text = await move.ownText(row.message);
-      if (text !== null) move.putText(text, UNPLACED + number);
-    }
-    for (const [at, { order, line, content, writtenFor }] of again.entries()) {
-      const { message, time, files, replyTo, place, contentHash, isUnsure } = line;
-      const number = at + 1;
-      const { replyMark = null } = line;
-      const answers = { replyTo, replyMark, files };
-      const row = { ...waitsNew(chat, writtenFor, message, content), number, time, ...answers };
-      move.putOutgoing({ ...row, goesAgain: true });
-      const stoodIn = [...(line.stoodIn ?? []), ...(place === null ? [] : [chat])];
-      const stood = { chat, place, order, contentHash, isUnsure };
-      const text = { ...line, place: null, contentHash: null, isUnsure: null, stoodIn, stood };
-      move.putText({ ...text, state: 'sending' }, UNPLACED + number);
-    }
-    for (const [at, word] of words.entries()) {
-      move.putOutgoing({ ...word, number: again.length + at + 1 });
-    }
-    move.changeChat(chat, { hasOutgoing: true });
-    return true;
-  }
-  /**
-   * What waits in two chats of the same people waits in one, in the order it was written in. What is
-   * encrypted there already is on its way, and stays before the rest. `refusal`: why the ones that came
-   * were not sent. The person may try again.
-   */
-  async #putTogether(move: Move, from: Uuid, to: Uuid, refusal: string | null): Promise<void> {
-    const there = await move.waiting(to);
-    const sealed = there.findLastIndex((row) => row.sealed !== null) + 1;
-    const rest = there.slice(sealed);
-    const all: OutgoingRow[] = there.slice(0, sealed);
-    // One that was to follow the other has a text from there, with its number. Times say less: one that got
-    // an id of another day has a new one.
-    const isBack = move.chat(from)?.previous === to;
-    const isBefore = (one: OutgoingRow, two: OutgoingRow): boolean =>
-      isBack
-        ? one.number < two.number
-        : // Two of one second: their ids are in the order they were made in.
-          one.time < two.time || (one.time === two.time && one.message < two.message);
-    for (const row of await move.waiting(from)) {
-      while (rest[0] !== undefined && isBefore(rest[0], row)) all.push(...rest.splice(0, 1));
-      all.push(row);
-    }
-    all.push(...rest);
-    let number = 0;
-    for (const row of all) {
-      if (row.chat === from && row.isDropped) {
-        move.dropOutgoing(row.message);
-        this.#reader.forgetDropped(move, row.message);
-        continue;
-      }
-      number += 1;
-      if (row.chat === to) {
-        const text = await move.ownText(row.message);
-        move.putOutgoing({ ...row, number });
-        if (text?.state === 'sending') move.putText(text, UNPLACED + number);
-        continue;
-      }
-      // Refused only because the other one had asked first: here is what they asked with.
-      const isFree = row.state === 'refused' && row.refusal === NOT_ACCEPTED;
-      const again = isFree ? { state: 'not_sent' as const, refusal: null } : {};
-      const outcome = refusal === null ? again : { state: 'refused' as const, refusal };
-      move.putOutgoing({ ...row, chat: to, number, sealed: null, waitsFor: null, ...outcome });
-      move.changeChat(to, { hasOutgoing: true });
-      const text = await move.ownText(row.message);
-      if (text !== null) move.putText({ ...text, chat: to }, UNPLACED + number);
-    }
+    return this.#kept.move((move) => this.#again.goAgain(move, chat));
   }
 
   /** A chat that was never taken: its keys go, its texts wait or are refused. */
@@ -4913,13 +4845,12 @@ export class Engine {
       for (const row of await this.#kept.outgoing(chat)) {
         if (row.isDropped) {
           move.dropOutgoing(row.message);
-          this.#reader.forgetDropped(move, row.message);
           continue;
         }
         const isRefused = row.message === refused;
         if (isRefused && row.goesAgain !== undefined && move.chat(chat)?.previous == null) {
           // It was sent before: "not sent" is not true of it.
-          await this.#letStand(move, row);
+          await this.#again.letStand(move, row);
           continue;
         }
         move.putOutgoing({
@@ -5167,8 +5098,6 @@ const MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9
 const WRONG_PERSON = 'wrong_person';
 /** Of a change the server did not take without a word that says why, or took and gave to nobody. */
 const CHANGE_LOST = 'change_lost';
-/** What the server says when the other one of two people asks, and this one has not accepted. */
-const NOT_ACCEPTED = 'request_not_accepted';
 const DAY = 24 * 3_600;
 const RESTS = 'rests';
 const KEY_REQUESTS = 'key_requests';
@@ -5193,32 +5122,6 @@ const isStranger = (row: ChatRow | undefined): boolean => {
   const { waitsForYes, hasOutgoing, previous } = row;
   return waitsForYes && !hasOutgoing && previous === null;
 };
-/** The texts whose author has taken them back, and the word of it still waits. */
-const takenBack = (waiting: readonly OutgoingRow[]): ReadonlySet<Uuid> =>
-  new Set(waiting.flatMap(({ content }) => (content.t === 'remove' ? [content.message] : [])));
-/** Nothing has happened to it yet. */
-const waitsNew = (
-  chat: Uuid,
-  writtenFor: WrittenFor,
-  message: Uuid,
-  content: ProtectedContent,
-): OutgoingRow => ({
-  chat,
-  writtenFor,
-  message,
-  number: 0,
-  time: 0,
-  state: 'not_sent',
-  waitsFor: null,
-  refusal: null,
-  isWanted: false,
-  isDropped: false,
-  replyTo: null,
-  content,
-  files: [],
-  uploads: [],
-  sealed: null,
-});
 /** A chat this device begins waits for nobody's yes here. */
 const begunHere = (chat: Uuid): ChatRow => ({
   ...newChat(chat, 'dm'),

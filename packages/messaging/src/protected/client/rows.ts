@@ -89,6 +89,11 @@ export type ChatRow = {
    * newest text, and up to which place it had read them.
    */
   missed?: Readonly<Record<Uuid, { count: number; place: number }>>;
+  /**
+   * Of each device of the other one: how many it had missed when words that take a text back went once more
+   * because of it. Not the same as `missed`, which says of how many texts a line here has warned.
+   */
+  missedWords?: Readonly<Record<Uuid, number>>;
   /** In a chat of two: the text up to which this person has read, as far as any device knows. */
   read: Uuid | null;
   /** The same of the other one. */
@@ -442,6 +447,8 @@ export type OutgoingRow = {
    * there. It keeps its id, by which whoever had it knows it again: with the day it can go no more.
    */
   goesAgain?: boolean;
+  /** Of a word that takes a text back: so often it came to a place that others had passed, and was said again. */
+  saidAgain?: number;
   replyTo: Uuid | null;
   /** As this device knew it when the answer was written: the text may be gone from here by then. */
   replyMark?: Hash | null;
