@@ -2643,6 +2643,11 @@ export class Engine {
     }
     if (row.isOver) {
       if (next === undefined || this.#isFollowed(chat)) return 'nothing_left';
+      // Nothing begins anew for a text that was deleted, and the others would wait behind it.
+      if (next.isDropped) {
+        await this.#letGo(next);
+        return 'went';
+      }
       if (isAsked(row) && !isDeclined(row)) throw new Waits('request');
       if ((await this.#beginningBefore(row, next)) !== null) throw new Waits('later');
       if (await this.#oldestFirst(chat)) return 'went';
