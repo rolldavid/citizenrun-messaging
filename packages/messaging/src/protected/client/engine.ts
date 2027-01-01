@@ -125,6 +125,7 @@ type Done = 'went' | 'read_first' | 'nothing_left';
 const tryOf = (isBegun: boolean): Done => (isBegun ? 'went' : 'read_first');
 type BlockedWord = { person: Uuid; isBlocked: boolean };
 /** `waited`: what the server had not confirmed when it was asked. `words`: what was said since. */
+type EndOfChat = Pick<ChatNews, 'chat' | 'head' | 'invitedAt' | 'period'>;
 type BlockedAsk = { waited: readonly Extract<Errand, { do: 'block' }>[]; words: BlockedWord[] };
 
 /** Ends the work on a chat for now, with the reason its texts wait for. */
@@ -873,7 +874,7 @@ export class Engine {
    * and this device would never read what comes to the places it has passed. The chat goes on behind the
    * end of now, in a period of its own, and the texts go there once more.
    */
-  async #endsBefore(news: ChatNews): Promise<void> {
+  async #endsBefore(news: EndOfChat): Promise<void> {
     const { chat, head: said, invitedAt } = news;
     if (this.rests.isResting('missing', chat)) return;
     const row = this.#kept.chats.get(chat);
@@ -966,7 +967,7 @@ export class Engine {
     }
   }
   /** It was invited to a later period, at a place it has read something else in. */
-  #hasPassed(news: ChatNews): boolean {
+  #hasPassed(news: EndOfChat): boolean {
     const row = this.#kept.chats.get(news.chat);
     if (row?.status == null || news.invitedAt === null || !isInvited(row, news)) return false;
     return news.period > row.status.period && news.invitedAt <= row.status.place;
@@ -2896,6 +2897,11 @@ export class Engine {
         // Something stands before it that was not read yet, or that place was read and held another thing.
         // Where the text stands the queue will tell.
         await this.#hasArrived(row, place <= known);
+        // The server has less of the chat. More that is sent there would hide it: the end would stand where it did.
+        if (place <= known) {
+          const { period } = sealed;
+          await this.#endsBefore({ chat, head: place, invitedAt: null, period });
+        }
         this.#wantRound();
         return;
       }

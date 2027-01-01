@@ -549,6 +549,39 @@ describe('a server that has only the older part of a chat', () => {
     },
   );
 
+  // His word is said a few times more, and with those the end stands where it stood before. A look at the end alone
+  // finds nothing then.
+  it.each([1, 2, 3, 4, 5, 6])(
+    'has %d texts less, and what he takes back then is gone for her as well',
+    async (less) => {
+      const { ann, ben, chat } = await pair();
+      const message = await ben.write(chat, 'a mistake');
+      await world.pass(60);
+      const before = structuredClone(world.office.chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      for (let text = 0; text < less; text += 1) {
+        await (text % 2 === 0 ? ann : ben).write(chat, `less ${String(text)}`);
+      }
+      await world.pass(60);
+      expect(await ann.reads(chat)).toContain('other: a mistake');
+      world.office.chats.set(chat, before);
+      // Nobody hears where the chat ends until the words are there.
+      world.office.hasFrames = false;
+      world.office.fault = (route) => (route === 'GET /chat-queues' ? 'lost' : null);
+      await ben.engine.remove(chat, message);
+      await world.pass(5);
+      world.office.fault = () => null;
+      world.office.hasFrames = true;
+      await hours(12, ann, ben);
+      await ann.write(chat, 'last of hers');
+      await ben.write(chat, 'last of his');
+      await hours(3, ann, ben);
+      expect(await ann.reads(chat)).not.toContain('other: a mistake');
+      expect(await ann.reads(chat)).toContain('other: last of his');
+      expect(await ben.reads(chat)).toContain('other: last of hers');
+    },
+  );
+
   // What Ben had answered before stood far down in the chat. It says nothing of what is written there now.
   it.each([
     ['has less again', 'ann'],
