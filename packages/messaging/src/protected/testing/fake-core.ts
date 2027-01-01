@@ -282,6 +282,8 @@ type StoredChat = {
   moment: string;
   /** Of a group: the states in which an own device came in, the newest last. */
   entered: { place: number; moment: string }[];
+  /** The epoch with which this device was taken out. */
+  outAt?: number;
   running: number;
   /** Own texts that were not read back yet, with their running numbers. */
   onTheirWay: { message: Uuid; running: number }[];
@@ -1430,6 +1432,7 @@ function fakeCore(
         ...chat,
         binding: { ...chat.binding, roster },
         state: 'out',
+        outAt: after.epoch,
         entered: roster.some((person) => person.account === account) ? chat.entered : [],
         pending: null,
       });
@@ -2711,7 +2714,7 @@ function fakeCore(
     }
     if (used !== undefined) own.usedPackages.push(used);
     const isByOthers = binding.kind !== 'own' && tree.by.account !== account;
-    const isAnew = old !== undefined && wasOut(old, binding, join.place);
+    const isAnew = old !== undefined && wasOut(old, binding, tree.epoch);
     const isPutIn = isByOthers && !hasSaidSo && isAnew;
     const waitsForYes = old === undefined ? isByOthers : old.waitsForYes || isPutIn;
     const at = tree.members.findIndex(isMine);
@@ -2759,7 +2762,7 @@ function fakeCore(
     forgetShown(binding.chat);
   }
   /** Whether the person was out of a group since, or may have been: a number can come again. */
-  function wasOut(old: StoredChat, next: ChatBinding, place: number): boolean {
+  function wasOut(old: StoredChat, next: ChatBinding, epoch: number): boolean {
     const { kind, roster } = next;
     const own = (people: People) => people.find((person) => person.account === account);
     const [before, now] = [own(old.binding.roster), own(roster)];
@@ -2767,10 +2770,12 @@ function fakeCore(
     if (before === undefined || now === undefined) return true;
     const isSame = before.role === now.role || old.leaving.includes(account);
     if (before.since !== now.since && isSame) return true;
-    // The first number is given once. Any other can be a new one, unless everything up to here was read.
+    // The first number is given once. Any other can be a new one, unless every change up to here was read. Within
+    // a period the epoch says so, for a place is the server's word.
+    const known = old.outAt ?? old.epoch;
     const isNext =
       next.period === old.binding.period
-        ? place === old.place || place === old.place + 1
+        ? epoch === known || epoch === known + 1
         : next.previousPlace === old.place;
     return now.since > 1 && !(isNext && old.state !== 'broken' && !old.isBehind);
   }

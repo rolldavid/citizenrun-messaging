@@ -148,7 +148,8 @@ export const PROTECTED_FORMATS = {
   deviceName: { number: 1, version: 1 },
   /** Version 2 of an entry with which a device comes onto the list, 1 of every other one. */
   listEntry: { number: 2, version: 2 },
-  roster: { number: 4, version: 1 },
+  /** Version 2 of a roster and of a change of one is written only where a number of a role needs 64 bits. */
+  roster: { number: 4, version: 2 },
   binding: { number: 5, version: 1 },
   /** Versions 1 and 2 are read as well. The part beside the encryption stays at version 1. */
   text: { number: 6, version: 3 },
@@ -162,7 +163,7 @@ export const PROTECTED_FORMATS = {
   record: { number: 15, version: 1 },
   logValue: { number: 16, version: 1 },
   linkOffer: { number: 17, version: 2 },
-  rosterChange: { number: 19, version: 1 },
+  rosterChange: { number: 19, version: 2 },
   logState: { number: 20, version: 1 },
   listHead: { number: 21, version: 1 },
   copyKey: { number: 22, version: 2 },

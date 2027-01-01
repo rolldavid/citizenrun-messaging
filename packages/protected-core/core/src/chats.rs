@@ -154,6 +154,9 @@ struct Meta {
     /// Not there in a record of an older version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     entered: Vec<Entered>,
+    /// The epoch with which this device was taken out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    out_at: Option<u64>,
     renew_at: u64,
     /// While an own start waits for the server: the chat as it counts until then.
     #[serde(default)]
@@ -258,7 +261,7 @@ pub struct RoleOf {
     pub role: Role,
     /// Which change of roles gave it, as the server has copied it from the rosters. It counts only where the
     /// device has no roster of the group itself.
-    pub since: Option<u32>,
+    pub since: Option<u64>,
 }
 /// A period of a group that was refused, since its people or roles do not follow from those known here.
 /// The person may take it all the same, by its `hash`.
@@ -573,7 +576,7 @@ pub struct MemberView {
 pub struct RosterView {
     pub account: Uid,
     pub role: Role,
-    pub since: u32,
+    pub since: u64,
     pub identity: Option<Hex<48>>,
     pub list_number: Option<u32>,
 }
@@ -1781,6 +1784,7 @@ impl Core {
             waits_for_yes: false,
             asked_at: None,
             entered: Vec::new(),
+            out_at: None,
             renew_at: 0,
             before: None,
         };
@@ -1886,7 +1890,8 @@ impl Core {
         if context.ciphersuite() != SUITE {
             return Err(Error::WrongSuite);
         }
-        within(context.epoch().as_u64(), TURN_MAX)?;
+        let epoch = context.epoch().as_u64();
+        within(epoch, TURN_MAX)?;
         let binding = binding_of(context.extensions())?;
         binding.check(&self.crypto, &roster)?;
         let people = expected
@@ -1948,7 +1953,7 @@ impl Core {
         // Somebody new asks first. A chat that is known goes on as it was, and so do the own devices. Whoever
         // was out of a group as a person is asked anew.
         let is_by_others = binding.kind != Kind::Own && by.name.account != own.account;
-        let is_anew = self.is_put_in_anew(&binding, &roster, &own.account, input.place)?;
+        let is_anew = self.is_put_in_anew(&binding, &roster, &own.account, epoch)?;
         let is_put_in = is_by_others && !has_said_so && is_anew;
         let waits_for_yes = old
             .as_ref()
@@ -1996,7 +2001,7 @@ impl Core {
         binding: &Binding,
         roster: &Roster,
         own: &Id,
-        place: u64,
+        epoch: u64,
     ) -> Result<bool> {
         let Some(chat) = self.chats.get(&binding.chat) else {
             return Ok(false);
@@ -2015,12 +2020,21 @@ impl Core {
             return Ok(true);
         }
         // The first number is given once, to those with whom the group began. Any other may be a new one, also
-        // when it is the same, unless this device has read everything up to here.
-        let read = chat.meta.place;
+        // when it is the same, unless this device has read every change up to here. Within a period the keys vouch
+        // for that, by the epoch: a place is the server's word.
         let is_next = if binding.period == chat.binding.period {
-            place.checked_sub(read).is_some_and(|after| after <= 1)
+            // While an own start waits, the group at hand is that of the next period, and says nothing here.
+            let at_hand = self.chats.get(&binding.chat);
+            let at_hand = at_hand.filter(|one| one.binding.period == binding.period);
+            let of_group = at_hand.and_then(|one| one.group.as_ref());
+            let known = chat
+                .meta
+                .out_at
+                .or(of_group.map(|group| group.epoch().as_u64()));
+            let after = known.and_then(|known| epoch.checked_sub(known));
+            after.is_some_and(|after| after <= 1)
         } else {
-            binding.previous_place == Some(read)
+            binding.previous_place == Some(chat.meta.place)
         };
         let has_read_all = is_next && chat.meta.state != ChatState::Broken && !chat.meta.is_behind;
         Ok(now.since > 1 && !has_read_all)
@@ -3009,6 +3023,7 @@ impl Core {
         if is_out {
             // Its keys for the chat are gone; what was read stays with the client.
             chat.provider = OpenMlsRustCrypto::default();
+            chat.meta.out_at = chat.group.as_ref().map(|group| group.epoch().as_u64());
             chat.group = None;
             chat.meta.state = ChatState::Out;
             chat.meta.outbox.clear();
@@ -3303,7 +3318,7 @@ fn hash_of_shown(crypto: &Crypto, roster: &Roster, falls_back: &[FallsBack]) -> 
 fn check_numbers(binding: &Binding, roster: &Roster, place: u64) -> Result<()> {
     let ahead = if binding.period > 1 { NUMBERS_AHEAD } else { 0 };
     let highest = place.saturating_add(ahead);
-    let is_made_up = |person: &Person| person.since == 0 || u64::from(person.since) > highest;
+    let is_made_up = |person: &Person| person.since == 0 || person.since > highest;
     if binding.kind == Kind::Group && roster.0.values().any(is_made_up) {
         return Err(Error::ChangeRefused);
     }
