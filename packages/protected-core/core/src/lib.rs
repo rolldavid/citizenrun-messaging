@@ -18,6 +18,7 @@ pub mod core;
 pub mod crypto;
 pub mod error;
 pub mod files;
+mod in_log;
 pub mod json;
 pub mod limits;
 pub mod link;

@@ -12,6 +12,10 @@ internal class PasskeySecrets {
 
   private val kept = ArrayList<Kept>()
 
+  /** The name under which the secret of an answer waits. Null: there is none, or it is not for the chats. */
+  fun keep(answer: PasskeyAnswer, isForChats: Boolean, now: Long): String? =
+    answer.secret?.takeIf { isForChats }?.let { keep(it, now) }
+
   /** The name of what is kept. */
   fun keep(secret: PasskeySecret, now: Long): String {
     val id = UUID.randomUUID().toString()
@@ -38,6 +42,11 @@ internal class PasskeySecrets {
 
   fun clean(now: Long) {
     kept.removeAll { it.until < now }
+  }
+
+  /** A name that is not known, or not any more, is nothing to do. */
+  fun forget(id: String) {
+    kept.removeAll { it.id == id }
   }
 
   fun forget() = kept.clear()

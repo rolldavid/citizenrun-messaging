@@ -13,6 +13,7 @@ use crate::chats::Chat;
 use crate::copy::Seed;
 use crate::crypto::{Crypto, Key};
 use crate::error::{Error, Result};
+pub use crate::in_log::{InLog, InLogView, LogSays, Named};
 use crate::json::{json_of, Hex, Raw, Uid};
 use crate::limits::*;
 use crate::lists::{self, Action, Class, Comer, Entry, List, Listed};
@@ -99,6 +100,8 @@ pub struct ContactView {
     pub compared: Option<ComparedView>,
     /// Of the own account with `fraud`: an entry this device signed and gave up is one of the two.
     pub is_own_second: bool,
+    /// Of somebody whose list is known, when this device has the keys of a log.
+    pub log: Option<InLogView>,
 }
 
 pub struct SignedEntry {
@@ -108,12 +111,15 @@ pub struct SignedEntry {
 pub struct Learned {
     pub contact: ContactView,
     pub news: Vec<EntryView>,
+    /// There was a proof of the list that holds now, whatever it says.
+    pub is_proved: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandleProof {
     pub handle: String,
-    pub proof: LogProof,
+    /// None: it is to be confirmed, and the server gave nothing for it.
+    pub proof: Option<LogProof>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +146,53 @@ pub enum OwnLog {
     Fine,
     NotThereYet,
     ForeignEntry,
+}
+
+/// What a proof says of a name.
+pub(crate) enum Said {
+    Nothing,
+    Value(Option<LogValue>),
+    /// It stands on a state of which the log signed another one.
+    Split,
+}
+impl Said {
+    pub(crate) fn of_list(&self, list: &List, log: &mut InLog, now: u64) {
+        let value = match self {
+            Self::Nothing => return,
+            Self::Split => return log.is_split(),
+            Self::Value(value) => value,
+        };
+        match value {
+            Some(LogValue::Account {
+                identity,
+                number,
+                list_hash,
+            }) if identity.0 == list.identity => {
+                let at = (*number as usize).checked_sub(1);
+                let entry = at.and_then(|at| list.entries.get(at));
+                if entry.is_none_or(|(_, hash)| *hash != list_hash.0) {
+                    log.is_other();
+                } else if *number == list.number() {
+                    log.agree(*number, now);
+                } else {
+                    log.is_late(now);
+                }
+            }
+            _ => log.is_late(now),
+        }
+    }
+    fn of_handle(&self, account: Id, log: &mut InLog, now: u64) {
+        match self {
+            Self::Nothing => log.want_handle(),
+            Self::Split => log.is_split(),
+            Self::Value(value) => {
+                let theirs = Some(LogValue::Handle {
+                    account: Uid(account),
+                });
+                log.answer_handle(*value == theirs, now);
+            }
+        }
+    }
 }
 
 /// Who made an entry of the own name in the log.
@@ -571,6 +624,7 @@ impl Core {
                 first_seen: None,
                 compared: None,
                 is_own_second: *account == self.known.account && self.device.is_own_second,
+                log: None,
             };
         };
         let record = &contact.record;
@@ -599,6 +653,7 @@ impl Core {
                         .is_some_and(|l| l.identity == c.own.0),
             }),
             is_own_second: false,
+            log: (self.log.is_some()).then(|| record.log.view(contact.list.number())),
         }
     }
 
@@ -1001,6 +1056,20 @@ impl Core {
         }
     }
 
+    /// What a proof says, if it says anything: what the log did not sign, or signed long ago, is nothing.
+    pub(crate) fn said(&self, name: &LogName, proof: Option<&LogProof>, now: u64) -> Result<Said> {
+        let Some(proof) = proof else {
+            return Ok(Said::Nothing);
+        };
+        self.log()?;
+        match self.newest_value(name, proof, now) {
+            Ok(value) => Ok(Said::Value(value)),
+            Err(Error::LogSplit) => Ok(Said::Split),
+            Err(Error::LogProofInvalid | Error::ListOlder | Error::TooNew) => Ok(Said::Nothing),
+            Err(error) => Err(error),
+        }
+    }
+
     /// People out of the copy, or as another own device knows them. Whoever this device has met stays as it
     /// knows them. `is_former`: the copy is of an identity this account had before. The number that was
     /// compared then is made of both identities, so that comparison is over.
@@ -1050,73 +1119,44 @@ impl Core {
             now,
         } = input;
         let account = account.0;
-        let mut states = Vec::new();
-        if let Some(HandleProof { handle, proof }) = &handle {
-            let value = self.newest_value(
-                &LogName::Handle {
-                    handle: handle.clone(),
-                },
-                proof,
-                now,
-            )?;
-            if value
-                != Some(LogValue::Handle {
-                    account: Uid(account),
-                })
-            {
-                return Err(Error::LogProofInvalid);
-            }
-            states.push(proof.signed.state);
-        }
-        let named = match &proof {
+        let mut states: Vec<LogState> = Vec::new();
+        let by_handle = match &handle {
             None => None,
-            Some(proof) => {
-                states.push(proof.signed.state);
-                match self.newest_value(
-                    &LogName::Account {
-                        account: Uid(account),
-                    },
-                    proof,
-                    now,
-                )? {
-                    Some(LogValue::Account {
-                        identity,
-                        number,
-                        list_hash,
-                    }) => Some((identity.0, number, list_hash.0)),
-                    // Of another name, or of an account that is gone.
-                    _ => return Err(Error::LogProofInvalid),
+            Some(HandleProof { handle, proof }) => {
+                let handle = handle.clone();
+                let said = self.said(&LogName::Handle { handle }, proof.as_ref(), now)?;
+                if let (Said::Value(_), Some(proof)) = (&said, proof) {
+                    states.push(proof.signed.state);
                 }
+                Some(said)
             }
         };
+        let name = LogName::Account {
+            account: Uid(account),
+        };
+        let mut said = self.said(&name, proof.as_ref(), now)?;
+        if let (Said::Value(_), Some(proof)) = (&said, &proof) {
+            let state = proof.signed.state;
+            // The two proofs of one answer can be of two logs as well.
+            let is_other = |one: &LogState| one.epoch == state.epoch && *one != state;
+            if states.iter().any(is_other) {
+                said = Said::Split;
+            } else {
+                states.push(state);
+            }
+        }
         // Before a single signature is looked at.
         let is_long = |e: &Raw| Ok(lists::claims(&e.0)?.0.number as usize > LIST_ENTRIES);
         let is_long = entries.iter().map(is_long).collect::<Result<Vec<_>>>()?;
         if entries.len() > LIST_ENTRIES || is_long.contains(&true) {
             return Err(Error::ListFull);
         }
-        let is_named = |identity: &Hash| match &named {
-            Some((named, _, _)) => named == identity,
-            None => self.log.is_none(),
-        };
         if account == self.known.account && self.known.own.is_none() {
             // A device that is not on the list learns it by linking alone.
             return Err(Error::DeviceNotActive);
         }
         let shelf = self.shelf(&account);
-        let told = shelf.told(&self.crypto, account, &entries, is_named, now)?;
-        let list = &told.book.list;
-        if let (Some((identity, number, hash)), false) = (named, told.book.fraud) {
-            if identity != list.identity {
-                return Err(Error::ListInvalid);
-            }
-            if number > list.number() {
-                return Err(Error::ListOlder);
-            }
-            if number == 0 || list.entries[number as usize - 1].1 != hash {
-                return Err(Error::ListFraud);
-            }
-        }
+        let told = shelf.told(&self.crypto, account, &entries, now)?;
         // Everything holds: from here on nothing is refused.
         for state in states {
             self.learn_state(state)?;
@@ -1130,6 +1170,16 @@ impl Core {
                 is_given_up |= self.device.released.contains(&hash);
             }
             return self.learn_own(told, is_given_up, now);
+        }
+        let is_proved = matches!(said, Said::Value(_));
+        let mut log = self.known.contacts.get(&account);
+        let mut log = log.take().map(|c| c.record.log).unwrap_or_default();
+        if told.changed {
+            log.is_new_identity();
+        }
+        said.of_list(&told.book.list, &mut log, now);
+        if let Some(said) = by_handle {
+            said.of_handle(account, &mut log, now);
         }
         let Told {
             book,
@@ -1175,6 +1225,7 @@ impl Core {
                 })
                 .collect(),
             past,
+            log,
         };
         self.known.contacts.insert(
             account,
@@ -1192,6 +1243,7 @@ impl Core {
         Ok(Learned {
             contact: self.contact(&account, now),
             news,
+            is_proved,
         })
     }
 
@@ -1270,6 +1322,7 @@ impl Core {
         Ok(Learned {
             contact: self.contact(&self.known.account.clone(), now),
             news: told.news,
+            is_proved: false,
         })
     }
 
@@ -1286,7 +1339,7 @@ impl Core {
     }
 
     /// A state the log signed. Who named another root of the epoch stays noted until `log_settle` tells.
-    fn learn_state(&mut self, state: LogState) -> Result<()> {
+    pub(crate) fn learn_state(&mut self, state: LogState) -> Result<()> {
         self.not_split(&state)?;
         self.device.unsettled.retain(|named| named.state != state);
         if !self.device.states.contains(&state) {
@@ -1327,8 +1380,28 @@ impl Core {
     ) -> Result<Option<LogValue>> {
         let value = self.newest_value(name, proof, now)?;
         self.learn_state(proof.signed.state)?;
+        self.device.learned_at = Some(now);
         self.save_device()?;
         Ok(value)
+    }
+
+    /// The server had nothing that holds for this name, and went on answering for others. A log that gave
+    /// this device nothing for hours is silent for everybody, and then nobody is missed.
+    pub fn log_missed(&mut self, account: &Id, of: Named, now: u64) -> Result<ContactView> {
+        let heard = self.device.learned_at.filter(|_| self.log.is_some());
+        let is_there = heard.is_some_and(|at| now.abs_diff(at) <= LOG_STATE_FRESH);
+        let contact = self.known.contacts.get_mut(account);
+        if let Some(contact) = contact.filter(|_| is_there) {
+            contact.record.log.missed(of, now);
+            self.save_contact(account)?;
+        }
+        Ok(self.contact(account, now))
+    }
+
+    pub(crate) fn differs(&self, account: &Id) -> bool {
+        let contact = self.known.contacts.get(account);
+        self.log.is_some()
+            && contact.is_some_and(|c| c.record.log.says(c.list.number()) == LogSays::Differs)
     }
 
     /// The daily look at the own name. An entry of a list this device has not learned yet is

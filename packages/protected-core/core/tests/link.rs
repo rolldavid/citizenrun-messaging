@@ -204,6 +204,7 @@ fn restore(
 ) -> Result<Restored, Error> {
     let (held, _) = core.recovery_hold(&with_passkey(byte), now()).unwrap();
     let given = Given {
+        proof: None,
         entries: list.to_vec(),
         passkey: &sealed.sealed.0,
         copies: vec![(version, copy)],
@@ -782,6 +783,7 @@ fn a_restore_made_again_signs_nothing_new() {
     let later = now() + 120;
     let (held, _) = back.recovery_hold(&with_passkey(3), later).unwrap();
     let given = Given {
+        proof: None,
         entries: list.clone(),
         passkey: &setup.passkey.sealed.0,
         copies: vec![(1, &copy)],

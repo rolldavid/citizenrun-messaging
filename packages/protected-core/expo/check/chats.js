@@ -297,6 +297,12 @@ async function linking([ann, ben], chat) {
   check('the tablet reads the group', bodies(await chat.readBy(tablet)).join() === 'Now on both');
   await chat.write(tablet, 'From the tablet');
   check('and writes', bodies(await chat.readBy(ben)).includes('From the tablet'));
+  const names = [];
+  for (const one of [ann, tablet]) {
+    const { value } = await one.ask('chats.status', { chat: chat.chat });
+    names.push(value.said.moment);
+  }
+  check('both name the yes alike', names[0].length === 96 && names[0] === names[1]);
   await tablet.leave();
 }
 

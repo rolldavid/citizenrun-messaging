@@ -43,7 +43,7 @@ final class Passkey: NSObject, ASAuthorizationControllerDelegate,
     let wanted = provider.createCredentialAssertionRequest(challenge: request.challenge)
     wanted.allowedCredentials = Self.named(request.credentials)
     wanted.userVerificationPreference = .required
-    if #available(iOS 18.0, *) {
+    if #available(iOS 18.0, *), request.isForChats {
       wanted.prf = .inputValues(.saltInput1(PasskeyRequest.salt))
     }
     return wanted
@@ -61,7 +61,8 @@ final class Passkey: NSObject, ASAuthorizationControllerDelegate,
       wanted.excludedCredentials = Self.named(request.credentials)
     }
     if #available(iOS 18.0, *) {
-      wanted.prf = .inputValues(.saltInput1(PasskeyRequest.salt))
+      wanted.prf =
+        request.isForChats ? .inputValues(.saltInput1(PasskeyRequest.salt)) : .checkForSupport
     }
     return wanted
   }

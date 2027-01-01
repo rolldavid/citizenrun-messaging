@@ -92,9 +92,10 @@ impl World {
             .packages(1, false, now())
             .unwrap()
             .remove(0);
+        let DeviceRef { account, device } = self.device(who);
         DevicePackage {
-            account: id(who),
-            device: self.device(who).device,
+            account,
+            device,
             package: Raw(package),
         }
     }
@@ -1889,7 +1890,7 @@ fn whoever_begins_a_period_goes_by_their_own_roster() {
     let roles = [Role::Owner, Role::Admin, Role::Member, Role::Admin];
     let told = |world: &mut World, by: usize, roles: &[Role]| {
         let people = roles.iter().enumerate().map(|(who, role)| RoleOf {
-            since: Some(9 - who as u32),
+            since: Some(9 - who as u64),
             ..role_of(who, *role)
         });
         let others = (0..roles.len()).filter(|who| *who != by);
@@ -2521,7 +2522,7 @@ impl OldPhone {
     fn start(
         &mut self,
         by: usize,
-        roles: &[(Role, u32)],
+        roles: &[(Role, u64)],
         period: u32,
         with_old: bool,
     ) -> StartInput {
@@ -2552,7 +2553,7 @@ impl OldPhone {
     fn begins(
         &mut self,
         by: usize,
-        roles: &[(Role, u32)],
+        roles: &[(Role, u64)],
         period: u32,
         with_old: bool,
     ) -> Invitation {
@@ -2575,7 +2576,7 @@ impl OldPhone {
             .unwrap();
     }
 }
-const AS_BEFORE: [(Role, u32); 4] = [
+const AS_BEFORE: [(Role, u64); 4] = [
     (Role::Owner, 1),
     (Role::Member, 1),
     (Role::Member, 1),
@@ -2702,15 +2703,18 @@ fn a_yes_counts_also_while_an_own_start_waits() {
     }
 }
 
-/// Each step up takes a place. A higher number was made up, and everybody after it would have the same.
+/// Each step up takes a place, so the two never drift apart by themselves. A server that was set back starts again
+/// from a lower place, and the numbers stay: for that there is room, and no more.
 #[test]
-fn nobody_brings_a_higher_number_than_there_are_places() {
+fn nobody_brings_a_number_more_than_a_million_above_the_place() {
     // The server's numbers count for whoever has no roster. Our own program begins with none that nobody
     // would take, and whoever comes in looks at which place that is.
+    const ROOM: u64 = 1_000_000;
     for (since, after, is_right) in [
-        (u32::MAX, 1, false),
-        (3, 1, false),
-        (2, 1, true),
+        (u64::from(u32::MAX), 1, false),
+        (ROOM + 3, 1, false),
+        (ROOM + 2, 1, true),
+        (ROOM + 9, 8, true),
         (9, 8, true),
     ] {
         let mut world = World::new(4);
@@ -2741,9 +2745,56 @@ fn nobody_brings_a_higher_number_than_there_are_places() {
         };
         assert!(is_right);
         let made = made.invitation.unwrap();
-        let low = world.join_period(BEN, &made, u64::from(since) - 1, 2);
-        assert_eq!(low, Err(Error::ChangeRefused));
+        if since > ROOM {
+            let low = world.join_period(BEN, &made, since - ROOM - 1, 2);
+            assert_eq!(low, Err(Error::ChangeRefused));
+        }
         world.join_period(BEN, &made, after + 1, 2).unwrap();
+    }
+}
+
+/// After a restore the places begin far above 32 bits. A number may follow them there, and there is always a next one.
+#[test]
+fn a_number_goes_on_where_the_places_of_a_restored_server_are() {
+    const FAR: u64 = 18_000_000_000;
+    let highest = FAR + 1 + 1_000_000;
+    for (since, is_right) in [
+        (u64::from(u32::MAX), true),
+        (highest, true),
+        (highest + 1, false),
+        (1 << 53, false),
+    ] {
+        let mut world = World::new(4);
+        let role = |who, role| RoleOf {
+            since: Some(since),
+            ..role_of(who, role)
+        };
+        let input = StartInput {
+            chat: CHAT,
+            kind: Kind::Group,
+            period: 2,
+            roster: vec![role(ANN, Role::Owner), role(BEN, Role::Member)],
+            packages: vec![world.package(BEN)],
+            previous_place: Some(FAR),
+            is_accepted: true,
+            invites: everybody(),
+            roles_given: every_role(),
+            now: now(),
+        };
+        let own = world.phones[ANN].chat_start(input);
+        let Ok((made, _)) = own else {
+            assert_eq!((own.err(), is_right), (Some(Error::ChangeRefused), false));
+            continue;
+        };
+        assert!(is_right);
+        let roster = made.invitation.as_ref().unwrap().roster.clone();
+        let roster = Roster::read(&roster.0).unwrap();
+        assert!(roster.0.values().all(|one| one.since == since));
+        assert_eq!(roster.next_since(), since + 1);
+        world
+            .join_period(BEN, &made.invitation.unwrap(), FAR + 1, 2)
+            .unwrap();
+        assert_eq!(world.status(BEN).binding.roster[0].since, since);
     }
 }
 
@@ -2753,7 +2804,7 @@ fn everybody_has_the_first_number_when_a_group_begins() {
     let mut world = World::new(4);
     let roles = [Role::Owner, Role::Member, Role::Member];
     let people = roles.iter().enumerate().map(|(who, role)| RoleOf {
-        since: Some(u32::MAX),
+        since: Some(u64::from(u32::MAX)),
         ..role_of(who, *role)
     });
     // Our own program gives no other, whatever it is told.
@@ -3175,9 +3226,11 @@ fn a_late_yes_is_none_to_an_invitation_that_was_not_shown() {
         first,
         Some(Request {
             period: 1,
-            place: 1
+            place: 1,
+            moment: first.and_then(|request| request.moment),
         })
     );
+    assert!(first.unwrap().moment.is_some());
     let mut shown = vec![first];
     // Twice, and both times the roster comes out the same.
     for _ in 0..2 {
@@ -3225,10 +3278,452 @@ fn a_late_yes_is_none_to_an_invitation_that_was_not_shown() {
         Some(Error::RequestChanged)
     );
     let now_open = world.status(DAN).brief.request;
-    assert_eq!(now_open, Some(Request { period: 2, place }));
+    assert_eq!(
+        now_open.map(|now| (now.period, now.place)),
+        Some((2, place))
+    );
     assert_eq!(says(&mut world, now_open).unwrap().state, ChatState::Active);
     // Said once more it changes nothing, whatever it names.
     for late in [None, shown[0], now_open] {
         assert_eq!(says(&mut world, late).unwrap().request, None);
+    }
+}
+
+impl World {
+    fn takes_out(&mut self, by: usize, who: usize) {
+        let DeviceRef { account, .. } = self.device(who);
+        let out = ChangeInput {
+            remove: vec![self.device(who)],
+            roster: vec![RoleChange {
+                account,
+                role: None,
+            }],
+            ..nothing()
+        };
+        self.change(by, out).unwrap();
+    }
+    /// The person with one device, or one more device of somebody who is in it.
+    fn invites(&mut self, by: usize, who: usize) -> (Invitation, u64) {
+        let DeviceRef { account, .. } = self.device(who);
+        let is_in = self.status(by).binding.roster;
+        let is_in = is_in.iter().any(|one| one.account == account);
+        let role = Some(Role::Member);
+        let input = ChangeInput {
+            add: vec![self.package(who)],
+            roster: (!is_in)
+                .then_some(RoleChange { account, role })
+                .into_iter()
+                .collect(),
+            ..nothing()
+        };
+        let prepared = self.change(by, input).unwrap();
+        (prepared.invitation.unwrap(), self.queue.len() as u64)
+    }
+    fn number(&self, by: usize, who: usize) -> u64 {
+        let roster = self.status(by).binding.roster;
+        let mut roster = roster.iter();
+        roster.find(|one| one.account == id(who)).unwrap().since
+    }
+    /// A group of three, and Dan, whom everybody knows, is not in it yet.
+    fn without_dan() -> Self {
+        let mut world = World::new(4);
+        let invitation = world.start(&[Role::Owner, Role::Admin, Role::Member]);
+        for who in [BEN, CAT] {
+            world.join(who, &invitation, 1).unwrap();
+        }
+        world
+    }
+    /// Dan is the last who came, and has said yes.
+    fn with_dan() -> Self {
+        let mut world = Self::without_dan();
+        let (invitation, place) = world.invites(ANN, DAN);
+        world.read(ANN);
+        world.put_in(DAN, &invitation, place, 1);
+        world.says_yes(DAN).unwrap();
+        world
+    }
+    /// What the other own devices hear of the yes of this one.
+    fn said(&self, who: usize) -> Option<Request> {
+        self.status(who).brief.said
+    }
+    fn hears(&mut self, who: usize, said: Option<Request>) -> Result<ChatBrief, Error> {
+        self.phones[who].chat_accept(&CHAT.0, said, now())
+    }
+}
+
+/// His device alone goes out and comes in with one change, which he reads. Then he is taken out as a person and put
+/// in again, and gets the same number. At which place that was is the server's word, and the keys know better.
+#[test]
+fn a_false_place_does_not_hide_that_somebody_was_out() {
+    for (by, lie) in [(ANN, Some(0)), (ANN, Some(1)), (BEN, Some(1)), (ANN, None)] {
+        let mut world = World::with_dan();
+        let yes = world.said(DAN);
+        let before = world.number(ANN, DAN);
+        let again = ChangeInput {
+            add: vec![world.package(DAN)],
+            remove: vec![world.device(DAN)],
+            ..nothing()
+        };
+        world.change(ANN, again).unwrap();
+        for who in [ANN, BEN] {
+            world.read(who);
+        }
+        world.next(DAN).unwrap();
+        assert_eq!(world.status(DAN).brief.state, ChatState::Out);
+        let read = world.queue.len() as u64;
+        world.takes_out(ANN, DAN);
+        for who in [ANN, BEN] {
+            world.read(who);
+        }
+        let (invitation, true_place) = world.invites(by, DAN);
+        for who in [ANN, BEN] {
+            world.read(who);
+        }
+        assert_eq!(world.number(ANN, DAN), before);
+        let place = lie.map_or(true_place, |lie| read + lie);
+        world.put_in(DAN, &invitation, place, 1);
+        assert_eq!(world.status(DAN).brief.state, ChatState::Request);
+        let old = world.hears(DAN, yes);
+        assert_eq!(old.map(|_| ()), Err(Error::RequestChanged));
+    }
+}
+
+/// The same change brings the device back: then nothing was missed, and nobody is asked. With a text in between
+/// neither, for a text takes nobody out.
+#[test]
+fn a_device_that_one_change_takes_out_and_in_is_not_asked() {
+    for is_later in [false, true] {
+        let mut world = World::with_dan();
+        let again = ChangeInput {
+            add: vec![world.package(DAN)],
+            remove: vec![world.device(DAN)],
+            ..nothing()
+        };
+        let prepared = world.change(ANN, again).unwrap();
+        world.read(ANN);
+        world.next(DAN).unwrap();
+        let place = world.queue.len() as u64;
+        if is_later {
+            world.write(ANN, "meanwhile").unwrap();
+            world.read(ANN);
+        }
+        let invitation = prepared.invitation.unwrap();
+        world.put_in(DAN, &invitation, place, 1);
+        assert_eq!(world.status(DAN).brief.state, ChatState::Active);
+    }
+}
+
+/// He was taken out and put in again, and this device has read neither. The number of his role says nothing: it was
+/// the highest there was, so the same came again.
+#[test]
+fn a_device_that_lost_a_change_asks_again_whether_its_person_wants_to_be_in_it() {
+    let mut world = World::with_dan();
+    let before = world.number(ANN, DAN);
+    world.takes_out(ANN, DAN);
+    world.read(ANN);
+    let lost = world.queue.len() as u64;
+    world.skip(DAN, lost);
+    let (invitation, place) = world.invites(ANN, DAN);
+    world.read(ANN);
+    assert_eq!(world.number(ANN, DAN), before);
+    world.put_in(DAN, &invitation, place, 1);
+    world.is_asked(DAN);
+}
+
+/// The same by a server that keeps both changes back and shows the next period at once.
+#[test]
+fn a_period_that_begins_past_what_was_read_is_a_question_again() {
+    for has_read in [false, true] {
+        let mut world = World::with_dan();
+        if has_read {
+            world.write(ANN, "a text").unwrap();
+            world.read(ANN);
+            world.read(DAN);
+        } else {
+            world.takes_out(ANN, DAN);
+            world.read(ANN);
+            world.invites(ANN, DAN);
+            world.read(ANN);
+        }
+        let after = world.queue.len() as u64;
+        let roles = [Role::Owner, Role::Admin, Role::Member, Role::Member];
+        let invitation = world.begin(ANN, &roles, 2, after);
+        world.put_in(DAN, &invitation, after + 1, 2);
+        if has_read {
+            assert_eq!(world.status(DAN).brief.state, ChatState::Active);
+        } else {
+            world.is_asked(DAN);
+        }
+    }
+}
+
+/// Whoever is in it since it began cannot have come again under the same number: that one is given once.
+#[test]
+fn whoever_is_there_from_the_beginning_is_not_asked_after_a_loss() {
+    let mut world = World::group(&GROUP);
+    world.write(ANN, "lost on the way").unwrap();
+    world.read(ANN);
+    world.skip(CAT, 2);
+    let package = world.package(CAT);
+    let again = ChangeInput {
+        add: vec![package],
+        remove: vec![world.device(CAT)],
+        ..nothing()
+    };
+    let prepared = world.change(ANN, again).unwrap();
+    let place = world.queue.len() as u64;
+    world.put_in(CAT, &prepared.invitation.unwrap(), place, 1);
+    assert_eq!(world.status(CAT).brief.state, ChatState::Active);
+}
+
+/// The server was set back behind an invitation, and somebody who never saw that one invites him again: the same
+/// period, the same place and the same number.
+#[test]
+fn a_yes_to_an_invitation_the_server_lost_is_none_to_the_next() {
+    let mut world = World::without_dan();
+    let (lost, place) = world.invites(BEN, DAN);
+    world.put_in(DAN, &lost, place, 1);
+    let shown = world.status(DAN).brief.request;
+    let number = world.number(DAN, DAN);
+    world.skip(DAN, place + 1);
+    world.queue.pop();
+    let (next, again) = world.invites(ANN, DAN);
+    world.read(ANN);
+    assert_eq!((place, number), (again, world.number(ANN, DAN)));
+    world.put_in(DAN, &next, again, 1);
+    assert_eq!(world.hears(DAN, shown).err(), Some(Error::RequestChanged));
+    world.is_asked(DAN);
+    let open = world.status(DAN).brief.request;
+    assert_eq!(
+        open.map(|open| (open.period, open.place)),
+        shown.map(|shown| (shown.period, shown.place))
+    );
+    assert_ne!(open, shown);
+    world.says_yes(DAN).unwrap();
+}
+
+/// Each change without a text between: the number is as high as the place, and the server goes back to the first.
+#[test]
+fn a_group_goes_on_after_the_server_was_set_back_behind_the_numbers() {
+    let mut world = World::group(&GROUP);
+    for role in [Role::Admin, Role::Member, Role::Admin] {
+        let account = id(CAT);
+        let input = ChangeInput {
+            roster: vec![RoleChange {
+                account,
+                role: Some(role),
+            }],
+            ..nothing()
+        };
+        world.change(ANN, input).unwrap();
+        world.read(ANN);
+    }
+    world.read(CAT);
+    let roles = [Role::Owner, Role::Member, Role::Admin, Role::Member];
+    let invitation = world.begin(ANN, &roles, 2, 1);
+    assert_eq!(world.number(ANN, CAT), 4);
+    world.put_in(CAT, &invitation, 2, 2);
+    // What was lost there nobody can show her. She is asked once more, and that is all.
+    world.is_asked(CAT);
+    world.says_yes(CAT).unwrap();
+    world.write(CAT, "and on it goes").unwrap();
+}
+
+/// One more device of a person comes in by its code. `place` is the last one in their own group.
+fn link(first: &mut Core, entries: &mut Vec<Raw>, place: &mut u64) -> Core {
+    let own = Uid(id_of([0xa1; 16]));
+    let (now, account) = (now(), first.name().account);
+    if *place == 0 {
+        let role = Role::Owner;
+        let start = StartInput {
+            chat: own,
+            kind: Kind::Own,
+            period: 1,
+            roster: vec![RoleOf {
+                account: Uid(account),
+                role,
+                since: None,
+            }],
+            packages: Vec::new(),
+            previous_place: None,
+            is_accepted: false,
+            invites: Vec::new(),
+            roles_given: Vec::new(),
+            now,
+        };
+        let (begun, _) = first.chat_start(start).unwrap();
+        first.chat_started(&own.0, begun.attempt, now).unwrap();
+        *place = 1;
+    }
+    let mut new = Core::open(account, Class::Ios, key(), Vec::new(), None).unwrap();
+    new.begin(now).unwrap();
+    let code = new.link_show(entries, now).unwrap();
+    first.link_read(&code.text, &code.offer.0, now).unwrap();
+    let approval = first
+        .link_approve(&code.request.0, None, None, now)
+        .unwrap();
+    first.list_accepted(&approval.entry.entry, now).unwrap();
+    entries.push(Raw(approval.entry.entry));
+    let mut envelope = |kind, message, bytes| {
+        *place += 1;
+        Envelope {
+            chat: own,
+            period: 1,
+            place: *place,
+            kind,
+            message,
+            bytes,
+        }
+    };
+    let change = approval.own_change;
+    let read = envelope(EnvelopeKind::Change, None, change.change);
+    let place_of_it = read.place;
+    first.chat_open(read, now).unwrap();
+    let invitation = change.invitation.unwrap();
+    let input = JoinInput {
+        welcome: invitation.welcome.clone(),
+        secrets: invitation.devices[0].secrets.clone(),
+        tree: invitation.tree.iter().map(|p| p.bytes.clone()).collect(),
+        roster: invitation.roster.clone(),
+        place: place_of_it,
+        expected: Expected {
+            chat: own,
+            kind: Kind::Own,
+            period: 1,
+            people: None,
+        },
+        now,
+    };
+    new.link_finish(entries, &approval.answer, input).unwrap();
+    // A new device takes part once it was told everything.
+    let message = Uid(id_of([place_of_it as u8; 16]));
+    let summary = first.chat_seal(SealInput {
+        chat: own,
+        message,
+        time: now,
+        reply_to: None,
+        reply_mark: None,
+        content: json!({ "t": "own_summary", "contacts": 0, "chats": 0 }).to_string(),
+        files: Vec::new(),
+    });
+    let summary = envelope(EnvelopeKind::Text, Some(message), summary.unwrap().envelope);
+    let copy = Envelope {
+        bytes: summary.bytes.clone(),
+        ..summary
+    };
+    first.chat_open(copy, now).unwrap();
+    new.chat_open(summary, now).unwrap();
+    new
+}
+
+/// Dan has three devices, and others bring them in one after the other. Each asks him, and his yes on one of them
+/// is enough, whichever it is.
+#[test]
+fn a_yes_on_one_device_counts_on_those_that_came_in_before_and_after_it() {
+    const SECOND: usize = 4;
+    const THIRD: usize = 5;
+    let nobody_of_his = || {
+        let mut world = World::without_dan();
+        let mut entries = vec![world.entries[DAN].clone()];
+        let mut place = 0;
+        for _ in [SECOND, THIRD] {
+            let mut new = link(&mut world.phones[DAN], &mut entries, &mut place);
+            for who in [ANN, BEN, CAT] {
+                learn(&mut new, id(who), vec![world.entries[who].clone()]);
+            }
+            world.phones.push(new);
+            world.kept.push(BTreeMap::new());
+        }
+        for who in [ANN, BEN, CAT, SECOND, THIRD] {
+            learn(&mut world.phones[who], id(DAN), entries.clone());
+        }
+        world
+    };
+    let comes = |world: &mut World, who: usize| {
+        let (invitation, place) = world.invites(ANN, who);
+        world.read(ANN);
+        world.put_in(who, &invitation, place, 1);
+        assert!(world.status(who).brief.request.unwrap().moment.is_some());
+        assert_eq!(world.said(who), None, "nobody has said anything there");
+    };
+    let all_in = || {
+        let mut world = nobody_of_his();
+        for who in [DAN, SECOND, THIRD] {
+            comes(&mut world, who);
+        }
+        world.read(DAN);
+        world.read(SECOND);
+        world
+    };
+
+    // From the first and from the last, when all have read that all are in it.
+    for by in [DAN, SECOND, THIRD] {
+        let mut world = all_in();
+        world.says_yes(by).unwrap();
+        let said = world.said(by);
+        for who in [DAN, SECOND, THIRD] {
+            let status = world.hears(who, said).unwrap();
+            assert_eq!(status.state, ChatState::Active);
+            assert_eq!(status.said.unwrap().moment, said.unwrap().moment);
+        }
+    }
+
+    // What the first one shows was open before the others came. It is the same question still.
+    let mut world = nobody_of_his();
+    comes(&mut world, DAN);
+    let shown = world.status(DAN).brief.request;
+    comes(&mut world, SECOND);
+    comes(&mut world, THIRD);
+    world.read(DAN);
+    world.hears(DAN, shown).unwrap();
+    let late = world.said(DAN);
+    for who in [SECOND, THIRD] {
+        // What it said before it had read of them names a state they were not in.
+        assert_eq!(world.hears(who, shown).err(), Some(Error::RequestChanged));
+        // The second has to read first that the third came in.
+        let has_read = who == THIRD;
+        assert_eq!(world.hears(who, late).is_ok(), has_read);
+        if !has_read {
+            world.read(who);
+        }
+        assert_eq!(world.hears(who, late).unwrap().state, ChatState::Active);
+    }
+
+    // It says it again when it reads of another one, for the newest state then is another.
+    let mut world = nobody_of_his();
+    comes(&mut world, DAN);
+    world.says_yes(DAN).unwrap();
+    let early = world.said(DAN);
+    comes(&mut world, SECOND);
+    assert_eq!(
+        world.hears(SECOND, early).err(),
+        Some(Error::RequestChanged)
+    );
+    world.read(DAN);
+    assert_ne!(world.said(DAN), early);
+    let again = world.said(DAN);
+    world.hears(SECOND, again).unwrap();
+
+    // A yes of a time before he was out is none to what came after.
+    let mut world = all_in();
+    world.says_yes(DAN).unwrap();
+    let before = world.said(DAN);
+    let out = ChangeInput {
+        remove: [DAN, SECOND, THIRD].map(|who| world.device(who)).to_vec(),
+        roster: vec![RoleChange {
+            account: id(DAN),
+            role: None,
+        }],
+        ..nothing()
+    };
+    world.change(ANN, out).unwrap();
+    for who in [ANN, DAN, SECOND, THIRD] {
+        world.read(who);
+        assert!(who == ANN || world.said(who).is_none());
+    }
+    comes(&mut world, SECOND);
+    comes(&mut world, DAN);
+    for who in [DAN, SECOND] {
+        assert_eq!(world.hears(who, before).err(), Some(Error::RequestChanged));
     }
 }

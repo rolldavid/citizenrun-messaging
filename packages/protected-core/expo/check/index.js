@@ -36,11 +36,11 @@ async function answerOf(promise, what) {
 
 /** No passkey is there: what counts is a code of ours, and that nothing of the system comes with it. */
 async function askPasskey(core, handle) {
-  const ask = (options) => core.askPasskey(JSON.stringify(options));
+  const ask = (options, isForChats = true) => core.askPasskey(JSON.stringify(options), isForChats);
   step('a wrong question');
   for (const { error } of [
     await ask({ rpId: 'example.org' }),
-    await core.makePasskey(JSON.stringify({ challenge: 'AQID', rp: { id: 'example.org' } })),
+    await core.makePasskey(JSON.stringify({ challenge: 'AQID', rp: { id: 'example.org' } }), false),
   ]) {
     expect(`a question without its parts: ${error}`, error === 'malformed');
   }
@@ -48,6 +48,8 @@ async function askPasskey(core, handle) {
   const secret = { type: 'asked', id: '00000000-0000-4000-8000-000000000001' };
   const held = await core.call(handle, 'recovery.hold', JSON.stringify({ secret, now: NOW }));
   expect(`a name nobody gave: ${held.error}`, held.error === 'passkey_cancelled');
+  const forgotten = await core.forgetPasskey(secret.id);
+  expect('a name nobody gave is forgotten', forgotten.answer === '' && !('error' in forgotten));
   const options = { challenge: 'AQIDBAUGBwgJCgsMDQ4PEA', rpId: 'example.org' };
   // On a fast start the code runs before its screen is in front.
   for (let waited = 0; AppState.currentState !== 'active' && waited < 20; waited += 1)
@@ -59,7 +61,7 @@ async function askPasskey(core, handle) {
   // Whatever ended the first question, the next one is asked and answered as well.
   for (let asked = 0; asked < 2; asked += 1) {
     step('a passkey, asked');
-    const none = await within(60, ask(options));
+    const none = await within(60, ask(options, asked === 0));
     step('a passkey, answered');
     expect(
       `no passkey: ${JSON.stringify(none)}`,

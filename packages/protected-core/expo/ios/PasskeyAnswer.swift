@@ -17,6 +17,18 @@ struct PasskeyAnswer {
   /// Whether the system says that this passkey can give one.
   let canGiveSecret: Bool
 
+  /// Whether the secret stands in something that would go on. No passkey does that by the rules, and here alone
+  /// can it be seen.
+  var givesSecretAway: Bool {
+    guard let secret, !secret.bytes.isEmpty else { return false }
+    let others: [Data?] =
+      switch said {
+      case .asked(let authenticatorData, let signature, let person): [authenticatorData, signature, person]
+      case .made(let attestation): [attestation]
+      }
+    return ([credential, clientData] + others).contains { $0?.range(of: secret.bytes) != nil }
+  }
+
   /// The answer of WebAuthn, for signing in.
   var words: [String: Any] {
     let id = Base64Url.text(credential)

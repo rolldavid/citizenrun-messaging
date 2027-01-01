@@ -161,6 +161,7 @@ fn comes_with(world: &mut World, by: Uid, keys: &[(u32, Vec<u8>)], fronts: &[Vec
     let mut new = device(ANN);
     let held = hold(&mut new, 9);
     let given = Given {
+        proof: None,
         copies: keys
             .iter()
             .map(|(version, key)| (*version, &key[..]))
@@ -423,6 +424,7 @@ fn a_key_that_names_a_front_far_ahead_keeps_nobody_out() {
             let mut new = device(ANN);
             let held = hold(&mut new, 9);
             let given = Given {
+                proof: None,
                 copies: given.iter().map(|(of, key)| (*of, &key[..])).collect(),
                 fronts: vec![&good],
                 ..world.given(by)
@@ -663,6 +665,7 @@ fn an_empty_front_hides_no_piece() {
     let mut new = device(ANN);
     let held = hold(&mut new, 9);
     let given = Given {
+        proof: None,
         fronts: vec![&empty, &good],
         ..world.given(by)
     };
@@ -799,6 +802,7 @@ fn a_seed_that_the_thief_keeps_hides_nothing() {
         let mut new = device(ANN);
         let held = hold(&mut new, 9);
         let given = Given {
+            proof: None,
             copies: copies.iter().map(|(of, key)| (*of, &key[..])).collect(),
             fronts,
             ..world.given(by)
@@ -913,6 +917,7 @@ fn a_copy_that_nothing_opens_any_more_goes_on_with_the_next_version() {
     let mut bare = device(ANN);
     let held = hold(&mut bare, 9);
     let none = Given {
+        proof: None,
         copies: Vec::new(),
         fronts: Vec::new(),
         ..world.given(by)
@@ -1605,6 +1610,7 @@ fn whoever_has_the_version_that_was_left_out_brings_its_pieces_back() {
     let mut new = device(ANN);
     let held = hold(&mut new, 9);
     let all = Given {
+        proof: None,
         copies: given.iter().map(|(of, key)| (*of, &key[..])).collect(),
         fronts: fronts.iter().map(Vec::as_slice).collect(),
         ..world.given(by)
@@ -1909,6 +1915,7 @@ fn a_front_of_a_device_that_has_gone_says_that_it_may_be_behind() {
         let mut new = device(ANN);
         let held = hold(&mut new, 9);
         let given = Given {
+            proof: None,
             copies: copies.iter().map(|(of, key)| (*of, &key[..])).collect(),
             fronts,
             ..world.given(by)
@@ -1959,6 +1966,7 @@ fn whoever_knew_a_newer_front_says_that_this_one_is_behind() {
             let mut new = device(ANN);
             let held = hold(&mut new, 9);
             let given = Given {
+                proof: None,
                 copies: copies.iter().map(|(of, key)| (*of, &key[..])).collect(),
                 fronts: vec![shown],
                 ..world.given(by)
@@ -2017,6 +2025,7 @@ fn told(
     let mut new = device(ANN);
     let held = hold(&mut new, 9);
     let given = Given {
+        proof: None,
         copies: copies.iter().map(|(of, key)| (*of, &key[..])).collect(),
         fronts: vec![shown],
         ..world.given(by)

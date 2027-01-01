@@ -24,6 +24,19 @@ struct PasskeySecrets {
 
   private var kept: [(id: String, credential: Data, output: PasskeySecret, until: Int)] = []
 
+  /// The name under which the secret of an answer waits. Nil: there is none, or it is not for the chats. What is
+  /// not kept is wiped.
+  mutating func keep(_ answer: PasskeyAnswer, isForChats: Bool, now: Int) throws -> String? {
+    guard !answer.givesSecretAway else {
+      answer.secret?.wipe()
+      throw CodeError(code: "passkey_unsupported")
+    }
+    guard let secret = answer.secret else { return nil }
+    let id = isForChats ? keep(credential: answer.credential, output: secret, now: now) : nil
+    if id == nil { secret.wipe() }
+    return id
+  }
+
   /// The name of what is kept. Nil: this is no secret of a passkey.
   mutating func keep(credential: Data, output: PasskeySecret, now: Int) -> String? {
     guard output.bytes.count == 32 else { return nil }
@@ -71,6 +84,10 @@ struct PasskeySecrets {
 
   mutating func clean(now: Int) {
     while let place = kept.firstIndex(where: { $0.until < now }) { drop(place) }
+  }
+  /// A name that is not known, or not any more, is nothing to do.
+  mutating func forget(_ id: String) {
+    while let place = kept.firstIndex(where: { $0.id == id }) { drop(place) }
   }
   mutating func forget() {
     while !kept.isEmpty { drop(0) }

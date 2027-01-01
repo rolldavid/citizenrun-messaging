@@ -44,7 +44,10 @@ public final class ProtectedCoreModule: Module {
           throw CodeError(code: "passkey_cancelled")
         }
         let given = try await Passkey.answer(to: request, in: window)
-        self.queue.async { promise.resolve(self.answer { ["answer": try self.keep(given)] }) }
+        self.queue.async {
+          promise.resolve(
+            self.answer { ["answer": try self.keep(given, isForChats: request.isForChats)] })
+        }
       } catch {
         promise.resolve(self.answer { throw error })
       }
@@ -52,10 +55,8 @@ public final class ProtectedCoreModule: Module {
   }
 
   /// The secret stays here under a name, and JavaScript gets the name. What nobody keeps is wiped as it goes.
-  private func keep(_ given: PasskeyAnswer) throws -> String {
-    let held = given.secret.flatMap {
-      secrets.keep(credential: given.credential, output: $0, now: Self.clock)
-    }
+  private func keep(_ given: PasskeyAnswer, isForChats: Bool) throws -> String {
+    let held = try secrets.keep(given, isForChats: isForChats, now: Self.clock)
     queue.asyncAfter(wallDeadline: .now() + .seconds(PasskeySecrets.seconds + 1)) { [weak self] in
       self?.secrets.clean(now: Self.clock)
     }
@@ -98,16 +99,22 @@ public final class ProtectedCoreModule: Module {
       }
     }.runOnQueue(queue)
 
-    AsyncFunction("askPasskey") { (options: String, promise: Promise) -> Void in
-      self.ask(promise) { try PasskeyRequest(asking: options) }
+    AsyncFunction("askPasskey") { (options: String, isForChats: Bool, promise: Promise) -> Void in
+      self.ask(promise) { try PasskeyRequest(asking: options, isForChats: isForChats) }
     }.runOnQueue(queue)
 
-    AsyncFunction("makePasskey") { (options: String, promise: Promise) -> Void in
-      self.ask(promise) { try PasskeyRequest(making: options) }
+    AsyncFunction("makePasskey") { (options: String, isForChats: Bool, promise: Promise) -> Void in
+      self.ask(promise) { try PasskeyRequest(making: options, isForChats: isForChats) }
+    }.runOnQueue(queue)
+
+    AsyncFunction("forgetPasskey") { (id: String) -> [String: Any] in
+      self.secrets.forget(id)
+      return ["answer": ""]
     }.runOnQueue(queue)
 
     AsyncFunction("close") { (handle: Int) -> [String: Any] in
       self.devices[handle] = nil
+      self.secrets.forget()
       return ["answer": ""]
     }.runOnQueue(queue)
 

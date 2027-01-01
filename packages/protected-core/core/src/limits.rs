@@ -23,6 +23,10 @@ pub const COUNT_MAX: u64 = 9_007_199_254_740_991;
 pub const GROUP_PEOPLE: usize = 1_000;
 pub const GROUP_DEVICES: usize = 3_000;
 pub const ADD_PER_CHANGE: usize = 100;
+/// So far may the number of a role be above the place, after a server was set back.
+pub const NUMBERS_AHEAD: u64 = 1_000_000;
+/// States of a group in which own devices came in, the newest ones.
+pub const ENTERED_KEPT: usize = 16;
 pub const RENEW_ON_ENTERING: usize = 32;
 pub const RENEWALS_PER_DAY: u64 = 8;
 pub const RENEW_AFTER: u64 = 14 * DAY;
@@ -38,6 +42,9 @@ pub const PACKAGE_BEGINS_BEFORE: u64 = 2 * DAY;
 pub const PACKAGES_AT_ONCE: usize = 100;
 pub const OWN_ENTRY_IN_LOG: u64 = 2 * DAY;
 pub const LOG_STATE_FRESH: u64 = 6 * 3_600;
+/// So often the log has to be silent about one name, so far apart, and for a day, before it counts.
+pub const LOG_MISSES: u32 = 3;
+pub const LOG_MISS_APART: u64 = 3 * 3_600;
 pub const ARCHIVE_STALE: u64 = 14 * DAY;
 /// So long the core keeps what a passkey gave.
 pub const PASSKEY_HELD: u64 = 120;

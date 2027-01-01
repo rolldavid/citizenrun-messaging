@@ -31,6 +31,8 @@ export const PROTECTED_LIMITS = {
   groupDevices: 3_000,
   /** Devices added to a running group with one change. A start may bring in all at once. */
   addPerChange: 100,
+  /** So far may the number of a role (`since`) be above the place, after a server was set back. */
+  numbersAhead: 1_000_000,
   /** Keys are renewed after this time, in chats where texts came since. */
   renewAfterSeconds: 14 * DAY,
   /** So many devices renew as soon as they are in. */
@@ -65,6 +67,9 @@ export const PROTECTED_LIMITS = {
   ownEntryInLogSeconds: 2 * DAY,
   /** An older log state says nothing about now: the server is asked again. An honest log signs each hour. */
   logStateFreshSeconds: 6 * HOUR,
+  /** So often the log has to be silent about one name, so far apart and for a day, before it counts. */
+  logMisses: 3,
+  logMissApartSeconds: 3 * HOUR,
   /** So long the server may take to settle a state that somebody named. Then it counts as another log. */
   namedStateSeconds: 1 * DAY,
   deviceProofSeconds: 600,
@@ -141,7 +146,8 @@ export const PROTECTED_FORMATS = {
   deviceName: { number: 1, version: 1 },
   /** Version 2 of an entry with which a device comes onto the list, 1 of every other one. */
   listEntry: { number: 2, version: 2 },
-  roster: { number: 4, version: 1 },
+  /** Version 2 of a roster and of a change of one is written only where a number of a role needs 64 bits. */
+  roster: { number: 4, version: 2 },
   binding: { number: 5, version: 1 },
   /** Versions 1 and 2 are read as well. The part beside the encryption stays at version 1. */
   text: { number: 6, version: 3 },
@@ -155,7 +161,7 @@ export const PROTECTED_FORMATS = {
   record: { number: 15, version: 1 },
   logValue: { number: 16, version: 1 },
   linkOffer: { number: 17, version: 2 },
-  rosterChange: { number: 19, version: 1 },
+  rosterChange: { number: 19, version: 2 },
   logState: { number: 20, version: 1 },
   listHead: { number: 21, version: 1 },
   copyKey: { number: 22, version: 2 },
@@ -235,7 +241,12 @@ export type ChatState =
   | 'out';
 
 export type HeldReason =
-  'lists_missing' | 'fraud' | 'log_old' | 'no_protected_device' | 'device_waiting';
+  | 'lists_missing'
+  | 'fraud'
+  /** The log of keys names other devices of this person than the server. It ends by itself once both agree. */
+  | 'log_differs'
+  | 'no_protected_device'
+  | 'device_waiting';
 
 /** What the sender sees of a text. `sent` means that it reached the server and no more. */
 export type OutgoingState =
@@ -486,6 +497,24 @@ export type ContactView = {
    * gave up with `lists.release`. It can explain them and excludes nothing.
    */
   isOwnSecond: boolean;
+  /** Null for the own account, for somebody without a list, and when `OpenInput.log` is null: then nothing is checked. */
+  log: ListInLog | null;
+};
+
+/**
+ * `silent`: the log did not confirm this list, or not yet, and stops nobody. `differs`: it names another list, or has
+ * nothing that holds under this one name for a day while it answers for others.
+ */
+export type LogSays = 'agrees' | 'silent' | 'differs';
+/** What the log of keys says of a person's list and handle. */
+export type ListInLog = {
+  says: LogSays;
+  /** When it last named the list, whether or not an entry came since. */
+  agreedAt: UnixSeconds | null;
+  /** When it last said something else or nothing, although it was there. Null: nothing is open. */
+  missedAt: UnixSeconds | null;
+  /** The handle was asked for and is not confirmed yet. */
+  isHandleOpen: boolean;
 };
 
 export type LearnInput = {
@@ -493,17 +522,22 @@ export type LearnInput = {
   /** Every entry this device does not have yet, in order. Of a new identity, all. */
   entries: readonly Uint8Array[];
   /**
-   * The account's newest list in the log. Null is allowed for more devices of a known identity, and for
-   * everything while there is no log (`OpenInput.log` is null); a proof is refused then.
+   * The account's newest list in the log, or null when there is none. Nothing is refused for what it says or for a
+   * proof that does not hold: `contact.log` of the answer tells. Without `OpenInput.log` a proof is refused.
    */
   proof: LogProof | null;
-  /** With the first keys of a person: the handle on the screen and its entry. */
-  handle: { handle: string; proof: LogProof } | null;
+  /** With the first keys of a person: the handle on the screen and its entry, null when the server gave none. */
+  handle: { handle: string; proof: LogProof | null } | null;
   now: UnixSeconds;
 };
 
 /** What changed. Nobody is told of the devices of a contact; the own ones get a notice. */
-export type LearnedList = Moved & { contact: ContactView; news: readonly ListEntryView[] };
+export type LearnedList = Moved & {
+  contact: ContactView;
+  news: readonly ListEntryView[];
+  /** There was a proof of the list that holds now, whatever it says. False for the own account. */
+  isProved: boolean;
+};
 
 export type SignedEntry = Moved & { entry: Uint8Array; view: ListEntryView };
 
@@ -759,14 +793,24 @@ export type StoppedAccount = { account: Uuid; isClosed: boolean };
 /**
  * An invitation: the period, and the place in the queue at which this device was let in. Place 0: this was stored
  * by an older version, which did not note it.
+ * `moment`: of a group, the newest state in which a device of this person came in, by MLS's `epoch_authenticator`.
+ * Period and place come again after the server was set back, and this does not. It is for the own devices alone,
+ * inside the encrypted note between them: never in a log or an error, to the server or to other members. Not there
+ * in a chat of two, nor in what an older version stored.
  */
-export type ChatRequest = { period: number; place: number };
+export type ChatRequest = { period: number; place: number; moment?: Hash };
 
 export type ChatBrief = {
   chat: Uuid;
   state: ChatState;
   /** What the person is asked, in every state, as long as they have not said yes. */
   request: ChatRequest | null;
+  /**
+   * Of a group the person has said yes to: what the other own devices are told, and give to `acceptRequest`.
+   * Another one when one more of them came in: then it is told again. Null in a chat of two, as long as
+   * nobody has said yes here or an own start waits, and where an older version stored the group.
+   */
+  said?: ChatRequest | null;
   period: number;
   epoch: number;
   /** The last place read. */
@@ -1331,6 +1375,11 @@ export type GivenBack = {
   copies: readonly { version: number; sealed: Uint8Array }[];
   /** The one that counts first, then the ones before. Empty when there is none. */
   fronts: readonly Uint8Array[];
+  /**
+   * For `restore`: what the log has under the own account. Does it name a longer list than `entries`, another one or
+   * another identity, nothing is signed (`list_older`). Left out or null: the log was not there, and nobody waits.
+   */
+  proof?: LogProof | null;
 };
 
 export type RecoveredDevice = Moved & {
@@ -1540,9 +1589,11 @@ export interface ProtectedCore {
     /**
      * The person's own yes to a request or to being in a group, in every state. From here on this device
      * may put something into the queue. Said again, or of a chat that was begun here, it changes nothing.
-     * Whoever was out of a group as a person and is put in again is asked anew.
-     * `request`: the one of the status that the person was shown. When another one is open by now this is
-     * `request_changed`, and nothing was said.
+     * Whoever was out of a group as a person and is put in again is asked anew. So is whoever may have been:
+     * this device has missed a change, or the server was set back.
+     * `request`: the one of the status that the person was shown, or what another own device `said`. When
+     * another one is open by now this is `request_changed`, and nothing was said. What another device said may
+     * also name a state this one has not read of yet: it counts here once that was read.
      */
     acceptRequest(chat: Uuid, request: ChatRequest | null, now: UnixSeconds): Promise<Joined>;
     /** Without anything to add or remove it renews the keys. */
@@ -1796,6 +1847,16 @@ export interface ProtectedCore {
       now: UnixSeconds,
     ): Promise<Moved & { value: LogValue | null }>;
     /**
+     * The server had nothing that holds under this name, and after that a proof for another one that does. A day
+     * and `logMisses` of them, `logMissApartSeconds` apart, count as `differs`. Without anything from the log in the
+     * last hours it changes nothing. Never for "too many requests", which the server says without a name.
+     */
+    missed(
+      account: Uuid,
+      of: 'list' | 'handle',
+      now: UnixSeconds,
+    ): Promise<Moved & { contact: ContactView }>;
+    /**
      * The daily look at the own account and handle, with a proof of type `history`. `list_older`: the
      * log has an entry of the own list that this device has not learned. It learns the own list and asks
      * again; is it `list_older` once more, nobody can show that entry, and it is shown as a foreign one.
@@ -1849,17 +1910,29 @@ export type PhoneCore = {
    */
   storeDirectory(): Promise<string>;
   /**
-   * One window for signing in and for the chats, before any core is open. `options` is the request of WebAuthn
+   * One window for signing in and, with `isForChats`, for the chats, before any core is open. Without it the
+   * passkey is asked for no secret, and `secret` is null. `options` is the request of WebAuthn
    * as JSON without `extensions`: the module adds the salt. `answer` is what the passkey says for signing in,
    * as JSON, without the secret: that stays in the module, for one `recovery.hold` and
-   * `passkeyHeldSeconds` at most. `secret` is null when the passkey gave none; signing in works all the same.
+   * `passkeyHeldSeconds` at most, and until `forgetPasskey` or the `close` or `erase` of any core. `secret` is null
+   * when the passkey gave none; signing in works all the same. `passkey_unsupported` also when a passkey puts the
+   * secret into its answer: then nothing is given on.
    */
-  askPasskey(options: string): Promise<PasskeyGiven>;
+  askPasskey(options: string, isForChats: boolean): Promise<PasskeyGiven>;
   /**
    * The same for a new passkey, with the request to make one. `canGiveSecret`: the system says that it can.
-   * When `secret` is null all the same, `askPasskey` asks for it. False also when the system says nothing.
+   * It says so without `isForChats` as well, and makes no secret for it. When `secret` is null all the same,
+   * `askPasskey` asks for it. False also when the system says nothing.
    */
-  makePasskey(options: string): Promise<PasskeyGiven & { canGiveSecret: boolean }>;
+  makePasskey(
+    options: string,
+    isForChats: boolean,
+  ): Promise<PasskeyGiven & { canGiveSecret: boolean }>;
+  /**
+   * Wipes what is kept under this name (`secret.id`) at once: after every use, also of one that failed. A name
+   * that is not known, or that the core has taken, is no error.
+   */
+  forgetPasskey(id: string): Promise<void>;
 };
 
 // ---------------------------------------------------------------------------------------------------

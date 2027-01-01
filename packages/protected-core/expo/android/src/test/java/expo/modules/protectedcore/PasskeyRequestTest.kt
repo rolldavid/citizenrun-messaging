@@ -38,7 +38,7 @@ class PasskeyRequestTest {
 
   @Test
   fun asksWithTheOneInput() {
-    for (options in listOf(PasskeyRequest.asking(asking), PasskeyRequest.making(making))) {
+    for (options in listOf(PasskeyRequest.asking(asking, true), PasskeyRequest.making(making, true))) {
       val whole = JSONObject(options)
       assertEquals("-_8", whole.getString("challenge"))
       val extensions = whole.getJSONObject("extensions")
@@ -50,15 +50,55 @@ class PasskeyRequestTest {
     }
   }
 
+  /** An ordinary sign-in makes none. Of a new passkey it is asked whether it could, and no more. */
+  @Test
+  fun asksForNoSecretWithoutTheChats() {
+    val extensions = { options: String -> all(JSONObject(options).getJSONObject("extensions")) }
+    assertEquals(emptyMap<String, Any>(), extensions(PasskeyRequest.asking(asking, false)))
+    assertEquals(mapOf("prf" to emptyMap<String, Any>()), extensions(PasskeyRequest.making(making, false)))
+    val secrets = PasskeySecrets()
+    assertNull(secrets.keep(PasskeyAnswer.asked(answer(asked, given)), false, 10))
+    assertNull(secrets.keep(PasskeyAnswer.asked(answer(asked, "{}")), true, 10))
+    val id = secrets.keep(PasskeyAnswer.asked(answer(asked, given)), true, 10)!!
+    assertTrue(secrets.filled("recovery.hold", input(id), 10)!!.contains(output))
+  }
+
+  /** If a passkey puts the secret into what signs in, nothing goes on. */
+  @Test
+  fun refusesAnAnswerThatHoldsTheSecret() {
+    val bytes = java.util.Base64.getUrlDecoder().decode(output)
+    for (before in 0..2) {
+      val inside = java.util.Base64.getUrlEncoder().encodeToString(ByteArray(before) + bytes + ByteArray(1))
+      val parts = listOf("AQ", "Ag==", "Aw", "BA").map { asked.replace("\"$it\"", "\"$inside\"") }
+      for (part in parts) {
+        assertTrue(part != asked)
+        assertEquals("passkey_unsupported", codeOf { PasskeyAnswer.asked(answer(part, given)) })
+      }
+      val new = made.replace("\"BQ\"", "\"$inside\"")
+      assertEquals("passkey_unsupported", codeOf { PasskeyAnswer.made(answer(new, given)) })
+      val named = answer(asked, given).replace("\"id\":\"__4=\"", "\"id\":\"$inside\"")
+      assertEquals("passkey_unsupported", codeOf { PasskeyAnswer.asked(named) })
+    }
+  }
+
+  @Test
+  fun forgetsOneByItsName() {
+    val secrets = PasskeySecrets()
+    val (one, other) = List(2) { secrets.keep(PasskeySecret("AQ", output), 10) }
+    for (id in listOf(one, one, "", "another")) secrets.forget(id)
+    assertEquals("passkey_cancelled", codeOf { secrets.filled("recovery.hold", input(one), 10) })
+    assertTrue(secrets.filled("recovery.hold", input(other), 10)!!.contains(output))
+  }
+
   @Test
   fun alwaysAsksForThePersonAndNotForThePhoneAlone() {
     val verification = "userVerification"
     val chosen = ""","authenticatorSelection":{"$verification":"discouraged","residentKey":"required"}}"""
     for (options in listOf(asking, asking.dropLast(1) + ""","$verification":"discouraged"}""")) {
-      assertEquals("required", JSONObject(PasskeyRequest.asking(options)).getString(verification))
+      assertEquals("required", JSONObject(PasskeyRequest.asking(options, false)).getString(verification))
     }
     for (options in listOf(making, making.dropLast(1) + chosen)) {
-      val asked = JSONObject(PasskeyRequest.making(options)).getJSONObject("authenticatorSelection")
+      val asked = JSONObject(PasskeyRequest.making(options, false)).getJSONObject("authenticatorSelection")
       assertEquals("required", asked.getString(verification))
       if (options != making) assertEquals("required", asked.getString("residentKey"))
     }
@@ -69,10 +109,10 @@ class PasskeyRequestTest {
     val wrong = listOf(
       "", "[]", "{}", """{"challenge":"","rpId":"example.org"}""", """{"challenge":"AQ"}""",
     )
-    for (options in wrong) assertEquals("malformed", codeOf { PasskeyRequest.asking(options) })
+    for (options in wrong) assertEquals("malformed", codeOf { PasskeyRequest.asking(options, true) })
     for (part in listOf("\"-_8\"", "\"example.org\"", "\"AQI\"", "\"ann\"")) {
       val options = making.replaceFirst(part, "\"\"")
-      assertEquals("malformed", codeOf { PasskeyRequest.making(options) })
+      assertEquals("malformed", codeOf { PasskeyRequest.making(options, true) })
     }
   }
 
