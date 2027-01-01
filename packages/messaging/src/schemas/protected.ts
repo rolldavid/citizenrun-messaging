@@ -181,10 +181,12 @@ export const ProtectedCopyBodySchema = named('ProtectedCopyBody', z.strictObject
 export const ProtectedCopyPiecesBodySchema = named(
   'ProtectedCopyPiecesBody',
   z.strictObject({
+    /** Among them the front, which names the others. It may come alone. */
     pieces: z
       .array(z.strictObject({ ...copyPiece, data: copyData }))
       .min(1)
-      .max(4),
+      .max(4)
+      .refine((pieces) => pieces.some(({ number }) => number === 0)),
   }),
 );
 export const ProtectedCopyUploadBodySchema = named(

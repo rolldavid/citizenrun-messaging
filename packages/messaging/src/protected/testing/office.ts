@@ -57,6 +57,8 @@ type Chat = {
   kind: ChatKind;
   room: Uuid | null;
   period: number;
+  /** After a restore of the database: the lowest number the next period may have. */
+  nextPeriod: number | null;
   epoch: number;
   envelopes: Envelope[];
   ended: number;
@@ -76,6 +78,9 @@ type Chat = {
   read: Map<Uuid, Uuid>;
   cleared: Map<Uuid, number>;
 };
+/** How far over the lowest one the number of a period may be. */
+const PERIODS_AHEAD = 1_000;
+const PERIODS_SINCE = Date.UTC(2026, 0, 1) / 1_000;
 /** Where the application keeps what it knows of two people beside their chat. Each chat has its own. */
 const conversationOf = ({ kind, chat }: Chat): Uuid | null =>
   kind === 'dm' ? chat.replace(/^./, 'c') : null;
@@ -308,6 +313,23 @@ export class Office implements OfficeOfTests {
     found.ended = place;
   }
 
+  /**
+   * A backup of a chat. The answer puts it back as the server's restore does: with a mark above every place
+   * that was ever given, and a next period above every one that ever was.
+   */
+  backupOf(id: Uuid): () => void {
+    const kept = structuredClone(this.#chat(id));
+    return () => {
+      const chat = structuredClone(kept);
+      const { period, epoch } = chat;
+      const place = Math.max(this.#headOf(chat) + 1, this.now * 10);
+      const mark = { kind: 'text', message: crypto.randomUUID(), bytes: null } as const;
+      chat.envelopes.push({ ...mark, place, period, epoch, removeHash: null, at: this.now });
+      chat.nextPeriod = Math.max(period + 1, this.now - PERIODS_SINCE);
+      this.chats.set(id, chat);
+    };
+  }
+
   #chat(chat: Uuid): Chat {
     return this.chats.get(chat) ?? refuse(404, 'not_found');
   }
@@ -393,6 +415,7 @@ export class Office implements OfficeOfTests {
   #begin(chat: Chat, me: Session, body: StartBody): void {
     this.#hasTree(body.invitation);
     chat.period = body.period;
+    chat.nextPeriod = null;
     chat.epoch = body.epoch;
     chat.sendNumbers.delete(me.device());
     chat.members = [
@@ -530,6 +553,7 @@ export class Office implements OfficeOfTests {
       conversationId: conversationOf(chat),
       roomId: chat.room,
       period: chat.period,
+      nextPeriod: chat.nextPeriod,
       epoch: chat.epoch,
       head: this.#headOf(chat),
       ended: chat.ended,
@@ -718,6 +742,7 @@ export class Office implements OfficeOfTests {
         kind,
         room,
         period: 0,
+        nextPeriod: null,
         epoch: 0,
         envelopes: [],
         ended: 0,
@@ -814,9 +839,9 @@ export class Office implements OfficeOfTests {
     'POST /chat-queues/{id}/periods': (me, { id, body }) => {
       this.#mustBeActive(me);
       const chat = this.#mine(me, id);
-      if (body.period !== chat.period + 1 || body.previousPlace !== this.#headOf(chat)) {
-        refuse(409, 'period_over');
-      }
+      const lowest = chat.nextPeriod ?? chat.period + 1;
+      const isNext = body.period >= lowest && body.period < lowest + PERIODS_AHEAD;
+      if (!isNext || body.previousPlace !== this.#headOf(chat)) refuse(409, 'period_over');
       this.#mustBelong(chat, body.invitation);
       this.#begin(chat, me, body);
       return this.#queue(chat, me);
