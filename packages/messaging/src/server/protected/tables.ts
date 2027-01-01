@@ -160,6 +160,9 @@ export const chatQueues = pgTable(
     renewals: integer('renewals').notNull().default(0),
     changesHour: time('changes_hour'),
     changes: integer('changes').notNull().default(0),
+    /** Of a group: until a new period has begun, and for two minutes, this device alone writes there. */
+    heldFor: uuid('held_for'),
+    heldSince: time('held_since'),
     createdAt: time('created_at').notNull().defaultNow(),
   },
   (table) => [
@@ -241,6 +244,8 @@ export const chatPeople = pgTable(
     renewalsSince: time('renewals_since'),
     changes: integer('changes').notNull().default(0),
     changesSince: time('changes_since'),
+    /** In a group: with which number of `lists` something of this person moved last. Null: not known. */
+    moved: bigint('moved', { mode: 'number' }),
   },
   (table) => [primaryKey({ name: 'chat_people_pkey', columns: [table.queueId, table.accountId] })],
 );

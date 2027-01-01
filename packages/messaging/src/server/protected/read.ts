@@ -7,7 +7,7 @@ import type { PgInstant } from '../store/params.ts';
 import { idArray } from '../store/sql.ts';
 import type { ProtectedHost } from './host.ts';
 import { bytesOfHex, bytesParam, hexOf } from './bytes.ts';
-import { namedRequests, peopleOf } from './queues.ts';
+import { isShown, namedRequests, peopleOf } from './queues.ts';
 import type { Queue } from './queues.ts';
 import { readPieces, treeBytesMax } from './trees.ts';
 import type { StoredPiece } from './trees.ts';
@@ -252,7 +252,7 @@ export async function readEnvelopes(
                coalesce((select said.cleared_place from chat_people said
                          where said.queue_id = q.id and said.account_id = ${input.accountId}::uuid),
                         0) as cleared
-        from ${readable(input, [...asked.keys()])}`,
+        from ${readable(input, [...asked.keys()])} and ${isShown(sql`q`)}`,
     'objects',
   );
   const byChat = new Map(states.map((state) => [state.chat, state]));
@@ -371,7 +371,7 @@ export async function readInvitation(
         join chat_invitations i on i.queue_id = own.queue_id and i.place = own.place
         where own.queue_id = ${queueId}::uuid and own.place = ${place}
           and own.device_id = ${input.deviceId}::uuid
-          and exists (select 1 from ${readable(input, [queueId])})`,
+          and exists (select 1 from ${readable(input, [queueId])}) and ${isShown(sql`q`)}`,
     'objects',
   );
   if (row === undefined) {
@@ -447,7 +447,7 @@ export async function readMessagePlace(
   // index: chat_envelopes_message
   const [row] = await db.execute<{ place: string }>(
     sql`select e.place from chat_envelopes e join chat_queues q on q.id = e.queue_id
-        where e.message_id = ${input.message}::uuid
+        where e.message_id = ${input.message}::uuid and ${isShown(sql`q`)}
           and exists (select 1 from ${peopleOf(sql`q`)} p
                       where p.account_id = ${input.accountId}::uuid)
         order by e.queue_id limit 1`,

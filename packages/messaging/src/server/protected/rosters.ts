@@ -200,22 +200,23 @@ export async function keepRoster(
 ): Promise<void> {
   const q = sql`${queueId}::uuid`;
   const ids = idArray(people.map(({ account }) => account));
-  // index: chat_people_pkey
+  const lists = sql`(select lists from chat_queues where id = ${q})`;
+  // index: chat_people_pkey, chat_queues_pkey
   await tx.execute<never>(
-    sql`update chat_people set role = null, since = null
+    sql`update chat_people set role = null, since = null, moved = ${lists}
         where queue_id = ${q} and role is not null and account_id <> all(${ids})`,
   );
   const roles = sql.param(people.map(({ role }) => role));
   const numbers = sql.param(people.map(({ since }) => since));
   // Whoever has no account any more is not written down again. index: chat_people_pkey, users_pkey
   await tx.execute<never>(
-    sql`insert into chat_people as mine (queue_id, account_id, role, since)
-        select ${q}, one.id, one.role, one.since
+    sql`insert into chat_people as mine (queue_id, account_id, role, since, moved)
+        select ${q}, one.id, one.role, one.since, ${lists}
         from unnest(${ids}, ${roles}::text[], ${numbers}::bigint[]) one (id, role, since)
         join users u on u.id = one.id
         order by one.id
         on conflict (queue_id, account_id) do update
-          set role = excluded.role, since = excluded.since
+          set role = excluded.role, since = excluded.since, moved = excluded.moved
           where (mine.role, mine.since) is distinct from (excluded.role, excluded.since)`,
   );
 }

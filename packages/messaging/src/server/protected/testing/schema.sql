@@ -124,6 +124,9 @@ create table chat_queues (
   -- Others that bring nobody in and take nobody out, by the hour.
   changes_hour timestamptz,
   changes integer not null default 0,
+  -- Of a group: until a new period has begun, and for two minutes, this device alone writes there.
+  held_for uuid,
+  held_since timestamptz,
   created_at timestamptz not null default now(),
   constraint chat_queues_kind_check check (kind in ('dm', 'group', 'own')),
   constraint chat_queues_due_check check (change_due in ('no', 'led', 'all')),
@@ -194,6 +197,8 @@ create table chat_people (
   renewals_since timestamptz,
   changes integer not null default 0,
   changes_since timestamptz,
+  -- In a group: with which number of `lists` something of this person moved last. Null: not known.
+  moved bigint,
   constraint chat_people_pkey primary key (queue_id, account_id),
   constraint chat_people_role_check check (case when role is null then since is null
     else role in ('owner', 'admin', 'member', 'invited') and since is not null end),
