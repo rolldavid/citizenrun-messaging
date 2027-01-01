@@ -278,6 +278,40 @@ describe('a piece without an answer', () => {
   });
 });
 
+describe('a line that gets longer', () => {
+  it('goes into another piece when its own has no room for it, and stands once', async () => {
+    const ann = await world.device('ann');
+    const people: string[] = [];
+    for (let at = 0; at < 60; at += 1) {
+      const who = await world.device(`p${String(at)}`);
+      people.push(who.account);
+      await ann.write(await ann.engine.begin(who.account), 'one');
+    }
+    await ann.engine.places.addPasskey(ann.touch(1));
+    await world.pass(600);
+    const name = '\u{1F600}'.repeat(70);
+    await chatsOf(ann.engine).sawNames({
+      people: people.map((account, at) => ({ account, handle: `p${String(at)}`, name })),
+    });
+    await world.pass(600);
+    const copy = world.office.copies.current(ann.account);
+    const ids: string[] = [];
+    for (const [number, { data }] of copy?.pieces ?? []) {
+      if (number === 0) continue;
+      const bytes = new Uint8Array(Buffer.from(data, 'base64url'));
+      const { lines } = await ann.engine.kept.look(() =>
+        ann.engine.core.recovery.read(number, bytes),
+      );
+      expect(Buffer.byteLength(JSON.stringify(lines))).toBeLessThanOrEqual(
+        CLIENT_PACE.copyPieceBytes,
+      );
+      ids.push(...lines.flatMap((line) => (line.a === 'contact' ? [line.note.account] : [])));
+    }
+    expect(ids.toSorted()).toEqual(people.toSorted());
+    expect(await stateOf(ann)).toMatchObject({ state: 'ready', closed: 0, isFull: false });
+  });
+});
+
 /** The server gives bytes that are nothing for every piece, and this device comes to look at the newest one. */
 async function unreadable(device: Device, write: () => Promise<unknown>) {
   const copy = world.office.copies.current(device.account);

@@ -791,7 +791,23 @@ export class Archive {
   async #planLine(plan: Plan, line: ArchiveLine, isBase: boolean): Promise<boolean> {
     const id = idOf(line);
     const [there] = [...(this.#at.get(id) ?? [])].filter((one) => this.#isOpen(one));
-    if (there !== undefined) return this.#change(plan, there, id, line);
+    if (there === undefined) return this.#planNew(plan, id, line, isBase);
+    const { copyPieceBytes } = CLIENT_PACE;
+    const lines = plan.pieces.get(there) ?? (await this.#mapOf(there));
+    const has = lines.get(id);
+    const isSmall = sizeOf([...new Map(lines).set(id, line).values()]) <= copyPieceBytes;
+    if (isSmall || has === undefined || lines.size === 1 || sizeOf([line]) <= sizeOf([has])) {
+      return this.#change(plan, there, id, line);
+    }
+    // It has become too long for that piece. It goes into another one with the same request, or not yet.
+    if (!(await this.#change(plan, there, id, null))) return false;
+    // Where another large one does not fit into the request as well, a new one does.
+    if ((await this.#planNew(plan, id, line, isBase)) || plan.add(id, line, isBase)) return true;
+    await this.#change(plan, there, id, has);
+    return false;
+  }
+  /** Of a line that stands in no piece of this request. False: this request is full. */
+  async #planNew(plan: Plan, id: string, line: ArchiveLine, isBase: boolean): Promise<boolean> {
     const base = this.#note?.base ?? [];
     const size = sizeOf([line]);
     const isRight = (number: number): boolean =>
