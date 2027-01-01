@@ -11,8 +11,10 @@ import {
   problemsOf,
   replacements,
 } from './notices.ts';
-import type { Crate } from './notices.ts';
+import type { Crate, GivenRust } from './notices.ts';
 import { ROOT } from './repo.ts';
+
+const rust: GivenRust = { version: '1.0.0', license: 'MIT', texts: ['rust'], libraries: [] };
 
 const crate = (change: Partial<Crate> = {}): Crate => ({
   name: 'a',
@@ -74,7 +76,7 @@ describe('what keeps the notices from being written', () => {
     ['does not come from crates.io', { checksum: null }],
     ['lies in this repository', { source: null, license: 'MPL-2.0' }],
   ])('%s', (what, change) => {
-    const problems = problemsOf([crate(change)], []);
+    const problems = problemsOf([crate(change)], [], rust);
     expect(problems).toHaveLength(1);
     expect(problems[0]).toContain(what);
   });
@@ -83,19 +85,27 @@ describe('what keeps the notices from being written', () => {
     const licenses = ['MPL-2.0', '(MIT OR Apache-2.0) AND Unicode-3.0', 'MIT/Apache-2.0'];
     const crates = licenses.map((license) => crate({ license }));
     const own = crate({ source: null, checksum: null, license: 'Apache-2.0', texts: [] });
-    expect(problemsOf([...crates, own], [])).toEqual([]);
+    expect(problemsOf([...crates, own], [], rust)).toEqual([]);
+  });
+
+  it('covers what Rust itself brings', () => {
+    const library = { name: 'b', version: '2.0.0', license: 'GPL-2.0-only', file: 'b' };
+    const license = 'MIT AND Apache-2.0 WITH LLVM-exception';
+    expect(problemsOf([], [], { ...rust, license })).toEqual([]);
+    expect(
+      problemsOf([], [], { ...rust, license: 'GPL-2.0-only', libraries: [library] }),
+    ).toHaveLength(2);
   });
 
   it('names a given text that nothing needs any more', () => {
     const given = { name: 'a', version: '0.9.0', texts: [] };
-    expect(problemsOf([crate()], [given])).toEqual([
+    expect(problemsOf([crate()], [given], rust)).toEqual([
       'scripts/notices gives a text for a 0.9.0, which is not compiled in',
     ]);
   });
 });
 
 describe('the notices', () => {
-  const rust = { version: '1.0.0', license: 'MIT', texts: ['rust'], libraries: [] };
   const write = (crates: readonly Crate[]) => noticesOf(crates, rust, () => 'Copyright Rust');
 
   it('hold a text once, for all it belongs to, however its lines are broken', () => {

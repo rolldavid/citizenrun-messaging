@@ -119,14 +119,24 @@ export const isLicenceFile = (path: string): boolean =>
   /(?:^|\/)(?:licen[cs]e|copying|copyright|notice|unlicense)(?:[-_.][\w.-]*)?$/i.test(path) &&
   !/(?:^|\/)target\/|\.rs$/.test(path);
 
+const refusal = (key: string, license: string): string[] =>
+  satisfies(expressionOf(license), COMPILED)
+    ? []
+    : [`${key} has a licence that is not allowed: ${license || 'none'}`];
+
 /** What keeps the notices from being written. */
-export function problemsOf(crates: readonly Crate[], given: readonly Given[]): string[] {
-  const problems: string[] = [];
+export function problemsOf(
+  crates: readonly Crate[],
+  given: readonly Given[],
+  rust: GivenRust,
+): string[] {
+  const problems = [
+    ...refusal(`The Rust standard library ${rust.version}`, rust.license),
+    ...rust.libraries.flatMap((library) => refusal(keyOf(library), library.license)),
+  ];
   for (const crate of crates) {
     const key = keyOf(crate);
-    if (!satisfies(expressionOf(crate.license), COMPILED)) {
-      problems.push(`${key} has a licence that is not allowed: ${crate.license || 'none'}`);
-    }
+    problems.push(...refusal(key, crate.license));
     if (crate.source === null) {
       if (crate.license !== 'Apache-2.0') {
         problems.push(`${key} lies in this repository under another licence than ours`);

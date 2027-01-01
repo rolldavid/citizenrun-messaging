@@ -106,7 +106,7 @@ for (const part of PARTS) {
     crates.set(key, known);
   }
 }
-problems.push(...problemsOf([...crates.values()], given.crates));
+problems.push(...problemsOf([...crates.values()], given.crates, given.rust));
 
 const folders = [...new Set(PARTS.map((part) => part.folder))];
 for (const name of output('git', ['ls-files', '--', ...folders]).split('\n')) {

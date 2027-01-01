@@ -11,9 +11,15 @@ export const SHIPPED: ReadonlySet<string> = new Set([
 
 /**
  * Licences of the Rust libraries that are compiled into the parts we ship. MPL-2.0 only for files as
- * they were published, with the address of their source; Unicode-3.0 asks for its notice.
+ * they were published, with the address of their source; Unicode-3.0 asks for its notice. The one
+ * exception is that of the runtime Rust puts into every program.
  */
-export const COMPILED: ReadonlySet<string> = new Set([...SHIPPED, 'MPL-2.0', 'Unicode-3.0']);
+export const COMPILED: ReadonlySet<string> = new Set([
+  ...SHIPPED,
+  'MPL-2.0',
+  'Unicode-3.0',
+  'Apache-2.0 WITH LLVM-exception',
+]);
 
 /** Licences of the tools that build and test it. None of their code is in the package. */
 export const TOOLS: ReadonlySet<string> = new Set([

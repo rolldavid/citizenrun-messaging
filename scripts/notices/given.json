@@ -1,7 +1,7 @@
 {
   "rust": {
     "version": "1.101.0",
-    "license": "MIT OR Apache-2.0",
+    "license": "(MIT OR Apache-2.0) AND Unicode-3.0 AND Apache-2.0 WITH LLVM-exception",
     "texts": ["rust-MIT.txt", "Unicode-3.0.txt", "LLVM-exception.txt"],
     "libraries": [
       {
