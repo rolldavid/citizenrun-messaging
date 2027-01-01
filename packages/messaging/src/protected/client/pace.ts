@@ -9,6 +9,8 @@ export const CLIENT_PACE = {
   answersPerRound: 40,
   /** Chats that are written to at the same time. */
   chatsAtOnce: 4,
+  /** So long packages that the server has not taken are given again. Then others are made. */
+  packagesAgainSeconds: 24 * 3_600,
   /** Tries of one text or change in a row while others are faster. Then it waits its turn. */
   triesInARow: 6,
   /**

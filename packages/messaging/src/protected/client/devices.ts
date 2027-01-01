@@ -81,6 +81,13 @@ export type Returned = {
   gone: Uuid | null;
 };
 const RETURNED = 'returned';
+/** Packages that were made, and that the server has not said yes to. */
+const GIVEN = 'packages';
+type Given = {
+  device: Uuid;
+  madeAt: UnixSeconds;
+  packages: readonly { package: Uint8Array; lastResort: boolean; expiresAt: UnixSeconds }[];
+};
 const FRESH_WAIT = 'fresh-wait';
 
 const LISTED: readonly DeviceState[] = ['active', 'waiting'];
@@ -231,6 +238,8 @@ export class DeviceSetup {
     this.isLinked = listed !== undefined && listed.addedBy !== self;
     await this.#sealForPasskeys();
     if (packagesLeft < PROTECTED_LIMITS.packagesPerDevice / 2) await this.#givePackages();
+    // The answer was lost, and they are there.
+    else if ((await this.#kept.get('notes', GIVEN)) !== null) await this.#areGiven();
     // Somebody may have doubted it while the server was asked.
     this.#isReady = doubts === this.#doubts;
     return true;
@@ -669,12 +678,39 @@ export class DeviceSetup {
     return true;
   }
 
+  /**
+   * Those that were made go until the server has answered, and no others beside them: the core keeps the keys of
+   * each. Asked only when the server has few, so it has not taken them yet.
+   */
   async #givePackages(): Promise<void> {
-    const packages = await this.#kept.move(async (move) => {
+    const { device } = this.#core.device;
+    const given = await this.#kept.move(async (move): Promise<Given> => {
+      const before = (await move.get('notes', GIVEN)) as Given | null;
+      const age = this.#now() - (before?.madeAt ?? 0);
+      const isGood =
+        before?.device === device && age >= 0 && age < CLIENT_PACE.packagesAgainSeconds;
+      if (isGood) return before;
       const { packagesPerDevice } = PROTECTED_LIMITS;
-      return move.took(await this.#core.packages.make(packagesPerDevice, true, this.#now()))
-        .packages;
+      const { packages } = move.took(
+        await this.#core.packages.make(packagesPerDevice, true, this.#now()),
+      );
+      const made = { device, madeAt: this.#now(), packages };
+      move.put('notes', GIVEN, '', 0, made);
+      return made;
     });
-    await this.#post.givePackages(packages);
+    try {
+      await this.#post.givePackages(given.packages);
+    } catch (error) {
+      // A no is about these very ones, as with a clock that was wrong. The next ones are made anew.
+      if (error instanceof PostError && error.code === 'refused') await this.#areGiven();
+      throw error;
+    }
+    await this.#areGiven();
+  }
+  #areGiven(): Promise<void> {
+    return this.#kept.move((move) => {
+      move.put('notes', GIVEN, '', 0, null);
+      return Promise.resolve();
+    });
   }
 }
