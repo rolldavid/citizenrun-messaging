@@ -266,6 +266,10 @@ let pressed = 0;
 const presses = { honest: 0, lying: 0 };
 /** Of one run, the most there were. */
 let mostPresses = 0;
+let mostAt = 0;
+/** More than that is a fault, whatever the server did: a person presses it for a few texts, and seldom. */
+const PRESSES_A_RUN = 12;
+const PRESSED_OF_100 = 8;
 /** Runs from before this event came: they stay what they were. */
 const SET_BACK = 'has less of the chat again';
 
@@ -453,7 +457,7 @@ async function run(seed: number, story: string[], isFromBefore: boolean): Promis
   const isSaidToFriend = (chat: Uuid | undefined, account: Uuid): boolean => {
     const rows = world.devices
       .filter((one) => one.account === account && !one.isOver)
-      .flatMap((one) => one.engine.kept.chats.get(chat ?? '') ?? []);
+      .flatMap((one) => one.lastEngine?.kept.chats.get(chat ?? '') ?? []);
     return rows.some((row) => {
       const named = row.people.filter((one) => one !== account);
       const others = row.status === null ? named : trulyWith(row.chat, row.status.period, account);
@@ -1126,7 +1130,7 @@ async function run(seed: number, story: string[], isFromBefore: boolean): Promis
     }
   }
   if (pressedHere > 0) pressed += 1;
-  mostPresses = Math.max(mostPresses, pressedHere);
+  if (pressedHere > mostPresses) [mostPresses, mostAt] = [pressedHere, seed];
   for (let hour = 0; hour < 4; hour += 1) {
     for (const who of both) {
       await who.engine.look();
@@ -1288,12 +1292,15 @@ describe('a server that lies at random, and is honest again', () => {
     ];
     expect(due.filter((what) => !happened.has(what))).toEqual([]);
   });
-  it('says how often somebody had to press "Send again"', () => {
+  it('makes nobody press "Send again" often', () => {
     console.info(
       `${String(pressed)} of ${String(COUNT)} runs needed "Send again": ` +
         `${String(presses.honest)} presses with an honest server, ${String(presses.lying)} with one that lies, ` +
-        `${String(mostPresses)} at most in one run`,
+        `${String(mostPresses)} at most in one run (seed ${String(mostAt)})`,
     );
+    expect(mostPresses).toBeLessThanOrEqual(PRESSES_A_RUN);
+    // Of a few runs the share says nothing.
+    if (COUNT >= 1_000) expect((pressed / COUNT) * 100).toBeLessThanOrEqual(PRESSED_OF_100);
   });
 });
 
@@ -1308,6 +1315,6 @@ describe('a run that broke a rule before', () => {
   it.each([
     40200398, 40200696, 40200825, 40201497, 50001132, 50005842, 50006064, 50006325, 50006472,
     50006580, 50007750, 50008650, 50008974, 50010066, 50010423, 50011020, 50011350, 50012580,
-    50014473, 50005721, 50009174, 50012594, 50013154,
+    50014473, 50005721, 50009174, 50012594, 50013154, 40000711, 40006050, 40006830, 40014258,
   ])('keeps every rule now, and was set back: seed %s', (seed) => keepsEveryRule(seed), 20_000);
 });

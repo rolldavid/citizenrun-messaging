@@ -201,6 +201,7 @@ export class Device {
   /** What was read and written since the system had its last turn. */
   #inARow = 0;
   #engine: Engine | null = null;
+  #last: Engine | null = null;
 
   constructor(world: WorldAt<OfficeOfTests>, account: Uuid, name = 'iPhone') {
     this.world = world;
@@ -209,6 +210,10 @@ export class Device {
     this.account = account;
   }
 
+  /** The one of now, or the last one there was: a request of a page that has ended may still arrive. */
+  get lastEngine(): Engine | null {
+    return this.#last;
+  }
   get engine(): Engine {
     if (this.#engine === null) throw new Error('This device is not open.');
     return this.#engine;
@@ -328,6 +333,7 @@ export class Device {
       },
     );
     this.#engine = engine;
+    this.#last = engine;
     return engine;
   }
 

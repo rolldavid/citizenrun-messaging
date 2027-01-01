@@ -135,6 +135,7 @@ type Done = 'went' | 'read_first' | 'nothing_left';
 const tryOf = (isBegun: boolean): Done => (isBegun ? 'went' : 'read_first');
 type BlockedWord = { person: Uuid; isBlocked: boolean };
 /** `waited`: what the server had not confirmed when it was asked. `words`: what was said since. */
+type EndOfChat = Pick<ChatNews, 'chat' | 'head' | 'invitedAt' | 'period'>;
 type BlockedAsk = { waited: readonly Extract<Errand, { do: 'block' }>[]; words: BlockedWord[] };
 
 /** Ends the work on a chat for now, with the reason its texts wait for. */
@@ -1060,7 +1061,7 @@ export class Engine {
    * and this device would never read what comes to the places it has passed. The chat goes on behind the
    * end of now, in a period of its own, and the texts go there once more.
    */
-  async #endsBefore(news: ChatNews): Promise<void> {
+  async #endsBefore(news: EndOfChat): Promise<void> {
     const { chat, head: said, invitedAt } = news;
     if (this.rests.isResting('missing', chat)) return;
     const row = this.#kept.chats.get(chat);
@@ -1153,7 +1154,7 @@ export class Engine {
     }
   }
   /** It was invited to a later period, at a place it has read something else in. */
-  #hasPassed(news: ChatNews): boolean {
+  #hasPassed(news: EndOfChat): boolean {
     const row = this.#kept.chats.get(news.chat);
     if (row?.status == null || news.invitedAt === null || !isInvited(row, news)) return false;
     return news.period > row.status.period && news.invitedAt <= row.status.place;
@@ -3102,6 +3103,11 @@ export class Engine {
         // Something stands before it that was not read yet, or that place was read and held another thing.
         // Where the text stands the queue will tell.
         await this.#hasArrived(row, place <= known);
+        // The server has less of the chat. More that is sent there would hide it: the end would stand where it did.
+        if (place <= known) {
+          const { period } = sealed;
+          await this.#endsBefore({ chat, head: place, invitedAt: null, period });
+        }
         this.#wantRound();
         return;
       }
@@ -4344,14 +4350,15 @@ export class Engine {
     pending: Extract<OutgoingChange, { way: 'start' | 'period' }>,
   ): Promise<'went' | 'read_first'> {
     const { chat } = row;
-    const { place, period } = pending.prepared;
-    const isBegun = await this.#isBegunAt(chat, place);
-    if (isBegun && (await this.#isOwn(chat, place))) {
+    const { place } = pending.prepared;
+    const begun = await this.#begunAt(chat, place);
+    if (begun !== null && (await this.#isOwn(chat, place))) {
       await this.#started(chat, pending, null);
       return 'went';
     }
     await this.#goBack(chat, pending);
-    if (isBegun) await this.#join(chat, place, period);
+    // Theirs may have another number than the one that was to begin here.
+    if (begun !== null) await this.#join(chat, place, begun);
     // Else a text came to the old period first. It is passed, and the start goes behind it.
     await this.#readFirst(chat);
     return 'read_first';
@@ -4376,9 +4383,10 @@ export class Engine {
     if (pending === null || pending.way === 'change' || pending.before == null) return;
     if (pending.prepared.period <= period) await this.#goBack(chat, pending);
   }
-  async #isBegunAt(chat: Uuid, place: number): Promise<boolean> {
+  /** The number of the period that begins at a place; null when none does. */
+  async #begunAt(chat: Uuid, place: number): Promise<number | null> {
     const [first] = (await this.#arrivedIn(chat, place - 1))?.arrived ?? [];
-    return first?.type === 'start' && first.place === place;
+    return first?.type === 'start' && first.place === place ? first.period : null;
   }
   /** Whether the server has the beginning it was sent, whatever it answered. */
   async #isOwnStart(
@@ -4386,7 +4394,7 @@ export class Engine {
     { prepared }: Extract<OutgoingChange, { way: 'start' | 'period' }>,
   ): Promise<boolean> {
     const { place } = prepared;
-    return (await this.#isBegunAt(chat, place)) && (await this.#isOwn(chat, place));
+    return (await this.#begunAt(chat, place)) !== null && (await this.#isOwn(chat, place));
   }
   /**
    * Whether the period that begins there is this device's own. The queue gives no bytes of a beginning, so
