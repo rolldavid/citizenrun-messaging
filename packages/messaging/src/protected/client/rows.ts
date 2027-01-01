@@ -347,7 +347,18 @@ export type TextRow = {
   letStandIn?: Uuid;
   /** Of an own text: when it was first taken back here. */
   removedAt?: UnixSeconds;
+  /**
+   * Of a text from the copy: the place the server gave it in this very chat. `place` says where it stands here,
+   * above all that was read in the chat itself. Gone when another chat follows.
+   */
+  givenPlace?: number;
 };
+/** In the chat that follows another one, the places of that one say nothing. */
+export function withoutGivenPlace(line: TextRow): TextRow {
+  const row = { ...line };
+  delete row.givenPlace;
+  return row;
+}
 /** Nobody can say any more from which device a text of the sealed copy came. */
 export const NO_DEVICE: Uuid = '00000000-0000-0000-0000-000000000000';
 export const AGAIN = 'again';

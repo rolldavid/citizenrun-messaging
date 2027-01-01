@@ -41,20 +41,18 @@ export function sumOf(line: ArchiveLine): string {
 }
 
 // Texts from the copy stand above all that is read in the chat itself: those with a place by their places, and
-// above these, by their time, the ones without it and those of a chat that this one has followed.
-const COPIED = 100_000_000_000;
+// above these, by their time, the ones without it and those of a chat that this one has followed. It is more than
+// any place, also in a chat the server has put back, and small enough that a place still has room for fractions.
+const COPIED = 30_000_000_000;
 /** `at`: how far down it stood in its piece. */
 export function orderOfCopied({ chat, time, place }: HistoryLine, into: Uuid, at: number): number {
   if (place !== undefined && chat === into) return place - COPIED;
-  return time - 3 * COPIED + Math.min(at, 9_999) / 10_000;
+  return time - 2 * COPIED + Math.min(at, 9_999) / 10_000;
 }
-/**
- * The place the server gave a text in its chat, also when it came here with the copy. Null for one from before
- * a loss: the places began again since.
- */
-export function placeOf({ place }: Pick<TextRow, 'place'>): number | null {
-  if (place === null || place > 0) return place;
-  return place > -2 * COPIED && place < -COPIED / 2 ? place + COPIED : null;
+/** The place the server gave a text in its chat. Null for one from before a loss: the places began again since. */
+function placeOf({ place, givenPlace }: TextRow): number | null {
+  const given = givenPlace ?? place;
+  return given !== null && given > 0 ? given : null;
 }
 /** A text as it is to stand in the copy. What another version of this library wrote beside it stays. */
 export function renewed(there: ArchiveLine | undefined, here: ArchiveLine): ArchiveLine {

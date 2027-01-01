@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import type { HistoryLine, Uuid } from '../types.ts';
-import { orderOfCopied, placeOf, renewed } from './archive-lines.ts';
+import { isInCopy, lineOf, orderOfCopied, renewed } from './archive-lines.ts';
 import { chatsOf } from './chats.ts';
 
 // Somebody comes back with a passkey while something is still on its way into the copy: what another device put in a
@@ -356,6 +356,28 @@ describe('the order after a return', () => {
     ann.kill();
     expect(await words(await comesBack(id), chat)).toEqual(before);
   });
+  it('is never told by places of a chat that is over, when that one was lost after a return', async () => {
+    const all = await talk();
+    const { ben, chat } = all;
+    await byTurns(all, 5);
+    const { id } = all.ann;
+    all.ann.kill();
+    const fresh = await comesBack(id);
+    world.office.chats.delete(chat);
+    await world.pass(60);
+    await ben.write(chat, 'after the loss');
+    await world.pass(600);
+    expect((await words(fresh, chat)).at(-1)).toBe('other: after the loss');
+    const all2 = await fresh.engine.kept.lines(fresh.engine.kept.chatOf(chat));
+    const places = all2.flatMap(({ line: row }) =>
+      row.type === 'text' && isInCopy(row) ? [[row.place, lineOf(row).place]] : [],
+    );
+    expect(places.length).toBeGreaterThan(6);
+    // Only what was read in the chat that came after has a place in it.
+    const isRight = ([at = null, told]: (number | null | undefined)[]): boolean =>
+      told === (at !== null && at > 0 ? at : undefined);
+    expect(places.filter((one) => !isRight(one))).toEqual([]);
+  });
 });
 
 describe('a line of the copy', () => {
@@ -374,17 +396,11 @@ describe('a line of the copy', () => {
       orderOfCopied(line(1, 1), 'here', 0),
     );
   });
-  it('never carries a place into another chat, nor one from before a loss', () => {
+  it('never carries a place into another chat', () => {
     const there = { a: 'text', line: line(100, 4) } as const;
     const moved = { a: 'text', line: { ...line(100), chat: 'the next' } } as const;
     expect(renewed(there, moved)).toEqual(moved);
     expect(renewed(there, { a: 'text', line: line(100) })).toEqual(there);
-    const places = [-3, 7, null].map((place) => placeOf({ place }));
-    expect(places).toEqual([null, 7, null]);
-    for (const given of [line(900, 7), line(900)]) {
-      const place = orderOfCopied(given, 'here', 3);
-      expect(placeOf({ place })).toBe(given.place ?? null);
-    }
   });
   it('keeps what another version of the library has written in it', () => {
     const there = { a: 'text', line: { ...line(100, 4), later: 'x' } } as const;

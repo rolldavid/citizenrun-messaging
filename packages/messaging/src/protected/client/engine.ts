@@ -61,6 +61,7 @@ import {
   newChat,
   onScreen,
   withMark,
+  withoutGivenPlace,
   writtenForIn,
 } from './rows.ts';
 import type {
@@ -4169,7 +4170,7 @@ export class Engine {
         move.put('texts', keyOfNote(note), to, order - above, note);
       } else if (line.place !== null) {
         const place = line.place - above;
-        move.putText({ ...line, chat: to, place }, place);
+        move.putText({ ...withoutGivenPlace(line), chat: to, place }, place);
       } else if (!outgoing.has(line.message)) {
         // The server had it, and its place was never read: it stays among those it was written with.
         move.putText({ ...line, chat: to }, order - above);
