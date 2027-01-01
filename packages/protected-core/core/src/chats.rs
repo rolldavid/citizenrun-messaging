@@ -1467,19 +1467,27 @@ impl Core {
     }
 
     /// The package of a device that stands on its person's list, under the name it was asked for.
-    fn read_package_of(&self, one: &DevicePackage, now: u64) -> Result<Newcomer> {
+    fn read_package_of(
+        &self,
+        one: &DevicePackage,
+        inside: &BTreeSet<Name>,
+        now: u64,
+    ) -> Result<Newcomer> {
         let asked = Name {
             account: one.account.0,
             device: one.device.0,
         };
-        if self.differs(&asked.account) {
+        // Who was in it stays, also in a new period.
+        if self.differs(&asked.account) && !inside.contains(&asked) {
             return Err(Error::Held);
         }
         self.known_package(&one.package.0, &asked, now)
     }
     /// The first reason, when nothing is left to do.
-    fn why_unusable(&self, packages: &[DevicePackage], now: u64) -> Error {
-        let mut read = packages.iter().map(|one| self.read_package_of(one, now));
+    fn why_unusable(&self, packages: &[DevicePackage], inside: &BTreeSet<Name>, now: u64) -> Error {
+        let mut read = packages
+            .iter()
+            .map(|one| self.read_package_of(one, inside, now));
         read.find_map(Result::err).unwrap_or(Error::ChangeRefused)
     }
     /// Those that bring their device in, and the others with the reason. One bad package is its device's
@@ -1487,11 +1495,12 @@ impl Core {
     fn read_packages(
         &self,
         packages: &[DevicePackage],
+        inside: &BTreeSet<Name>,
         now: u64,
     ) -> Result<(Vec<Newcomer>, Vec<Unusable>)> {
         let (mut good, mut unusable) = (Vec::new(), Vec::new());
         for one in packages {
-            match self.read_package_of(one, now) {
+            match self.read_package_of(one, inside, now) {
                 Ok(package) => good.push(package),
                 // That is about this device, which has to learn a list first.
                 Err(Error::ListOlder) => return Err(Error::ListOlder),
@@ -1638,7 +1647,14 @@ impl Core {
             // The people and roles of an own start are the server's word as well.
             self.check_new_period(&binding, &roster, &own.account, None)?;
         }
-        let packages = self.read_packages(&input.packages, input.now)?;
+        let inside: BTreeSet<Name> = match self.chats.get(&id) {
+            Some(chat) if input.kind == Kind::Group => {
+                let known = chat.members()?.into_iter();
+                known.map(|(_, leaf)| leaf.name).collect()
+            }
+            _ => BTreeSet::new(),
+        };
+        let packages = self.read_packages(&input.packages, &inside, input.now)?;
 
         // The chat as it was stays beside the new one until the server has taken that.
         let provider = OpenMlsRustCrypto::default();
@@ -1670,7 +1686,7 @@ impl Core {
         .map_err(failed)?;
         let (added, unusable) = Self::without_shared_keys(&group, &[], packages)?;
         if input.kind != Kind::Group && !unusable.is_empty() {
-            return Err(self.why_unusable(&input.packages, input.now));
+            return Err(self.why_unusable(&input.packages, &inside, input.now));
         }
         let stays = BTreeSet::from([self.name()]);
         let added = that_fit(added, &stays, Room::of(input.kind));
@@ -2042,7 +2058,7 @@ impl Core {
                 .or(of_group.map(|group| group.epoch().as_u64()));
             let after = known.and_then(|known| epoch.checked_sub(known));
             let on = place.checked_sub(chat.meta.place);
-            after.is_some_and(|after| after <= 1) && on.is_some_and(|on| on <= u32::MAX.into())
+            after.is_some_and(|after| after <= 1) && on.is_some_and(|on| on <= u64::from(u32::MAX))
         } else {
             binding.previous_place == Some(chat.meta.place)
         };
@@ -2136,7 +2152,7 @@ impl Core {
         if !waiting.is_empty() && roster.is_empty() && add.is_empty() && input.remove.is_empty() {
             return Err(Error::TooManyPeople);
         }
-        let packages = self.read_packages(&add, input.now)?;
+        let packages = self.read_packages(&add, &BTreeSet::new(), input.now)?;
         let group = chat.group.as_ref().ok_or(Error::NotAMember)?;
         let (added, unusable) = Self::without_shared_keys(group, &input.remove, packages)?;
         // Somebody who was to be taken in again by a bad package stays as they are.
@@ -2147,7 +2163,7 @@ impl Core {
         let remove = input.remove.iter().filter(|one| !is_unusable(one));
         let remove: Vec<DeviceRef> = remove.copied().collect();
         if !unusable.is_empty() && added.is_empty() && remove.is_empty() && roster.is_empty() {
-            return Err(self.why_unusable(&add, input.now));
+            return Err(self.why_unusable(&add, &BTreeSet::new(), input.now));
         }
         let members = chat.members()?;
         let mut removed = Vec::new();

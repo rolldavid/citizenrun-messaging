@@ -63,6 +63,7 @@ const STEPS: Record<ProtectedErrorCode, Step> = {
   own_list_fraud: 'stop',
   entry_pending: 'wait',
   log_split: 'stop',
+  log_behind: 'wait',
   unknown_chat: 'reload',
   chat_not_open: 'reload',
   internal: 'reload',

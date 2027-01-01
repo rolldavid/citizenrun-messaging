@@ -147,6 +147,10 @@ impl Log {
         self.mark
     }
 
+    pub(crate) fn name(&self) -> &[u8; 32] {
+        &self.vrf
+    }
+
     pub(crate) fn first(&self) -> &LogState {
         &self.first
     }

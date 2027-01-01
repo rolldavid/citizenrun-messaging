@@ -339,6 +339,8 @@ export const PROTECTED_ERRORS = [
   'link_mismatch',
   'log_proof_invalid',
   'log_split',
+  /** The log does not name the identity of the own list yet. In some minutes it can. */
+  'log_behind',
   'file_damaged',
   /** The file to read is not there, or it changed while it was read. */
   'file_missing',
@@ -1338,8 +1340,9 @@ export type GivenBack = {
   /** The one that counts first, then the ones before. Empty when there is none. */
   fronts: readonly Uint8Array[];
   /**
-   * For `restore`: what the log has under the own account. Does it name a longer list than `entries`, another one or
-   * another identity, nothing is signed (`list_older`). Left out or null: the log was not there, and nobody waits.
+   * For `restore`: what the log has under the own account. Does it name a longer list than `entries` or another one,
+   * nothing is signed (`list_older`), and neither when it names another identity (`log_behind`): try again in some
+   * minutes. Left out or null: the log was not there, and nobody waits.
    */
   proof?: LogProof | null;
 };

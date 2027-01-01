@@ -72,7 +72,8 @@ import {
   agree,
   answerHandle,
   isLate,
-  missed,
+  isNewIdentity,
+  isUnnamed,
   missedHandle,
   nothingInLog,
   saysOf,
@@ -358,6 +359,8 @@ type StoredDevice = {
   lost: Uuid[];
   packages: number;
   log: LogState[];
+  /** The log those are of, by its own key. What one log signed says nothing about another. */
+  logOf?: string;
   /** When the log last gave this device something that holds. */
   logHeardAt?: number;
   unsettled: NamedLogState[];
@@ -543,6 +546,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     }
   }
   own.lost.push(...lost.map((key) => key.slice(8)));
+  const logNow = input.log?.vrf.join();
+  const isNewLog = logNow !== undefined && own.logOf !== logNow;
+  if (isNewLog) {
+    const nothing = { log: [], unsettled: [], checked: { account: null, handle: null } };
+    Object.assign(own, { ...nothing, logOf: logNow });
+    delete own.logHeardAt;
+    for (const contact of contacts.values()) delete contact.log;
+  }
 
   const ownRecord = (): StateWrite => keep('device', own);
   const chatRecord = (chat: Uuid): StateWrite => keep(`chat/${chat}/group`, chats.get(chat));
@@ -936,8 +947,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return { chat, state, request, said, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
   };
 
-  const readPackage = (one: DevicePackage, now: number): Member => {
-    if (isOtherInLog(one.account)) return refuse('held');
+  /** Who was in the chat before, by `inside`, stays in it also in a new period. */
+  const readPackage = (one: DevicePackage, inside: readonly DeviceRef[], now: number): Member => {
+    const isIn = inside.some((member) => keyOf(member) === keyOf(one));
+    if (isOtherInLog(one.account) && !isIn) return refuse('held');
     const found = fromBytes<Package>(one.package, 'package');
     const list = listFor(found.account, now);
     if (!isInTime(found.expiresAt, now)) return refuse('clock_wrong');
@@ -947,12 +960,16 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return { account: found.account, device: found.device, deviceClass: found.deviceClass };
   };
   /** Those that bring their device in, and the others with the reason. */
-  const readPackages = (packages: readonly DevicePackage[], now: number) => {
+  const readPackages = (
+    packages: readonly DevicePackage[],
+    inside: readonly DeviceRef[],
+    now: number,
+  ) => {
     const good: Member[] = [];
     const unusable: UnusableDevice[] = [];
     for (const one of packages) {
       try {
-        good.push(readPackage(one, now));
+        good.push(readPackage(one, inside, now));
       } catch (error) {
         if (!(error instanceof ProtectedError)) throw error;
         unusable.push({ account: one.account, device: one.device, error: error.code });
@@ -1216,7 +1233,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const { first } = checkSigned(proof);
     notSplit(proof.state);
     const newest = Math.max(first.epoch, own.log.at(-1)?.epoch ?? 0);
-    if (proof.state.epoch < newest || now - proof.time > PROTECTED_LIMITS.logStateFreshSeconds) {
+    if (
+      proof.state.epoch < newest ||
+      Math.abs(now - proof.time) > PROTECTED_LIMITS.logStateFreshSeconds
+    ) {
       return refuse('list_older');
     }
     const found = fromBytes<Proof>(proof.bytes, 'proof');
@@ -1249,14 +1269,15 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     }
     const { value } = said;
     const last = entries.at(-1);
-    if (value?.type !== 'account' || value.identity !== last?.identity) {
-      isLate(log, now);
+    if (last === undefined) return;
+    if (value?.type !== 'account' || value.identity !== last.identity) {
+      isUnnamed(log, last.identity, now);
       return;
     }
     const entry = entries.find((one) => one.number === value.number);
     if (entry === undefined || entryHash(entry) !== value.listHash) log.isOther = true;
-    else if (entry === last) agree(log, value.number, now);
-    else isLate(log, now);
+    else if (entry === last) agree(log, last.identity, value.number, now);
+    else isLate(log, last.identity, now);
   };
   const handleSaid = (log: InLog, said: Said, of: Uuid, now: number): void => {
     if (said.is === 'nothing') log.handle ??= { isAgreed: false, doubt: null };
@@ -1272,7 +1293,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const isOfIt = said.value?.type === 'account' && said.value.identity === last?.identity;
     const log = nothingInLog();
     listSaid(log, said, entries, now);
-    if ((said.value !== null && !isOfIt) || log.isOther) return refuse('list_older');
+    if (said.value !== null && !isOfIt) return refuse('log_behind');
+    if (log.isOther) return refuse('list_older');
     learnState(proof.state);
   };
   const checkedOf = (name: LogName): number | null => {
@@ -1585,7 +1607,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       own.lost = own.lost.filter((one) => one !== learnt.account);
       const compared = known?.compared ?? word?.compared ?? null;
       const log = plain(known?.log ?? nothingInLog());
-      if (isChanged) log.agreed = null;
+      if (isChanged) isNewIdentity(log);
       listSaid(log, said, book.entries, learnt.now);
       if (byHandle !== null) handleSaid(log, byHandle, learnt.account, learnt.now);
       contacts.set(learnt.account, {
@@ -1746,7 +1768,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         const isLinkOver = own.link !== null && isOver(own.link.offer, now);
         if (isLinkOver) own.link = null;
         const writes: StateWrite[] = lost.splice(0).map((key) => ({ key, value: null }));
-        if (!isKnown || isLinkOver || writes.length > 0) writes.push(ownRecord());
+        if (!isKnown || isLinkOver || isNewLog || writes.length > 0) writes.push(ownRecord());
+        if (isNewLog) writes.push(...[...contacts.keys()].map(contactRecord));
         isKnown = true;
         return { writes, state: own.state, list: listOf(own.entries, now) };
       }),
@@ -2109,7 +2132,11 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           checkNumbers(begun.binding, place);
           const isOther = start.roster.some((person) => isOtherInLog(person.account));
           if (start.kind === 'dm' && isOther) return refuse('held');
-          const { good, unusable } = readPackages(start.packages, start.now);
+          const { good, unusable } = readPackages(
+            start.packages,
+            start.kind === 'group' ? (old?.members ?? []) : [],
+            start.now,
+          );
           const fitting =
             start.kind === 'group' ? fittingDevices(good, [me()], ...GROUP_ROOM) : good;
           const fit = new Set(fitting.map(keyOf));
@@ -2211,7 +2238,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             const before = chat.binding.roster;
             roster = role === null ? others : [...others, withList(of, role, change.now, before)];
           }
-          const { good: added, unusable } = readPackages(packages, change.now);
+          const { good: added, unusable } = readPackages(packages, [], change.now);
           // Somebody who was to be taken in again by a bad package stays.
           const bad = new Set(unusable.map(keyOf));
           const remove = (plain(change.remove) as DeviceRef[]).filter(
@@ -2486,7 +2513,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             return { writes: [], contact: viewContact(of, now) };
           }
           contact.log ??= nothingInLog();
-          if (what === 'list') contact.log.doubt = missed(contact.log.doubt, now);
+          if (what === 'list') isUnnamed(contact.log, contact.entries.at(-1)?.identity ?? '', now);
           else missedHandle(contact.log, now);
           return { writes: [contactRecord(of)], contact: viewContact(of, now) };
         }),

@@ -173,12 +173,12 @@ impl Said {
                 if entry.is_none_or(|(_, hash)| *hash != list_hash.0) {
                     log.is_other();
                 } else if *number == list.number() {
-                    log.agree(*number, now);
+                    log.agree(&list.identity, *number, now);
                 } else {
-                    log.is_late(now);
+                    log.is_late(&list.identity, now);
                 }
             }
-            _ => log.is_late(now),
+            _ => log.is_unnamed(&list.identity, now),
         }
     }
     fn of_handle(&self, account: Id, log: &mut InLog, now: u64) {
@@ -292,6 +292,7 @@ pub struct Core {
     /// Private parts of the packages, until somebody has used one.
     pub(crate) packages: OpenMlsRustCrypto,
     pub(crate) packages_saved: Saved,
+    pub(crate) is_new_log: bool,
     pub(crate) log: Option<Log>,
     pub(crate) writes: BTreeMap<String, Option<Vec<u8>>>,
     pub(crate) requests: crate::link::Requests,
@@ -394,6 +395,7 @@ impl Core {
                 expects: None,
                 entries: Vec::new(),
                 states: Vec::new(),
+                states_of: None,
                 unsettled: Vec::new(),
                 own_seen: None,
                 handle_seen: None,
@@ -413,6 +415,21 @@ impl Core {
         };
         if device.copy.is_none() {
             device.copy = Some(Seed::new(&crypto)?);
+        }
+        let is_new_log = match (&log, device.states_of) {
+            (Some(log), known) => known.is_none_or(|known| known.0 != *log.name()),
+            (None, _) => false,
+        };
+        if let Some(log) = log.as_ref().filter(|_| is_new_log) {
+            device.states_of = Some(Hex(*log.name()));
+            device.states.clear();
+            device.unsettled.clear();
+            device.own_seen = None;
+            device.handle_seen = None;
+            device.learned_at = None;
+            for contact in contacts.values_mut() {
+                contact.record.log = InLog::default();
+            }
         }
         let lost_ids = lost.iter().filter_map(|key| key.split_once('/'));
         let lost_ids = lost_ids.map(|(_, id)| id);
@@ -447,6 +464,7 @@ impl Core {
             held: Vec::new(),
             former: None,
             fresh,
+            is_new_log,
             lost,
         };
         if let Some(own) = core.known.own.take() {
@@ -527,6 +545,13 @@ impl Core {
     }
 
     pub fn begin(&mut self, now: u64) -> Result<(DeviceState, Option<ListView>)> {
+        if std::mem::take(&mut self.is_new_log) {
+            let all: Vec<Id> = self.known.contacts.keys().copied().collect();
+            for account in all {
+                self.save_contact(&account)?;
+            }
+            self.save_device()?;
+        }
         let is_over = |shown: &crate::link::Shown| shown.is_over(now);
         let is_over = self.device.link.as_ref().is_some_and(is_over);
         if is_over {
@@ -1037,7 +1062,8 @@ impl Core {
             .log_newest()
             .map_or(0, |s| s.epoch)
             .max(log.first().epoch);
-        if given.state.epoch < newest || now.saturating_sub(given.time) > LOG_STATE_FRESH {
+        // One that is dated ahead would stay fresh for as long as it says.
+        if given.state.epoch < newest || now.abs_diff(given.time) > LOG_STATE_FRESH {
             return Err(Error::ListOlder);
         }
         Ok(log)
@@ -1426,7 +1452,8 @@ impl Core {
         let is_there = heard.is_some_and(|at| now.abs_diff(at) <= LOG_STATE_FRESH);
         let contact = self.known.contacts.get_mut(account);
         if let Some(contact) = contact.filter(|_| is_there) {
-            contact.record.log.missed(of, now);
+            let identity = contact.list.identity;
+            contact.record.log.missed(&identity, of, now);
             self.save_contact(account)?;
         }
         Ok(self.contact(account, now))
