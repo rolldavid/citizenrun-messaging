@@ -269,6 +269,30 @@ export const ProtectedEntryBodySchema = named(
 );
 export const ProtectedEntryTakenSchema = named('ProtectedEntryTaken', z.object({ number: place }));
 
+export const ProtectedStorePartBodySchema = named(
+  'ProtectedStorePartBody',
+  z.strictObject({
+    store: id,
+    version: z.number().int().min(1).max(32_767).nullable(),
+    isFirst: z.boolean(),
+  }),
+);
+export const ProtectedStorePartSchema = named(
+  'ProtectedStorePart',
+  z.discriminatedUnion('state', [
+    z.object({ state: z.literal('open'), version: place, part: answered }),
+    z.object({ state: z.literal('aside') }),
+    z.object({ state: z.literal('over') }),
+    z.object({ state: z.literal('none') }),
+  ]),
+);
+export const ProtectedStoresAsideSchema = named(
+  'ProtectedStoresAside',
+  z.object({
+    stores: z.array(z.object({ store: id, asideAt: InstantSchema, askedAt: InstantSchema })),
+  }),
+);
+
 export const ProtectedPackagesBodySchema = named(
   'ProtectedPackagesBody',
   z.strictObject({

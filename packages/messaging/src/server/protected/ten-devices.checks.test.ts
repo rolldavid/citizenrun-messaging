@@ -19,6 +19,7 @@ const db = protectedDatabase();
 
 it('takes every device two people can have into their chat', { timeout: 120_000 }, async () => {
   const world = new WorldAt(new Desk(db(), kit().start(), checksOfTests()), 1);
+  kit().goesBy?.(() => world.office.now);
   const link = async (old: Device, name: string): Promise<Device> => {
     const fresh = await world.device(name, 'Browser');
     const { text } = await chatsOf(fresh.engine).showCode(null);

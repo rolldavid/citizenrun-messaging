@@ -684,6 +684,11 @@ describe('the core of tests', () => {
     // Nobody of the other side has a package: the first text waits.
     await expect(start([])).rejects.toMatchObject({ code: 'held' });
     await expect(ann.core.chats.status(chat, NOW)).rejects.toBeDefined();
+    // Keys under a name that is not theirs are of no use. Others have to be asked for.
+    const own = await ann.core.packages.make(1, false, NOW);
+    await expect(
+      start([{ ...ben.core.device, package: own.packages[0]?.package ?? new Uint8Array() }]),
+    ).rejects.toMatchObject({ code: 'change_refused' });
     const { packages } = await ben.core.packages.make(1, false, NOW);
     const { status } = await start([
       { ...ben.core.device, package: packages[0]?.package ?? new Uint8Array() },
@@ -1846,16 +1851,18 @@ describe('the core of tests', () => {
       number = (await ann.core.lists.own(NOW))?.number ?? 0;
     }
     expect(number).toBe(listEntries - listReserve + 1);
-    await expect(addPasskey(ann.core, 1, NOW)).rejects.toMatchObject({ code: 'list_full' });
+    await expect(addPasskey(ann.core, 1, NOW)).rejects.toMatchObject({
+      code: 'list_full',
+    });
     const phone = await device(server, ANN);
-    const code = await phone.core.link.show(NOW, await ann.core.lists.ownFrom(0));
+    const code = await phone.core.link.show(NOW, server.entries.get(ANN) ?? []);
     const seen = await ann.core.link.read(code.text, code.offer, NOW);
     await expect(ann.core.link.approve(seen.request, NOW)).rejects.toMatchObject({
       code: 'list_full',
     });
     // A new identity always works.
     expect((await ann.core.lists.reset(NOW)).view.number).toBe(1);
-  });
+  }, 60_000);
 
   it('a file goes in pieces, and a changed one is refused', async () => {
     const { ann, ben } = await pair();

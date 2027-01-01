@@ -64,6 +64,7 @@ export async function sqliteStore(connection: SqliteConnection): Promise<DeviceS
     const version = Number(row?.['user_version'] ?? 0);
     if (version > STORE_VERSION) throw new StoreError('too_new');
     if (version === STORE_VERSION) return;
+    if (version !== 0) throw new StoreError('too_old');
     await together(async () => {
       await connection.exec(LAYOUT);
       await connection.exec(`pragma user_version = ${STORE_VERSION}`);

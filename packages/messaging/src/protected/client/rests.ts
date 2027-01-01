@@ -1,4 +1,5 @@
 import type { UnixSeconds, Uuid } from '../types.ts';
+import type { WaitReason } from './rows.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError, stopsAll } from './post.ts';
 
@@ -9,13 +10,36 @@ import { PostError, stopsAll } from './post.ts';
 export const pauseUntil = (at: UnixSeconds, now: UnixSeconds, longest: number): number =>
   at - now > longest ? 0 : Math.max(0, at - now);
 
-/** What fails of a chat: its row in the list, reading it, what it has to say, or a word about it. */
-export type Failing = 'row' | 'accepting' | 'reading' | 'writing' | 'report' | 'errand';
+/**
+ * What fails of a chat: its row in the list, reading it, what it has to say, or a word about it. With
+ * `waiting` nothing has failed: its texts wait for something, and it is looked at later and later.
+ */
+export type Failing =
+  | 'row'
+  /** Each of these has a name of its own: what goes well under one says nothing of the others. */
+  | 'accepting'
+  | 'leaving'
+  | 'gathering'
+  /** What stands in a chat the server names no more is asked for. */
+  | 'lost'
+  | 'reading'
+  | 'writing'
+  | 'waiting'
+  | 'report'
+  | 'errand'
+  /** The server names the chat no more, and was asked whether it still has it. */
+  | 'missing'
+  /** The list of the own devices. It goes by the own chat, and says nothing of that chat's texts. */
+  | 'own_step'
+  /** The sealed copy, by the account. */
+  | 'copy';
 
 /**
  * Chats on which the server fails, or about which it says what makes no sense. Each rests by itself, a
  * little longer each time, and the others go on.
  */
+const stepOf = (steps: readonly number[], tries: number): number =>
+  steps[Math.min(tries, steps.length - 1)] ?? 0;
 export type Rest = {
   chat: Uuid;
   what: Failing;
@@ -23,16 +47,63 @@ export type Rest = {
   until: UnixSeconds;
   /** How long it was to be when it began. A clock that jumps makes no rest longer. */
   pause: number;
+  /** Since when a chat waits for the other person, with a server that answers. */
+  since?: UnixSeconds;
+  /** Of a chat that waits. */
+  why?: Why;
+  /** The server has said how long. Nothing here ends it before. */
+  isSaid?: boolean;
+};
+/**
+ * What a chat waits for, and since when. `stood` is what this device knew of it when it was looked at:
+ * when that is another thing now, the pause is over.
+ */
+export type Why = {
+  reason: WaitReason;
+  account: Uuid | null;
+  since: UnixSeconds;
+  stood: string;
 };
 export class Rests {
   readonly #all = new Map<string, Rest>();
   readonly #doubts = new Set<string>();
   readonly #now: () => UnixSeconds;
   readonly #isStranger: (chat: Uuid) => boolean;
-  /** `isStranger`: this person has not accepted whoever began that chat. */
-  constructor(now: () => UnixSeconds, isStranger: (chat: Uuid) => boolean) {
+  readonly #hasText: (chat: Uuid) => boolean;
+  /** When a rest was last ended early, for each chat. */
+  readonly #woken = new Map<Uuid, UnixSeconds>();
+  #wasBackAt: UnixSeconds | null = null;
+  /**
+   * `isStranger`: this person has not accepted whoever began that chat. `hasText`: something this person
+   * wrote waits there.
+   */
+  constructor(
+    now: () => UnixSeconds,
+    isStranger: (chat: Uuid) => boolean,
+    hasText: (chat: Uuid) => boolean,
+  ) {
     this.#now = now;
     this.#isStranger = isStranger;
+    this.#hasText = hasText;
+  }
+  #restOf(chat: Uuid, tries: number): number {
+    if (this.#isStranger(chat)) return stepOf(CLIENT_PACE.strangerRestSeconds, tries);
+    const pause = stepOf(CLIENT_PACE.restSeconds, tries);
+    return this.#hasText(chat) ? Math.min(pause, CLIENT_PACE.longestWithTextSeconds) : pause;
+  }
+  /** While the server answers and nothing comes of it: short at first, and longer once it has been tried for hours. */
+  #forOther(chat: Uuid, pause: number, since: UnixSeconds): number {
+    const { restsForOther } = CLIENT_PACE;
+    const [first] = restsForOther;
+    if (pause < first.seconds || this.#isStranger(chat)) return pause;
+    const passed = this.#now() - since;
+    const longest = restsForOther.findLast(({ afterSeconds }) => afterSeconds <= passed) ?? first;
+    return Math.max(pause, longest.seconds);
+  }
+  /** One noted by a clock that was ahead counts from now. */
+  #sinceOf(key: string): UnixSeconds {
+    const now = this.#now();
+    return Math.min(this.#all.get(key)?.since ?? now, now);
   }
   /** What was noted before the application was closed. Whom the person knows is tried again at once. */
   begin(all: readonly Rest[]): void {
@@ -41,20 +112,109 @@ export class Rests {
       this.#all.set(`${one.what}/${one.chat}`, { ...one, until });
     }
   }
+  /** One that is tried in the middle of its rest, for the person wants it, makes the next one no longer. */
+  #triesOf(key: string): number {
+    const rest = this.#all.get(key);
+    if (rest === undefined) return 0;
+    return pauseUntil(rest.until, this.#now(), rest.pause) > 0 ? rest.tries - 1 : rest.tries;
+  }
   failed(what: Failing, chat: Uuid): Rest {
     const key = `${what}/${chat}`;
-    const { tries = 0 } = this.#all.get(key) ?? {};
-    const steps = this.#isStranger(chat)
-      ? CLIENT_PACE.strangerRestSeconds
-      : CLIENT_PACE.restSeconds;
-    const pause = steps[Math.min(tries, steps.length - 1)] ?? 0;
+    const tries = this.#triesOf(key);
+    const pause = this.#restOf(chat, tries);
     return this.#rest({ chat, what, tries: tries + 1, until: this.#now() + pause, pause });
   }
-  /** The server has no time for it now. That is no fault: it is tried again when the server says. */
+  /** How often in a row it came to nothing. */
+  triesOf(what: Failing, chat: Uuid): number {
+    return this.#triesOf(`${what}/${chat}`);
+  }
+  /**
+   * The server has no time for it now. That is no fault: it is tried again when the server says, and not
+   * every few seconds when it says so again and again.
+   */
   putOff(what: Failing, chat: Uuid, seconds: number | null): Rest {
-    const { tries = 0 } = this.#all.get(`${what}/${chat}`) ?? {};
-    const pause = seconds ?? CLIENT_PACE.retrySeconds[2];
-    return this.#rest({ chat, what, tries, until: this.#now() + pause, pause });
+    const tries = this.#triesOf(`${what}/${chat}`);
+    const pause = Math.max(seconds ?? 0, stepOf(CLIENT_PACE.retrySeconds, tries));
+    const until = this.#now() + pause;
+    return this.#rest({ chat, what, tries: tries + 1, until, pause, isSaid: seconds !== null });
+  }
+  /**
+   * The texts of a chat wait. `atLeast`: what is known of the time before which nothing changes. `isForOther`: the
+   * server has answered, and asking it again soon would change nothing.
+   */
+  waits(chat: Uuid, why: Omit<Why, 'since'>, atLeast: number | null, isForOther: boolean): Rest {
+    const before = this.whyOf(chat);
+    // The person has a device now, and is never without one again: that can end a wait only once.
+    const isFound =
+      before?.reason === 'no_protected_device' && why.reason !== 'no_protected_device';
+    const tries = isFound ? 0 : this.#triesOf(`waiting/${chat}`);
+    const since = isFound ? this.#now() : this.#sinceOf(`waiting/${chat}`);
+    const short =
+      why.reason === 'later' ? stepOf(CLIENT_PACE.retrySeconds, tries) : this.#restOf(chat, tries);
+    const step = isForOther ? this.#forOther(chat, short, since) : short;
+    const pause = Math.max(atLeast ?? 0, step);
+    const isSame = before?.reason === why.reason && before.account === why.account;
+    const whySince = isSame ? before.since : this.#now();
+    const until = this.#now() + pause;
+    const rest = { chat, tries: tries + 1, until, pause, why: { ...why, since: whySince } };
+    return this.#rest({ what: 'waiting', ...rest, ...(isForOther ? { since } : {}) });
+  }
+  /** The person looks at the application, or there is a connection again: every chat is tried now. */
+  look(): void {
+    for (const chat of new Set([...this.#all.values()].map((rest) => rest.chat))) this.wake(chat);
+  }
+  /** The server or the network was away, and answers again. False when nothing is to be tried by it. */
+  back(): boolean {
+    const now = this.#now();
+    const last = this.#wasBackAt;
+    const isRecent = last !== null && last <= now && now - last < CLIENT_PACE.backAgainSeconds;
+    const at = isRecent ? last + CLIENT_PACE.backAgainSeconds : now;
+    if (!isRecent) this.#wasBackAt = now;
+    let hasRested = false;
+    for (const chat of new Set([...this.#all.values()].map((rest) => rest.chat))) {
+      if (!this.#isStranger(chat) && this.#endAt(chat, at)) hasRested = true;
+    }
+    return hasRested && !isRecent;
+  }
+  /** Nothing of that chat rests longer than until then. */
+  #endAt(chat: Uuid, at: UnixSeconds): boolean {
+    let hasRested = false;
+    for (const rest of this.#all.values()) {
+      if (rest.chat !== chat || rest.isSaid === true || rest.what === 'row') continue;
+      if (this.#now() + pauseUntil(rest.until, this.#now(), rest.pause) <= at) continue;
+      rest.until = at;
+      hasRested = true;
+    }
+    return hasRested;
+  }
+  /**
+   * Something says that it is worth another try. The rests of that chat end, once in a while: nobody makes
+   * this device ask without end by it. The next rest is no shorter than it would have been. False when
+   * nothing of the chat rests. It is false as well when it was tried a moment ago: then it is tried again as
+   * soon as that is a while ago.
+   */
+  wake(chat: Uuid): boolean {
+    if (this.#isStranger(chat)) return false;
+    const now = this.#now();
+    const last = this.#woken.get(chat);
+    const { wakeAgainSeconds } = CLIENT_PACE;
+    // It lies ahead when it was put off by this very function, and no further than that.
+    const isAhead = last !== undefined && last > now && last - now <= wakeAgainSeconds;
+    if (last !== undefined && (isAhead || (last <= now && now - last < wakeAgainSeconds))) {
+      const next = isAhead ? last : last + wakeAgainSeconds;
+      if (this.#endAt(chat, next)) this.#woken.set(chat, next);
+      return false;
+    }
+    const hasRested = this.#endAt(chat, now);
+    if (hasRested) this.#woken.set(chat, now);
+    return hasRested;
+  }
+  /** False as well when something about the chat is another thing than when it was looked at. */
+  isWaiting(chat: Uuid, stands: string): boolean {
+    return this.isResting('waiting', chat) && this.whyOf(chat)?.stood === stands;
+  }
+  whyOf(chat: Uuid): Why | null {
+    return this.#all.get(`waiting/${chat}`)?.why ?? null;
   }
   #rest(rest: Rest): Rest {
     this.#all.set(`${rest.what}/${rest.chat}`, rest);

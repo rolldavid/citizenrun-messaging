@@ -1,11 +1,13 @@
+import { toBase64Url } from '../client/bytes.ts';
 import { Engine } from '../client/engine.ts';
 import type { EngineNews } from '../client/engine.ts';
 import { httpPost } from '../client/http-post.ts';
-import type { Line } from '../client/rows.ts';
+import { onScreen } from '../client/rows.ts';
+import type { ChatOnScreen, Line } from '../client/rows.ts';
 import { memoryStore } from '../client/store-memory.ts';
 import type { DeviceStore } from '../client/store.ts';
 import { ProtectedError } from '../types.ts';
-import type { OpenCore, ProtectedContent, ProtectedCore, Uuid } from '../types.ts';
+import type { OpenCore, PasskeySecret, ProtectedContent, ProtectedCore, Uuid } from '../types.ts';
 import { kit } from './kit.ts';
 import { Office, messageIdAt } from './office.ts';
 import type { OfficeOfTests } from './office.ts';
@@ -38,7 +40,11 @@ export function lyingServer(
 }
 
 /** A core that fails within when `breaks` says so, and answers nothing more after it. */
-function breakable(core: ProtectedCore, breaks: () => boolean): ProtectedCore {
+function breakable(
+  core: ProtectedCore,
+  breaks: () => boolean,
+  onCall: (name: string) => void,
+): ProtectedCore {
   const state = { isBroken: false };
   const guarded = (group: object): object =>
     new Proxy(group, {
@@ -47,6 +53,7 @@ function breakable(core: ProtectedCore, breaks: () => boolean): ProtectedCore {
         if (typeof part === 'object' && part !== null && name !== 'device') return guarded(part);
         if (typeof part !== 'function' || name === 'close') return part;
         return (...input: unknown[]): unknown => {
+          onCall(String(name));
           state.isBroken ||= breaks();
           if (state.isBroken) return Promise.reject(new ProtectedError('internal'));
           return Reflect.apply(part, group, input) as unknown;
@@ -139,6 +146,19 @@ export class WorldAt<O extends OfficeOfTests> {
 export class World extends WorldAt<Office> {
   constructor() {
     super(new Office(kit().start()));
+    this.#takeClock();
+  }
+  /** Files of tests that run as one have made a world each. The clock goes with the one that is in use. */
+  #takeClock(): void {
+    kit().goesBy?.(() => this.office.now);
+  }
+  override device(
+    name: string,
+    called?: string,
+    prepare?: (device: Device) => void,
+  ): Promise<Device> {
+    this.#takeClock();
+    return super.device(name, called, prepare);
   }
 }
 
@@ -162,6 +182,19 @@ export class Device {
   clockOff = 0;
   /** Asked before each call of the core: true breaks it. */
   coreBreaks = (): boolean => false;
+  /** How often each function of the core was called, by its last name. */
+  readonly calls = new Map<string, number>();
+  #proved: { credential: string; touch: number } | null = null;
+  /** The passkey of that number is touched: the server has the proof, and the page the secret. */
+  touch(byte: number): PasskeySecret {
+    const credential = toBase64Url(Uint8Array.of(byte));
+    this.#proved = { credential, touch: (this.#proved?.touch ?? 0) + 1 };
+    return { type: 'prf', credential, output: new Uint8Array(32).fill(byte) };
+  }
+  /** This page has just made the account. */
+  mayBegin = true;
+  /** Another core than the others have: an older application, until it is opened with the newer one. */
+  openCore: OpenCore | null = null;
   /** How often a core was opened. */
   cores = 0;
   #life = { isOver: false };
@@ -249,11 +282,13 @@ export class Device {
         this.disk = memoryStore();
       },
       close: () => Promise.resolve(),
+      ...(disk.forPasskeys !== undefined && { forPasskeys: disk.forPasskeys }),
     };
     const office = world.office.host({
       account,
       session: this.session,
       device: () => this.#engine?.core.device.device ?? '',
+      passkey: () => this.#proved,
       onFrame: (frame) => {
         const engine = life.isOver ? null : this.#engine;
         if (engine === null) return;
@@ -268,7 +303,11 @@ export class Device {
       {
         openCore: async (input) => {
           this.cores += 1;
-          return breakable(await world.openCore(input), () => this.coreBreaks());
+          return breakable(
+            await (this.openCore ?? world.openCore)(input),
+            () => this.coreBreaks(),
+            (name) => this.calls.set(name, (this.calls.get(name) ?? 0) + 1),
+          );
         },
         store,
         openPost: (device) =>
@@ -283,7 +322,10 @@ export class Device {
         onUnforeseen: (error) => world.unforeseen.push(error),
         deviceName: this.name,
       },
-      { account, deviceClass: 'ios', onNews: (news) => this.news.push(news) },
+      {
+        ...{ account, deviceClass: 'ios', mayBegin: this.mayBegin },
+        onNews: (news) => this.news.push(news),
+      },
     );
     this.#engine = engine;
     return engine;
@@ -322,5 +364,13 @@ export class Device {
     const row = this.engine.kept.chats.get(this.engine.kept.chatOf(chat));
     if (row === undefined) throw new Error('This device does not know the chat.');
     return row;
+  }
+  /** As this device draws it now, by whatever id. A page keeps it, whoever the id leads to later. */
+  shown(chat: Uuid): ChatOnScreen {
+    const { kept } = this.engine;
+    const row = kept.chats.get(kept.chatOf(chat));
+    return row === undefined
+      ? { kind: 'dm', chat, person: null }
+      : { ...onScreen(row, this.account), chat };
   }
 }

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::chats::{ChangeInput, DeviceRef, Envelope, JoinInput, SealInput, StartInput, Stopped};
 use crate::core::{Core, LearnInput, RecallNote, Record};
@@ -468,6 +469,18 @@ impl Core {
                 let opens = self.recovery_check(&of.held.0, &of.passkey.0, &of.copy.0, of.now)?;
                 Ok(json!({ "opens": opens }))
             }
+            "recovery.sealHere" => {
+                let mut of: SealHere = read(input)?;
+                let key = <[u8; 32]>::try_from(of.key.0.as_slice()).map(Zeroizing::new);
+                of.key.0.zeroize();
+                let key = key.map_err(|_| Error::Malformed)?;
+                Ok(json!({ "value": answer(self.recovery_seal_here(&of.name, &key)?)? }))
+            }
+            "recovery.openHere" => {
+                let of: OpenHere = read(input)?;
+                let key = self.recovery_open_here(&of.held.0, &of.name, &of.sealed.0, of.now)?;
+                Ok(json!({ "value": answer(Raw(key.to_vec()))? }))
+            }
             "recovery.remove" => {
                 let of: OffList = read(input)?;
                 with_copy(self.recovery_remove(&of.device.0, of.touch.as_ref(), of.now)?)
@@ -589,6 +602,18 @@ struct Turn {
 #[derive(Deserialize)]
 struct LetGo {
     held: Uid,
+}
+#[derive(Deserialize)]
+struct SealHere {
+    name: String,
+    key: Raw,
+}
+#[derive(Deserialize)]
+struct OpenHere {
+    held: Uid,
+    name: String,
+    sealed: Raw,
+    now: u64,
 }
 #[derive(Deserialize)]
 struct Check {

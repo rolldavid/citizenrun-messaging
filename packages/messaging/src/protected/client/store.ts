@@ -7,6 +7,8 @@
 // store of keys; in a browser by the browser itself, under a key that cannot be taken out. In a browser
 // that is used only for now, that key goes with the tab.
 
+import type { StoreKey, Uuid } from '../types.ts';
+
 export const TABLES = [
   /** Records of the core, sealed by it. Those of a chat stand in the group `chat/<chat>`. */
   'core',
@@ -50,8 +52,18 @@ export type StoreErrorCode =
   | 'closed'
   /** Made by a newer version of the application. */
   | 'too_new'
+  /** Made by a version from before the first one anybody was given. Its rows lack what is needed now. */
+  | 'too_old'
   /** A row was changed from outside, or its key is gone. */
   | 'damaged'
+  /** The server's part of the key is not here. The rows stay as they are, and it is tried again. */
+  | 'part_missing'
+  /** The person has signed out everywhere: the server gives its part only after a proof. */
+  | 'part_aside'
+  /** The same, and the time for a proof is over. Nothing opens these rows any more. */
+  | 'part_over'
+  /** What the server gave is not its part of this key. The rows themselves may be whole. */
+  | 'part_wrong'
   /** Anything else. Nothing of the transaction is stored. */
   | 'failed';
 
@@ -77,10 +89,22 @@ export interface DeviceStore {
    * far as the system keeps its word.
    */
   write(changes: readonly StoreChange[]): Promise<void>;
+  /**
+   * Only of a store whose key has the server's part. With one of these passkeys of the own list, sealed for by
+   * `recovery.sealHere`, it opens without that part. Asked at each start and whenever a passkey came or went;
+   * it writes only when something changed, and forgets those that are not named.
+   */
+  readonly forPasskeys?: (
+    passkeys: readonly Uuid[],
+    seal: (name: string, key: Uint8Array) => Promise<readonly StoreKey[]>,
+  ) => Promise<void>;
   /** Takes everything away: the person has signed out. The store is closed after it. */
   erase(): Promise<void>;
   close(): Promise<void>;
 }
 
-/** The layout of the rows. A store with a higher number is left alone. */
-export const STORE_VERSION = 1;
+/**
+ * The layout of the rows. A store with another number is left alone: nothing in a row is optional because
+ * an earlier version lacked it. Whoever changes a row later says here how the rows of before get it.
+ */
+export const STORE_VERSION = 2;

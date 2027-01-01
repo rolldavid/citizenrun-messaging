@@ -974,10 +974,14 @@ impl Shelf {
     pub fn doubt(&mut self) {
         self.doubts.append(&mut self.made);
     }
-    /// It is known what the server has under this number.
-    pub fn settle(&mut self, number: u32) {
-        self.doubts.remove(&number);
-        self.made.remove(&number);
+    /// It is known what the server has under this number. What was made since the doubt has not gone there yet.
+    pub fn settle(&mut self, number: u32, was_in_doubt: bool) {
+        let of = if was_in_doubt {
+            &mut self.doubts
+        } else {
+            &mut self.made
+        };
+        of.remove(&number);
     }
 
     /// Whether this device knew another front that was as new as this one, or newer.

@@ -50,10 +50,19 @@ describe('a device whose clock is days behind', () => {
     const chat = await ann.engine.begin(ben.account);
     await ann.write(chat, 'hello');
     await world.pass(60);
-    expect(await deviceOf(ann)).toMatchObject({ isClockWrong: true });
+    // One list alone may be wrong itself, or false.
+    expect(await deviceOf(ann)).toMatchObject({ isClockWrong: false });
     expect((await ann.engine.kept.outgoing(chat))[0]).toMatchObject({
       state: 'waiting',
       waitsFor: { reason: 'lists_missing' },
+    });
+    const cleo = await world.device('cleo');
+    await ann.write(await ann.engine.begin(cleo.account), 'hello');
+    await world.pass(3_600);
+    expect(await deviceOf(ann)).toMatchObject({ isClockWrong: true });
+    expect((await ann.engine.kept.outgoing(chat))[0]).toMatchObject({
+      state: 'waiting',
+      waitsFor: { reason: 'clock_wrong' },
     });
     expect(ann.engine.state).toBe('ready');
     ann.clockOff = 0;

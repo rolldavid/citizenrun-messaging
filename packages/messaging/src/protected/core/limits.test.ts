@@ -90,6 +90,7 @@ const SAME: Record<string, number> = {
   LOG_PROOF: BYTES.logProof,
   RECOVERY_KEY: BYTES.recoveryKey,
   COPY_KEY: BYTES.copyKey,
+  STORE_KEY: BYTES.storeKey,
   BODY: BYTES.body,
 };
 /** Nobody outside the core goes by these. A new one is put here or above, never left out. */

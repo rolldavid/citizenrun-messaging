@@ -27,6 +27,9 @@ use crate::state::{DeviceState, Keys};
 use crate::wire::{Format, Hash, Id, Reader, Writer};
 
 const SEALED_KEY: &str = "recovery key";
+const STORE_KEY: &str = "store key";
+/// The longest name of a store.
+const STORE_NAME: usize = 256;
 
 /// What the passkey gave for the fixed input.
 #[derive(Deserialize)]
@@ -210,6 +213,11 @@ pub struct EntryWithCopy {
     pub copy: Option<CopyKeys>,
 }
 #[derive(Debug, Serialize)]
+pub struct StoreKey {
+    pub device: Uid,
+    pub sealed: Raw,
+}
+#[derive(Serialize)]
 pub struct SealedPasskey {
     pub device: Uid,
     pub credential: String,
@@ -364,6 +372,11 @@ fn seal_key(
         .vec(&sealed.kem)
         .vec(&sealed.sealed)
         .done())
+}
+
+fn store_head(account: &Id, passkey: &Id, name: &str) -> Vec<u8> {
+    let head = Writer::new(Format::StoreKey).raw(account).raw(passkey);
+    head.vec(name.as_bytes()).done()
 }
 
 fn open_key(crypto: &Crypto, account: &Id, bytes: &[u8], passkey: &FromPasskey) -> Result<Opened> {
@@ -725,6 +738,58 @@ impl Core {
         Ok(key.ok().filter(|_| opens).map(|key| (opened.device, key)))
     }
 
+    /// A key of the client's own store, sealed for every passkey of the own list. It stays beside that
+    /// store: with one of them it opens there without a server. `name` says which store it is for.
+    pub fn recovery_seal_here(&self, name: &str, key: &Key) -> Result<Vec<StoreKey>> {
+        self.must_be_active()?;
+        if name.len() > STORE_NAME {
+            return Err(Error::Malformed);
+        }
+        let (own, account) = (self.own()?, self.known.account);
+        let mut sealed = Vec::new();
+        for passkey in own.recovery() {
+            // One of an older core has none.
+            let Some(public) = own.copy_key(&passkey.device) else {
+                continue;
+            };
+            let head = store_head(&account, &passkey.device, name);
+            let one = self
+                .crypto
+                .hpke_seal(public, STORE_KEY, &head, key.as_slice())?;
+            let bytes = Writer::default().raw(&head).vec(&one.kem).vec(&one.sealed);
+            sealed.push(StoreKey {
+                device: Uid(passkey.device),
+                sealed: Raw(bytes.done()),
+            });
+        }
+        Ok(sealed)
+    }
+    /// Asks nothing of the list: the records of this device may lie in the very store that is closed.
+    pub fn recovery_open_here(
+        &mut self,
+        held: &Id,
+        name: &str,
+        sealed: &[u8],
+        now: u64,
+    ) -> Result<Key> {
+        let mut r = Reader::new(Format::StoreKey, sealed, max::STORE_KEY)?;
+        let (account, device) = (r.id()?, r.id()?);
+        let theirs = r.vec()? != name.as_bytes() || account != self.known.account;
+        let one = Sealed {
+            kem: r.vec()?.to_vec(),
+            sealed: r.vec()?.to_vec(),
+        };
+        r.end()?;
+        let held = self.held(held, now)?;
+        let head = store_head(&self.known.account, &device, name);
+        let private = &held.passkey.pair.private;
+        let plain = self.crypto.hpke_open(private, STORE_KEY, &head, &one);
+        self.held.push(held);
+        let plain = Zeroizing::new(plain.filter(|_| !theirs).ok_or(Error::ArchiveDamaged)?);
+        let key = <[u8; 32]>::try_from(plain.as_slice()).map_err(|_| Error::ArchiveDamaged)?;
+        Ok(Zeroizing::new(key))
+    }
+
     pub fn recovery_remove(
         &mut self,
         device: &Id,
@@ -1018,10 +1083,6 @@ impl Core {
             return Ok(false);
         };
         let opens = self.take_key(key)?;
-        // This key may open the front that nothing here could read. What it names would be left out.
-        if let Some(copy) = self.recovery.copy.as_mut().filter(|_| opens) {
-            copy.shelf.is_known &= copy.written_at > 0 || copy.shelf.front.is_none();
-        }
         self.save_recovery()?;
         Ok(opens)
     }
@@ -1068,6 +1129,10 @@ impl Core {
                 }
                 copy.is_split |= contradicts;
                 copy.next = None;
+                // It may open the front that nothing here could read. What that names would be left out.
+                if !contradicts {
+                    copy.shelf.is_known &= copy.written_at > 0 || copy.shelf.front.is_none();
+                }
                 if shows_own {
                     self.confirm_key();
                 }
@@ -1205,7 +1270,9 @@ impl Core {
             return Err(Error::Malformed);
         }
         let shelf = &self.copy_mut()?.shelf;
-        if !shelf.doubts.contains_key(&number) && !shelf.made.contains_key(&number) {
+        // Asked before the read, for that may end the doubt itself.
+        let was_in_doubt = shelf.doubts.contains_key(&number);
+        if !was_in_doubt && !shelf.made.contains_key(&number) {
             return Ok(());
         }
         // The very one, one made before it under the same revision, or one of another device.
@@ -1214,7 +1281,7 @@ impl Core {
             Ok(_) | Err(Error::ArchiveOlder | Error::CopyKeyUnavailable) => {}
             Err(error) => return Err(error),
         }
-        self.copy_mut()?.shelf.settle(number);
+        self.copy_mut()?.shelf.settle(number, was_in_doubt);
         self.save_recovery()
     }
 

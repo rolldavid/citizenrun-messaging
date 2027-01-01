@@ -1,6 +1,6 @@
 {
   "name": "@citizenrun/messaging",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Rules and shapes of direct messages, private groups and moderated discussions",
   "license": "Apache-2.0",
   "type": "module",

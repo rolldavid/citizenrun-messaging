@@ -5,17 +5,62 @@ mod world;
 
 use std::collections::BTreeMap;
 
-use protected_core::copy::CopyKey;
+use protected_core::copy::{check, CopyKey};
 use protected_core::core::{Core, LearnInput, Record};
 use protected_core::crypto::Crypto;
 use protected_core::error::Error;
 use protected_core::json::{Raw, Uid};
 use protected_core::limits::{max, COPY_PUBLIC, PASSKEY_HELD};
-use protected_core::lists::{claims, Action, Class, List};
+use protected_core::lists::{claims, Action, Class, Head, List};
 use protected_core::recovery::*;
 use protected_core::state::DeviceState;
 use protected_core::wire::id_of;
 use world::*;
+
+#[test]
+fn a_passkey_opens_the_key_of_a_store_without_the_records_in_it() {
+    let mut world = World::new();
+    let secret = key();
+    assert_eq!(
+        world.devices[0]
+            .recovery_seal_here("one", &secret)
+            .unwrap()
+            .len(),
+        0
+    );
+    let two = [world.add_passkey(0, 9), world.add_passkey(0, 8)];
+    let sealed = world.devices[0].recovery_seal_here("one", &secret).unwrap();
+    assert_eq!(sealed.iter().map(|one| one.device).collect::<Vec<_>>(), two);
+    let mine = &sealed[0].sealed.0;
+    println!("a sealed key of a store is {} bytes", mine.len());
+    assert!(mine.len() < max::STORE_KEY);
+
+    // A page that has nothing but the account.
+    let account = world.devices[0].account();
+    let mut fresh = device(Uid(account));
+    let (held, other) = (hold(&mut fresh, 9), hold(&mut fresh, 8));
+    for _ in 0..2 {
+        let opened = fresh.recovery_open_here(&held, "one", mine, NOW).unwrap();
+        assert_eq!(opened, secret);
+    }
+    let damaged = Err(Error::ArchiveDamaged);
+    assert_eq!(fresh.recovery_open_here(&other, "one", mine, NOW), damaged);
+    assert_eq!(fresh.recovery_open_here(&held, "two", mine, NOW), damaged);
+    for byte in [6, 22, 38, 60, 1_100, mine.len() - 1] {
+        let mut changed = mine.clone();
+        changed[byte] ^= 1;
+        assert!(fresh
+            .recovery_open_here(&held, "one", &changed, NOW)
+            .is_err());
+    }
+    let late = NOW + PASSKEY_HELD + 1;
+    let over = fresh.recovery_open_here(&held, "one", mine, late);
+    assert_eq!(over, Err(Error::PasskeyCancelled));
+    // Another account with the same passkey.
+    let mut ben = device(Uid([7; 16]));
+    let held = hold(&mut ben, 9);
+    assert_eq!(ben.recovery_open_here(&held, "one", mine, NOW), damaged);
+}
 
 #[test]
 fn is_ready_only_after_the_passkey_opened_it_and_a_front_is_there() {
@@ -986,6 +1031,93 @@ fn a_front_that_a_closing_page_cannot_send_is_refused() {
     assert_eq!(long, Some(Error::Malformed));
 }
 
+/// As long as the client may make one: the server takes it, and another device reads it.
+#[test]
+fn a_piece_holds_half_a_megabyte_of_lines() {
+    let (mut world, by, b) = two_with_a_piece();
+    let lines = text(&"a".repeat(512 * 1024 - 40));
+    world.seen(0).unwrap();
+    world.piece(0, 3, &lines);
+    world.front(0, "a large one");
+    let c = Crypto::default();
+    let head = Head::read(&c, &world.list().bytes(&c).unwrap()).unwrap();
+    let bytes = &world.pieces[&3].bytes.0;
+    assert!(bytes.len() < 512 * 1024 + 16 * 1024);
+    assert!(check(&c, &head, bytes).is_ok());
+    world.seen(b).unwrap();
+    assert_eq!(world.read(b, 3).unwrap(), lines);
+    let (back, _) = world.comes(by, 9);
+    assert_eq!(world.read(back, 3).unwrap(), lines);
+}
+
+/// A front never forgets a number, so small pieces that are joined give their numbers back only when they are
+/// emptied and written again. The large one goes first, and the small ones are emptied by a later request.
+#[test]
+fn small_pieces_are_joined_and_their_numbers_used_again() {
+    let (mut world, by, b) = two_with_a_piece();
+    world.seen(b).unwrap();
+    world.piece(b, 3, &text("three"));
+    world.front(b, "small ones");
+    let size = world.pieces[&0].bytes.0.len();
+    let old = world.pieces.clone();
+    let line = |body: &str| text(body).trim_matches(['[', ']']).to_owned();
+    let joined = format!("[{},{},{}]", line("one"), line("two"), line("three"));
+
+    world.piece(b, 1, &joined);
+    world.front(b, "small ones");
+    // The phone may be lost now: whoever comes back has some lines twice, and none is missing.
+    let (back, _) = world.comes(by, 9);
+    assert_eq!(world.read(back, 1).unwrap(), joined);
+    assert_eq!(world.read(back, 3).unwrap(), text("three"));
+
+    world.piece(b, 2, "[]");
+    world.piece(b, 3, "[]");
+    world.front(b, "small ones");
+    assert_eq!(world.pieces[&0].bytes.0.len(), size);
+    world.piece(b, 2, &text("new ones"));
+    world.front(b, "small ones");
+    assert_eq!(world.pieces[&0].bytes.0.len(), size);
+    let (back, _) = world.comes(by, 9);
+    let core = &mut world.devices[back];
+    // What stood there before does not come back.
+    let before = core.recovery_read(2, &old[&2].bytes.0).err();
+    assert_eq!(before, Some(Error::ArchiveOlder));
+    let parts = [(1, joined), (2, text("new ones")), (3, "[]".into())];
+    for (number, lines) in parts {
+        assert_eq!(world.read(back, number).unwrap(), lines);
+    }
+}
+
+/// Every place in the front is taken. A new number is refused then and stops nothing, once it is given up, and
+/// a number that is there takes new texts as before.
+#[test]
+fn a_full_front_takes_new_texts_under_the_numbers_it_has() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.seen(0).unwrap();
+    let core = &mut world.devices[0];
+    let full = |core: &mut Core| core.recovery_front(&"a".repeat(6 * 1024), NOW);
+    let empty = full(core).unwrap().bytes.0.len();
+    // Each number costs 56 bytes, so many fit beside 6 KB of the client's own.
+    let last = u32::try_from((max::ARCHIVE_FRONT - empty) / 56).unwrap();
+    println!("{last} pieces");
+    assert!((650..750).contains(&last));
+    for number in 1..=last {
+        core.recovery_piece(number, 1, "[]", NOW).unwrap();
+    }
+    let front = full(core).unwrap();
+    core.recovery_taken(front.revision).unwrap();
+
+    core.recovery_piece(last + 1, 1, "[]", NOW).unwrap();
+    assert_eq!(full(core).err(), Some(Error::ArchiveFull));
+    core.recovery_found(last + 1, None).unwrap();
+    let piece = core.recovery_piece(1, 2, &text("goes on"), NOW).unwrap();
+    let front = full(core).unwrap();
+    world.pieces.extend([(0, front), (1, piece)]);
+    let (back, _) = world.comes(by, 9);
+    assert_eq!(world.read(back, 1).unwrap(), text("goes on"));
+}
+
 #[test]
 fn comes_back_into_a_full_list_in_the_place_of_one_the_person_picks() {
     let mut world = World::new();
@@ -1267,6 +1399,71 @@ fn a_doubt_keeps_no_device_on_the_list() {
     has_all(&mut world, by);
 }
 
+/// The client made the next piece under the number before it asked what the server has there.
+#[test]
+fn a_piece_made_since_the_doubt_outlives_its_answer() {
+    for (number, arrived) in [(2, false), (2, true), (3, false), (3, true)] {
+        for reads in [true, false] {
+            let (mut world, by, b) = two_with_a_piece();
+            let revision = if number == 2 { 2 } else { 1 };
+            let first = lost(&mut world, b, number, revision);
+            world.seen(b).unwrap();
+            let revision = revision + u32::from(arrived);
+            if arrived {
+                world.pieces.insert(number, first);
+            }
+            let core = &mut world.devices[b];
+            let made = core.recovery_piece(number, revision, &text("of now"), NOW);
+            let there = world.pieces.get(&number).map(|piece| &piece.bytes.0[..]);
+            if let Some(bytes) = there.filter(|_| reads && arrived) {
+                core.recovery_read(number, bytes).unwrap();
+            } else {
+                core.recovery_found(number, there).unwrap();
+            }
+            let front = core.recovery_front("goes on", NOW).unwrap();
+            // Both go in one request.
+            world
+                .pieces
+                .extend([(number, made.unwrap()), (0, front.clone())]);
+            core.recovery_taken(front.revision).unwrap();
+            world.again(b);
+            world.seen(0).unwrap();
+            has_all(&mut world, by);
+        }
+    }
+}
+
+/// The core cannot know that a piece it made was never sent. The client gives it up before the next front, here
+/// without a new start in between, which would put it in doubt by itself.
+#[test]
+fn a_piece_that_is_not_sent_is_given_up_before_the_next_front() {
+    for in_doubt in [true, false] {
+        for looks in [true, false] {
+            let (mut world, by, b) = two_with_a_piece();
+            if in_doubt {
+                lost(&mut world, b, 2, 2);
+            }
+            world.seen(b).unwrap();
+            let there = world.pieces[&2].bytes.0.clone();
+            let front = world.pieces[&0].bytes.0.clone();
+            let core = &mut world.devices[b];
+            core.recovery_piece(2, 3, &text("never sent"), NOW).unwrap();
+            if in_doubt {
+                core.recovery_found(2, Some(&there)).unwrap();
+            }
+            if looks {
+                core.recovery_seen(Some(&front)).unwrap();
+            }
+            core.recovery_found(2, Some(&there)).unwrap();
+            let front = core.recovery_front("goes on", NOW).unwrap();
+            core.recovery_taken(front.revision).unwrap();
+            world.pieces.insert(0, front);
+            world.seen(0).unwrap();
+            has_all(&mut world, by);
+        }
+    }
+}
+
 /// Written twice under one revision, for the first answer was lost: the first one is there.
 #[test]
 fn the_first_of_two_that_were_made_for_one_revision_is_named_when_it_arrived() {
@@ -1327,6 +1524,13 @@ fn a_look_at_the_front_brings_the_doubt_without_a_new_start() {
         assert_eq!(core.recovery_found(0, None), Err(Error::Malformed));
         core.recovery_found(7, None).unwrap();
         assert!(core.recovery_front("", NOW).is_ok());
+        // Who makes the next key looks as well.
+        core.recovery_piece(7, 1, &text("lost"), NOW).unwrap();
+        core.recovery_turn(1, front.as_deref()).unwrap();
+        let view = core.recovery_state(NOW).unwrap().copy.unwrap();
+        assert_eq!(view.in_doubt, [7]);
+        core.recovery_found(7, None).unwrap();
+        core.recovery_seen(front.as_deref()).unwrap();
         // The server refused one before anybody looked, or said yes to it.
         core.recovery_piece(7, 1, &text("lost"), NOW).unwrap();
         core.recovery_found(7, None).unwrap();

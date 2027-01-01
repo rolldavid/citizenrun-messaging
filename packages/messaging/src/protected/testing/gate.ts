@@ -10,6 +10,8 @@ import type { ProtectedRoute, UnixSeconds, Uuid } from '../types.ts';
 const SMALL = 65_536;
 /** What a new chat, a new period and a change carry. */
 const CHANGE = 2_000_000;
+/** Keys of the copy for everybody on the list, and a few of its pieces. */
+const COPY = 256 * 1_024;
 
 type Kind = 'read' | 'send' | 'write' | 'devices' | 'packages' | 'reports';
 const PER_MINUTE: Readonly<Record<Kind, number>> = {
@@ -27,6 +29,7 @@ const ROUTES: Partial<Record<ProtectedRoute, Shape>> = {
   'GET /chat-devices': { kind: 'read', answer: shapes.ProtectedDevicesSchema },
   'POST /chat-devices/entries': {
     kind: 'devices',
+    most: COPY,
     body: shapes.ProtectedEntryBodySchema,
     answer: shapes.ProtectedEntryTakenSchema,
   },
@@ -50,7 +53,21 @@ const ROUTES: Partial<Record<ProtectedRoute, Shape>> = {
   },
   'POST /chat-devices/proofs': { kind: 'devices', answer: shapes.ProtectedProofValueSchema },
   'POST /chat-devices/proofs/answer': { kind: 'devices', body: shapes.ProtectedProofBodySchema },
-  'POST /chat-devices/reset': { kind: 'devices', body: shapes.ProtectedResetBodySchema },
+  'POST /chat-devices/reset': {
+    kind: 'devices',
+    most: COPY,
+    body: shapes.ProtectedResetBodySchema,
+  },
+  'GET /chat-copy': { kind: 'read', answer: shapes.ProtectedCopiesSchema },
+  'GET /chat-copy/keys': { kind: 'read', answer: shapes.ProtectedCopyKeysSchema },
+  'GET /chat-copy/fronts': { kind: 'read', answer: shapes.ProtectedCopyFrontsSchema },
+  'GET /chat-copy/pieces': { kind: 'read', answer: shapes.ProtectedCopyPiecesSchema },
+  'POST /chat-copy': { kind: 'devices', most: COPY, body: shapes.ProtectedCopyBodySchema },
+  'POST /chat-copy/pieces': {
+    kind: 'write',
+    most: COPY,
+    body: shapes.ProtectedCopyPiecesBodySchema,
+  },
   'POST /chat-identities': {
     kind: 'read',
     body: shapes.ProtectedIdentitiesBodySchema,

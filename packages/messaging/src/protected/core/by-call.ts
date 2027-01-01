@@ -198,6 +198,9 @@ export function openBy(connect: () => CoreDoor): OpenCore {
         begin: (now) => ask('recovery.begin', { now }),
         create: (held, now, touch = null) => ask('recovery.create', { held, touch, now }),
         check: (held, given, now) => ask('recovery.check', { held, ...given, now }),
+        sealHere: (name, key) => value('recovery.sealHere', { name, key }),
+        openHere: (held, name, sealed, now) =>
+          value('recovery.openHere', { held, name, sealed, now }),
         remove: (device, now, touch = null) => ask('recovery.remove', { device, touch, now }),
         open: (sealed, now) => ask('recovery.open', { sealed, now }),
         turn: (given) => ask('recovery.turn', given),

@@ -249,7 +249,12 @@ export class Desk implements OfficeOfTests {
       accept: (conversation) =>
         this.#during(async () => {
           if (this.fault('accept', me.device()) !== null) throw new Error('no answer');
-          const input = { viewerId: me.account, conversationId: conversation ?? '' };
+          // The application's route has the conversation in its path. Without one it cannot be asked.
+          if (conversation === null) {
+            this.broken.push('accept without a conversation');
+            throw new Error('no answer');
+          }
+          const input = { viewerId: me.account, conversationId: conversation };
           const done = await this.db.transaction((tx) => acceptConversation(tx, input));
           if (!done.ok) no(done.code);
           await this.#sendFrames();

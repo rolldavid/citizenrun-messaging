@@ -87,7 +87,7 @@ describe('two people and the rules of the server', () => {
     expect(await wordsOf(ann, chat)).toEqual(['first', 'a1', 'b1', 'a2', 'b2', 'a3', 'b3']);
     expect(await wordsOf(ben, chat)).toEqual(await wordsOf(ann, chat));
     // What an answer says about reading was said when the screen showed the text.
-    await ann.engine.markRead(chat, ann.chat(chat).last?.place ?? 0);
+    await ann.engine.markRead(chat, { chat: chat, order: ann.chat(chat).last?.place ?? 0 });
     await world.settled();
     world.office.asked();
     await ann.write(chat, 'one more');
@@ -343,7 +343,7 @@ describe('"Start fresh", after every device of somebody is lost', () => {
     await world.pass(60);
     // This device knows nobody yet, and the server's word that it was a chat before is not enough.
     expect(await chats.list(null)).toMatchObject([{ chat, isRequest: true }]);
-    await chats.accept({ chat });
+    await chats.accept({ chat: again.shown(chat) });
     await again.write(chat, 'I am');
     await world.pass(60);
     expect(await ann.reads(chat)).toEqual([
@@ -353,7 +353,11 @@ describe('"Start fresh", after every device of somebody is lost', () => {
       'other: I am',
     ]);
     expect((await again.reads(chat)).slice(-2)).toEqual(['other: are you back', 'me: I am']);
-    const thread = await chatsOf(ann.engine).thread({ chat, before: null, limit: 50 });
+    const thread = await chatsOf(ann.engine).thread({
+      chat: ann.shown(chat),
+      before: null,
+      limit: 50,
+    });
     expect(thread?.people[0]?.changedAt).not.toBeNull();
     // The lost phone is out of the group.
     expect((await world.office.queue(chat)).period).toBe(1);
@@ -419,7 +423,7 @@ describe('"Start fresh", after every device of somebody is lost', () => {
     const chats = chatsOf(again.engine);
     await chats.startFresh(null);
     expect(await chats.list(null)).toMatchObject([{ chat, state: 'request', isRequest: true }]);
-    await chats.accept({ chat });
+    await chats.accept({ chat: again.shown(chat) });
     await again.write(chat, 'I could not read that');
     await world.pass(60);
     expect((await ann.reads(chat)).slice(-1)).toEqual(['other: I could not read that']);
@@ -477,13 +481,15 @@ describe('"Start fresh", after every device of somebody is lost', () => {
 describe('how far somebody has read, and "Delete conversation"', () => {
   const listOf = (who: Device) => chatsOf(who.engine).list(null);
   const readAll = async (world: WorldAt<Desk>, who: Device, chat: Uuid): Promise<void> => {
-    await who.engine.markRead(chat, who.chat(chat).last?.place ?? 0);
+    await who.engine.markRead(chat, { chat: chat, order: who.chat(chat).last?.place ?? 0 });
     await world.pass(5);
   };
   const isRead = async (who: Device, chat: Uuid): Promise<boolean> => {
-    const [row] = await listOf(who);
-    if (row?.chat !== chat) throw new Error('no chat');
-    return (row.otherReadPlace ?? 0) >= (who.chat(chat).last?.place ?? Infinity);
+    const ask = { chat: who.shown(chat), before: null, limit: 50 };
+    const thread = await chatsOf(who.engine).thread(ask);
+    if (thread === null) throw new Error('no chat');
+    const own = thread.lines.findLast((line) => line.type === 'text' && line.isOwn);
+    return own?.type === 'text' && own.isSeen;
   };
 
   it('is seen by the other one once the chat is accepted', async () => {
@@ -573,7 +579,7 @@ describe('how far somebody has read, and "Delete conversation"', () => {
     await ben.restart();
     expect(await listOf(ben)).toEqual([]);
     await ann.engine.sync();
-    expect(await listOf(ann)).toMatchObject([{ chat, state: 'active', otherReadPlace: null }]);
+    expect(await listOf(ann)).toMatchObject([{ chat, state: 'active' }]);
   });
 
   /** Ann has asked, and Ben has declined. */
@@ -636,42 +642,74 @@ describe('how far somebody has read, and "Delete conversation"', () => {
     ]);
   });
 
-  it('is one chat when both begin another at the same moment', async () => {
-    const all: Awaited<ReturnType<typeof declined>>[] = [];
-    await sideBySide(12, async () => all.push(await declined()));
-    for (const { world } of all) await world.pass(31 * 86_400);
-    // The day is over in every world, so the declined ones go now, and not while somebody writes. What
-    // the server does when they still stand has a test of its own, on its rules.
-    for (const { ann } of all) await ann.engine.sync();
-    expect(await db().$count(sql`conversations`, sql`status = 'declined'`)).toBe(0);
-    await sideBySide(all.length, async (at) => {
-      const { world, ann, ben, chat } = all[at - 1] ?? (await declined());
-      world.office.asked();
-      const texts = [
-        [ann, 'from ann'],
-        [ben, 'from ben'],
-      ] as const;
-      await Promise.all(
-        (at % 2 === 0 ? texts : texts.toReversed()).map(([who, text]) =>
-          who.engine.send({ chat, message: world.newMessage(), content: say(text) }),
-        ),
-      );
-      await world.pass(120);
-      // Each begins once, and once more at most after the other was faster: it takes keys each time.
-      const begun = world.office.asked().filter((route) => route === 'POST /protected-chats');
-      expect(begun.length).toBeLessThanOrEqual(4);
-      for (const who of [ann, ben]) {
-        const [one, ...others] = await listOf(who);
-        expect(others).toEqual([]);
-        if (one?.isRequest === true) await who.engine.accept(one.chat);
-      }
-      await world.pass(120);
-      const [anns, bens] = [await listOf(ann), await listOf(ben)];
-      expect(anns[0]?.chat).toBe(bens[0]?.chat);
-      expect((await wordsOf(ben, chat)).sort()).toEqual(['from ann', 'from ben']);
-      expect(await wordsOf(ann, chat)).toEqual(['hello', ...(await wordsOf(ben, chat))]);
-    });
-  });
+  it.each([
+    ['has been dropped', true],
+    ['still stands', false],
+  ])(
+    'is one chat when both begin another at the same moment and the old one %s',
+    async (_name, isDropped) => {
+      const all: Awaited<ReturnType<typeof declined>>[] = [];
+      await sideBySide(24, async () => all.push(await declined()));
+      for (const { world } of all) await world.pass(31 * 86_400);
+      // The first request of a day drops what is over, but for a world in which it is still yesterday.
+      if (isDropped) await all[0]?.ann.engine.look();
+      else newWorld();
+      await sideBySide(all.length, async (at) => {
+        const { world, ann, ben, chat } = all[at - 1] ?? (await declined());
+        // Requests are under way for as long as they like, there and back.
+        let seed = at;
+        world.office.onItsWay = () => {
+          seed = (seed * 48_271) % 2_147_483_647;
+          const wait = seed % 3 === 0 ? seed % 40 : 0;
+          return new Promise((resolve) => {
+            setTimeout(resolve, wait);
+          });
+        };
+        world.office.asked();
+        const texts = [
+          [ann, 'from ann'],
+          [ben, 'from ben'],
+        ] as const;
+        await Promise.all(
+          (at % 2 === 0 ? texts : texts.toReversed()).map(([who, text]) =>
+            who.engine.send({ chat, message: world.newMessage(), content: say(text) }),
+          ),
+        );
+        await world.pass(120);
+        // Each begins once, and once more at most after the other was faster: it takes keys each time.
+        const begun = world.office.asked().filter((route) => route === 'POST /protected-chats');
+        expect(begun.length).toBeLessThanOrEqual(4);
+        for (const who of [ann, ben]) {
+          const [one, ...others] = await listOf(who);
+          expect(others).toEqual([]);
+          if (one?.isRequest === true) await who.engine.accept(one.chat);
+        }
+        await world.pass(120);
+        const [anns, bens] = [await listOf(ann), await listOf(ben)];
+        expect(anns[0]?.chat).toBe(bens[0]?.chat);
+        // Hers may have gone into the chat that he had declined. Then it says that it may not have been read,
+        // and goes again when she wants it to.
+        if (!(await wordsOf(ben, chat)).includes('from ann')) {
+          expect(isDropped).toBe(false);
+          const thread = await chatsOf(ann.engine).thread({
+            chat: ann.shown(chat),
+            before: null,
+            limit: 9,
+          });
+          const [message] = (thread?.lines ?? []).flatMap((line) =>
+            line.type === 'text' && line.mayBeUnread && line.time > world.office.now - 3_600
+              ? [line.message]
+              : [],
+          );
+          await chatsOf(ann.engine).sendAgain({ message: message ?? '' });
+          await world.pass(60);
+        }
+        expect((await wordsOf(ben, chat)).sort()).toEqual(['from ann', 'from ben']);
+        const words = await wordsOf(ann, chat);
+        expect([...new Set(words)].sort()).toEqual(['from ann', 'from ben', 'hello']);
+      });
+    },
+  );
 });
 
 describe('a second device of the same person', () => {
@@ -743,10 +781,10 @@ describe('a second device of the same person', () => {
     const { world, ann, ben, chat, web } = await linked();
     await ben.write(chat, 'news');
     await world.pass(30);
-    await web.engine.markRead(chat, web.chat(chat).last?.place ?? 0);
+    await web.engine.markRead(chat, { chat: chat, order: web.chat(chat).last?.place ?? 0 });
     await world.pass(30);
     expect(ann.chat(chat).unread).toBe(0);
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await world.pass(30);
     expect(await web.reads(chat)).toEqual([]);
   });

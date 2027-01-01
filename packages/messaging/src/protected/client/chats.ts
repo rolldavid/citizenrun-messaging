@@ -13,7 +13,8 @@ import { AskedError } from './one-of-many.ts';
 import type { Engine as AskedEngine, OneOfMany } from './one-of-many.ts';
 import { PostError } from './post.ts';
 import { StoreError } from './store.ts';
-import { listView, threadView } from './views.ts';
+import type { ChatOnScreen, LineStand } from './rows.ts';
+import { listView, peopleOf, threadView } from './views.ts';
 import type {
   ChatView,
   DeviceView,
@@ -32,19 +33,23 @@ export interface ProtectedChats {
   device: (ask: null) => Promise<ThisDevice>;
   /** Without chats of blocked people, newest first. */
   list: (ask: null) => Promise<ChatView[]>;
-  /** The newest page, or the one before a line. Null: this device has no such chat to show. */
-  thread: (ask: { chat: Uuid; before: number | null; limit: number }) => Promise<ThreadView | null>;
-  /** The chat with somebody, a new one if there is none. The server hears of it with the first text. */
-  chatWith: (ask: { person: Uuid }) => Promise<Uuid>;
+  // Whatever is said about a chat names it as the screen did (`ChatView.onScreen`). When the id leads to a
+  // chat with somebody else by then, each of these fails with `wrong_person`: nothing was done, and no
+  // line of it is given. The screen reads the list again.
 
-  /**
-   * Answered when it is on this device. The same id again changes nothing. `person`: the one whose name
-   * stands over the chat on the screen; null in a group. Fails with `wrong_person` when the chat is with
-   * somebody else.
-   */
+  /** The newest page, or the one before a line. Null: this device has no such chat to show. */
+  thread: (ask: {
+    chat: ChatOnScreen;
+    /** `stands` of the first line there is. */
+    before: LineStand | null;
+    limit: number;
+  }) => Promise<ThreadView | null>;
+  /** The chat with somebody, a new one if there is none. The server hears of it with the first text. */
+  chatWith: (ask: { person: Uuid }) => Promise<ChatOnScreen>;
+
+  /** Answered when it is on this device. The same id again changes nothing. */
   send: (ask: {
-    chat: Uuid;
-    person: Uuid | null;
+    chat: ChatOnScreen;
     message: Uuid;
     content: ProtectedContent;
     replyTo: Uuid | null;
@@ -53,22 +58,37 @@ export interface ProtectedChats {
   sendAgain: (ask: { message: Uuid }) => Promise<null>;
   /** "Discard". False: it may have been sent, and stays. */
   discard: (ask: { message: Uuid }) => Promise<boolean>;
-  remove: (ask: { chat: Uuid; message: Uuid }) => Promise<null>;
+  remove: (ask: { chat: ChatOnScreen; message: Uuid }) => Promise<null>;
   /** Seen up to a line. In a chat of two the other one learns of it, but not while it is a request. */
-  markRead: (ask: { chat: Uuid; place: number }) => Promise<null>;
+  markRead: (ask: { chat: ChatOnScreen; upTo: LineStand }) => Promise<null>;
   /**
    * "Delete conversation", of a chat of two: its texts and what was not sent yet go from every device of
    * this person. The other one keeps theirs and is not told. A new text brings the chat back, alone. A
-   * request is declined by it.
+   * request is declined by it. `upTo`: the newest line with a place that was on the screen (`stands`): what
+   * came in behind it was seen by nobody, and stays.
    */
-  deleteChat: (ask: { chat: Uuid }) => Promise<null>;
+  deleteChat: (ask: { chat: ChatOnScreen; upTo?: LineStand | null }) => Promise<null>;
 
-  accept: (ask: { chat: Uuid }) => Promise<null>;
+  /** Who is in the chat is looked at again once the server has answered: nobody else is accepted. */
+  accept: (ask: { chat: ChatOnScreen }) => Promise<null>;
   block: (ask: { person: Uuid; isBlocked: boolean }) => Promise<null>;
+  /**
+   * This person was blocked or unblocked in another place of the application, and the server has taken it.
+   * It is the newest word about them: an older one that still waits to be told is told no more. `pressed`:
+   * what `beforeBlock` gave when the person pressed. What was said about them here since is newer.
+   */
+  heardBlock: (ask: { person: Uuid; isBlocked: boolean; pressed?: Uuid }) => Promise<null>;
+  /** Asked at the press, before another place of the application tells the server of a block or its end. */
+  beforeBlock: (ask: null) => Promise<Uuid>;
   /** Blocks as well. The id is made by the application: the same report twice is one. */
   report: (ask: { id: Uuid; person: Uuid }) => Promise<null>;
-  /** Everybody this person has blocked, whenever the application has read it. */
-  setBlocked: (ask: { people: readonly Uuid[] }) => Promise<null>;
+  /** Asked first of all, whenever the application is about to ask the server whom this person has blocked. */
+  beforeBlocked: (ask: null) => Promise<Uuid>;
+  /**
+   * What the server has answered, with what `beforeBlocked` gave. Whoever was blocked or unblocked here
+   * since then stays so. False: a later answer is there already, and nothing was taken.
+   */
+  setBlocked: (ask: { asked: Uuid; people: readonly Uuid[] }) => Promise<boolean>;
 
   /** What the server calls somebody, whenever a screen shows it. `PersonView.named` tells of a change. */
   sawNames: (ask: {
@@ -80,7 +100,8 @@ export interface ProtectedChats {
   scan: (ask: { person: Uuid; code: string }) => Promise<{ matches: boolean; person: PersonView }>;
 
   /**
-   * "Start fresh", when `device` says that this one is new and there are others. The server wants a sign-in
+   * "Start fresh", when `device` says that this one is new and there are others, or that the list of the
+   * devices is forged. Every other device is disconnected by it; this one keeps what it has read. The server wants a sign-in
    * of the last minutes, and refuses with `recent_sign_in_required` otherwise.
    */
   startFresh: (ask: null) => Promise<null>;
@@ -100,7 +121,17 @@ export interface ProtectedChats {
   /** Not this one: that is signing out. Fails with `change_refused` while this one is new itself. */
   removeDevice: (ask: { device: Uuid }) => Promise<null>;
 
+  /**
+   * When the application has opened or comes to the front again, when the network is back, and with each
+   * new connection. What waits is tried then, whatever its pause was.
+   */
   sync: (ask: null) => Promise<null>;
+  /**
+   * This chat is on the screen and the application in front. It is said when that begins, and every 30
+   * seconds while its last text waits for `no_protected_device`: the text then goes within that time once
+   * the other person has a device. For any other chat it does nothing.
+   */
+  inFront: (ask: { chat: ChatOnScreen }) => Promise<null>;
   /** A frame of the server: a chat has something new. */
   heard: (ask: { chat: Uuid; head: number }) => Promise<null>;
   /** The frame `chat_read`. `isOwn`: another device of this person has shown it. */
@@ -138,9 +169,18 @@ export function chatsOf(engine: Engine): ProtectedChats {
         ...engine.device,
         round: engine.state,
       }),
-    list: () => listView(kept),
-    thread: (ask) => threadView(kept, { ...ask, chat: kept.chatOf(ask.chat) }, personOf),
-    chatWith: ({ person }) => engine.begin(person),
+    list: () => kept.look(() => listView(kept)),
+    async thread({ chat, before, limit }) {
+      if (before === null) engine.opened(engine.shownAs(chat));
+      const view = await kept.look(() =>
+        threadView(kept, { chat: engine.shownAs(chat), before, limit }),
+      );
+      if (view === null) return null;
+      return { ...view, people: await Promise.all(peopleOf(view).map(personOf)) };
+    },
+    async chatWith({ person }) {
+      return { kind: 'dm', chat: await engine.begin(person), person };
+    },
     async send(ask) {
       await engine.send(ask);
       return null;
@@ -154,12 +194,12 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.remove(chat, message);
       return null;
     },
-    async markRead({ chat, place }) {
-      await engine.markRead(chat, place);
+    async markRead({ chat, upTo }) {
+      await engine.markRead(chat, upTo);
       return null;
     },
-    async deleteChat({ chat }) {
-      await engine.deleteChat(chat);
+    async deleteChat({ chat, upTo = null }) {
+      await engine.deleteChat(chat, upTo);
       return null;
     },
     async accept({ chat }) {
@@ -174,10 +214,13 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.report(id, person);
       return null;
     },
-    async setBlocked({ people }) {
-      await engine.setBlocked(people);
+    async heardBlock({ person, isBlocked, pressed }) {
+      await engine.heardBlock(person, isBlocked, pressed);
       return null;
     },
+    beforeBlock: () => Promise.resolve(engine.beforeBlock()),
+    beforeBlocked: () => engine.beforeBlocked(),
+    setBlocked: ({ asked, people }) => engine.setBlocked(asked, people),
     async numbers({ person }) {
       const { digits, code } = await core.numbers.make(person, engine.now());
       return { digits, code, person: await personOf(person) };
@@ -202,7 +245,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
       return null;
     },
     async devices() {
-      const { list, lastSeen, names } = await engine.devices();
+      const { list, lastSeen, names, leaving } = await engine.devices();
       return (list?.devices ?? []).map(({ device, deviceClass, since, isNew }) => ({
         device,
         deviceClass,
@@ -211,6 +254,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
         since,
         lastSeenOn: lastSeen.find((one) => one.device === device)?.on ?? null,
         isNew,
+        isLeaving: leaving.includes(device),
       }));
     },
     async removeDevice({ device }) {
@@ -218,7 +262,11 @@ export function chatsOf(engine: Engine): ProtectedChats {
       return null;
     },
     async sync() {
-      await engine.sync();
+      await engine.look();
+      return null;
+    },
+    async inFront({ chat }) {
+      await engine.inFront(engine.shownAs(chat));
       return null;
     },
     heard({ chat, head }) {
@@ -280,7 +328,10 @@ const QUESTIONS = {
   deleteChat: true,
   accept: true,
   block: true,
+  heardBlock: true,
+  beforeBlock: true,
   report: true,
+  beforeBlocked: true,
   setBlocked: true,
   numbers: true,
   match: true,
@@ -292,6 +343,7 @@ const QUESTIONS = {
   devices: true,
   removeDevice: true,
   sync: true,
+  inFront: true,
   heard: true,
   heardRead: true,
   heardDevices: true,

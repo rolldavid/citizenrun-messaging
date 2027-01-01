@@ -1,0 +1,514 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { fromBase64Url } from './bytes.ts';
+import { ProtectedError } from '../types.ts';
+import type { Uuid } from '../types.ts';
+import { lyingServer, World } from '../testing/world.ts';
+import type { Device } from '../testing/world.ts';
+import { chatsOf } from './chats.ts';
+import { ServerRefusal } from './http-post.ts';
+
+// The server loses a chat of two people, they go on in another one, and then the server has the first one
+// again. Who was taken out of it meanwhile, or never came along, reads nothing of what is written then.
+
+let world = new World();
+beforeEach(() => {
+  world = new World();
+});
+afterEach(() => {
+  expect(world.unforeseen).toEqual([]);
+});
+
+async function pair(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
+  const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+  const chat = await ann.engine.begin(ben.account);
+  await ann.write(chat, 'one');
+  await ben.engine.sync();
+  await ben.engine.accept(chat);
+  await ben.write(chat, 'two');
+  await world.pass(60);
+  return { ann, ben, chat };
+}
+async function hours(count: number, ...all: Device[]): Promise<void> {
+  for (let hour = 0; hour < count; hour += 1) {
+    for (const who of all) await who.engine.look();
+    await world.pass(3_600);
+  }
+}
+/** The server has lost the chat. Gives what it goes on with later. */
+async function lose(chat: Uuid): Promise<() => void> {
+  const before = world.office.chats.get(chat);
+  if (before === undefined) throw new Error('The server has no such chat.');
+  world.office.chats.delete(chat);
+  await world.settled();
+  return () => {
+    for (const [id, { kind }] of world.office.chats) {
+      if (kind === 'dm') world.office.chats.delete(id);
+    }
+    world.office.chats.set(chat, before);
+  };
+}
+/** What a device makes of everything the server has in a chat, one after the other as in a queue. */
+async function canRead(who: Device, chat: Uuid): Promise<string[]> {
+  const read: string[] = [];
+  await who.engine.kept.open(chat);
+  for (const one of world.office.chats.get(chat)?.envelopes ?? []) {
+    const { place, kind, message, period, epoch } = one;
+    const bytes = fromBase64Url(one.bytes ?? '');
+    if (kind === 'start' || bytes === null) continue;
+    const envelope = { chat, place, kind, message, period, epoch, bytes };
+    const { chats, lists } = who.engine.core;
+    const open = () => chats.open(envelope, world.office.now);
+    const opened = await open()
+      .catch(async (error: unknown) => {
+        // It asks for the lists as a device does, and has every one the server has.
+        if (!(error instanceof ProtectedError) || error.code !== 'list_older') throw error;
+        for (const [account, { entries }] of world.office.people) {
+          const bytes = entries.map((entry) => fromBase64Url(entry) ?? new Uint8Array());
+          const learnt = { account, entries: bytes, handle: null, proof: null };
+          await lists.learn({ ...learnt, now: world.office.now }).catch(() => null);
+        }
+        return open();
+      })
+      .catch(() => null);
+    const item = opened?.item;
+    if (item?.type === 'out') read.push('(out)');
+    if (item?.type === 'text' && item.content.t === 'text') read.push(item.content.body ?? '');
+  }
+  return read;
+}
+
+describe('a chat the server goes on with again', () => {
+  it.each([
+    ['lost', false],
+    ['lost', true],
+    ['unanswered', false],
+    ['unanswered', true],
+  ] as const)(
+    'takes texts when a change was under way as it was lost: %s, opened again: %s',
+    async (fault, isRestarted) => {
+      const { ann, ben, chat } = await pair();
+      const web = await world.device('ann', 'Browser');
+      const { text } = await chatsOf(web.engine).showCode(null);
+      const { request } = await chatsOf(ann.engine).readCode({ text });
+      // Whatever Ben writes next needs a change first, and no answer to it comes. Ann's never arrive.
+      let isBenWell = false;
+      let hasAsked = false;
+      world.office.fault = (route, device) => {
+        if (route === 'POST /chat-queues/{id}/changes' && device !== ben.id) return 'lost';
+        if (isBenWell || device !== ben.id) return null;
+        hasAsked ||= route === 'POST /chat-queues/{id}/changes';
+        if (route === 'POST /chat-queues/envelopes' && hasAsked) return 'lost';
+        return route === 'POST /chat-queues/{id}/changes' ? fault : null;
+      };
+      await chatsOf(ann.engine).connect({ request });
+      await world.pass(60);
+      await ben.write(chat, 'three');
+      await world.settled();
+      expect(ben.chat(chat).pending?.way).toBe('change');
+      const comesBack = await lose(chat);
+      isBenWell = true;
+      await ann.write(chat, 'in between');
+      await hours(3, ann, ben);
+      expect(await ben.reads(await ben.engine.begin(ann.account))).toContain('other: in between');
+      if (isRestarted) await ben.restart();
+      comesBack();
+      await hours(3, ann, ben);
+      await ben.write(await ben.engine.begin(ann.account), 'an answer');
+      await hours(3, ann, ben);
+      const theirs = await ann.reads(await ann.engine.begin(ben.account));
+      expect(theirs.filter((line) => line === 'other: an answer')).toHaveLength(1);
+      expect(theirs.filter((line) => line === 'other: three')).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ['lost', false],
+    ['lost', true],
+    ['unanswered', false],
+    ['unanswered', true],
+  ] as const)(
+    'takes texts when a new period was under way as it was lost: %s, opened again: %s',
+    async (fault, isRestarted) => {
+      const { ann, ben, chat } = await pair();
+      let isBenWell = false;
+      let hasAsked = false;
+      world.office.fault = (route, device) => {
+        if (isBenWell || device !== ben.id) return null;
+        if (route.endsWith('/periods')) {
+          hasAsked = true;
+          return fault;
+        }
+        return hasAsked ? 'lost' : null;
+      };
+      // Ben has lost a change of the chat, and begins its second period with his next text.
+      await ben.engine.kept.move(async (move) => {
+        await ben.engine.kept.open(chat);
+        const { place = 0 } = ben.chat(chat).status ?? {};
+        const { status } = move.took(
+          await ben.engine.core.chats.skip(chat, place, true, world.office.now),
+        );
+        move.changeChat(chat, { status });
+      });
+      await ben.write(chat, 'three');
+      await world.settled();
+      expect(ben.chat(chat).pending?.way).toBe('period');
+      const comesBack = await lose(chat);
+      isBenWell = true;
+      await ann.write(chat, 'in between');
+      await hours(3, ann, ben);
+      expect(await ben.reads(await ben.engine.begin(ann.account))).toContain('other: in between');
+      if (isRestarted) await ben.restart();
+      comesBack();
+      await hours(3, ann, ben);
+      await ben.write(await ben.engine.begin(ann.account), 'an answer');
+      await hours(3, ann, ben);
+      await ann.write(await ann.engine.begin(ben.account), 'and back');
+      await hours(3, ann, ben);
+      const theirs = await ann.reads(await ann.engine.begin(ben.account));
+      expect(theirs.filter((line) => line === 'other: an answer')).toHaveLength(1);
+      expect(theirs.filter((line) => line === 'other: three')).toHaveLength(1);
+      expect(await ben.reads(await ben.engine.begin(ann.account))).toContain('other: and back');
+      expect(ben.chat(await ben.engine.begin(ann.account)).pending).toBe(null);
+    },
+  );
+
+  it('is closed to a device that was removed meanwhile', async () => {
+    const { ann, ben, chat } = await pair();
+    const web = await world.device('ben', 'Browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ben.engine).readCode({ text });
+    await chatsOf(ben.engine).connect({ request });
+    await world.pass(60);
+    await ann.write(chat, 'three');
+    await world.pass(60);
+    expect(await web.reads(chat)).toContain('other: three');
+
+    const comesBack = await lose(chat);
+    await chatsOf(ben.engine).removeDevice({ device: web.id });
+    web.kill();
+    await ann.write(chat, 'in between');
+    await hours(3, ann, ben);
+    comesBack();
+    expect(world.office.chats.get(chat)?.members.map(({ device }) => device)).toHaveLength(3);
+    const listOf = async () =>
+      (await ann.engine.core.lists.contact(ben.account, world.office.now)).list?.number ?? 0;
+    const number = await listOf();
+    await ann.write(chat, 'after');
+    await hours(3, ann, ben);
+    await ben.write(chat, 'an answer');
+    await hours(3, ann, ben);
+    expect(await ben.reads(chat)).toContain('other: after');
+    expect(await ann.reads(chat)).toContain('other: an answer');
+    expect(await listOf()).toBe(number);
+    const devices = world.office.chats.get(chat)?.members.map(({ device }) => device);
+    expect(devices?.sort()).toEqual([ann.id, ben.id].sort());
+    await web.open();
+    const read = await canRead(web, chat);
+    expect(read).toContain('(out)');
+    expect(read).not.toContain('after');
+    expect(read).not.toContain('an answer');
+  });
+
+  it('is closed to the keys from before a reset', async () => {
+    const { ann, ben: old, chat } = await pair();
+    const comesBack = await lose(chat);
+    const fresh = await world.device('ben', 'New phone');
+    await fresh.engine.startFresh();
+    await ann.write(chat, 'in between');
+    await hours(3, ann, fresh);
+    for (const { chat: one, isRequest } of await chatsOf(fresh.engine).list(null)) {
+      if (isRequest) await fresh.engine.accept(one);
+    }
+    comesBack();
+    await ann.write(chat, 'after');
+    await hours(3, ann, fresh);
+    for (const { chat: one, isRequest } of await chatsOf(fresh.engine).list(null)) {
+      if (isRequest) await fresh.engine.accept(one);
+    }
+    await fresh.write(await fresh.engine.begin(ann.account), 'an answer');
+    await hours(3, ann, fresh);
+    expect(await fresh.reads(await fresh.engine.begin(ann.account))).toContain('other: after');
+    expect(await ann.reads(chat)).toContain('other: an answer');
+    for (const { chat: one, kind } of world.office.chats.values()) {
+      if (kind !== 'dm') continue;
+      const read = await canRead(old, one);
+      expect(read).not.toContain('after');
+      expect(read).not.toContain('an answer');
+    }
+  });
+});
+
+describe('a server that breaks every period', () => {
+  it('is not asked for new ones without an end, and the texts go out in the end', async () => {
+    const { ann, ben, chat } = await pair();
+    world.office.fault = (route) =>
+      route.endsWith('/texts') ? new ServerRefusal(409, 'epoch_over') : null;
+    await ann.write(chat, 'three');
+    await ben.write(chat, 'four');
+    world.office.asked();
+    const begun: number[] = [];
+    for (let quarter = 0; quarter < 3; quarter += 1) {
+      await hours(6, ann, ben);
+      const asked = world.office.asked();
+      begun.push(asked.filter((route) => route.endsWith('/periods')).length);
+      expect(asked.length).toBeLessThan(600);
+    }
+    // Of both together, and fewer as time goes by.
+    expect(begun[0]).toBeLessThanOrEqual(8);
+    expect(begun[1]).toBeLessThanOrEqual(3);
+    expect(begun[2]).toBeLessThanOrEqual(3);
+    world.office.fault = () => null;
+    await hours(10, ann, ben);
+    expect((await ben.reads(chat)).filter((line) => line === 'other: three')).toHaveLength(1);
+    expect((await ann.reads(chat)).filter((line) => line === 'other: four')).toHaveLength(1);
+  });
+});
+
+describe('a text that goes once more by itself', () => {
+  /** Ann's text has no answer, and the server has lost the chat it was in. */
+  async function unanswered(): Promise<Awaited<ReturnType<typeof pair>>> {
+    const all = await pair();
+    await all.ann.write(all.chat, 'three');
+    await all.ben.engine.sync();
+    await lose(all.chat);
+    return all;
+  }
+  const times = async (who: Device, chat: Uuid, line: string): Promise<number> =>
+    (await who.reads(chat)).filter((one) => one === line).length;
+
+  it('is there once for somebody who had it, whoever begins the chat that follows', async () => {
+    for (const whose of ['ann', 'ben'] as const) {
+      world = new World();
+      const all = await unanswered();
+      const { ann, ben, chat } = all;
+      await all[whose].write(chat, 'on');
+      await hours(4, ann, ben);
+      expect(await times(ben, chat, 'other: three')).toBe(1);
+      expect(await times(ann, chat, 'me: three')).toBe(1);
+    }
+  });
+
+  it('is there once when the first one is read after the second', async () => {
+    const all = await pair();
+    const { ann, ben, chat } = all;
+    ben.kill();
+    await ann.write(chat, 'three');
+    const comesBack = await lose(chat);
+    await ben.open();
+    await ann.write(chat, 'on');
+    await hours(3, ann, ben);
+    expect(await times(ben, chat, 'other: three')).toBe(1);
+    // Now the server has the one again that Ben has never read.
+    comesBack();
+    await hours(3, ben, ann);
+    await ben.write(chat, 'an answer');
+    await hours(3, ann, ben);
+    expect(await times(ben, chat, 'other: three')).toBe(1);
+    expect(await times(ben, chat, 'other: on')).toBe(1);
+    expect(await times(ann, chat, 'other: an answer')).toBe(1);
+  });
+
+  it('is there once on each device of the reader, whichever of them had it', async () => {
+    const { ann, ben, chat } = await pair();
+    const web = await world.device('ben', 'Browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ben.engine).readCode({ text });
+    await chatsOf(ben.engine).connect({ request });
+    await world.pass(60);
+    web.kill();
+    await ann.write(chat, 'three');
+    await ben.engine.sync();
+    expect(await times(ben, chat, 'other: three')).toBe(1);
+    await lose(chat);
+    await web.open();
+    await ann.write(chat, 'on');
+    await hours(4, ann, ben, web);
+    for (const who of [ben, web]) {
+      expect(await times(who, chat, 'other: three')).toBe(1);
+      expect(await times(who, chat, 'other: on')).toBe(1);
+    }
+  });
+
+  it('does not come back to somebody who has deleted it, on any device', async () => {
+    const { ann, ben, chat } = await pair();
+    const web = await world.device('ben', 'Browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ben.engine).readCode({ text });
+    await chatsOf(ben.engine).connect({ request });
+    await world.pass(60);
+    await ann.write(chat, 'three');
+    await hours(1, ben, web);
+    expect(await times(web, chat, 'other: three')).toBe(1);
+    await chatsOf(ben.engine).deleteChat({ chat: ben.shown(chat) });
+    await hours(1, ben, web);
+    for (const who of [ben, web]) expect(await who.reads(chat)).toEqual([]);
+    await lose(chat);
+    await ann.write(chat, 'on');
+    await hours(4, ann, ben, web);
+    for (const who of [ben, web]) {
+      expect(await times(who, chat, 'other: three')).toBe(0);
+      expect(await times(who, chat, 'other: on')).toBe(1);
+    }
+  });
+
+  it('does not go with another id when its day is over, and says that it may not have been read', async () => {
+    const { ann, ben, chat } = await pair();
+    await ann.write(chat, 'three');
+    await ann.write(chat, 'four');
+    await ben.engine.sync();
+    await lose(chat);
+    // The chat that follows is begun with the oldest of them, and no text comes through after it.
+    let isShut = false;
+    const { id } = ann;
+    world.office.fault = (route, device) => {
+      if (device !== id) return null;
+      if (route === 'POST /protected-chats') isShut = true;
+      return isShut && route.endsWith('/texts') ? 'lost' : null;
+    };
+    await ann.write(chat, 'on');
+    await hours(26, ann, ben);
+    world.office.fault = () => null;
+    await hours(4, ann, ben);
+    expect(await times(ben, chat, 'other: three')).toBe(1);
+    expect(await times(ben, chat, 'other: four')).toBe(1);
+    const thread = await chatsOf(ann.engine).thread({
+      chat: ann.shown(chat),
+      before: null,
+      limit: 100,
+    });
+    const four = (thread?.lines ?? []).filter(
+      (line) => line.type === 'text' && line.content?.t === 'text' && line.content.body === 'four',
+    );
+    expect(four).toHaveLength(1);
+    expect(four[0]).toMatchObject({ state: 'sent', mayBeUnread: true });
+  });
+});
+
+describe('what stands in a chat', () => {
+  it('stays in sight when the server goes on with the one before the last', async () => {
+    const { ann, ben, chat } = await pair();
+    const comesBack = await lose(chat);
+    await ann.write(chat, 'three');
+    await hours(2, ann, ben);
+    const before = await ann.reads(chat);
+    expect(before).toContain('(restarted)');
+    // Ann's request for a third chat is answered with the first one, and no list of the chats comes through.
+    comesBack();
+    const { id } = ann;
+    world.office.fault = (route, device) =>
+      device === id && route === 'GET /chat-queues' ? 'lost' : null;
+    await ann.write(chat, 'four');
+    await world.settled();
+    const read = await ann.reads(chat);
+    // What had no answer is on its way once more.
+    const isThere = (line: string): boolean => read.some((one) => one.startsWith(line));
+    expect(before.filter((line) => !isThere(line))).toEqual([]);
+    expect(await chatsOf(ann.engine).list(null)).toHaveLength(1);
+    world.office.fault = () => null;
+    await hours(3, ann, ben);
+    for (const line of before) expect(await ann.reads(chat)).toContain(line);
+    expect(await ben.reads(chat)).toContain('other: four');
+  });
+});
+
+describe('a server that has only the older part of a chat', () => {
+  it.each([
+    [0, 1, 0],
+    [0, 3, 1],
+    [1, 0, 0],
+    [2, 2, 0],
+    [2, 2, 1],
+    [3, 1, 3],
+  ])(
+    'has %d and %d texts less, and %d are written there before they come',
+    async (hers, his, early) => {
+      const { ann, ben, chat } = await pair();
+      const before = structuredClone(world.office.chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      for (let text = 0; text < hers; text += 1) await ann.write(chat, `hers ${String(text)}`);
+      await world.pass(30);
+      for (let text = 0; text < his; text += 1) await ben.write(chat, `his ${String(text)}`);
+      await world.pass(30);
+      ben.kill();
+      world.office.chats.set(chat, before);
+      for (let text = 0; text < early; text += 1) await ann.write(chat, `early ${String(text)}`);
+      await world.pass(30);
+      await ben.restart();
+      await hours(8, ann, ben);
+      await ann.write(chat, 'last of hers');
+      await ben.write(chat, 'last of his');
+      await hours(8, ann, ben);
+      // Each reads what the other one wrote, or it is said there that it may not have been read.
+      const sureOf = async (who: Device): Promise<string[]> => {
+        const thread = await chatsOf(who.engine).thread({
+          chat: who.shown(chat),
+          before: null,
+          limit: 50,
+        });
+        return (thread?.lines ?? []).flatMap((line) => {
+          if (line.type !== 'text' || !line.isOwn || line.mayBeUnread) return [];
+          const body = line.content?.t === 'text' ? line.content.body : null;
+          return [`other: ${body ?? ''} ${line.state}`];
+        });
+      };
+      const as = (lines: string[]): string[] => lines.map((line) => `${line} sent`);
+      const [ofAnn, ofBen] = [await ann.reads(chat), await ben.reads(chat)];
+      expect(as(ofBen)).toEqual(expect.arrayContaining(await sureOf(ann)));
+      expect(as(ofAnn)).toEqual(expect.arrayContaining(await sureOf(ben)));
+    },
+  );
+
+  it('is not asked without end when it says so and gives no other answer', async () => {
+    let isLying = false;
+    lyingServer(world, (_account, route, answer: { queues?: { head: number }[] }) =>
+      isLying && route.startsWith('GET /chat-queues')
+        ? { ...answer, queues: answer.queues?.map((one) => ({ ...one, head: one.head - 1 })) }
+        : answer,
+    );
+    const { ann, chat } = await pair();
+    isLying = true;
+    world.office.fault = (route, device) => {
+      if (device !== ann.id) return null;
+      if (route.endsWith('/texts')) return new ServerRefusal(500, 'internal');
+      return route === 'POST /chat-queues/envelopes' ? 'unanswered' : null;
+    };
+    await ann.write(chat, 'three');
+    await world.pass(3_600);
+    world.office.asked();
+    await world.pass(24 * 3_600);
+    const asked = world.office.asked(ann.account);
+    expect(asked.length).toBeLessThan(24 * 30);
+  });
+
+  it.each([true, false])(
+    'takes the texts of somebody who said yes after an invitation that did not open, all read: %s',
+    async (isAllRead) => {
+      let isLying = false;
+      lyingServer(world, (_account, route, answer: { welcome?: string; secrets?: string }) =>
+        isLying && route.includes('/invitation') && answer.welcome !== undefined
+          ? { ...answer, welcome: answer.secrets }
+          : answer,
+      );
+      const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+      const chat = await ann.engine.begin(ben.account);
+      await ann.write(chat, 'one');
+      await ben.engine.sync();
+      const before = structuredClone(world.office.chats.get(chat));
+      if (before === undefined) throw new Error('The server has no such chat.');
+      if (!isAllRead) ben.kill();
+      await ann.write(chat, 'two');
+      await world.pass(30);
+      world.office.chats.set(chat, before);
+      isLying = true;
+      await hours(1, ann);
+      expect(world.office.chats.get(chat)?.period).toBe(2);
+      if (!isAllRead) await ben.restart();
+      await hours(30, ben);
+      isLying = false;
+      await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
+      await ben.write(chat, 'yes');
+      await hours(3, ann, ben);
+      expect(await ann.reads(chat)).toContain('other: yes');
+    },
+  );
+});

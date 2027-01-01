@@ -81,8 +81,10 @@ pub mod max {
     pub const RECOVERY_KEY: usize = 8 * KB;
     /// The key of the copy, sealed for one, with all the older ones in it.
     pub const COPY_KEY: usize = 16 * KB;
+    /// The key of a browser's store, sealed for one passkey.
+    pub const STORE_KEY: usize = 2 * KB;
     /// Plain lines of one piece of the copy, and the whole piece.
-    pub const ARCHIVE_LINES: usize = 256 * KB;
+    pub const ARCHIVE_LINES: usize = 512 * KB;
     pub const ARCHIVE_PIECE: usize = ARCHIVE_LINES + 16 * KB;
     /// The whole front. A page that is being closed sends no more than 64 KB, and base64 comes on top.
     pub const ARCHIVE_FRONT: usize = 46 * KB;

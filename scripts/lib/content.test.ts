@@ -104,6 +104,6 @@ describe('a built package', () => {
   });
 
   it('is no place for data', () => {
-    expect(check('dist/a.js', 'x'.repeat(200_001))).toHaveLength(1);
+    expect(check('dist/a.js', 'x'.repeat(240_001))).toHaveLength(1);
   });
 });

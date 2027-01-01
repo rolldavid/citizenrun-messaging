@@ -71,7 +71,7 @@ import {
 } from './fake-lists.ts';
 import { fakeRecovery } from './fake-recovery.ts';
 
-export { FAKE_MARK, fakeHash, readFake } from './fake-lists.ts';
+export { FAKE_MARK, fakeHash, forgeFake, readFake } from './fake-lists.ts';
 
 // NO PROTECTION. This core encrypts nothing and signs nothing: every envelope, list and record is JSON
 // that anybody can read and forge. It answers with the shapes, states and refusals of the real core, so
@@ -126,13 +126,17 @@ type Offer = {
 };
 type Package = { is: 'package' } & DeviceRef & {
     deviceClass: DeviceClass;
+    /** The identity of the list its device stood on. In another list the same device has another key. */
+    identity: string | null;
     number: number;
     expiresAt: number;
+    isLast?: boolean;
   };
 type Member = DeviceRef & { deviceClass: DeviceClass };
 type Change = {
   is: 'change';
   chat: Uuid;
+  keys: string;
   period: number;
   epoch: number;
   by: DeviceRef;
@@ -144,6 +148,7 @@ type Change = {
 type Tree = {
   is: 'tree';
   binding: Omit<ChatBinding, 'roster'>;
+  keys: string;
   epoch: number;
   members: Member[];
   by: DeviceRef;
@@ -155,6 +160,8 @@ type People = readonly RosterMember[];
 export function nextSince(people: readonly { since: number }[]): number {
   return Math.max(0, ...people.map((person) => person.since)) + 1;
 }
+/** One that was stored by a version before has no name, and answers to any. */
+const isLast = (chat: StoredChat, attempt: Uuid): boolean => (chat.attempt ?? attempt) === attempt;
 /** Who follows when no owner is left: the longest admin, else the longest member. */
 export function heirIn(
   people: readonly { account: Uuid; role: Role; since: number }[],
@@ -193,10 +200,13 @@ const changesOf = (before: People, after: People) => [
     .map(({ account: of }) => ({ account: of, role: null })),
 ];
 type Welcome = { is: 'welcome'; tree: string; roster: string };
-type Secrets = { is: 'secrets'; welcome: string; device: Uuid };
+type Secrets = { is: 'secrets'; welcome: string; device: Uuid; package?: number | undefined };
 type Text = {
   is: 'text';
+  /** Of the text. A core refuses one that is newer than those it knows. */
+  version: number;
   chat: Uuid;
+  keys: string;
   period: number;
   epoch: number;
   from: DeviceRef;
@@ -232,6 +242,8 @@ type Proof = {
 
 type StoredChat = {
   binding: ChatBinding;
+  /** Another one for each period that was begun: of one number there may be two, by two devices. */
+  keys: string;
   epoch: number;
   place: number;
   sent: number;
@@ -311,7 +323,11 @@ type StoredDevice = {
   changedAt: number | null;
   /** People whose record could not be read, until their list is learned again. */
   lost: Uuid[];
+  /** What this one is called once its fresh start is accepted. */
+  next: Uuid | null;
   packages: number;
+  /** Those that have brought this device in once. Their keys are gone; the last one's stay. */
+  usedPackages: number[];
   log: LogState[];
   unsettled: NamedLogState[];
   /** How many entries of a name were checked: of the account, and of one handle. */
@@ -387,6 +403,8 @@ export function fakeLogProof(
 export type FakeOptions = {
   /** Ids and random numbers of a test that wants the same ones each time. */
   random?: () => number;
+  /** The version of the texts it writes, and the newest one it reads. */
+  textVersion?: number;
 };
 
 /** Cores that know nothing of each other: what one makes has to be carried to the next by the test. */
@@ -396,10 +414,15 @@ export function fakeCores(options: FakeOptions = {}): OpenCore {
     const hex = Array.from({ length: 32 }, () => Math.floor(random() * 16).toString(16)).join('');
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20)}`;
   };
-  return (input) => Promise.resolve(fakeCore(input, id, random));
+  return (input) => Promise.resolve(fakeCore(input, id, random, options.textVersion ?? 1));
 }
 
-function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): ProtectedCore {
+function fakeCore(
+  input: OpenInput,
+  id: () => Uuid,
+  random: () => number,
+  textVersion: number,
+): ProtectedCore {
   const { account, deviceClass } = input;
   const chats = new Map<Uuid, StoredChat>();
   /** Periods that were refused for their people. Not stored. */
@@ -415,6 +438,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     state: 'new',
     entries: [],
     fraud: false,
+    next: null,
     former: [],
     turns: 0,
     identity: null,
@@ -422,6 +446,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     changedAt: null,
     lost: [],
     packages: 0,
+    usedPackages: [],
     log: [],
     unsettled: [],
     checked: { account: null, handle: null },
@@ -840,14 +865,22 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
   };
 
+  /** With which package a device is brought in. */
+  const packageOf = new WeakMap<Member, number>();
   const readPackage = (one: DevicePackage, now: number): Member => {
     const found = fromBytes<Package>(one.package, 'package');
     const list = listFor(found.account, now);
+    // Under the name they were asked for.
+    if (keyOf(found) !== keyOf(one)) return refuse('change_refused');
     if (!isInTime(found.expiresAt, now)) return refuse('clock_wrong');
     if (!list?.devices.some(({ device }) => device === found.device)) {
       return refuse('change_refused');
     }
-    return { account: found.account, device: found.device, deviceClass: found.deviceClass };
+    if (list.identity !== found.identity) return refuse('change_refused');
+    const { account: of, device, deviceClass: kind, number, isLast = false } = found;
+    const member: Member = { account: of, device, deviceClass: kind };
+    if (!isLast) packageOf.set(member, number);
+    return member;
   };
   /** Those that bring their device in, and the others with the reason. */
   const readPackages = (packages: readonly DevicePackage[], now: number) => {
@@ -905,6 +938,15 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     return isRight && isNumbered ? null : 'change_refused';
   };
 
+  /** Whether the list a chat goes by for a person is one this device has not learned. */
+  const isUnlearned = ({ account: of, identity, listNumber }: RosterMember): boolean => {
+    if (identity === null) return false;
+    const book = of === account ? own : contacts.get(of);
+    const books = book === undefined ? [] : [...book.former, book];
+    const named = books.find((one) => identityOf(one) === identity);
+    return named === undefined || (named.entries.at(-1)?.number ?? 0) < (listNumber ?? 0);
+  };
+
   /** What a chat is after a change. Refuses what the real core refuses. */
   const applied = (chat: StoredChat, change: Change): StoredChat => {
     const people = change.roster ?? chat.binding.roster;
@@ -918,6 +960,16 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       if (identity !== null && old !== null && identity !== old && identity !== known) {
         return refuse('list_older');
       }
+    }
+    // Of those the change is about every list is known first.
+    const moving = [...change.added, ...change.removed].map((one) => one.account);
+    for (const person of people) {
+      const old = chat.binding.roster.find((one) => one.account === person.account);
+      const isMoved =
+        old?.identity !== person.identity ||
+        old.listNumber !== person.listNumber ||
+        moving.includes(person.account);
+      if (isMoved && isUnlearned(person)) return refuse('list_older');
     }
     const why = whyNotPeople(chat, people, change.by.account, []);
     if (why !== null) return refuse(why);
@@ -948,8 +1000,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       return null;
     }
     const { roster: people, ...binding } = after.binding;
-    const { epoch, members } = after;
-    const tree = toBytes({ is: 'tree', binding, epoch, members, by: me() } satisfies Tree);
+    const { epoch, keys, members } = after;
+    const tree = toBytes({ is: 'tree', binding, keys, epoch, members, by: me() } satisfies Tree);
     const roster = toBytes({
       is: 'roster',
       people: plain(people) as RosterMember[],
@@ -962,13 +1014,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     } satisfies Welcome);
     return {
       welcome,
-      devices: add.map(({ account: of, device }) => ({
-        account: of,
-        device,
+      devices: add.map((member) => ({
+        account: member.account,
+        device: member.device,
         secrets: toBytes({
           is: 'secrets',
           welcome: fakeHash(welcome.join()),
-          device,
+          device: member.device,
+          package: packageOf.get(member),
         } satisfies Secrets),
       })),
       tree: [tree.slice(0, half), tree.slice(half)].map((bytes) => ({
@@ -1019,6 +1072,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     const change: Change = {
       is: 'change',
       chat: chatId,
+      keys: chat.keys,
       period: chat.binding.period,
       epoch: chat.epoch,
       by: me(),
@@ -1203,16 +1257,30 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (text.epoch !== chat.epoch) {
       return refuse('wrong_epoch');
     }
+    if (text.keys !== chat.keys) {
+      return refuse('signature_invalid');
+    }
     if (text.chat !== chatId || text.message !== envelope.message) {
       return refuse('text_mismatch');
     }
     if (!chat.members.some((member) => keyOf(member) === keyOf(text.from))) {
       return refuse('not_a_member');
     }
+    if (text.version > textVersion) {
+      return refuse('too_new');
+    }
     // Of somebody never heard before, nothing is known to be missing.
     const known = chat.heard[keyOf(text.from)] ?? text.running - 1;
     const isAnew = text.running <= known && chat.anew.includes(keyOf(text.from));
     if (!isMine(text.from) && text.running <= known && !isAnew) {
+      return refuse('repeated');
+    }
+    // The keys of an own text are used up as well once it was read back. One that was given up is still
+    // read: the server may have had it all the same.
+    const isBack =
+      !chat.void.includes(text.running) &&
+      !chat.onTheirWay.some(({ message }) => message === text.message);
+    if (text.from.device === me().device && isBack) {
       return refuse('repeated');
     }
     const heard = isAnew ? 0 : known;
@@ -1280,11 +1348,16 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     if (change.epoch !== chat.epoch) {
       return refuse('wrong_epoch');
     }
+    if (change.keys !== chat.keys) {
+      return refuse('signature_invalid');
+    }
     if (!chat.members.some((member) => keyOf(member) === keyOf(change.by))) {
       return refuse('not_a_member');
     }
     const after = applied(chat, change);
     const isOwn = chat.pending?.id === change.id;
+    // The keys of an own change stand with it, and are gone once it was dropped.
+    if (!isOwn && isMine(change.by)) return refuse('change_refused');
     if (change.removed.some(isMine)) {
       // With the people as they are by then it compares when it is taken in again.
       const { roster } = after.binding;
@@ -1358,8 +1431,10 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         account,
         device: own.device,
         deviceClass,
+        identity: identityOf(own),
         number: own.packages,
         expiresAt,
+        isLast: at === count,
       };
       return { package: toBytes(one), lastResort: at === count, expiresAt };
     });
@@ -1631,7 +1706,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           }
           return signed(sign('first', own.device, deviceClass, now));
         }),
-      reset: (now) => call(() => signed(sign('first', own.device, deviceClass, now))),
+      reset: (now) =>
+        call(() => {
+          // Whoever was in use begins under other keys, and so as another device.
+          own.next = own.state === 'new' || own.state === 'linking' ? null : id();
+          return signed(sign('first', own.next ?? own.device, deviceClass, now));
+        }),
       remove: (device, now, touch) =>
         call(() => {
           mustBeActive();
@@ -1667,7 +1747,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           });
           // It stood on the list already.
           if (own.entries.some((one) => entryHash(one) === entryHash(entry))) return answer([]);
-          if (isFirst && entry.device !== own.device) return refuse('list_invalid');
+          const isNext = isFirst && entry.device === own.next;
+          if (isFirst && !isNext && entry.device !== own.device) return refuse('list_invalid');
           // On a foreign list nothing of this device is taken.
           if (!isFirst && own.state === 'replaced') return refuse('list_invalid');
           const next = isFirst ? [entry] : [...own.entries, entry];
@@ -1679,7 +1760,12 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
             own.turns += 1;
           }
           const writes = isFirst ? recovery.forget() : [];
+          if (isNext) {
+            own.device = entry.device;
+            chats.clear();
+          }
           if (isFirst) {
+            own.next = null;
             // While the server shows a foreign list, the one this device came onto is not that one.
             for (const one of former) one.isOut ||= identityOf(one) === own.identity;
             own.identity = entry.identity;
@@ -1933,6 +2019,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               }),
               previousPlace: start.previousPlace,
             },
+            keys: fakeHash(
+              `${own.device}/${start.chat}/${String(start.period)}/${String(start.now)}`,
+            ),
             epoch: 0,
             sent: old?.sent ?? 0,
             place,
@@ -1981,6 +2070,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
               : applied(begun, {
                   is: 'change',
                   chat: start.chat,
+                  keys: begun.keys,
                   period: start.period,
                   epoch: 0,
                   by: me(),
@@ -2012,7 +2102,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       started: (chat, attempt, now) =>
         call(() => {
           const found = chatOf(chat);
-          if (found.attempt === attempt && found.state === 'starting') {
+          if (isLast(found, attempt) && found.state === 'starting') {
             found.state = 'active';
             found.before = null;
           }
@@ -2022,7 +2112,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
         call(() => {
           joinChat(join);
           return {
-            writes: [chatRecord(join.expected.chat)],
+            writes: [ownRecord(), chatRecord(join.expected.chat)],
             status: briefOf(join.expected.chat, join.now),
           };
         }),
@@ -2085,7 +2175,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       dropped: (chat, attempt) =>
         call(() => {
           const found = chatOf(chat);
-          if (found.attempt !== attempt) return { writes: [] };
+          if (!isLast(found, attempt)) return { writes: [] };
           if (found.state !== 'starting') {
             found.pending = null;
           } else if (found.before === null) {
@@ -2145,7 +2235,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const removeToken = Uint8Array.from({ length: 32 }, () => Math.floor(random() * 256));
           const text: Text = {
             is: 'text',
+            version: textVersion,
             chat: seal.chat,
+            keys: chat.keys,
             period: chat.binding.period,
             epoch: chat.epoch,
             from: me(),
@@ -2203,6 +2295,7 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
           const found = chatOf(chat);
           readsOn(found);
           found.place = Math.max(found.place, toPlace);
+          // One that was taken out has no group that could break.
           if (lostChange && found.state !== 'out') {
             found.state = 'broken';
             found.isBehind = true;
@@ -2479,6 +2572,8 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     ) {
       refuse('not_a_member');
     }
+    const used = secrets.package;
+    if (used !== undefined && own.usedPackages.includes(used)) refuse('change_refused');
     const binding: ChatBinding = { ...tree.binding, roster };
     const { expected } = join;
     const people = roster.map((person) => person.account);
@@ -2496,16 +2591,9 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
       refuse('too_new');
     }
     // The real one checks every device against its person's list. In a group that may come later.
-    const isUnknown = roster.some((person) => {
-      if (person.account === account || person.identity === null || binding.kind === 'group') {
-        return false;
-      }
-      const list = listFor(person.account, join.now);
-      // A start that was true when it was made is often read after its author's list has moved on.
-      const { former = [] } = contacts.get(person.account) ?? {};
-      if (list !== null && former.some((one) => identityOf(one) === person.identity)) return false;
-      return list?.identity !== person.identity || list.number < (person.listNumber ?? 0);
-    });
+    const isUnknown =
+      binding.kind !== 'group' &&
+      roster.some((person) => person.account !== account && isUnlearned(person));
     if (isUnknown) refuse('list_older');
     // What this device sent and heard in the chat goes on, also when it is taken in again.
     const old = settledOf(chats.get(binding.chat));
@@ -2529,12 +2617,14 @@ function fakeCore(input: OpenInput, id: () => Uuid, random: () => number): Prote
     } else if (old !== undefined && !isLost(old)) {
       refuse('wrong_period');
     }
+    if (used !== undefined) own.usedPackages.push(used);
     const isByOthers = binding.kind !== 'own' && tree.by.account !== account;
     const isPutIn = isByOthers && old !== undefined && !hasSaidSo && wasOut(old, binding);
     const at = tree.members.findIndex(isMine);
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
     chats.set(binding.chat, {
       binding,
+      keys: tree.keys,
       epoch: tree.epoch,
       sent: old?.sent ?? 0,
       place: join.place,

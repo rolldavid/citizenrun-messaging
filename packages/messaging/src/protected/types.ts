@@ -78,13 +78,15 @@ export const PROTECTED_LIMITS = {
   deviceNameCharacters: 60,
   /** Each may have a small picture of its own, so a text has twice as many handles at most. */
   filesPerText: 10,
+  /** How many of the texts it was sent as before one names. */
+  textsBefore: 4,
   filePieceBytes: 64 * KB,
   /** The largest file before it is encrypted. The application may allow less for a kind. */
   fileBytes: 250 * MB,
   /** Passkeys of one list that bring a device back. They count apart from the devices. */
   recoveryKeysPerAccount: 5,
-  /** Lines of one piece of the copy, before they are encrypted. */
-  archivePieceBytes: 256 * KB,
+  /** Lines of one piece of the copy, before they are encrypted: room for many small pieces joined into one. */
+  archivePieceBytes: 512 * KB,
   /**
    * The front of the copy as it is sent, sealed and signed: a page that is being closed can send no more than
    * 64 KB, and base64 and the request come on top. A piece in its index takes 56 bytes.
@@ -94,6 +96,12 @@ export const PROTECTED_LIMITS = {
   copyVersions: 256,
   /** So long the core keeps what a passkey gave, unless it was let go before. */
   passkeyHeldSeconds: 120,
+  /** So long the server still gives its part of a store that was set aside, after a proof. */
+  storeAsideSeconds: 30 * DAY,
+  /** Browsers of one account whose stores the server knows. One more keeps its chats without its part. */
+  storesPerAccount: 500,
+  /** With those a restored server hears of again: after a backup it does not know them all. */
+  storesKnownPerAccount: 1_000,
 } as const;
 
 /** The most bytes of each thing that travels. Whatever is larger is refused before it is read. */
@@ -120,6 +128,8 @@ export const PROTECTED_BYTES_MAX = {
   recoveryKey: 8 * KB,
   /** One key of the copy, sealed for one device or passkey: about 4 KB, and 32 bytes for each older version. */
   copyKey: 16 * KB,
+  /** The key of a browser's store, sealed for one passkey. */
+  storeKey: 2 * KB,
   /** A piece of the copy in a request or an answer itself; a larger one is an object. */
   copyPiece: 64 * KB,
   /** The longest words and ten files with the longest names, as JSON. */
@@ -149,6 +159,7 @@ export const PROTECTED_FORMATS = {
   logState: { number: 20, version: 1 },
   listHead: { number: 21, version: 1 },
   copyKey: { number: 22, version: 2 },
+  storeKey: { number: 23, version: 1 },
 } as const;
 
 // ---------------------------------------------------------------------------------------------------
@@ -340,7 +351,8 @@ export const PROTECTED_ERRORS = [
   /** The server gave an older state of the copy than this device or its key knows, or there is a newer one. */
   'archive_older',
   /**
-   * The front would be larger than `archiveFrontBytes`: texts have to move from it into a piece. From `turn`:
+   * The front would be larger than `archiveFrontBytes`: texts have to move from it into a piece, or a new piece
+   * has no room in its index and is given up with `found` and null. A known number has its room. From `turn`:
    * the key has had its last version, `copyVersions`. `begin` starts a new copy then.
    */
   'archive_full',
@@ -990,8 +1002,19 @@ export type ProtectedFile = {
  */
 export type Stored = { stored?: readonly Uuid[] };
 
+/**
+ * Another text of the same author, by its id and its mark: "Send again" under one that may not have been read
+ * names it. Whoever has both and finds the same words in them shows one. A version that does not know this
+ * shows both.
+ */
+export type TextBefore = { message: Uuid; mark: Hash | null };
 export type ProtectedContent =
-  | ({ t: 'text'; body: string | null; files: readonly ProtectedFile[] } & Stored)
+  | ({
+      t: 'text';
+      body: string | null;
+      files: readonly ProtectedFile[];
+      again?: readonly TextBefore[];
+    } & Stored)
   /** `user`: the profile of a member. Where a press leads is built from kind, slug and id alone. */
   | {
       t: 'shared';
@@ -1061,6 +1084,8 @@ export type RecalledContact = Pick<
 export type OwnChatNote = {
   chat: Uuid;
   kind: ChatKind;
+  /** The other one of two. An id alone says nothing: the server may give it to another chat. */
+  person: Uuid | null;
   period: number;
   isRequest: boolean;
   /** As in `ChatBrief`: only the person's own yes ends it, also on a device that comes back. */
@@ -1189,6 +1214,8 @@ export type SealedPasskey = {
   /** The signing key of the recovery: random, made with the touch, and sealed for this passkey alone. */
   sealed: Uint8Array;
 };
+/** A key of the client's own store, sealed for one passkey of the list. */
+export type StoreKey = { device: Uuid; sealed: Uint8Array };
 export type RecoverySetup = EntryWithCopy & { passkey: SealedPasskey };
 
 /** A piece as the server takes it. Number 0 is the front. `key`: the version of the key it is sealed for. */
@@ -1615,6 +1642,23 @@ export interface ProtectedCore {
     remove(device: Uuid, now: UnixSeconds, touch?: PasskeyTouch | null): Promise<EntryWithCopy>;
 
     /**
+     * The 32 bytes of a key of the client's own store, sealed for every passkey of the own list. They stay in
+     * that store: with one of the passkeys it opens where the server does not give its part. `name` says
+     * which store it is.
+     */
+    sealHere(name: string, key: Uint8Array): Promise<readonly StoreKey[]>;
+    /**
+     * For a core of the same account with no records at all, for they may lie in the store that is closed.
+     * `archive_damaged`: another passkey, another store, or changed bytes.
+     */
+    openHere(
+      held: HeldPasskey,
+      name: string,
+      sealed: Uint8Array,
+      now: UnixSeconds,
+    ): Promise<Uint8Array>;
+
+    /**
      * The key of the copy as the server has it for this device: after a linking, after another device has
      * taken somebody off, and whenever the server names another version than `state`. It says as well that a
      * copy this device began has been taken, and whether the server took the keys that went with an entry: it
@@ -1625,7 +1669,8 @@ export interface ProtectedCore {
      * next key. When `opens` is false, or `isKeyOld` stands in `state` after it, `turn` comes next.
      *
      * After it the client looks at the front (`seen`). When nobody here could read the last one, `front` is
-     * `archive_older` until then, for with this key it may open and name pieces that nothing here knows of.
+     * `archive_older` until then, for with this key it may open and name pieces that nothing here knows of. So
+     * it is after a `check` that brought the key.
      */
     open(sealed: Uint8Array, now: UnixSeconds): Promise<Moved & { opens: boolean }>;
     /**
@@ -1964,6 +2009,16 @@ export type ProtectedTables = {
     secrets: Uint8Array | null;
     taken_at: Date | null;
   };
+  /** Of an application that gives its part of the keys of browsers, as the next one. */
+  chat_store_values: { account_id: Uuid; value: Uint8Array };
+  chat_stores: {
+    account_id: Uuid;
+    id: Uuid;
+    session_id: Uuid | null;
+    aside_at: Date | null;
+    aside_identity: Uint8Array | null;
+    asked_at: Date | null;
+  };
   /** By SHA-384 of the bytes. Goes when no invitation names it and a day has passed. */
   chat_tree_pieces: { hash: Uint8Array; object_key: string; bytes: number; created_at: Date };
   chat_cursors: {
@@ -2225,6 +2280,26 @@ export type ProtectedRoutes = {
     };
     answer: { left: number };
   };
+  /**
+   * The server's part of the key of a browser's store, for the live session of its account. Never cached,
+   * never logged. `version` is the one the store was sealed with, null for the newest; `isFirst` says that
+   * nothing is sealed with it yet. `aside`: "Log out everywhere" was pressed elsewhere. `over`: thirty days
+   * ago. `none`: the server gives none, and a store that has none goes on without it.
+   */
+  'POST /protected-stores/part': {
+    body: { store: Uuid; version: number | null; isFirst: boolean };
+    answer:
+      | { state: 'open'; version: number; part: Base64Url }
+      | { state: 'aside' }
+      | { state: 'over' }
+      | { state: 'none' };
+  };
+  /** For a listed device: the stores set aside that have asked for their part since. */
+  'GET /protected-stores/aside': {
+    answer: { stores: readonly { store: Uuid; asideAt: string; askedAt: string }[] };
+  };
+  /** A device that was on the list lets a store have its part again. 403 `device_not_active`. */
+  'POST /protected-stores/{id}/open': { body: null; answer: null };
   'POST /chat-devices/pairings': {
     body: { request: Uuid; offer: Base64Url };
     answer: { expiresAt: string };

@@ -94,8 +94,11 @@ describe('a change the server refuses each time', () => {
     const { ann, fresh, chat } = await moved();
     world.office.fault = (route) => (route.endsWith('/changes') ? 'lost' : null);
     await ann.write(chat, 'one');
+    world.office.asked();
     await world.pass(DAY - 600);
     expect(await outgoing(ann, chat)).toMatchObject([{ waitsFor: { reason: 'offline' } }]);
+    // Everything else is answered, so it is about this chat: asked for with pauses that grow to five minutes.
+    expect(countOf(world.office.asked(ann.account), '/changes')).toBeLessThan(300);
     world.office.fault = () => null;
     await world.pass(600);
     await fresh.engine.sync();

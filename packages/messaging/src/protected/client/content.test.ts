@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { readContent } from './content.ts';
 
 const ID = '00000000-0000-4000-8000-0000000000c1';
+const MARK = 'A'.repeat(43);
 const PHOTO = {
   kind: 'photo',
   file: 0,
@@ -26,12 +27,16 @@ describe('what another device wrote', () => {
       { t: 'shared', body: 'look', kind: 'user', id: ID, title: 'Ann 🏛', slug: 'ann_b.c' },
       { t: 'shared', body: 'look', kind: 'person', id: ID, title: null, slug: null },
       { t: 'help', body: 'I can help' },
-      { t: 'remove', message: ID },
+      { t: 'remove', message: ID, mark: null },
+      { t: 'remove', message: ID, mark: MARK },
       { t: 'group_name', name: 'Neighbors' },
       { t: 'leave' },
     ]) {
       expect(readContent({ ...content, ...more }, 0)).toEqual(content);
     }
+    // Devices of before say which text by its id alone.
+    const old = { t: 'remove', message: ID };
+    expect(readContent(old, 0)).toEqual({ ...old, mark: null });
   });
 
   it('is refused when anything in it is not what it should be', () => {

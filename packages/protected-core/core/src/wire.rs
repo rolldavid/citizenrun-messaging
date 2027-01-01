@@ -30,6 +30,7 @@ pub enum Format {
     LogState = 20,
     ListHead = 21,
     CopyKey = 22,
+    StoreKey = 23,
 }
 const VERSION: u16 = 1;
 

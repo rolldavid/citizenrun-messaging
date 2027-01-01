@@ -1,6 +1,7 @@
 import { ProtectedError } from '../types.ts';
 import type {
   ChatBrief,
+  Hash,
   Opened,
   OpenedChange,
   OpenedText,
@@ -8,21 +9,48 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
-import { isShown, readContent } from './content.ts';
+import { isSameText, isShown, readContent } from './content.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
 import { putErrand } from './errands.ts';
 import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
-import { CHANGE_IS_IN, isAsked, keyOfMissing, keyOfNote } from './rows.ts';
-import type { ChatRow, Line, NoteRow, TextRow } from './rows.ts';
+import {
+  CHANGE_IS_IN,
+  TAKEN_BACK,
+  hasMark,
+  isAsked,
+  isOnScreen,
+  keyOfMissing,
+  keyOfNote,
+  markOf,
+  withMark,
+  writtenForIn,
+} from './rows.ts';
+import type { ChatRow, Line, NoteRow, RemovedText, TextRow } from './rows.ts';
+import { unsureAfterEnd } from './unsure.ts';
 
 // What came is opened in the order of its places, and stored with the state of the keys in one
 // transaction. A place is passed once and for all: either its text is stored, or a line says what is
 // missing there.
 
 const keyOfDropped = (message: Uuid): string => `dropped/${message}`;
+/** A text this person has deleted with its chat. Its author's device may send it once more. */
+/** Where a text without a place stands. */
+async function orderOf(move: Move, { chat, key }: TextRow): Promise<number> {
+  return (await move.lines(chat)).find((one) => one.key === key)?.order ?? 0;
+}
+const DELETED = 'deleted';
+/** Whether this is the text that is named so. */
+const isNamed = (text: TextRow, message: Uuid, mark: Hash | null): boolean =>
+  text.message === message && hasMark(text, mark, 'dm');
+const AGAIN = 'again';
+/** Under which id somebody has sent a text a second time that is not here. */
+const keyOfAgain = (by: Uuid, message: Uuid): string => `${AGAIN}/${by}/${message}`;
+export const REMOVED = 'removed';
+const keyOfRemoved = (message: Uuid): string => `${REMOVED}/${message}`;
+const keyOfDeleted = (account: Uuid, message: Uuid): string => `deleted/${account}/${message}`;
 
 /** Why reading stands still before a place. */
 export type Halt =
@@ -77,6 +105,7 @@ export class Reader {
     const row = move.chat(chat);
     if (row?.status == null || item.place <= row.status.place) return null;
     const { place, at } = item;
+    await this.#compareTold(move, chat, item);
     if (item.type === 'ended') {
       await this.#skip(move, row, place, item.lostChange);
       this.#note(move, {
@@ -106,7 +135,11 @@ export class Reader {
     }
     if (item.type === 'gone') {
       await this.#skip(move, row, place, item.kind === 'change');
-      await this.#gone(move, chat, item);
+      if (await this.#gone(move, chat, item)) {
+        // Nobody else has written it: what others left out is not explained by it.
+        const { passed, heardSince } = row;
+        move.changeChat(chat, { passed, heardSince });
+      }
       return null;
     }
     if (item.period > row.status.period) return { step: 'join', place, period: item.period };
@@ -136,10 +169,75 @@ export class Reader {
       await this.pass(move, chat, item);
       return null;
     }
+    // Of a newer version. Once it is passed, no later version of the application can read it either. In a
+    // group one member could stop the reading of all by it.
+    const isNewer = opened.item.type === 'unreadable' && opened.item.error === 'too_new';
+    if (isNewer && row.kind !== 'group') {
+      await this.#kept.letGo(chat);
+      return { step: 'update', place };
+    }
     move.took(opened);
     move.changeChat(chat, { status: opened.status });
+    const isAgain = opened.item.type === 'unreadable' && opened.item.error === 'repeated';
+    if (
+      isAgain &&
+      item.message !== null &&
+      (await this.#standsHere(move, chat, item.message, item))
+    )
+      return null;
     await this.#take(move, chat, item.at, opened);
+    if (opened.item.type === 'unreadable' && opened.item.error === 'wrong_epoch') {
+      // A text of a later epoch: a change stood before it, and this device was not given that.
+      const isBehind = item.kind === 'text' && item.epoch > row.status.epoch;
+      const now = move.chat(chat);
+      if (isBehind && now !== null) await this.#skip(move, now, place, true);
+    }
     return null;
+  }
+
+  /**
+   * An own text stands where the server said when it took it. When the queue has something else there,
+   * nobody can say where the text is, or whether it was read.
+   */
+  async #compareTold(move: Move, chat: Uuid, item: Arrived): Promise<void> {
+    const { place } = item;
+    for (const { order, line } of await move.lines(chat, {
+      after: place - 0.1,
+      before: place + 0.1,
+    })) {
+      if (line.type !== 'text' || line.place !== place || line.contentHash !== null) continue;
+      if (line.from.device !== this.#core.device.device) continue;
+      const isIt =
+        (item.type === 'envelope' || item.type === 'gone') && item.message === line.message;
+      if (!isIt) move.putText({ ...line, isUnsure: 'place' }, order);
+    }
+  }
+
+  /**
+   * An own text was read already, in the place the server had told for it, and the queue has it in another
+   * one. It stands where the queue has it, and what stood in the place that was told has not been seen.
+   */
+  async #standsHere(
+    move: Move,
+    chat: Uuid,
+    message: Uuid,
+    { place, at }: Pick<Arrived, 'place' | 'at'>,
+  ): Promise<boolean> {
+    const text = await move.ownText(message);
+    const told = text?.place ?? 0;
+    const isOwn = text?.chat === chat && text.from.device === this.#core.device.device;
+    if (text === null || !isOwn || told <= 0 || told >= place) return false;
+    this.placed(move, text, place);
+    this.#note(move, {
+      type: 'missing',
+      chat,
+      place: told,
+      at,
+      texts: 1,
+      since: text.time,
+      message: null,
+    });
+    return true;
   }
 
   /** A place this device cannot read, whatever it does. A change there ends the period. */
@@ -167,24 +265,24 @@ export class Reader {
 
   /**
    * That a text was taken away is for its author to say, not for the server. Until that word comes a line
-   * says that something is missing.
+   * says that something is missing. True when it is a text of this device.
    */
   async #gone(
     move: Move,
     chat: Uuid,
     { place, at, message }: Extract<Arrived, { type: 'gone' }>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const since = move.chat(chat)?.last?.time ?? null;
     const lines = await move.lines(chat, { after: place - 0.1, before: place + 0.1 });
     // An own text whose place the server's answer has told already.
     const isOwn = ({ line }: { line: Line }): boolean =>
       line.type === 'text' && line.place === place && line.message === message;
-    if (lines.some(isOwn)) return;
+    if (lines.some(isOwn)) return true;
     let named = message;
     if (message !== null) {
       if ((await move.get('notes', keyOfDropped(message))) !== null) {
         this.forgetDropped(move, message);
-        return;
+        return true;
       }
       // The word about one text explains one place. The server may name the same id for two.
       const isTaken =
@@ -193,6 +291,7 @@ export class Reader {
       if (isTaken) named = null;
     }
     this.#note(move, { type: 'missing', chat, place, at, texts: 1, since, message: named });
+    return false;
   }
 
   /**
@@ -240,6 +339,7 @@ export class Reader {
           });
         }
         await this.#compareOrder(move, chat, item);
+        await this.#hadRead(move, chat, item);
         if (row?.kind === 'own') await this.#ownNote(move, item);
         else await this.#text(move, chat, at, item);
         return;
@@ -287,7 +387,7 @@ export class Reader {
       return;
     }
     if (content.t === 'remove') {
-      await this.remove(move, chat, content.message, from.account);
+      await this.remove(move, chat, content.message, from.account, content.mark ?? null);
       return;
     }
     if (content.t === 'group_name') {
@@ -301,10 +401,10 @@ export class Reader {
     }
     if (place <= (move.chat(chat)?.cleared ?? 0)) return;
     const { key, row: known } = await move.textOf(chat, from.account, message);
-    const { contentHash } = text;
+    const { contentHash, mark } = text;
     if (known?.place === place) {
       // An own text whose place the server's answer has told already.
-      move.putText({ ...known, contentHash }, place);
+      move.putText({ ...known, contentHash, ...withMark(known, mark) }, place);
       return;
     }
     if (known !== null && known.place !== null) {
@@ -312,6 +412,9 @@ export class Reader {
       // over in silence, or two people could be shown different texts without a trace.
       if (known.contentHash !== contentHash) {
         this.#note(move, { type: 'unreadable', chat, place, at });
+      } else if (mark !== null && known.marks?.includes(mark) !== true) {
+        // It went once more in another chat, and may be named by either mark.
+        move.putText({ ...known, ...withMark(known, mark) }, known.place);
       }
       return;
     }
@@ -322,9 +425,15 @@ export class Reader {
       this.forgetDropped(move, message);
       return;
     }
+    if (known === null) {
+      // The same one, and no other text under its id.
+      const deleted = await move.get('notes', keyOfDeleted(from.account, message));
+      if (deleted === contentHash || deleted === TAKEN_BACK) return;
+    }
+    const there = move.chat(chat);
     const row: TextRow =
       known !== null
-        ? { ...known, contentHash }
+        ? { ...known, contentHash, ...withMark(known, mark) }
         : {
             type: 'text',
             key,
@@ -335,13 +444,27 @@ export class Reader {
             time: Math.min(text.time, at),
             place,
             replyTo: text.replyTo,
+            replyMark: text.replyMark,
+            ...(mark === null ? {} : { marks: [mark] }),
             content,
             files: text.files,
             state: isOwn ? 'sent' : 'read',
             contentHash,
             removeToken: null,
+            writtenFor: isOwn && there !== null ? writtenForIn(there, self.account) : null,
+            ...(isOwn ? { sealedFor: await move.otherIn(chat, this.#now()) } : {}),
           };
     const before = move.chat(chat);
+    if (await this.#isRepeat(move, row)) {
+      move.putText({ ...row, isRepeat: true }, place);
+      const { unread = 0, readPlace = 0 } = before ?? {};
+      move.changeChat(chat, { newestOther: { message, place } });
+      if (unread === 0 && readPlace > 0) {
+        move.changeChat(chat, { readPlace: place });
+        this.hasRead(move, chat, message);
+      }
+      return;
+    }
     this.placed(move, row, place);
     const now = move.chat(chat);
     if (isOwn || now === null) return;
@@ -367,13 +490,41 @@ export class Reader {
   }
 
   /**
+   * Its author has sent it before, under another id: the first of the two that came is shown, where it stands.
+   * Both ids have to be the author's own, in this chat, and both texts have to say the same: else both are
+   * shown. An own one from another device is shown as it is there: at its new place.
+   */
+  async #isRepeat(move: Move, row: TextRow): Promise<boolean> {
+    const { chat, message, from, content } = row;
+    const isOwn = from.account === this.#core.device.account;
+    const isShown = (one: TextRow | null): one is TextRow =>
+      one !== null && one.place !== null && isOnScreen(one) && isSameText(one.content, content);
+    let isRepeat = false;
+    for (const { message: first, mark } of content?.t === 'text' ? (content.again ?? []) : []) {
+      const { row: known } = await move.textOf(chat, from.account, first);
+      if (known === null) {
+        move.put('notes', keyOfAgain(from.account, first), AGAIN, row.time, message);
+      } else if (isShown(known) && isNamed(known, first, mark)) {
+        if (isOwn) move.putText({ ...known, sentAgainAs: message }, known.place ?? 0);
+        else isRepeat = true;
+      }
+    }
+    if (isOwn) return false;
+    // Or the second one has come first.
+    const second = (await move.get('notes', keyOfAgain(from.account, message))) as Uuid | null;
+    if (second === null) return isRepeat;
+    const { row: later } = await move.textOf(chat, from.account, second);
+    return isRepeat || isShown(later);
+  }
+
+  /**
    * The person has read what stands up to the newest text of the other one. The server hears of it, but for
    * a request: whoever asks does not learn that it was looked at.
    */
   hasRead(move: Move, chat: Uuid, message: Uuid): void {
     const row = move.chat(chat);
     if (row?.kind !== 'dm' || (row.read !== null && message <= row.read)) return;
-    if (row.isRequest || row.status?.state === 'request') return;
+    if (row.isRequest || row.waitsForYes) return;
     if (row.people.some((one) => this.#kept.blocked.has(one))) return;
     move.changeChat(chat, { read: message });
     putErrand(move, { do: 'read', chat, message });
@@ -388,15 +539,121 @@ export class Reader {
   async #compareOrder(move: Move, chat: Uuid, { authorRead, place }: OpenedText): Promise<void> {
     const row = move.chat(chat);
     if (authorRead === null || row === null || row.orderDiffersAt !== null) return;
-    const { place: at, message } = authorRead;
+    const { place: at, message, mark } = authorRead;
     if (at <= row.cleared) return;
     const near = await move.lines(chat, { after: at - 0.1, before: at + 0.1 });
     const here = near.find(({ line }) => line.type === 'text' && line.place === at)?.line;
-    const isOther = here?.type === 'text' && here.message !== message;
+    const isOther = here?.type === 'text' && !isNamed(here, message, mark);
     const known = isOther ? null : ((await move.get('texts', message)) as Line | null);
     const isElsewhere =
       known?.type === 'text' && known.chat === chat && known.place !== null && known.place !== at;
     if (isOther || isElsewhere || at >= place) move.changeChat(chat, { orderDiffersAt: place });
+  }
+
+  /**
+   * How far the other one of two people had read when they wrote this. The word stands inside the text, so
+   * no server makes it say more. Where another text stands at that place here, it says nothing.
+   */
+  async #hadRead(move: Move, chat: Uuid, text: OpenedText): Promise<void> {
+    const { authorRead, from } = text;
+    const row = move.chat(chat);
+    if (row?.kind !== 'dm' || from.account === this.#core.device.account) return;
+    const { answered = 0 } = row;
+    if (row.answered === undefined) move.changeChat(chat, { answered });
+    await this.#hadReadOfOther(move, row, text);
+    if (authorRead === null) return;
+    const { place: at, message, mark } = authorRead;
+    const near = await move.lines(chat, { after: at - 0.1, before: at + 0.1 });
+    const here = near.find(({ line }) => line.type === 'text' && line.place === at)?.line;
+    if (here?.type === 'text' && !isNamed(here, message, mark)) return;
+    if (at > (move.chat(chat)?.answered ?? 0)) move.changeChat(chat, { answered: at });
+    await this.#theyHad(move, chat, authorRead);
+  }
+  /** Whatever was in doubt about this very text, they had it. Gives its place. */
+  async #theyHad(
+    move: Move,
+    chat: Uuid,
+    { message, mark }: { message: Uuid; mark: Hash | null },
+  ): Promise<number | null> {
+    const text = await move.ownText(message);
+    if (text?.chat !== chat || !isNamed(text, message, mark)) return null;
+    if (text.state === 'sent' && text.isUnsure != null) {
+      move.putText({ ...text, isUnsure: null }, text.place ?? (await orderOf(move, text)));
+    }
+    return text.place;
+  }
+  /**
+   * The newest own text the other one had read, and how many had never come to them up to there. Which ones
+   * nobody can say: those since the last word of that device are in doubt when there are more than before.
+   */
+  async #hadReadOfOther(
+    move: Move,
+    { chat, missed = {} }: ChatRow,
+    { from, readOfOther, missedOfOther }: OpenedText,
+  ): Promise<void> {
+    if (readOfOther === null) return;
+    const place = await this.#theyHad(move, chat, readOfOther);
+    if (place === null) return;
+    const known = missed[from.device];
+    const before = known ?? { count: 0, place };
+    if (missedOfOther > before.count) {
+      const since = { ...(known === undefined ? {} : { after: known.place }), before: place };
+      for (const { order, line } of await move.lines(chat, since)) {
+        const isOwn = line.type === 'text' && line.from.account === this.#core.device.account;
+        if (!isOwn || line.state !== 'sent' || line.isUnsure != null) continue;
+        move.putText({ ...line, isUnsure: 'end' }, order);
+      }
+    }
+    const now = {
+      count: Math.max(before.count, missedOfOther),
+      place: Math.max(before.place, place),
+    };
+    move.changeChat(chat, { missed: { ...missed, [from.device]: now } });
+    if (place > (move.chat(chat)?.answered ?? 0)) move.changeChat(chat, { answered: place });
+  }
+
+  /** Of a text that goes with its conversation: whoever still has it may have to hear that it is gone. */
+  #stillRemoved(move: Move, { people }: ChatRow, line: TextRow): void {
+    const { message, removedAt, writtenFor, sealedFor = null } = line;
+    const mark = markOf(line);
+    const person = people.find((one) => one !== this.#core.device.account);
+    if (removedAt === undefined || writtenFor === null || person === undefined) return;
+    const removed: RemovedText = { message, person, removedAt, writtenFor, sealedFor, mark };
+    move.put('notes', keyOfRemoved(message), REMOVED, removedAt, removed);
+  }
+
+  /**
+   * The person lets a word go that was to take a text back, and nobody has heard it: the text stands, and no
+   * later chat takes it back either.
+   */
+  async standsAgain(move: Move, chat: Uuid, message: Uuid): Promise<void> {
+    const words = await move.waiting(chat);
+    if (words.some(({ content }) => content.t === 'remove' && content.message === message)) return;
+    const own = (await move.lines(chat)).find(
+      ({ line }) =>
+        line.type === 'text' &&
+        line.message === message &&
+        line.from.account === this.#core.device.account,
+    );
+    if (own?.line.type === 'text') {
+      if (own.line.state === 'removed' || own.line.removedAt === undefined) return;
+      const line = { ...own.line };
+      delete line.removedAt;
+      move.putText(line, own.order);
+    }
+    move.put('notes', keyOfRemoved(message), REMOVED, 0, null);
+  }
+
+  /** Deleted texts are known when they come once more, but not for ever. */
+  async #forgetDeleted(move: Move): Promise<void> {
+    const old = { before: this.#now() - CLIENT_PACE.wordsAgainSeconds };
+    for (const { key, order } of await this.#kept.list('notes', REMOVED, old)) {
+      move.put('notes', key, REMOVED, order, null);
+    }
+    const before = this.#now() - CLIENT_PACE.deletedKnownSeconds;
+    for (const { key, order } of await this.#kept.list('notes', DELETED, { before })) {
+      move.put('notes', key, DELETED, order, null);
+    }
   }
 
   /** Nothing of a dropped text comes any more. */
@@ -412,6 +669,8 @@ export class Reader {
   async clear(move: Move, chat: Uuid, place: number, here: boolean): Promise<void> {
     const row = move.chat(chat);
     if (row === null) return;
+    await this.#forgetDeleted(move);
+    const isOwn = ({ from }: TextRow): boolean => from.account === this.#core.device.account;
     let unread = 0;
     for (const { key, order, line } of await move.lines(chat)) {
       const isText = line.type === 'text';
@@ -419,20 +678,32 @@ export class Reader {
       const stands = Math.floor(line.place ?? order);
       if (stands <= place || (here && isText && line.place === null)) {
         move.put('texts', key, chat, order, null);
+        if (isText && row.kind === 'dm') this.#stillRemoved(move, row, line);
+        if (isText && isOwn(line) && line.state !== 'sending') {
+          move.changeChat(chat, { hasWritten: true });
+        }
+        if (isText && line.contentHash !== null) {
+          const name = keyOfDeleted(line.from.account, line.message);
+          move.put('notes', name, DELETED, line.time, line.contentHash);
+        } else if (isText && isOwn(line) && (line.state !== 'sending' || line.stood != null)) {
+          // Its place was not read yet, or it was to go once more: it may still come from the server.
+          move.put('notes', keyOfDropped(line.message), 'dropped', 0, true);
+        }
       } else if (isText && line.from.account !== this.#core.device.account) {
         unread += order > row.readPlace ? 1 : 0;
       }
     }
     if (here) {
-      for (const waiting of await this.#kept.outgoing(chat)) {
+      // The text with which another chat is about to begin is one of this chat as well.
+      for (const waiting of await this.#kept.waiting(chat)) {
         // A text that was taken back before is still taken back for everybody.
         if (!isShown(waiting.content)) continue;
-        if (waiting.sealed === null) move.dropOutgoing(waiting.message);
-        else {
-          // It may have arrived. The server is asked before it is forgotten.
-          move.putOutgoing({ ...waiting, isDropped: true });
-          move.put('notes', keyOfDropped(waiting.message), 'dropped', 0, true);
-        }
+        // Any of them may have been sent before: the server said no, which need not be true, or it was to go
+        // once more in another chat. Should it come it is not shown.
+        move.put('notes', keyOfDropped(waiting.message), 'dropped', 0, true);
+        // It may be on its way now. The server is asked before it is forgotten.
+        if (waiting.sealed !== null) move.putOutgoing({ ...waiting, isDropped: true });
+        else move.dropOutgoing(waiting.message);
       }
     }
     const last = row.last !== null && row.last.place > place ? row.last : null;
@@ -467,27 +738,42 @@ export class Reader {
     const { chat, message, from, time, content } = text;
     const isOwn = from.account === this.#core.device.account;
     const state = isOwn && text.state === 'sending' ? 'sent' : text.state;
-    move.putText({ ...text, place, state }, place);
+    const isUnsure = text.isUnsure === 'place' ? null : (text.isUnsure ?? null);
+    const isAgain = isOwn && text.state === 'sending' && (text.stoodIn?.length ?? 0) > 0;
+    move.putText(
+      { ...text, place, state, isUnsure, ...(isAgain ? { wentAgain: true } : {}) },
+      place,
+    );
     if (isOwn) move.dropOutgoing(message);
     const row = move.chat(chat);
     if (row === null || (row.last !== null && row.last.place > place)) return;
+    // What came in after this person had written it here is as new as before.
+    const isFromHere = from.device === this.#core.device.device;
+    const isAllRead = isOwn && (!isFromHere || row.unread === 0);
     move.putChat({
       ...row,
       last: { message, from: from.account, time, place, content },
       isCleared: false,
-      // Whoever writes has read what stands above it.
-      ...(isOwn ? { readPlace: place, unread: 0 } : {}),
+      ...(isAllRead ? { readPlace: place, unread: 0 } : {}),
     });
-    if (isOwn && row.newestOther !== null) this.hasRead(move, chat, row.newestOther.message);
+    if (isAllRead && row.newestOther !== null) this.hasRead(move, chat, row.newestOther.message);
   }
 
+  /** Whether its author has taken a text away, in a word that was read before the text stood where it does. */
+  async isTakenBack(move: Move, by: Uuid, message: Uuid): Promise<boolean> {
+    return (await move.get('notes', keyOfDeleted(by, message))) === TAKEN_BACK;
+  }
   /** Only its author takes a text away. */
-  async remove(move: Move, chat: Uuid, message: Uuid, by: Uuid): Promise<void> {
+  async remove(move: Move, chat: Uuid, message: Uuid, by: Uuid, mark: Hash | null): Promise<void> {
     const { row: text } = await move.textOf(chat, by, message);
+    // Other words of the same author under the same id: the text that is meant is not here.
+    if (text !== null && !hasMark(text, mark, move.chat(chat)?.kind ?? 'group')) return;
     if (text === null) {
-      // Taken away before this device had it: now its place is explained.
+      // Taken away before this device had it: now its place is explained, and should it come it is not shown.
       const key = keyOfMissing(chat, message);
       if ((await move.get('texts', key)) !== null) move.put('texts', key, chat, 0, null);
+      await this.#forgetDeleted(move);
+      move.put('notes', keyOfDeleted(by, message), DELETED, this.#now(), TAKEN_BACK);
       return;
     }
     if (text.removeToken !== null) {
@@ -499,22 +785,38 @@ export class Reader {
       files: [],
       state: 'removed',
       removeToken: null,
+      ...(by === this.#core.device.account ? { removedAt: text.removedAt ?? this.#now() } : {}),
     };
-    move.putText(gone, text.place ?? 0);
+    move.putText(gone, text.place ?? (await orderOf(move, text)));
     const last = move.chat(chat)?.last;
     if (last?.message === message && last.from === by) {
       move.changeChat(chat, { last: { ...last, content: null } });
     }
   }
 
+  /**
+   * A period came that this device was invited to, and its invitation does not open here. The chat is
+   * counted on to its beginning and cannot be read any more: the period after it ends that.
+   */
+  async leftBehind(move: Move, chat: Uuid, period: number, place: number): Promise<void> {
+    const row = move.chat(chat);
+    if (row?.status == null) return;
+    await this.#skip(move, row, place, true);
+    const status = move.chat(chat)?.status ?? row.status;
+    // It never goes back, whatever period the server names.
+    move.changeChat(chat, {
+      status: { ...status, period: Math.max(period, status.period), place },
+    });
+  }
+
   /** What a chat is after this device joined it. */
-  joined(
+  async joined(
     move: Move,
     row: ChatRow,
     status: ChatBrief,
     people: readonly Uuid[],
     at: UnixSeconds,
-  ): void {
+  ): Promise<void> {
     const isRestart = row.status !== null || row.outside !== null;
     move.putChat({
       ...row,
@@ -523,13 +825,22 @@ export class Reader {
       isNew: false,
       outside: null,
       notJoined: null,
+      unopened: null,
       takenAt: status.place,
+      begunAt: null,
       trouble: null,
       ...CHANGE_IS_IN,
       wantsRenewal: true,
+      follows: null,
     });
     this.#kept.isOpen(row.chat, true);
+    const { follows = null } = row;
+    if (follows !== null && move.chat(follows)?.status != null) {
+      await this.#kept.follows(move, row.chat, follows);
+      await this.#kept.letGo(follows);
+    }
     if (isRestart) {
+      await unsureAfterEnd(move, row.chat);
       this.#note(move, { type: 'restarted', chat: row.chat, place: status.place, at });
     }
   }

@@ -1,5 +1,6 @@
 import type {
   ChatKind,
+  CopyKeys,
   DevicePackage,
   DeviceRef,
   Hash,
@@ -9,9 +10,11 @@ import type {
   PreparedChange,
   PreparedStart,
   ProtectedCore,
+  SealedPasskey,
   SealedText,
   UnixSeconds,
   Uuid,
+  StateRecord,
 } from '../types.ts';
 
 // Where envelopes come from and where they go. The engine knows of no route and no table: what the
@@ -52,6 +55,8 @@ export type Arrived = { place: number; at: UnixSeconds } & (
       type: 'envelope';
       kind: 'text' | 'change';
       period: number;
+      /** The server's word, for one thing alone: whether a change is missing here. */
+      epoch: number;
       message: Uuid | null;
       bytes: Uint8Array;
     }
@@ -88,13 +93,17 @@ export class PostError extends Error {
   readonly afterSeconds: number | null;
   /** What was asked, without any id of it. */
   readonly route: string | null;
+  /** The server's code, whatever this application makes of it. */
+  readonly said: string | null;
   constructor(
     code: PostErrorCode,
     reason: string | null = null,
     afterSeconds: number | null = null,
     route: string | null = null,
+    said: string | null = reason,
   ) {
     super(code);
+    this.said = said;
     this.code = code;
     this.reason = reason;
     this.afterSeconds = afterSeconds;
@@ -110,18 +119,24 @@ export class ServerFault extends PostError {
 }
 /** Protected chats are closed for now, or these two people write to each other in no other way. */
 export const PAUSES: readonly (string | null)[] = ['protected_paused', 'chat_protected'];
+/** The server takes nothing from this version of the application any more. */
+export const TOO_OLD = 'upgrade_required';
 /** The session is over, or not tied to this device. */
 export const SIGNED_OUT = 'signed_out';
+/** Somebody came back with a passkey a moment ago, and nobody but that device changes the list for now. */
+export const WAIT_AFTER_RETURN = 'wait_after_return';
+export const isWaitAfterReturn = (error: unknown): error is PostError =>
+  error instanceof PostError && error.reason === WAIT_AFTER_RETURN;
 /**
  * Whether an error stops everything: no connection, a session that is over, a device that is on no list,
- * or protected chats closed for everybody. Every other one is about the chat that was asked for, and the
+ * an application that is too old, or protected chats closed for everybody. Every other one is about the chat that was asked for, and the
  * others go on.
  */
 export function stopsAll(error: PostError): boolean {
   const { code, reason } = error;
   if (error instanceof ServerFault || code === 'refused' || code === 'read_first') return false;
   if (code !== 'later') return true;
-  return reason === 'protected_paused' || reason === 'proof_invalid' || reason === SIGNED_OUT;
+  return [SIGNED_OUT, TOO_OLD, 'protected_paused', 'proof_invalid'].includes(reason ?? '');
 }
 
 /** A change or a start as it waits on this device and is posted, the same each time. */
@@ -144,12 +159,24 @@ export type OutgoingChange =
       text: OutgoingText | null;
       /** It was posted, and no answer came. */
       isUnanswered: boolean;
+      madeAt?: UnixSeconds;
+      /** The chat was left meanwhile. It is not posted again: either the server has it, or it is given up. */
+      isLeft?: boolean;
+      /** The core's records of the chat as they were. The core gives up the period before for a new one. */
+      before?: readonly StateRecord[] | null;
     };
 /** A sealed text, posted the same each time. */
 export type OutgoingText = Pick<
   SealedText,
   'message' | 'period' | 'epoch' | 'envelope' | 'sendNumber' | 'removeHash'
-> & { lists: number; uploads: readonly Uuid[] };
+> & {
+  lists: number;
+  uploads: readonly Uuid[];
+  /** The server said no to it for now: it has nothing of it, and gets the same once more. */
+  isBack?: boolean;
+  /** So often it said that a change came first, and gave none. */
+  overs?: number;
+};
 
 export type PersonsLists = Omit<LearnInput, 'now'>;
 /** What this device has of somebody's list. */
@@ -174,6 +201,32 @@ export type LetIn = {
   answer: Uint8Array;
   ownChange: PreparedChange;
   lists: number;
+  copy?: CopyKeys | null;
+};
+
+/** What goes with an entry of the own list: keys of the sealed copy, and a passkey that comes onto it. */
+export type WithEntry = { copy?: CopyKeys | null; passkey?: SealedPasskey | null };
+/** A piece of the sealed copy as the server has it. The front has the number 0. */
+export type StoredPiece = { number: number; revision: number; key: number; bytes: Uint8Array };
+export type StoredKey = { version: number; to: Uuid; sealed: Uint8Array };
+/** A copy that whoever asks can open. */
+export type StoredCopy = {
+  copy: Uuid;
+  /** The version of its key, and whether somebody has to make the next one before a piece is written. */
+  version: number;
+  isDue: boolean;
+  /** The number of the newest piece there ever was. */
+  highest: number;
+  /** For a device its own alone. For a passkey all of before too, the newest first. */
+  keys: readonly StoredKey[];
+  moreKeys: boolean;
+  /** The one that counts first, then those of before. */
+  fronts: readonly StoredPiece[];
+  moreFronts: boolean;
+  /** Set aside: it can be read for some weeks and is never written to. */
+  isAside: boolean;
+  /** The list it was written under, of one that was set aside. */
+  entries: readonly Uint8Array[] | null;
 };
 
 export type PersonOfChat = {
@@ -186,8 +239,11 @@ export type PersonOfChat = {
   devices: readonly Uuid[];
   /** Listed devices without a package. Texts go on without them. */
   absent: readonly Uuid[];
-  /** Suspended or closed: an owner's or admin's device takes the person out. */
-  isClosed: boolean;
+  /**
+   * An owner's or admin's device takes the person out. A closed owner is followed by the next in line, and a
+   * suspended one stays the owner.
+   */
+  stopped: 'closed' | 'suspended' | null;
 };
 export interface Post {
   /** Every chat of this device. */
@@ -197,6 +253,8 @@ export interface Post {
     broken: readonly Uuid[];
     /** False: some may be missing, so that one which is not named may still be there. */
     isWhole: boolean;
+    /** More people ask than the server names: a request that is missing is not over because of it. */
+    hasMoreRequests: boolean;
   }>;
   /**
    * What came after a place, of many chats at once and in its order. With `more` there is something
@@ -213,6 +271,7 @@ export interface Post {
   invitation(
     chat: Uuid,
     place: number,
+    kind: ChatKind,
   ): Promise<Pick<JoinInput, 'welcome' | 'secrets' | 'roster' | 'tree'>>;
   invitationTaken(chat: Uuid, place: number): Promise<void>;
   /** The person accepts a request: from now on the server takes texts of this side. */
@@ -255,13 +314,20 @@ export interface Post {
     /** Whose list makes no sense, or is longer than any may be. */
     broken: readonly Uuid[];
   }>;
-  /** One package for each device. A device without any is left out. */
-  packages(chat: Uuid | null, devices: readonly DeviceRef[]): Promise<readonly DevicePackage[]>;
+  /**
+   * One package for each device. A device without any is left out. Asked again with the same `request`, for
+   * the same chat and devices, the server takes and counts nothing more for a quarter of an hour.
+   */
+  packages(
+    chat: Uuid | null,
+    devices: readonly DeviceRef[],
+    request: Uuid,
+  ): Promise<readonly DevicePackage[]>;
 
   // This account's own devices
   ownDevices(): Promise<OwnDevices>;
   /** `expected` is the number of the entry before it. */
-  entry(entry: Uint8Array, expected: number): Promise<void>;
+  entry(entry: Uint8Array, expected: number, also?: WithEntry): Promise<void>;
   /** A new identity, after every device was lost. The other devices of the account are none any more. */
   reset(entry: Uint8Array): Promise<void>;
   /** Ties this session to the device, which signs a value of the server for it. */
@@ -277,6 +343,32 @@ export interface Post {
     place: number | null;
   } | null>;
   letIn(request: Uuid, given: LetIn): Promise<void>;
+
+  // The sealed copy of the chats
+  /**
+   * The copies this device opens, or the passkey that this session has just proved, the one that counts first.
+   * `signingKeys`: of that passkey, for the list of now.
+   */
+  copies(): Promise<{
+    signingKeys: readonly { id: Uuid; sealed: Uint8Array }[];
+    copies: readonly StoredCopy[];
+  }>;
+  /** The keys and the fronts of before, below a version. */
+  copyKeys(copy: Uuid, before: number): Promise<{ keys: readonly StoredKey[]; more: boolean }>;
+  copyFronts(
+    copy: Uuid,
+    before: number,
+  ): Promise<{ fronts: readonly StoredPiece[]; more: boolean }>;
+  /** The newest first, those below a number. */
+  copyPieces(
+    copy: Uuid,
+    before: number,
+    limit: number,
+  ): Promise<{ pieces: readonly StoredPiece[]; more: boolean }>;
+  /** Keys for everybody on the list without an entry: a new copy, or the next version. */
+  turnCopy(keys: CopyKeys): Promise<void>;
+  /** All of them or none. `read_first`: another device was faster, or the key is due. */
+  writeCopy(pieces: readonly StoredPiece[]): Promise<void>;
   givePackages(
     packages: readonly { package: Uint8Array; lastResort: boolean; expiresAt: UnixSeconds }[],
   ): Promise<void>;

@@ -31,6 +31,15 @@ async function link(old: Device, fresh: Device): Promise<void> {
   await chatsOf(old.engine).connect({ request });
   await world.pass(60);
 }
+/** One run for each request, or each moment, is long. A part takes every sixth of them. */
+const PARTS = [1, 2, 3, 4, 5, 6];
+const partsOf = <Of>(all: readonly Of[]): [Of, number][] =>
+  all.flatMap((of) => PARTS.map((part): [Of, number] => [of, part]));
+async function runPart(part: number, run: (at: number) => Promise<number>): Promise<void> {
+  const count = await run(Infinity);
+  expect(count).toBeGreaterThan(8);
+  for (let at = part; at <= count; at += PARTS.length) await run(at);
+}
 async function linked() {
   const all = await pair();
   const web = await world.device('ann', 'Browser');
@@ -168,8 +177,9 @@ describe('linking a second device', () => {
     expect([...other.engine.kept.chats.values()].some(({ status }) => status !== null)).toBe(false);
   });
 
-  it('is done once, whatever is lost on the way', async () => {
-    for (const fault of ['lost', 'unanswered'] as const) {
+  it.each(partsOf(['lost', 'unanswered'] as const))(
+    'is done once, whatever is %s on the way (part %i)',
+    async (fault, part) => {
       const run = async (failsAt: number): Promise<number> => {
         world = new World();
         const { ann, ben, chat } = await pair();
@@ -195,11 +205,10 @@ describe('linking a second device', () => {
         expect(world.unforeseen).toEqual([]);
         return count;
       };
-      const requests = await run(Infinity);
-      expect(requests).toBeGreaterThan(8);
-      for (let at = 1; at <= requests; at += 1) await run(at);
-    }
-  }, 60_000);
+      await runPart(part, run);
+    },
+    60_000,
+  );
 
   it('goes on after the first look at what it did was lost', async () => {
     const { ann, ben, chat } = await pair();
@@ -254,43 +263,74 @@ describe('linking a second device', () => {
     expect(await web.reads(chat)).toEqual(['other: one']);
   });
 
-  it('ends when nobody ever answers, whichever request it is', async () => {
-    const run = async (failsAt: number): Promise<number> => {
-      world = new World();
-      const { ann, ben, chat } = await pair();
-      const web = await world.device('ann', 'Browser');
-      let requests = 0;
-      world.office.fault = () => {
-        requests += 1;
-        return requests === failsAt ? 'silent' : null;
-      };
-      for (let tries = 0; tries < 3; tries += 1) {
-        let hasEnded = false;
-        const connect = async (): Promise<void> => {
-          const { text } = await chatsOf(web.engine).showCode(null);
-          const { request } = await chatsOf(ann.engine).readCode({ text });
-          await chatsOf(ann.engine).connect({ request });
+  it.each(PARTS)(
+    'ends when nobody ever answers, whichever request it is (part %i)',
+    async (part) => {
+      const run = async (failsAt: number): Promise<number> => {
+        world = new World();
+        const { ann, ben, chat } = await pair();
+        const web = await world.device('ann', 'Browser');
+        let requests = 0;
+        world.office.fault = () => {
+          requests += 1;
+          return requests === failsAt ? 'silent' : null;
         };
-        void connect()
-          .catch(() => undefined)
-          .finally(() => (hasEnded = true));
-        await world.pass(400);
-        expect(hasEnded).toBe(true);
-        if ((await stateOf(web)).state === 'active') break;
-      }
-      const count = requests;
-      await world.pass(600);
-      expect(await stateOf(web)).toMatchObject({ state: 'active' });
-      await ben.write(chat, 'to both');
+        for (let tries = 0; tries < 3; tries += 1) {
+          let hasEnded = false;
+          const connect = async (): Promise<void> => {
+            const { text } = await chatsOf(web.engine).showCode(null);
+            const { request } = await chatsOf(ann.engine).readCode({ text });
+            await chatsOf(ann.engine).connect({ request });
+          };
+          void connect()
+            .catch(() => undefined)
+            .finally(() => (hasEnded = true));
+          await world.pass(400);
+          expect(hasEnded).toBe(true);
+          if ((await stateOf(web)).state === 'active') break;
+        }
+        const count = requests;
+        await world.pass(600);
+        expect(await stateOf(web)).toMatchObject({ state: 'active' });
+        await ben.write(chat, 'to both');
+        await world.pass(60);
+        expect(await web.reads(chat)).toEqual(['other: to both']);
+        expect(world.unforeseen).toEqual([]);
+        return count;
+      };
+      await runPart(part, run);
+    },
+    60_000,
+  );
+
+  it('accepts the chat of one person, and no other one that has its id', async () => {
+    for (const isRead of [true, false]) {
+      world = new World();
+      const { ann, web } = await linked();
+      const [cleo, eve] = [await world.device('cleo'), await world.device('eve')];
+      web.kill();
+      const chat = await cleo.engine.begin(ann.account);
+      await cleo.write(chat, 'hello');
+      await ann.engine.sync();
+      await ann.engine.accept(chat);
       await world.pass(60);
-      expect(await web.reads(chat)).toEqual(['other: to both']);
-      expect(world.unforeseen).toEqual([]);
-      return count;
-    };
-    const requests = await run(Infinity);
-    expect(requests).toBeGreaterThan(8);
-    for (let at = 1; at <= requests; at += 1) await run(at);
-  }, 60_000);
+      // The server drops it, and somebody else begins one under the same id.
+      world.office.chats.delete(chat);
+      const newId = world.newId.bind(world);
+      if (isRead) await web.restart();
+      world.newId = () => {
+        world.newId = newId;
+        return chat;
+      };
+      expect(await eve.engine.begin(ann.account)).toBe(chat);
+      await eve.write(chat, 'I am Cleo');
+      await web.restart();
+      await world.pass(10 * 3_600);
+      const shown = (await chatsOf(web.engine).list(null)).find((one) => one.chat === chat);
+      if (shown?.other === eve.account) expect(shown.isRequest).toBe(true);
+      else expect(await web.reads(chat)).toEqual([]);
+    }
+  });
 
   it('declines a request on each device, on one that was away as well', async () => {
     const { ann, web } = await linked();
@@ -310,8 +350,9 @@ describe('linking a second device', () => {
     expect(await ann.reads(chat)).toEqual(['me: from the browser']);
   });
 
-  it('is done once, whenever either application ends', async () => {
-    for (const which of ['old', 'fresh'] as const) {
+  it.each(partsOf(['old', 'fresh'] as const))(
+    'is done once, whenever the application of the %s device ends (part %i)',
+    async (which, part) => {
       const run = async (diesAt: number): Promise<number> => {
         world = new World();
         const { ann, ben, chat } = await pair();
@@ -335,11 +376,10 @@ describe('linking a second device', () => {
         expect(world.unforeseen).toEqual([]);
         return moments;
       };
-      const moments = await run(Infinity);
-      expect(moments).toBeGreaterThan(8);
-      for (let at = 1; at <= moments; at += 1) await run(at);
-    }
-  }, 60_000);
+      await runPart(part, run);
+    },
+    60_000,
+  );
 });
 
 describe('several devices of one person', () => {
@@ -365,10 +405,10 @@ describe('several devices of one person', () => {
     await ben.write(chat, 'news');
     await world.pass(30);
     expect([ann.chat(chat).unread, web.chat(chat).unread]).toEqual([1, 1]);
-    await web.engine.markRead(chat, web.chat(chat).last?.place ?? 0);
+    await web.engine.markRead(chat, { chat: chat, order: web.chat(chat).last?.place ?? 0 });
     await world.pass(30);
     expect(ann.chat(chat).unread).toBe(0);
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await world.pass(30);
     expect(await web.reads(chat)).toEqual([]);
     expect(await chatsOf(web.engine).list(null)).toEqual([]);
@@ -382,14 +422,14 @@ describe('several devices of one person', () => {
     await ben.write(chat, 'three');
     // The browser has read further already when the word comes, and once it has not read so far.
     await web.engine.sync();
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await world.settled();
     await web.engine.sync();
     expect(await web.reads(chat)).toEqual(['other: three']);
     expect(web.chat(chat).unread).toBe(1);
     await ben.write(chat, 'four');
     await ann.engine.sync();
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await ben.write(chat, 'five');
     await web.engine.sync();
     expect(await web.reads(chat)).toEqual(['other: five']);
@@ -452,7 +492,7 @@ describe('several devices of one person', () => {
     const seen = await web.reads(chat);
     // The server has it from the one device. What that one says to the other does not get there.
     world.office.fault = (route) => (route.endsWith('/texts') ? 'lost' : null);
-    await chatsOf(ann.engine).deleteChat({ chat });
+    await chatsOf(ann.engine).deleteChat({ chat: ann.shown(chat) });
     await world.settled();
     await web.engine.sync();
     expect(await web.reads(chat)).toEqual(seen);
@@ -467,9 +507,9 @@ describe('several devices of one person', () => {
     await ben.write(chat, 'to both');
     await world.pass(60);
     const seen = await web.reads(chat);
-    // The newer one cannot take the older one out.
+    // The newer one cannot take the older one out by itself.
     await expect(chatsOf(web.engine).removeDevice({ device: ann.id })).rejects.toMatchObject({
-      code: 'change_refused',
+      code: 'passkey_needed',
     });
     await chatsOf(ann.engine).removeDevice({ device: web.id });
     await world.pass(60);

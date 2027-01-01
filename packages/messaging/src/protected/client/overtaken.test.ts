@@ -87,13 +87,24 @@ const second = async (old: Device, name: string): Promise<Device> => {
   await world.pass(60);
   return fresh;
 };
-/** Ann has asked, Ben has declined, and she may ask again. */
-async function declined() {
+/**
+ * Ann has asked, Ben has declined, and she may ask again. `isUnheard`: she never had a list of the server
+ * with her chat in it, and by now the server has dropped it.
+ */
+async function declined(isUnheard = false) {
   const [ann, ben] = [await world.device('ann'), await world.device('ben')];
   const chat = await ann.engine.begin(ben.account);
+  if (isUnheard) {
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'GET /chat-queues' ? 'lost' : null;
+  }
   await ann.write(chat, 'hello');
   await ben.engine.sync();
   await ben.engine.deleteChat(chat);
+  if (isUnheard) {
+    world.office.chats.delete(chat);
+    world.office.fault = () => null;
+  }
   await world.pass(31 * DAY);
   // A device that came after the old chat had ended knows nothing of it: there a screen begins with the
   // person.
@@ -123,6 +134,13 @@ describe('a text whose chat was overtaken', () => {
     });
   }, 60_000);
 
+  it('waits for it after a declined request that no list of the server ever named here', async () => {
+    await everyRequest(async () => {
+      const { ann, ben, chatOf } = await declined(true);
+      return { slow: [ann], fast: ben, chatOf };
+    });
+  }, 60_000);
+
   it('waits for it on each of two devices that write at once', async () => {
     await everyRequest(async () => {
       const { ann, ben, chatOf } = await declined();
@@ -135,4 +153,47 @@ describe('a text whose chat was overtaken', () => {
       return { slow: [ann, web], fast: ben, chatOf };
     });
   }, 60_000);
+});
+
+describe('a chat that is replaced at this very moment', () => {
+  it.each(['send', 'deleteChat'] as const)('loses nothing of "%s"', async (what) => {
+    const runAt = async (at: number): Promise<number> => {
+      world = new World();
+      const { ann, ben, chatOf } = await declined();
+      world.office.hasFrames = false;
+      await ben.write(await chatOf(ben), 'from ben');
+      const chat = await chatOf(ann);
+      const { kept } = ann.engine;
+      const move = kept.move.bind(kept);
+      let moves = 0;
+      let done: Promise<unknown> = Promise.resolve();
+      // It is asked for while the move `at` is under way, and comes after it.
+      kept.move = (work) => {
+        const answer = move(work);
+        moves += 1;
+        if (moves === at) {
+          const message = world.newMessage();
+          done =
+            what === 'send'
+              ? ann.engine.send({ chat, message, content: say('from ann') })
+              : ann.engine.deleteChat(chat);
+          done.catch(() => undefined);
+        }
+        return answer;
+      };
+      await ann.engine.sync();
+      const count = moves;
+      await done;
+      await world.settled();
+      if (at > count) return count;
+      const words = (await wordsOf(ann, await chatOf(ann))).join();
+      if (what === 'send') expect(words).toContain('from ann');
+      else expect(words).not.toContain('hello');
+      expect(world.unforeseen).toEqual([]);
+      return count;
+    };
+    const count = await runAt(Infinity);
+    expect(count).toBeGreaterThan(2);
+    for (let at = 1; at <= count; at += 1) await runAt(at);
+  });
 });

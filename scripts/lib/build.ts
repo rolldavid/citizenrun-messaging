@@ -27,7 +27,7 @@ export type Build = {
   bytes: Buffer;
 };
 
-function previewManifest(preview: number): Manifest {
+function previewManifest(preview: string): Manifest {
   const manifest = readManifest();
   const file = './dist/protected/testing/index';
   return {
@@ -88,7 +88,7 @@ export function missingFiles(files: ReadonlyMap<string, Buffer>): string[] {
  * Compiles the package into a folder of its own and packs it. `preview`: the number of a build that is no
  * release and has the core of tests beside the rest, under an entry of its own.
  */
-export function build(preview: number | null = null): Build {
+export function build(preview: string | null = null): Build {
   const folder = mkdtempSync(join(tmpdir(), 'messaging-'));
   try {
     if (existsSync(join(PACKAGE_DIR, 'src'))) {

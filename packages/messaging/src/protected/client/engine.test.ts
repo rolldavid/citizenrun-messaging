@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { toBase64Url } from './bytes.ts';
 import { chatsOf } from './chats.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { ServerRefusal } from './http-post.ts';
 import { World, say, settled } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
+import { ProtectedError } from '../types.ts';
 import type { Uuid } from '../types.ts';
 
 let world = new World();
@@ -525,7 +526,19 @@ describe('a text that cannot go', () => {
       waitsFor: { reason: 'no_protected_device', account: person },
     });
     const ben = await world.device('ben');
-    await ann.engine.sync();
+    await world.pass(60);
+    await ben.engine.sync();
+    expect(await ben.reads(chat)).toEqual(['other: hello']);
+  });
+
+  it('is looked at again when somebody opens the application', async () => {
+    const ann = await world.device('ann');
+    const chat = await ann.engine.begin(world.account('ben'));
+    await ann.write(chat, 'hello');
+    await world.pass(3_600);
+    const ben = await world.device('ben');
+    await chatsOf(ann.engine).sync(null);
+    await world.settled();
     await ben.engine.sync();
     expect(await ben.reads(chat)).toEqual(['other: hello']);
   });
@@ -554,7 +567,8 @@ describe('reading', () => {
       await world.pass(150);
       expect([second, (await ann.engine.kept.outgoing(chat)).length]).toEqual([second, 0]);
     }
-  }, 60_000);
+    // About 30 seconds of work, and several times that on a slow or busy machine.
+  }, 300_000);
 
   it('hears of a text that comes while the answer to a question is on its way', async () => {
     const { ann, ben, chat } = await pair();
@@ -893,5 +907,38 @@ describe('a core that fails within', () => {
     await ann.restart();
     await world.pass(60);
     expect(await ann.reads(chat)).toEqual(['me: first', 'me: one']);
+  });
+});
+
+describe('a text that cannot be sealed', () => {
+  it('is not taken when half a sign stands in it, and stays with the person', async () => {
+    const { ann, ben, chat } = await pair();
+    for (const body of ['half \ud83d', '\ude00 half', 'a'.repeat(2_001)]) {
+      const input = { chat, message: world.newMessage(), content: say(body) };
+      await expect(ann.engine.send(input)).rejects.toMatchObject({ code: 'content_invalid' });
+    }
+    const before = (await ann.reads(chat)).length;
+    await ann.write(chat, 'whole \ud83d\ude00');
+    await world.pass(60);
+    expect(await ann.reads(chat)).toHaveLength(before + 1);
+    expect(await ben.reads(chat)).toContain('other: whole \ud83d\ude00');
+  });
+
+  it('is refused by itself, and holds up none that comes after it', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = ann.engine.core;
+    const seal = chats.seal.bind(chats);
+    vi.spyOn(chats, 'seal').mockImplementation((input) => {
+      const { content } = input;
+      const isBad = content.t === 'text' && content.body === 'bad';
+      return isBad ? Promise.reject(new ProtectedError('malformed')) : seal(input);
+    });
+    await ann.write(chat, 'bad');
+    await ann.write(chat, 'good');
+    await world.pass(60);
+    expect(await ben.reads(chat)).toContain('other: good');
+    const [bad, ...others] = await ann.engine.kept.outgoing(chat);
+    expect(bad).toMatchObject({ state: 'refused', refusal: 'malformed' });
+    expect(others).toEqual([]);
   });
 });

@@ -12,7 +12,7 @@ import type { ProtectedHost } from './host.ts';
 
 /**
  * Pieces up to this stand in the table; larger ones go to the store of objects. The ten devices of two
- * people are one piece of some 60 KB, so a chat of two never needs that store.
+ * people are one piece of some 62 KB, so a chat of two never needs that store.
  */
 export const TREE_PIECE_INLINE_BYTES = 128 * 1024;
 /**

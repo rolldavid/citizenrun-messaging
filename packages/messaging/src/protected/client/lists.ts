@@ -1,12 +1,14 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
-import type { ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
+import type { ProtectedCore, UnixSeconds, Uuid, Hash } from '../types.ts';
 import { stepAfter } from './errors.ts';
 import type { Kept, Move } from './kept.ts';
+import { checkable } from './log-keys.ts';
 import { ServerFault } from './post.ts';
 import type { KnownList, PersonsLists, Post } from './post.ts';
 import { keyOfNote } from './rows.ts';
-import type { NoteRow } from './rows.ts';
+import type { ChatRow, NoteRow, WaitReason } from './rows.ts';
 import { inParts } from './rests.ts';
+import { unsureAfterKeys } from './unsure.ts';
 
 /** What came of learning somebody's list. */
 export type Learned = 'known' | 'held' | 'stopped';
@@ -21,18 +23,45 @@ export class Lists {
   readonly #now: () => UnixSeconds;
   /** Another device of this person changed the own list. */
   readonly #ownMoved: () => Promise<void>;
+  /** Somebody has other keys in this chat of two, perhaps those of before. */
+  readonly #hasOtherKeys: (move: Move, chat: Uuid) => Promise<void>;
+  /** Whose newest list this device could not take the last time it asked. */
+  readonly #refused = new Set<Uuid>();
+  /** Those of them for whom the server failed, and gave no list at all. */
+  readonly #unanswered = new Set<Uuid>();
   constructor(input: {
     core: ProtectedCore;
     kept: Kept;
     post: Post;
     now: () => UnixSeconds;
     ownMoved: () => Promise<void>;
+    hasOtherKeys: (move: Move, chat: Uuid) => Promise<void>;
   }) {
     this.#core = input.core;
     this.#kept = input.kept;
     this.#post = input.post;
     this.#now = input.now;
     this.#ownMoved = input.ownMoved;
+    this.#hasOtherKeys = input.hasOtherKeys;
+  }
+
+  /** The first of them whose list is waited for, and whether it is this device's clock that is wrong. */
+  waitedFor(people: readonly Uuid[]): { reason: WaitReason; account: Uuid | null } {
+    const account = people.find((one) => this.#refused.has(one)) ?? null;
+    const isAhead = account !== null && this.#kept.fromAhead.has(account);
+    return {
+      reason: isAhead && this.#kept.isClockWrong ? 'clock_wrong' : 'lists_missing',
+      account,
+    };
+  }
+
+  /** The server failed on the list of this person: that may be over at any time. */
+  isUnanswered(account: Uuid): boolean {
+    return this.#unanswered.has(account);
+  }
+  #noAnswerFor(account: Uuid): void {
+    this.#refused.add(account);
+    this.#unanswered.add(account);
   }
 
   async #known(account: Uuid): Promise<KnownList> {
@@ -41,11 +70,12 @@ export class Lists {
   }
 
   /** The server has nothing newer than this device: what somebody named may come later. */
-  #isNewest(chat: Uuid): Promise<void> {
-    return this.#kept.move((move) => {
-      const row = move.chat(chat);
-      if (row !== null && row.newestLists > row.lists) {
-        move.changeChat(chat, { newestLists: row.lists });
+  #isNewest(was: ChatRow): Promise<boolean> {
+    return this.#kept.still(was, (move, now) => {
+      // It may have been named, or a text may have told of it, after the server had answered.
+      const isSame = now.newestLists === was.newestLists && now.lists === was.lists;
+      if (isSame && now.newestLists > now.lists) {
+        move.changeChat(now.chat, { newestLists: now.lists });
       }
       return Promise.resolve();
     });
@@ -53,13 +83,16 @@ export class Lists {
 
   /**
    * Reads what is new of a chat's people. Everything counts as new when `isAgain`. A list that cannot be
-   * taken is asked for again the next time.
+   * taken is asked for again the next time. `isBehind`: the server says they changed and has nothing newer
+   * than the number this device goes by, as after it was set back to an earlier day. Its number counts
+   * then, also a lower one. Of the lists themselves the core takes none that is older.
    */
-  async read(chat: Uuid, isAgain = false): Promise<Learned> {
-    const since = isAgain ? 0 : (this.#kept.chats.get(chat)?.lists ?? 0);
+  async read(chat: Uuid, isAgain = false, isBehind = false): Promise<Learned> {
+    const was = this.#kept.chats.get(chat);
+    const since = isAgain ? 0 : (was?.lists ?? 0);
     const news = await this.#post.people(chat, since);
     if (news === null) {
-      if (!isAgain) await this.#isNewest(chat);
+      if (!isAgain && was !== undefined) await this.#isNewest(was);
       return 'known';
     }
     const wanted: KnownList[] = [];
@@ -77,24 +110,26 @@ export class Lists {
       }
     }
     const learned = await this.learn(wanted);
-    if (learned === 'known') {
-      await this.#kept.move(async (move) => {
-        const row = move.chat(chat);
-        if (row === null) return;
+    if (learned === 'known' && was !== undefined) {
+      // Read for the people it had then. Of others nothing is known by it.
+      await this.#kept.still(was, async (move, row) => {
+        if (row.lists > news.lists && !isBehind) return;
+        if (isBehind) move.changeChat(chat, { newestLists: news.lists });
         move.changeChat(chat, { lists: news.lists, wantsChange: true });
         if (row.status === null || row.status.state === 'broken') return;
         const absent = news.people.flatMap(({ account, absent: devices }) =>
           devices.map((device) => ({ account, device })),
         );
         await this.#kept.open(chat);
-        // The server does not say yet whether an account is closed for good, so none counts as closed.
-        const stopped = news.people
-          .filter((person) => person.isClosed)
-          .map(({ account }) => ({ account, isClosed: false }));
+        const stopped = news.people.flatMap((person) =>
+          person.stopped === null
+            ? []
+            : [{ account: person.account, isClosed: person.stopped === 'closed' }],
+        );
         const { status } = move.took(
           await this.#core.chats.absent(chat, absent, this.#now(), stopped),
         );
-        move.changeChat(chat, { status });
+        move.stands(chat, status);
       });
     }
     return learned;
@@ -118,7 +153,10 @@ export class Lists {
       if (first.length === 0 && part.length > 0) throw refusal ?? new ServerFault();
       // Whose list cannot be read is not written to for now. Nobody else has to wait for it.
       const broken = first.flatMap((answer) => answer.broken);
-      if (alone.length + left.length + broken.length > 0) worst = held(worst);
+      for (const account of [...[...alone, ...left].map((one) => one.account), ...broken]) {
+        this.#noAnswerFor(account);
+        worst = held(worst);
+      }
       for (const person of first.flatMap(({ lists }) => lists)) {
         const learned = await this.#take(person);
         if (learned === 'stopped') worst = learned;
@@ -128,7 +166,10 @@ export class Lists {
       // An answer that does not fit is asked for once more, from the beginning.
       if (doubtful.length === 0) continue;
       const again = await this.#post.lists(doubtful);
-      if (again.broken.length > 0) worst = held(worst);
+      for (const account of again.broken) {
+        this.#noAnswerFor(account);
+        worst = held(worst);
+      }
       for (const person of again.lists) {
         const learned = await this.#take(person);
         if (learned !== 'known' && worst !== 'stopped') worst = learned;
@@ -138,31 +179,50 @@ export class Lists {
   }
 
   /** Where it stands is where this device had read to, whatever time a text or the server says. */
-  #noteNewKeys(move: Move, by: Uuid, at: UnixSeconds): void {
-    for (const { chat, people, status } of this.#kept.chats.values()) {
-      if (status === null || !people.includes(by)) continue;
+  async #noteNewKeys(
+    move: Move,
+    by: Uuid,
+    { was, now }: { was: Hash | null; now: Hash | null },
+    at: UnixSeconds,
+  ): Promise<void> {
+    for (const { chat, kind, people, status, outside } of this.#kept.chats.values()) {
+      // A device that came back has the texts of before, and is in none of its chats yet.
+      const stands = status ?? outside;
+      if (stands === null || !people.includes(by)) continue;
       // No two lines have the same order, also when several people have new ones at once.
-      const place = status.place + 0.25 + people.indexOf(by) / 20_000;
-      const note: NoteRow = { type: 'new_keys', chat, place, at, by };
+      const place = stands.place + 0.25 + people.indexOf(by) / 20_000;
+      const isPair = kind === 'dm' && by !== this.#core.device.account;
+      if (isPair) await unsureAfterKeys(move, chat, { was, now });
+      const note: NoteRow = { type: 'new_keys', chat, place, at, by, was };
       move.put('texts', keyOfNote(note), chat, note.place, note);
+      if (isPair) await this.#hasOtherKeys(move, chat);
     }
   }
 
   #take(person: PersonsLists): Promise<Learned> {
+    this.#unanswered.delete(person.account);
     return this.#kept.move(async (move) => {
       try {
         const now = this.#now();
         const before = await this.#core.lists.contact(person.account, now);
-        const { contact } = move.took(await this.#core.lists.learn({ ...person, now }));
+        const { account, entries, handle } = person;
+        const proof = checkable(person.proof);
+        const given = { account, entries, proof, handle: proof === null ? null : handle, now };
+        const { contact } = move.took(await this.#core.lists.learn(given));
         this.#kept.fromAhead.delete(person.account);
+        this.#refused.delete(person.account);
         const { identityChangedAt } = contact;
-        if (identityChangedAt !== null && contact.list?.identity !== before.list?.identity) {
-          this.#noteNewKeys(move, person.account, now);
+        const was = before.list?.identity ?? null;
+        const is = contact.list?.identity ?? null;
+        if (identityChangedAt !== null && is !== was) {
+          await this.#noteNewKeys(move, person.account, { was, now: is }, now);
         }
         return contact.state === 'fraud' ? 'stopped' : 'known';
       } catch (error) {
         if (!(error instanceof ProtectedError)) throw error;
+        this.#refused.add(person.account);
         if (error.code === 'list_ahead') this.#kept.fromAhead.add(person.account);
+        else this.#kept.fromAhead.delete(person.account);
         const step = stepAfter(error.code);
         if (step === 'locked') throw error;
         return step === 'stop' ? 'stopped' : 'held';

@@ -42,6 +42,14 @@ export function readFake(bytes: Uint8Array): Readonly<Record<string, unknown>> {
   return JSON.parse(decodeURIComponent(text).slice(MARK.length)) as Record<string, unknown>;
 }
 
+let forgeries = 0;
+/** A first entry under an account and an id that somebody else has. */
+export function forgeFake(like: Uint8Array, account: Uuid, device: Uuid): Uint8Array {
+  forgeries += 1;
+  const forgery = `forged ${String(forgeries)}`;
+  return toBytes({ ...readFake(like), is: 'entry', account, device, by: device, forgery });
+}
+
 /** Whatever is not an object of the kind asked for is refused, as the real core refuses it. */
 const ID_KEYS = 'account device by addedBy gone touchedBy request chat message replyTo'.split(' ');
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -88,7 +96,11 @@ export function fakeHash(text: string): string {
 
 export const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-export type Entry = { is: 'entry'; request?: Uuid } & Omit<ListEntryView, 'hash'>;
+/** `opensFor`: of a passkey, what stands for its public key. */
+export type Entry = { is: 'entry'; request?: Uuid; opensFor?: string } & Omit<
+  ListEntryView,
+  'hash'
+>;
 /** A list of one identity, and whether two true entries were seen under one number of it. */
 export type Book = { entries: Entry[]; fraud: boolean };
 export const identityOf = (book: Book | undefined): string | null =>

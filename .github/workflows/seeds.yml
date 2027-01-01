@@ -1,0 +1,106 @@
+name: seeds
+
+# The random test of two people over a server that lies, for as many seeds as are asked for. By hand
+# alone. A run that fails prints its seed and its steps; `PROTECTED_SEEDS=<seed>:1` runs it again.
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: The first seed
+        required: true
+        type: number
+      count:
+        description: How many in each of the ten parts, with the core of tests
+        default: 1000
+        type: number
+      real:
+        description: How many in each of the ten parts, with the real core
+        default: 500
+        type: number
+
+permissions:
+  contents: read
+  # For the artifact of the run itself.
+  actions: read
+
+env:
+  FROM: ${{ inputs.from }}
+  COUNT: ${{ inputs.count }}
+  REAL: ${{ inputs.real }}
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/protected-core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-${{ hashFiles('packages/*/Cargo.lock', 'packages/*/rust/Cargo.lock') }}
+      - run: rustup toolchain install
+      - name: Get wasm-bindgen
+        run: |
+          name=wasm-bindgen-0.2.131-x86_64-unknown-linux-musl
+          curl -sSfLo "$RUNNER_TEMP/tool.tar.gz" \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/$name.tar.gz"
+          echo "98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862  $RUNNER_TEMP/tool.tar.gz" \
+            | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/tool.tar.gz" -C "$RUNNER_TEMP"
+          echo "WASM_BINDGEN=$RUNNER_TEMP/$name/wasm-bindgen" >> "$GITHUB_ENV"
+      - run: sh build.sh check
+      - run: sh build.sh web
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: core-for-seeds
+          path: |
+            packages/protected-core/web/dist
+            packages/protected-core/check/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  seeds:
+    needs: core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    env:
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: With the core of tests
+        if: inputs.count > 0
+        run: |
+          export PROTECTED_SEEDS="$((FROM + PART * COUNT)):$COUNT"
+          pnpm exec vitest run --silent=false packages/messaging/src/protected/client/random-server.test.ts
+      # The artifact of this very run, made from the same commit.
+      - name: Get the built core
+        if: ${{ !cancelled() && inputs.real > 0 }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --name core-for-seeds --dir packages/protected-core
+      - name: With the real core
+        if: ${{ !cancelled() && inputs.real > 0 }}
+        run: |
+          export PROTECTED_SEEDS="$((FROM + 10 * COUNT + PART * REAL)):$REAL"
+          pnpm exec vitest run --silent=false --config vitest.checks.config.ts \
+            packages/messaging/src/protected/core/random.checks.test.ts

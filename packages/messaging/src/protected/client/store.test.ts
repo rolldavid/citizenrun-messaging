@@ -13,7 +13,7 @@ import { coreSealer, sealedStore } from './store-sealed.ts';
 import type { Sealer } from './store-sealed.ts';
 import { sqliteStore } from './store-sqlite.ts';
 import type { SqliteConnection } from './store-sqlite.ts';
-import { StoreError } from './store.ts';
+import { STORE_VERSION, StoreError } from './store.ts';
 import type { DeviceStore, StoreChange, StoreRow } from './store.ts';
 
 const bytes = (...values: number[]): Uint8Array => Uint8Array.from(values);
@@ -271,13 +271,19 @@ describe('SQLite', () => {
     await connect().exec('pragma user_version = 99');
     await expect(sqliteStore(connect())).rejects.toEqual(new StoreError('too_new'));
   });
+  it('leaves one from before the first version alone as well', async () => {
+    const { connect } = sqliteFile();
+    await sqliteStore(connect());
+    await connect().exec('pragma user_version = 1');
+    await expect(sqliteStore(connect())).rejects.toEqual(new StoreError('too_old'));
+  });
 });
 
 describe('IndexedDB', () => {
   /** What lies in the browser, for whoever reads its files. */
   const raw = async (host: IdbHost, table: string, change?: (row: never) => unknown) => {
     const database = await new Promise<IdbDatabase>((resolve) => {
-      const request = host.factory.open('chats', 1);
+      const request = host.factory.open('chats', STORE_VERSION);
       request.onsuccess = () => {
         resolve(request.result);
       };
@@ -380,5 +386,13 @@ describe('IndexedDB', () => {
       request.onsuccess = resolve;
     });
     await expect(indexedDbStore(host, 'later')).rejects.toEqual(new StoreError('too_new'));
+    await new Promise((resolve) => {
+      const request = host.factory.open('earlier', 1);
+      request.onsuccess = () => {
+        request.result.close();
+        resolve(null);
+      };
+    });
+    await expect(indexedDbStore(host, 'earlier')).rejects.toEqual(new StoreError('too_old'));
   });
 });

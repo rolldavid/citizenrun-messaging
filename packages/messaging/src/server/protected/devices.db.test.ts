@@ -788,6 +788,8 @@ describe('a pairing', () => {
     const late = await link(one, await phone(one.account), undefined, lists - 1);
     expect(late.approved).toEqual({ ok: false, code: 'list_changed' });
     expect(await devicesOf(one)).toEqual([one.core.device.device]);
+    // The server has refused it for good: only then may another one be signed under its number.
+    await one.core.lists.release(late.approval.entry);
     const seen: unknown[] = [];
     const place = (own: unknown) => Promise.resolve(seen.push(own));
     // The same code: the entry for it is signed, and no other may take its number.

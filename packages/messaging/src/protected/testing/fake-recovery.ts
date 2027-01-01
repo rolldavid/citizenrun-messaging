@@ -14,6 +14,7 @@ import {
   type StateWrite,
   type Uuid,
 } from '../types.ts';
+import type { SealedView } from './kit.ts';
 import {
   cameAt,
   devicesOf,
@@ -133,6 +134,13 @@ type SealedPasskey = {
   identity: string | null;
   device: Uuid;
   secret: string;
+};
+type SealedStoreKey = {
+  is: 'store key';
+  account: Uuid;
+  name: string;
+  opensFor: string;
+  key: readonly number[];
 };
 type Former = { entries: Entry[]; key: Key; shelf: Shelf };
 
@@ -414,10 +422,10 @@ function doubt(shelf: Shelf): void {
 }
 const without = (of: Index, piece: number): Index =>
   Object.fromEntries(Object.entries(of).filter(([number]) => Number(number) !== piece));
-/** It is known what the server has under this number. */
-function settle(shelf: Shelf, number: number): void {
-  shelf.doubts = without(shelf.doubts, number);
-  shelf.made = without(shelf.made, number);
+/** It is known what the server has under this number. What was made since the doubt has not gone there yet. */
+function settle(shelf: Shelf, number: number, wasInDoubt: boolean): void {
+  if (wasInDoubt) shelf.doubts = without(shelf.doubts, number);
+  else shelf.made = without(shelf.made, number);
 }
 function takePiece(shelf: Shelf, piece: OpenedPiece) {
   const { text } = piece;
@@ -751,6 +759,7 @@ export function fakeRecovery(host: RecoveryHost) {
     return { named, piece: { number, revision, key: versionOf(copy.key), bytes } };
   };
 
+  const publicOf = (secret: string): string => fakeHash(`public ${secret}`);
   const openPasskey = (bytes: Uint8Array, secret: string): SealedPasskey => {
     const sealed = fromBytes<SealedPasskey>(bytes, 'recovery');
     const isOurs = sealed.account === account && sealed.secret === secret;
@@ -867,6 +876,10 @@ export function fakeRecovery(host: RecoveryHost) {
       if (isLater) copy.isSplit = isOfLater || !isWhole;
       if (next.isFalse) copy.isSplit = true;
       copy.next = null;
+      // It may open the front that nothing here could read. What that names would be left out.
+      if (!next.isFalse && copy.writtenAt === 0 && copy.shelf.front !== null) {
+        copy.shelf.isKnown = false;
+      }
       if (showsOwn) confirmKey();
       return !next.isFalse;
     }
@@ -958,6 +971,7 @@ export function fakeRecovery(host: RecoveryHost) {
         const device = host.id();
         const made = host.signed({
           ...host.sign('recovery_add', device, 'recovery', now),
+          opensFor: publicOf(secret),
           touchedBy,
         });
         if (kept.copy === null) putCopy(newCopy(newKey(list().at(-1)?.number ?? 0)));
@@ -973,6 +987,26 @@ export function fakeRecovery(host: RecoveryHost) {
         } satisfies SealedPasskey);
         const writes = [...made.writes, written()];
         return { ...made, writes, copy, passkey: { device, credential, sealed } };
+      }),
+    sealHere: (name, key) =>
+      call(() => {
+        host.mustBeActive();
+        if (key.length !== 32 || name.length > 256) return refuse('malformed');
+        const entries = list();
+        return passkeysOf(entries).flatMap(({ device }) => {
+          const opensFor = entries.find((entry) => entry.device === device)?.opensFor;
+          if (opensFor === undefined) return [];
+          const sealed = { is: 'store key', account, name, opensFor, key: [...key] } as const;
+          return [{ device, sealed: toBytes(sealed satisfies SealedStoreKey) }];
+        });
+      }),
+    openHere: (of, name, bytes, now) =>
+      call(() => {
+        const sealed = fromBytes<SealedStoreKey>(bytes, 'store key');
+        const { secret } = holds(of, now);
+        const isOurs = sealed.account === account && sealed.name === name;
+        if (!isOurs || sealed.opensFor !== publicOf(secret)) return refuse('archive_damaged');
+        return Uint8Array.from(sealed.key);
       }),
     check: (of, given, now) =>
       call(() => {
@@ -1022,15 +1056,7 @@ export function fakeRecovery(host: RecoveryHost) {
               (version === newest.version && read.keyHash !== fakeHash(newest.seed)));
           if (isInstead) undoKey();
           const key = readable(() => keyIn(read));
-          if (key !== null) {
-            const opens = takeKey(key);
-            // This key may open the front that nothing here could read. What it names would be left out.
-            const of = opens ? kept.copy : null;
-            if (of !== null && of.writtenAt === 0 && of.shelf.front !== null) {
-              of.shelf.isKnown = false;
-            }
-            return { opens, writes: [written()] };
-          }
+          if (key !== null) return { opens: takeKey(key), writes: [written()] };
           const { copy } = kept;
           if (copy !== null) {
             close(copy, copy.key.copy === read.key.copy ? version : copy.newest);
@@ -1067,7 +1093,9 @@ export function fakeRecovery(host: RecoveryHost) {
             from !== versionOf(copy.key);
           const { shelf } = copy;
           let front: ArchiveFront | null = null;
-          if (piece !== null) {
+          if (piece === null) {
+            doubt(shelf);
+          } else {
             const doubts = doubtsOf(entries, copy, piece, from);
             const take = (hint: Named | null) => takeFront(entries, shelf, hint, piece, isDue);
             // What the key says of a later one was wrong, or the server keeps that one back.
@@ -1107,12 +1135,14 @@ export function fakeRecovery(host: RecoveryHost) {
       call(() => {
         if (number === 0) return refuse('malformed');
         const { shelf } = kept.copy ?? refuse('copy_key_unavailable');
-        if (!(number in shelf.doubts) && !(number in shelf.made)) return { writes: [] };
+        // Asked before the read, for that may end the doubt itself.
+        const wasInDoubt = number in shelf.doubts;
+        if (!wasInDoubt && !(number in shelf.made)) return { writes: [] };
         if (bytes !== null) {
           const passed = ['archive_damaged', 'malformed', 'archive_older', 'copy_key_unavailable'];
           unless(passed, () => read(number, bytes));
         }
-        settle(shelf, number);
+        settle(shelf, number, wasInDoubt);
         return { writes: [written()] };
       }),
     piece: ({ number, revision, lines }, now) =>
@@ -1286,5 +1316,43 @@ export function fakeRecovery(host: RecoveryHost) {
       kept.isRestoring = false;
       return [written()];
     },
+  };
+}
+
+/** What the checks of a server read of a sealed key or a piece, without opening it. */
+export function sealedView(
+  account: Uuid,
+  entries: readonly Uint8Array[],
+  bytes: Uint8Array,
+): SealedView {
+  const all = entries.map((entry) => fromBytes<Entry>(entry, 'entry'));
+  const list = all.slice(all.findLastIndex(({ action }) => action === 'first'));
+  const newest = list.at(-1);
+  const sealed =
+    readable(() => fromBytes<SealedKey>(bytes, 'copy_key')) ?? fromBytes<Piece>(bytes, 'piece');
+  const { by } = sealed;
+  if (newest === undefined || sealed.account !== account || sealed.identity !== newest.identity) {
+    return refuse('malformed');
+  }
+  if (sealed.list.number !== newest.number || sealed.list.hash !== entryHash(newest)) {
+    return refuse('list_older');
+  }
+  const isDevice = devicesOf(list).some(
+    ({ device, deviceClass }) => device === by && deviceClass !== 'recovery',
+  );
+  if (!isDevice) return refuse('not_a_member');
+  if (sealed.is === 'piece') {
+    const { is, copy, key: version, number, revision } = sealed;
+    return { is, copy, version, by, number, revision };
+  }
+  const { to, keyHash, key } = sealed;
+  return {
+    is: 'key',
+    copy: key.copy,
+    version: key.seeds.at(-1)?.version ?? 0,
+    by,
+    to,
+    keyHash,
+    front: key.front,
   };
 }
