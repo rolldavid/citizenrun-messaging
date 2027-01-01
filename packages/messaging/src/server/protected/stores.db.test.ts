@@ -16,6 +16,7 @@ import {
   renewStoresAside,
   replayStoresAside,
   setStoresAside,
+  storesOfSession,
   storesOfYes,
 } from './stores.ts';
 import type { PartKeys } from './stores.ts';
@@ -647,6 +648,23 @@ describe('a browser that a yes let in', () => {
     // Ended from another device before that page asked for anything: both of its stores close.
     const { stores } = await aside(ann, { sessionId: next.session }, days(2));
     expect(stores.sort()).toEqual([store, plain].sort());
+  });
+
+  it('is known by the session that had its part last, as long as it is open', async () => {
+    const ann = await firstPhone(db());
+    const [store, plain] = [randomUUID(), randomUUID()];
+    const browser = await letIn(ann, store);
+    await partOf(browser, plain);
+    await partOf(ann, randomUUID());
+    const mine = () =>
+      db().transaction((tx) =>
+        storesOfSession(tx, { accountId: ann.account, sessionId: browser.session }),
+      );
+    expect(await mine()).toEqual([plain]);
+    await leaves(browser);
+    expect((await mine()).sort()).toEqual([store, plain].sort());
+    await everywhere(ann);
+    expect(await mine()).toEqual([]);
   });
 
   it('asks nobody any more once it is open for all', async () => {

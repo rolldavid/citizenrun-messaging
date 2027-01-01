@@ -236,6 +236,24 @@ export async function storesOfYes(
 }
 
 /**
+ * The open stores that had their part last in this session: those of the browser it is in, for "Log out
+ * everywhere" where the page names none. It says so still when the session is gone.
+ */
+export async function storesOfSession(
+  tx: Tx,
+  { accountId, sessionId }: { accountId: Uuid; sessionId: Uuid },
+): Promise<Uuid[]> {
+  // index: chat_stores_pkey
+  const rows = await tx.execute<{ id: Uuid }>(
+    sql`select id from chat_stores
+        where account_id = ${accountId}::uuid and session_id = ${sessionId}::uuid
+          and aside_at is null order by id`,
+    'objects',
+  );
+  return rows.map(({ id }) => id);
+}
+
+/**
  * These stores are open for every session of the account again, as they were before they were set aside. After
  * the session is gone that had the yes, and before `setStoresAside`, which keeps them. One that was set aside anew
  * since the yes stays closed.
@@ -294,9 +312,10 @@ export async function carryStores(
 }
 
 /**
- * In the transaction that ends sessions, after they are gone. `keep`: "Log out everywhere", and the stores
- * of the page that pressed, which are the one it names and those of `storesOfYes`. `sessionId`: one session was ended from another device. One that is set aside
- * already keeps its own thirty days, and one that a yes had opened gets new ones.
+ * In the transaction that ends sessions, after they are gone. `keep`: "Log out everywhere", and the stores of the
+ * page that pressed: the one it names, or else those of `storesOfSession`, and those of `storesOfYes`.
+ * `sessionId`: one session was ended from another device. One that is set aside already keeps its own thirty
+ * days, and one that a yes had opened gets new ones.
  *
  * A backup knows nothing of it, so the application writes the answer beside its backups, sealed, for it
  * names an account; `replayStoresAside` takes it back in after a restore. There is no end to how many it
