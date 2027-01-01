@@ -21,9 +21,16 @@ export function idOf(line: Named): string {
   if (line.a === 'chat') return `chat/${line.note.chat}`;
   return `text/${line.line.from}/${line.line.message}`;
 }
-/** Another one says that the line has changed. A text changes only in the mark others name it by. */
+const PLACED = '/';
+/**
+ * Another one says that the line has changed. A text changes only in the mark others name it by, and once when
+ * its place is known.
+ */
 export function sumOf(line: ArchiveLine): string {
-  if (line.a === 'text') return line.line.mark?.slice(0, 8) ?? '';
+  if (line.a === 'text') {
+    const { mark, place } = line.line;
+    return `${mark?.slice(0, 8) ?? ''}${place === undefined ? '' : PLACED}`;
+  }
   // How far the person has read changes with every text, and goes with whatever else does.
   const note = line.a === 'chat' ? { ...line.note, readPlace: 0 } : line.note;
   let sum = 0;
@@ -33,13 +40,40 @@ export function sumOf(line: ArchiveLine): string {
   return sum.toString(36);
 }
 
+// Texts from the copy stand above all that is read in the chat itself: those with a place by their places, and
+// above these, by their time, the ones without it and those of a chat that this one has followed.
+const COPIED = 100_000_000_000;
+/** `at`: how far down it stood in its piece. */
+export function orderOfCopied({ chat, time, place }: HistoryLine, into: Uuid, at: number): number {
+  if (place !== undefined && chat === into) return place - COPIED;
+  return time - 3 * COPIED + Math.min(at, 9_999) / 10_000;
+}
+/**
+ * The place the server gave a text in its chat, also when it came here with the copy. Null for one from before
+ * a loss: the places began again since.
+ */
+export function placeOf({ place }: Pick<TextRow, 'place'>): number | null {
+  if (place === null || place > 0) return place;
+  return place > -2 * COPIED && place < -COPIED / 2 ? place + COPIED : null;
+}
+/** A text as it is to stand in the copy. What another version of this library wrote beside it stays. */
+export function renewed(there: ArchiveLine | undefined, here: ArchiveLine): ArchiveLine {
+  if (there?.a !== 'text' || here.a !== 'text') return here;
+  const { place, ...was } = there.line;
+  // A place says something in its own chat alone.
+  const known = place !== undefined && was.chat === here.line.chat ? { place } : {};
+  return { ...there, ...here, line: { ...was, ...known, ...here.line } };
+}
+
 /** Only what is a text for good: it was read here, or the server has it. */
 export const isInCopy = (row: TextRow): row is TextRow & { content: HistoryLine['content'] } =>
   (row.state === 'read' || row.state === 'sent') && row.content !== null && isOnScreen(row);
 export function lineOf(row: TextRow & { content: HistoryLine['content'] }): HistoryLine {
   const { chat, message, from, time, replyTo, replyMark = null, content, files } = row;
+  const place = placeOf(row);
   return {
     ...{ chat, message, from: from.account, time, replyTo, replyMark, mark: markOf(row), content },
+    ...(place === null ? {} : { place }),
     files: files.map(toBase64Url),
   };
 }
@@ -73,6 +107,11 @@ export async function contactNoteOf(
   };
 }
 
+/** Whether the copy has this text already as it is here, or with a place that is not known here. */
+export const isThere = (sum: string | undefined, line: ArchiveLine): boolean => {
+  const here = sumOf(line);
+  return sum === here || sum === `${here}${PLACED}`;
+};
 /** What two devices of a person know of the same one or the same chat: neither takes away what the other had. */
 export function joined(there: ArchiveLine, here: ArchiveLine): ArchiveLine {
   if (there.a === 'contact' && here.a === 'contact') {
@@ -82,6 +121,7 @@ export function joined(there: ArchiveLine, here: ArchiveLine): ArchiveLine {
     return {
       a: 'contact',
       note: {
+        ...was,
         ...now,
         listNumber: list.listNumber,
         listHash: list.listHash,
@@ -94,7 +134,7 @@ export function joined(there: ArchiveLine, here: ArchiveLine): ArchiveLine {
   }
   if (there.a === 'chat' && here.a === 'chat') {
     const [was, now] = [there.note, here.note];
-    const newest = was.period > now.period ? was : now;
+    const newest = was.period > now.period ? { ...now, ...was } : { ...was, ...now };
     // A yes on one of them is a yes.
     const waitsForYes = was.waitsForYes && now.waitsForYes;
     const person = now.person ?? was.person;

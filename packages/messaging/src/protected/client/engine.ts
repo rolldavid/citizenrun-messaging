@@ -486,10 +486,10 @@ export class Engine {
   }
 
   /** "Start fresh". What the other devices had stays theirs; chats go on with the next text of either. */
-  async startFresh(): Promise<void> {
-    if (this.#devices.isListForged) await this.#settleBeforeNewKeys();
+  async startFresh(isFirst = false): Promise<void> {
+    if (this.#devices.isListForged && !isFirst) await this.#settleBeforeNewKeys();
     try {
-      await this.#devices.startFresh();
+      await this.#devices.startFresh(isFirst);
     } catch (error) {
       // It goes by itself then.
       if (isWaitAfterReturn(error)) this.#wantRound();

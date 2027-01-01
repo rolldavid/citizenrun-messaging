@@ -422,6 +422,8 @@ export const chatStores = pgTable(
     openedAt: time('opened_at'),
     /** When the account brought its number in. Null: a restored server read it in its log. */
     knownAt: time('known_at'),
+    /** `fresh_start`: nobody closed it on purpose, and "This wasn't me" gives it back. Null: its person did. */
+    asideCause: text('aside_cause'),
   },
   (table) => [primaryKey({ name: 'chat_stores_pkey', columns: [table.accountId, table.id] })],
 );

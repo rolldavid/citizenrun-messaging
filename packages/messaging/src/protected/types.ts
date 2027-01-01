@@ -1180,6 +1180,11 @@ export type HistoryLine = {
   message: Uuid;
   from: Uuid;
   time: UnixSeconds;
+  /**
+   * Where the server has placed it in `chat`: the order everybody in it sees, whatever clock the author goes by.
+   * Not there when this device did not know it, and in lines from before there was this field.
+   */
+  place?: number;
   replyTo: Uuid | null;
   /** As in `OpenedText`, so that answers find their text on a new device and after a restore too. */
   replyMark?: Hash | null;
