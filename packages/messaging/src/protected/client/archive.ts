@@ -16,7 +16,9 @@ import {
   idOf,
   isInCopy,
   joined,
+  isThere,
   lineOf,
+  renewed,
   sumOf,
 } from './archive-lines.ts';
 import type { Kept, Move } from './kept.ts';
@@ -696,7 +698,7 @@ export class Archive {
     // One that does not open is of no use to anybody: what it had goes in again.
     if (piece === undefined || !this.#isOpen(number)) return false;
     const has = piece.ids.find(([one]) => one === id);
-    return has?.[1] === sumOf({ a: 'text', line: lineOf(row) });
+    return isThere(has?.[1], { a: 'text', line: lineOf(row) });
   }
   #hasClosed(): boolean {
     return [...this.#pieces.values()].some(({ closed }) => closed !== null);
@@ -828,13 +830,14 @@ export class Archive {
   }
 
   /** False: this request is full. */
-  async #planLine(plan: Plan, line: ArchiveLine, isBase: boolean): Promise<boolean> {
-    const id = idOf(line);
+  async #planLine(plan: Plan, given: ArchiveLine, isBase: boolean): Promise<boolean> {
+    const id = idOf(given);
     const [there] = [...(this.#at.get(id) ?? [])].filter((one) => this.#isOpen(one));
-    if (there === undefined) return this.#planNew(plan, id, line, isBase);
+    if (there === undefined) return this.#planNew(plan, id, given, isBase);
     const { copyPieceBytes } = CLIENT_PACE;
     const lines = plan.pieces.get(there) ?? (await this.#mapOf(there));
     const has = lines.get(id);
+    const line = renewed(has, given);
     const isSmall = sizeOf([...new Map(lines).set(id, line).values()]) <= copyPieceBytes;
     if (isSmall || has === undefined || lines.size === 1 || sizeOf([line]) <= sizeOf([has])) {
       return this.#change(plan, there, id, line);

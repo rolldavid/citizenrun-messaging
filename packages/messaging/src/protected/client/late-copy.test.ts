@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
-import type { Uuid } from '../types.ts';
+import type { HistoryLine, Uuid } from '../types.ts';
+import { orderOfCopied, placeOf, renewed } from './archive-lines.ts';
 import { chatsOf } from './chats.ts';
 
 // Somebody comes back with a passkey while something is still on its way into the copy: what another device put in a
@@ -272,21 +273,122 @@ describe('a text to a phone that is lost', () => {
   });
 });
 
-describe('texts of the same second', () => {
-  it('stand in the copy as the server has placed them', async () => {
-    const { ann, ben, chat } = await talk();
-    const all = ['me: one', 'other: two'];
+describe('the order after a return', () => {
+  /** By turns, some seconds apart; what they both see is the order of the server. */
+  async function byTurns(
+    { ann, ben, chat }: { ann: Device; ben: Device; chat: Uuid },
+    gap: number,
+  ) {
     for (let n = 0; n < 6; n += 1) {
       await (n % 3 === 0 ? ann : ben).write(chat, `quick ${n}`);
-      all.push(`${n % 3 === 0 ? 'me' : 'other'}: quick ${n}`);
+      if (gap > 0) await world.pass(gap);
     }
-    await world.pass(60);
-    expect(await words(ann, chat)).toEqual(all);
-    const { id } = ann;
-    ann.kill();
-    const fresh = await world.device('ann', 'New browser');
+    await world.pass(600);
+    const all = await words(ann, chat);
+    expect(all.slice(-6)).toEqual(
+      [0, 1, 2, 3, 4, 5].map((n) => `${n % 3 === 0 ? 'me' : 'other'}: quick ${n}`),
+    );
+    return all;
+  }
+  const comesBack = async (id: Uuid | null, name = 'New browser'): Promise<Device> => {
+    const fresh = await world.device('ann', name);
     await fresh.engine.places.comeBack(fresh.touch(1), id);
     await world.pass(3_600);
-    expect(await words(fresh, chat)).toEqual(all);
+    return fresh;
+  };
+
+  it('is that of the server for texts of the same second', async () => {
+    const all = await talk();
+    const before = await byTurns(all, 0);
+    const { id } = all.ann;
+    all.ann.kill();
+    expect(await words(await comesBack(id), all.chat)).toEqual(before);
+  });
+  it.each([-30, 30])(
+    'is that of the server when the other clock is off by %i seconds',
+    async (off) => {
+      const all = await talk();
+      all.ben.clockOff = off;
+      const before = await byTurns(all, 5);
+      const { id } = all.ann;
+      all.ann.kill();
+      expect(await words(await comesBack(id), all.chat)).toEqual(before);
+    },
+  );
+  it('is the same in a copy that the device which came back makes itself', async () => {
+    const all = await talk();
+    all.ben.clockOff = -30;
+    const before = await byTurns(all, 5);
+    const { id } = all.ann;
+    all.ann.kill();
+    const fresh = await comesBack(id);
+    // The old passkey goes and the copy with it. Another one gets a copy of what is here.
+    const [old] = (await fresh.engine.places.copy()).recovery.passkeys;
+    await fresh.engine.places.checkPasskey(fresh.touch(1));
+    await fresh.engine.places.addPasskey(fresh.touch(2));
+    await world.pass(60);
+    await fresh.engine.places.checkPasskey(fresh.touch(2));
+    await fresh.engine.places.removePasskey(old?.device ?? '');
+    await world.pass(3_600);
+    const second = fresh.id;
+    fresh.kill();
+    const third = await world.device('ann', 'Third');
+    await third.engine.places.comeBack(third.touch(2), second);
+    await world.pass(3_600);
+    expect(await words(third, all.chat)).toEqual(before);
+  });
+  it('is that of the times across a chat that another one has followed', async () => {
+    const { ann, ben, chat } = await talk();
+    await ben.write(chat, 'before the loss');
+    await world.pass(60);
+    await ann.write(chat, 'seen');
+    await world.pass(600);
+    world.office.chats.delete(chat);
+    await world.pass(60);
+    await ben.write(chat, 'after the loss');
+    await world.pass(600);
+    await ann.write(chat, 'and an answer');
+    await world.pass(600);
+    const before = await words(ann, chat);
+    // Her own text went again into the chat that came after, and stands there.
+    expect(before.slice(-3)).toEqual(['other: after the loss', 'me: seen', 'me: and an answer']);
+    const { id } = ann;
+    ann.kill();
+    expect(await words(await comesBack(id), chat)).toEqual(before);
+  });
+});
+
+describe('a line of the copy', () => {
+  const line = (time: number, place?: number): HistoryLine => ({
+    ...{ chat: 'here', message: `m${time}`, from: 'ben', time, replyTo: null, files: [] },
+    content: { t: 'text', body: 'x', files: [] },
+    ...(place === undefined ? {} : { place }),
+  });
+  it('without a place is still read, and stands by its time above those with one', () => {
+    const lines = [line(900, 7), line(300), line(800, 8), line(100)];
+    const order = (one: HistoryLine): number => orderOfCopied(one, 'here', lines.indexOf(one));
+    const sorted = [...lines].sort((one, two) => order(one) - order(two));
+    expect(sorted.map(({ time }) => time)).toEqual([100, 300, 900, 800]);
+    // In the chat that came after, a place of the one before says nothing.
+    expect(orderOfCopied(line(900, 7), 'the next', 0)).toBeLessThan(
+      orderOfCopied(line(1, 1), 'here', 0),
+    );
+  });
+  it('never carries a place into another chat, nor one from before a loss', () => {
+    const there = { a: 'text', line: line(100, 4) } as const;
+    const moved = { a: 'text', line: { ...line(100), chat: 'the next' } } as const;
+    expect(renewed(there, moved)).toEqual(moved);
+    expect(renewed(there, { a: 'text', line: line(100) })).toEqual(there);
+    const places = [-3, 7, null].map((place) => placeOf({ place }));
+    expect(places).toEqual([null, 7, null]);
+    for (const given of [line(900, 7), line(900)]) {
+      const place = orderOfCopied(given, 'here', 3);
+      expect(placeOf({ place })).toBe(given.place ?? null);
+    }
+  });
+  it('keeps what another version of the library has written in it', () => {
+    const there = { a: 'text', line: { ...line(100, 4), later: 'x' } } as const;
+    const now = renewed(there, { a: 'text', line: { ...line(100), mark: 'new' } });
+    expect(now).toEqual({ a: 'text', line: { ...there.line, mark: 'new' } });
   });
 });
