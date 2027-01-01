@@ -3,6 +3,7 @@ import type {
   ChatBinding,
   Hash,
   ChatBrief,
+  ChatRequest,
   ChatStatus,
   Comparison,
   DevicePackage,
@@ -975,10 +976,25 @@ export class Engine {
       this.#kept.move(async (move) => {
         if (!isAsking()) return;
         await this.#kept.open(chat);
-        const { status } = move.took(await this.#core.chats.acceptRequest(chat, this.now()));
+        const { status } = await this.#saysYes(move, chat);
         move.stands(chat, status);
       }),
     );
+  }
+
+  /**
+   * The yes of this person, in a chat of two. It is said to the other person, whoever calls this has made sure
+   * of that, and so it holds for the invitation that is open now. The core is asked for it: what an older
+   * version has stored of the chat does not name it. In a group the yes names the one that was shown.
+   */
+  async #saysYes(
+    move: Move,
+    chat: Uuid,
+  ): Promise<{ status: ChatBrief; request: ChatRequest | null }> {
+    const now = this.now();
+    const { request } = await this.#core.chats.status(chat, now);
+    const { status } = move.took(await this.#core.chats.acceptRequest(chat, request, now));
+    return { status, request };
   }
 
   /** One that is to follow another takes over what stands there: both keep still for it. */
@@ -1827,7 +1843,7 @@ export class Engine {
         }
         // From then on the core follows what is known here, and never the other way.
         if (status.state === 'request' && !known.waitsForYes) {
-          ({ status } = move.took(await this.#core.chats.acceptRequest(chat, now)));
+          ({ status } = move.took(await this.#core.chats.acceptRequest(chat, status.request, now)));
         }
         await this.#reader.joined(move, known, status, inside, now);
         // The others bring it into the chats once they have heard its name.
@@ -2115,14 +2131,14 @@ export class Engine {
       if (known.status === null) {
         // Its keys come with the next text of either side.
         move.changeChat(chat, { isRequest: false, isAccepted: true });
-        await this.#tellAccepted(move, chat);
+        await this.#tellAccepted(move, chat, null);
         return chat;
       }
       await this.#kept.open(chat);
-      const { status } = move.took(await this.#core.chats.acceptRequest(chat, this.#host.now()));
+      const { status, request } = await this.#saysYes(move, chat);
       move.stands(chat, status);
       move.changeChat(chat, { isRequest: false, isAccepted: true });
-      await this.#tellAccepted(move, chat);
+      await this.#tellAccepted(move, chat, request);
       // Now the other one may see how far this person has read.
       const message = await this.#newestSeen(move, chat, 0);
       if (message !== null) this.#reader.hasRead(move, chat, message);
@@ -2434,10 +2450,11 @@ export class Engine {
     return this.#tellOthers(move, onTheirWay.length === 0 ? word : { ...word, onTheirWay });
   }
   /** Nor do they accept anybody by it. */
-  async #tellAccepted(move: Move, chat: Uuid): Promise<void> {
+  async #tellAccepted(move: Move, chat: Uuid, request: ChatRequest | null): Promise<void> {
     const row = move.chat(chat);
     const person = row?.kind === 'dm' ? this.#again.otherOf(row) : null;
-    if (row !== null && person !== null) await this.#tellOthers(move, acceptedNote(row, person));
+    if (row === null || person === null) return;
+    await this.#tellOthers(move, acceptedNote(row, person, request));
   }
   async #tellOthers(move: Move, word: ProtectedContent): Promise<void> {
     const own = this.#own;
@@ -3270,7 +3287,7 @@ export class Engine {
       this.#nameWord(),
       ...open.flatMap((row) => {
         const person = this.#again.otherOf(row);
-        return person === null ? [] : [acceptedNote(row, person)];
+        return person === null ? [] : [acceptedNote(row, person, null)];
       }),
       { t: 'own_summary', contacts: 0, chats } as const,
     ];
@@ -3854,7 +3871,7 @@ export class Engine {
         if (status !== null) await this.#kept.open(chat);
         // Whoever begins a period there waits for no yes. The core is told before, in whatever state it is.
         if (status !== null && kind === 'dm') {
-          move.took(await this.#core.chats.acceptRequest(chat, now));
+          await this.#saysYes(move, chat);
         }
         const roster = people.map((one) => ({
           account: one,
@@ -4076,7 +4093,7 @@ export class Engine {
     if (now !== null && isKnown && now.waitsForYes) {
       if (now.status !== null) {
         await this.#kept.open(to);
-        const { status } = move.took(await this.#core.chats.acceptRequest(to, at));
+        const { status } = await this.#saysYes(move, to);
         move.stands(to, status);
       }
       move.changeChat(to, { isAccepted: true, isRequest: false });
@@ -4760,7 +4777,11 @@ class OlderLists extends Error {
   }
 }
 /** What the other devices of this person hear of a chat that is no request any more. */
-const acceptedNote = ({ chat, status, outside, readPlace, people }: ChatRow, person: Uuid) =>
+const acceptedNote = (
+  { chat, status, outside, readPlace, people }: ChatRow,
+  person: Uuid,
+  request: ChatRequest | null,
+) =>
   ({
     t: 'own_chat',
     chat: {
@@ -4770,6 +4791,7 @@ const acceptedNote = ({ chat, status, outside, readPlace, people }: ChatRow, per
       period: status?.period ?? outside?.period ?? 0,
       isRequest: false,
       waitsForYes: false,
+      request,
       people,
       readPlace: Math.max(readPlace, 0),
       clearedAt: null,
@@ -4787,8 +4809,8 @@ class Unusable extends Error {
 }
 /** What a row keeps of it. */
 function briefOf(status: ChatStatus): ChatBrief {
-  const { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt } = status;
-  return { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
+  const { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt } = status;
+  return { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
 }
 const asUnusable = (error: unknown): never => {
   if (!(error instanceof ProtectedError) || stepAfter(error.code) !== 'pass') throw error;

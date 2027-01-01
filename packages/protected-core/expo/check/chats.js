@@ -40,6 +40,11 @@ export class Phone {
     );
     await this.ask('begin');
   }
+  /** The person says yes to the invitation that is open now. */
+  async saysYes(chat) {
+    const { value } = await this.ask('chats.status', { chat });
+    await this.ask('chats.acceptRequest', { chat, request: value.request ?? null });
+  }
   /** Keeps what a call wants stored before it gives the answer on, as an application does. */
   async ask(name, input = {}) {
     const words = JSON.stringify({ ...input, now: now() });
@@ -117,7 +122,7 @@ export class Chat {
     for (const one of others) {
       await one.ask('chats.join', this.joinInput(prepared.invitation, one, 1));
       one.read.set(this.chat, 1);
-      await one.ask('chats.acceptRequest', { chat: this.chat });
+      await one.saysYes(this.chat);
     }
     return this;
   }
@@ -285,7 +290,7 @@ async function linking([ann, ben], chat) {
   const added = await chat.change(ann, { ...NOTHING, add: [await tablet.package()] });
   await tablet.ask('chats.join', chat.joinInput(added.invitation, tablet, added.place));
   tablet.read.set(chat.chat, added.place);
-  await tablet.ask('chats.acceptRequest', { chat: chat.chat });
+  await tablet.saysYes(chat.chat);
   await chat.readBy(ben);
   await chat.write(ben, 'Now on both');
   await chat.readBy(ann);

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ServerRefusal } from './http-post.ts';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
@@ -452,6 +452,48 @@ describe('several devices of one person', () => {
     expect(await known()).toBe(3);
   });
 
+  // A browser of an older version says nothing of the invitation, and this phone had stored the chat without it.
+  it.each([false, true])(
+    'hear which invitation a yes was given to, from an older version: %s',
+    async (isOlder) => {
+      const { ann, web } = await linked();
+      const cat = await world.device('cat');
+      const theirs = await cat.engine.begin(ann.account);
+      await cat.write(theirs, 'hello from Cat');
+      await world.pass(60);
+      const open = web.engine.kept.chats.get(theirs)?.status?.request;
+      expect(open).toMatchObject({ period: 1 });
+      const { chats } = web.engine.core;
+      const seal = chats.seal.bind(chats);
+      const said: unknown[] = [];
+      vi.spyOn(chats, 'seal').mockImplementation((input) => {
+        const { content } = input;
+        if (content.t !== 'own_chat') return seal(input);
+        const { request, ...rest } = content.chat;
+        said.push(request);
+        return seal(isOlder ? { ...input, content: { t: 'own_chat', chat: rest } } : input);
+      });
+      if (isOlder) {
+        await ann.engine.kept.move((move) => {
+          const status = move.chat(theirs)?.status ?? expect.fail();
+          const { request, ...before } = status;
+          expect(request).not.toBeNull();
+          move.changeChat(theirs, { status: before as typeof status });
+          return Promise.resolve();
+        });
+      }
+      await web.engine.accept(theirs);
+      await world.pass(60);
+      expect(said).toEqual([open]);
+      expect(ann.engine.kept.chats.get(theirs)?.status).toMatchObject({
+        state: 'active',
+        request: null,
+      });
+      await ann.write(theirs, 'hello back');
+      await world.pass(60);
+      expect(await cat.reads(theirs)).toContain('other: hello back');
+    },
+  );
   it('accept a request together, by the word of the one that was asked', async () => {
     const { ann, web } = await linked();
     const cleo = await world.device('cleo');

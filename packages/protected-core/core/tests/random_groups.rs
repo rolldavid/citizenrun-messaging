@@ -579,7 +579,13 @@ impl World {
         if self.devices[at].book.is_asked {
             let now = self.now;
             let device = &mut self.devices[at];
-            device.core.chat_accept(&CHAT.0, now).unwrap();
+            let shown = device
+                .core
+                .chat_status(&CHAT.0, None, now)
+                .unwrap()
+                .brief
+                .request;
+            device.core.chat_accept(&CHAT.0, shown, now).unwrap();
             device.keep();
             device.book.is_asked = false;
             self.count("people who said yes");

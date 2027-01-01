@@ -148,7 +148,7 @@ async function story() {
     !new TextDecoder().decode(first.envelope).includes('aus dem Browser'),
   );
 
-  await ben.keep(ben.core.chats.acceptRequest(CHAT, now));
+  await ben.keep(ben.core.chats.acceptRequest(CHAT, { period: 1, place: 1 }, now));
   const second = await ben.write('And back');
   check('Ann reads her own', (await ann.read(first, 2)).type === 'text');
   const answer = await ann.read(second, 3);

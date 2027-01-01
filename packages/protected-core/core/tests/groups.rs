@@ -7,6 +7,7 @@ use protected_core::chats::*;
 use protected_core::core::{ContactState, Core, LearnInput, Record};
 use protected_core::error::Error;
 use protected_core::json::{Hex, Raw, Uid};
+use protected_core::limits::GROUP_PEOPLE;
 use protected_core::lists::Class;
 use protected_core::recovery::PasskeySecret;
 use protected_core::wire::id_of;
@@ -201,7 +202,12 @@ impl World {
         period: u32,
     ) -> Result<(), Error> {
         self.join_as(Kind::Group, who, invitation, place, period)?;
-        self.phones[who].chat_accept(&CHAT.0, now()).map(|_| ())
+        self.says_yes(who).map(|_| ())
+    }
+    /// The person says yes to what is open now.
+    fn says_yes(&mut self, who: usize) -> Result<ChatBrief, Error> {
+        let shown = self.status(who).brief.request;
+        self.phones[who].chat_accept(&CHAT.0, shown, now())
     }
     /// Somebody is put into a group, and nobody has said yes yet.
     fn put_in(&mut self, who: usize, invitation: &Invitation, place: u64, period: u32) {
@@ -1697,7 +1703,7 @@ fn nobody_is_in_a_group_before_their_own_yes() {
     world.change(CAT, nothing()).unwrap();
     assert!(matches!(world.read(BEN), Item::Change { .. }));
     world.is_asked(BEN);
-    let brief = world.phones[BEN].chat_accept(&CHAT.0, now()).unwrap();
+    let brief = world.says_yes(BEN).unwrap();
     assert_eq!(brief.state, ChatState::Active);
     world.restart(BEN);
     world.read(CAT);
@@ -1725,7 +1731,7 @@ fn a_no_is_no_yes_to_being_put_in_once_more() {
     world.put_in(DAN, &prepared.invitation.unwrap(), 2, 1);
     world.is_asked(DAN);
     // He says yes to that, and leaves later. That is a no as well, whoever puts him in after it.
-    world.phones[DAN].chat_accept(&CHAT.0, now()).unwrap();
+    world.says_yes(DAN).unwrap();
     for who in [ANN, BEN, CAT] {
         world.read(who);
     }
@@ -1777,7 +1783,7 @@ fn a_group_stays_a_question_through_every_period_and_every_loss() {
     world.put_in(BEN, &invitation, 4, 3);
     world.is_asked(BEN);
     // One yes, and it lasts through what comes.
-    world.phones[BEN].chat_accept(&CHAT.0, now()).unwrap();
+    world.says_yes(BEN).unwrap();
     world.skip(BEN, 5);
     let invitation = world.claim(CAT, &taken, 4, 5);
     world.put_in(BEN, &invitation, 6, 4);
@@ -3060,5 +3066,169 @@ fn nobody_gets_a_role_by_the_servers_word_alone() {
             now: now(),
         };
         assert_eq!(world.phones[BEN].chat_start(input).err(), refused);
+    }
+}
+
+/// The keys of a group may name more people than its room: somebody who left is in them until a change takes them
+/// out. Those who come and fit come in, in the order they are named. The others are named, and wait.
+#[test]
+fn of_more_people_than_places_those_who_fit_come_in_and_the_others_are_named() {
+    let mut world = World::new(4);
+    let member = |who: usize| RoleChange {
+        account: id(who),
+        role: Some(Role::Member),
+    };
+    // All but two places are taken by people who have not said yes to the application yet.
+    let taken = 0..GROUP_PEOPLE - 3;
+    let far = |who: usize| {
+        let mut id = [9; 16];
+        id[..2].copy_from_slice(&(who as u16 + 1_000).to_be_bytes());
+        Uid(id_of(id))
+    };
+    let role = |account, role| RoleOf {
+        account,
+        role,
+        since: None,
+    };
+    let invited: Vec<Uid> = taken.map(far).collect();
+    let mut roster = vec![role(id(ANN), Role::Owner)];
+    roster.extend(invited.iter().map(|who| role(*who, Role::Invited)));
+    let places = GROUP_PEOPLE - roster.len();
+    assert_eq!(places, 2);
+    let given = |role| {
+        move |who: &Uid| RoleGiven {
+            account: *who,
+            role,
+        }
+    };
+    let start = StartInput {
+        chat: CHAT,
+        kind: Kind::Group,
+        period: 1,
+        roster,
+        packages: vec![],
+        previous_place: None,
+        is_accepted: true,
+        invites: invited.clone(),
+        roles_given: invited.iter().map(given(Role::Invited)).collect(),
+        now: now(),
+    };
+    let (begun, _) = world.phones[ANN].chat_start(start).unwrap();
+    world.asked.insert(ANN, begun.attempt);
+    world.started(ANN);
+    world.queue.push(None);
+
+    let input = ChangeInput {
+        add: [BEN, CAT, DAN].map(|who| world.package(who)).into(),
+        roster: [DAN, BEN, CAT].map(member).into(),
+        ..nothing()
+    };
+    let prepared = world.change(ANN, input).unwrap();
+    assert_eq!(prepared.waiting, [id(CAT)]);
+    let come = prepared.invitation.as_ref().unwrap();
+    let come: BTreeSet<Uid> = come.devices.iter().map(|one| one.account).collect();
+    assert_eq!(come, [id(BEN), id(DAN)].into());
+    world.read(ANN);
+    for who in [BEN, DAN] {
+        world
+            .join(who, prepared.invitation.as_ref().unwrap(), 2)
+            .unwrap();
+        assert_eq!(world.status(who).binding.roster.len(), GROUP_PEOPLE);
+    }
+    assert_eq!(world.role(ANN, CAT), None);
+
+    // Alone she changes nothing, and that is said.
+    let input = |world: &mut World, gone: Option<Uid>| ChangeInput {
+        add: vec![world.package(CAT)],
+        roster: [member(CAT)]
+            .into_iter()
+            .chain(gone.map(|account| RoleChange {
+                account,
+                role: None,
+            }))
+            .collect(),
+        ..nothing()
+    };
+    let alone = input(&mut world, None);
+    assert_eq!(world.change(ANN, alone).err(), Some(Error::TooManyPeople));
+    // Whoever goes with the same change makes room, wherever it names them.
+    let with_room = input(&mut world, Some(invited[0]));
+    let prepared = world.change(ANN, with_room).unwrap();
+    assert!(prepared.waiting.is_empty());
+    world.read(ANN);
+    world.join(CAT, &prepared.invitation.unwrap(), 3).unwrap();
+    assert_eq!(world.role(ANN, CAT), Some(Role::Member));
+}
+
+/// An "Accept" that comes late is a yes to the invitation the person saw, and to no other: not when somebody else
+/// has put them in again meanwhile, and not in a period that began since.
+#[test]
+fn a_late_yes_is_none_to_an_invitation_that_was_not_shown() {
+    let mut world = World::new(4);
+    let invitation = world.start(&GROUP);
+    for who in [BEN, CAT] {
+        world.join(who, &invitation, 1).unwrap();
+    }
+    world.put_in(DAN, &invitation, 1, 1);
+    let first = world.status(DAN).brief.request;
+    assert_eq!(
+        first,
+        Some(Request {
+            period: 1,
+            place: 1
+        })
+    );
+    let mut shown = vec![first];
+    // Twice, and both times the roster comes out the same.
+    for _ in 0..2 {
+        let role = |role| {
+            let account = id(DAN);
+            vec![RoleChange { account, role }]
+        };
+        let out = ChangeInput {
+            remove: vec![world.device(DAN)],
+            roster: role(None),
+            ..nothing()
+        };
+        world.change(ANN, out).unwrap();
+        for who in [ANN, DAN] {
+            world.read(who);
+        }
+        let again = ChangeInput {
+            add: vec![world.package(DAN)],
+            roster: role(Some(Role::Member)),
+            ..nothing()
+        };
+        let prepared = world.change(ANN, again).unwrap();
+        world.read(ANN);
+        let place = world.queue.len() as u64;
+        world.put_in(DAN, &prepared.invitation.unwrap(), place, 1);
+        shown.push(world.status(DAN).brief.request);
+    }
+    // What is read since makes it no other one, and neither does a restart.
+    world.write(ANN, "welcome").unwrap();
+    world.read(DAN);
+    world.restart(DAN);
+    assert_eq!(world.status(DAN).brief.request, shown[2]);
+    let says = |world: &mut World, to| world.phones[DAN].chat_accept(&CHAT.0, to, now());
+    for late in [shown[0], shown[1], None] {
+        assert_eq!(says(&mut world, late).err(), Some(Error::RequestChanged));
+        world.is_asked(DAN);
+    }
+    // Nor to the group of a new period.
+    world.skip(DAN, world.queue.len() as u64 + 1);
+    let place = world.queue.len() as u64 + 1;
+    let invitation = world.begin(ANN, &GROUP, 2, place - 1);
+    world.put_in(DAN, &invitation, place, 2);
+    assert_eq!(
+        says(&mut world, shown[2]).err(),
+        Some(Error::RequestChanged)
+    );
+    let now_open = world.status(DAN).brief.request;
+    assert_eq!(now_open, Some(Request { period: 2, place }));
+    assert_eq!(says(&mut world, now_open).unwrap().state, ChatState::Active);
+    // Said once more it changes nothing, whatever it names.
+    for late in [None, shown[0], now_open] {
+        assert_eq!(says(&mut world, late).unwrap().request, None);
     }
 }

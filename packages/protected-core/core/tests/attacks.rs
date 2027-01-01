@@ -538,7 +538,17 @@ fn a_text_says_what_its_author_has_read_of_the_other_person_and_how_much_was_mis
     let mut input = join_input(&prepared, Uid(ann.core.name().device));
     input.expected.chat = other;
     ann.core.chat_join(input).unwrap();
-    ann.core.chat_accept(&other.0, now()).unwrap();
+    ann.core
+        .chat_accept(
+            &other.0,
+            ann.core
+                .chat_status(&other.0, None, now())
+                .unwrap()
+                .brief
+                .request,
+            now(),
+        )
+        .unwrap();
     let follow = |phone: &mut Phone, chat: Uid, previous: Uid| {
         let of = json!({ "chat": chat, "previous": previous, "now": now() });
         phone.core.call("chats.follows", of).map(|_| ())
@@ -740,7 +750,17 @@ fn a_phone_whose_clock_is_wrong_by_up_to_two_days_can_be_written_to() {
             .chat_started(&CHAT.0, prepared.attempt, now())
             .unwrap();
         ben.core.chat_join(join_input(&prepared, device)).unwrap();
-        ben.core.chat_accept(&CHAT.0, now()).unwrap();
+        ben.core
+            .chat_accept(
+                &CHAT.0,
+                ben.core
+                    .chat_status(&CHAT.0, None, now())
+                    .unwrap()
+                    .brief
+                    .request,
+                now(),
+            )
+            .unwrap();
         let mut queue = Queue(vec![None]);
         queue.text(&ann.seal(1, "to a wrong clock").unwrap());
         Ok::<_, Error>(bodies(&ben.read(&queue)))
@@ -1539,7 +1559,18 @@ fn a_request_stays_one_through_every_period_the_other_side_begins() {
     };
     assert_eq!(open(&mut ben, words), "do you know me");
     is_asked(&mut ben);
-    let brief = ben.core.chat_accept(&CHAT.0, now()).unwrap();
+    let brief = ben
+        .core
+        .chat_accept(
+            &CHAT.0,
+            ben.core
+                .chat_status(&CHAT.0, None, now())
+                .unwrap()
+                .brief
+                .request,
+            now(),
+        )
+        .unwrap();
     assert_eq!(brief.state, ChatState::Active);
     ben.keep();
     ben = ben.again();
@@ -1589,7 +1620,17 @@ fn a_chat_that_waits_for_a_yes_begins_nothing() {
     ben = ben.again();
     assert_eq!(ben.state(), ChatState::Broken);
     // With the yes it goes, and Ann, who began it all, goes on.
-    ben.core.chat_accept(&CHAT.0, now()).unwrap();
+    ben.core
+        .chat_accept(
+            &CHAT.0,
+            ben.core
+                .chat_status(&CHAT.0, None, now())
+                .unwrap()
+                .brief
+                .request,
+            now(),
+        )
+        .unwrap();
     let prepared = begin_again(&mut ben, &mut ann, 2, 2).unwrap();
     ben = ben.again();
     ben.seal(1, "hello").unwrap();
@@ -1615,7 +1656,18 @@ fn a_request_stays_one_when_the_other_person_has_a_new_identity() {
 fn a_yes_counts_in_a_chat_that_has_to_begin_anew_first() {
     let (mut ann, mut ben, _) = pair();
     loses_a_change(&mut ben, 2);
-    let brief = ben.core.chat_accept(&CHAT.0, now()).unwrap();
+    let brief = ben
+        .core
+        .chat_accept(
+            &CHAT.0,
+            ben.core
+                .chat_status(&CHAT.0, None, now())
+                .unwrap()
+                .brief
+                .request,
+            now(),
+        )
+        .unwrap();
     assert_eq!(brief.state, ChatState::Broken);
     ben.keep();
     ben = ben.again();

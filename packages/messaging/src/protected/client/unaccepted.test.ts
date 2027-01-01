@@ -189,7 +189,8 @@ describe('a request nobody has accepted', () => {
     await ben.engine.kept.move(async (move) => {
       await ben.engine.kept.open(chat);
       const now = world.office.now;
-      const { status } = move.took(await ben.engine.core.chats.acceptRequest(chat, now));
+      const { request } = await ben.engine.core.chats.status(chat, now);
+      const { status } = move.took(await ben.engine.core.chats.acceptRequest(chat, request, now));
       move.changeChat(chat, { status, isRequest: false, isAccepted: true });
       move.changeChat(chat, { isAccepted: false });
     });

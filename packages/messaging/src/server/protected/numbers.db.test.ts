@@ -137,7 +137,8 @@ class History {
         await core.chats.join(input);
         this.count('came back');
       }
-      await core.chats.acceptRequest(this.chat, this.now);
+      const { request } = await core.chats.status(this.chat, this.now);
+      await core.chats.acceptRequest(this.chat, request, this.now);
       this.inside.add(account);
     }
   }

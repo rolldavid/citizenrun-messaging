@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::chats::{ChangeInput, DeviceRef, Envelope, JoinInput, SealInput, StartInput, Stopped};
+use crate::chats::{
+    ChangeInput, DeviceRef, Envelope, JoinInput, Request, SealInput, StartInput, Stopped,
+};
 use crate::core::{Core, LearnInput, RecallNote, Record};
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
@@ -34,8 +36,9 @@ struct Show {
     now: u64,
 }
 #[derive(Deserialize)]
-struct OfChat {
+struct YesTo {
     chat: Uid,
+    request: Option<Request>,
     now: u64,
 }
 #[derive(Deserialize)]
@@ -347,8 +350,8 @@ impl Core {
             }
             "chats.join" => moved(self.chat_join(read::<JoinInput>(input)?)?),
             "chats.acceptRequest" => {
-                let of: OfChat = read(input)?;
-                moved(self.chat_accept(&of.chat.0, of.now)?)
+                let of: YesTo = read(input)?;
+                moved(self.chat_accept(&of.chat.0, of.request, of.now)?)
             }
             "chats.change" => {
                 let prepared = self.chat_change(read::<ChangeInput>(input)?)?;

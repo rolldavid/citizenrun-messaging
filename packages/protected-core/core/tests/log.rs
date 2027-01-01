@@ -549,7 +549,17 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
         now: now(),
     };
     ben.core.chat_join(join).unwrap();
-    ben.core.chat_accept(&CHAT.0, now()).unwrap();
+    ben.core
+        .chat_accept(
+            &CHAT.0,
+            ben.core
+                .chat_status(&CHAT.0, None, now())
+                .unwrap()
+                .brief
+                .request,
+            now(),
+        )
+        .unwrap();
     (ann, ben)
 }
 fn seal(from: &mut Phone, place: u64) -> Raw {

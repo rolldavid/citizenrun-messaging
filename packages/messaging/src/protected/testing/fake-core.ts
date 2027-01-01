@@ -12,6 +12,7 @@ import {
   ProtectedError,
   type ChatBinding,
   type ChatBrief,
+  type ChatRequest,
   type ChatStatus,
   type ContactView,
   type DeviceClass,
@@ -109,6 +110,27 @@ export function fittingDevices(
     .toSorted((a, b) => a.count - b.count)
     .slice(0, room)
     .map(({ ref }) => ref);
+}
+
+/** The people and roles a change names without the newcomers that do not fit, and who these are. */
+export function fittingPeople(
+  there: readonly Uuid[],
+  asked: ChangeInput['roster'],
+  most: number,
+): { fit: ChangeInput['roster']; waiting: Uuid[] } {
+  const gone = new Set(asked.filter(({ role }) => role === null).map(({ account }) => account));
+  const people = new Set(there.filter((account) => !gone.has(account)));
+  const fit: ChangeInput['roster'][number][] = [];
+  const waiting: Uuid[] = [];
+  for (const one of asked) {
+    if (one.role === null || people.has(one.account) || people.size < most) {
+      if (one.role !== null) people.add(one.account);
+      fit.push(one);
+    } else {
+      waiting.push(one.account);
+    }
+  }
+  return { fit, waiting };
 }
 
 const GROUP_ROOM = [PROTECTED_LIMITS.groupDevices, PROTECTED_LIMITS.groupPeople] as const;
@@ -251,6 +273,8 @@ type StoredChat = {
   state: 'starting' | 'active' | 'broken' | 'out';
   /** Somebody else began this chat or put the person into it. Only the person's yes ends that. */
   waitsForYes: boolean;
+  /** The place at which this device was let in, while the yes is open. */
+  askedAt?: number;
   running: number;
   /** Own texts that were not read back yet, with their running numbers. */
   onTheirWay: { message: Uuid; running: number }[];
@@ -816,6 +840,9 @@ function fakeCore(
     return !change.remove.every(onlyLeaves);
   };
 
+  const openRequest = (chat: StoredChat): ChatRequest | null =>
+    chat.waitsForYes ? { period: chat.binding.period, place: chat.askedAt ?? 0 } : null;
+
   const wholeOf = (chatId: Uuid, now: number, room: readonly Uuid[] | null = null): ChatStatus => {
     const chat = chatOf(chatId);
     const waitsFor = waits(chat, now);
@@ -836,6 +863,7 @@ function fakeCore(
     return plain({
       chat: chatId,
       state,
+      request: openRequest(chat),
       period: chat.binding.period,
       epoch: chat.epoch,
       place: chat.place,
@@ -858,11 +886,9 @@ function fakeCore(
   };
 
   const briefOf = (chatId: Uuid, now: number): ChatBrief => {
-    const { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt } = wholeOf(
-      chatId,
-      now,
-    );
-    return { chat, state, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
+    const { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt } =
+      wholeOf(chatId, now);
+    return { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
   };
 
   /** With which package a device is brought in. */
@@ -1064,6 +1090,7 @@ function fakeCore(
     remove: DeviceRef[],
     roster: RosterMember[] | null,
     unusable: UnusableDevice[] = [],
+    waiting: Uuid[] = [],
     word: Pick<ChangeInput, 'invites' | 'rolesGiven'> = {},
   ): Moved & { prepared: PreparedChange } => {
     if (add.length > PROTECTED_LIMITS.addPerChange) {
@@ -1111,6 +1138,7 @@ function fakeCore(
             ? toBytes({ is: 'roster', people: plain(people) as RosterMember[] } satisfies Roster)
             : null,
         unusable,
+        waiting,
         isRenewal: add.length + remove.length === 0 && roster === null,
       },
     };
@@ -2121,9 +2149,14 @@ function fakeCore(
             status: briefOf(join.expected.chat, join.now),
           };
         }),
-      acceptRequest: (chat, now) =>
+      acceptRequest: (chat, request, now) =>
         call(() => {
-          chatOf(chat).waitsForYes = false;
+          const found = chatOf(chat);
+          const open = openRequest(found);
+          const isOther = request?.period !== open?.period || request?.place !== open?.place;
+          if (open !== null && isOther) return refuse('request_changed');
+          found.waitsForYes = false;
+          delete found.askedAt;
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
         }),
       change: (change) =>
@@ -2137,15 +2170,27 @@ function fakeCore(
           if (chat.pending !== null) {
             return refuse('change_pending');
           }
+          const { fit: asked, waiting } =
+            chat.binding.kind === 'group'
+              ? fittingPeople(
+                  chat.binding.roster.map((person) => person.account),
+                  change.roster,
+                  PROTECTED_LIMITS.groupPeople,
+                )
+              : { fit: change.roster, waiting: [] };
+          const packages = change.add.filter((one) => !waiting.includes(one.account));
+          if (waiting.length > 0 && asked.length + packages.length + change.remove.length === 0) {
+            return refuse('too_many_people');
+          }
           let roster: RosterMember[] | null = null;
-          for (const { account: of, role } of change.roster) {
+          for (const { account: of, role } of asked) {
             const others: RosterMember[] = (roster ?? chat.binding.roster).filter(
               (person) => person.account !== of,
             );
             const before = chat.binding.roster;
             roster = role === null ? others : [...others, withList(of, role, change.now, before)];
           }
-          const { good: added, unusable } = readPackages(change.add, change.now);
+          const { good: added, unusable } = readPackages(packages, change.now);
           // Nobody is taken out who is not in it, or who has a place there: in a chat of two only whom the
           // lists take out, or who comes back by the same change.
           const due = new Set(
@@ -2164,7 +2209,7 @@ function fakeCore(
             (one) => !bad.has(keyOf(one)),
           );
           const [first] = unusable;
-          if (first !== undefined && added.length + remove.length + change.roster.length === 0) {
+          if (first !== undefined && added.length + remove.length + asked.length === 0) {
             return refuse(first.error);
           }
           // What does not fit stays out, but for a device that only comes back.
@@ -2177,11 +2222,11 @@ function fakeCore(
             chat.binding.kind === 'group' ? fittingDevices(named, stay, ...GROUP_ROOM) : named;
           const fit = new Set(fitting.map(keyOf));
           const come = added.filter((one) => isBack(one) || fit.has(keyOf(one)));
-          if (change.add.length > 0 && come.length + remove.length + change.roster.length === 0) {
+          if (packages.length > 0 && come.length + remove.length + asked.length === 0) {
             return refuse('too_many_devices');
           }
           const people = refreshed(chat, change.now, roster);
-          return prepare(change.chat, chat, come, remove, people, unusable, change);
+          return prepare(change.chat, chat, come, remove, people, unusable, waiting, change);
         }),
       absent: (of, devices, now, stopped) =>
         call(() => {
@@ -2639,6 +2684,7 @@ function fakeCore(
     if (used !== undefined) own.usedPackages.push(used);
     const isByOthers = binding.kind !== 'own' && tree.by.account !== account;
     const isPutIn = isByOthers && old !== undefined && !hasSaidSo && wasOut(old, binding);
+    const waitsForYes = old === undefined ? isByOthers : old.waitsForYes || isPutIn;
     const at = tree.members.findIndex(isMine);
     const isFirst = at < PROTECTED_LIMITS.renewOnEntering;
     chats.set(binding.chat, {
@@ -2649,7 +2695,8 @@ function fakeCore(
       place: join.place,
       members: tree.members,
       state: 'active',
-      waitsForYes: old === undefined ? isByOthers : old.waitsForYes || isPutIn,
+      waitsForYes,
+      ...(waitsForYes ? { askedAt: join.place } : {}),
       running: old?.running ?? 0,
       onTheirWay: [],
       markKeys: old?.markKeys ?? {},

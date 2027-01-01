@@ -366,7 +366,11 @@ fn rubbish_in_any_field_of_any_call_is_refused_and_changes_nothing() {
     );
     let input = join(&started["prepared"], CHAT, "dm", 1, json!([ANN, BEN]));
     ben.ask("chats.join", input);
-    ben.ask("chats.acceptRequest", of_chat.clone());
+    let shown = json!({ "period": 1, "place": 1 });
+    ben.ask(
+        "chats.acceptRequest",
+        json!({ "chat": CHAT, "request": shown, "now": now() }),
+    );
     ann.ask("chats.status", of_chat.clone());
     let hello = ann.seal(CHAT, 1, text("hello"))["envelope"].clone();
     ben.open(CHAT, 2, "text", Some(1), &hello);
