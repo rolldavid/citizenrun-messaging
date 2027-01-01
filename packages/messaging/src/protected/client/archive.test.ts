@@ -375,6 +375,32 @@ describe('a piece that does not open for a while', () => {
       expect(shown.join()).not.toContain('a mistake');
     },
   );
+
+  it('shows a text once that stands in two pieces, and not again after it was deleted', async () => {
+    const { ann, ben, chat } = await talk();
+    await ann.engine.places.addPasskey(ann.touch(1));
+    await world.pass(60);
+    const { copy, good } = await unreadable(ann, () => ben.write(chat, 'three'));
+    await world.pass(600);
+    expect((await inCopy(ann, true)).texts.toSorted()).toEqual(['one', 'three', 'two']);
+    ann.kill();
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), null);
+    await world.pass(600);
+    const shown = ['me: one', 'other: three', 'other: two'];
+    expect((await fresh.reads(chat)).filter((line) => shown.includes(line)).toSorted()).toEqual(
+      shown,
+    );
+    await chatsOf(fresh.engine).deleteChat({ chat: fresh.shown(chat), upTo: null });
+    await world.pass(60);
+    for (const [number, piece] of good) copy.pieces.set(number, piece);
+    copy.isDue = true;
+    await ben.write(chat, 'four');
+    await world.pass(4_000);
+    expect(await stateOf(fresh)).toMatchObject({ state: 'ready', closed: 0 });
+    expect(await fresh.reads(chat)).toEqual(['other: four']);
+    expect((await inCopy(fresh)).texts).toEqual(['four']);
+  });
 });
 
 describe('two devices and one copy', () => {
