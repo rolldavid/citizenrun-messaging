@@ -1,0 +1,142 @@
+import type { RosterMember, Uuid } from '../types.ts';
+import type { ChatOnScreen, ChatRow, GroupRoles } from './rows.ts';
+
+// What a screen draws of a private group beside the chat itself, and what it may say about one. Names, pictures
+// and the name of the group are the application's, from the room: here are account ids alone.
+
+/** What the person of this device has just chosen with a press. Never filled from an answer of the server. */
+export type GroupAct =
+  | { do: 'invite'; chat: ChatOnScreen; people: readonly Uuid[] }
+  /** Also an invitation that is taken back. */
+  | { do: 'remove'; chat: ChatOnScreen; people: readonly Uuid[] }
+  | { do: 'role'; chat: ChatOnScreen; person: Uuid; role: 'admin' | 'member' }
+  /** The one who led is an admin from then on. */
+  | { do: 'handOver'; chat: ChatOnScreen; person: Uuid }
+  /** "Join". `inviter`: whose name stood there. The yes counts for a group they are in, and for no other. */
+  | { do: 'join'; room: Uuid; inviter: Uuid }
+  /** "Not now", and with it the keys of a group that somebody put this person into go from this device. */
+  | { do: 'decline'; room: Uuid };
+
+export type GroupView = {
+  stand: GroupStand;
+  /** Of this person, by the keys. Null before this device is in the group. */
+  role: 'owner' | 'admin' | 'member' | null;
+  /** Who leads by the keys. */
+  leads: Uuid | null;
+  /** Without the invited. Null before this device is in the group: the page has the room's number then. */
+  count: number | null;
+};
+
+/** What stands in the place of the message bar, or takes the place of the page. One at a time, in this order. */
+export type GroupStand =
+  /** The page of the invitation, also for whoever was out and is put in again. Nothing of the group is given out. */
+  | { is: 'invited' }
+  /** This person was taken out, or has left and it is done. */
+  | { is: 'out' }
+  /** "You are leaving this group." */
+  | { is: 'leaving' }
+  /** The room has no encrypted group yet: its owner's device begins one (`beginGroup`). For others: `joining`. */
+  | { is: 'notBegun' }
+  /** The person said yes, and no device of the group has let this one in yet. It comes by itself. */
+  | { is: 'joining' }
+  /** As many devices as the group can hold are in it. */
+  | { is: 'noRoom' }
+  /** In the place of the bar. What was typed waits behind it. */
+  | { is: 'asked'; question: GroupQuestion }
+  /** After a no, where nothing goes on without a yes: "New messages wait for your answer." · Answer */
+  | { is: 'unanswered'; question: GroupQuestion }
+  /**
+   * The bar is open. `declined`: each no that holds up nothing. Somebody stays outside, or keeps the role they had.
+   * The questions do not come back by themselves; on the page of the group the row of a person leads to the one
+   * that names them.
+   */
+  | { is: 'open'; declined: readonly GroupQuestion[] };
+
+/** Everything a yes changes, and nothing that is not in here. The reader stands in it as their own account. */
+export type GroupQuestion = {
+  /** Another one as soon as anything in here is another. */
+  key: string;
+  /** Null where the lead stays. `now`: by this device. */
+  lead: { now: Uuid | null; next: Uuid | null } | null;
+  comeIn: readonly Uuid[];
+  /** They become admins. Somebody who comes in as one stands in both. */
+  admins: readonly Uuid[];
+  noAdmins: readonly Uuid[];
+  gone: readonly Uuid[];
+  /**
+   * People of whose devices fewer are known than the group went by. `devices`: those that were not in it and come in
+   * again. Empty: none comes back, and one may be missing. `name` only of the person's own devices, else null.
+   */
+  back: readonly {
+    account: Uuid;
+    devices: readonly { device: Uuid; name: string | null }[];
+  }[];
+};
+
+export type GroupPeople = {
+  /** False: this device has not read all of them yet. */
+  isWhole: boolean;
+  people: readonly {
+    account: Uuid;
+    /** By the keys. Where the room says another role, this one is shown. */
+    role: 'owner' | 'admin' | 'member';
+    /** "Wants to leave" */
+    isLeaving: boolean;
+    /** In the room, and none of their devices is in the group yet. */
+    isJoining: boolean;
+    /** Null: this person is not told. Only those who lead hear of it. */
+    isSuspended: boolean | null;
+    /** A question about them was answered with no. */
+    isDeclined: boolean;
+  }[];
+  /** For those who lead, else empty. */
+  invited: readonly Uuid[];
+};
+
+/** Who has which role by the keys, as the row of the chat keeps it. */
+export function rolesIn(roster: readonly Pick<RosterMember, 'account' | 'role'>[]): GroupRoles {
+  const all = (role: RosterMember['role']): Uuid[] =>
+    roster.filter((one) => one.role === role).map(({ account }) => account);
+  return { owner: all('owner')[0] ?? null, admins: all('admin'), invited: all('invited') };
+}
+/** The same after a change. `role` null: somebody who is not in it any more. */
+export function rolesAfter(
+  { owner, admins, invited }: GroupRoles,
+  changes: readonly { account: Uuid; role: RosterMember['role'] | null }[],
+): GroupRoles {
+  const roles = new Map<Uuid, RosterMember['role'] | null>([
+    ...invited.map((one) => [one, 'invited'] as const),
+    ...admins.map((one) => [one, 'admin'] as const),
+    ...(owner === null ? [] : [[owner, 'owner'] as const]),
+    ...changes.map(({ account, role }) => [account, role] as const),
+  ]);
+  return rolesIn(
+    [...roles].flatMap(([account, role]) => (role === null ? [] : [{ account, role }])),
+  );
+}
+export const roleIn = (
+  { owner, admins }: GroupRoles,
+  account: Uuid,
+): NonNullable<GroupView['role']> =>
+  account === owner ? 'owner' : admins.includes(account) ? 'admin' : 'member';
+
+function standIn(row: ChatRow): GroupStand {
+  const { status, waitsForYes, isOutside, isLeaving, isNew, trouble } = row;
+  if (isOutside === true) return { is: 'out' };
+  if (status !== null && waitsForYes) return { is: 'invited' };
+  if (trouble === 'not_in' && status?.state === 'out') return { is: 'out' };
+  if (isLeaving === true) return { is: 'leaving' };
+  if (status === null && !isNew) return { is: 'joining' };
+  return { is: 'open', declined: [] };
+}
+/** Of a row that is a group. */
+export function groupView(row: ChatRow, self: Uuid): GroupView {
+  const { status, group = null, people, isNew } = row;
+  const isIn = (status !== null || isNew) && group !== null;
+  return {
+    stand: standIn(row),
+    role: isIn ? roleIn(group, self) : null,
+    leads: isIn ? group.owner : null,
+    count: isIn ? people.length : null,
+  };
+}

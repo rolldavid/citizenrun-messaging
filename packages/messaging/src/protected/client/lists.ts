@@ -4,7 +4,7 @@ import { stepAfter } from './errors.ts';
 import type { Kept, Move } from './kept.ts';
 import { checkable } from './log-keys.ts';
 import { ServerFault } from './post.ts';
-import type { KnownList, PersonsLists, Post } from './post.ts';
+import type { KnownList, PersonOfChat, PersonsLists, Post } from './post.ts';
 import { keyOfNote } from './rows.ts';
 import type { ChatRow, NoteRow, WaitReason } from './rows.ts';
 import { inParts } from './rests.ts';
@@ -25,6 +25,13 @@ export class Lists {
   readonly #ownMoved: () => Promise<void>;
   /** Somebody has other keys in this chat of two, perhaps those of before. */
   readonly #hasOtherKeys: (move: Move, chat: Uuid) => Promise<void>;
+  /** The server has said who is in a group, and whom it has asked in. */
+  readonly #heard: (
+    move: Move,
+    chat: Uuid,
+    people: readonly PersonOfChat[],
+    invited: readonly Uuid[],
+  ) => void;
   /** Whose newest list this device could not take the last time it asked. */
   readonly #refused = new Set<Uuid>();
   /** Those of them for whom the server failed, and gave no list at all. */
@@ -36,6 +43,12 @@ export class Lists {
     now: () => UnixSeconds;
     ownMoved: () => Promise<void>;
     hasOtherKeys: (move: Move, chat: Uuid) => Promise<void>;
+    heard: (
+      move: Move,
+      chat: Uuid,
+      people: readonly PersonOfChat[],
+      invited: readonly Uuid[],
+    ) => void;
   }) {
     this.#core = input.core;
     this.#kept = input.kept;
@@ -43,6 +56,7 @@ export class Lists {
     this.#now = input.now;
     this.#ownMoved = input.ownMoved;
     this.#hasOtherKeys = input.hasOtherKeys;
+    this.#heard = input.heard;
   }
 
   /** The first of them whose list is waited for, and whether it is this device's clock that is wrong. */
@@ -85,11 +99,12 @@ export class Lists {
    * Reads what is new of a chat's people. Everything counts as new when `isAgain`. A list that cannot be
    * taken is asked for again the next time. `isBehind`: the server says they changed and has nothing newer
    * than the number this device goes by, as after it was set back to an earlier day. Its number counts
-   * then, also a lower one. Of the lists themselves the core takes none that is older.
+   * then, also a lower one. Of the lists themselves the core takes none that is older. `isRoom`: of a group,
+   * whose invitations raise no number, the people are asked for once more, and no list that is known.
    */
-  async read(chat: Uuid, isAgain = false, isBehind = false): Promise<Learned> {
+  async read(chat: Uuid, isAgain = false, isBehind = false, isRoom = false): Promise<Learned> {
     const was = this.#kept.chats.get(chat);
-    const since = isAgain ? 0 : (was?.lists ?? 0);
+    const since = isAgain || isRoom ? 0 : (was?.lists ?? 0);
     const news = await this.#post.people(chat, since);
     if (news === null) {
       if (!isAgain && was !== undefined) await this.#isNewest(was);
@@ -109,13 +124,17 @@ export class Lists {
         wanted.push(known);
       }
     }
-    const learned = await this.learn(wanted);
+    const isGroup = was?.kind === 'group';
+    const all = await this.learn(wanted);
+    // In a group nobody is held up by the list of one person: the core says what waits for it.
+    const learned = isGroup ? 'known' : all;
     if (learned === 'known' && was !== undefined) {
       // Read for the people it had then. Of others nothing is known by it.
       await this.#kept.still(was, async (move, row) => {
         if (row.lists > news.lists && !isBehind) return;
         if (isBehind) move.changeChat(chat, { newestLists: news.lists });
         move.changeChat(chat, { lists: news.lists, wantsChange: true });
+        if (isGroup) this.#heard(move, chat, news.people, news.invited);
         if (row.status === null || row.status.state === 'broken') return;
         const absent = news.people.flatMap(({ account, absent: devices }) =>
           devices.map((device) => ({ account, device })),

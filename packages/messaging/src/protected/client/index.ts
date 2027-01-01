@@ -22,3 +22,4 @@ export { sqliteStore } from './store-sqlite.ts';
 export type { SqliteConnection, SqliteValue } from './store-sqlite.ts';
 export type { PasskeyCheck } from './touch.ts';
 export type * from './views.ts';
+export type { GroupAct, GroupPeople, GroupQuestion, GroupStand, GroupView } from './group-views.ts';

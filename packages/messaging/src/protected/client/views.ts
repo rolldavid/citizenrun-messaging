@@ -12,6 +12,8 @@ import type {
   RecoveryState,
 } from '../types.ts';
 import { isShown } from './content.ts';
+import { groupView } from './group-views.ts';
+import type { GroupView } from './group-views.ts';
 import type { Kept } from './kept.ts';
 import type { NamesView } from './names.ts';
 import type {
@@ -205,6 +207,8 @@ export type ChatView = {
    * orders. One line for the whole chat. Texts that were only on their way at the same time do not do it.
    */
   orderDiffers: boolean;
+  /** Of a group, null in a chat of two. A screen of a group goes by `group.stand`, not by `state`. */
+  group: GroupView | null;
 };
 
 export type LineView = {
@@ -382,6 +386,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     unread,
     readPlace,
     orderDiffers: row.orderDiffersAt !== null,
+    group: kind === 'group' ? groupView(row, account) : null,
   };
 }
 

@@ -303,6 +303,9 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
       roster: toBase64Url(roster),
     };
   };
+  /** When people or roles of a group change and no invitation says so. */
+  const rosterOf = ({ roster }: Pick<PreparedChange, 'roster'>): { roster?: string } =>
+    roster === null ? {} : { roster: toBase64Url(roster) };
   const changeOf = async (prepared: PreparedChange, lists: number): Promise<ChangeBody> => {
     const { period, epoch, change, removed, sendNumber, isRenewal } = prepared;
     const invitation = await invite(prepared.invitation);
@@ -315,6 +318,7 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
       sendNumber,
       lists,
       isRenewal,
+      ...rosterOf(prepared),
     };
   };
 
@@ -455,6 +459,7 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
         epoch: prepared.epoch,
         previousPlace,
         invitation: await invite(prepared.invitation),
+        ...rosterOf(prepared),
         text: text === null ? null : textOf(text),
       };
       return startedOf(
@@ -480,9 +485,12 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
         ({ account, role, identity, listNumber: number, devices, absent, ...person }) =>
           role === 'invited'
             ? []
-            : [{ account, identity, number, devices, absent, stopped: stoppedAs(person) }],
+            : [{ account, role, identity, number, devices, absent, stopped: stoppedAs(person) }],
       );
-      return { lists: answer.lists, people };
+      const invited = answer.people.flatMap(({ account, role }) =>
+        role === 'invited' ? [account] : [],
+      );
+      return { lists: answer.lists, people, invited };
     },
     async lists(known) {
       const people = known.map(({ account, identity, number }) => ({

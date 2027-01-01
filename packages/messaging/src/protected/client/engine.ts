@@ -23,6 +23,9 @@ import { Archive } from './archive.ts';
 import { DeviceSetup } from './devices.ts';
 import type { SeenDevice } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
+import { rolesIn } from './group-views.ts';
+import { Groups } from './groups.ts';
+import type { GroupNeed } from './groups.ts';
 import type { Errand } from './errands.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
@@ -167,6 +170,9 @@ export class Engine {
   readonly #again: Again;
   readonly #devices: DeviceSetup;
   readonly #errands: Errands;
+  readonly groups: Groups;
+  /** Groups whose room is to be asked for again, whatever number the server gives it. */
+  readonly #roomsToLookAt = new Set<Uuid>();
   readonly #archive: Archive;
   readonly #touch: Touch;
   readonly #steps: OwnSteps;
@@ -333,6 +339,27 @@ export class Engine {
       hasOtherKeys: async (move, chat) => {
         // A word for the keys of before could not go while the others were named.
         if (move.chat(chat)?.isOver === false) await this.#again.sayAgain(move, chat);
+      },
+      heard: (move, chat, people, invited) => {
+        this.groups.heard(move, chat, people, invited);
+      },
+    });
+    this.groups = new Groups({
+      ...{ core, kept, now },
+      with: {
+        newId: () => host.newId(),
+        newMessageId: () => host.newMessageId(),
+        put: async (move, chat, message, content) => {
+          const before = await kept.outgoing(chat);
+          await this.#put(move, { chat, message, content }, (before.at(-1)?.number ?? 0) + 1);
+        },
+        discard: (message) => this.discard(message),
+        work: (chat) => this.#guarded(() => this.#workNow(chat)),
+        lookAt: (chat) => {
+          this.#roomsToLookAt.add(chat);
+        },
+        sync: () => void this.sync(),
+        shownAs: (shown) => this.shownAs(shown),
       },
     });
     this.#reader = new Reader({
@@ -662,6 +689,7 @@ export class Engine {
       }
     };
     let news: readonly ChatNews[] = [];
+    let isAllNamed = false;
     // One that is begun while the list is on its way is not missing in it.
     const before = [...this.#kept.chats.values()].flatMap((row) => (row.isNew ? [] : [row.chat]));
     const places = new Map(
@@ -690,6 +718,7 @@ export class Engine {
         this.#unnamed = new Set(gone);
         await this.#takeBack(all.filter(({ chat }) => this.#unnamed.has(this.#kept.chatOf(chat))));
         news = all;
+        isAllNamed = isWhole && broken.length === 0;
       } catch (error) {
         if (!(error instanceof ServerFault)) throw error;
         this.#isWell = false;
@@ -707,6 +736,7 @@ export class Engine {
       });
     }
     await this.#kept.move(async (move) => {
+      this.#noteOutside(move, news, isAllNamed);
       for (const one of news) {
         if (!this.#isHeard(one)) continue;
         await this.#hear(move, one);
@@ -727,8 +757,10 @@ export class Engine {
       if (head >= (places.get(chat) ?? 0) && !isNext) continue;
       await this.#byItself('lost', chat, () => this.#inTurn(chat, () => this.#endsBefore(one)));
     }
-    for (const { chat, isAccepted } of [...this.#kept.chats.values()]) {
-      if (isAccepted) await this.#byItself('accepting', chat, () => this.#acceptedElsewhere(chat));
+    for (const { chat, kind, isAccepted } of [...this.#kept.chats.values()]) {
+      // In a group the yes is to one invitation, and says nothing of the next one.
+      if (isAccepted && kind !== 'group')
+        await this.#byItself('accepting', chat, () => this.#acceptedElsewhere(chat));
     }
     const invited = news.filter((one) => {
       const row = this.#kept.chats.get(one.chat);
@@ -752,6 +784,12 @@ export class Engine {
       const row = this.#own === null ? null : move.chat(this.#own);
       if (row?.status?.state === 'active' && row.newestLists > row.lists && row.trouble === null) {
         move.changeChat(row.chat, { wantsChange: true });
+      }
+      // So do groups: whoever has joined waits for a device that lets theirs in.
+      for (const { chat, ...one } of this.#kept.chats.values()) {
+        const isIn = one.kind === 'group' && one.status?.state === 'active' && !one.waitsForYes;
+        const hasMoved = one.newestLists > one.lists || this.#roomsToLookAt.has(chat);
+        if (isIn && hasMoved && one.trouble === null) move.changeChat(chat, { wantsChange: true });
       }
       return Promise.resolve();
     });
@@ -1322,6 +1360,15 @@ export class Engine {
     if (row?.kind !== 'dm' || person === null || row.people.length === 0) return false;
     return neverOpened(row) && row.previous === null && !row.people.includes(person);
   }
+  /** A group is named as long as this person is in its room, and an answer that is whole names all. */
+  #noteOutside(move: Move, news: readonly ChatNews[], isAllNamed: boolean): void {
+    const named = new Set(news.map(({ chat }) => chat));
+    for (const { chat, kind, isNew, isOutside = false } of this.#kept.chats.values()) {
+      if (kind !== 'group' || isNew) continue;
+      const isNow = !named.has(chat) && (isAllNamed || isOutside);
+      if (isNow !== isOutside) move.changeChat(chat, { isOutside: isNow });
+    }
+  }
   async #hear(move: Move, news: ChatNews): Promise<void> {
     const { account } = this.#core.device;
     const known = move.chat(news.chat) ?? newChat(news.chat, news.kind);
@@ -1660,7 +1707,8 @@ export class Engine {
         await this.#lists.read(chat, true);
         continue;
       }
-      if (step === 'not_theirs' && this.#kept.chats.get(chat)?.status === null) {
+      const isPairs = was.kind !== 'group' && this.#kept.chats.get(chat)?.status === null;
+      if (step === 'not_theirs' && isPairs) {
         await this.#notTheirs(chat, (row) => isStill(was, row));
         return;
       }
@@ -1864,11 +1912,13 @@ export class Engine {
         if (this.#devices.isLinked && known.status === null) known = { ...known, outside: null };
         // An own device has brought this one in: the invitation is signed with its name. It does so only in
         // a chat this person has begun or accepted. Any other chat waits for a yes, from the first moment on.
-        if (known.status === null && status.state !== 'request') {
+        if (known.status === null && known.kind !== 'group' && status.state !== 'request') {
           known = { ...known, waitsForYes: false };
         }
-        // From then on the core follows what is known here, and never the other way.
-        if (status.state === 'request' && !known.waitsForYes) {
+        if (known.kind === 'group') {
+          ({ row: known, status } = await this.groups.joined(move, known, { status, binding }));
+        } else if (status.state === 'request' && !known.waitsForYes) {
+          // From then on the core follows what is known here, and never the other way.
           ({ status } = move.took(await this.#core.chats.acceptRequest(chat, status.request, now)));
         }
         await this.#reader.joined(move, known, status, inside, now);
@@ -2702,7 +2752,13 @@ export class Engine {
       if (await this.#isNotToday(next)) return 'went';
       throw new Waits('request');
     }
+    if (row.kind === 'group' && row.isOutside === true) {
+      // The server takes nothing from somebody who is not in the room.
+      if (next === undefined) return 'nothing_left';
+      throw new Waits('not_in');
+    }
     if (row.status === null) {
+      if (row.kind === 'group' && row.isNew) return tryOf(await this.#begin(row, next ?? null));
       if (row.kind === 'own') {
         const isMine = row.isNew || (await this.#mayBeginAnew(row));
         if (!isMine) return 'nothing_left';
@@ -2736,8 +2792,9 @@ export class Engine {
     }
     const isRenewal = mayRenew && this.#isRenewalDue(row);
     if (next === undefined && !isRenewal && !row.wantsChange) return 'nothing_left';
-    if (row.newestLists > row.lists) {
-      const learned = await this.#lists.read(chat);
+    if (row.newestLists > row.lists || this.#roomsToLookAt.has(chat)) {
+      const learned = await this.#lists.read(chat, false, false, this.#roomsToLookAt.has(chat));
+      this.#roomsToLookAt.delete(chat);
       if (learned === 'stopped') {
         await this.#stopFor(row, 'stopped');
         return 'went';
@@ -2763,16 +2820,16 @@ export class Engine {
       const sent = await this.#sendOne(chat, next);
       if (sent !== 'not_now') return sent;
     }
-    const status = await this.#kept.move(async () => {
+    const { status, need } = await this.#kept.move(async () => {
       await this.#kept.open(chat);
-      return this.#core.chats.status(chat, this.#host.now());
+      return this.#needs(now);
     });
     const [wait] = status.waitsFor;
     if (wait?.reason === 'lists_missing' && (await this.#lists.read(chat, true)) === 'held') {
       throw this.#withoutList(row.people);
     }
     if (wait !== undefined) throw new Waits(wait.reason, wait.account);
-    if (status.needed !== null || isRenewal) return this.#change(status);
+    if (need !== null || isRenewal) return this.#change(status, need);
     if (next !== undefined && !now.wantsChange) {
       // The core goes on by itself once the lists are right again: nothing in the chat says so, and the
       // server may not have the chat any more.
@@ -2791,8 +2848,7 @@ export class Engine {
     await this.#kept.still(now, async (move) => {
       await this.#kept.open(chat);
       // Asked once more: a device may have come since.
-      const { needed } = await this.#core.chats.status(chat, this.#host.now());
-      if (needed === null) move.changeChat(chat, { wantsChange: false });
+      if ((await this.#needs(now)).need === null) move.changeChat(chat, { wantsChange: false });
     });
     return 'went';
   }
@@ -3414,22 +3470,38 @@ export class Engine {
 
   // Changes
 
+  /** How a chat stands, and what this device has to change in it. Within a move, with the chat open. */
+  async #needs({
+    chat,
+    kind,
+  }: Pick<ChatRow, 'chat' | 'kind'>): Promise<{ status: ChatStatus; need: GroupNeed | null }> {
+    if (kind === 'group') return this.groups.needs(chat);
+    const status = await this.#core.chats.status(chat, this.#host.now());
+    const { needed } = status;
+    return { status, need: needed === null ? null : { ...needed, invites: [], rolesGiven: [] } };
+  }
   /** Brings the group to the lists of its people, or gives it new keys. */
-  async #change({ chat, needed, period, epoch }: ChatStatus): Promise<'went'> {
-    const adding = needed?.add.slice(0, PROTECTED_LIMITS.addPerChange) ?? [];
-    const remove = needed?.remove ?? [];
-    if (adding.length + remove.length + (needed?.roster.length ?? 0) > 0) this.#mustPause(chat);
+  async #change({ chat, period, epoch }: ChatStatus, need: GroupNeed | null): Promise<'went'> {
+    const adding = need?.add.slice(0, PROTECTED_LIMITS.addPerChange) ?? [];
+    const remove = need?.remove ?? [];
+    if (adding.length + remove.length + (need?.roster.length ?? 0) > 0) this.#mustPause(chat);
     const add = await this.#packages(chat, chat, adding);
     const missing = adding.filter(({ device }) => !add.some((one) => one.device === device));
+    // Nobody is said to be in a group without a device that comes with it.
+    const inside = new Set(add.map(({ account }) => account));
+    const late = new Set(missing.map(({ account }) => account).filter((one) => !inside.has(one)));
+    const roster =
+      need?.roster.filter(({ account, role }) => role !== 'member' || !late.has(account)) ?? [];
+    const { invites = [], rolesGiven = [] } = need ?? {};
     await this.#kept
       .move(async (move) => {
         const row = move.chat(chat);
         if (row?.status == null || row.pending !== null) return;
         await this.#kept.open(chat);
         const now = this.#host.now();
-        const is = await this.#core.chats.status(chat, now);
+        const { status: is, need: asks } = await this.#needs(row);
         // The packages stay with the chat, and the next step looks at what it needs now.
-        const isAnother = JSON.stringify(is.needed) !== JSON.stringify(needed);
+        const isAnother = JSON.stringify(asks) !== JSON.stringify(need);
         if (is.period !== period || is.epoch !== epoch || isAnother) return;
         if (missing.length > 0) {
           // Texts go on without them. They are taken in once they have left a package.
@@ -3437,11 +3509,13 @@ export class Engine {
             await this.#core.chats.absent(chat, [...is.absent, ...missing], now),
           );
           move.stands(chat, status);
-          if (add.length + remove.length + (needed?.roster.length ?? 0) === 0) return;
+          if (add.length + remove.length + roster.length === 0) return;
         }
-        const roster = needed?.roster ?? [];
+        const word = { invites, rolesGiven };
         const { prepared } = move.took(
-          await this.#core.chats.change({ chat, add, remove, roster, now }).catch(asUnusable),
+          await this.#core.chats
+            .change({ chat, add, remove, roster, ...word, now })
+            .catch(asUnusable),
         );
         const { lists = 0, status } = move.chat(chat) ?? {};
         const behind = status?.place ?? 0;
@@ -3860,7 +3934,9 @@ export class Engine {
     const row = previous === null ? was : this.#asFollowing(was, previous);
     const { chat, kind, status, room } = row;
     const { account } = this.#core.device;
-    const people = kind === 'own' ? [account] : row.people;
+    const begins = kind === 'group' ? await this.groups.toBegin(chat) : null;
+    const inside = begins === null ? row.people : [account, ...begins.inside];
+    const people = kind === 'own' ? [account] : inside;
     /** The period that is over; null for a chat nobody has begun. */
     const before = status ?? row.outside;
     const person = kind === 'dm' ? (people.find((one) => one !== account) ?? null) : null;
@@ -3870,6 +3946,7 @@ export class Engine {
       if (learned === 'stopped') throw new Waits('stopped', person);
       if (learned === 'held') throw this.#withoutList([person]);
     }
+    for (const one of begins?.inside ?? []) await this.#lists.meet(one);
     if (person !== null && before !== null) await this.#mustBeNamedThere(chat, person);
     if (person !== null && first?.goesAgain !== undefined) {
       const { list } = await this.#core.lists.contact(person, this.#host.now());
@@ -3919,9 +3996,18 @@ export class Engine {
         }
         const roster = people.map((one) => ({
           account: one,
-          role: kind === 'dm' ? ('member' as const) : ('owner' as const),
+          role: kind === 'dm' || one !== account ? ('member' as const) : ('owner' as const),
         }));
-        const input = { chat, kind, period, roster, packages, previousPlace, now };
+        const invited = (begins?.invited ?? []).map((one) => ({
+          ...{ account: one, role: 'invited' as const },
+        }));
+        const input = {
+          ...{ chat, kind, period, packages, previousPlace, now },
+          roster: [...roster, ...invited],
+          ...(begins === null
+            ? {}
+            : { isAccepted: true, invites: [...begins.inside, ...begins.invited] }),
+        };
         const started = move.took(await this.#core.chats.start(input).catch(asUnusable));
         this.#kept.isOpen(chat, true);
         const [wait] = started.status.waitsFor;
@@ -4320,7 +4406,14 @@ export class Engine {
       const { status } = move.took(
         await this.#core.chats.started(chat, this.#attemptOf(prepared), now),
       );
-      await this.#reader.joined(move, row, { ...status, place: prepared.place }, row.people, now);
+      let begun = row;
+      let { people } = row;
+      if (row.kind === 'group') {
+        const { binding } = await this.#core.chats.status(chat, now);
+        people = binding.roster.flatMap((one) => (one.role === 'invited' ? [] : [one.account]));
+        begun = { ...row, group: rolesIn(binding.roster) };
+      }
+      await this.#reader.joined(move, begun, { ...status, place: prepared.place }, people, now);
       if (row.previous !== null) await this.#takeOver(move, row.previous, chat);
       else if (way === 'period') await this.#again.sayAgain(move, chat);
       const { periodSeconds } = CLIENT_PACE;
@@ -4800,6 +4893,8 @@ type KeyRequest = {
 /** Whether a chat was begun by somebody this person has never accepted, as far as this device knows. */
 const isStranger = (row: ChatRow | undefined): boolean => {
   if (row === undefined) return true;
+  // Nobody is named in a room before their own yes.
+  if (row.kind === 'group') return false;
   const { waitsForYes, hasOutgoing, previous } = row;
   return waitsForYes && !hasOutgoing && previous === null;
 };

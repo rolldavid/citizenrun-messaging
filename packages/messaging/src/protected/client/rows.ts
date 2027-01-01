@@ -148,6 +148,18 @@ export type ChatRow = {
   previous: Uuid | null;
   /** It took the place of this one before this device was in it: the core hears of that when it is. */
   follows?: Uuid | null;
+  /** Of a group, by the keys. Absent before this device is in it. */
+  group?: GroupRoles;
+  /** Of a group: this person has said in it that they leave. */
+  isLeaving?: boolean;
+  /** Of a group: the server names it no more, for this person is not in its room. */
+  isOutside?: boolean;
+};
+/** Who leads a group and who is asked in. Everybody else in it is a member. */
+export type GroupRoles = {
+  owner: Uuid | null;
+  admins: readonly Uuid[];
+  invited: readonly Uuid[];
 };
 export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
   return {
@@ -186,7 +198,7 @@ export function newChat(chat: Uuid, kind: ChatKind): ChatRow {
     isCleared: false,
     isOver: false,
     isAccepted: false,
-    waitsForYes: kind === 'dm',
+    waitsForYes: kind !== 'own',
     notJoined: null,
     unopened: null,
     previous: null,
@@ -446,7 +458,9 @@ export type WaitReason =
   | 'request'
   | 'update'
   | 'stopped'
-  | 'not_in';
+  | 'not_in'
+  /** The group is being changed, or somebody who leads it has to do that first. */
+  | 'group';
 
 /** A text that has to leave, or a word to the other devices that no screen shows. */
 export type OutgoingRow = {

@@ -491,10 +491,15 @@ export class Desk implements OfficeOfTests {
   async #chatOf(
     tx: Tx,
     account: Uuid,
-    { kind, person }: Pick<ProtectedRoutes['POST /protected-chats']['body'], 'kind' | 'person'>,
+    {
+      kind,
+      person,
+      room,
+    }: Pick<ProtectedRoutes['POST /protected-chats']['body'], 'kind' | 'person' | 'room'>,
   ): Promise<ChatOf> {
     if (kind === 'own') return { kind: 'own' };
-    if (kind === 'group' || person === null) return no('protected_paused');
+    if (kind === 'group') return { kind: 'group', room: room ?? no('not_found') };
+    if (person === null) return no('not_found');
     if (person === account) refuse(422, 'cannot_message_self');
     if (!(await this.#visibleAmong(tx, account, [person])).has(person)) no('not_found');
     return {

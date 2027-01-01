@@ -85,6 +85,7 @@ const PEOPLE = shapedAs({
   people: listOf(
     shapedAs({
       account: isId,
+      role: oneOf('owner', 'admin', 'member', 'invited'),
       identity: orNull((value) => typeof value === 'string'),
       listNumber: orNull(isTurn),
       devices: listOf(isId),

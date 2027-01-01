@@ -8,6 +8,7 @@ import type {
   Uuid,
 } from '../types.ts';
 import type { Engine } from './engine.ts';
+import type { GroupAct, GroupPeople, GroupView } from './group-views.ts';
 import { isAlsoNamed, namesOf, noteNames } from './names.ts';
 import type { NamesView } from './names.ts';
 import { AskedError } from './one-of-many.ts';
@@ -190,6 +191,40 @@ export interface ProtectedChats {
   heardRead: (ask: { chat: Uuid; message: Uuid; isOwn: boolean }) => Promise<null>;
   /** The frame `chat_devices`. */
   heardDevices: (ask: null) => Promise<null>;
+
+  // Private groups. The application talks to the room: make, invite, join, leave. The client talks to the
+  // encrypted group, and brings in and takes out devices as the room says, within what was chosen here.
+
+  /**
+   * After the room was made, and whenever its owner opens a group whose `stand` is `notBegun`. `chosen`: whom
+   * the person has picked with this very press. `people`: whom the room names as in it. The same room again
+   * gives the same chat.
+   */
+  beginGroup: (ask: {
+    room: Uuid;
+    chosen: readonly Uuid[];
+    people: readonly Uuid[];
+  }) => Promise<ChatOnScreen>;
+  /**
+   * Before the request to the room. It is on this device when this is answered, also without a connection. Fails
+   * with `not_allowed` for what this person's role in the keys does not allow.
+   */
+  act: (ask: GroupAct) => Promise<{ act: Uuid }>;
+  /**
+   * After it. `isTaken` false: the server refused, and the choice counts no more. Where nobody knows, nothing is
+   * said: the choice counts for a day.
+   */
+  acted: (ask: { act: Uuid; isTaken: boolean }) => Promise<null>;
+  /**
+   * Before the request to leave the room. Fails with `offline` when nobody was told, and with
+   * `owner_must_transfer` for whoever leads.
+   */
+  leaveGroup: (ask: { chat: ChatOnScreen }) => Promise<null>;
+  // These two ask the server nothing: a page may ask them as often as it is drawn.
+  /** Whoever is in the group, for its page. Null: this device has no such chat. */
+  peopleOfGroup: (ask: { chat: ChatOnScreen }) => Promise<GroupPeople | null>;
+  /** The group of a room, for its page before the list has it. */
+  groupOf: (ask: { room: Uuid; isOwner: boolean }) => Promise<GroupView>;
 }
 type Question = keyof ProtectedChats;
 
@@ -367,6 +402,18 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.heardDevices();
       return null;
     },
+    beginGroup: (ask) => engine.groups.begin(ask),
+    act: (ask) => engine.groups.act(ask),
+    async acted(ask) {
+      await engine.groups.acted(ask);
+      return null;
+    },
+    async leaveGroup({ chat }) {
+      await engine.groups.leave(chat);
+      return null;
+    },
+    peopleOfGroup: ({ chat }) => engine.groups.people(chat),
+    groupOf: (ask) => Promise.resolve(engine.groups.view(ask)),
     async sawNames({ people }) {
       await kept.move((move) => noteNames(move, people, engine.now()));
       return null;
@@ -442,6 +489,12 @@ const QUESTIONS = {
   heard: true,
   heardRead: true,
   heardDevices: true,
+  beginGroup: true,
+  act: true,
+  acted: true,
+  leaveGroup: true,
+  peopleOfGroup: true,
+  groupOf: true,
   sawNames: true,
 } as const satisfies Record<Question, true>;
 

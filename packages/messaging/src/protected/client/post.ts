@@ -14,6 +14,7 @@ import type {
   SealedText,
   UnixSeconds,
   Uuid,
+  Role,
   StateRecord,
 } from '../types.ts';
 
@@ -233,6 +234,8 @@ export type StoredCopy = {
 
 export type PersonOfChat = {
   account: Uuid;
+  /** By the room of a group. */
+  role: Exclude<Role, 'invited'>;
   /** Whose list it is: a new identity counts from 1 again. Null: this person has none. */
   identity: Hash | null;
   /** Of the newest list. Null: this person has none. */
@@ -309,7 +312,12 @@ export interface Post {
   people(
     chat: Uuid,
     since: number,
-  ): Promise<{ lists: number; people: readonly PersonOfChat[] } | null>;
+  ): Promise<{
+    lists: number;
+    people: readonly PersonOfChat[];
+    /** Whom a group has asked in, for those who lead it. */
+    invited: readonly Uuid[];
+  } | null>;
   /** What is new of the lists of these people. Who has no protected device is left out. */
   lists(known: readonly KnownList[]): Promise<{
     lists: readonly PersonsLists[];

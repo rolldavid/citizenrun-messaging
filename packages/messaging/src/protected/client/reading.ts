@@ -13,6 +13,7 @@ import { isSameText, isShown, readContent } from './content.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
 import { putErrand } from './errands.ts';
+import { rolesAfter } from './group-views.ts';
 import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
@@ -436,7 +437,11 @@ export class Reader {
       .map(({ account }) => account)
       .filter((account) => row.people.includes(account));
     const people = [...row.people.filter((account) => !left.includes(account)), ...came];
-    move.changeChat(chat, { people, ...(isOwn ? { ...CHANGE_IS_IN, wantsRenewal: false } : {}) });
+    move.changeChat(chat, {
+      people,
+      ...(row.group === undefined ? {} : { group: rolesAfter(row.group, roster) }),
+      ...(isOwn ? { ...CHANGE_IS_IN, wantsRenewal: false } : {}),
+    });
     if (row.kind === 'group' && came.length + left.length > 0) {
       this.#note(move, { type: 'people', chat, place, at, by: by.account, came, left });
     }
