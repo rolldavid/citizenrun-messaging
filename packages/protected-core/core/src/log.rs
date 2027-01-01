@@ -103,6 +103,8 @@ const LABEL: &str = "log state";
 
 pub struct Log {
     vrf: [u8; 32],
+    /// What a text calls this log.
+    mark: [u8; 4],
     first: LogState,
     signers: Vec<(Hash, Vec<u8>)>,
     proofs: Box<dyn KeyLog>,
@@ -127,8 +129,10 @@ impl Log {
             .signers
             .iter()
             .map(|key| Ok((crypto.hash(&key.0)?, key.0.clone())));
+        let hash = crypto.hash(&keys.vrf.0)?;
         Ok(Self {
             vrf: keys.vrf.as_ref().try_into().map_err(|_| Error::Malformed)?,
+            mark: [hash[0], hash[1], hash[2], hash[3]],
             first: keys.first,
             signers: signers.collect::<Result<_>>()?,
             proofs,
@@ -137,6 +141,14 @@ impl Log {
 
     pub(crate) fn proofs(&self) -> &dyn KeyLog {
         &*self.proofs
+    }
+
+    pub(crate) fn mark(&self) -> [u8; 4] {
+        self.mark
+    }
+
+    pub(crate) fn name(&self) -> &[u8; 32] {
+        &self.vrf
     }
 
     pub(crate) fn first(&self) -> &LogState {

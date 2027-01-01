@@ -10,6 +10,10 @@ export type InLog = {
   /** When the log last named the list, and up to which entry. */
   agreed: { at: UnixSeconds; number: number } | null;
   doubt: Doubt | null;
+  /** The identity the doubt is about. */
+  doubted: string | null;
+  /** The doubt about one that went again before the log had named it. The next one goes on with it. */
+  unnamed: Doubt | null;
   /** The log names an entry that the server does not show, or another one. */
   isOther: boolean;
   /** The log signed two states of one epoch. Nothing that comes after takes that back. */
@@ -20,6 +24,8 @@ export type InLog = {
 export const nothingInLog = (): InLog => ({
   agreed: null,
   doubt: null,
+  doubted: null,
+  unnamed: null,
   isOther: false,
   isSplit: false,
   handle: null,
@@ -64,13 +70,25 @@ export function viewInLog(log: InLog, number: number): ListInLog {
   };
 }
 
-export function agree(log: InLog, number: number, now: UnixSeconds): void {
-  Object.assign(log, { agreed: { at: now, number }, doubt: null, isOther: false });
+export function agree(log: InLog, identity: string, number: number, now: UnixSeconds): void {
+  if (log.doubt !== null && log.doubted !== identity) log.unnamed = log.doubt;
+  Object.assign(log, { agreed: { at: now, number }, doubt: null, doubted: null, isOther: false });
 }
-/** The log stands behind the list, or names an identity of before: for a day that is only late. */
-export function isLate(log: InLog, now: UnixSeconds): void {
+/** The log stands behind the list: for a day that is only late. */
+export function isLate(log: InLog, identity: string, now: UnixSeconds): void {
   log.isOther = false;
+  isUnnamed(log, identity, now);
+}
+/** It names an identity of before, or nobody. Late for a day as well, and no answer to what it said before. */
+export function isUnnamed(log: InLog, identity: string, now: UnixSeconds): void {
   log.doubt = missed(log.doubt, now);
+  log.doubted = identity;
+}
+/** The list of another identity. What the log said was of the one before. */
+export function isNewIdentity(log: InLog): void {
+  log.agreed = null;
+  log.doubt ??= log.unnamed;
+  log.unnamed = null;
 }
 export function answerHandle(log: InLog, isTheirs: boolean, now: UnixSeconds): void {
   log.handle ??= { isAgreed: false, doubt: null };

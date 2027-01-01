@@ -85,25 +85,30 @@ function hides(from: Uuid, of: Uuid): { isHiding: boolean } {
   const state = { isHiding: true };
   const all = (): number => world.office.people.get(of)?.entries.length ?? 0;
   const then = all();
-  lyingServer(world, (account, route, answer: { lists?: { account: Uuid }[]; people?: unknown }) => {
-    if (!state.isHiding || account !== from) return answer;
-    if (route.startsWith('GET /chat-queues/') && route.endsWith('/people')) {
-      const { people } = (answer as { people: { account: Uuid; listNumber: number }[] } | null) ?? {
-        people: [],
-      };
-      for (const one of people) {
-        if (one.account === of) one.listNumber = Math.min(one.listNumber, then);
+  lyingServer(
+    world,
+    (account, route, answer: { lists?: { account: Uuid }[]; people?: unknown }) => {
+      if (!state.isHiding || account !== from) return answer;
+      if (route.startsWith('GET /chat-queues/') && route.endsWith('/people')) {
+        const { people } = (answer as {
+          people: { account: Uuid; listNumber: number }[];
+        } | null) ?? {
+          people: [],
+        };
+        for (const one of people) {
+          if (one.account === of) one.listNumber = Math.min(one.listNumber, then);
+        }
       }
-    }
-    if (route === 'POST /chat-identities') {
-      for (const one of (answer.lists ?? []) as { account: Uuid; entries: string[] }[]) {
-        // The entries after the one that is known here.
-        if (one.account === of)
-          one.entries = one.entries.slice(0, Math.max(0, then - (all() - one.entries.length)));
+      if (route === 'POST /chat-identities') {
+        for (const one of (answer.lists ?? []) as { account: Uuid; entries: string[] }[]) {
+          // The entries after the one that is known here.
+          if (one.account === of)
+            one.entries = one.entries.slice(0, Math.max(0, then - (all() - one.entries.length)));
+        }
       }
-    }
-    return answer;
-  });
+      return answer;
+    },
+  );
   return state;
 }
 
@@ -177,7 +182,9 @@ describe('a log that says nothing', () => {
     'gives no proof that holds': () => {
       for (const account of world.office.people.keys()) {
         log.damaged.add(nameKey({ type: 'account', account }));
-        log.damaged.add(nameKey({ type: 'handle', handle: world.office.handles.get(account) ?? '' }));
+        log.damaged.add(
+          nameKey({ type: 'handle', handle: world.office.handles.get(account) ?? '' }),
+        );
       }
     },
     'signs with another key': () => {
@@ -311,13 +318,17 @@ describe('silence about one name alone', () => {
     const { ann, ben, chat } = await talk();
     log.leftOut.add(ofBen(ben));
     let until = 0;
-    lyingServer(world, (account, route, answer: { lists?: { account: Uuid; proof: unknown }[] }) => {
-      if (account !== ann.account || route !== 'POST /chat-identities') return answer;
-      const lists = answer.lists ?? [];
-      if (lists.some((one) => one.account === ben.account)) until = world.office.now + 50 * MINUTE;
-      if (world.office.now <= until) for (const one of lists) one.proof = null;
-      return answer;
-    });
+    lyingServer(
+      world,
+      (account, route, answer: { lists?: { account: Uuid; proof: unknown }[] }) => {
+        if (account !== ann.account || route !== 'POST /chat-identities') return answer;
+        const lists = answer.lists ?? [];
+        if (lists.some((one) => one.account === ben.account))
+          until = world.office.now + 50 * MINUTE;
+        if (world.office.now <= until) for (const one of lists) one.proof = null;
+        return answer;
+      },
+    );
     await ann.restart();
     await goesBy(3 * DAY, ann, ben);
     expect(await stands(ann, chat)).toBe(true);
@@ -407,30 +418,27 @@ describe('the log of keys at the way back', () => {
     expect((await chatsOf(fresh.engine).device(null)).ownInLog).toBe('fine');
   });
 
-  it.each([true, false])(
-    'with a list and a copy of before, the log on: %s',
-    async (isOn) => {
-      const { ann } = await talk();
-      await ann.engine.places.addPasskey(ann.touch(1));
-      await world.pass(HOUR);
-      const before = structuredClone(world.office.people.get(ann.account)?.entries ?? []);
-      const copy = structuredClone(world.office.copies.state?.());
-      await ann.engine.places.addPasskey(ann.touch(2));
-      await world.pass(HOUR);
-      ann.kill();
-      expect(copy).toBe(undefined);
-      log.isOn = isOn;
-      const person = world.office.people.get(ann.account);
-      if (person !== undefined) person.entries = before;
-      const fresh = await device('ann', 'New browser');
-      const back = fresh.engine.places.comeBack(fresh.touch(1), null);
-      if (isOn) await expect(back).rejects.toMatchObject({ code: 'list_older' });
-      else await back;
-      expect(world.office.people.get(ann.account)?.entries.length).toBe(
-        isOn ? before.length : before.length + 1,
-      );
-    },
-  );
+  it.each([true, false])('with a list and a copy of before, the log on: %s', async (isOn) => {
+    const { ann } = await talk();
+    await ann.engine.places.addPasskey(ann.touch(1));
+    await world.pass(HOUR);
+    const before = structuredClone(world.office.people.get(ann.account)?.entries ?? []);
+    const copy = structuredClone(world.office.copies.state?.());
+    await ann.engine.places.addPasskey(ann.touch(2));
+    await world.pass(HOUR);
+    ann.kill();
+    expect(copy).toBe(undefined);
+    log.isOn = isOn;
+    const person = world.office.people.get(ann.account);
+    if (person !== undefined) person.entries = before;
+    const fresh = await device('ann', 'New browser');
+    const back = fresh.engine.places.comeBack(fresh.touch(1), null);
+    if (isOn) await expect(back).rejects.toMatchObject({ code: 'list_older' });
+    else await back;
+    expect(world.office.people.get(ann.account)?.entries.length).toBe(
+      isOn ? before.length : before.length + 1,
+    );
+  });
 });
 
 describe('two people who were shown different logs', () => {

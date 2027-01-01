@@ -21,7 +21,7 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
-import { Again, AWAITING_REPLY, NOT_ACCEPTED, waitsNew } from './again.ts';
+import { Again, NOT_ACCEPTED, waitsNew } from './again.ts';
 import { Archive } from './archive.ts';
 import { DeviceSetup } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
@@ -48,6 +48,7 @@ import { Reader } from './reading.ts';
 import type { Halt } from './reading.ts';
 import { unanswered, unsureAfterEnd, unsureAfterLoss } from './unsure.ts';
 import {
+  AWAITING_REPLY,
   isOnScreen,
   UNPLACED,
   isAsked,
@@ -395,6 +396,7 @@ export class Engine {
         retryLater: (after) => {
           this.#retryLater(after);
         },
+        isTouched: () => this.#touch.isHeld(),
       },
     });
     this.#touch = new Touch({
@@ -428,7 +430,6 @@ export class Engine {
         copy: () => this.#copy(),
         copied: () => this.#copying ?? Promise.resolve(),
         triesCopyAgain: () => this.rests.went('copy', core.device.account),
-        isOffline: () => this.#state === 'offline',
         isClosed: () => this.#isClosed,
         soon: (work) => {
           host.later(0, () => void this.#guarded(work));
@@ -1432,6 +1433,9 @@ export class Engine {
     // Whether anything stands there can only be told by the server while this device has nothing of it.
     if (outside !== null && row.last === null) move.changeChat(news.chat, { isCleared });
     if (read !== null) await this.#hasReadElsewhere(move, news.chat, read);
+    // Nobody is told how far somebody has read who has not said yes.
+    if (otherRead !== null && otherRead !== row.otherRead)
+      await this.#reader.hasAnswered(move, news.chat);
   }
   /**
    * Nobody is invited to a period of its own. When the server names an invitation where this device began
@@ -1470,6 +1474,7 @@ export class Engine {
         if (this.#isFromNow(message)) await this.#hasReadElsewhere(move, chat, message);
       } else if (message > (move.chat(chat)?.otherRead ?? '')) {
         move.changeChat(chat, { otherRead: message });
+        await this.#reader.hasAnswered(move, chat);
       }
     });
     // Nobody waits for a frame. What fails is said by the state.
@@ -2714,6 +2719,11 @@ export class Engine {
     }
     if (row.isOver) {
       if (next === undefined || this.#isFollowed(chat)) return 'nothing_left';
+      // Nothing begins anew for a text that was deleted, and the others would wait behind it.
+      if (next.isDropped) {
+        await this.#letGo(next);
+        return 'went';
+      }
       if (isAsked(row) && !isDeclined(row)) throw new Waits('request');
       if ((await this.#beginningBefore(row, next)) !== null) throw new Waits('later');
       if (await this.#oldestFirst(chat)) return 'went';
@@ -3239,6 +3249,8 @@ export class Engine {
       // The place counts in this chat alone.
       else if (text.chat !== chat) return null;
       else this.#reader.placed(move, text, place);
+      // A request with room for no word has none for a text either: the other one has said yes.
+      if (row.content.t !== 'remove') await this.#reader.hasAnswered(move, chat);
       if (move.chat(chat)?.status?.place !== place - 1) return null;
       return this.#reader.place(move, chat, {
         type: 'envelope',

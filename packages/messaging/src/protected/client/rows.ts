@@ -478,3 +478,12 @@ export type OutgoingRow = {
 
 /** Texts without a place stand after all others. */
 export const UNPLACED = 1e15;
+
+/** A request takes so many texts, and no more before the other one has answered. */
+export const AWAITING_REPLY = 'awaiting_reply';
+/**
+ * A word that takes back a text of a request counts as one more text, and there may be no room for it. It
+ * rests until the other one has answered: nothing is asked meanwhile, and the texts behind it do not wait.
+ */
+export const restsForAnswer = ({ state, refusal, content }: OutgoingRow): boolean =>
+  state === 'refused' && refusal === AWAITING_REPLY && content.t === 'remove';

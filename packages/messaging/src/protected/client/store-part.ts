@@ -1,7 +1,10 @@
+import type { PasskeySecret, ProtectedCore, UnixSeconds } from '../types.ts';
 import { fromBase64Url } from './bytes.ts';
 import type { PostRequest } from './http-post.ts';
-import { storeNumber } from './store-indexed-db.ts';
+import { indexedDbStore, storeNumber } from './store-indexed-db.ts';
 import type { IdbHost } from './store-indexed-db.ts';
+import type { DeviceStore } from './store.ts';
+import { holdSecret } from './touch.ts';
 
 // The server's part of the key of a browser's store. It is worked out by the server for one account and
 // one store, given to a live session at every start of a page, and written down nowhere in the browser.
@@ -80,4 +83,27 @@ export function askedEarly(
         : second.ask(given);
     },
   };
+}
+
+/**
+ * Opens the store with a passkey that the person has just touched, where the server does not give its part. `core` is
+ * one of the account without records: whoever calls this opens and closes it. The secret is overwritten, also when
+ * it fails: `part_wrong` for another passkey, `part_missing` when the store is sealed for none.
+ */
+export async function passkeyStore(given: {
+  host: IdbHost;
+  name: string;
+  core: { recovery: Pick<ProtectedCore['recovery'], 'hold' | 'openHere' | 'letGo'> };
+  secret: PasskeySecret;
+  now: () => UnixSeconds;
+}): Promise<DeviceStore> {
+  const { host, name, core, secret, now } = given;
+  const held = await holdSecret(core.recovery, secret, now());
+  try {
+    return await indexedDbStore(host, name, {
+      open: (of, sealed) => core.recovery.openHere(held, of, sealed, now()),
+    });
+  } finally {
+    await core.recovery.letGo(held);
+  }
 }

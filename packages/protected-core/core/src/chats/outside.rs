@@ -3,6 +3,7 @@
 //! version writes what this one does not know.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
@@ -540,7 +541,9 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
     };
     // Made by hand with its own key it is as good as before.
     let same = copied(&phones, &key_of(&good.package.0));
-    phones[0].read_package_of(&same, now()).unwrap();
+    phones[0]
+        .read_package_of(&same, &BTreeSet::new(), now())
+        .unwrap();
     // The key of a leaf, and one of a branch, which only those would refuse whom the change brings in.
     let group = phones[0].chat(&CHAT.0).unwrap().group.as_ref().unwrap();
     let as_written = |bytes: Vec<u8>| bytes[vector(&bytes, &mut 0)].to_vec();
@@ -551,7 +554,9 @@ fn a_package_with_the_key_of_somebody_else_is_named_and_left_out() {
     let cat = phones[2].name();
     for key in [leaf, branch] {
         let bad = copied(&phones, &key);
-        phones[0].read_package_of(&bad, now()).unwrap();
+        phones[0]
+            .read_package_of(&bad, &BTreeSet::new(), now())
+            .unwrap();
         let change = |add, remove, roster| ChangeInput {
             chat: CHAT,
             add,

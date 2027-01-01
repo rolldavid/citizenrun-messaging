@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { fromUtf8, toBase64Url, toUtf8 } from './bytes.ts';
 import { indexedDbStore, storeNumber } from './store-indexed-db.ts';
 import type { IdbDatabase, IdbHost } from './store-indexed-db.ts';
-import { askedEarly, askedParts } from './store-part.ts';
+import { askedEarly, askedParts, passkeyStore } from './store-part.ts';
 import type { PasskeyKey, SecondKey, StorePart } from './store-part.ts';
 import { STORE_VERSION, StoreError } from './store.ts';
 import type { DeviceStore, StoreChange } from './store.ts';
@@ -88,6 +88,7 @@ async function before(host: IdbHost) {
   await store.write([put('texts', 'a', 'a secret'), put('core', 'device', 'sealed by the core')]);
   await store.close();
 }
+const never = (): Promise<Uint8Array> => Promise.reject(new Error('never asked'));
 const isAllThere = async (store: DeviceStore) => {
   expect(await wordsOf(store, 'texts', 'a')).toBe('a secret');
   expect(await wordsOf(store, 'core', 'device')).toBe('sealed by the core');
@@ -224,13 +225,78 @@ describe('a store with the server’s part', () => {
       expect(await storeNumber(host, NAME)).toBeNull();
     }
     const [{ store: number } = { store: '' }] = asked;
-    // One that was set aside before anything lay under it is given up.
-    says.answer = () => ({ state: 'aside' });
-    await (await indexedDbStore(host, NAME, second)).close();
-    expect(asked.at(-1)?.store).toBe(number);
     says.answer = null;
     await isAllThere(await indexedDbStore(host, NAME, second));
-    expect(asked.at(-1)?.store).not.toBe(number);
+    expect(asked.at(-1)?.store).toBe(number);
+  });
+
+  it.each(['aside', 'over'] as const)(
+    'stays closed before the move too when it was set %s, and changes in its files nothing but the note of it',
+    async (state) => {
+      const host = browser();
+      await before(host);
+      const { second, says, asked, open } = server();
+      says.answer = (given, count) => (count === 1 ? open(given) : new Error('no_answer'));
+      await (await indexedDbStore(host, NAME, second)).close();
+      const was = await files(host);
+      // At either of the two questions.
+      for (const at of [1, 2]) {
+        asked.length = 0;
+        says.answer = (given, count) => (count === at ? { state } : open(given));
+        await expect(indexedDbStore(host, NAME, second)).rejects.toEqual(
+          new StoreError(`part_${state}`),
+        );
+        // A passkey that nobody checks here is no way around it.
+        await expect(indexedDbStore(host, NAME, { open: () => never() })).rejects.toEqual(
+          new StoreError('part_missing'),
+        );
+        const isShut = was.keys.map((one) => (one.key === 'next' ? { ...one, isShut: true } : one));
+        expect(await files(host)).toEqual({ ...was, keys: isShut });
+        // Whoever keeps the server's answer away opens nothing with it, and neither does another answer but a part.
+        const silent = [() => new Error('no_answer'), () => ({ state: 'none' }) as const];
+        for (const answer of [
+          ...silent,
+          (given: Asked, n: number) => (n === 1 ? open(given) : new Error()),
+        ]) {
+          says.answer = answer;
+          asked.length = 0;
+          const closed = new StoreError('part_missing');
+          await expect(indexedDbStore(host, NAME, second)).rejects.toEqual(closed);
+          await expect(indexedDbStore(host, NAME)).rejects.toEqual(closed);
+        }
+        expect(await files(host)).toEqual({ ...was, keys: isShut });
+      }
+      // After a yes it moves under that number, and everything is there.
+      const number = asked[0]?.store;
+      says.answer = null;
+      await isAllThere(await indexedDbStore(host, NAME, second));
+      expect((await storeNumber(host, NAME))?.store).toBe(number);
+      expect(new Set(asked.map(({ store }) => store))).toEqual(new Set([number]));
+    },
+  );
+
+  it('is open as before once the server gives its part again, also when the move fails then', async () => {
+    const host = browser();
+    await before(host);
+    const { second, says } = server();
+    says.answer = () => ({ state: 'aside' });
+    await expect(indexedDbStore(host, NAME, second)).rejects.toEqual(new StoreError('part_aside'));
+    says.answer = null;
+    const open = host.factory.open.bind(host.factory);
+    const isFull: IdbHost = {
+      ...host,
+      factory: {
+        deleteDatabase: host.factory.deleteDatabase.bind(host.factory),
+        open: (name, version) => {
+          if (version > STORE_VERSION) throw new Error('no room');
+          return open(name, version);
+        },
+      },
+    };
+    const store = await indexedDbStore(isFull, NAME, second);
+    await isAllThere(store);
+    await store.close();
+    expect((await files(host)).keys.some((one) => 'isShut' in one)).toBe(false);
   });
 
   it('has everything when the move is cut short at any point', async () => {
@@ -479,6 +545,42 @@ describe('a store with a passkey', () => {
     says.answer = null;
     const again = await indexedDbStore(host, NAME, second);
     expect(await wordsOf(again, 'texts', 'b')).toBe('two');
+  });
+
+  it('opens after one touch, and keeps nothing of it', async () => {
+    const { host, says, store } = await moved();
+    await store.forPasskeys?.(['one'], sealFor(['one']));
+    await store.close();
+    says.answer = () => ({ state: 'aside' });
+    for (const [mine, fails] of [
+      ['one', null],
+      ['two', 'part_wrong'],
+    ] as const) {
+      const held: string[] = [];
+      const secret = { type: 'prf', credential: 'YQ', output: partOf(7) } as const;
+      const opened = passkeyStore({
+        host,
+        name: NAME,
+        secret,
+        now: () => 1_000,
+        core: {
+          recovery: {
+            hold: ({ type }) => {
+              held.push(type);
+              return Promise.resolve({ held: mine, credential: 'YQ' });
+            },
+            openHere: (_, name, sealed) => touched(mine).open(name, sealed),
+            letGo: (one) => {
+              held.push(one);
+              return Promise.resolve();
+            },
+          },
+        },
+      });
+      if (fails === null) await isAllThere(await opened);
+      else await expect(opened).rejects.toEqual(new StoreError(fails));
+      expect([held, [...secret.output]]).toEqual([['prf', mine], [...partOf(0)]]);
+    }
   });
 
   it('writes when a passkey came or went, and forgets the one that went', async () => {

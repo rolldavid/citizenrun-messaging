@@ -3,6 +3,7 @@ import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import type { Uuid } from '../types.ts';
 import { chatsOf } from './chats.ts';
+import { ServerRefusal } from './http-post.ts';
 
 // A text was on its way when its author deleted the conversation. Whatever the server says of it then,
 // and later, it does not come back to the screen it was deleted from.
@@ -107,4 +108,76 @@ describe('a text on its way when its conversation is deleted', () => {
     expect(await ann.reads(chat)).toEqual(['other: an answer']);
     expect(await web.reads(chat)).toEqual(['other: an answer']);
   });
+});
+
+describe('a deleted text in a chat that then counts as over', () => {
+  // The keys fall due for renewal while it is under way, so that something else of the chat waits beside it.
+  const cases = (['the chat is there again', 'Ben unblocks'] as const).flatMap((then) =>
+    (['lost', 'unanswered'] as const).flatMap((fault) =>
+      [false, true].map((isAgain) => [then, fault, isAgain] as const),
+    ),
+  );
+  it.each(cases)(
+    'does not hold up what is written later: %s, the text was %s, sent again: %s',
+    async (then, fault, isAgain) => {
+      const { ann, ben, chat } = await pair();
+      const { office } = world;
+      office.hasFrames = false;
+      await ben.write(chat, 'yes');
+      await ann.engine.look();
+      await world.settled();
+      const due = ann.chat(chat).status?.renewAt ?? 0;
+      await world.pass(due - office.now - 60);
+      const isHers = (device: Uuid): boolean => device === ann.id;
+      if (isAgain) {
+        office.fault = (route, device) =>
+          isHers(device) && route.endsWith('/texts')
+            ? new ServerRefusal(403, 'cannot_write', null)
+            : null;
+        await ann.write(chat, 'deleted');
+        await world.settled();
+      }
+      office.fault = (route, device) => {
+        if (!isHers(device)) return null;
+        if (route.endsWith('/texts')) return fault;
+        return route.includes('state') || route.endsWith('/changes') ? 'lost' : null;
+      };
+      if (isAgain) {
+        const [refused] = await ann.engine.kept.outgoing(chat);
+        if (refused?.state !== 'refused') throw new Error('It was not refused.');
+        await chatsOf(ann.engine).sendAgain({ message: refused.message });
+      } else await ann.write(chat, 'deleted');
+      await world.settled();
+      await world.pass(760);
+      await ann.engine.look();
+      await world.settled();
+      office.fault = (_route, device) => (isHers(device) ? 'lost' : null);
+      await ann.engine.deleteChat(chat);
+      await world.settled();
+      const there = office.chats.get(chat);
+      if (there === undefined) throw new Error('There is no chat.');
+      if (then === 'Ben unblocks') office.blocks.add(`${ben.account} ${ann.account}`);
+      else office.chats.delete(chat);
+      office.fault = () => null;
+      await ann.engine.look();
+      await world.settled();
+      await world.pass(3_600);
+      office.blocks.clear();
+      office.chats.set(chat, there);
+      await ann.engine.look();
+      await world.settled();
+      await world.pass(600);
+
+      await ann.write(await ann.engine.begin(ben.account), 'later');
+      for (let hour = 0; hour < 2; hour += 1) {
+        for (const who of [ann, ben]) {
+          await who.engine.look();
+          await world.settled();
+        }
+        await world.pass(3_600);
+      }
+      const his = await Promise.all([...ben.engine.kept.chats.keys()].map((id) => ben.reads(id)));
+      expect(his.flat()).toContain('other: later');
+    },
+  );
 });

@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::json::Hex;
 use crate::limits::{DAY, LOG_MISSES, LOG_MISS_APART};
+use crate::wire::Hash;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +84,10 @@ pub struct InLog {
     /// When the log last named the list, and up to which entry.
     agreed: Option<(u64, u32)>,
     doubt: Option<Doubt>,
+    /// The identity the doubt is about.
+    doubted: Option<Hex<48>>,
+    /// The doubt about one that went again before the log had named it. The next one goes on with it.
+    unnamed: Option<Doubt>,
     /// The log names an entry that the server does not show, or another one.
     is_other: bool,
     /// The log signed two states of one epoch. Nothing that comes after takes that back.
@@ -120,15 +126,24 @@ impl InLog {
         }
     }
 
-    pub fn agree(&mut self, number: u32, now: u64) {
+    pub fn agree(&mut self, identity: &Hash, number: u32, now: u64) {
         self.agreed = Some((now, number));
-        self.doubt = None;
+        if let Some(doubt) = self.doubt.take() {
+            if self.doubted.take().is_some_and(|of| of.0 != *identity) {
+                self.unnamed = Some(doubt);
+            }
+        }
         self.is_other = false;
     }
-    /// The log stands behind the list, or names an identity of before: for a day that is only late.
-    pub fn is_late(&mut self, now: u64) {
+    /// The log stands behind the list: for a day that is only late.
+    pub fn is_late(&mut self, identity: &Hash, now: u64) {
         self.is_other = false;
+        self.is_unnamed(identity, now);
+    }
+    /// It names an identity of before, or nobody. Late for a day as well, and no answer to what it said before.
+    pub fn is_unnamed(&mut self, identity: &Hash, now: u64) {
         miss(&mut self.doubt, now);
+        self.doubted = Some(Hex(*identity));
     }
     pub fn is_other(&mut self) {
         self.is_other = true;
@@ -139,6 +154,7 @@ impl InLog {
     /// The list of another identity. What the log said was of the one before.
     pub fn is_new_identity(&mut self) {
         self.agreed = None;
+        self.doubt = self.doubt.or(self.unnamed.take());
     }
 
     pub fn want_handle(&mut self) {
@@ -156,9 +172,9 @@ impl InLog {
         }
     }
     /// The log is there and has nothing that holds under this name.
-    pub fn missed(&mut self, of: Named, now: u64) {
+    pub fn missed(&mut self, identity: &Hash, of: Named, now: u64) {
         match (of, &mut self.handle) {
-            (Named::List, _) => miss(&mut self.doubt, now),
+            (Named::List, _) => self.is_unnamed(identity, now),
             (Named::Handle, Some(handle)) if !handle.is_agreed => miss(&mut handle.doubt, now),
             (Named::Handle, _) => {}
         }

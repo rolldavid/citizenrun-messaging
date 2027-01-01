@@ -289,8 +289,22 @@ export const ProtectedStorePartSchema = named(
 export const ProtectedStoresAsideSchema = named(
   'ProtectedStoresAside',
   z.object({
-    stores: z.array(z.object({ store: id, asideAt: InstantSchema, askedAt: InstantSchema })),
+    stores: z.array(
+      z.object({
+        store: id,
+        asideAt: InstantSchema,
+        askedAt: InstantSchema,
+        session: id,
+        isMine: z.boolean(),
+        signedInAt: InstantSchema,
+        browser: z.object({ name: z.string(), system: z.string() }).nullable(),
+      }),
+    ),
   }),
+);
+export const ProtectedStoreOpenBodySchema = named(
+  'ProtectedStoreOpenBody',
+  z.strictObject({ session: id }),
 );
 
 export const ProtectedPackagesBodySchema = named(

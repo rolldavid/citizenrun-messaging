@@ -103,10 +103,17 @@ export const PROTECTED_LIMITS = {
   passkeyHeldSeconds: 120,
   /** So long the server still gives its part of a store that was set aside, after a proof. */
   storeAsideSeconds: 30 * DAY,
-  /** Browsers of one account whose stores the server knows. One more keeps its chats without its part. */
+  /**
+   * Browsers of one account whose stores the server knows, but for those that are over. One more keeps its
+   * chats without its part.
+   */
   storesPerAccount: 500,
   /** With those a restored server hears of again: after a backup it does not know them all. */
   storesKnownPerAccount: 1_000,
+  /** So many new ones an account brings in a day: whoever has a session for a while can not use up the rest. */
+  newStoresPerDay: 20,
+  /** Sessions that wait for a yes for one and the same store. One more is not asked about. */
+  askersPerStore: 10,
 } as const;
 
 /** The most bytes of each thing that travels. Whatever is larger is refused before it is read. */
@@ -352,6 +359,8 @@ export const PROTECTED_ERRORS = [
   'link_mismatch',
   'log_proof_invalid',
   'log_split',
+  /** The log does not name the identity of the own list yet. In some minutes it can. */
+  'log_behind',
   'file_damaged',
   /** The file to read is not there, or it changed while it was read. */
   'file_missing',
@@ -989,8 +998,6 @@ export type OpenedText = {
    * that this device does not know yet has arrived.
    */
   missedOfOther: number;
-  /** The newest log state the sender has seen; compared already when this device knew that epoch. */
-  logState: LogState | null;
   /** The sender's own list is newer than the one known here: it is fetched before anything is sent. */
   newerLists: boolean;
   /**
@@ -1376,8 +1383,9 @@ export type GivenBack = {
   /** The one that counts first, then the ones before. Empty when there is none. */
   fronts: readonly Uint8Array[];
   /**
-   * For `restore`: what the log has under the own account. Does it name a longer list than `entries`, another one or
-   * another identity, nothing is signed (`list_older`). Left out or null: the log was not there, and nobody waits.
+   * For `restore`: what the log has under the own account. Does it name a longer list than `entries` or another one,
+   * nothing is signed (`list_older`), and neither when it names another identity (`log_behind`): try again in some
+   * minutes. Left out or null: the log was not there, and nobody waits.
    */
   proof?: LogProof | null;
 };
@@ -1393,15 +1401,16 @@ export type RecoveredDevice = Moved & {
 // ---------------------------------------------------------------------------------------------------
 // The log
 
-/** A state as the log signed it. The core checks the signature and nobody else has to. */
 /** What somebody named in a text. It is that person's word: the log has not confirmed it. */
 export type NamedLogState = {
+  /** Of the log this application goes by. Of the root a text says the first 28 bytes. */
   state: LogState;
   chat: Uuid;
   account: Uuid;
   /** Since when a word of this person waits for the log. */
   since: UnixSeconds;
 };
+/** A state as the log signed it. The core checks the signature and nobody else has to. */
 export type SignedLogState = {
   state: LogState;
   /** When this was the newest state, by the log's word. */
@@ -2108,7 +2117,6 @@ export type ProtectedTables = {
     taken_at: Date | null;
   };
   /** Of an application that gives its part of the keys of browsers, as the next one. */
-  chat_store_values: { account_id: Uuid; value: Uint8Array };
   chat_stores: {
     account_id: Uuid;
     id: Uuid;
@@ -2392,12 +2400,30 @@ export type ProtectedRoutes = {
       | { state: 'over' }
       | { state: 'none' };
   };
-  /** For a listed device: the stores set aside that have asked for their part since. */
+  /**
+   * For a listed device: the sessions that wait for the part of a store that was set aside, each with its
+   * store; two for one store are two browsers that want the same. `session` opens nothing, `isMine` says
+   * that it is the one that reads this, `signedInAt` is its sign-in. `browser` is what the browser says of
+   * itself: for the screen, and nothing is decided by it.
+   */
   'GET /protected-stores/aside': {
-    answer: { stores: readonly { store: Uuid; asideAt: string; askedAt: string }[] };
+    answer: {
+      stores: readonly {
+        store: Uuid;
+        asideAt: string;
+        askedAt: string;
+        session: Uuid;
+        isMine: boolean;
+        signedInAt: string;
+        browser: { name: string; system: string } | null;
+      }[];
+    };
   };
-  /** A device that was on the list lets a store have its part again. 403 `device_not_active`. */
-  'POST /protected-stores/{id}/open': { body: null; answer: null };
+  /**
+   * A device that was on the list lets a store have its part again, for the session that was shown and no
+   * other. 403 `device_not_active`, 404 where that one has not asked or is over.
+   */
+  'POST /protected-stores/{id}/open': { body: { session: Uuid }; answer: null };
   'POST /chat-devices/pairings': {
     body: { request: Uuid; offer: Base64Url };
     answer: { expiresAt: string };

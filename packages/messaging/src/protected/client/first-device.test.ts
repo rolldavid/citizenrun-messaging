@@ -162,7 +162,8 @@ describe('a device that is on its list and has left no keys yet', () => {
   });
   it('is asked a few times that day, however often this person looks', async () => {
     const { ann, chat } = await waits(700);
-    await halfThere(ann);
+    // Ben's device is off all day: else it would make new keys every few minutes, and this is about what Ann asks.
+    (await halfThere(ann)).kill();
     for (let at = 0; at < 23; at += 1) {
       await chatsOf(ann.engine).sync(null);
       await world.pass(HOUR);

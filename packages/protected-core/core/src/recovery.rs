@@ -1418,7 +1418,8 @@ impl Core {
     }
 
     /// Somebody without any other device has no memory of the list. The log has one: an older list, or another
-    /// one, is not signed for. What the log did not sign holds nobody up.
+    /// one, is not signed for. Nor is an identity the log does not name: it may be minutes old, or not the newest.
+    /// What the log did not sign holds nobody up.
     fn is_as_logged(&mut self, list: &List, proof: Option<&LogProof>, now: u64) -> Result<()> {
         let account = Uid(self.known.account);
         let said = self.said(&LogName::Account { account }, proof, now)?;
@@ -1427,8 +1428,9 @@ impl Core {
         let is_of_it = |value: &LogValue| matches!(value, LogValue::Account { identity, .. } if identity.0 == list.identity);
         match (&said, proof) {
             (Said::Split, _) => Err(Error::LogSplit),
-            // None yet is no other one: an account can be so new that no entry was written.
-            (Said::Value(Some(value)), _) if !is_of_it(value) => Err(Error::ListOlder),
+            (Said::Value(Some(value)), _) if !is_of_it(value) => Err(Error::LogBehind),
+            // A name that was given up speaks for no other list. That a name has no entry the log cannot prove:
+            // then there is no proof, and nobody is refused for that.
             _ if log.says(list.number()) == LogSays::Differs => Err(Error::ListOlder),
             (Said::Value(_), Some(proof)) => self.learn_state(proof.signed.state),
             _ => Ok(()),

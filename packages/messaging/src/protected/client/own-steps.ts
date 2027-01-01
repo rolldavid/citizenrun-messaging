@@ -32,7 +32,8 @@ export type SignedStep =
       /** Absent in one of a version before. */
       copy?: CopyKeys | null;
     }
-  | { do: 'remove'; entry: Uint8Array; copy?: CopyKeys | null; off?: Uuid }
+  /** `off`: a passkey, `device`: a device. One of a version before names no device. */
+  | { do: 'remove'; entry: Uint8Array; copy?: CopyKeys | null; off?: Uuid; device?: Uuid }
   | { do: 'passkey'; entry: Uint8Array; copy: CopyKeys | null; passkey: SealedPasskey };
 /** `expected`: the number of the entry before it. */
 type OwnStep = SignedStep & { expected: number };
@@ -67,6 +68,8 @@ export type StepsWith = {
   /** The words a new device waits for. */
   welcome: (move: Move, own: Uuid) => Promise<void>;
   retryLater: (afterSeconds: number | null) => void;
+  /** A passkey stands beside the next change. */
+  isTouched: () => boolean;
 };
 
 export class OwnSteps {
@@ -78,6 +81,8 @@ export class OwnSteps {
   readonly #with: StepsWith;
   /** Somebody came back with a passkey: until then only that device changes the list. */
   changesFrom: UnixSeconds | null = null;
+  /** The step the server has answered with "not now": it has stored nothing of it. */
+  #untaken: OwnStep | null = null;
 
   constructor(
     input: {
@@ -102,7 +107,8 @@ export class OwnSteps {
    *
    * One number of a list has one entry: whoever signs two, for whatever reason, stands there as somebody
    * whose list was forged. So the same bytes go again until the server has answered, and one it has
-   * refused is given up only when the person asks for something once more.
+   * refused is given up only when the person asks for something once more. The same goes for one it has put off,
+   * when the person has touched a passkey since.
    */
   async do(
     sign: (move: Move, own: Uuid) => Promise<SignedStep>,
@@ -111,8 +117,13 @@ export class OwnSteps {
     const own = this.#with.own();
     if (own === null) throw new ProtectedError('device_not_active');
     const work = async (): Promise<void> => {
-      await this.#settleStep(own).catch((error: unknown) => {
-        if (!isRefused(error)) throw error;
+      await this.#settleStep(own).catch(async (error: unknown) => {
+        if (isRefused(error)) return;
+        // In the hour after a return the server takes at once what a passkey stands beside. It has just said that it
+        // stored nothing of this one.
+        const step = this.#untaken;
+        if (step === null || !isWaitAfterReturn(error) || !this.#with.isTouched()) throw error;
+        await this.#dropStep(own, step, true);
       });
       for (let tries = 0; tries < CLIENT_PACE.triesInARow; tries += 1) {
         // Keys of the own group that are on their way go first.
@@ -147,6 +158,20 @@ export class OwnSteps {
     if (step === null) return false;
     return (await this.#lookForStep(own, step)) ?? this.#sendStep(own, step);
   }
+  /** Whether a change is signed that takes this device off, and may be at the server. */
+  async isRemoving(move: Move, device: Uuid): Promise<boolean> {
+    const step = (await move.get('notes', OWN_STEP)) as OwnStep | null;
+    return step?.do === 'remove' && step.device === device;
+  }
+  /** The person wants it no more. Only one of which the server has said that it stored nothing. */
+  async giveUpUntaken(device: Uuid): Promise<void> {
+    const own = this.#with.own();
+    const isIt = (): boolean => this.#untaken?.do === 'remove' && this.#untaken.device === device;
+    if (own === null || !isIt()) return;
+    await this.#with.inTurn(own, async () => {
+      if (this.#untaken !== null && isIt()) await this.#dropStep(own, this.#untaken, true);
+    });
+  }
   /** What the list says of a step: it is there, another one has its number, or (null) neither. */
   async #lookForStep(own: Uuid, step: OwnStep): Promise<boolean | null> {
     this.#devices.doubt();
@@ -162,12 +187,15 @@ export class OwnSteps {
   async #sendStep(own: Uuid, first: OwnStep): Promise<boolean> {
     let step = first;
     for (let tries = 0; tries < CLIENT_PACE.triesInARow; tries += 1) {
+      this.#untaken = null;
       try {
         if (step.do === 'let_in') await this.#post.letIn(step.request, step);
         else await this.#post.entry(step.entry, step.expected, step);
       } catch (error) {
         if (!(error instanceof PostError)) throw error;
         if (error.code === 'refused') await this.#dropStep(own, step, true);
+        // With a reason of its own it was the server that said so, before it stored anything.
+        if (error.code === 'later' && error.reason !== null) this.#untaken = step;
         if (error.code !== 'no_answer' && error.code !== 'read_first') throw error;
         const found = await this.#lookForStep(own, step);
         if (found !== null) return found;

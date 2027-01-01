@@ -21,10 +21,8 @@ use crate::json::{Hex, Raw, Uid};
 use crate::limits::*;
 use crate::lists::{Class, List};
 use crate::names::{takes_sealed, Name, SUITE};
-use crate::state::{DeviceState, NamedState, Saved};
-use crate::text::{
-    open_part, read_content, written_content, LogState, Marked, Meaning, Seen, Text, TextAt,
-};
+use crate::state::{DeviceState, Saved};
+use crate::text::{open_part, read_content, written_content, Marked, Meaning, Seen, Text, TextAt};
 use crate::tree::{branch_keys, cut_tree, cut_welcome, whole_tree, whole_welcome};
 use crate::wire::{id_text, within, Hash, Id, Reader, Writer, SUITE_NUMBER};
 
@@ -646,7 +644,6 @@ pub enum Item {
         missed_of_other: u32,
         /// Written by a device that is not on its person's list as this device knows it by now.
         is_former: bool,
-        log_state: Option<LogState>,
         newer_lists: bool,
     },
     Change {
@@ -1470,19 +1467,27 @@ impl Core {
     }
 
     /// The package of a device that stands on its person's list, under the name it was asked for.
-    fn read_package_of(&self, one: &DevicePackage, now: u64) -> Result<Newcomer> {
+    fn read_package_of(
+        &self,
+        one: &DevicePackage,
+        inside: &BTreeSet<Name>,
+        now: u64,
+    ) -> Result<Newcomer> {
         let asked = Name {
             account: one.account.0,
             device: one.device.0,
         };
-        if self.differs(&asked.account) {
+        // Who was in it stays, also in a new period.
+        if self.differs(&asked.account) && !inside.contains(&asked) {
             return Err(Error::Held);
         }
         self.known_package(&one.package.0, &asked, now)
     }
     /// The first reason, when nothing is left to do.
-    fn why_unusable(&self, packages: &[DevicePackage], now: u64) -> Error {
-        let mut read = packages.iter().map(|one| self.read_package_of(one, now));
+    fn why_unusable(&self, packages: &[DevicePackage], inside: &BTreeSet<Name>, now: u64) -> Error {
+        let mut read = packages
+            .iter()
+            .map(|one| self.read_package_of(one, inside, now));
         read.find_map(Result::err).unwrap_or(Error::ChangeRefused)
     }
     /// Those that bring their device in, and the others with the reason. One bad package is its device's
@@ -1490,11 +1495,12 @@ impl Core {
     fn read_packages(
         &self,
         packages: &[DevicePackage],
+        inside: &BTreeSet<Name>,
         now: u64,
     ) -> Result<(Vec<Newcomer>, Vec<Unusable>)> {
         let (mut good, mut unusable) = (Vec::new(), Vec::new());
         for one in packages {
-            match self.read_package_of(one, now) {
+            match self.read_package_of(one, inside, now) {
                 Ok(package) => good.push(package),
                 // That is about this device, which has to learn a list first.
                 Err(Error::ListOlder) => return Err(Error::ListOlder),
@@ -1641,7 +1647,14 @@ impl Core {
             // The people and roles of an own start are the server's word as well.
             self.check_new_period(&binding, &roster, &own.account, None)?;
         }
-        let packages = self.read_packages(&input.packages, input.now)?;
+        let inside: BTreeSet<Name> = match self.chats.get(&id) {
+            Some(chat) if input.kind == Kind::Group => {
+                let known = chat.members()?.into_iter();
+                known.map(|(_, leaf)| leaf.name).collect()
+            }
+            _ => BTreeSet::new(),
+        };
+        let packages = self.read_packages(&input.packages, &inside, input.now)?;
 
         // The chat as it was stays beside the new one until the server has taken that.
         let provider = OpenMlsRustCrypto::default();
@@ -1673,7 +1686,7 @@ impl Core {
         .map_err(failed)?;
         let (added, unusable) = Self::without_shared_keys(&group, &[], packages)?;
         if input.kind != Kind::Group && !unusable.is_empty() {
-            return Err(self.why_unusable(&input.packages, input.now));
+            return Err(self.why_unusable(&input.packages, &inside, input.now));
         }
         let stays = BTreeSet::from([self.name()]);
         let added = that_fit(added, &stays, Room::of(input.kind));
@@ -1964,7 +1977,7 @@ impl Core {
         // Somebody new asks first. A chat that is known goes on as it was, and so do the own devices. Whoever
         // was out of a group as a person is asked anew.
         let is_by_others = binding.kind != Kind::Own && by.name.account != own.account;
-        let is_anew = self.is_put_in_anew(&binding, &roster, &own.account, epoch)?;
+        let is_anew = self.is_put_in_anew(&binding, &roster, &own.account, (epoch, input.place))?;
         let is_put_in = is_by_others && !has_said_so && is_anew;
         let waits_for_yes = old
             .as_ref()
@@ -2012,7 +2025,7 @@ impl Core {
         binding: &Binding,
         roster: &Roster,
         own: &Id,
-        epoch: u64,
+        (epoch, place): (u64, u64),
     ) -> Result<bool> {
         let Some(chat) = self.chats.get(&binding.chat) else {
             return Ok(false);
@@ -2032,7 +2045,8 @@ impl Core {
         }
         // The first number is given once, to those with whom the group began. Any other may be a new one, also
         // when it is the same, unless this device has read every change up to here. Within a period the keys vouch
-        // for that, by the epoch: a place is the server's word.
+        // for that, by the epoch: a place is the server's word. But places that go on far above, or below, tell of a
+        // server that was set back, and with it a change can be lost whose epoch comes again.
         let is_next = if binding.period == chat.binding.period {
             // While an own start waits, the group at hand is that of the next period, and says nothing here.
             let at_hand = self.chats.get(&binding.chat);
@@ -2043,7 +2057,8 @@ impl Core {
                 .out_at
                 .or(of_group.map(|group| group.epoch().as_u64()));
             let after = known.and_then(|known| epoch.checked_sub(known));
-            after.is_some_and(|after| after <= 1)
+            let on = place.checked_sub(chat.meta.place);
+            after.is_some_and(|after| after <= 1) && on.is_some_and(|on| on <= u64::from(u32::MAX))
         } else {
             binding.previous_place == Some(chat.meta.place)
         };
@@ -2137,7 +2152,7 @@ impl Core {
         if !waiting.is_empty() && roster.is_empty() && add.is_empty() && input.remove.is_empty() {
             return Err(Error::TooManyPeople);
         }
-        let packages = self.read_packages(&add, input.now)?;
+        let packages = self.read_packages(&add, &BTreeSet::new(), input.now)?;
         let group = chat.group.as_ref().ok_or(Error::NotAMember)?;
         let (added, unusable) = Self::without_shared_keys(group, &input.remove, packages)?;
         // Somebody who was to be taken in again by a bad package stays as they are.
@@ -2148,7 +2163,7 @@ impl Core {
         let remove = input.remove.iter().filter(|one| !is_unusable(one));
         let remove: Vec<DeviceRef> = remove.copied().collect();
         if !unusable.is_empty() && added.is_empty() && remove.is_empty() && roster.is_empty() {
-            return Err(self.why_unusable(&add, input.now));
+            return Err(self.why_unusable(&add, &BTreeSet::new(), input.now));
         }
         let members = chat.members()?;
         let mut removed = Vec::new();
@@ -2408,7 +2423,7 @@ impl Core {
         let own = self.own()?;
         let own_list = (own.number(), own.hash());
         let own_account = own.account;
-        let log = self.log_newest();
+        let log = self.log_word();
         let keys = self.device.keys.pair()?;
         let chat = self.chat(&id)?;
         if self.is_beyond(chat.binding.kind, &chat.roster) {
@@ -2839,13 +2854,8 @@ impl Core {
         if chat.meta.leaving.contains(&from.account) {
             return Err(Error::WantsToLeave);
         }
-        if let Some(state) = text.log {
-            self.hear_state(NamedState {
-                state,
-                chat: Uid(*id),
-                account: from.account,
-                since: now,
-            })?;
+        if let Some(word) = text.log {
+            self.hear_state(word, Uid(*id), from.account, now)?;
         }
         let mut item = self.item(id, envelope.place, message, from, text, missing)?;
         if let Item::Text { is_former: of, .. } = &mut item {
@@ -2912,7 +2922,6 @@ impl Core {
             read_of_other: text.read_of_other.filter(|_| is_dm).map(Box::new),
             missed_of_other: if is_dm { text.missed_of_other } else { 0 },
             is_former: false,
-            log_state: text.log,
             newer_lists: text.own_list.0 > known,
         })
     }

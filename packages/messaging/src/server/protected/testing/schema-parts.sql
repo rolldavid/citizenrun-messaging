@@ -1,19 +1,28 @@
 -- The tables of an application that gives its part of the keys of browsers.
 
-create table chat_store_values (
-  account_id uuid primary key references users (id) on delete cascade,
-  value bytea not null,
-  constraint chat_store_values_value_check check (octet_length(value) = 32)
-);
-
 create table chat_stores (
   account_id uuid not null references users (id) on delete cascade,
   id uuid not null,
   session_id uuid,
   aside_at timestamptz,
   aside_identity bytea,
-  asked_at timestamptz,
+  opened_at timestamptz,
+  known_at timestamptz,
   constraint chat_stores_pkey primary key (account_id, id),
   constraint chat_stores_aside_check
-    check (aside_at is not null or (aside_identity is null and asked_at is null))
+    check (aside_at is not null or (aside_identity is null and opened_at is null))
+);
+
+-- An application with a table of sessions lets a row go with its session.
+create table chat_store_asks (
+  account_id uuid not null,
+  store_id uuid not null,
+  session_id uuid not null,
+  asked_at timestamptz not null,
+  browser text,
+  system text,
+  opened_at timestamptz,
+  constraint chat_store_asks_pkey primary key (account_id, store_id, session_id),
+  constraint chat_store_asks_store_fkey foreign key (account_id, store_id)
+    references chat_stores (account_id, id) on delete cascade
 );

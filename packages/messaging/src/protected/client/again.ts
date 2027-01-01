@@ -10,8 +10,6 @@ import type { ChatRow, OutgoingRow, RemovedText, TextRow, WrittenFor } from './r
 
 /** What the server says when the other one of two people asks, and this one has not accepted. */
 export const NOT_ACCEPTED = 'request_not_accepted';
-/** A request takes so many texts, and no more before the other one has answered. */
-export const AWAITING_REPLY = 'awaiting_reply';
 /** The texts whose author has taken them back, and the word of it still waits. */
 export const takenBack = (waiting: readonly OutgoingRow[]): ReadonlySet<Uuid> =>
   new Set(waiting.flatMap(({ content }) => (content.t === 'remove' ? [content.message] : [])));

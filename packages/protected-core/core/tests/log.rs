@@ -35,6 +35,8 @@ fn now() -> u64 {
 struct Server {
     crypto: Crypto,
     keys: SignatureKeyPair,
+    /// Its own key, which hides the names and by which it is known.
+    vrf: [u8; 32],
     state: LogState,
     time: u64,
 }
@@ -105,6 +107,7 @@ impl Server {
         Self {
             keys: crypto.new_keys().unwrap(),
             crypto,
+            vrf: VRF,
             state: state(10, 10),
             time: now(),
         }
@@ -112,7 +115,7 @@ impl Server {
     fn keys(&self) -> LogKeys {
         let reserve = self.crypto.new_keys().unwrap();
         LogKeys {
-            vrf: Raw(VRF.to_vec()),
+            vrf: Raw(self.vrf.to_vec()),
             first: state(3, 3),
             signers: vec![
                 Raw(reserve.public().to_vec()),
@@ -128,7 +131,7 @@ impl Server {
         core
     }
     fn signed(&self) -> SignedState {
-        let content = state_content(&VRF, &self.state, self.time);
+        let content = state_content(&self.vrf, &self.state, self.time);
         let signature = self.crypto.sign(&self.keys, "log state", &content);
         SignedState {
             state: self.state,
@@ -811,6 +814,9 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
     server.state = of_ben;
     ben.learn(&ann, Some(server.lookup(&account(ANN), ann.value(1))))
         .unwrap();
+    in_one_chat(kind, ann, ben)
+}
+fn in_one_chat(kind: Kind, mut ann: Phone, mut ben: Phone) -> (Phone, Phone) {
     let lead = if kind == Kind::Group {
         Role::Owner
     } else {
@@ -899,6 +905,41 @@ fn two_people_who_were_shown_two_logs_find_out_when_they_write() {
     assert_eq!(ben.core.brief(&CHAT.0, now()).unwrap().place, 1);
 }
 
+/// A log that is begun anew has keys of its own, and an application names one log. Until everybody has the new one,
+/// two people can go by two logs. Neither has lied, and no text is lost.
+#[test]
+fn people_whose_applications_name_different_logs_write_to_each_other() {
+    for kind in [Kind::Dm, Kind::Group] {
+        // The same epoch with another root, and one the other never saw.
+        for epoch in [10, 11] {
+            let server = Server::new();
+            let other = Server {
+                vrf: [77; 32],
+                state: state(epoch, 77),
+                ..Server::new()
+            };
+            let mut ann = Phone::new(&server, ANN);
+            let mut ben = Phone::new(&other, BEN);
+            ann.learn(&ben, Some(server.lookup(&account(BEN), ben.value(1))))
+                .unwrap();
+            ben.learn(&ann, Some(other.lookup(&account(ANN), ann.value(1))))
+                .unwrap();
+            let (mut ann, mut ben) = in_one_chat(kind, ann, ben);
+            let first = seal(&mut ann, 2);
+            for one in [&mut ann, &mut ben] {
+                let (item, _) = open(one, 2, &first).unwrap();
+                assert!(matches!(item, Item::Text { .. }), "{item:?}");
+            }
+            let answer = seal(&mut ben, 3);
+            let (item, _) = open(&mut ann, 3, &answer).unwrap();
+            assert!(matches!(item, Item::Text { .. }), "{item:?}");
+            for one in [&ann, &ben] {
+                assert!(one.core.log_unsettled().is_empty());
+            }
+        }
+    }
+}
+
 #[test]
 fn in_a_group_one_false_word_does_not_stop_the_others() {
     let (mut ann, mut ben) = chat(Kind::Group, &mut Server::new());
@@ -930,10 +971,8 @@ fn whoever_named_another_root_is_told_when_the_log_answers() {
         assert_eq!(named.len(), 1);
         assert_eq!((named[0].chat, named[0].account), (CHAT, ANN));
 
-        server.state = named[0].state;
-        if is_other {
-            server.state = state(server.state.epoch, 55);
-        }
+        assert_eq!(named[0].state.epoch, 10);
+        server.state = state(10, if is_other { 55 } else { 10 });
         let split = ben.core.log_settle(&server.signed()).unwrap();
         assert_eq!(split, if is_other { named } else { vec![] });
         assert!(ben.core.log_unsettled().is_empty());
@@ -1093,7 +1132,7 @@ fn at_the_way_back_nothing_is_signed_against_the_word_of_the_log() {
     let refused = [
         (longer, Error::ListOlder),
         (another, Error::ListOlder),
-        (identity, Error::ListOlder),
+        (identity, Error::LogBehind),
     ];
     let mut core = server.open(BEN);
     core.take_writes();
@@ -1175,6 +1214,177 @@ fn a_state_named_in_a_text_is_settled_by_the_log() {
     let mut unsigned = good;
     unsigned.state = state(8, 8);
     assert_eq!(ann.core.log_settle(&unsigned), Err(Error::LogProofInvalid));
+}
+
+/// The server shows a false identity for 22 hours, the true one for a moment, then another false one.
+#[test]
+fn false_identities_by_turns_have_one_day_together() {
+    let mut server = Server::new();
+    let ben = Phone::new(&server, BEN);
+    let mut ann = Phone::new(&server, ANN);
+    let begun = now();
+    let named = |server: &Server| Some(server.lookup(&account(BEN), ben.value(1)));
+    ann.learn(&ben, named(&server)).unwrap();
+    for day in 0..4 {
+        let other = Phone::new(&server, BEN);
+        for hours in [0, 4, 8, 12, 16, 20, 22] {
+            let time = at(&mut server, begun + day * DAY + hours * 3_600 + 60);
+            ann.learn_of(BEN, other.entries.clone(), named(&server), None, time)
+                .unwrap();
+            let is_over = day > 0;
+            let says = if is_over {
+                LogSays::Differs
+            } else {
+                LogSays::Silent
+            };
+            assert_eq!(ann.says(), says, "day {day}, hour {hours}");
+        }
+        let time = at(&mut server, begun + day * DAY + 23 * 3_600);
+        ann.learn_of(BEN, ben.entries.clone(), named(&server), None, time)
+            .unwrap();
+        assert_eq!(ann.says(), LogSays::Agrees);
+    }
+}
+
+/// Who really begins anew, several days running, has the whole day each time: the log named each of them.
+#[test]
+fn whoever_begins_anew_each_day_is_confirmed_each_day() {
+    let mut server = Server::new();
+    let ben = Phone::new(&server, BEN);
+    let mut ann = Phone::new(&server, ANN);
+    let begun = now();
+    ann.learn(&ben, Some(server.lookup(&account(BEN), ben.value(1))))
+        .unwrap();
+    let mut named = ben.value(1);
+    for day in 0..6 {
+        let new = Phone::new(&server, BEN);
+        for (seconds, says) in [(60, LogSays::Silent), (120, LogSays::Agrees)] {
+            let time = at(&mut server, begun + day * DAY + seconds);
+            let proof = Some(server.lookup(&account(BEN), named));
+            ann.learn_of(BEN, new.entries.clone(), proof, None, time)
+                .unwrap();
+            assert_eq!(ann.says(), says);
+            named = new.value(1);
+        }
+    }
+}
+
+/// A chat that the log stopped is not opened by showing yet another identity.
+#[test]
+fn another_identity_does_not_end_what_the_log_said() {
+    let mut server = Server::new();
+    let (mut ann, mut ben) = chat_with(Kind::Dm, &mut server, state(11, 77));
+    let old = ben.entries.clone();
+    ben.grow();
+    server.next();
+    let newest = |server: &Server, ben: &Phone| server.lookup(&account(BEN), ben.value(2));
+    let held = (ChatState::Held, Some(HeldReason::LogDiffers), Some(BEN));
+    ann.learn_of(BEN, old, Some(newest(&server, &ben)), None, now())
+        .unwrap();
+    assert_eq!(stands(&ann), held);
+    for other in [Phone::new(&server, BEN), Phone::new(&server, BEN)] {
+        ann.learn_of(
+            BEN,
+            other.entries.clone(),
+            Some(newest(&server, &ben)),
+            None,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(stands(&ann), held);
+    }
+    // One that the log names ends it: then it is the person who began anew.
+    let new = Phone::new(&server, BEN);
+    server.next();
+    let proof = server.lookup(&account(BEN), new.value(1));
+    ann.learn(&new, Some(proof)).unwrap();
+    assert_eq!(ann.says(), LogSays::Agrees);
+}
+
+/// The log signed a time that lies ahead: it is no word about now, neither today nor when that day comes near.
+#[test]
+fn a_state_from_far_ahead_says_nothing_about_now() {
+    let mut server = Server::new();
+    let ben = Phone::new(&server, BEN);
+    let mut ann = Phone::new(&server, ANN);
+    server.time = now() + 400 * DAY;
+    let far = server.lookup(&account(BEN), ben.value(1));
+    for days in [0, 300, 399] {
+        let time = now() + days * DAY;
+        let learned = ann
+            .learn_of(BEN, ben.entries.clone(), Some(far.clone()), None, time)
+            .unwrap();
+        assert!(!learned.is_proved, "after {days} days");
+    }
+    assert_eq!(ann.says(), LogSays::Silent);
+}
+
+/// A new period is made of those who were in the group. Who differs stays, and brings no new device.
+#[test]
+fn a_new_period_keeps_whoever_differs() {
+    let mut server = Server::new();
+    let (mut ann, mut ben) = chat_with(Kind::Group, &mut server, state(11, 77));
+    let package = ben.package();
+    ben.grow();
+    let newest = server.lookup(&account(BEN), ben.value(2));
+    ann.learn_of(BEN, Vec::new(), Some(newest), None, now())
+        .unwrap();
+    assert_eq!(ann.says(), LogSays::Differs);
+    let start = |packages: Vec<DevicePackage>| StartInput {
+        chat: CHAT,
+        kind: Kind::Group,
+        period: 2,
+        roster: vec![member(ANN, Role::Owner), member(BEN, Role::Member)],
+        packages,
+        previous_place: Some(1),
+        is_accepted: true,
+        invites: Vec::new(),
+        roles_given: Vec::new(),
+        now: now(),
+    };
+    let (made, _) = ann.core.chat_start(start(vec![package])).unwrap();
+    assert!(made.invitation.is_some());
+}
+
+/// Opens the same store with other keys of the log, as an app of another version does.
+fn opened_with(ann: &mut Phone, log: Log) {
+    let mut store = std::collections::BTreeMap::new();
+    for write in ann.core.take_writes() {
+        match write.value {
+            Some(value) => drop(store.insert(write.key, value)),
+            None => drop(store.remove(&write.key)),
+        }
+    }
+    let records = store
+        .into_iter()
+        .filter(|(key, _)| !key.starts_with("chat/"))
+        .map(|(key, value)| protected_core::core::Record { key, value });
+    let records = records.collect();
+    let key = Zeroizing::new([5; 32]);
+    ann.core = Core::open(ANN.0, Class::Ios, key, records, Some(log)).unwrap();
+    ann.core.begin(now()).unwrap();
+}
+
+/// What one log signed says nothing about another: its numbers begin again, and its roots are others.
+#[test]
+fn a_log_begun_anew_is_another_log_and_no_lie() {
+    let mut server = Server::new();
+    let (mut ann, ben) = chat_with(Kind::Dm, &mut server, state(11, 77));
+    assert_eq!(ann.says(), LogSays::Agrees);
+    server.vrf = [77; 32];
+    let keys = LogKeys {
+        first: state(1, 101),
+        ..server.keys()
+    };
+    opened_with(&mut ann, Log::with(&keys, Box::new(Reads)).unwrap());
+    assert_eq!(ann.says(), LogSays::Silent);
+    assert_eq!(ann.core.log_newest(), None);
+    for epoch in [4, 10, 12] {
+        server.state = state(epoch, 140 + epoch as u8);
+        let found = server.lookup(&account(BEN), ben.value(1));
+        assert!(ann.learn(&ben, Some(found)).unwrap().is_proved);
+        assert_eq!(ann.says(), LogSays::Agrees, "epoch {epoch}");
+    }
 }
 
 // ------------------------------------------------------------------------------ the proofs of akd

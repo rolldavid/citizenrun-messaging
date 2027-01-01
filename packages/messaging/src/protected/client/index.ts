@@ -14,7 +14,7 @@ export type { ChatOnScreen, LineStand, WaitReason } from './rows.ts';
 export { StoreError } from './store.ts';
 export type { DeviceStore, StoreErrorCode } from './store.ts';
 export { indexedDbStore, storeNumber } from './store-indexed-db.ts';
-export { askedEarly, askedParts } from './store-part.ts';
+export { askedEarly, askedParts, passkeyStore } from './store-part.ts';
 export type { PasskeyKey, SecondKey, StorePart } from './store-part.ts';
 export type { IdbHost } from './store-indexed-db.ts';
 export { memoryStore } from './store-memory.ts';

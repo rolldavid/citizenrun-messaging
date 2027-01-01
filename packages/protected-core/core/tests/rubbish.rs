@@ -10,7 +10,7 @@ use protected_core::error::Error;
 use protected_core::json::{Hex, Raw, Uid};
 use protected_core::limits::{COUNT_MAX, TURN_MAX};
 use protected_core::lists::Class;
-use protected_core::text::{read_content, LogState, Marked, Seen, Text, TextAt};
+use protected_core::text::{read_content, LogWord, Marked, Seen, Text, TextAt};
 use protected_core::tree::{cut_tree, cut_welcome, whole_tree};
 use protected_core::wire::id_of;
 use serde_json::{json, Value};
@@ -590,9 +590,10 @@ fn every_format_of_ours_is_read_whole_exact_or_not_at_all() {
             message: Uid(id_of([4; 16])),
             mark: Some(Hex([6; 48])),
         })),
-        log: Some(LogState {
+        log: Some(LogWord {
             epoch: TURN_MAX,
-            root: Hex([3; 32]),
+            log: [5; 4],
+            root: Hex([3; 28]),
         }),
         files: Vec::new(),
         body: text("words").to_string().into_bytes(),

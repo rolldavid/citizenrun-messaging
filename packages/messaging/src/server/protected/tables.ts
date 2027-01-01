@@ -399,12 +399,6 @@ export const PROTECTED_STORE_TABLES = [
   chatWelcomes,
 ] as const;
 
-/** A random value of an account, part of what every store's part is worked out from. It goes with it. */
-export const chatStoreValues = pgTable('chat_store_values', {
-  accountId: uuid('account_id').primaryKey(),
-  value: bytea('value').notNull(),
-});
-
 /**
  * One for each browser with private chats whose key has the server's part. `aside_at`: another browser or
  * phone has signed out everywhere since. The row stays when that is over, so that the part is given to
@@ -419,11 +413,36 @@ export const chatStores = pgTable(
     sessionId: uuid('session_id'),
     asideAt: time('aside_at'),
     asideIdentity: bytea('aside_identity'),
-    /** When it last asked for its part while it was set aside. */
-    askedAt: time('asked_at'),
+    /** When a yes was last given since then. It has no end then, and stays aside for every other session. */
+    openedAt: time('opened_at'),
+    /** When the account brought its number in. Null: a restored server read it in its log. */
+    knownAt: time('known_at'),
   },
   (table) => [primaryKey({ name: 'chat_stores_pkey', columns: [table.accountId, table.id] })],
 );
 
+/**
+ * The sessions that asked for the part of a store while it was set aside, and which of them got a yes. A row
+ * goes with its store, and the application lets it go with its session as well.
+ */
+export const chatStoreAsks = pgTable(
+  'chat_store_asks',
+  {
+    accountId: uuid('account_id').notNull(),
+    storeId: uuid('store_id').notNull(),
+    sessionId: uuid('session_id').notNull(),
+    askedAt: time('asked_at').notNull(),
+    browser: text('browser'),
+    system: text('system'),
+    openedAt: time('opened_at'),
+  },
+  (table) => [
+    primaryKey({
+      name: 'chat_store_asks_pkey',
+      columns: [table.accountId, table.storeId, table.sessionId],
+    }),
+  ],
+);
+
 /** Apart from the others: only an application that gives such parts has them. */
-export const PROTECTED_PART_TABLES = [chatStoreValues, chatStores] as const;
+export const PROTECTED_PART_TABLES = [chatStoreAsks, chatStores] as const;

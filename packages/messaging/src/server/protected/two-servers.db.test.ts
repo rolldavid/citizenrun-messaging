@@ -24,6 +24,8 @@ import { protectedDatabase } from './testing/world.ts';
 // the same state between two people, and the answers and what everybody sees afterwards are compared.
 
 const db = protectedDatabase();
+/** So many states the database makes at a time. */
+const BESIDE = 6;
 let worlds = 0;
 const open: WorldAt<OfficeOfTests>[] = [];
 afterEach(() => {
@@ -354,6 +356,12 @@ async function sees(scene: Scene, who: Who): Promise<unknown> {
   const { queues } = answer as { queues: QueueAnswer[] };
   return queues.filter(({ kind }) => kind === 'dm').map(viewOf);
 }
+/** The number of the lists of the chat, which each server counts in its own way. */
+async function listsOf(world: WorldAt<OfficeOfTests>, device: Device, chat: Uuid) {
+  const answer = await asks(world, device, 'GET', '/chat-queues', null);
+  const { queues } = answer as { queues: QueueAnswer[] };
+  return queues.find((one) => one.chat === chat)?.lists ?? null;
+}
 
 type Ready = { scene: Scene; facts: Facts };
 /** One of the two servers, with the chat in that state. */
@@ -377,22 +385,21 @@ async function ready(side: Side, state: State): Promise<Ready> {
   const facts = (await side.factsOf(chat)) ?? { period: 0, epoch: 0, head: 0 };
   const scene: Scene = { ...side, chat, devices, lists: 0 };
   // Where the chat is hidden another refusal comes before the number of its lists.
-  const known = (await asks(world, devices.ann, 'GET', '/chat-queues', null)) as {
-    queues: QueueAnswer[];
-  };
-  scene.lists = known.queues.find((one) => one.chat === chat)?.lists ?? 1;
+  scene.lists = (await listsOf(world, devices.ann, chat)) ?? 1;
   return { scene, facts };
 }
 type Outcome = { isOver: boolean; said: Record<string, unknown> };
 async function ask({ scene, facts }: Ready, question: Question, by: Who): Promise<Outcome> {
   const { method = 'POST', path, body = null, query } = question(scene, by, facts);
   const device = scene.devices[by];
+  const before = await listsOf(scene.world, scene.devices.ann, scene.chat);
   const answer = await asks(scene.world, device, method, path, body, query).then(saidOf, wordOf);
   const after = await scene.factsOf(scene.chat);
   const [ann, ben] = [await sees(scene, 'ann'), await sees(scene, 'ben')];
   // A refusal leaves everything as it was, and that is compared as well.
   const isOver = method === 'POST' && typeof answer !== 'string';
-  return { isOver, said: { facts, answer, after, ann, ben } };
+  const haveMoved = (await listsOf(scene.world, scene.devices.ann, scene.chat)) !== before;
+  return { isOver, said: { facts, answer, after, ann, ben, haveMoved } };
 }
 
 /** Each part of an answer that is not the same, as a line. */
@@ -408,15 +415,153 @@ describe('the server of the tests and the one there is', () => {
     (['ann', 'ben', 'eve'] as const).map((by) => ({ name, state, by })),
   );
   it.each(all)('say the same after $name, to $by', async ({ state, by }) => {
-    const differ: string[] = [];
-    let both: readonly [Ready, Ready] | null = null;
+    // The server in memory goes first. What is done to one state ends it, and the next question has a new one:
+    // so many states there are, and the other server makes them beside each other.
+    const parts: { name: string; here: Outcome }[][] = [[]];
+    let mine: Ready | null = null;
     for (const [name, question] of Object.entries(QUESTIONS)) {
-      both ??= [await ready(real(), state), await ready(pretended(), state)];
-      const there = await ask(both[0], question, by);
-      const here = await ask(both[1], question, by);
-      differ.push(...differences(name, there, here));
-      if (there.isOver || here.isOver) both = null;
+      mine ??= await ready(pretended(), state);
+      const here = await ask(mine, question, by);
+      parts.at(-1)?.push({ name, here });
+      if (!here.isOver) continue;
+      mine = null;
+      parts.push([]);
     }
-    expect(differ).toEqual([]);
+    const asked = parts.filter((part) => part.length > 0);
+    const differ: string[][] = asked.map(() => []);
+    const all = asked.entries();
+    const compares = async (): Promise<void> => {
+      for (const [at, part] of all) {
+        const theirs = await ready(real(), state);
+        for (const { name, here } of part) {
+          const question = QUESTIONS[name];
+          if (question === undefined) throw new Error(name);
+          differ[at]?.push(...differences(name, await ask(theirs, question, by), here));
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: BESIDE }, compares));
+    expect(differ.flat()).toEqual([]);
+  });
+
+  it('let nobody else change a list for an hour after somebody came back, but beside a touch', async () => {
+    const HOUR = 3_600;
+    const all: unknown[] = [];
+    for (const side of [real(), pretended()]) {
+      const { world } = side;
+      open.push(world);
+      const ann = await world.device('ann');
+      const names = new Map<Uuid, string>([[ann.id, 'phone']]);
+      const link = async (name: string): Promise<Device> => {
+        const web = await world.device('ann', name);
+        const { text } = await chatsOf(web.engine).showCode(null);
+        const { request } = await chatsOf(ann.engine).readCode({ text });
+        await chatsOf(ann.engine).connect({ request });
+        await world.pass(60);
+        names.set(web.id, name);
+        return web;
+      };
+      const [web, tablet, laptop] = [
+        await link('browser'),
+        await link('tablet'),
+        await link('laptop'),
+      ];
+      await ann.engine.places.addPasskey(ann.touch(1));
+      await world.pass(14 * 24 * HOUR);
+      const other = await world.device('ann', 'other');
+      await other.engine.places.comeBack(other.touch(1), null);
+      names.set(other.id, 'other');
+      await world.pass(60);
+      const said: string[] = [];
+      const tell = async (what: string, asked: Promise<unknown>): Promise<void> => {
+        const answer = await asked.then(
+          () => 'yes',
+          (error: unknown) => {
+            const { code, reason } = error as { code?: string; reason?: string | null };
+            return reason ?? code ?? 'failed';
+          },
+        );
+        await world.pass(10);
+        const list = (await chatsOf(ann.engine).devices(null)).map(
+          ({ device }) => names.get(device) ?? 'fresh',
+        );
+        said.push(`${what}: ${answer}; ${list.join(' ')}`);
+      };
+      const touch = (who: Device) => who.engine.places.checkPasskey(who.touch(1));
+      const remove = (who: Device, one: Device) =>
+        chatsOf(who.engine).removeDevice({ device: one.id });
+      await tell('another one', remove(ann, web));
+      await tell('the same once more', remove(ann, web));
+      await touch(ann);
+      await tell('beside a touch', remove(ann, web));
+      await tell('the one that came back', remove(ann, other));
+      await tell('itself', chatsOf(tablet.engine).leave({ withoutCopy: true }));
+      await tell('a passkey more', ann.engine.places.addPasskey(ann.touch(2)));
+      const fresh = await world.device('ann', 'fresh');
+      await tell('a new beginning', chatsOf(fresh.engine).startFresh(null));
+      await touch(other);
+      await tell('by the one that came back', remove(other, laptop));
+      await world.pass(HOUR);
+      await tell('after the hour', Promise.resolve());
+      all.push(said);
+    }
+    expect(all[1]).toEqual(all[0]);
+    expect(all[0]).toEqual([
+      'another one: wait_after_return; phone browser tablet laptop other',
+      'the same once more: wait_after_return; phone browser tablet laptop other',
+      'beside a touch: yes; phone tablet laptop other',
+      'the one that came back: wait_after_return; phone tablet laptop other',
+      'itself: yes; phone laptop other',
+      // Whoever goes by itself leaves no new key for the copy, and nobody makes one in that hour.
+      'a passkey more: copy_key_unavailable; phone laptop other',
+      'a new beginning: wait_after_return; phone laptop other',
+      'by the one that came back: yes; phone other',
+      // The new beginning has waited, and went by itself.
+      'after the hour: yes; fresh',
+    ]);
+  });
+
+  it('move the number of the lists with the first keys of a device, and with no later ones', async () => {
+    const all: unknown[] = [];
+    for (const side of [real(), pretended()]) {
+      const { world } = side;
+      open.push(world);
+      const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+      const chat = await ann.engine.begin(ben.account);
+      await ann.write(chat, 'one');
+      await ben.engine.accept(chat);
+      await world.pass(60);
+      // The second device of Ben comes onto his list, and its keys do not arrive.
+      world.office.fault = (route) => (route === 'POST /chat-devices/packages' ? 'lost' : null);
+      const web = await world.device('ben', 'Browser');
+      const { text: code } = await chatsOf(web.engine).showCode(null);
+      const { request } = await chatsOf(ben.engine).readCode({ text: code });
+      await chatsOf(ben.engine).connect({ request });
+      await world.settled();
+      for (const device of [ann, ben, web]) device.kill();
+      world.office.fault = () => null;
+      const core = web.lastEngine?.core;
+      if (core === undefined) throw new Error('There is no second device.');
+      const said: unknown[] = [];
+      for (const [count, withLastResort] of [
+        [0, true],
+        [3, true],
+        [9, false],
+      ] as const) {
+        const { packages } = await core.packages.make(count, withLastResort, world.office.now);
+        const given = {
+          packages: packages.map((one) => ({ ...one, package: toBase64Url(one.package) })),
+        };
+        const before = await listsOf(world, ann, chat);
+        const answer = await asks(world, web, 'POST', '/chat-devices/packages', given);
+        said.push([answer, (await listsOf(world, ann, chat)) !== before]);
+      }
+      const own = (await asks(world, web, 'GET', '/chat-devices', null)) as {
+        packagesLeft: number;
+      };
+      all.push([...said, own.packagesLeft]);
+    }
+    expect(all[1]).toEqual(all[0]);
+    expect(all[0]).toEqual([[{ left: 0 }, true], [{ left: 3 }, false], [{ left: 10 }, false], 10]);
   });
 });
