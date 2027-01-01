@@ -473,7 +473,7 @@ async function run(seed: number, story: string[], isFromBefore: boolean): Promis
   const isSaidToFriend = (chat: Uuid | undefined, account: Uuid): boolean => {
     const rows = world.devices
       .filter((one) => one.account === account && !one.isOver)
-      .flatMap((one) => one.engine.kept.chats.get(chat ?? '') ?? []);
+      .flatMap((one) => one.lastEngine?.kept.chats.get(chat ?? '') ?? []);
     return rows.some((row) => {
       const named = row.people.filter((one) => one !== account);
       const others = row.status === null ? named : trulyWith(row.chat, row.status.period, account);
@@ -1331,6 +1331,6 @@ describe('a run that broke a rule before', () => {
   it.each([
     40200398, 40200696, 40200825, 40201497, 50001132, 50005842, 50006064, 50006325, 50006472,
     50006580, 50007750, 50008650, 50008974, 50010066, 50010423, 50011020, 50011350, 50012580,
-    50014473, 50005721, 50009174, 50012594, 50013154, 40006050, 40006830, 40014258,
+    50014473, 50005721, 50009174, 50012594, 50013154, 40000711, 40006050, 40006830, 40014258,
   ])('keeps every rule now, and was set back: seed %s', (seed) => keepsEveryRule(seed), 20_000);
 });
