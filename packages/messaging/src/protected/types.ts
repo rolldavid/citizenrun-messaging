@@ -70,6 +70,8 @@ export const PROTECTED_LIMITS = {
   /** So often the log has to be silent about one name, so far apart and for a day, before it counts. */
   logMisses: 3,
   logMissApartSeconds: 3 * HOUR,
+  /** So long a doubt about an identity or a handle that went again counts for the next one. */
+  logDoubtKeptSeconds: 30 * DAY,
   /** So long the server may take to settle a state that somebody named. Then it counts as another log. */
   namedStateSeconds: 1 * DAY,
   deviceProofSeconds: 600,

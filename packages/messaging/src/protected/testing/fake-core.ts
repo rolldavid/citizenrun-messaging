@@ -77,6 +77,7 @@ import {
   isNewIdentity,
   isUnnamed,
   missedHandle,
+  wantHandle,
   nothingInLog,
   saysOf,
   viewInLog,
@@ -1342,10 +1343,10 @@ function fakeCore(
     else if (entry === last) agree(log, last.identity, value.number, now);
     else isLate(log, last.identity, now);
   };
-  const handleSaid = (log: InLog, said: Said, of: Uuid, now: number): void => {
-    if (said.is === 'nothing') log.handle ??= { isAgreed: false, doubt: null };
+  const handleSaid = (log: InLog, name: string, said: Said, of: Uuid, now: number): void => {
+    if (said.is === 'nothing') wantHandle(log, name, now);
     else if (said.is === 'split') log.isSplit = true;
-    else answerHandle(log, said.value?.type === 'handle' && said.value.account === of, now);
+    else answerHandle(log, name, said.value?.type === 'handle' && said.value.account === of, now);
   };
   /** A list older than what the log names, or another one, is not signed for at the way back. */
   const mustBeAsLogged = (entries: readonly Entry[], proof: LogProof | null, now: number): void => {
@@ -1642,7 +1643,11 @@ function fakeCore(
       const byHandle =
         handle === null
           ? null
-          : provenOf({ type: 'handle', handle: handle.handle }, handle.proof, learnt.now);
+          : provenOf(
+              { type: 'handle', handle: handle.handle.toLowerCase() },
+              handle.proof,
+              learnt.now,
+            );
       // The two proofs of one answer can be of two logs as well.
       const [one, two] = [handle?.proof?.state, learnt.proof?.state];
       const isSplit =
@@ -1707,9 +1712,11 @@ function fakeCore(
       own.lost = own.lost.filter((one) => one !== learnt.account);
       const compared = known?.compared ?? word?.compared ?? null;
       const log = plain(known?.log ?? nothingInLog());
-      if (isChanged) isNewIdentity(log);
+      if (isChanged) isNewIdentity(log, learnt.now);
       listSaid(log, said, book.entries, learnt.now);
-      if (byHandle !== null) handleSaid(log, byHandle, learnt.account, learnt.now);
+      if (handle !== null && byHandle !== null) {
+        handleSaid(log, handle.handle, byHandle, learnt.account, learnt.now);
+      }
       contacts.set(learnt.account, {
         ...book,
         former,
@@ -2935,7 +2942,7 @@ function fakeCore(
       next.period === old.binding.period
         ? (epoch === known || epoch === known + 1) &&
           place >= old.place &&
-          place - old.place <= 4_294_967_295
+          place - old.place <= 65_535
         : next.previousPlace === old.place;
     return now.since > 1 && !(isNext && old.state !== 'broken' && !old.isBehind);
   }

@@ -45,6 +45,8 @@ pub const LOG_STATE_FRESH: u64 = 6 * 3_600;
 /// So often the log has to be silent about one name, so far apart, and for a day, before it counts.
 pub const LOG_MISSES: u32 = 3;
 pub const LOG_MISS_APART: u64 = 3 * 3_600;
+/// So long a doubt about an identity or a handle that went again counts for the next one.
+pub const LOG_DOUBT_KEPT: u64 = 30 * DAY;
 pub const ARCHIVE_STALE: u64 = 14 * DAY;
 /// So long the core keeps what a passkey gave.
 pub const PASSKEY_HELD: u64 = 120;

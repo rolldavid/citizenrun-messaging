@@ -3392,27 +3392,30 @@ fn a_false_place_does_not_hide_that_somebody_was_out() {
 /// saw it. She takes him out as a person and puts him in again: the epoch is the next one, and the number the same.
 #[test]
 fn places_far_above_say_that_a_change_may_be_lost() {
-    let mut world = World::with_dan();
-    world.read(BEN);
-    let yes = world.said(DAN);
-    let before = world.number(ANN, DAN);
-    let out = ChangeInput {
-        add: vec![world.package(DAN)],
-        remove: vec![world.device(DAN)],
-        ..nothing()
-    };
-    world.change(BEN, out).unwrap();
-    world.next(DAN).unwrap();
-    world.queue.pop();
-    world.takes_out(ANN, DAN);
-    world.read(ANN);
-    let (invitation, place) = world.invites(ANN, DAN);
-    world.read(ANN);
-    assert_eq!(world.number(ANN, DAN), before);
-    world.put_in(DAN, &invitation, place + 18_000_000_000, 1);
-    assert_eq!(world.status(DAN).brief.state, ChatState::Request);
-    let old = world.hears(DAN, yes);
-    assert_eq!(old.map(|_| ()), Err(Error::RequestChanged));
+    // By the first restore, and by another one three hours after it.
+    for jump in [18_000_000_000, 108_000] {
+        let mut world = World::with_dan();
+        world.read(BEN);
+        let yes = world.said(DAN);
+        let before = world.number(ANN, DAN);
+        let out = ChangeInput {
+            add: vec![world.package(DAN)],
+            remove: vec![world.device(DAN)],
+            ..nothing()
+        };
+        world.change(BEN, out).unwrap();
+        world.next(DAN).unwrap();
+        world.queue.pop();
+        world.takes_out(ANN, DAN);
+        world.read(ANN);
+        let (invitation, place) = world.invites(ANN, DAN);
+        world.read(ANN);
+        assert_eq!(world.number(ANN, DAN), before);
+        world.put_in(DAN, &invitation, place + jump, 1);
+        assert_eq!(world.status(DAN).brief.state, ChatState::Request);
+        let old = world.hears(DAN, yes);
+        assert_eq!(old.map(|_| ()), Err(Error::RequestChanged));
+    }
 }
 
 /// The same change brings the device back: then nothing was missed, and nobody is asked. With a text in between
