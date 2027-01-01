@@ -314,8 +314,9 @@ export async function renewStoresAside(
 }
 
 /**
- * The sessions that wait for a yes, each with its store, the one that asked last first. For a session with a listed device. The
- * application leaves out those whose session is over, and says when the others signed in.
+ * The sessions that wait for a yes, each with its store, the one that asked last first. For a session with
+ * a listed device. The application leaves out those whose session is over, and says when the others signed
+ * in.
  */
 export async function readStoresAside(
   tx: Tx,

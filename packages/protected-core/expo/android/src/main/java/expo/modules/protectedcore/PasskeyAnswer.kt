@@ -30,6 +30,7 @@ internal class PasskeyAnswer private constructor(
 
     /** 32 bytes. Some systems pad them. */
     private val OUTPUT = Regex("[A-Za-z0-9_-]{43}=?")
+    private val LETTERS = (('A'..'Z') + ('a'..'z') + ('0'..'9') + '-' + '_').joinToString("")
     private val WORD = Regex("[a-z-]{1,32}")
     private val ATTACHMENTS = setOf("platform", "cross-platform")
 
@@ -40,7 +41,8 @@ internal class PasskeyAnswer private constructor(
         .put("authenticatorData", response.bytes("authenticatorData"))
         .put("signature", response.bytes("signature"))
       if (response.isThere("userHandle")) said.put("userHandle", response.bytes("userHandle"))
-      return PasskeyAnswer(words(given, said), secretOf(given), null)
+      val secret = secretOf(given)
+      return PasskeyAnswer(words(given, said, secret), secret, null)
     }
 
     fun made(json: String): PasskeyAnswer {
@@ -54,7 +56,8 @@ internal class PasskeyAnswer private constructor(
         said.put("transports", JSONArray(named.filter { it is String && WORD.matches(it) }))
       }
       val secret = secretOf(given)
-      return PasskeyAnswer(words(given, said), secret, secret != null || prf(given)?.opt("enabled") == true)
+      val words = words(given, said, secret)
+      return PasskeyAnswer(words, secret, secret != null || prf(given)?.opt("enabled") == true)
     }
 
     private fun parts(json: String): Pair<JSONObject, JSONObject> {
@@ -64,8 +67,13 @@ internal class PasskeyAnswer private constructor(
       return given to response
     }
 
-    private fun words(given: JSONObject, response: JSONObject): JSONObject {
+    private fun words(given: JSONObject, response: JSONObject, secret: PasskeySecret?): JSONObject {
       val id = given.bytes("id")
+      // No passkey puts the secret there by the rules, and here alone can it be seen.
+      val fields = response.keys().asSequence().map { response.get(it) }.filterIsInstance<String>()
+      if (secret != null && (fields + id).any { it.holds(secret.output) }) {
+        throw CodeException("passkey_unsupported")
+      }
       val words = JSONObject().put("id", id).put("rawId", id).put("type", "public-key")
       val attachment = given.optString("authenticatorAttachment")
       if (attachment in ATTACHMENTS) words.put("authenticatorAttachment", attachment)
@@ -79,6 +87,24 @@ internal class PasskeyAnswer private constructor(
       val output = prf(given)?.optJSONObject("results")?.optString("first").orEmpty()
       if (!OUTPUT.matches(output)) return null
       return PasskeySecret(given.bytes("id"), output.trimEnd('='))
+    }
+
+    /** Whether the bytes of the one stand somewhere among those of the other. */
+    private fun String.holds(other: String) = latin(this).contains(latin(other))
+
+    /** What a text in base64url stands for, one letter for each byte. */
+    private fun latin(text: String): String {
+      val whole = StringBuilder(text.length)
+      var bits = 0
+      var count = 0
+      for (letter in text) {
+        bits = (bits shl 6 or LETTERS.indexOf(letter)) and 0xFFFF
+        count += 6
+        if (count < 8) continue
+        count -= 8
+        whole.append((bits shr count and 0xFF).toChar())
+      }
+      return whole.toString()
     }
 
     private fun JSONObject.bytes(name: String): String {

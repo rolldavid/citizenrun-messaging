@@ -58,8 +58,8 @@ class ProtectedCoreModule : Module() {
     appContext.currentActivity ?: throw CodeException("passkey_cancelled")
 
   /** The secret stays here under a name, and JavaScript gets the name. */
-  private fun kept(given: PasskeyAnswer): Map<String, Any> {
-    val held = given.secret?.let { secrets.keep(it, now()) }
+  private fun kept(given: PasskeyAnswer, isForChats: Boolean): Map<String, Any> {
+    val held = secrets.keep(given, isForChats, now())
     if (held != null) {
       appContext.backgroundCoroutineScope.launch(line) {
         delay(PasskeySecrets.MILLIS + 1_000)
@@ -102,17 +102,29 @@ class ProtectedCoreModule : Module() {
     }
 
     // No device is needed for these two, and the line is free while the window of the system is open.
-    AsyncFunction("askPasskey") Coroutine { options: String ->
-      answer { kept(Passkey.ask(PasskeyRequest.asking(options), screen())) }
+    AsyncFunction("askPasskey") Coroutine { options: String, isForChats: Boolean ->
+      answer {
+        kept(Passkey.ask(PasskeyRequest.asking(options, isForChats), screen()), isForChats)
+      }
     }
 
-    AsyncFunction("makePasskey") Coroutine { options: String ->
-      answer { kept(Passkey.make(PasskeyRequest.making(options), screen())) }
+    AsyncFunction("makePasskey") Coroutine { options: String, isForChats: Boolean ->
+      answer {
+        kept(Passkey.make(PasskeyRequest.making(options, isForChats), screen()), isForChats)
+      }
+    }
+
+    AsyncFunction("forgetPasskey") Coroutine { id: String ->
+      answer {
+        secrets.forget(id)
+        mapOf("answer" to "")
+      }
     }
 
     AsyncFunction("close") Coroutine { handle: Int ->
       answer {
         devices.remove(handle)?.device?.close()
+        secrets.forget()
         mapOf("answer" to "")
       }
     }

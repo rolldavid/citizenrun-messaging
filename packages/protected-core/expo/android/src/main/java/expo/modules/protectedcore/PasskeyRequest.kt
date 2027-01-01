@@ -12,11 +12,16 @@ internal object PasskeyRequest {
   private const val VERIFICATION = "userVerification"
   private const val REQUIRED = "required"
   private const val SELECTION = "authenticatorSelection"
+  private const val EXTENSIONS = "extensions"
 
-  fun asking(options: String): String =
-    whole(options) { it.isThere("rpId") }.put(VERIFICATION, REQUIRED).toString()
+  /** `isForChats`: the passkey is asked for its secret. An ordinary sign-in makes none. */
+  fun asking(options: String, isForChats: Boolean): String {
+    val given = whole(options) { it.isThere("rpId") }.put(VERIFICATION, REQUIRED)
+    return given.put(EXTENSIONS, if (isForChats) salted() else JSONObject()).toString()
+  }
 
-  fun making(options: String): String {
+  /** Without `isForChats` it only says whether it could give one. */
+  fun making(options: String, isForChats: Boolean): String {
     val given = whole(options) { given ->
       val user = given.optJSONObject("user")
       given.optJSONObject("rp")?.isThere("id") == true &&
@@ -24,7 +29,8 @@ internal object PasskeyRequest {
         user.isThere("name")
     }
     val chosen = given.optJSONObject(SELECTION) ?: JSONObject()
-    return given.put(SELECTION, chosen.put(VERIFICATION, REQUIRED)).toString()
+    given.put(SELECTION, chosen.put(VERIFICATION, REQUIRED))
+    return given.put(EXTENSIONS, if (isForChats) salted() else prf(JSONObject())).toString()
   }
 
   private fun whole(options: String, isWhole: (JSONObject) -> Boolean): JSONObject {
@@ -32,9 +38,11 @@ internal object PasskeyRequest {
     if (given == null || !given.isThere("challenge") || !isWhole(given)) {
       throw CodeException("malformed")
     }
-    val salt = JSONObject().put("eval", JSONObject().put("first", SALT))
-    return given.put("extensions", JSONObject().put("prf", salt))
+    return given
   }
+
+  private fun salted() = prf(JSONObject().put("eval", JSONObject().put("first", SALT)))
+  private fun prf(input: JSONObject) = JSONObject().put("prf", input)
 }
 
 /** A text that is not empty. */
