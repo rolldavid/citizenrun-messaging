@@ -726,6 +726,43 @@ describe('a server that has only the older part of a chat', () => {
     expect(await ann.reads(chat)).not.toContain('other: lost');
     expect(await unread(ben, chat)).toContain('lost');
   });
+  it('has less of it, and a text she never had is not read because she read her own after it', async () => {
+    const { ann, ben, chat } = await pair();
+    // Ben hears nothing for a while. What Ann writes then takes the place his next text gets later.
+    const { office } = world;
+    const before = structuredClone(office.chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    office.hasFrames = false;
+    await ann.write(chat, 'hers');
+    await world.settled();
+    office.chats.set(chat, before);
+    await ben.write(chat, 'his');
+    await world.settled();
+    const placeOf = async (who: Device, body: string): Promise<number | null> => {
+      const lines = await who.engine.kept.lines(chat);
+      const found = lines
+        .map(({ line }) => line)
+        .find(
+          (line) =>
+            line.type === 'text' && line.content?.t === 'text' && line.content.body === body,
+        );
+      return found?.place ?? null;
+    };
+    expect(await placeOf(ben, 'his')).toBe(await placeOf(ann, 'hers'));
+    // The second one says that she has read up to the first one, which stands above his.
+    office.hasFrames = true;
+    await ann.write(chat, 'next');
+    await ann.engine.sync();
+    await ann.write(chat, 'after');
+    await hours(1, ben, ann);
+    expect(await ben.reads(chat)).toContain('other: after');
+    await lose(chat);
+    await ann.write(chat, 'in another chat');
+    await hours(3, ann, ben);
+    const hers = await ann.reads(await ann.engine.begin(ben.account));
+    expect(hers.filter((line) => line === 'other: his')).toHaveLength(1);
+  });
+
   // The text that came to the same place has none on his own screen, and it is the one she names.
   it('has less of it, and a text that another one stands for says that it may not have been read', async () => {
     const { ann, ben, chat } = await pair();

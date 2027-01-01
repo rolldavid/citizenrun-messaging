@@ -539,7 +539,9 @@ export class Reader {
 
   /**
    * How far the other one of two people had read when they wrote this. The word stands inside the text, so
-   * no server makes it say more. Where another text stands at that place here, it says nothing.
+   * no server makes it say more. Where another text stands at that place here, it says nothing. Nor does a
+   * text of their own: after the server was set back, one of this person may stand before it that never came
+   * to them. Of those `readOfOther` tells.
    */
   async #hadRead(move: Move, chat: Uuid, text: OpenedText): Promise<void> {
     const { authorRead, from } = text;
@@ -555,7 +557,9 @@ export class Reader {
     if (here?.type === 'text' && !isNamed(here, message, mark)) return;
     // A place that is not before the text itself is one of a chat that has less since then.
     const isBefore = at < text.place;
-    if (isBefore && at > (move.chat(chat)?.answered ?? 0)) move.changeChat(chat, { answered: at });
+    const isOwn = here?.type === 'text' && here.from.account === this.#core.device.account;
+    if (isOwn && isBefore && at > (move.chat(chat)?.answered ?? 0))
+      move.changeChat(chat, { answered: at });
     await this.#theyHad(move, chat, authorRead);
   }
   /** Whatever was in doubt about this very text, they had it. Gives its place. */
