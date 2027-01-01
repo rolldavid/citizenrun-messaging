@@ -300,6 +300,47 @@ describe('a piece that does not open for a while', () => {
     expect(await stateOf(ann)).toMatchObject({ state: 'ready', closed: 1, isFull: false });
     expect((await inCopy(ann, true)).texts.toSorted()).toEqual(['one', 'three', 'two']);
   });
+
+  // What it had is written once more meanwhile, so the text stands in two pieces. It opens again under the next key.
+  it.each([
+    { isLate: false, isClosedBetween: false },
+    { isLate: false, isClosedBetween: true },
+    { isLate: true, isClosedBetween: false },
+    { isLate: true, isClosedBetween: true },
+  ])(
+    'loses what was deleted here in that time (written again before: $isLate, closed in between: $isClosedBetween)',
+    async ({ isLate, isClosedBetween }) => {
+      const { ann, ben, chat } = await talk();
+      await ann.engine.places.addPasskey(ann.touch(1));
+      const wrong = await ben.write(chat, 'a mistake');
+      await world.pass(60);
+      expect((await inCopy(ann)).texts).toContain('a mistake');
+      const { copy, good } = await unreadable(ann, () => ben.write(chat, 'three'));
+      await world.pass(isLate ? 600 : 1);
+      await ben.engine.remove(ben.shown(chat), wrong);
+      await world.pass(600);
+      expect((await stateOf(ann)).closed).toBeGreaterThan(0);
+      expect((await inCopy(ann, true)).texts).not.toContain('a mistake');
+      if (isClosedBetween) {
+        ann.kill();
+        await ann.restart();
+        await world.pass(60);
+      }
+      for (const [number, piece] of good) copy.pieces.set(number, piece);
+      copy.isDue = true;
+      await ben.write(chat, 'four');
+      await world.pass(600);
+      expect(await stateOf(ann)).toMatchObject({ state: 'ready', closed: 0 });
+      expect((await inCopy(ann)).texts).not.toContain('a mistake');
+      ann.kill();
+      const fresh = await world.device('ann', 'New browser');
+      await fresh.engine.places.comeBack(fresh.touch(1), null);
+      await world.pass(600);
+      const shown = await fresh.reads(chat);
+      expect(shown).toContain('other: three');
+      expect(shown.join()).not.toContain('a mistake');
+    },
+  );
 });
 
 describe('two devices and one copy', () => {

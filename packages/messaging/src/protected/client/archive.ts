@@ -720,9 +720,9 @@ export class Archive {
         done.push(due);
         continue;
       }
-      if (this.#hasClosed() && !this.#at.has(due.id)) held.push(due);
-      else if (await this.#planDrop(plan, due.id)) done.push(due);
-      else break;
+      if (!(await this.#planDrop(plan, due.id))) break;
+      // A piece that does not open now may have it as well: once it opens it leaves that one too.
+      (this.#hasClosed() ? held : done).push(due);
     }
     if (plan.pieces.size === 0 && !this.#wantsFront) {
       if (done.length + held.length + said.length === 0) return false;
