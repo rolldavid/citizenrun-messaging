@@ -1,4 +1,5 @@
 import type { HistoryLine, OwnChatNote, UnixSeconds, Uuid } from '../types.ts';
+import { orderOfCopied } from './archive-lines.ts';
 import { fromBase64Url } from './bytes.ts';
 import { isSameText } from './content.ts';
 import type { Move } from './kept.ts';
@@ -7,9 +8,6 @@ import type { ChatRow, TextRow } from './rows.ts';
 
 // What a device that came back takes over from the sealed copy: the chats first, so that nobody who writes is
 // a stranger, and then the texts, the newest first.
-
-/** Texts from the copy have no place in the chat as it is now. They stand above all of it, by their time. */
-const ABOVE_ALL = 10_000_000_000;
 
 /** Null: there is nobody in it who could be named. */
 function chatFrom(note: OwnChatNote): ChatRow | null {
@@ -70,7 +68,7 @@ export async function recallText(
   }
   const { message, time, replyTo, replyMark = null, mark = null, content } = line;
   const isOwn = line.from === account;
-  const order = time - ABOVE_ALL + Math.min(at, 9_999) / 10_000;
+  const order = orderOfCopied(line, chat, at);
   const text: TextRow = {
     type: 'text',
     ...{ key: known.key, chat, message, time, replyTo, replyMark, content },

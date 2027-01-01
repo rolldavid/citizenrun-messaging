@@ -107,8 +107,11 @@ export interface ProtectedChats {
    * "Start fresh", when `device` says that this one is new and there are others, or that the list of the
    * devices is forged. Every other device is disconnected by it; this one keeps what it has read. The server wants a sign-in
    * of the last minutes, and refuses with `recent_sign_in_required` otherwise.
+   *
+   * "Start private chats", where `device` says that there is no list (`hasNoList`): with `isFirst`. That one gives
+   * nothing up, and fails with `begun_elsewhere` when another device has begun the list since: show `device` again.
    */
-  startFresh: (ask: null) => Promise<null>;
+  startFresh: (ask: { isFirst: true } | null) => Promise<null>;
 
   /**
    * On a new device: the code to show, as a QR code alone. It lets this device read everything, so it is
@@ -283,8 +286,8 @@ export function chatsOf(engine: Engine): ProtectedChats {
       const { matches } = await engine.compare(person, code);
       return { matches, person: await personOf(person) };
     },
-    async startFresh() {
-      await engine.startFresh();
+    async startFresh(ask) {
+      await engine.startFresh(ask?.isFirst === true);
       return null;
     },
     showCode: () => engine.showCode(),
