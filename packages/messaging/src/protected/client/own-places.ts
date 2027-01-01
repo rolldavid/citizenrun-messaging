@@ -195,7 +195,9 @@ export class OwnPlaces {
   async removeWanted(): Promise<void> {
     for (const device of await this.#leaving()) {
       try {
-        await this.#removeNow(device);
+        const { passkeys } = await this.#core.recovery.state(this.#now());
+        const isPasskey = passkeys.some((one) => one.device === device);
+        await (isPasskey ? this.#removePasskeyNow(device) : this.#removeNow(device));
       } catch (error) {
         if (!isLasting(error) && !(error instanceof Stays)) throw error;
       }
@@ -218,11 +220,6 @@ export class OwnPlaces {
   }
   async #removeNow(device: Uuid): Promise<void> {
     const isSelf = device === this.#core.device.device;
-    const wantsNoMore = (): Promise<void> =>
-      this.#kept.move((move) => {
-        move.put('notes', keyOf(device), '', 0, null);
-        return Promise.resolve();
-      });
     const isThere = async (): Promise<boolean> => {
       if (isSelf) {
         // What is signed cannot be taken back. So nothing is while the server does not answer.
@@ -243,12 +240,18 @@ export class OwnPlaces {
       }, isThere);
       await this.#touch.letGo();
       // The wish to leave stands until nothing is left here, also when the application is closed in between.
-      if (!isSelf) await wantsNoMore();
+      if (!isSelf) await this.#wantsNoMore(device);
     } catch (error) {
       // A no is a no: the person hears it, and presses again if they still want it.
-      if (isLasting(error)) await wantsNoMore();
+      if (isLasting(error)) await this.#wantsNoMore(device);
       throw error;
     }
+  }
+  #wantsNoMore(one: Uuid): Promise<void> {
+    return this.#kept.move((move) => {
+      move.put('notes', keyOf(one), '', 0, null);
+      return Promise.resolve();
+    });
   }
   async mustBeActive(): Promise<void> {
     if (!(await this.#devices.ready()) || this.#devices.state !== 'active') {
@@ -340,18 +343,39 @@ export class OwnPlaces {
    */
   async removePasskey(passkey: Uuid): Promise<void> {
     await this.mustBeActive();
+    try {
+      await this.#removePasskeyNow(passkey);
+    } catch (error) {
+      if (isWaitAfterReturn(error)) {
+        // It goes by itself after that hour, also when a change with a touch takes its number before.
+        await this.#wantsGone(passkey);
+        const own = this.#with.own();
+        if (own !== null) this.#with.putOff(own, error.afterSeconds);
+      }
+      throw error;
+    }
+  }
+  async #removePasskeyNow(passkey: Uuid): Promise<void> {
     const isThere = async (): Promise<boolean> =>
       (await this.#core.recovery.state(this.#now())).passkeys.some(
         ({ device }) => device === passkey,
       );
     await this.#seeCopy();
-    await this.#steps.do(async (move) => {
-      const { entry, copy } = move.took(
-        await this.#touch.sign((touch) => this.#core.recovery.remove(passkey, this.#now(), touch)),
-      );
-      return { do: 'remove', entry, copy, off: passkey };
-    }, isThere);
-    await this.#touch.letGo();
+    try {
+      await this.#steps.do(async (move) => {
+        const { entry, copy } = move.took(
+          await this.#touch.sign((touch) =>
+            this.#core.recovery.remove(passkey, this.#now(), touch),
+          ),
+        );
+        return { do: 'remove', entry, copy, off: passkey };
+      }, isThere);
+      await this.#touch.letGo();
+      await this.#wantsNoMore(passkey);
+    } catch (error) {
+      if (isLasting(error)) await this.#wantsNoMore(passkey);
+      throw error;
+    }
     this.#archive.doubt();
     this.#with.wantRound();
   }
@@ -397,8 +421,11 @@ export class OwnPlaces {
     return returned && { until: returned.until, passkey: await this.#passkeyOfReturn() };
   }
   /** The passkey that is being taken off: the server has not said yes yet. */
-  leavingPasskey(): Promise<Uuid | null> {
-    return this.#steps.leavingPasskey();
+  async leavingPasskey(): Promise<Uuid | null> {
+    const leaving = await this.#leaving();
+    const { passkeys } = await this.#core.recovery.state(this.#now());
+    const wanted = passkeys.find(({ device }) => leaving.includes(device));
+    return (await this.#steps.leavingPasskey()) ?? wanted?.device ?? null;
   }
   /** What a screen shows of the own devices and of the copy has changed: each page is told once. */
   async tellOfOwn(): Promise<void> {

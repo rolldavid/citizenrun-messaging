@@ -127,6 +127,8 @@ describe('a device that leaves', () => {
 
   it('keeps what it has when another device took it off', async () => {
     const { phone, web, chat } = await three();
+    // For an hour only the one that came back changes the list.
+    await world.pass(3_600);
     await chatsOf(phone.engine).removeDevice({ device: web.id });
     await world.pass(300);
     expect((await chatsOf(web.engine).device(null)).state).toBe('removed');

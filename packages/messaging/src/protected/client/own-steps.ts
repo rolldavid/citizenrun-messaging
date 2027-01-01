@@ -68,6 +68,8 @@ export type StepsWith = {
   /** The words a new device waits for. */
   welcome: (move: Move, own: Uuid) => Promise<void>;
   retryLater: (afterSeconds: number | null) => void;
+  /** A passkey stands beside the next change. */
+  isTouched: () => boolean;
 };
 
 export class OwnSteps {
@@ -105,7 +107,8 @@ export class OwnSteps {
    *
    * One number of a list has one entry: whoever signs two, for whatever reason, stands there as somebody
    * whose list was forged. So the same bytes go again until the server has answered, and one it has
-   * refused is given up only when the person asks for something once more.
+   * refused is given up only when the person asks for something once more. The same goes for one it has put off,
+   * when the person has touched a passkey since.
    */
   async do(
     sign: (move: Move, own: Uuid) => Promise<SignedStep>,
@@ -114,8 +117,13 @@ export class OwnSteps {
     const own = this.#with.own();
     if (own === null) throw new ProtectedError('device_not_active');
     const work = async (): Promise<void> => {
-      await this.#settleStep(own).catch((error: unknown) => {
-        if (!isRefused(error)) throw error;
+      await this.#settleStep(own).catch(async (error: unknown) => {
+        if (isRefused(error)) return;
+        // In the hour after a return the server takes at once what a passkey stands beside. It has just said that it
+        // stored nothing of this one.
+        const step = this.#untaken;
+        if (step === null || !isWaitAfterReturn(error) || !this.#with.isTouched()) throw error;
+        await this.#dropStep(own, step, true);
       });
       for (let tries = 0; tries < CLIENT_PACE.triesInARow; tries += 1) {
         // Keys of the own group that are on their way go first.

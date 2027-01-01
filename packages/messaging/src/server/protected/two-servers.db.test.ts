@@ -444,6 +444,83 @@ describe('the server of the tests and the one there is', () => {
     expect(differ.flat()).toEqual([]);
   });
 
+  it('let nobody else change a list for an hour after somebody came back, but beside a touch', async () => {
+    const HOUR = 3_600;
+    const all: unknown[] = [];
+    for (const side of [real(), pretended()]) {
+      const { world } = side;
+      open.push(world);
+      const ann = await world.device('ann');
+      const names = new Map<Uuid, string>([[ann.id, 'phone']]);
+      const link = async (name: string): Promise<Device> => {
+        const web = await world.device('ann', name);
+        const { text } = await chatsOf(web.engine).showCode(null);
+        const { request } = await chatsOf(ann.engine).readCode({ text });
+        await chatsOf(ann.engine).connect({ request });
+        await world.pass(60);
+        names.set(web.id, name);
+        return web;
+      };
+      const [web, tablet, laptop] = [
+        await link('browser'),
+        await link('tablet'),
+        await link('laptop'),
+      ];
+      await ann.engine.places.addPasskey(ann.touch(1));
+      await world.pass(14 * 24 * HOUR);
+      const other = await world.device('ann', 'other');
+      await other.engine.places.comeBack(other.touch(1), null);
+      names.set(other.id, 'other');
+      await world.pass(60);
+      const said: string[] = [];
+      const tell = async (what: string, asked: Promise<unknown>): Promise<void> => {
+        const answer = await asked.then(
+          () => 'yes',
+          (error: unknown) => {
+            const { code, reason } = error as { code?: string; reason?: string | null };
+            return reason ?? code ?? 'failed';
+          },
+        );
+        await world.pass(10);
+        const list = (await chatsOf(ann.engine).devices(null)).map(
+          ({ device }) => names.get(device) ?? 'fresh',
+        );
+        said.push(`${what}: ${answer}; ${list.join(' ')}`);
+      };
+      const touch = (who: Device) => who.engine.places.checkPasskey(who.touch(1));
+      const remove = (who: Device, one: Device) =>
+        chatsOf(who.engine).removeDevice({ device: one.id });
+      await tell('another one', remove(ann, web));
+      await tell('the same once more', remove(ann, web));
+      await touch(ann);
+      await tell('beside a touch', remove(ann, web));
+      await tell('the one that came back', remove(ann, other));
+      await tell('itself', chatsOf(tablet.engine).leave({ withoutCopy: true }));
+      await tell('a passkey more', ann.engine.places.addPasskey(ann.touch(2)));
+      const fresh = await world.device('ann', 'fresh');
+      await tell('a new beginning', chatsOf(fresh.engine).startFresh(null));
+      await touch(other);
+      await tell('by the one that came back', remove(other, laptop));
+      await world.pass(HOUR);
+      await tell('after the hour', Promise.resolve());
+      all.push(said);
+    }
+    expect(all[1]).toEqual(all[0]);
+    expect(all[0]).toEqual([
+      'another one: wait_after_return; phone browser tablet laptop other',
+      'the same once more: wait_after_return; phone browser tablet laptop other',
+      'beside a touch: yes; phone tablet laptop other',
+      'the one that came back: wait_after_return; phone tablet laptop other',
+      'itself: yes; phone laptop other',
+      // Whoever goes by itself leaves no new key for the copy, and nobody makes one in that hour.
+      'a passkey more: copy_key_unavailable; phone laptop other',
+      'a new beginning: wait_after_return; phone laptop other',
+      'by the one that came back: yes; phone other',
+      // The new beginning has waited, and went by itself.
+      'after the hour: yes; fresh',
+    ]);
+  });
+
   it('move the number of the lists with the first keys of a device, and with no later ones', async () => {
     const all: unknown[] = [];
     for (const side of [real(), pretended()]) {
