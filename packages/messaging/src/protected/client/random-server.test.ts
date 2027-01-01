@@ -1320,4 +1320,10 @@ describe('a run that broke a rule before', () => {
     6054, 7216, 6001833, 6003474, 6007249, 6007266, 6011964, 6014661, 30001507, 30002693, 30003705,
     30004771, 30009405, 30009625, 30010947,
   ])('keeps every rule now: seed %s', (seed) => keepsEveryRule(seed, true), 20_000);
+  // Since the server may be set back to an earlier day, the same number is another run.
+  it.each([
+    40200398, 40200696, 40200825, 40201497, 50001132, 50005842, 50006064, 50006325, 50006472,
+    50006580, 50007750, 50008650, 50008974, 50010066, 50010423, 50011020, 50011350, 50012580,
+    50014473, 50005721, 50009174, 50012594, 50013154,
+  ])('keeps every rule now, and was set back: seed %s', (seed) => keepsEveryRule(seed), 20_000);
 });
