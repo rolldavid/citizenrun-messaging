@@ -645,6 +645,27 @@ describe('a server that has only the older part of a chat', () => {
     expect(await ann.reads(chat)).not.toContain('other: lost');
     expect(await unread(ben, chat)).toContain('lost');
   });
+  // The text that came to the same place has none on his own screen, and it is the one she names.
+  it('has less of it, and a text that another one stands for says that it may not have been read', async () => {
+    const { ann, ben, chat } = await pair();
+    const { chats } = world.office;
+    const before = structuredClone(chats.get(chat));
+    if (before === undefined) throw new Error('The server has no such chat.');
+    ann.kill();
+    await ben.write(chat, 'lost');
+    world.office.hasFrames = false;
+    chats.set(chat, before);
+    await ben.write(chat, 'in its place');
+    world.office.hasFrames = true;
+    await ann.restart();
+    await hours(1, ann, ben);
+    for (const body of ['an answer', 'another']) {
+      await ann.write(chat, body);
+      await hours(1, ann, ben);
+    }
+    expect(await ann.reads(chat)).not.toContain('other: lost');
+    expect(await unread(ben, chat)).toContain('lost');
+  });
   // The places these get were passed. Two wait together, and the third is written when they have gone.
   it('has less of it, and what is written then stands and goes on in the order it was written in', async () => {
     const { ann, ben, chat } = await pair();

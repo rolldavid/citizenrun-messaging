@@ -17,6 +17,7 @@ import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
 import {
+  UNPLACED,
   CHANGE_IS_IN,
   TAKEN_BACK,
   hasMark,
@@ -571,6 +572,24 @@ export class Reader {
     return text.place;
   }
   /**
+   * Where something of this person stands that has no place of its own: a text by its order on the screen, a
+   * word that takes a text back by what was noted when it went.
+   */
+  async #standsAt(
+    move: Move,
+    chat: Uuid,
+    { message, mark }: { message: Uuid; mark: Hash | null },
+  ): Promise<number | null> {
+    const text = await move.ownText(message);
+    if (text === null) {
+      const word = await move.get('notes', keyOfTold(chat, message));
+      return typeof word === 'number' ? word : null;
+    }
+    if (text.chat !== chat || !isNamed(text, message, mark)) return null;
+    const order = await orderOf(move, text);
+    return order > 0 && order < UNPLACED ? Math.floor(order) : null;
+  }
+  /**
    * The newest own text the other one had read, and how many had never come to them up to there. Which ones
    * nobody can say: those since the last word of that device are in doubt when there are more than before.
    */
@@ -581,7 +600,8 @@ export class Reader {
   ): Promise<void> {
     if (readOfOther === null) return;
     const known = missed[from.device];
-    const place = await this.#theyHad(move, chat, readOfOther);
+    const had = await this.#theyHad(move, chat, readOfOther);
+    const place = had ?? (await this.#standsAt(move, chat, readOfOther));
     const saidFor = Math.max(missedWords[from.device] ?? 0, known?.count ?? 0);
     const sayAgain = async (): Promise<void> => {
       if (missedOfOther <= saidFor) return;
@@ -595,10 +615,12 @@ export class Reader {
     if (place === null) return sayAgain();
     const before = known ?? { count: 0, place };
     if (missedOfOther > before.count) {
-      const since = { ...(known === undefined ? {} : { after: known.place }), before: place };
+      // After the server was set back two may stand at one place: the other one of them is in doubt as well.
+      const since = { ...(known === undefined ? {} : { after: known.place }), before: place + 0.5 };
       for (const { order, line } of await move.lines(chat, since)) {
         const isOwn = line.type === 'text' && line.from.account === this.#core.device.account;
         if (!isOwn || line.state !== 'sent' || line.isUnsure != null) continue;
+        if (line.message === readOfOther.message) continue;
         move.putText({ ...line, isUnsure: 'end' }, order);
       }
       if (known === undefined || place > known.place) await sayAgain();
