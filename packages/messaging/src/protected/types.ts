@@ -945,8 +945,6 @@ export type OpenedText = {
    * that this device does not know yet has arrived.
    */
   missedOfOther: number;
-  /** The newest log state the sender has seen; compared already when this device knew that epoch. */
-  logState: LogState | null;
   /** The sender's own list is newer than the one known here: it is fetched before anything is sent. */
   newerLists: boolean;
   /**
@@ -1321,15 +1319,16 @@ export type RecoveredDevice = Moved & {
 // ---------------------------------------------------------------------------------------------------
 // The log
 
-/** A state as the log signed it. The core checks the signature and nobody else has to. */
 /** What somebody named in a text. It is that person's word: the log has not confirmed it. */
 export type NamedLogState = {
+  /** Of the log this application goes by. Of the root a text says the first 28 bytes. */
   state: LogState;
   chat: Uuid;
   account: Uuid;
   /** Since when a word of this person waits for the log. */
   since: UnixSeconds;
 };
+/** A state as the log signed it. The core checks the signature and nobody else has to. */
 export type SignedLogState = {
   state: LogState;
   /** When this was the newest state, by the log's word. */

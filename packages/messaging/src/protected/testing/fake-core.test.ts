@@ -228,16 +228,16 @@ const bodies = (items: Awaited<ReturnType<Device['read']>>): (string | null)[] =
     .filter((item): item is OpenedText => item.type === 'text')
     .map((item) => (item.content.t === 'text' ? item.content.body : item.content.t));
 
-async function device(server: Server, account: Uuid): Promise<Device> {
+async function device(server: Server, account: Uuid, log = LOG): Promise<Device> {
   const open = fakeCores();
-  const core = await open({ account, deviceClass: 'ios', keep: 'trusted', records: [], log: LOG });
+  const core = await open({ account, deviceClass: 'ios', keep: 'trusted', records: [], log });
   const made = new Device(core, server);
   made.keep((await core.begin(NOW)).writes);
   return made;
 }
 
-async function first(server: Server, account: Uuid): Promise<Device> {
-  const made = await device(server, account);
+async function first(server: Server, account: Uuid, log = LOG): Promise<Device> {
+  const made = await device(server, account, log);
   await made.publish((await made.core.lists.first(NOW)).entry);
   await made.start(account, 'own', []);
   return made;
@@ -254,10 +254,10 @@ function cutFor(invitation: Invitation | null, to: Device) {
   return { welcome, secrets, roster, tree: invitation.tree.map((piece) => piece.bytes) };
 }
 
-async function pair() {
+async function pair(ofBen = LOG) {
   const server = new Server();
   const ann = await first(server, ANN);
-  const ben = await first(server, BEN);
+  const ben = await first(server, BEN, ofBen);
   await ann.learn(BEN);
   await ben.learn(ANN);
   const { packages } = await ben.core.packages.make(1, false, NOW);
@@ -1912,7 +1912,8 @@ describe('the core of tests', () => {
     const { ann, ben, server } = await pair();
     server.epoch = 2;
     await ann.learn(BEN);
-    const { state } = ann.proof(ANN);
+    const { epoch, root } = ann.proof(ANN).state;
+    const state = { epoch, root: root.slice(0, 56) };
     await ann.send(CHAT, say('one'));
     await ann.send(CHAT, say('two'));
     expect(bodies(await ben.read(CHAT))).toEqual(['one', 'two']);
@@ -1925,6 +1926,27 @@ describe('the core of tests', () => {
     expect(await ben.core.log.unsettled()).toEqual([]);
     await ann.send(CHAT, say('three'));
     await expect(ben.read(CHAT)).rejects.toMatchObject({ code: 'log_split' });
+  });
+
+  it('passes over the state of another log, whatever its root is', async () => {
+    const other = fakeLogKeys(
+      { epoch: 0, root: fakeHash('root of theirs') },
+      new Uint8Array(32).fill(7),
+    );
+    const { ann, ben, server } = await pair(other);
+    await saysYes(ben.core, CHAT);
+    for (const epoch of [2, 3]) {
+      server.epoch = epoch;
+      await ann.learn(BEN);
+      await ann.send(CHAT, say(`epoch ${String(epoch)}`));
+      expect(bodies(await ben.read(CHAT))).toContain(`epoch ${String(epoch)}`);
+      const state = { epoch: epoch + 1, root: fakeHash('a root of theirs') };
+      await ben.core.log.settle(fakeLogState(state, NOW));
+      await ben.send(CHAT, say('and back'));
+      expect(bodies(await ann.read(CHAT))).toContain('and back');
+    }
+    expect(await ben.core.log.unsettled()).toEqual([]);
+    expect(await ann.core.log.unsettled()).toEqual([]);
   });
 
   it('finds what somebody else wrote under the own name', async () => {
