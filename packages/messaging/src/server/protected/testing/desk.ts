@@ -14,6 +14,9 @@ import type {
 } from '../../../protected/testing/office.ts';
 import type {
   ChangeBody,
+  CopyBody,
+  CopyKeyAnswer,
+  CopyPieceAnswer,
   DeviceListAnswer,
   InvitationBody,
   ProtectedRoute,
@@ -26,6 +29,24 @@ import type {
 } from '../../../protected/types.ts';
 import type { Db, Tx } from '../../store/database.ts';
 import { directWrites } from '../../store/direct-writes.ts';
+import {
+  COPY_WRITE_BYTES,
+  readCopies,
+  readCopyFronts,
+  readCopyPieces,
+  readKeysOfCopy,
+  readListOfCopy,
+  readSigningKeys,
+  writeCopyPieces,
+} from '../copy.ts';
+import type {
+  CopyIn,
+  CopyReader,
+  StoredCopy,
+  StoredCopyKey,
+  StoredCopyPiece,
+  StoredSigningKey,
+} from '../copy.ts';
 import {
   DeviceIdTakenError,
   deviceLists,
@@ -90,6 +111,8 @@ const SAID: Readonly<Record<string, readonly [number, string]>> = {
   device_not_active: [403, 'device_not_active'],
   messages_not_allowed: [403, 'messages_not_allowed'],
   cannot_write: [403, 'room_restricted'],
+  copy_invalid: [400, 'copy_invalid'],
+  passkey_touch_required: [403, 'passkey_touch_required'],
   awaiting_reply: [422, 'awaiting_reply'],
   id_out_of_window: [422, 'id_out_of_window'],
   file_missing: [422, 'upload_invalid'],
@@ -98,10 +121,37 @@ const SAID: Readonly<Record<string, readonly [number, string]>> = {
   protected_paused: [503, 'protected_paused'],
 };
 const no = (code: string): never => refuse(...(SAID[code] ?? ([409, code] as const)));
-const took = <T extends { ok: boolean }>(answer: T): Extract<T, { ok: true }> =>
-  answer.ok ? (answer as Extract<T, { ok: true }>) : no((answer as T & { code: string }).code);
+const took = <T extends { ok: boolean }>(answer: T): Extract<T, { ok: true }> => {
+  if (answer.ok) return answer as Extract<T, { ok: true }>;
+  const { code, seconds } = answer as T & { code: string; seconds?: number };
+  if (seconds !== undefined) throw new ServerRefusal(429, code, seconds);
+  return no(code);
+};
 const bytesOf = (text: string): Uint8Array => fromBase64Url(text) ?? refuse(400, 'invalid_request');
 const RACE_ATTEMPTS = 3;
+/** What an application gives of a copy at once. */
+const FRONTS_AT_ONCE = 128 * 1024;
+const PIECES_AT_ONCE = 512 * 1024;
+
+const copyIn = (copy: CopyBody | undefined): CopyIn =>
+  copy === undefined
+    ? null
+    : { ...copy, keys: copy.keys.map(({ to, sealed }) => ({ to, sealed: bytesOf(sealed) })) };
+const keyOut = ({ version, to, sealed, until }: StoredCopyKey): CopyKeyAnswer => ({
+  ...{ version, to, sealed: toBase64Url(sealed) },
+  until: until?.toISOString() ?? null,
+});
+const signingKeyOut = ({ id, sealed, until }: StoredSigningKey) => ({
+  ...{ id, sealed: toBase64Url(sealed) },
+  until: until?.toISOString() ?? null,
+});
+/** No client writes a piece that is an object of its own. */
+const pieceOut = ({ number, revision, key, bytes, data }: StoredCopyPiece): CopyPieceAnswer => ({
+  ...{ number, revision, key, bytes, url: null },
+  data: data === null ? null : toBase64Url(data),
+});
+/** What was sealed after the newest key somebody has is not for them. */
+const newestKey = ({ keys }: StoredCopy): number => keys[0]?.version ?? 0;
 
 const textIn = (text: TextBody): TextIn => ({ ...text, envelope: bytesOf(text.envelope) });
 const invitationIn = (invitation: InvitationBody | null): InvitationIn | null =>
@@ -157,14 +207,18 @@ export class Desk implements OfficeOfTests {
   readonly #gate = new Gate();
   readonly #sessions = new Map<Uuid, SessionOfTests>();
   readonly #asked: { account: Uuid; route: string }[] = [];
+  /** The touch of a passkey with which a session has read a key. For that it counts once. */
+  readonly #touches = new Map<Uuid, number>();
   #underWay = 0;
   readonly #name = randomUUID();
 
   readonly #rules: ReturnType<typeof rulesOf>;
+  readonly #checks: SignatureChecks;
 
   /** `checks`: of the core whose signatures come here. */
   constructor(db: Db, now: UnixSeconds, checks: SignatureChecks = testHost.checks) {
     this.db = db;
+    this.#checks = checks;
     // Several desks may stand on one database: each hears what was said through it.
     const emit: ProtectedHost['emit'] = async (tx, note) => {
       const told = JSON.stringify({ ...note, desk: this.#name });
@@ -445,6 +499,46 @@ export class Desk implements OfficeOfTests {
     };
   }
 
+  /**
+   * Who asks for a copy: the passkey this session has proved, before the device it is. `isKey`: for a key a
+   * touch counts once.
+   */
+  async #readersOf(me: SessionOfTests, isKey: boolean): Promise<CopyReader[]> {
+    const proved = me.passkey?.() ?? null;
+    const isUsed = proved !== null && this.#touches.get(me.session) === proved.touch;
+    if (isKey && proved !== null) this.#touches.set(me.session, proved.touch);
+    if (proved === null || (isKey && isUsed)) return [{ device: (await this.#at(me)).deviceId }];
+    const passkey = { credential: bytesOf(proved.credential), isRemoved: false };
+    // Whoever comes back is on no list yet.
+    const device = await this.#at(me).catch((error: unknown) => {
+      if (error instanceof ServerRefusal) return null;
+      throw error;
+    });
+    return device === null ? [passkey] : [passkey, { device: device.deviceId }];
+  }
+  /** The copies these may open, each once: that which counts first, with the newest keys somebody has. */
+  async #copiesOf(
+    accountId: Uuid,
+    readers: readonly CopyReader[],
+  ): Promise<(StoredCopy & { reader: CopyReader })[]> {
+    const found = new Map<Uuid, StoredCopy & { reader: CopyReader }>();
+    for (const reader of readers) {
+      for (const copy of await readCopies(this.db, { accountId, reader, now: this.#date() })) {
+        const other = found.get(copy.id);
+        if (other === undefined || newestKey(other) < newestKey(copy)) {
+          found.set(copy.id, { ...copy, reader });
+        }
+      }
+    }
+    return [...found.values()].sort(
+      (one, two) => Number(one.asideUntil !== null) - Number(two.asideUntil !== null),
+    );
+  }
+  async #copyOf(me: SessionOfTests, id: string | undefined, isKey: boolean) {
+    const copies = await this.#copiesOf(me.account, await this.#readersOf(me, isKey));
+    return copies.find((one) => one.id === id) ?? no('not_found');
+  }
+
   #shared(accountId: Uuid, people: readonly Uuid[]): Promise<Set<string>> {
     return peopleShared(this.db, { accountId, people, sees: testHost.store.visibleTo });
   }
@@ -470,6 +564,14 @@ export class Desk implements OfficeOfTests {
           sessionId: me.session,
           entry: bytesOf(body.entry),
           expected: body.expected,
+          copy: copyIn(body.copy),
+          passkey:
+            body.passkey === undefined
+              ? null
+              : {
+                  credential: bytesOf(body.passkey.credential),
+                  sealed: bytesOf(body.passkey.sealed),
+                },
           now: this.#date(),
         }),
       );
@@ -481,6 +583,7 @@ export class Desk implements OfficeOfTests {
         sessionId: me.session,
         entry: bytesOf(body.entry),
         signedInAt: new Date((this.signedInAt ?? this.now) * 1_000),
+        copy: copyIn(body.copy),
         now: this.#date(),
       };
       const done = await this.#write((tx) => this.#rules.resetIdentity(tx, input));
@@ -539,6 +642,7 @@ export class Desk implements OfficeOfTests {
           expected: body.expected,
           answer: bytesOf(body.answer),
           lists: body.ownChange.lists,
+          copy: copyIn(body.copy),
           alongside: async (own) => {
             if (own === null) return no('not_found');
             const change = { ...changeIn(body.ownChange), lists: own.lists };
@@ -710,6 +814,77 @@ export class Desk implements OfficeOfTests {
           tokenHash,
         }),
       );
+      return null;
+    },
+    'GET /chat-copy': async (me) => {
+      const readers = await this.#readersOf(me, true);
+      const passkey = readers.find((one) => 'credential' in one);
+      const now = this.#date();
+      const asked = { accountId: me.account, now };
+      const signing =
+        passkey === undefined
+          ? []
+          : await readSigningKeys(this.db, { ...asked, credential: passkey.credential });
+      const copies = await this.#copiesOf(me.account, readers);
+      return {
+        signingKeys: signing.map(signingKeyOut),
+        copies: await Promise.all(
+          copies.map(async (copy) => {
+            const { id, version, highest, isDue, revisions, moreKeys, updatedAt, asideUntil } =
+              copy;
+            const upTo = newestKey(copy);
+            const at = { copyId: id, upTo, before: null, bytes: FRONTS_AT_ONCE, now };
+            const { fronts, more } = await readCopyFronts(this.db, at);
+            const list = asideUntil === null ? null : await readListOfCopy(this.db, id);
+            return {
+              ...{ copy: id, version, highest, isDue, revisions, moreKeys, moreFronts: more },
+              keys: copy.keys.map(keyOut),
+              fronts: fronts.map(pieceOut),
+              updatedAt: updatedAt.toISOString(),
+              asideUntil: asideUntil?.toISOString() ?? null,
+              entries: list?.map(toBase64Url) ?? null,
+            };
+          }),
+        ),
+      };
+    },
+    'GET /chat-copy/keys': async (me, { query }) => {
+      const { id: copyId, reader } = await this.#copyOf(me, query['copy'], false);
+      const at = { accountId: me.account, reader, copyId, before: Number(query['before']) };
+      const { keys, more } = await readKeysOfCopy(this.db, { ...at, now: this.#date() });
+      return { keys: keys.map(keyOut), more };
+    },
+    'GET /chat-copy/fronts': async (me, { query }) => {
+      const copy = await this.#copyOf(me, query['copy'], false);
+      const at = { copyId: copy.id, upTo: newestKey(copy), before: Number(query['before']) };
+      const asked = { ...at, bytes: PIECES_AT_ONCE, now: this.#date() };
+      const { fronts, more } = await readCopyFronts(this.db, asked);
+      return { fronts: fronts.map(pieceOut), more };
+    },
+    'GET /chat-copy/pieces': async (me, { query }) => {
+      const copy = await this.#copyOf(me, query['copy'], false);
+      const at = { copyId: copy.id, upTo: newestKey(copy), before: Number(query['before']) };
+      const limit = Number(query['limit'] ?? 50);
+      const asked = { ...at, limit, bytes: PIECES_AT_ONCE };
+      const { pieces, more } = await readCopyPieces(this.db, asked);
+      return { pieces: pieces.map(pieceOut), more };
+    },
+    'POST /chat-copy': async (me, { body: { version, from, keys } }) => {
+      const given = keys.map(({ to, sealed }) => ({ to, sealed: bytesOf(sealed) }));
+      await this.#as(me, async (tx, { id: deviceId }) => {
+        const input = { accountId: me.account, deviceId, version, from, keys: given };
+        took(await this.#rules.startCopy(tx, { ...input, now: this.#date() }));
+      });
+      return null;
+    },
+    'POST /chat-copy/pieces': async (me, { body }) => {
+      const pieces = body.pieces.map((one) => ({ ...one, data: bytesOf(one.data) }));
+      if (pieces.reduce((sum, { data }) => sum + data.length, 0) > COPY_WRITE_BYTES)
+        no('too_large');
+      await this.#as(me, async (tx, { id: deviceId }) => {
+        const by = { checks: this.#checks, accountId: me.account, deviceId, now: this.#date() };
+        took(await writeCopyPieces(tx, { ...by, pieces }));
+      });
       return null;
     },
     'POST /protected-reports': async (me, { body: { id, person } }) => {
