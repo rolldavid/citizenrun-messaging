@@ -508,6 +508,11 @@ impl Core {
                 let (revision, lines) = self.recovery_read(of.number, &of.bytes.0)?;
                 Ok(json!({ "revision": revision, "lines": lines }))
             }
+            "recovery.found" => {
+                let of: Found = read(input)?;
+                self.recovery_found(of.number, of.bytes.as_ref().map(|bytes| &bytes.0[..]))?;
+                Ok(Value::Object(Map::new()))
+            }
             "recovery.piece" => {
                 let of: Lines = read(input)?;
                 answer(self.recovery_piece(of.number, of.revision, &of.lines, of.now)?)
@@ -676,6 +681,11 @@ struct Lines {
 struct ArchiveBytes {
     number: u32,
     bytes: Raw,
+}
+#[derive(Deserialize)]
+struct Found {
+    number: u32,
+    bytes: Option<Raw>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

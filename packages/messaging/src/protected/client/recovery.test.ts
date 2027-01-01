@@ -21,7 +21,7 @@ const now = kit().start();
 const DAY = 86_400;
 let made = 0;
 const refused = (code: string) => ({ code });
-const lineOf = (chat: Uuid) => ({
+const lineOf = (chat: Uuid, body = 'hello') => ({
   a: 'text' as const,
   line: {
     chat,
@@ -29,7 +29,7 @@ const lineOf = (chat: Uuid) => ({
     from: ANN,
     time: now,
     replyTo: null,
-    content: { t: 'text', body: 'hello', files: [] } as const,
+    content: { t: 'text', body, files: [] } as const,
     files: [],
   },
 });
@@ -142,6 +142,12 @@ class World {
     const piece = await phone.does((core) => core.recovery.piece({ number, revision, lines }, now));
     expect(piece).toMatchObject({ number, revision, key: this.version });
     this.pieces.set(number, piece);
+    await this.found(phone, number);
+  }
+  /** The device hears what the server has under this number. */
+  async found(phone: Phone, number: number): Promise<void> {
+    const bytes = this.pieces.get(number)?.bytes ?? null;
+    await phone.does((core) => core.recovery.found(number, bytes));
   }
   async front(phone: Phone, data: string): Promise<void> {
     const front = await phone.does((core) => core.recovery.front(data, now));
@@ -178,7 +184,7 @@ describe('the copy of the chats', () => {
     expect(setup.passkey.credential).toBe('YQ');
     expect(setup.view).toMatchObject({ action: 'recovery_add', device, number: 2 });
     await world.take(setup.entry, setup.copy);
-    const copy = { version: 1, isKeyOld: false, front: 0 };
+    const copy = { version: 1, isKeyOld: false, front: 0, inDoubt: [] };
     const passkeys = [{ device, since: now, addedBy: phone.id, isChecked: false }];
     expect(await stateOf(phone)).toEqual({ state: 'unfinished', passkeys, copy });
     expect((await checkPasskey(phone.core, 2, setup, now)).opens).toBe(false);
@@ -464,7 +470,12 @@ describe('the copy of the chats', () => {
     await expect(second.core.recovery.open(old, now)).rejects.toMatchObject(
       refused('archive_older'),
     );
-    expect((await stateOf(second)).copy).toEqual({ version: 1, isKeyOld: false, front: null });
+    expect((await stateOf(second)).copy).toEqual({
+      version: 1,
+      isKeyOld: false,
+      front: null,
+      inDoubt: [],
+    });
   });
 
   it('fits into what a closing page can send, or says so', async () => {
@@ -474,6 +485,74 @@ describe('the copy of the chats', () => {
     await expect(phone.core.recovery.front('a'.repeat(46 * 1024), now)).rejects.toMatchObject(
       refused('archive_full'),
     );
+  });
+
+  it('holds half a megabyte of lines in one piece', async () => {
+    const { world, phone } = await World.begin();
+    const { passkey: by } = await world.addPasskey(phone, 1);
+    const long = lineOf(LINE.line.chat, 'a'.repeat(2_000));
+    const room = Math.floor((512 * 1_024 - 2) / (JSON.stringify(long).length + 1));
+    const lines = Array.from({ length: room }, () => long);
+    await world.writes(phone, 1, lines);
+    await world.front(phone, 'a large one');
+    const { phone: fresh } = await world.comesBack(by.device, 1);
+    expect((await world.read(fresh, 1)).lines).toEqual(lines);
+    const more = { number: 2, revision: 1, lines: [...lines, long] };
+    await expect(phone.core.recovery.piece(more, now)).rejects.toMatchObject(refused('malformed'));
+  });
+
+  it('uses the number of a piece again once its lines are in another one', async () => {
+    const { world, phone } = await World.begin();
+    const { passkey: by } = await world.addPasskey(phone, 1);
+    await world.writes(phone, 1, [LINE]);
+    await world.writes(phone, 2, [OTHER]);
+    await world.front(phone, 'small ones');
+    const [size, old] = [world.bytes(0).length, world.bytes(2)];
+    await world.writes(phone, 1, [LINE, OTHER]);
+    await world.front(phone, 'small ones');
+    // A line stands there twice for a while, and none is missing.
+    const { phone: between } = await world.comesBack(by.device, 1);
+    expect((await world.read(between, 1)).lines).toEqual([LINE, OTHER]);
+    expect((await world.read(between, 2)).lines).toEqual([OTHER]);
+
+    await world.writes(phone, 2, []);
+    await world.front(phone, 'small ones');
+    const next = lineOf('00000000-0000-4000-8000-000000000003');
+    await world.writes(phone, 2, [next]);
+    await world.front(phone, 'small ones');
+    expect(world.bytes(0).length).toBe(size);
+    const { phone: fresh, front } = await world.comesBack(by.device, 1);
+    expect(front?.pieces).toHaveLength(2);
+    await expect(fresh.core.recovery.read(2, old)).rejects.toMatchObject(refused('archive_older'));
+    expect((await world.read(fresh, 1)).lines).toEqual([LINE, OTHER]);
+    expect((await world.read(fresh, 2)).lines).toEqual([next]);
+  });
+
+  it('takes new texts under the numbers it has when its front is full', async () => {
+    const { world, phone } = await World.begin();
+    await world.addPasskey(phone, 1);
+    await world.writes(phone, 1, []);
+    // So much of the client's own that one more place in the index is one too many.
+    let [fits, over] = [0, 46 * 1_024];
+    while (over - fits > 1) {
+      const middle = Math.floor((fits + over) / 2);
+      const isIn = await phone.core.recovery.front('a'.repeat(middle), now).then(
+        () => true,
+        () => false,
+      );
+      if (isIn) fits = middle;
+      else over = middle;
+    }
+    const data = 'a'.repeat(fits);
+    await world.front(phone, data);
+    const one = { number: 2, revision: 1, lines: [LINE] };
+    phone.keep(await phone.core.recovery.piece(one, now));
+    const full = refused('archive_full');
+    await expect(phone.core.recovery.front(data, now)).rejects.toMatchObject(full);
+    await phone.does((core) => core.recovery.found(2, null));
+    await world.writes(phone, 1, [LINE]);
+    await world.front(phone, data);
+    expect((await world.read(phone, 1)).lines).toEqual([LINE]);
   });
 
   it('is read after a fresh start, by the passkey of then', async () => {
@@ -605,6 +684,14 @@ describe('with a stolen device on the list', () => {
     // A piece is not given up: whoever has the version may still bring it.
     const waits = refused('copy_key_unavailable');
     await expect(world.read(other, 2)).rejects.toMatchObject(waits);
+    // The check of a passkey brings a key too, and that one might open the front.
+    const { passkey, copies } = world.given(by.device);
+    const given = { passkey, copy: copies[0]?.sealed ?? new Uint8Array() };
+    const held = await hold(other.core, 1, now);
+    expect(other.keep(await other.core.recovery.check(held, given, now)).opens).toBe(true);
+    const older = refused('archive_older');
+    await expect(other.core.recovery.front('unseen', now)).rejects.toMatchObject(older);
+    await other.does((core) => core.recovery.seen(front, now));
     await world.front(other, 'goes on');
     expect((await stateOf(other)).state).toBe('ready');
     // Whoever has that version brings back what was written under it.
@@ -619,7 +706,7 @@ describe('with a stolen device on the list', () => {
     expect(all.front).toMatchObject({ data: 'all of it', pieces: [{ number: 2 }, { number: 1 }] });
   });
 
-  it('names no piece in a front that the server refused, and one that arrived once it is read', async () => {
+  it('writes no front before it is known which of its pieces the server has', async () => {
     const { world, phone, thief: other, by } = await robbed();
     await world.opens(other);
     await world.writes(phone, 2, [LINE]);
@@ -633,7 +720,20 @@ describe('with a stolen device on the list', () => {
     // Another one was faster.
     await world.writes(phone, 1, [LINE, OTHER]);
     await world.front(phone, 'faster');
+    const waits = async (...numbers: number[]) => {
+      expect((await other.core.recovery.state(now)).copy?.inDoubt).toEqual(numbers);
+      const front = other.core.recovery.front('too early', now);
+      if (numbers.length > 0) await expect(front).rejects.toMatchObject(refused('piece_in_doubt'));
+      else await front;
+    };
+    await waits(2, 3);
     await sees(other);
+    await world.read(other, 2);
+    await waits(2, 3);
+    await world.found(other, 2);
+    await waits(3);
+    await world.found(other, 3);
+    await waits();
     await world.front(other, 'goes on');
     const two = [
       { number: 2, revision: 1 },
@@ -644,11 +744,51 @@ describe('with a stolen device on the list', () => {
     // This one did arrive, and its answer was lost.
     world.pieces.set(3, await made(3, 1));
     await sees(other);
+    await waits(3);
     await world.read(other, 3);
+    await waits();
     await world.front(other, 'with the third');
     const { front, phone: back } = await world.comesBack(by.device, 1);
     expect(front?.pieces).toEqual([{ number: 3, revision: 1 }, ...two]);
     for (const number of [1, 2, 3]) await world.read(back, number);
+  });
+
+  it('does not know what became of a piece after a new key, with a front or without one', async () => {
+    for (const hasFront of [true, false]) {
+      const { world, phone } = await World.begin();
+      await world.addPasskey(phone, 1);
+      await phone.does((core) => core.recovery.seen(null, now));
+      if (hasFront) await world.front(phone, 'the chats');
+      const { recovery } = phone.core;
+      phone.keep(await recovery.piece({ number: 1, revision: 1, lines: [LINE] }, now));
+      const front = hasFront ? world.bytes(0) : null;
+      phone.keep(await recovery.turn({ from: world.version, front }));
+      expect((await recovery.state(now)).copy?.inDoubt).toEqual([1]);
+    }
+  });
+
+  it('keeps a piece that was made since the doubt about its number', async () => {
+    const { world, phone } = await robbed();
+    await phone.does((core) => core.recovery.seen(world.bytes(0), now));
+    const make = async (revision: number) =>
+      phone.keep(await phone.core.recovery.piece({ number: 2, revision, lines: [OTHER] }, now));
+    const sees = async () => phone.keep(await phone.core.recovery.seen(world.bytes(0), now));
+    const goes = async (revision: number, arrives: boolean) => {
+      const first = await make(revision);
+      await sees();
+      if (arrives) world.pieces.set(2, first);
+      // The next one is made before the client asks what became of the first.
+      const next = await make(first.revision + Number(arrives));
+      phone.keep(await phone.core.recovery.found(2, arrives ? first.bytes : null));
+      const front = phone.keep(await phone.core.recovery.front('goes on', now));
+      phone.keep(await phone.core.recovery.taken(front.revision));
+      world.pieces.set(2, next).set(0, front);
+      const { pieces } = (await sees()).front ?? {};
+      expect(pieces?.[0]).toEqual({ number: 2, revision: next.revision });
+      expect(await world.read(phone, 2)).toMatchObject({ revision: next.revision });
+    };
+    await goes(1, false);
+    await goes(2, true);
   });
 
   it('names what was made before it in a front that goes after its pieces', async () => {

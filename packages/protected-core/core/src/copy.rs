@@ -899,10 +899,14 @@ pub struct Shelf {
     pub index: Index,
     /// Pieces newer than what it names, that were read.
     pub ahead: Index,
-    /// Pieces this device made, newer than what the front names. The server may have refused them, so a look
-    /// at the front forgets them, and whoever finds one there reads it.
+    /// Pieces this device made, newer than what the front names.
     #[serde(default)]
     pub made: Index,
+    /// Those of them that the front did not name when this device looked at it, or that were made before a
+    /// new start. The server may have refused them, or taken them while its answer was lost. No front is
+    /// written before that is known: it would name what is nowhere, or leave out what is there.
+    #[serde(default)]
+    pub doubts: Index,
     /// The front this device wrote last, until the server has taken it.
     pub written: Option<(Named, Index)>,
     /// When it was written.
@@ -953,7 +957,7 @@ impl Shelf {
             None => (self.index.clone(), None),
         };
         self.set(piece.is, piece.by, index);
-        self.made.clear();
+        self.doubt();
         Ok(data)
     }
 
@@ -963,8 +967,21 @@ impl Shelf {
             return Err(Error::ArchiveOlder);
         }
         (self.is_known, self.front, self.by) = (true, None, None);
-        self.made.clear();
+        self.doubt();
         Ok(())
+    }
+    /// This device looked at what the server has.
+    pub fn doubt(&mut self) {
+        self.doubts.append(&mut self.made);
+    }
+    /// It is known what the server has under this number. What was made since the doubt has not gone there yet.
+    pub fn settle(&mut self, number: u32, was_in_doubt: bool) {
+        let of = if was_in_doubt {
+            &mut self.doubts
+        } else {
+            &mut self.made
+        };
+        of.remove(&number);
     }
 
     /// Whether this device knew another front that was as new as this one, or newer.
@@ -987,7 +1004,7 @@ impl Shelf {
         add_older(&mut index, &self.index);
         self.is_known = true;
         (self.front, self.by) = (Some(front), Some(by));
-        for newer in [&mut self.ahead, &mut self.made] {
+        for newer in [&mut self.ahead, &mut self.made, &mut self.doubts] {
             newer.retain(|number, is| index.get(number).is_none_or(|n| n.revision < is.revision));
         }
         self.index = index;
@@ -1014,6 +1031,15 @@ impl Shelf {
         let ahead = self.ahead.get(&number);
         if is_later && ahead.is_none_or(|ahead| ahead.revision <= is.revision) {
             self.ahead.insert(number, is);
+        }
+        // Its place is taken, by the very one or by another.
+        for of in [&mut self.doubts, &mut self.made] {
+            if of
+                .get(&number)
+                .is_some_and(|own| own.revision <= is.revision)
+            {
+                of.remove(&number);
+            }
         }
         Ok((is.revision, lines))
     }

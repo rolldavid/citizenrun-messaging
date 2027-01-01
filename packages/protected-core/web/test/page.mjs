@@ -219,11 +219,16 @@ async function story() {
   };
   const { opens } = await ann.keep(recovery.check(held, sealed, now));
   check('the passkey opens the recovery key', opens);
-  check('recovery is ready', (await recovery.state(now)).state === 'ready');
+  const stateIs = async (wanted, when) =>
+    check(`recovery is ${wanted} ${when}`, (await recovery.state(now)).state === wanted);
+  // Nobody could come back before the server has a front.
+  await stateIs('stale', 'while the server has no front');
   const lines = [{ a: 'text', line: { body: 'Grüße 🌍', odd: { $b: 'AA' } } }];
   const piece = await ann.keep(recovery.piece({ number: 1, revision: 1, lines }, now));
   const front = await ann.keep(recovery.front('{"$b":"🌍"}', now));
+  await stateIs('stale', 'while the front is on its way');
   await ann.keep(recovery.taken(front.revision));
+  await stateIs('ready', 'once the server has taken it');
   const restoredPhone = new Phone();
   restoredPhone.account = ann.account;
   await restoredPhone.open();
