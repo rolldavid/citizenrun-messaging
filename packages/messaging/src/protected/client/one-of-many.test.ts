@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { AskedError, oneOfMany, processLocks } from './one-of-many.ts';
+import { StoreError } from './store.ts';
 import type { Channel, Engine, Locks, OneOfMany, PagesHost } from './one-of-many.ts';
 
 // Node has the locks and the channels of a browser: the pages of these tests meet over the real ones.
@@ -73,6 +74,17 @@ function world(host: Partial<PagesHost> = {}) {
 }
 
 describe('one engine for all pages', () => {
+  it('says to every page why the store does not open', async () => {
+    const { page } = world();
+    const closed = (): Promise<never> => Promise.reject(new StoreError('part_aside'));
+    const [first, second] = [page('first', undefined, closed), page('second', undefined, closed)];
+    const why = { code: 'part_aside' };
+    await Promise.all([
+      expect(first.ask('list', null)).rejects.toMatchObject(why),
+      expect(second.ask('list', null)).rejects.toMatchObject(why),
+    ]);
+  });
+
   it('runs in one page, and answers every page', async () => {
     const { page, did, most } = world();
     const [first, second] = [page('first'), page('second')];

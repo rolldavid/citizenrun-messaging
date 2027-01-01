@@ -1,3 +1,5 @@
+import { StoreError } from './store.ts';
+
 // One core for an account and a device, however many pages are open. Two cores that both go on from the
 // same stored keys use a key twice. So one page holds the lock and runs the engine, and the others ask
 // it over a channel between the pages. When that page goes, the next one takes the lock, opens the
@@ -116,10 +118,12 @@ export function oneOfMany(input: {
     post({ is: 'here', shared: shared?.give() ?? null, by: self });
   };
   const failureOf = (error: unknown): { code: string; detail: unknown } =>
-    // The words of anything unforeseen stay here: they may hold what was asked.
+    // Why a store does not open is for the page to say. The words of anything unforeseen stay here: they may hold what was asked.
     error instanceof AskedError
       ? { code: error.code, detail: error.detail }
-      : { code: 'failed', detail: null };
+      : error instanceof StoreError
+        ? { code: error.code, detail: null }
+        : { code: 'failed', detail: null };
   const settle = (id: string, how: (asked: Asked) => void): void => {
     const asked = unanswered.get(id);
     if (asked === undefined) return;
