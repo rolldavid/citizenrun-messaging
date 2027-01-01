@@ -1796,17 +1796,29 @@ export type PhoneCore = {
    */
   storeDirectory(): Promise<string>;
   /**
-   * One window for signing in and for the chats, before any core is open. `options` is the request of WebAuthn
+   * One window for signing in and, with `isForChats`, for the chats, before any core is open. Without it the
+   * passkey is asked for no secret, and `secret` is null. `options` is the request of WebAuthn
    * as JSON without `extensions`: the module adds the salt. `answer` is what the passkey says for signing in,
    * as JSON, without the secret: that stays in the module, for one `recovery.hold` and
-   * `passkeyHeldSeconds` at most. `secret` is null when the passkey gave none; signing in works all the same.
+   * `passkeyHeldSeconds` at most, and until `forgetPasskey` or the `close` or `erase` of any core. `secret` is null
+   * when the passkey gave none; signing in works all the same. `passkey_unsupported` also when a passkey puts the
+   * secret into its answer: then nothing is given on.
    */
-  askPasskey(options: string): Promise<PasskeyGiven>;
+  askPasskey(options: string, isForChats: boolean): Promise<PasskeyGiven>;
   /**
    * The same for a new passkey, with the request to make one. `canGiveSecret`: the system says that it can.
-   * When `secret` is null all the same, `askPasskey` asks for it. False also when the system says nothing.
+   * It says so without `isForChats` as well, and makes no secret for it. When `secret` is null all the same,
+   * `askPasskey` asks for it. False also when the system says nothing.
    */
-  makePasskey(options: string): Promise<PasskeyGiven & { canGiveSecret: boolean }>;
+  makePasskey(
+    options: string,
+    isForChats: boolean,
+  ): Promise<PasskeyGiven & { canGiveSecret: boolean }>;
+  /**
+   * Wipes what is kept under this name (`secret.id`) at once: after every use, also of one that failed. A name
+   * that is not known, or that the core has taken, is no error.
+   */
+  forgetPasskey(id: string): Promise<void>;
 };
 
 // ---------------------------------------------------------------------------------------------------

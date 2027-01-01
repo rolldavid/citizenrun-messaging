@@ -18,14 +18,17 @@ struct PasskeyRequest {
   let credentials: [Data]
   /// Nil when a passkey that is there is asked.
   let person: Person?
+  /// Whether the passkey is asked for its secret. An ordinary sign-in makes none.
+  let isForChats: Bool
 
-  init(asking options: String) throws {
+  init(asking options: String, isForChats: Bool) throws {
     let given = try Self.object(options)
     try self.init(
-      given, site: given["rpId"], credentials: given["allowCredentials"], person: nil)
+      given, site: given["rpId"], credentials: given["allowCredentials"], person: nil,
+      isForChats: isForChats)
   }
 
-  init(making options: String) throws {
+  init(making options: String, isForChats: Bool) throws {
     let given = try Self.object(options)
     let site = given["rp"] as? [String: Any]
     guard let user = given["user"] as? [String: Any],
@@ -34,11 +37,12 @@ struct PasskeyRequest {
     else { throw CodeError(code: "malformed") }
     try self.init(
       given, site: site?["id"], credentials: given["excludeCredentials"],
-      person: Person(id: id, name: name, displayName: user["displayName"] as? String))
+      person: Person(id: id, name: name, displayName: user["displayName"] as? String),
+      isForChats: isForChats)
   }
 
   private init(
-    _ given: [String: Any], site: Any?, credentials: Any?, person: Person?
+    _ given: [String: Any], site: Any?, credentials: Any?, person: Person?, isForChats: Bool
   ) throws {
     guard let challenge = (given["challenge"] as? String).flatMap(Base64Url.bytes), !challenge.isEmpty,
       let site = site as? String, !site.isEmpty
@@ -52,6 +56,7 @@ struct PasskeyRequest {
     self.challenge = challenge
     self.site = site
     self.person = person
+    self.isForChats = isForChats
   }
 
   private static func object(_ text: String) throws -> [String: Any] {
