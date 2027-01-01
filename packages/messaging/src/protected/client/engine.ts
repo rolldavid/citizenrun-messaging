@@ -170,6 +170,8 @@ export class Engine {
    * for the way into a chat that did not open: whatever was deleted or declined goes by the highest one.
    */
   readonly #endsNow = new Map<Uuid, number>();
+  /** The period of a chat by the newest list of the server. */
+  readonly #periodsNow = new Map<Uuid, number>();
   /** Their next period has begun at a place this device had passed, and it is not in it yet. */
   readonly #toBeLetIn = new Set<Uuid>();
   /** Chats this very application cannot read any further. The next one that is opened tries again. */
@@ -582,9 +584,10 @@ export class Engine {
       }
     });
     news = news.filter((one) => this.#isHeard(one));
-    for (const { chat, head } of news) {
+    for (const { chat, head, period } of news) {
       this.#knowHead(chat, head);
       this.#endsNow.set(chat, head);
+      this.#periodsNow.set(chat, period);
     }
     for (const one of news) {
       const { chat, head } = one;
@@ -1404,7 +1407,11 @@ export class Engine {
       }
       // Nobody brought this device in.
       await this.#giveWay(chat, period);
-      await this.#stopFor(was, 'not_in');
+      if (was.kind === 'dm' && was.status !== null) {
+        // Nobody vouches for a period without an invitation: its number counts for nothing here.
+        const { period: own } = was.status;
+        await this.#kept.still(was, (move) => this.#putBehind(move, chat, own, place));
+      } else await this.#stopFor(was, 'not_in');
       return;
     }
     await this.#giveWay(chat, period);
@@ -1430,17 +1437,21 @@ export class Engine {
         if (trouble !== 'not_in' || row.kind === 'group') {
           move.changeChat(chat, { trouble });
         } else if (row.status !== null) {
-          await this.#kept.open(chat);
-          await this.#reader.leftBehind(move, chat, period, place);
-          // The next period goes on from here. A device that was taken out waits for the others.
-          const isBroken = move.chat(chat)?.status?.state === 'broken';
-          if (isBroken) move.changeChat(chat, { trouble: null });
+          await this.#putBehind(move, chat, period, place);
         } else {
           move.changeChat(chat, { trouble, unopened: { period, place } });
         }
       });
       return;
     }
+  }
+  /** This device was in a chat, and is not in the period that the server names there. */
+  async #putBehind(move: Move, chat: Uuid, period: number, place: number): Promise<void> {
+    await this.#kept.open(chat);
+    await this.#reader.leftBehind(move, chat, period, place);
+    // The next period goes on from here. A device that was taken out waits for the others.
+    const isBroken = move.chat(chat)?.status?.state === 'broken';
+    if (isBroken) move.changeChat(chat, { trouble: null });
   }
   /**
    * The group is not one of the two people the server named. What this person has written there was for
@@ -3806,7 +3817,10 @@ export class Engine {
           account: one,
           role: kind === 'dm' ? ('member' as const) : ('owner' as const),
         }));
-        const period = (before?.period ?? 0) + 1;
+        // One that was refused may be over already, and nobody brought this device into it.
+        const isRefused = status?.state === 'broken' && this.#refusalsOf(was) !== null;
+        const named = isRefused ? (this.#periodsNow.get(chat) ?? 0) : 0;
+        const period = Math.max(before?.period ?? 0, named) + 1;
         const input = { chat, kind, period, roster, packages, previousPlace, now };
         const started = move.took(await this.#core.chats.start(input).catch(asUnusable));
         this.#kept.isOpen(chat, true);
@@ -3817,11 +3831,11 @@ export class Engine {
           await this.#kept.follows(move, chat, previous);
           await this.#kept.letGo(previous);
         }
-        const named = next === null ? null : await this.#named(move, next);
+        const content = next === null ? null : await this.#named(move, next);
         const text =
-          named === null
+          content === null
             ? null
-            : await this.#keepSealed(move, named, move.took(await this.#seal(named)), 0);
+            : await this.#keepSealed(move, content, move.took(await this.#seal(content)), 0);
         move.changeChat(chat, {
           pending: {
             way: before === null ? 'start' : 'period',
