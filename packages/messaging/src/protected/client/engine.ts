@@ -76,6 +76,8 @@ import type {
 import { StoreError } from './store.ts';
 import type { DeviceStore } from './store.ts';
 import { coreSealer, sealedStore } from './store-sealed.ts';
+import { Touch } from './touch.ts';
+import type { PasskeyCheck } from './touch.ts';
 
 export type EngineHost = {
   openCore: OpenCore;
@@ -158,6 +160,7 @@ export class Engine {
   readonly #devices: DeviceSetup;
   readonly #errands: Errands;
   readonly #archive: Archive;
+  readonly #touch: Touch;
   /** The sealed copy is brought up to date, beside the rounds. */
   #copying: Promise<void> | null = null;
   #cancelCopy: (() => void) | null = null;
@@ -325,6 +328,10 @@ export class Engine {
     kept.isNotOpened = (chat) => this.rests.isSaid(chat);
     kept.whyOf = (chat) => this.rests.whyOf(chat);
     this.#errands = new Errands(kept, post, this.rests);
+    this.#touch = new Touch({
+      ...{ recovery: core.recovery, now },
+      check: (held) => this.#archive.check(held),
+    });
     this.#archive = new Archive({
       ...{ core, kept, post, now },
       newId: host.newId,
@@ -3144,9 +3151,12 @@ export class Engine {
     await this.#seeCopy();
     try {
       await this.#ownStep(async (move) => {
-        const { entry, copy } = move.took(await this.#core.lists.remove(device, this.now()));
+        const { entry, copy } = move.took(
+          await this.#touch.sign((touch) => this.#core.lists.remove(device, this.now(), touch)),
+        );
         return { do: 'remove', entry, copy };
       }, isThere);
+      await this.#touch.letGo();
       await wantsNoMore();
     } catch (error) {
       // A no is a no: the person hears it, and presses again if they still want it.
@@ -3211,7 +3221,8 @@ export class Engine {
   /**
    * Puts a passkey onto the list and sees it open the copy. The page has just proved it to the server, with this
    * very touch. False: it did not open what the server gave back, and `checkPasskey` with another touch says
-   * whether it does. The secret is in the core alone, and not longer than this takes.
+   * whether it does. The secret is in the core alone, and not longer than this takes. A device that is new on
+   * the list fails with `passkey_needed`, unless one that is on it was touched before (`checkPasskey`).
    */
   async addPasskey(secret: PasskeySecret): Promise<boolean> {
     await this.#mayAddDevice();
@@ -3219,15 +3230,51 @@ export class Engine {
     try {
       const added: { passkey: Uuid | null } = { passkey: null };
       await this.#ownStep(async (move) => {
-        const made = move.took(await this.#core.recovery.create(held, this.now()));
+        const made = move.took(
+          await this.#touch.sign((touch) => this.#core.recovery.create(held, this.now(), touch)),
+        );
         added.passkey = made.passkey.device;
         return { do: 'passkey', entry: made.entry, copy: made.copy, passkey: made.passkey };
       });
-      return added.passkey !== null && (await this.#archive.check(held, added.passkey));
+      await this.#touch.letGo();
+      const { passkey, opens } = await this.#archive.check(held);
+      return opens && passkey === added.passkey;
     } finally {
       await this.#core.recovery.letGo(held);
       this.#wantRound();
     }
+  }
+  /**
+   * A passkey of the list that the page has just proved to the server, with this very touch: whether it opens
+   * the copy. For two minutes it also stands beside this device for one change that takes a touch: removing a
+   * device that was there first, removing a passkey, or adding one.
+   */
+  async checkPasskey(secret: PasskeySecret): Promise<PasskeyCheck> {
+    await this.#mustBeActive();
+    const checked = await this.#touch.take(secret);
+    if (checked.opens) this.#wantRound();
+    return checked;
+  }
+  /**
+   * Takes a passkey off the list, after the touch of any that is on it. Only one that a later device added goes
+   * without. With the last one there is no copy any more.
+   */
+  async removePasskey(passkey: Uuid): Promise<void> {
+    await this.#mustBeActive();
+    const isThere = async (): Promise<boolean> =>
+      (await this.#core.recovery.state(this.now())).passkeys.some(
+        ({ device }) => device === passkey,
+      );
+    await this.#seeCopy();
+    await this.#ownStep(async (move) => {
+      const { entry, copy } = move.took(
+        await this.#touch.sign((touch) => this.#core.recovery.remove(passkey, this.now(), touch)),
+      );
+      return { do: 'remove', entry, copy };
+    }, isThere);
+    await this.#touch.letGo();
+    this.#archive.doubt();
+    this.#wantRound();
   }
   /**
    * Comes back with a passkey that the page has just proved to the server, with this very touch. The people and

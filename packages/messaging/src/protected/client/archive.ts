@@ -26,6 +26,7 @@ import { PostError, ServerFault } from './post.ts';
 import type { Post, StoredCopy, StoredPiece } from './post.ts';
 import { isFromBefore, recallChats, recallText } from './recall.ts';
 import type { Line, TextRow } from './rows.ts';
+import type { Checked } from './touch.ts';
 
 // The sealed copy of this person's chats, with which a device comes back. It is made of numbered pieces: some
 // hold the people and the chats, the others the texts in the order they came. The front names them all.
@@ -302,21 +303,26 @@ export class Archive {
   }
 
   /**
-   * After a passkey came onto the list, with its touch: whether it opens what the server has for it. Only then the
-   * copy counts.
+   * With the touch of a passkey: which one of the list it is, and whether it opens what the server has for it.
+   * Only after that the copy counts.
    */
-  async check(held: HeldPasskey, passkey: Uuid): Promise<boolean> {
+  async check(held: HeldPasskey): Promise<Checked> {
     const { signingKeys, copies } = await this.#post.copies();
-    const signing = signingKeys.find(({ id }) => id === passkey);
+    const { passkeys } = await this.#state();
     const now = copies.find(({ isAside }) => !isAside);
-    const key = now?.keys.find(({ to }) => to === passkey);
-    if (signing === undefined || key === undefined) return false;
-    const opens = await this.#kept.move(async (move) => {
-      const given = { passkey: signing.sealed, copy: key.sealed };
-      return move.took(await this.#core.recovery.check(held, given, this.#now())).opens;
-    });
-    this.#isLooked = false;
-    return opens;
+    const theirs = signingKeys.filter(({ id }) => passkeys.some(({ device }) => device === id));
+    for (const { id, sealed } of theirs) {
+      const key = now?.keys.find(({ to }) => to === id);
+      if (key === undefined) continue;
+      const opens = await this.#kept.move(async (move) => {
+        const given = { passkey: sealed, copy: key.sealed };
+        return move.took(await this.#core.recovery.check(held, given, this.#now())).opens;
+      });
+      this.#isLooked = false;
+      if (opens) return { passkey: id, opens, sealed };
+    }
+    const [first] = theirs;
+    return { passkey: first?.id ?? null, opens: false, sealed: first?.sealed ?? null };
   }
 
   // The key and the front
