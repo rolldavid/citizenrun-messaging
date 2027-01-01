@@ -21,7 +21,7 @@ use crate::names::{read_package, Name, SUITE};
 use crate::proof::DeviceProof;
 use crate::recovery::{EntryWithCopy, Opened, RecoveryRecord, Touch};
 use crate::state::*;
-use crate::text::LogState;
+use crate::text::{LogState, LogWord};
 use crate::wire::{Hash, Id};
 
 pub type Writes = Vec<Write>;
@@ -1288,7 +1288,8 @@ impl Core {
     /// A state the log signed. Who named another root of the epoch stays noted until `log_settle` tells.
     fn learn_state(&mut self, state: LogState) -> Result<()> {
         self.not_split(&state)?;
-        self.device.unsettled.retain(|named| named.state != state);
+        let is_it = |named: &NamedRoot| named.epoch == state.epoch && named.root == state.start();
+        self.device.unsettled.retain(|named| !is_it(&named.state));
         if !self.device.states.contains(&state) {
             self.device.states.push(state);
             self.device.states.sort_by_key(|s| s.epoch);
@@ -1299,12 +1300,45 @@ impl Core {
         Ok(())
     }
 
-    /// A state that somebody named in a text. Whether it is true is not known yet.
-    pub(crate) fn hear_state(&mut self, mut named: NamedState) -> Result<()> {
-        self.not_split(&named.state)?;
-        if self.device.states.contains(&named.state) {
+    /// The newest state as the own texts name it.
+    pub(crate) fn log_word(&self) -> Option<LogWord> {
+        let (log, newest) = (self.log.as_ref()?, self.log_newest()?);
+        Some(LogWord {
+            epoch: newest.epoch,
+            log: log.mark(),
+            root: newest.start(),
+        })
+    }
+
+    /// A state that somebody named in a text. Whether it is true is not known yet. Of another log than the one this
+    /// application goes by it says nothing: theirs is of another version.
+    pub(crate) fn hear_state(
+        &mut self,
+        word: LogWord,
+        chat: Uid,
+        account: Uid,
+        now: u64,
+    ) -> Result<()> {
+        let Some(log) = self.log.as_ref().filter(|log| log.mark() == word.log) else {
             return Ok(());
+        };
+        let known = self.device.states.iter().chain([log.first()]);
+        if let Some(known) = known.into_iter().find(|known| known.epoch == word.epoch) {
+            return if known.start() == word.root {
+                Ok(())
+            } else {
+                Err(Error::LogSplit)
+            };
         }
+        let mut named = NamedState {
+            state: NamedRoot {
+                epoch: word.epoch,
+                root: word.root,
+            },
+            chat,
+            account,
+            since: now,
+        };
         let unsettled = &mut self.device.unsettled;
         let before = unsettled
             .iter()

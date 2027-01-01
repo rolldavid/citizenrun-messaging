@@ -33,6 +33,8 @@ fn now() -> u64 {
 struct Server {
     crypto: Crypto,
     keys: SignatureKeyPair,
+    /// Its own key, which hides the names and by which it is known.
+    vrf: [u8; 32],
     state: LogState,
     time: u64,
 }
@@ -103,6 +105,7 @@ impl Server {
         Self {
             keys: crypto.new_keys().unwrap(),
             crypto,
+            vrf: VRF,
             state: state(10, 10),
             time: now(),
         }
@@ -110,7 +113,7 @@ impl Server {
     fn keys(&self) -> LogKeys {
         let reserve = self.crypto.new_keys().unwrap();
         LogKeys {
-            vrf: Raw(VRF.to_vec()),
+            vrf: Raw(self.vrf.to_vec()),
             first: state(3, 3),
             signers: vec![
                 Raw(reserve.public().to_vec()),
@@ -126,7 +129,7 @@ impl Server {
         core
     }
     fn signed(&self) -> SignedState {
-        let content = state_content(&VRF, &self.state, self.time);
+        let content = state_content(&self.vrf, &self.state, self.time);
         let signature = self.crypto.sign(&self.keys, "log state", &content);
         SignedState {
             state: self.state,
@@ -502,6 +505,9 @@ fn chat_with(kind: Kind, server: &mut Server, of_ben: LogState) -> (Phone, Phone
     server.state = of_ben;
     ben.learn(&ann, Some(server.lookup(&account(ANN), ann.value(1))))
         .unwrap();
+    in_one_chat(kind, ann, ben)
+}
+fn in_one_chat(kind: Kind, mut ann: Phone, mut ben: Phone) -> (Phone, Phone) {
     let (package, _, _) = ben.core.packages(1, false, now()).unwrap().remove(0);
     let role = |account, role| RoleOf {
         account,
@@ -598,6 +604,41 @@ fn two_people_who_were_shown_two_logs_find_out_when_they_write() {
     assert_eq!(ben.core.brief(&CHAT.0, now()).unwrap().place, 1);
 }
 
+/// A log that is begun anew has keys of its own, and an application names one log. Until everybody has the new one,
+/// two people can go by two logs. Neither has lied, and no text is lost.
+#[test]
+fn people_whose_applications_name_different_logs_write_to_each_other() {
+    for kind in [Kind::Dm, Kind::Group] {
+        // The same epoch with another root, and one the other never saw.
+        for epoch in [10, 11] {
+            let server = Server::new();
+            let other = Server {
+                vrf: [77; 32],
+                state: state(epoch, 77),
+                ..Server::new()
+            };
+            let mut ann = Phone::new(&server, ANN);
+            let mut ben = Phone::new(&other, BEN);
+            ann.learn(&ben, Some(server.lookup(&account(BEN), ben.value(1))))
+                .unwrap();
+            ben.learn(&ann, Some(other.lookup(&account(ANN), ann.value(1))))
+                .unwrap();
+            let (mut ann, mut ben) = in_one_chat(kind, ann, ben);
+            let first = seal(&mut ann, 2);
+            for one in [&mut ann, &mut ben] {
+                let (item, _) = open(one, 2, &first).unwrap();
+                assert!(matches!(item, Item::Text { .. }), "{item:?}");
+            }
+            let answer = seal(&mut ben, 3);
+            let (item, _) = open(&mut ann, 3, &answer).unwrap();
+            assert!(matches!(item, Item::Text { .. }), "{item:?}");
+            for one in [&ann, &ben] {
+                assert!(one.core.log_unsettled().is_empty());
+            }
+        }
+    }
+}
+
 #[test]
 fn in_a_group_one_false_word_does_not_stop_the_others() {
     let (mut ann, mut ben) = chat(Kind::Group, &mut Server::new());
@@ -629,10 +670,8 @@ fn whoever_named_another_root_is_told_when_the_log_answers() {
         assert_eq!(named.len(), 1);
         assert_eq!((named[0].chat, named[0].account), (CHAT, ANN));
 
-        server.state = named[0].state;
-        if is_other {
-            server.state = state(server.state.epoch, 55);
-        }
+        assert_eq!(named[0].state.epoch, 10);
+        server.state = state(10, if is_other { 55 } else { 10 });
         let split = ben.core.log_settle(&server.signed()).unwrap();
         assert_eq!(split, if is_other { named } else { vec![] });
         assert!(ben.core.log_unsettled().is_empty());
