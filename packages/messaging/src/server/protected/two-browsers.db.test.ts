@@ -245,6 +245,43 @@ describe('two browsers, after "Log out everywhere" in one of them', () => {
     expect(await wordsOf(two, chat)).toEqual([...before, 'while both were out']);
   });
 
+  it('are closed in one that was cut off at its first start with a part', async () => {
+    worlds += 1;
+    world = new WorldOfBrowsers(new Desk(db(), kit().start(), checksOfTests()), 0xb0 + worlds);
+    const account = world.account('ann');
+    await db().execute(sql`insert into users (id) values (${account}::uuid)`);
+    const [here, there] = [new Browser(account), new Browser(account)];
+    const one = await here.page('Laptop');
+    const row = { group: '', order: 1, bytes: new TextEncoder().encode('a private word') };
+    const old = await indexedDbStore(there.host, NAME);
+    await old.write([{ table: 'texts', key: 'a', row }]);
+    await old.close();
+    // The server hears the first question, and the page is closed before the second.
+    let asked = 0;
+    const cut = await there.opens({
+      ask: (given) => {
+        asked += 1;
+        return asked === 1 ? there.part.ask(given) : Promise.reject(new Error('closed'));
+      },
+    });
+    await cut.close();
+    expect(await storeNumber(there.host, NAME)).toBeNull();
+    const stores = await signsOutEverywhere(here, [one]);
+    expect(stores).toHaveLength(1);
+
+    // Somebody signs in there with the mailbox, again and again.
+    there.session = world.newId();
+    for (let time = 0; time < 3; time += 1) {
+      await expect(there.opens()).rejects.toEqual(new StoreError('part_aside'));
+    }
+    await signsIn(here, one);
+    expect(await waiting(here)).toMatchObject([{ store: stores[0] }]);
+    expect(await saysYes(here, stores[0] ?? '')).toEqual({ ok: true });
+    const again = await there.opens();
+    expect(await again.get('texts', 'a')).toMatchObject(row);
+    expect(await there.store()).toBe(stores[0]);
+  });
+
   it('are closed for good in the other one after thirty days, and nothing is erased', async () => {
     const { here, there, one, two, chat, before } = await twoBrowsers();
     await signsOutEverywhere(here, [one, two]);

@@ -88,6 +88,7 @@ async function before(host: IdbHost) {
   await store.write([put('texts', 'a', 'a secret'), put('core', 'device', 'sealed by the core')]);
   await store.close();
 }
+const never = (): Promise<Uint8Array> => Promise.reject(new Error('never asked'));
 const isAllThere = async (store: DeviceStore) => {
   expect(await wordsOf(store, 'texts', 'a')).toBe('a secret');
   expect(await wordsOf(store, 'core', 'device')).toBe('sealed by the core');
@@ -224,14 +225,41 @@ describe('a store with the server’s part', () => {
       expect(await storeNumber(host, NAME)).toBeNull();
     }
     const [{ store: number } = { store: '' }] = asked;
-    // One that was set aside before anything lay under it is given up.
-    says.answer = () => ({ state: 'aside' });
-    await (await indexedDbStore(host, NAME, second)).close();
-    expect(asked.at(-1)?.store).toBe(number);
     says.answer = null;
     await isAllThere(await indexedDbStore(host, NAME, second));
-    expect(asked.at(-1)?.store).not.toBe(number);
+    expect(asked.at(-1)?.store).toBe(number);
   });
+
+  it.each(['aside', 'over'] as const)(
+    'stays closed before the move too when it was set %s, and keeps its number',
+    async (state) => {
+      const host = browser();
+      await before(host);
+      const { second, says, asked, open } = server();
+      says.answer = (given, count) => (count === 1 ? open(given) : new Error('no_answer'));
+      await (await indexedDbStore(host, NAME, second)).close();
+      const was = await files(host);
+      // At either of the two questions.
+      for (const at of [1, 2]) {
+        asked.length = 0;
+        says.answer = (given, count) => (count === at ? { state } : open(given));
+        await expect(indexedDbStore(host, NAME, second)).rejects.toEqual(
+          new StoreError(`part_${state}`),
+        );
+        // A passkey that nobody checks here is no way around it.
+        await expect(indexedDbStore(host, NAME, { open: () => never() })).rejects.toEqual(
+          new StoreError('part_missing'),
+        );
+        expect(await files(host)).toEqual(was);
+      }
+      // After a yes it moves under that number, and everything is there.
+      const number = asked[0]?.store;
+      says.answer = null;
+      await isAllThere(await indexedDbStore(host, NAME, second));
+      expect((await storeNumber(host, NAME))?.store).toBe(number);
+      expect(new Set(asked.map(({ store }) => store))).toEqual(new Set([number]));
+    },
+  );
 
   it('has everything when the move is cut short at any point', async () => {
     // Where the browser refuses, counted over all writes.

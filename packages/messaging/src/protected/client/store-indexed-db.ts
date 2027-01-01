@@ -147,7 +147,12 @@ export async function indexedDbStore(
     }
     const { rows, keyOf, putKey } = openedRows(host, name, database);
     const held = await secondOf(database);
-    if (held === null) return sealedStore(rows, webSealer(crypto, await keyOf()));
+    if (held === null) {
+      // No passkey has a part in it yet, and the server may have set it aside.
+      const isByPasskey = second !== undefined && 'open' in second;
+      if (isByPasskey && (await numberOf(database)) !== null) throw new StoreError('part_missing');
+      return sealedStore(rows, webSealer(crypto, await keyOf()));
+    }
     const opened = await secondKey(host, name, held, asking);
     const outer = sealedStore(rows, webSealer(crypto, opened.key), true);
     const store = sealedStore(outer, webSealer(crypto, await keyOf()));
@@ -274,7 +279,8 @@ async function secondKey(
 /**
  * Seals the rows of before once more, in the one write that also brings the new number of the layout. Only
  * after the server has given the same part twice, one request after the other. Null: they stay as they
- * are, and the next start tries again.
+ * are, and the next start tries again. One that was set aside stays closed as if its rows had moved, and
+ * keeps its number for the yes that opens it.
  */
 async function move(
   host: IdbHost,
@@ -291,11 +297,10 @@ async function move(
       await second.ask({ store, version: null, isFirst: true }),
       await second.ask({ store, version: null, isFirst: true }),
     ];
-    if (first.state !== 'open' || again.state !== 'open') {
-      const isGivenUp = [first, again].some(({ state }) => state === 'aside' || state === 'over');
-      if (isGivenUp) await forgetNumber(database);
-      return null;
+    for (const { state } of [first, again]) {
+      if (state === 'aside' || state === 'over') throw new StoreError(REFUSED[state]);
     }
+    if (first.state !== 'open' || again.state !== 'open') return null;
     const { version, part } = first;
     if (part.length !== KEY_BYTES || again.version !== version || !isSame(part, again.part)) {
       return null;
@@ -347,25 +352,29 @@ async function move(
       }
     });
     return { database: whole, given: first };
-  } catch {
+  } catch (error) {
+    if (error instanceof StoreError && ['part_aside', 'part_over'].includes(error.code))
+      throw error;
     return null;
   } finally {
     database.close();
   }
 }
 
+/** The number of a store that has not moved, once the server was asked about it. */
+async function numberOf(database: IdbDatabase): Promise<string | null> {
+  const keys = database.transaction([KEYS], 'readonly').objectStore(KEYS);
+  return ((await settled(keys.get(NEXT))) as { store: string } | undefined)?.store ?? null;
+}
 /** Kept before the server hears it, so that a move cut short goes on with the same one. */
 async function nextNumber(host: IdbHost, database: IdbDatabase): Promise<string> {
-  const keys = (mode: 'readonly' | 'readwrite') =>
-    database.transaction([KEYS], mode).objectStore(KEYS);
-  const found = (await settled(keys('readonly').get(NEXT))) as { store: string } | undefined;
-  if (found !== undefined) return found.store;
+  const found = await numberOf(database);
+  if (found !== null) return found;
   const store = host.crypto.randomUUID();
-  await settled(keys('readwrite').put({ key: NEXT, store }));
+  await settled(
+    database.transaction([KEYS], 'readwrite').objectStore(KEYS).put({ key: NEXT, store }),
+  );
   return store;
-}
-async function forgetNumber(database: IdbDatabase): Promise<void> {
-  await settled(database.transaction([KEYS], 'readwrite').objectStore(KEYS).delete(NEXT));
 }
 
 /** Opens one layout and no other: one that is there, or a new one, or the one before after `fill`. */
