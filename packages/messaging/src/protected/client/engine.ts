@@ -1400,7 +1400,9 @@ export class Engine {
       if (pending !== null && pending.way !== 'change') {
         const { prepared } = pending;
         const isIt = prepared.place === place && prepared.period === period;
-        if (isIt && (await this.#isMember(chat))) {
+        // A text may stand there instead, of a period that somebody else has begun under the same number.
+        const isBegun = isIt && (await this.#begunAt(chat, place)) === period;
+        if (isBegun && (await this.#isMember(chat))) {
           // It is this device's own period.
           await this.#started(chat, pending, null);
           return;
