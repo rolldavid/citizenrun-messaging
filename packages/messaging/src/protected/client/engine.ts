@@ -19,7 +19,7 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
-import { Again, NOT_ACCEPTED, waitsNew } from './again.ts';
+import { Again, AWAITING_REPLY, NOT_ACCEPTED, waitsNew } from './again.ts';
 import { DeviceSetup } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
 import type { Errand } from './errands.ts';
@@ -2837,6 +2837,11 @@ export class Engine {
           await this.#sentBack(sent);
           await this.#isNotAccepted(chat);
           throw new Waits('later');
+        } else if (reason === AWAITING_REPLY && (await this.#hasHeardFrom(chat))) {
+          // The server has lost the chat and calls this a request again, which takes a few texts alone.
+          // Whoever has written here before says yes to it by themselves, and then this one goes.
+          await this.#sentBack(sent);
+          throw new Waits('later');
         } else {
           this.#stands.delete(chat);
           await this.#notStored(sent, { state: 'refused', refusal: reason });
@@ -2951,6 +2956,12 @@ export class Engine {
     this.#reportLater();
   }
 
+  /** The other one of two has written here, or in the chat before this one. */
+  async #hasHeardFrom(chat: Uuid): Promise<boolean> {
+    const { account } = this.#core.device;
+    const lines = await this.#kept.lines(chat);
+    return lines.some(({ line }) => line.type === 'text' && line.from.account !== account);
+  }
   /** Nothing was read from that place, and a line says so. */
   async #isEmpty(chat: Uuid, place: number): Promise<boolean> {
     const lines = await this.#kept.lines(chat, { after: place - 1, before: place + 0.1 });
