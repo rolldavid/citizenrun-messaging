@@ -11,6 +11,7 @@ import {
   givePart,
   openStore,
   readStoresAside,
+  renewStoresAside,
   replayStoresAside,
   setStoresAside,
 } from './stores.ts';
@@ -37,7 +38,13 @@ const ask = (
     version = null,
     now = NOW,
     by = keys,
-  }: { version?: number | null; now?: Date; by?: PartKeys } = {},
+    browser = null,
+  }: {
+    version?: number | null;
+    now?: Date;
+    by?: PartKeys;
+    browser?: { name: string; system: string } | null;
+  } = {},
 ) =>
   db().transaction((tx) =>
     givePart(tx, by, {
@@ -46,6 +53,7 @@ const ask = (
       store,
       version,
       isFirst: version === null,
+      browser,
       now,
     }),
   );
@@ -63,15 +71,29 @@ const aside = (
 const everywhere = (one: Session, now = NOW) => aside(one, { keep: null }, now);
 const waiting = ({ account, session }: Session, now = NOW) =>
   db().transaction((tx) => readStoresAside(tx, { accountId: account, sessionId: session, now }));
-const open = ({ account, session }: Session, store: Uuid, now = NOW) =>
-  db().transaction((tx) => openStore(tx, { accountId: account, sessionId: session, store, now }));
+/** Who asked last, as the question on the screen names it. */
+const askedLast = async ({ account }: Session, store: Uuid): Promise<Uuid> => {
+  const [row] = await db().execute<{ by: Uuid | null }>(
+    sql`select session_id as by from chat_store_asks
+        where account_id = ${account}::uuid and store_id = ${store}::uuid and opened_at is null
+        order by asked_at desc limit 1`,
+    'objects',
+  );
+  return row?.by ?? randomUUID();
+};
+/** The yes, for the session that the question names or for another one. */
+const open = async (one: Session, store: Uuid, now = NOW, forSession?: Uuid) => {
+  const session = forSession ?? (await askedLast(one, store));
+  const input = { accountId: one.account, sessionId: one.session, store, forSession: session, now };
+  return db().transaction((tx) => openStore(tx, input));
+};
 const days = (count: number) => later(count * DAY_MS);
 /** Somebody who has the mailbox: a session of the account, and no device. */
 const signedIn = ({ account }: Session): Session => ({ account, session: randomUUID() });
 
 /** Whoever has a session starts fresh, with a list of their own. */
-async function startsFresh({ account }: Session): Promise<Phone> {
-  const other = await phone(account, 'web');
+async function startsFresh({ account }: Session, comer?: Phone): Promise<Phone> {
+  const other = comer ?? (await phone(account, 'web'));
   const { entry } = await other.core.lists.first(SECONDS);
   const { resetIdentity } = deviceLists(host);
   const done = await db().transaction((tx) =>
@@ -225,7 +247,9 @@ describe('signing out everywhere', () => {
     await ask(thief, store, { version: 2, now: days(1) });
     expect(await waiting(thief)).toEqual([]);
     expect(await open(thief, store)).toEqual({ ok: false, code: 'device_not_active' });
-    expect(await waiting(ann, days(1))).toEqual([{ store, asideAt: NOW, askedAt: days(1) }]);
+    expect(await waiting(ann, days(1))).toEqual([
+      { store, asideAt: NOW, askedAt: days(1), session: thief.session, browser: null },
+    ]);
     expect(await open(ann, store, days(1))).toEqual({ ok: true });
     expect(await partOf(thief, store, { version: 2 })).toBe(part);
     expect(await waiting(ann, days(1))).toEqual([]);
@@ -248,6 +272,7 @@ describe('signing out everywhere', () => {
     const own = randomUUID();
     await partOf(thief, own);
     await everywhere(ann);
+    await ask(thief, own, { version: 2 });
     expect(await open(thief, own)).toEqual({ ok: true });
   });
 
@@ -276,7 +301,15 @@ describe('signing out everywhere', () => {
         return setStoresAside(other, { accountId: ann.account, which: { keep: null }, now: NOW });
       });
       const { account: accountId, session: sessionId } = ann;
-      const asked = { accountId, sessionId, store, version: null, isFirst: true, now: NOW };
+      const asked = {
+        accountId,
+        sessionId,
+        store,
+        version: null,
+        isFirst: true,
+        browser: null,
+        now: NOW,
+      };
       expect(await givePart(tx, keys, asked)).toMatchObject({ state: 'open' });
     });
     expect((await ending)?.stores).toEqual([store]);
@@ -343,9 +376,7 @@ describe('after a restore', () => {
     expect(await again(days(28))).toBe(2);
     expect(await again(days(29))).toBe(0);
     for (const store of [known, late]) {
-      expect(await ask(signedIn(ann), store, { version: 2, now: days(57) })).toEqual({
-        state: 'aside',
-      });
+      expect(await ask(ann, store, { version: 2, now: days(57) })).toEqual({ state: 'aside' });
     }
     expect(await ask(ann, other, { version: 2 })).toMatchObject({ state: 'open' });
     // Opened again before the restore or not: a device of the list can still say yes.
@@ -385,7 +416,191 @@ describe('after a restore', () => {
     expect(await replay([])).toBe(0);
     expect(await replay([store, store])).toBe(1);
     // Set aside while there was no list: no device can say yes.
+    await ask(ann, store, { version: 2 });
     expect(await open(ann, store)).toEqual({ ok: false, code: 'not_found' });
+  });
+
+  it('gives thirty new days to every store that was aside in the backup, and none back that was over', async () => {
+    const [ann, ben] = [await firstPhone(db()), await firstPhone(db())];
+    await db().execute(sql`delete from chat_stores`);
+    const [late, over, mine, his] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await partOf(ann, over);
+    await everywhere(ann);
+    for (const store of [late, mine]) await partOf(ann, store, { now: days(10) });
+    await aside(ann, { keep: mine }, days(10));
+    await partOf(ben, his);
+    await everywhere(ben, days(20));
+    // The backup is of the 39th day: one day was left.
+    const since = days(39);
+    const renew = (now: Date) =>
+      db().transaction((tx) => renewStoresAside(tx, { asideAfter: days(9), now }));
+    expect(await renew(since)).toBe(2);
+    expect(await renew(days(41))).toBe(2);
+    expect(await ask(ann, late, { version: 2, now: days(70) })).toEqual({ state: 'aside' });
+    expect(await open(ann, late, days(70))).toEqual({ ok: true });
+    expect(await ask(ben, his, { version: 2, now: days(71) })).toEqual({ state: 'over' });
+    expect(await ask(ann, over, { version: 2, now: days(41) })).toEqual({ state: 'over' });
+    expect(await ask(ann, mine, { version: 2, now: days(41) })).toMatchObject({ state: 'open' });
+  });
+});
+
+describe('the yes to one session', () => {
+  const laptop = { name: 'Firefox', system: 'Windows' };
+
+  it('says which one asked, and gives the part to no other', async () => {
+    const ann = await firstPhone(db());
+    const store = randomUUID();
+    const part = await partOf(ann, store);
+    await everywhere(ann);
+    // Somebody has a copy of the browser's files and the mailbox, and asks at the same time.
+    const [owner, thief] = [signedIn(ann), signedIn(ann)];
+    await ask(thief, store, { version: 2 });
+    await ask(owner, store, { version: 2, browser: laptop, now: later(1_000) });
+    expect(await waiting(ann)).toEqual([
+      { store, asideAt: NOW, askedAt: later(1_000), session: owner.session, browser: laptop },
+      { store, asideAt: NOW, askedAt: NOW, session: thief.session, browser: null },
+    ]);
+    expect(await open(ann, store, later(2_000), owner.session)).toEqual({ ok: true });
+    for (let start = 0; start < 2; start += 1) {
+      expect(await ask(thief, store, { version: 2 })).toEqual({ state: 'aside' });
+      expect(await partOf(owner, store, { version: 2 })).toBe(part);
+    }
+    // The other one is a question of its own, and a yes to it is another yes.
+    expect(await waiting(ann)).toMatchObject([{ store, session: thief.session, browser: null }]);
+    expect(await open(ann, store, NOW, owner.session)).toEqual({ ok: false, code: 'not_found' });
+  });
+
+  it('holds for one that did ask, whoever asks after it', async () => {
+    const ann = await firstPhone(db());
+    const [store, other] = [randomUUID(), randomUUID()];
+    for (const each of [store, other]) await partOf(ann, each);
+    await everywhere(ann);
+    const [owner, thief] = [signedIn(ann), signedIn(ann)];
+    await ask(owner, store, { version: 2 });
+    for (let n = 1; n < 4; n += 1) await ask(thief, store, { version: 2, now: later(n) });
+    await ask(ann, other, { version: 2 });
+    for (const session of [randomUUID(), ann.session]) {
+      expect(await open(ann, store, NOW, session)).toEqual({ ok: false, code: 'not_found' });
+    }
+    expect(await open(ann, store, NOW, owner.session)).toEqual({ ok: true });
+    expect(await ask(owner, store, { version: 2 })).toMatchObject({ state: 'open' });
+    expect(await ask(thief, store, { version: 2 })).toEqual({ state: 'aside' });
+  });
+
+  it('has room for a few that ask, and a new one pushes none out', async () => {
+    const ann = await firstPhone(db());
+    const store = randomUUID();
+    await partOf(ann, store);
+    await everywhere(ann);
+    const few = PROTECTED_LIMITS.askersPerStore;
+    const first = signedIn(ann);
+    await ask(first, store, { version: 2 });
+    const many = Array.from({ length: few + 4 }, () => ask(signedIn(ann), store, { version: 2 }));
+    expect(new Set((await Promise.all(many)).map(({ state }) => state))).toEqual(
+      new Set(['aside']),
+    );
+    await ask(first, store, { version: 2, now: later(5_000) });
+    const asking = await waiting(ann);
+    expect(asking).toHaveLength(few);
+    expect(asking[0]).toMatchObject({ session: first.session, askedAt: later(5_000) });
+  });
+
+  it('holds as long as the session, and after it the browser may ask again at any time', async () => {
+    const ann = await firstPhone(db());
+    const store = randomUUID();
+    const part = await partOf(ann, store);
+    await everywhere(ann);
+    const owner = signedIn(ann);
+    await ask(owner, store, { version: 2 });
+    expect(await open(ann, store)).toEqual({ ok: true });
+    expect(await partOf(owner, store, { version: 2, now: days(200) })).toBe(part);
+    // Signed out in the browser itself, and in again a long time after.
+    const again = signedIn(ann);
+    expect(await ask(again, store, { version: 2, now: days(300) })).toEqual({ state: 'aside' });
+    expect(await waiting(ann, days(300))).toMatchObject([{ store, session: again.session }]);
+    expect(await open(ann, store, days(300))).toEqual({ ok: true });
+    expect(await partOf(again, store, { version: 2, now: days(301) })).toBe(part);
+  });
+
+  it('is taken back by "Log out everywhere" and by the end of that session from elsewhere', async () => {
+    const ann = await firstPhone(db());
+    const store = randomUUID();
+    await partOf(ann, store);
+    await everywhere(ann);
+    const opened = async (now: Date) => {
+      const one = signedIn(ann);
+      await ask(one, store, { version: 2, now });
+      expect(await open(ann, store, now)).toEqual({ ok: true });
+      return one;
+    };
+    const first = await opened(days(1));
+    expect((await everywhere(ann, days(50))).stores).toEqual([store]);
+    expect(await ask(first, store, { version: 2, now: days(51) })).toEqual({ state: 'aside' });
+    const second = await opened(days(52));
+    await partOf(second, store, { version: 2, now: days(52) });
+    expect((await aside(ann, { sessionId: second.session }, days(53))).stores).toEqual([store]);
+    expect(await ask(second, store, { version: 2, now: days(54) })).toEqual({ state: 'aside' });
+    expect(await ask(second, store, { version: 2, now: days(83) })).toEqual({ state: 'over' });
+  });
+
+  it('can be given by the list of now, once a device of it had the part by that yes', async () => {
+    const ann = await firstPhone(db());
+    const [store, unused] = [randomUUID(), randomUUID()];
+    const browser = await phone(ann.account, 'web');
+    for (const each of [store, unused]) await partOf(browser, each);
+    await everywhere(ann);
+    for (const each of [store, unused]) {
+      await ask(browser, each, { version: 2 });
+      expect(await open(ann, each)).toEqual({ ok: true });
+    }
+    // The phone is lost, and the browser begins a list of its own.
+    await startsFresh(ann, browser);
+    await partOf(browser, store, { version: 2 });
+    for (const each of [store, unused]) await ask(signedIn(ann), each, { version: 2 });
+    expect(await waiting(browser)).toMatchObject([{ store }]);
+    expect(await open(browser, unused)).toEqual({ ok: false, code: 'not_found' });
+    expect(await open(browser, store)).toEqual({ ok: true });
+  });
+});
+
+describe('new numbers', () => {
+  const few = PROTECTED_LIMITS.newStoresPerDay;
+
+  it('are twenty a day for one account, and those that are known stay out of it', async () => {
+    const ann = await firstPhone(db());
+    const stores = Array.from({ length: few }, () => randomUUID());
+    for (const store of stores) await partOf(ann, store);
+    for (const version of [null, 2]) {
+      expect(await ask(ann, randomUUID(), { version, now: later(DAY_MS - 1) })).toEqual({
+        state: 'none',
+      });
+    }
+    expect(await ask(ann, stores[0] ?? '', { version: 2 })).toMatchObject({ state: 'open' });
+    expect(await ask(await firstPhone(db()), randomUUID())).toMatchObject({ state: 'open' });
+    expect(await ask(ann, randomUUID(), { now: days(1) })).toMatchObject({ state: 'open' });
+  });
+
+  it('are not those that a restored server hears of from its log', async () => {
+    const ann = await firstPhone(db());
+    const stores = Array.from({ length: few + 5 }, () => randomUUID());
+    const said = { accountId: ann.account, stores, identity: null, now: NOW };
+    await db().transaction((tx) => replayStoresAside(tx, said));
+    expect(await ask(ann, randomUUID())).toMatchObject({ state: 'open' });
+  });
+
+  it('stay within both limits when many pages ask at once', async () => {
+    const ann = await firstPhone(db());
+    const many = Array.from({ length: few + 12 }, () => ask(ann, randomUUID(), { version: 2 }));
+    const open = (await Promise.all(many)).filter(({ state }) => state === 'open');
+    expect(open).toHaveLength(few);
+    const ben = await firstPhone(db());
+    await db().execute(
+      sql`insert into chat_stores (account_id, id)
+          select ${ben.account}::uuid, gen_random_uuid()
+          from generate_series(2, ${PROTECTED_LIMITS.storesKnownPerAccount})`,
+    );
+    const last = Array.from({ length: 8 }, () => ask(ben, randomUUID(), { version: 2 }));
+    expect((await Promise.all(last)).filter(({ state }) => state === 'open')).toHaveLength(1);
   });
 });
 

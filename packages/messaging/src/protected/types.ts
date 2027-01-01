@@ -103,6 +103,10 @@ export const PROTECTED_LIMITS = {
   storesPerAccount: 500,
   /** With those a restored server hears of again: after a backup it does not know them all. */
   storesKnownPerAccount: 1_000,
+  /** So many new ones an account brings in a day: whoever has a session for a while can not use up the rest. */
+  newStoresPerDay: 20,
+  /** Sessions that wait for a yes for one and the same store. One more is not asked about. */
+  askersPerStore: 10,
 } as const;
 
 /** The most bytes of each thing that travels. Whatever is larger is refused before it is read. */
@@ -2300,12 +2304,30 @@ export type ProtectedRoutes = {
       | { state: 'over' }
       | { state: 'none' };
   };
-  /** For a listed device: the stores set aside that have asked for their part since. */
+  /**
+   * For a listed device: the sessions that wait for the part of a store that was set aside, each with its
+   * store; two for one store are two browsers that want the same. `session` opens nothing, `isMine` says
+   * that it is the one that reads this, `signedInAt` is its sign-in. `browser` is what the browser says of
+   * itself: for the screen, and nothing is decided by it.
+   */
   'GET /protected-stores/aside': {
-    answer: { stores: readonly { store: Uuid; asideAt: string; askedAt: string }[] };
+    answer: {
+      stores: readonly {
+        store: Uuid;
+        asideAt: string;
+        askedAt: string;
+        session: Uuid;
+        isMine: boolean;
+        signedInAt: string;
+        browser: { name: string; system: string } | null;
+      }[];
+    };
   };
-  /** A device that was on the list lets a store have its part again. 403 `device_not_active`. */
-  'POST /protected-stores/{id}/open': { body: null; answer: null };
+  /**
+   * A device that was on the list lets a store have its part again, for the session that was shown and no
+   * other. 403 `device_not_active`, 404 where that one has not asked or is over.
+   */
+  'POST /protected-stores/{id}/open': { body: { session: Uuid }; answer: null };
   'POST /chat-devices/pairings': {
     body: { request: Uuid; offer: Base64Url };
     answer: { expiresAt: string };

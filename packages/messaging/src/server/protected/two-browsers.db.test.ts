@@ -85,7 +85,7 @@ class Browser {
     ask: ({ store, version, isFirst }) =>
       db().transaction((tx) => {
         const { account: accountId, session: sessionId } = this;
-        const asked = { accountId, sessionId, store, version, isFirst, now: now() };
+        const asked = { accountId, sessionId, store, version, isFirst, browser: null, now: now() };
         return givePart(tx, keys, asked);
       }),
   };
@@ -113,6 +113,14 @@ async function signsIn(
   second?: Parameters<Browser['opens']>[0],
 ): Promise<void> {
   browser.session = world.newId();
+  await startsAgain(browser, page, second);
+}
+/** The page is loaded anew, in the session that is there. */
+async function startsAgain(
+  browser: Browser,
+  page: Device,
+  second?: Parameters<Browser['opens']>[0],
+): Promise<void> {
   const disk = await browser.opens(second);
   page.session = browser.session;
   page.disk = disk;
@@ -167,10 +175,14 @@ const waiting = ({ account, session }: Browser) =>
   db().transaction((tx) =>
     readStoresAside(tx, { accountId: account, sessionId: session, now: now() }),
   );
-const saysYes = ({ account, session }: Browser, store: Uuid) =>
-  db().transaction((tx) =>
-    openStore(tx, { accountId: account, sessionId: session, store, now: now() }),
+/** To the session that the question names. */
+const saysYes = async (browser: Browser, store: Uuid) => {
+  const asking = (await waiting(browser)).find((one) => one.store === store);
+  const input = { accountId: browser.account, sessionId: browser.session, store, now: now() };
+  return db().transaction((tx) =>
+    openStore(tx, { ...input, forSession: asking?.session ?? browser.session }),
   );
+};
 
 describe('two browsers, after "Log out everywhere" in one of them', () => {
   it('have all chats again after signing in, the other one with a yes of the first', async () => {
@@ -189,7 +201,7 @@ describe('two browsers, after "Log out everywhere" in one of them', () => {
     const store = await there.store();
     expect(await waiting(here)).toMatchObject([{ store }]);
     expect(await saysYes(here, store)).toEqual({ ok: true });
-    await signsIn(there, two);
+    await startsAgain(there, two);
     await world.pass(60);
     expect(await wordsOf(two, chat)).toEqual([...before, 'while both were out']);
     // It is the same device as before, and goes on as one.
@@ -235,14 +247,17 @@ describe('two browsers, after "Log out everywhere" in one of them', () => {
     });
     await world.pass(60);
     expect(await wordsOf(two, chat)).toEqual([...before, 'while both were out']);
-    // It says yes for its own store, and needs no touch from then on.
+    // It says yes for its own store, and needs no touch from then on, as long as it stays signed in.
     const store = await there.store();
     await expect(there.opens()).rejects.toEqual(new StoreError('part_aside'));
     expect(await saysYes(there, store)).toEqual({ ok: true });
     two.kill();
     await two.disk.close();
-    await signsIn(there, two);
+    await startsAgain(there, two);
     expect(await wordsOf(two, chat)).toEqual([...before, 'while both were out']);
+    two.kill();
+    await two.disk.close();
+    await expect(signsIn(there, two)).rejects.toEqual(new StoreError('part_aside'));
   });
 
   it('are closed in one that was cut off at its first start with a part', async () => {
