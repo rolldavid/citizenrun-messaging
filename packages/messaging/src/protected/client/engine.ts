@@ -21,6 +21,7 @@ import type {
 import { Again, NOT_ACCEPTED, waitsNew } from './again.ts';
 import { Archive } from './archive.ts';
 import { DeviceSetup } from './devices.ts';
+import type { SeenDevice } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
 import type { Errand } from './errands.ts';
 import { stepAfter } from './errors.ts';
@@ -96,7 +97,7 @@ export type EngineHost = {
 export type EngineNews =
   /** Something of these chats was stored. */
   | { type: 'chats'; chats: readonly Uuid[] }
-  /** What `devices` answers has changed, or `returned` of this device. */
+  /** What `devices` or `device` answers has changed. */
   | { type: 'devices' }
   /** What `copy` answers has changed. */
   | { type: 'copy' }
@@ -426,29 +427,14 @@ export class Engine {
   get kept(): Kept {
     return this.#kept;
   }
-  get device(): Pick<
-    DeviceSetup,
-    | 'state'
-    | 'hasOthers'
-    | 'hasNoList'
-    | 'hasReader'
-    | 'hasPasskey'
-    | 'hasCodeFailed'
-    | 'listEntries'
-    | 'isClockWrong'
-    | 'isListForged'
-    | 'listChangedAt'
-    | 'freshFrom'
-    | 'wantsSignIn'
-  > & { changesFrom: UnixSeconds | null } {
-    const { state, hasOthers, hasReader, hasPasskey, hasCodeFailed } = this.#devices;
-    const { listEntries, isClockWrong, isListForged, listChangedAt } = this.#devices;
-    const { freshFrom, wantsSignIn, hasNoList } = this.#devices;
-    const link = { state, hasOthers, hasReader, hasPasskey, hasCodeFailed };
-    const list = { listEntries, isClockWrong, isListForged, listChangedAt };
+  get device(): SeenDevice & { changesFrom: UnixSeconds | null } {
     const from = this.#steps.changesFrom;
-    const changesFrom = (from ?? 0) > this.now() ? from : null;
-    return { ...link, ...list, hasNoList, freshFrom, wantsSignIn, changesFrom };
+    return { ...this.#devices.seen, changesFrom: (from ?? 0) > this.now() ? from : null };
+  }
+  /** What `device` answers has changed: each page is told once. */
+  #tellOfDevice(before: string): void {
+    if (!this.#isClosed && JSON.stringify(this.device) !== before)
+      this.#onNews({ type: 'devices' });
   }
   now(): UnixSeconds {
     return this.#host.now();
@@ -621,7 +607,9 @@ export class Engine {
     this.#round = (async () => {
       do {
         this.#isRoundWanted = false;
+        const before = JSON.stringify(this.device);
         await this.#guarded(() => this.#oneRound());
+        this.#tellOfDevice(before);
       } while (this.#wantsRound());
       this.#round = null;
     })();

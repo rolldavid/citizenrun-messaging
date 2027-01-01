@@ -92,6 +92,22 @@ const LISTED: readonly DeviceState[] = ['active', 'waiting'];
 const OUT: readonly DeviceState[] = ['removed', 'replaced', 'state_old'];
 
 /** Makes this device one of its account's, and keeps it able to be written to. */
+/** What the screens are told of this device. */
+export type SeenDevice = Pick<
+  DeviceSetup,
+  | 'state'
+  | 'hasOthers'
+  | 'hasNoList'
+  | 'hasReader'
+  | 'hasPasskey'
+  | 'hasCodeFailed'
+  | 'listEntries'
+  | 'isClockWrong'
+  | 'isListForged'
+  | 'listChangedAt'
+  | 'freshFrom'
+  | 'wantsSignIn'
+>;
 export class DeviceSetup {
   readonly #core: ProtectedCore;
   readonly #kept: Kept;
@@ -102,6 +118,9 @@ export class DeviceSetup {
   #isReady = false;
   #doubts = 0;
   #looking: Promise<boolean> | null = null;
+  /** What the screens are told while the server is asked once more: the last answer, until the new one is there. */
+  #before: SeenDevice | null = null;
+  #hasLooked = false;
   /** What this device is, as far as it knows. */
   state: DeviceState = 'new';
   /** The account has devices, and this one is none of them. */
@@ -173,10 +192,31 @@ export class DeviceSetup {
    */
   ready(): Promise<boolean> {
     if (this.#isReady) return Promise.resolve(true);
-    this.#looking ??= this.#look().finally(() => {
-      this.#looking = null;
-    });
+    if (this.#looking === null) {
+      this.#before = this.#hasLooked ? this.#asItIs() : null;
+      this.#looking = this.#look()
+        .then((isReady) => {
+          this.#hasLooked = true;
+          return isReady;
+        })
+        .finally(() => {
+          this.#before = null;
+          this.#looking = null;
+        });
+    }
     return this.#looking;
+  }
+  /** As the last whole answer of the server left it. Nobody is shown what is known halfway through a look. */
+  get seen(): SeenDevice {
+    return this.#before ?? this.#asItIs();
+  }
+  #asItIs(): SeenDevice {
+    const { state, hasOthers, hasNoList, hasReader, hasPasskey, hasCodeFailed } = this;
+    const { listEntries, isClockWrong, isListForged, listChangedAt, freshFrom, wantsSignIn } = this;
+    return {
+      ...{ state, hasOthers, hasNoList, hasReader, hasPasskey, hasCodeFailed },
+      ...{ listEntries, isClockWrong, isListForged, listChangedAt, freshFrom, wantsSignIn },
+    };
   }
   async #look(): Promise<boolean> {
     const doubts = this.#doubts;
