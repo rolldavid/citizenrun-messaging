@@ -70,12 +70,22 @@ const MOMENTS: Record<string, (ann: Device, chat: Uuid) => Promise<unknown>> = {
   },
 };
 
+/** Of both of them together, whatever they are for. */
+const TIMERS_AN_HOUR = 400;
 describe.each(Object.keys(MOMENTS))('a device with %s', (moment) => {
   it.each(Object.keys(ANSWERS))('asks no more often than so for an hour: %s', async (answer) => {
     const { ann, ben, chat } = await talk();
     const isBeside = answer === 'a conflict';
     const most = isBeside ? BESIDE_OTHERS : { first: FIRST_MINUTE, hour: AN_HOUR };
     let asked = 0;
+    let timers = 0;
+    const later = world.later.bind(world);
+    world.later = (seconds, work) => {
+      timers += 1;
+      // What only waits for nothing at all, again and again, asks nobody and never ends either.
+      if (timers > 2 * TIMERS_AN_HOUR) ann.kill();
+      return later(seconds, work);
+    };
     const isSent = moment === 'a text that was just sent';
     const fails = (): void => {
       world.office.fault = (_, device) => {
@@ -101,6 +111,7 @@ describe.each(Object.keys(MOMENTS))('a device with %s', (moment) => {
       first,
       asked,
     ]);
+    expect(timers).toBeLessThanOrEqual(TIMERS_AN_HOUR);
     // And all of it goes on by itself when the server is well again. What was refused stays with its author.
     world.office.fault = () => null;
     await world.pass(3 * 3_600);
@@ -110,5 +121,37 @@ describe.each(Object.keys(MOMENTS))('a device with %s', (moment) => {
     if (moment !== 'a wish to leave' && !isThere) {
       expect(await ann.reads(chat)).toContainEqual(expect.stringContaining('three'));
     }
+  });
+});
+
+describe('a passkey that was added and never checked', () => {
+  it('leaves nothing to do when the other one goes, and brings all of it after its touch', async () => {
+    const { ann, ben, chat } = await talk();
+    const [old] = (await ann.engine.places.copy()).recovery.passkeys;
+    world.office.fault = (route) => (route === 'GET /chat-copy' ? 'lost' : null);
+    await expect(ann.engine.places.addPasskey(ann.touch(2))).rejects.toThrow();
+    world.office.fault = () => null;
+    await ann.engine.places.checkPasskey(ann.touch(1));
+    await ann.engine.places.removePasskey(old?.device ?? '');
+    expect((await ann.engine.places.copy()).recovery.state).toBe('unfinished');
+    let timers = 0;
+    const later = world.later.bind(world);
+    world.later = (seconds, work) => {
+      timers += 1;
+      if (timers > 1_000) ann.kill();
+      return later(seconds, work);
+    };
+    await ben.write(chat, 'meanwhile');
+    await world.pass(120);
+    expect(timers).toBeLessThan(100);
+    expect(await ann.reads(chat)).toContain('other: meanwhile');
+    await ann.engine.places.checkPasskey(ann.touch(2));
+    await world.pass(600);
+    const { id } = ann;
+    ann.kill();
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(2), id);
+    await world.pass(600);
+    expect(await fresh.reads(chat)).toContain('other: meanwhile');
   });
 });

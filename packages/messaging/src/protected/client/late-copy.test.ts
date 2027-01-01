@@ -396,6 +396,12 @@ describe('a line of the copy', () => {
       orderOfCopied(line(1, 1), 'here', 0),
     );
   });
+  it.each([0, -4, 30_000_000_000, 5e15])('takes no place that no server gives: %d', (place) => {
+    // Else an old text would stand below those of now.
+    const order = orderOfCopied(line(900, place), 'here', 0);
+    expect(order).toBe(orderOfCopied(line(900), 'here', 0));
+    expect(order).toBeLessThan(orderOfCopied(line(1, 1), 'here', 0));
+  });
   it('never carries a place into another chat', () => {
     const there = { a: 'text', line: line(100, 4) } as const;
     const moved = { a: 'text', line: { ...line(100), chat: 'the next' } } as const;
