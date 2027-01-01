@@ -67,7 +67,7 @@ export function publishedManifest(manifest: Manifest): Manifest {
 
 /** The entry that only a preview has, and the one folder of tests it brings. */
 export const PREVIEW_ENTRY = './protected/testing';
-const PREVIEW_FILES = /^dist\/protected\/testing\/(?:index|fake-[a-z]+)\.(?:d\.ts|js)$/;
+const PREVIEW_FILES = /^dist\/protected\/testing\/(?:index|fake-[a-z-]+)\.(?:d\.ts|js)$/;
 const isOfTests = (name: string): boolean => /(?:^|\/)testing\//.test(name);
 
 /** What a packed file imports of the package itself and does not find there. Types name their source. */
