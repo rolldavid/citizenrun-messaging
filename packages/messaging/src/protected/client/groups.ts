@@ -243,8 +243,7 @@ export class Groups {
     move.changeChat(chat, { takenOut: takenOut.filter(isOther) });
   }
   /**
-   * The last press about somebody is the one that counts, here and on the person's other devices. Whoever is taken
-   * out comes back by no word of the room alone, also when their account was suspended then.
+   * The last press about somebody is the one that counts, here and on the person's other devices.
    */
   async #endActs(
     move: Move,
@@ -252,12 +251,7 @@ export class Groups {
     people: readonly Uuid[],
     by: 'invite' | 'remove' | 'role' | 'handOver',
   ): Promise<void> {
-    if (by === 'remove') {
-      const { rested = [] } = move.chat(chat) ?? {};
-      if (rested.length > 0) {
-        move.changeChat(chat, { rested: rested.filter((one) => !people.includes(one)) });
-      }
-    } else if (by === 'invite') this.#isOutNoMore(move, chat, people);
+    if (by === 'invite') this.#isOutNoMore(move, chat, people);
     await this.#leaveActs(
       move,
       chat,
@@ -314,8 +308,6 @@ export class Groups {
       return;
     }
     await this.#endActs(move, chat, people, pressed);
-    if (pressed !== 'remove') return;
-    this.#note(move, this.#with.newId(), { do: 'remove', chat: { kind: 'group', chat }, people });
   }
   #mustBeAllowed(row: ChatRow | null, made: Exclude<GroupAct, { room: Uuid }>): void {
     if (row?.kind !== 'group') throw new ProtectedError('unknown_chat');
@@ -801,22 +793,7 @@ export class Groups {
       }
     }
 
-    // Whoever goes because their account is suspended comes in again by itself when that is over: they belonged
-    // in here by the keys, and nobody has taken them out of the room.
-    const before = row?.rested ?? [];
-    const isTakenOut = new Set(
-      (await this.#acts()).flatMap(({ made }) =>
-        made.do === 'remove' && this.#kept.chatOf(made.chat.chat) === chat ? made.people : [],
-      ),
-    );
-    const rested = room.people.flatMap(({ account, stopped }) => {
-      const role = known.get(account) ?? null;
-      const isIn = role !== null && role !== 'invited';
-      const isResting = isIn ? stopped === 'suspended' : role === null && before.includes(account);
-      return isResting && account !== self && !isTakenOut.has(account) ? [account] : [];
-    });
-    if (rested.join() !== before.join()) move.changeChat(chat, { rested });
-    const chosen = new Set(isLed ? [...(await this.#chosenFor(chat)), ...rested] : []);
+    const chosen = isLed ? await this.#chosenFor(chat) : new Set<Uuid>();
     const invites: Uuid[] = [];
     // Whoever reads on although this person has taken them out comes first.
     const unknown: Uuid[] = takenOut.filter((one) => inRoom.has(one) && !people.has(one));

@@ -742,7 +742,7 @@ describe('who belongs in a private group by the word of the server', () => {
   const peopleOf = async (who: Device, chat: Uuid) =>
     (await chatsOf(who.engine).peopleOfGroup({ chat: shownAs(chat) }))?.people ?? [];
 
-  it('takes out whose account is suspended, and lets them in again without a question', async () => {
+  it('takes out whose account is suspended, and asks before it lets them in again', async () => {
     const { world, rooms, chat, ann, ben, cem } = await three();
     await rooms.stands(cem.account, 'suspended');
     await syncAll(world, ann, ben);
@@ -768,6 +768,15 @@ describe('who belongs in a private group by the word of the server', () => {
     await rooms.stands(cem.account, 'active');
     await syncAll(world, ann, ben, cem);
     await world.pass(60);
+    // Somebody may have taken them out meanwhile, and the server alone says that nobody has.
+    const stand = await standOf(ann, chat);
+    expect(stand).toMatchObject({ is: 'asked', question: { comeIn: [cem.account] } });
+    expect(ann.chat(chat).people).not.toContain(cem.account);
+    expect(await standOf(ben, chat)).toEqual(OPEN);
+    const { key } = (stand as { question: GroupQuestion }).question;
+    await chatsOf(ann.engine).answerGroup({ chat: shownAs(chat), key, isYes: true });
+    await world.pass(60);
+    await syncAll(world, ann, ben, cem);
     expect(await standOf(ann, chat)).toEqual(OPEN);
     expect(await peopleOf(ann, chat)).toContainEqual(
       expect.objectContaining({ ...isCem, isSuspended: false, isJoining: false }),

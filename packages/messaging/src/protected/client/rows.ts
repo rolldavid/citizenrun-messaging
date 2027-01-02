@@ -167,8 +167,6 @@ export type ChatRow = {
   hasBeenIn?: boolean;
   /** Of a group: "Not now" was pressed then, and the room has not said yet that this person is out of it. */
   refusedAt?: UnixSeconds | null;
-  /** Of a group: whoever was taken out of the keys while their account is suspended, and is in the room still. */
-  rested?: readonly Uuid[];
   /**
    * Of a group: whom this person has taken out, by the room's own answer, as long as the keys have them still.
    * Nothing is written to the group meanwhile.
