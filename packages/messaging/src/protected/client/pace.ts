@@ -13,6 +13,8 @@ export const CLIENT_PACE = {
   packagesAgainSeconds: 24 * 3_600,
   /** Tries of one text or change in a row while others are faster. Then it waits its turn. */
   triesInARow: 6,
+  /** How often the copy is looked at right before a device is taken off, when the answer is lost each time. */
+  looksBeforeRemoval: 3,
   /**
    * Changes of a chat in a row that the server refused, or took and gave to nobody. Then the text that
    * waits for one is "not sent". Between them pass the waits of `retrySeconds`.

@@ -6,6 +6,7 @@ import type { Kept } from './kept.ts';
 import { AskedError } from './one-of-many.ts';
 import { isLasting } from './own-steps.ts';
 import type { OwnSteps } from './own-steps.ts';
+import { CLIENT_PACE } from './pace.ts';
 import { PostError, isWaitAfterReturn } from './post.ts';
 import { holdSecret } from './touch.ts';
 import type { PasskeyCheck, Touch } from './touch.ts';
@@ -236,11 +237,16 @@ export class OwnPlaces {
    * goes has written since would be lost with it. Whatever fails here keeps nobody on the list.
    */
   async #seeCopy(): Promise<void> {
-    try {
-      await this.#with.copied();
-      await this.#archive.see();
-    } catch {
-      this.#archive.doubt();
+    for (let tries = 1; tries <= CLIENT_PACE.looksBeforeRemoval; tries += 1) {
+      try {
+        await this.#with.copied();
+        await this.#archive.see();
+        return;
+      } catch (error) {
+        this.#archive.doubt();
+        // One that is lost on the way is asked again at once: with an older front the copy may be lost.
+        if (!(error instanceof PostError) || error.code !== 'no_answer') return;
+      }
     }
   }
   async #removeNow(device: Uuid): Promise<void> {
