@@ -71,7 +71,7 @@ export type OwnAccepted = { t: 'own_chat'; chat: Uuid } & (
   | { kind: 'dm'; person: Uuid }
   | { kind: 'group'; request: ChatRequest }
   /** They have left the group, when it stood at that place. */
-  | { kind: 'group'; leftAt: number }
+  | { kind: 'group'; leftAt: number; name: string | null }
 );
 function requestOf(value: unknown): ChatRequest | null {
   if (!isFields(value)) return null;
@@ -90,8 +90,9 @@ export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
     const { kind, chat: id, person } = chat;
     if (!isId(id)) return null;
     if (kind === 'dm') return isId(person) ? { t, kind, chat: id, person } : null;
-    const { leftAt } = chat;
-    if (kind === 'group' && isCount(leftAt)) return { t, kind, chat: id, leftAt };
+    const { leftAt, name: called } = chat;
+    if (kind === 'group' && isCount(leftAt))
+      return { t, kind, chat: id, leftAt, name: isText(called, NAME) ? called : null };
     const request = kind === 'group' ? requestOf(chat['request']) : null;
     return request === null ? null : { t, kind: 'group', chat: id, request };
   }

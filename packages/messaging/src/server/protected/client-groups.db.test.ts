@@ -220,6 +220,11 @@ describe('a small private group', () => {
 
   it('keeps what was written for whoever is out of it, until they delete the conversation', async () => {
     const { world, rooms, room, chat, ann, ben, cem } = await three();
+    await chatsOf(cem.engine).sawGroup({ room, name: 'Book club' });
+    await chatsOf(cem.engine).sawGroup({
+      room: '00000000-0000-4000-8000-000000000001',
+      name: 'Of no chat',
+    });
     for (const one of [ann, ben, cem]) {
       await one.write(chat, 'hello');
       await world.pass(30);
@@ -238,7 +243,11 @@ describe('a small private group', () => {
       expect(await standOf(one, chat)).toEqual({ is: 'out', how });
       expect(await words(one, chat)).toHaveLength(3);
       const shown = (await chatsOf(one.engine).list(null))[0];
-      expect(shown?.group).toMatchObject({ leads: ann.account, role: 'member' });
+      const name = how === 'left' ? null : 'Book club';
+      expect(shown?.group).toMatchObject({ leads: ann.account, role: 'member', name });
+      const ask = { chat: shownAs(chat), before: null, limit: 50 };
+      const thread = await chatsOf(one.engine).thread(ask);
+      expect(thread?.people.map(({ account }) => account)).toContain(ann.account);
       const people = await chatsOf(one.engine).peopleOfGroup({ chat: shownAs(chat) });
       expect(people?.people.map(({ account }) => account)).toContain(ann.account);
       await one.engine.deleteChat(chat);
@@ -1028,6 +1037,7 @@ describe('a private group on two devices of one person', () => {
     web.kill();
     await ann.write(chat, 'bye');
     await world.pass(60);
+    await chatsOf(ben.engine).sawGroup({ room, name: 'Book club' });
     await chatsOf(ben.engine).leaveGroup({ chat: shownAs(chat) });
     await rooms.leave(room, ben.account);
     await syncAll(world, ann, ben);
@@ -1037,11 +1047,14 @@ describe('a private group on two devices of one person', () => {
     for (const one of [ben, web])
       expect(await standOf(one, chat)).toEqual({ is: 'out', how: 'left' });
     expect(await words(web, chat)).toEqual(['other: hello']);
+    expect((await rowOf(web, chat))?.group?.name).toBe('Book club');
     await ben.engine.deleteChat(chat);
     await world.pass(60);
     for (const one of [ben, web]) {
       expect(await words(one, chat)).toEqual([]);
       expect(await rowOf(one, chat)).toBeUndefined();
+      const view = await chatsOf(one.engine).groupOf({ room, isOwner: false });
+      expect(view.name).toBeNull();
     }
     // Asked into it once more, they see that it is there.
     await invites(ann, two, ben);

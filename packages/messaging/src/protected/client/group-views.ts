@@ -25,6 +25,11 @@ export type GroupView = {
   leads: Uuid | null;
   /** Without the invited. Null before this device is in the group: the page has the room's number then. */
   count: number | null;
+  /**
+   * What `sawGroup` was told last. Null: nothing yet. For a group the server names no more; while it does, the
+   * name of the room is the one to show.
+   */
+  name: string | null;
 };
 
 /** What stands in the place of the message bar, or takes the place of the page. One at a time, in this order. */
@@ -153,5 +158,6 @@ export function groupView(row: ChatRow, self: Uuid): GroupView {
     role: isIn ? roleIn(group, self) : null,
     leads: isIn ? group.owner : null,
     count: isIn ? people.length : null,
+    name: row.roomName ?? null,
   };
 }

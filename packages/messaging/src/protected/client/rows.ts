@@ -155,6 +155,8 @@ export type ChatRow = {
   group?: GroupRoles;
   /** Of a group: this person has said in it that they leave. */
   isLeaving?: boolean;
+  /** Of a group: what the application said last that its room is called. The server's word, and no claim of the keys. */
+  roomName?: string | null;
   /** Of a group: where it stood when this person left it, here or on another device. */
   leftAt?: number | null;
   /** Of a group: the server names it no more, for this person is not in its room. */
@@ -554,7 +556,7 @@ export const AWAITING_REPLY = 'awaiting_reply';
 export const restsForAnswer = ({ state, refusal, content }: OutgoingRow): boolean =>
   state === 'refused' && refusal === AWAITING_REPLY && content.t === 'remove';
 /** What they hear of a group this person has left: one that was not there then is told nothing by the server. */
-export const leftNote = (chat: Uuid, leftAt: number) =>
+export const leftNote = (chat: Uuid, leftAt: number, name: string | null) =>
   ({
     t: 'own_chat',
     chat: {
@@ -566,7 +568,7 @@ export const leftNote = (chat: Uuid, leftAt: number) =>
         isRequest: false,
         waitsForYes: false,
       },
-      ...{ request: null, leftAt, people: [], readPlace: 0 },
+      ...{ request: null, leftAt, name, people: [], readPlace: 0 },
       ...{ clearedAt: null, mutedUntil: null, pinnedAt: null },
     },
   }) as const;

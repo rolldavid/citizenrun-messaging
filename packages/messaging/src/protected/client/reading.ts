@@ -856,6 +856,7 @@ export class Reader {
       newestOther,
       unread,
       isOver: row.isOver || isAsked(row),
+      ...(row.kind === 'group' ? { roomName: null } : {}),
     });
     return [...new Set(mayCome)];
   }

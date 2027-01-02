@@ -20,7 +20,7 @@ import type { Kept, Move } from './kept.ts';
 import { AskedError } from './one-of-many.ts';
 import { PostError } from './post.ts';
 import type { PeopleOfChat } from './post.ts';
-import { isShutGroup, leftNote, newChat, yesNote } from './rows.ts';
+import { isPassedGroup, isShutGroup, leftNote, newChat, yesNote } from './rows.ts';
 import type { ChatOnScreen, ChatRow } from './rows.ts';
 
 // Private groups. The room says who belongs into one, and that is the server's word: the keys take nobody in and
@@ -266,6 +266,7 @@ export class Groups {
     move.changeChat(chat, {
       ...{ status: null, pending: null, outside: { period, place }, trouble: null },
       ...{ isOutside: true, refusedAt: null, asked: null, declined: [], unread: 0 },
+      roomName: row.hasBeenIn === true ? (row.roomName ?? null) : null,
       last: last !== null && last.place < enteredAt ? last : null,
     });
   }
@@ -334,7 +335,7 @@ export class Groups {
       if (!row.waitsForYes) {
         const { place } = row.status;
         move.changeChat(chat, { leftAt: place });
-        await this.#with.tellOthers(move, leftNote(chat, place));
+        await this.#with.tellOthers(move, leftNote(chat, place, row.roomName ?? null));
       }
       if (row.waitsForYes || row.people.length < 2) return false;
       await this.#with.put(move, chat, message, { t: 'leave' });
@@ -353,12 +354,21 @@ export class Groups {
     throw new PostError('no_answer');
   }
 
+  /** What the room of a group is called. Kept for when the server does not say it any more. */
+  async called({ room, name }: { room: Uuid; name: string }): Promise<void> {
+    await this.#kept.move((move) => {
+      const row = this.#chatOf(room);
+      const isNew = row !== null && row.roomName !== name && !isPassedGroup(row);
+      if (isNew) move.changeChat(row.chat, { roomName: name });
+      return Promise.resolve();
+    });
+  }
   view({ room, isOwner }: { room: Uuid; isOwner: boolean }): GroupView {
     const row = this.#chatOf(room);
     if (row !== null) return groupView(row, this.#self);
     return {
       stand: { is: isOwner ? 'notBegun' : 'joining' },
-      ...{ role: null, leads: null, count: null },
+      ...{ role: null, leads: null, count: null, name: null },
     };
   }
   async people(shown: ChatOnScreen): Promise<GroupPeople | null> {
@@ -468,10 +478,14 @@ export class Groups {
     return status;
   }
   /** They have left on another device. One that has been let in since knows better. */
-  leftElsewhere(move: Move, chat: Uuid, leftAt: number): void {
+  leftElsewhere(
+    move: Move,
+    chat: Uuid,
+    { leftAt, name }: { leftAt: number; name: string | null },
+  ): void {
     const row = move.chat(chat);
     if (row?.kind !== 'group' || row.status === null || (row.enteredAt ?? 0) > leftAt) return;
-    move.changeChat(chat, { leftAt });
+    move.changeChat(chat, { leftAt, roomName: name ?? row.roomName ?? null });
   }
   /** What another device of this person has said yes to. It may be here before the group is, and stays. */
   saidElsewhere(move: Move, chat: Uuid, request: ChatRequest): void {

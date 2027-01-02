@@ -118,7 +118,7 @@ export class OwnWords {
     if (word.t === 'own_chat') {
       const { chat } = this.#kept.placeOf(word.chat, 0);
       if (word.kind === 'group') {
-        if ('leftAt' in word) this.#with.groups().leftElsewhere(move, chat, word.leftAt);
+        if ('leftAt' in word) this.#with.groups().leftElsewhere(move, chat, word);
         else this.#with.groups().saidElsewhere(move, chat, word.request);
         this.#with.wantRound();
         return;

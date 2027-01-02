@@ -99,6 +99,11 @@ export interface ProtectedChats {
   sawNames: (ask: {
     people: readonly { account: Uuid; handle: string; name: string }[];
   }) => Promise<null>;
+  /**
+   * What the server calls the room of a private group, whenever it names it. `GroupView.name` gives it back once the
+   * server does not. Of a room without a chat here nothing is kept.
+   */
+  sawGroup: (ask: { room: Uuid; name: string }) => Promise<null>;
   numbers: (ask: { person: Uuid }) => Promise<NumbersView>;
   /** "They match", with the `code` of the digits that were shown. Fails with `numbers_changed`. */
   match: (ask: { person: Uuid; code: string }) => Promise<PersonView>;
@@ -423,6 +428,10 @@ export function chatsOf(engine: Engine): ProtectedChats {
     },
     peopleOfGroup: ({ chat }) => engine.groups.people(chat),
     groupOf: (ask) => Promise.resolve(engine.groups.view(ask)),
+    async sawGroup(ask) {
+      await engine.groups.called(ask);
+      return null;
+    },
     async sawNames({ people }) {
       await kept.move((move) => noteNames(move, people, engine.now()));
       return null;
@@ -505,6 +514,7 @@ const QUESTIONS = {
   answerGroup: true,
   peopleOfGroup: true,
   groupOf: true,
+  sawGroup: true,
   sawNames: true,
 } as const satisfies Record<Question, true>;
 
