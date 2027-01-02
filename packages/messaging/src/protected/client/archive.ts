@@ -21,6 +21,7 @@ import {
   renewed,
   sumOf,
 } from './archive-lines.ts';
+import type { Lacks } from './devices.ts';
 import type { Kept, Move } from './kept.ts';
 import { noteNames } from './names.ts';
 import { CLIENT_PACE } from './pace.ts';
@@ -67,6 +68,11 @@ type CopyNote = {
   cameAt: UnixSeconds | null;
   isBehind: boolean;
   isDamaged: boolean;
+  /**
+   * Of a device that came back with a passkey: what was missing in the copy then. Nothing that comes later says
+   * whether those texts were ever there, so it stays.
+   */
+  lacks?: Lacks;
 };
 /** `ids`: the lines in it, each with a sum of what may change in it. */
 type PieceNote = {
@@ -98,6 +104,8 @@ export type ArchiveView = {
   isComing: boolean;
   isBehind: boolean;
   isDamaged: boolean;
+  /** This device came back with a passkey to less than there was, and no text is in the copy yet. */
+  isEmpty: boolean;
   /** Pieces that do not open. They are tried again with every new key. */
   closed: number;
   /** The front takes no more pieces: what is written now is not in the copy. */
@@ -259,8 +267,9 @@ export class Archive {
       recovery,
       isFilling: this.#note?.fill != null || isNewKey || this.#toCheck().length > 0,
       isComing: this.#note?.cameAt != null && (this.#doubtful.size > 0 || this.#isFirstLookDue()),
-      isBehind: this.#note?.isBehind ?? false,
-      isDamaged: this.#note?.isDamaged ?? false,
+      isBehind: this.#note?.isBehind === true || this.#note?.lacks?.isBehind === true,
+      isDamaged: this.#note?.isDamaged === true || this.#note?.lacks?.isDamaged === true,
+      isEmpty: this.#note?.lacks?.isBehind === true && !this.#hasTexts(),
       closed: [...this.#pieces.values()].filter(({ closed }) => closed !== null).length,
       isFull: this.#isFull,
       waitsSince: this.#waitsSince,
@@ -268,8 +277,8 @@ export class Archive {
   }
 
   /** In the transaction with which this device is on the list again. */
-  cameBack(move: Move): void {
-    move.put('notes', RECALL, '', 0, true);
+  cameBack(move: Move, lacks: Lacks): void {
+    move.put('notes', RECALL, '', 0, lacks);
   }
   /**
    * Whom this person wrote with, before the server is asked who that is: else everybody would be met for the
@@ -548,6 +557,8 @@ export class Archive {
   }
   /** Another copy than the one this device knew: everything that is here is looked at once. */
   async #startNote(move: Move, there: StoredCopy, cameLater: boolean): Promise<void> {
+    // An older version noted no more than that there was a return.
+    const lacks = (await move.get('notes', RECALL)) as Lacks | true | null;
     await this.#clear(move);
     const chats = this.#chatsToFill();
     if (chats.length > 0) this.#waits(move);
@@ -557,9 +568,10 @@ export class Archive {
       highest: 0,
       base: [],
       fill: chats.length === 0 ? null : { chats, after: null },
-      cameAt: cameLater && this.#note === null ? this.#now() : null,
+      cameAt: (cameLater || lacks !== null) && this.#note === null ? this.#now() : null,
       isBehind: false,
       isDamaged: false,
+      ...(lacks === null || lacks === true ? {} : { lacks }),
     });
     this.#hasNotes = true;
   }
@@ -802,6 +814,9 @@ export class Archive {
     if (piece === undefined || !this.#isOpen(number)) return false;
     const has = piece.ids.find(([one]) => one === id);
     return isThere(has?.[1], { a: 'text', line: lineOf(row) });
+  }
+  #hasTexts(): boolean {
+    return [...this.#pieces.values()].some(({ ids }) => ids.some(([id]) => id.startsWith('text/')));
   }
   #hasClosed(): boolean {
     return [...this.#pieces.values()].some(({ closed }) => closed !== null);

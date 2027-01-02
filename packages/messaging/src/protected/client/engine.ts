@@ -356,8 +356,8 @@ export class Engine {
     this.#devices = new DeviceSetup({
       ...{ core, kept, store: host.store, post, now, mayBegin },
       newId: host.newId,
-      cameBack: (move) => {
-        this.#archive.cameBack(move);
+      cameBack: (move, lacks) => {
+        this.#archive.cameBack(move, lacks);
       },
     });
     this.rests = new Rests(

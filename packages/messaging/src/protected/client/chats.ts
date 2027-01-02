@@ -321,8 +321,17 @@ export function chatsOf(engine: Engine): ProtectedChats {
     },
     stay: async () => ({ isLeaving: await engine.places.stay() }),
     async copy() {
-      const { recovery, isFilling, isComing, isBehind, isDamaged, isFull, closed, ...rest } =
-        await engine.places.copy();
+      const {
+        recovery,
+        isFilling,
+        isEmpty,
+        isComing,
+        isBehind,
+        isDamaged,
+        isFull,
+        closed,
+        ...rest
+      } = await engine.places.copy();
       // Another word says so already, or there is none that anything could go into.
       const mayWait =
         !isFull && !['off', 'only_this_device', 'unfinished'].includes(recovery.state);
@@ -333,7 +342,8 @@ export function chatsOf(engine: Engine): ProtectedChats {
       const self = own.find(({ device }) => device === core.device.device);
       return {
         // "Ready" is said of all that is here, and not of a part.
-        state: (isFilling || isLong) && recovery.state === 'ready' ? 'stale' : recovery.state,
+        state:
+          (isFilling || isLong || isEmpty) && recovery.state === 'ready' ? 'stale' : recovery.state,
         passkeys: recovery.passkeys.map((one) => ({ ...one, isLeaving: one.device === leaving })),
         needsTouch: self?.isNew === true && self.addedBy !== self.device,
         ...{ isComing, isBehind, isDamaged, isFull, closed, waitsSince: isLong ? since : null },
