@@ -236,7 +236,7 @@ export class OwnPlaces {
    * The new keys name the front this device knows, and the server goes back to that one: what the device that
    * goes has written since would be lost with it. Whatever fails here keeps nobody on the list.
    */
-  async #seeCopy(): Promise<void> {
+  async looksAtCopy(): Promise<void> {
     for (let tries = 1; tries <= CLIENT_PACE.looksBeforeRemoval; tries += 1) {
       try {
         await this.#with.copied();
@@ -260,7 +260,7 @@ export class OwnPlaces {
       const own = await this.#core.lists.own(this.#now());
       return own?.devices.some((one) => one.device === device) === true;
     };
-    await this.#seeCopy();
+    await this.looksAtCopy();
     try {
       await this.#steps.do(async (move) => {
         if (isSelf && (await move.get('notes', keyOf(device))) === null) throw new Stays();
@@ -391,7 +391,7 @@ export class OwnPlaces {
       (await this.#core.recovery.state(this.#now())).passkeys.some(
         ({ device }) => device === passkey,
       );
-    await this.#seeCopy();
+    await this.looksAtCopy();
     try {
       await this.#steps.do(async (move) => {
         const { entry, copy } = move.took(

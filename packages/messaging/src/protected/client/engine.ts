@@ -370,6 +370,7 @@ export class Engine {
         work: (chat) => this.#work(chat, false),
         readLists: (chat) => this.#lists.read(chat),
         readFirst: (chat) => this.#readFirst(chat),
+        seeCopy: () => this.places.looksAtCopy(),
         attemptOf: (change) => this.#attemptOf(change),
         bringUpToDate: (move) => {
           this.#bringUpToDate(move);
