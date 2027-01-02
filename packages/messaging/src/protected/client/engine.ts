@@ -902,7 +902,9 @@ export class Engine {
     const pause = this.rests.nextAfter(begun);
     if (pause !== null) this.#roundIn(pause);
     if ([...this.#kept.chats.values()].some((row) => this.groups.waitsForSomebody(row))) {
-      this.#roundIn(CLIENT_PACE.invitedAgainSeconds);
+      const since = Math.max(this.#lookedAt, this.groups.invitedAt);
+      const isOften = this.#host.now() - since < CLIENT_PACE.invitedOftenSeconds;
+      this.#roundIn(CLIENT_PACE[isOften ? 'invitedAgainSeconds' : 'invitedSeldomSeconds']);
     }
     if (this.#kept.isBroken) throw new ProtectedError('internal');
     const [refusal] = refusals;

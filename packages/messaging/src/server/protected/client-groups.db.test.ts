@@ -1005,6 +1005,30 @@ describe('somebody who has said yes', () => {
     expect(listsOf(made, ann)).toBe(0);
   });
 
+  it('is looked for seldom when nothing was heard of them for an hour', async () => {
+    const made = await afterJoin();
+    const { world, rooms, room, ann, ben } = made;
+    await rooms.remove(room, ann.account, ben.account);
+    const cem = await world.device('cem');
+    await invites(ann, made, cem);
+    await world.pass(3_600);
+    const often = listsOf(made, ann);
+    expect(often).toBeGreaterThanOrEqual(11);
+    await world.pass(24 * 3_600);
+    expect(listsOf(made, ann)).toBeLessThanOrEqual(26);
+    // The application is there again, as after its connection was gone.
+    world.office.asked();
+    await chatsOf(ann.engine).sync(null);
+    await world.pass(1_801);
+    expect(listsOf(made, ann)).toBeGreaterThanOrEqual(6);
+    // And so it is when somebody else is invited.
+    await world.pass(24 * 3_600);
+    world.office.asked();
+    await invites(ann, made, await world.device('dan'));
+    await world.pass(1_801);
+    expect(listsOf(made, ann)).toBeGreaterThanOrEqual(6);
+  });
+
   it('makes nobody else ask', async () => {
     const made = await three();
     const { world, chat, ben } = made;

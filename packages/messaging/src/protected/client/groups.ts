@@ -94,6 +94,8 @@ export class Groups {
   readonly #with: Engine;
   /** When the server was last asked who is in the room of a group. */
   readonly #lookedAt = new Map<Uuid, UnixSeconds>();
+  /** When this device has heard of an invitation last. */
+  invitedAt: UnixSeconds = 0;
   constructor(input: { core: ProtectedCore; kept: Kept; now: () => UnixSeconds; with: Engine }) {
     this.#core = input.core;
     this.#kept = input.kept;
@@ -293,6 +295,7 @@ export class Groups {
     roster: readonly { account: Uuid; role: Role | null }[],
   ): Promise<void> {
     const roles = new Map(roster.map(({ account, role }) => [account, role]));
+    if (roster.some(({ role }) => role === 'invited')) this.invitedAt = this.#now();
     const gone = roster.flatMap(({ account, role }) => (role === null ? [account] : []));
     this.#isOutNoMore(move, chat, gone);
     await this.#leaveActs(move, chat, (made, person) => {
