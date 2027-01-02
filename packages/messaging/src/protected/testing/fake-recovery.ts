@@ -2,6 +2,7 @@ import {
   PROTECTED_LIMITS,
   ProtectedError,
   type ArchiveFront,
+  type ArchiveLine,
   type CopyKeys,
   type DeviceClass,
   type EntryWithCopy,
@@ -452,6 +453,17 @@ function settle(shelf: Shelf, number: number, wasInDoubt: boolean): void {
   if (wasInDoubt) shelf.doubts = without(shelf.doubts, number);
   else shelf.made = without(shelf.made, number);
 }
+/** As the real one: an object that says of what kind it is. What stands in it is the client's. */
+const isLine = (line: unknown): line is ArchiveLine =>
+  typeof line === 'object' &&
+  line !== null &&
+  'a' in line &&
+  typeof line.a === 'string' &&
+  line.a !== '';
+/** Written out, half a sign is an escape of its own. */
+const HALF_A_SIGN = /(?<!\\)(?:\\\\)*\\u[dD][89a-fA-F]/;
+/** One that is no line costs nothing of what stands beside it. */
+const linesIn = (text: string): ArchiveLine[] => (JSON.parse(text) as unknown[]).filter(isLine);
 function takePiece(shelf: Shelf, piece: OpenedPiece) {
   const { text } = piece;
   if (text === null) return refuse(piece.hasNoKey ? 'copy_key_unavailable' : 'archive_damaged');
@@ -657,7 +669,7 @@ export function fakeRecovery(host: RecoveryHost) {
     const { identity } = fromBytes<Piece>(bytes, 'piece');
     const linesOf = ({ revision, text }: { revision: number; text: string }) => ({
       revision,
-      lines: JSON.parse(text) as [],
+      lines: linesIn(text),
     });
     if (former !== null && former.entries[0]?.identity === identity) {
       const piece = openPiece(former.entries, former.key, number, bytes);
@@ -1187,6 +1199,7 @@ export function fakeRecovery(host: RecoveryHost) {
     piece: ({ number, revision, lines }, now) =>
       call(() => {
         const text = JSON.stringify(lines);
+        if (!lines.every(isLine) || HALF_A_SIGN.test(text)) return refuse('malformed');
         const isCount = Math.max(number, revision) <= PROTECTED_LIMITS.turnMax;
         if (number === 0 || !isCount || sizeOf(text) > PROTECTED_LIMITS.archivePieceBytes) {
           return refuse('malformed');
