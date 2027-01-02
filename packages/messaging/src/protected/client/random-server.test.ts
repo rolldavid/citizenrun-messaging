@@ -32,11 +32,16 @@ type Packages = ProtectedRoutes['POST /chat-packages']['answer'];
 
 const MINUTE = 60;
 const DAY = 86_400;
-// Sixty: in the first fifty two of the lies that have to happen do not.
+// Sixty: in the first fifty two of the lies that have to happen do not. And two in which an answer with texts is empty.
 const [FROM = 1, COUNT = 60] = (process.env['PROTECTED_SEEDS'] ?? '')
   .split(':')
   .map(Number)
   .filter(Boolean);
+const IS_SUITE = FROM === 1 && COUNT === 60;
+const SEEDS = [
+  ...Array.from({ length: COUNT }, (_, at) => FROM + at),
+  ...(IS_SUITE ? [187, 197] : []),
+];
 
 /** What a server can do to an answer that brings envelopes. */
 const ENVELOPES: Record<
@@ -1287,18 +1292,13 @@ const keepsEveryRule = async (seed: number, isFromBefore = false): Promise<void>
 };
 
 describe('a server that lies at random, and is honest again', () => {
-  it.each(Array.from({ length: COUNT }, (_, at) => FROM + at))(
-    'keeps every rule: seed %s',
-    (seed) => keepsEveryRule(seed),
-    20_000,
-  );
+  it.each(SEEDS)('keeps every rule: seed %s', (seed) => keepsEveryRule(seed), 20_000);
   it('really does what it says it does', () => {
     const all = [...happened].sort().map(([what, count]) => `${what}: ${String(count)}`);
     console.info(all.join('\n'));
     // The runs of the suite are always the same ones. Of others it takes more, so that it is no chance.
-    const isSuite = FROM === 1 && COUNT === 60;
     const due = [
-      ...(isSuite || COUNT >= 200 ? OFTEN : []),
+      ...(IS_SUITE || COUNT >= 200 ? OFTEN : []),
       ...(COUNT >= 200 ? SELDOM : []),
       ...(COUNT >= 1_000 ? RARELY : []),
       ...(COUNT >= 10_000 ? HARDLY : []),
@@ -1306,9 +1306,9 @@ describe('a server that lies at random, and is honest again', () => {
     expect(due.filter((what) => !happened.has(what))).toEqual([]);
   });
   it('makes nobody press "Send again" often', () => {
-    const honest = Array.from({ length: COUNT }, (_, at) => FROM + at).filter((at) => at % 3 === 0);
+    const honest = SEEDS.filter((at) => at % 3 === 0);
     console.info(
-      `${String(pressed)} of ${String(COUNT)} runs needed "Send again", ${String(honestPressed)} of ${String(honest.length)} honest ones: ` +
+      `${String(pressed)} of ${String(SEEDS.length)} runs needed "Send again", ${String(honestPressed)} of ${String(honest.length)} honest ones: ` +
         `${String(presses.honest)} presses with an honest server, ${String(presses.lying)} with one that lies, ` +
         `${String(mostPresses)} at most in one run (seed ${String(mostAt)})`,
     );
