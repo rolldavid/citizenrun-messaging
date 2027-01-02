@@ -25,3 +25,4 @@ await import('../client/set-back.test.ts');
 await import('../client/bad-server.test.ts');
 await import('../client/after-return.test.ts');
 await import('../client/nothing-there.test.ts');
+await import('../client/large-copy.test.ts');

@@ -558,8 +558,10 @@ export class Archive {
       if (first === undefined || copy === undefined) return;
       const isAlone = this.#note?.base.includes(first) === true;
       const limit = isAlone ? 1 : CLIENT_PACE.copyPiecesAtOnce;
-      const { pieces } = await this.#post.copyPieces(copy, first + 1, limit);
-      const lowest = pieces.length === limit ? (pieces.at(-1)?.number ?? 1) : isAlone ? first : 1;
+      const { pieces, more } = await this.#post.copyPieces(copy, first + 1, limit);
+      // An answer that was cut short says nothing of those below its last one.
+      const last = Math.min(first, pieces.at(-1)?.number ?? 1);
+      const lowest = more || pieces.length === limit ? last : isAlone ? first : 1;
       const isAnswered = (number: number): boolean => number <= first && number >= lowest;
       for (const number of wanted.filter(isAnswered)) {
         const piece = pieces.find((one) => one.number === number) ?? null;
