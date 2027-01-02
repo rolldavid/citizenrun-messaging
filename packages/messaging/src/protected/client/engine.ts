@@ -146,6 +146,11 @@ type EndOfChat = Pick<ChatNews, 'chat' | 'head' | 'invitedAt' | 'period'>;
 type BlockedAsk = { waited: readonly Extract<Errand, { do: 'block' }>[]; words: BlockedWord[] };
 
 /** Ends the work on a chat for now, with the reason its texts wait for. */
+/** A group is refused for who is in it, or for what the lists of its people say. */
+const isForPeople = (error: unknown): boolean =>
+  error instanceof ProtectedError &&
+  (error.code === 'roster_differs' || error.code === 'list_older');
+
 class Waits extends Error {
   readonly reason: WaitReason;
   readonly account: Uuid | null;
@@ -358,6 +363,8 @@ export class Engine {
         lookAt: (chat) => {
           this.#roomsToLookAt.add(chat);
         },
+        takePeriod: (chat) => this.#guarded(() => this.#takePeriod(chat)),
+        deviceNames: () => this.places.deviceNames(),
         sync: () => void this.sync(),
         shownAs: (shown) => this.shownAs(shown),
       },
@@ -923,10 +930,20 @@ export class Engine {
         if (isInside(this.#kept.chats.get(chat))) return;
         await this.#lists.read(chat);
         await this.#join(chat, invitedAt ?? 0, period);
-        const { status = null, trouble = null } = this.#kept.chats.get(chat) ?? {};
+        const { status = null, trouble = null, asked = null } = this.#kept.chats.get(chat) ?? {};
+        if (asked !== null) return;
         if (trouble === 'not_in' || (status === null && trouble !== null)) throw new ServerFault();
       }),
     );
+  }
+  /** The person has said yes to a period of a group that was refused for its people. */
+  async #takePeriod(chat: Uuid): Promise<void> {
+    const take = async (): Promise<void> => {
+      const asked = this.#kept.chats.get(chat)?.asked?.period ?? null;
+      if (asked !== null) await this.#join(chat, asked.place, asked.period);
+    };
+    await this.#byItself('reading', chat, () => this.#inTurn(chat, take), true);
+    await this.sync();
   }
   /** Begun by somebody this person has no other chat with. */
   #isUnknown(chat: Uuid): boolean {
@@ -1498,7 +1515,7 @@ export class Engine {
         const head = this.#heads.get(chat) ?? (isAll ? Infinity : 0);
         return row?.status == null ||
           this.rests.isResting('reading', chat) ||
-          (row.trouble !== null && !this.#mayBeUpdated(row)) ||
+          (row.trouble !== null && !this.#mayBeUpdated(row) && !this.#mayTakeNext(row)) ||
           still.has(chat) ||
           row.status.place >= head
           ? []
@@ -1611,6 +1628,13 @@ export class Engine {
     };
     switch (halt.step) {
       case 'join':
+        // Others have begun another one since. What was asked about the one before is over with it.
+        if (this.#isOvertaken(was, halt.place)) {
+          return this.#kept.still(was, async (move) => {
+            move.changeChat(chat, { asked: null });
+            await this.#putBehind(move, chat, halt.period, halt.place);
+          });
+        }
         await this.#join(chat, halt.place, halt.period);
         return this.#kept.chats.get(chat)?.trouble == null;
       case 'learn': {
@@ -1645,6 +1669,20 @@ export class Engine {
     }
   }
 
+  /** A period was refused for its people, and the person has taken it since or there is a later one. */
+  #mayTakeNext(row: ChatRow): boolean {
+    const { period = null, answer = null } = row.asked ?? {};
+    return period !== null && (answer === 'yes' || this.#isOvertaken(row, period.place));
+  }
+  /** The person is asked about the period that begins there, and the server has a later one by now. */
+  #isOvertaken({ chat, asked = null }: ChatRow, place: number): boolean {
+    const { period = null, answer = null } = asked ?? {};
+    return (
+      period?.place === place &&
+      answer !== 'yes' &&
+      (this.#periodsNow.get(chat) ?? 0) > period.period
+    );
+  }
   /** It stood still for an application that is too old, and this one has not tried yet. */
   #mayBeUpdated({ chat, trouble }: ChatRow): boolean {
     return trouble === 'update' && !this.#needUpdate.has(chat);
@@ -1664,6 +1702,9 @@ export class Engine {
   async #join(chat: Uuid, place: number, period: number): Promise<void> {
     const was = this.#kept.chats.get(chat);
     if (was === undefined) return;
+    // It is the person's turn.
+    const { period: asked = null, answer = null } = was.asked ?? {};
+    if (asked?.place === place && asked.period === period && answer !== 'yes') return;
     // An invitation opens once. One that comes while this device is not on its own person's list, as far as it
     // knows, would be refused below and be used up by it. That list may be another one later.
     if (!(await this.#devices.ready())) throw new ServerFault();
@@ -1696,8 +1737,8 @@ export class Engine {
     await this.#giveWay(chat, period);
     let isSecond = false;
     for (;;) {
-      const step = await this.#tryToJoin(chat, { ...invitation, place }, period);
-      if (step === null) return;
+      const step = await this.#tryToJoin(chat, { ...invitation, place }, period, isSecond);
+      if (step === null || step === 'asked') return;
       // Another period may go by lists this device has not heard of yet: by an identity that has come back.
       const isUnheard = step === 'pass' && !isSecond && this.#kept.chats.get(chat)?.status != null;
       if (step === 'learn' || isUnheard) {
@@ -1872,14 +1913,15 @@ export class Engine {
     chat: Uuid,
     invitation: Awaited<ReturnType<Post['invitation']>> & { place: number },
     period: number,
-  ): Promise<Step | 'not_theirs' | null> {
+    isSecond: boolean,
+  ): Promise<Step | 'not_theirs' | 'asked' | null> {
     const { account } = this.#core.device;
     const now = this.#host.now();
     const was = this.#kept.chats.get(chat);
     try {
-      await this.#kept.move(async (move) => {
+      const isAsked = await this.#kept.move(async (move) => {
         let known = move.chat(chat);
-        if (known === null) return;
+        if (known === null) return false;
         // A chat of two never changes its people. Of a new one only the server has said who they are, and
         // that is not taken for true: the group says it, and is looked at below.
         const people = known.kind === 'dm' && known.people.length > 0 ? known.people : null;
@@ -1888,7 +1930,17 @@ export class Engine {
         if (known.status !== null) await this.#kept.open(chat);
         const former =
           known.status === null ? null : await this.#comesAfter(known.status, chat, period);
-        let { status } = move.took(await this.#core.chats.join({ ...invitation, expected, now }));
+        const join = () => this.#core.chats.join({ ...invitation, expected, now });
+        const row = known;
+        const joined = await join().catch(async (error: unknown) => {
+          const isOfGroup = row.kind === 'group' && row.status !== null;
+          if (!isOfGroup || !isForPeople(error)) throw error;
+          if (await this.groups.isTaken(move, row, invitation.place, isSecond)) return join();
+          if (move.chat(chat)?.asked?.period?.place === invitation.place) return null;
+          throw error;
+        });
+        if (joined === null) return true;
+        let { status } = move.took(joined);
         this.#kept.isOpen(chat, true);
         const { binding } = await this.#core.chats.status(chat, now);
         if (
@@ -1929,8 +1981,9 @@ export class Engine {
         }
         await this.#again.sayAgain(move, chat);
         await this.#reader.clearDue(move, chat);
+        return false;
       });
-      return null;
+      return isAsked ? 'asked' : null;
     } catch (error) {
       if (error instanceof OlderLists) {
         if (was !== undefined) await this.#stayOut(was, period, invitation.place, error.people);
@@ -2622,10 +2675,13 @@ export class Engine {
     if (row === undefined) return '';
     const { status, trouble, isNew, isOver, isRequest, takenAt, lists, newestLists, previous } =
       row;
+    const { asked = null, isRoomOther = false } = row;
     const { period = 0, epoch = 0, state = null } = status ?? {};
     const group = [period, epoch, state, trouble, lists, newestLists];
     const { length } = row.people;
-    return JSON.stringify([...group, isNew, isOver, isRequest, takenAt, previous, length]);
+    const asks = asked && [asked.question.key, asked.answer];
+    const other = [isNew, isOver, isRequest, takenAt, previous, length, asks, isRoomOther];
+    return JSON.stringify([...group, ...other]);
   }
 
   /**
@@ -2758,7 +2814,12 @@ export class Engine {
       throw new Waits('not_in');
     }
     if (row.status === null) {
-      if (row.kind === 'group' && row.isNew) return tryOf(await this.#begin(row, next ?? null));
+      if (row.kind === 'group' && row.isNew) {
+        const people = await this.groups.toBegin(row);
+        if (people !== null) return tryOf(await this.#begin(row, null, null, people));
+        if (next === undefined) return 'nothing_left';
+        throw new Waits('group');
+      }
       if (row.kind === 'own') {
         const isMine = row.isNew || (await this.#mayBeginAnew(row));
         if (!isMine) return 'nothing_left';
@@ -2816,13 +2877,17 @@ export class Engine {
       }
     }
     const isHeld = next?.sealed?.isBack === true && now.status.waitsFor.length > 0;
+    // What was typed waits behind the question. A text the server may have already goes on.
+    if (next?.sealed === null && !isRenewal && !now.wantsChange && now.asked != null) {
+      throw new Waits('group');
+    }
     if (next !== undefined && !isRenewal && !now.wantsChange && !isHeld) {
       const sent = await this.#sendOne(chat, next);
       if (sent !== 'not_now') return sent;
     }
-    const { status, need } = await this.#kept.move(async () => {
+    const { status, need } = await this.#kept.move(async (move) => {
       await this.#kept.open(chat);
-      return this.#needs(now);
+      return this.#needs(move, now);
     });
     const [wait] = status.waitsFor;
     if (wait?.reason === 'lists_missing' && (await this.#lists.read(chat, true)) === 'held') {
@@ -2848,7 +2913,8 @@ export class Engine {
     await this.#kept.still(now, async (move) => {
       await this.#kept.open(chat);
       // Asked once more: a device may have come since.
-      if ((await this.#needs(now)).need === null) move.changeChat(chat, { wantsChange: false });
+      if ((await this.#needs(move, now)).need === null)
+        move.changeChat(chat, { wantsChange: false });
     });
     return 'went';
   }
@@ -3475,11 +3541,11 @@ export class Engine {
   // Changes
 
   /** How a chat stands, and what this device has to change in it. Within a move, with the chat open. */
-  async #needs({
-    chat,
-    kind,
-  }: Pick<ChatRow, 'chat' | 'kind'>): Promise<{ status: ChatStatus; need: GroupNeed | null }> {
-    if (kind === 'group') return this.groups.needs(chat);
+  async #needs(
+    move: Move,
+    { chat, kind }: Pick<ChatRow, 'chat' | 'kind'>,
+  ): Promise<{ status: ChatStatus; need: GroupNeed | null }> {
+    if (kind === 'group') return this.groups.needs(move, chat);
     const status = await this.#core.chats.status(chat, this.#host.now());
     const { needed } = status;
     return { status, need: needed === null ? null : { ...needed, invites: [], rolesGiven: [] } };
@@ -3503,7 +3569,7 @@ export class Engine {
         if (row?.status == null || row.pending !== null) return;
         await this.#kept.open(chat);
         const now = this.#host.now();
-        const { status: is, need: asks } = await this.#needs(row);
+        const { status: is, need: asks } = await this.#needs(move, row);
         // The packages stay with the chat, and the next step looks at what it needs now.
         const isAnother = JSON.stringify(asks) !== JSON.stringify(need);
         if (is.period !== period || is.epoch !== epoch || isAnother) return;
@@ -3934,11 +4000,11 @@ export class Engine {
     was: ChatRow,
     first: OutgoingRow | null,
     previous: Uuid | null = null,
+    begins: Awaited<ReturnType<Groups['toBegin']>> = null,
   ): Promise<boolean> {
     const row = previous === null ? was : this.#asFollowing(was, previous);
     const { chat, kind, status, room } = row;
     const { account } = this.#core.device;
-    const begins = kind === 'group' ? await this.groups.toBegin(chat) : null;
     const inside = begins === null ? row.people : [account, ...begins.inside];
     const people = kind === 'own' ? [account] : inside;
     /** The period that is over; null for a chat nobody has begun. */
@@ -4354,6 +4420,14 @@ export class Engine {
           await this.#cameToNothing(chat, error);
         }
         // The other one asked first, or was faster: the next round finds the chat, and an invitation.
+        if (row.kind === 'group' && error.said === 'members_changed') {
+          // Who is in the room is asked by whoever shows the group: the server has no chat of it yet.
+          await this.#forget(chat, pending, null, (move) => {
+            move.changeChat(chat, { isRoomOther: true });
+            return Promise.resolve();
+          });
+          return 'went';
+        }
         if (error.code === 'read_first' || error.reason === NOT_ACCEPTED) {
           if (!(await this.#forget(chat, pending, null))) return 'went';
           if (row.previous !== null) await this.#giveBack(chat, row.previous);

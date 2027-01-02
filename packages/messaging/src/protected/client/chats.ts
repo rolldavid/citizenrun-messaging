@@ -220,6 +220,11 @@ export interface ProtectedChats {
    * `owner_must_transfer` for whoever leads.
    */
   leaveGroup: (ask: { chat: ChatOnScreen }) => Promise<null>;
+  /**
+   * `key` of the question that was on the screen. Fails with `question_changed` when another one is open by now:
+   * nothing was answered. A yes can follow a no.
+   */
+  answerGroup: (ask: { chat: ChatOnScreen; key: string; isYes: boolean }) => Promise<null>;
   // These two ask the server nothing: a page may ask them as often as it is drawn.
   /** Whoever is in the group, for its page. Null: this device has no such chat. */
   peopleOfGroup: (ask: { chat: ChatOnScreen }) => Promise<GroupPeople | null>;
@@ -412,6 +417,10 @@ export function chatsOf(engine: Engine): ProtectedChats {
       await engine.groups.leave(chat);
       return null;
     },
+    async answerGroup(ask) {
+      await engine.groups.answer(ask);
+      return null;
+    },
     peopleOfGroup: ({ chat }) => engine.groups.people(chat),
     groupOf: (ask) => Promise.resolve(engine.groups.view(ask)),
     async sawNames({ people }) {
@@ -493,6 +502,7 @@ const QUESTIONS = {
   act: true,
   acted: true,
   leaveGroup: true,
+  answerGroup: true,
   peopleOfGroup: true,
   groupOf: true,
   sawNames: true,

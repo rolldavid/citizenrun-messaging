@@ -124,10 +124,21 @@ function standIn(row: ChatRow): GroupStand {
   const { status, waitsForYes, isOutside, isLeaving, isNew, trouble } = row;
   if (isOutside === true) return { is: 'out' };
   if (status !== null && waitsForYes) return { is: 'invited' };
+  const { asked = null, declined = [] } = row;
+  const is = asked?.answer === 'no' ? 'unanswered' : 'asked';
+  // A period it does not take says nothing of whether this person is in the group.
+  if (asked !== null && asked.period !== null && asked.answer !== 'yes') {
+    return { is, question: asked.question };
+  }
   if (trouble === 'not_in' && status?.state === 'out') return { is: 'out' };
   if (isLeaving === true) return { is: 'leaving' };
-  if (status === null && !isNew) return { is: 'joining' };
-  return { is: 'open', declined: [] };
+  // One whose keys came to an end here is let in again by any device of the group.
+  if (status === null ? !isNew : status.state === 'broken') return { is: 'joining' };
+  // A yes to a period that could not be fetched yet: it comes by itself.
+  if (asked !== null && asked.period !== null) return { is: 'joining' };
+  if (isNew && row.isRoomOther === true) return { is: 'notBegun' };
+  if (asked !== null) return { is, question: asked.question };
+  return { is: 'open', declined };
 }
 /** Of a row that is a group. */
 export function groupView(row: ChatRow, self: Uuid): GroupView {

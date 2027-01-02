@@ -11,8 +11,10 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
+import { questionOf, questionOfPeriod, withoutGone } from './group-questions.ts';
+import type { GroupAsked } from './group-questions.ts';
 import { groupView, roleIn, rolesIn } from './group-views.ts';
-import type { GroupAct, GroupPeople, GroupView } from './group-views.ts';
+import type { GroupAct, GroupPeople, GroupQuestion, GroupView } from './group-views.ts';
 import type { Kept, Move } from './kept.ts';
 import { AskedError } from './one-of-many.ts';
 import { PostError } from './post.ts';
@@ -54,6 +56,10 @@ type Engine = {
   work: (chat: Uuid) => Promise<void>;
   /** The room of this chat may have moved, whatever number the server has given it. */
   lookAt: (chat: Uuid) => void;
+  /** Takes the period the person has just said yes to. */
+  takePeriod: (chat: Uuid) => Promise<void>;
+  /** The names of the person's own devices. */
+  deviceNames: () => Promise<ReadonlyMap<Uuid, string>>;
   sync: () => void;
   shownAs: (shown: ChatOnScreen) => Uuid;
 };
@@ -140,6 +146,7 @@ export class Groups {
           invited: chosen.filter((one) => !inside.includes(one)),
         };
         move.put('notes', `${ROOMS}/${chat}`, ROOMS, 0, named);
+        if (known?.isRoomOther === true) move.changeChat(chat, { isRoomOther: false });
       }
       if (chosen.length > 0) {
         const made = { do: 'invite', chat: { kind: 'group', chat }, people: chosen } as const;
@@ -201,6 +208,46 @@ export class Groups {
     this.#with.sync();
   }
 
+  /** The answer to the question that was on the screen, and to no other. A yes can follow a no. */
+  async answer(ask: { chat: ChatOnScreen; key: string; isYes: boolean }): Promise<void> {
+    const { key, isYes } = ask;
+    const chat = this.#with.shownAs(ask.chat);
+    const isPeriod = await this.#kept.move((move) => {
+      const row = move.chat(chat);
+      if (row?.kind !== 'group') throw new ProtectedError('unknown_chat');
+      const { asked = null, declined = [] } = row;
+      if (asked?.question.key === key && asked.period !== null) {
+        move.changeChat(chat, { asked: { ...asked, answer: isYes ? 'yes' : 'no' } });
+        return Promise.resolve(true);
+      }
+      const isOpen = asked?.question.key === key;
+      const question = isOpen ? asked.question : declined.find((one) => one.key === key);
+      if (question === undefined) throw new AskedError('question_changed');
+      if (isYes) {
+        const { comeIn } = question;
+        const made = { do: 'invite', chat: { kind: 'group', chat }, people: comeIn } as const;
+        this.#note(move, this.#with.newId(), made);
+        move.changeChat(chat, {
+          ...(isOpen ? { asked: null } : {}),
+          declined: declined.filter((one) => one !== question),
+          wantsChange: true,
+        });
+      } else if (isOpen) {
+        // The server begins no group without somebody who is in its room: there nothing goes on.
+        const isHeld = row.isNew;
+        move.changeChat(
+          chat,
+          isHeld
+            ? { asked: { ...asked, answer: 'no' } }
+            : { asked: null, declined: [...declined, question] },
+        );
+      }
+      return Promise.resolve(false);
+    });
+    if (isPeriod && isYes) void this.#with.takePeriod(chat);
+    else if (!isPeriod) void this.#with.work(chat);
+  }
+
   /** Ends when the others have been told, or will be by the word that is on its way. */
   async leave(shown: ChatOnScreen): Promise<void> {
     const chat = this.#with.shownAs(shown);
@@ -250,6 +297,7 @@ export class Groups {
       const leads = roleIn(row.group, this.#self) !== 'member';
       const inside = new Set(devices.map(({ account }) => account));
       const byRoom = new Map(room?.people.map((one) => [one.account, one]) ?? []);
+      const isNo = new Set((row.declined ?? []).flatMap(({ comeIn }) => comeIn));
       const known = binding.roster.flatMap(({ account, role }) =>
         role === 'invited' ? [] : [{ account, role }],
       );
@@ -266,7 +314,7 @@ export class Groups {
           isLeaving: wantToLeave.includes(account),
           isJoining: !inside.has(account),
           isSuspended: leads ? byRoom.get(account)?.stopped === 'suspended' : null,
-          isDeclined: false,
+          isDeclined: isNo.has(account),
         })),
         invited: leads
           ? [...new Set([...row.group.invited, ...(room?.invited ?? [])])].filter(
@@ -295,7 +343,35 @@ export class Groups {
     const waitsForYes = status.request !== null;
     const group = rolesIn(binding.roster);
     const now = { group, waitsForYes, isAccepted: !waitsForYes, isLeaving: false };
-    return { row: { ...row, ...now, isOutside: false }, status };
+    return { row: { ...row, ...now, isOutside: false, asked: null }, status };
+  }
+  /**
+   * A period was refused for its people. Within the move, with the chat open. True: the person has said yes to
+   * exactly this one, and the core takes it now. Else it is asked, when there is anything to ask.
+   */
+  async isTaken(move: Move, row: ChatRow, place: number, isLast: boolean): Promise<boolean> {
+    const { chat, asked = null } = row;
+    const now = this.#now();
+    const { offered, binding } = await this.#core.chats.status(chat, now);
+    if (offered === null) return false;
+    const { hash, period } = offered;
+    if (asked?.answer === 'yes' && asked.period?.hash === hash) {
+      move.took(await this.#core.chats.askAgain(chat, now, hash));
+      return true;
+    }
+    // The newest lists may say that nothing is to be asked.
+    if (!isLast) return false;
+    const names = await this.#with.deviceNames();
+    const question = questionOfPeriod(offered, binding.roster, this.#self, names);
+    const isSame = asked?.period?.hash === hash;
+    move.changeChat(chat, {
+      trouble: 'not_in',
+      asked:
+        question === null
+          ? null
+          : { question, period: { hash, place, period }, answer: isSame ? asked.answer : null },
+    });
+    return false;
   }
   async #yesTo(room: Uuid | null, { roster }: ChatBinding): Promise<Noted | null> {
     const inside = roster.filter(({ role }) => role !== 'invited').map(({ account }) => account);
@@ -326,25 +402,51 @@ export class Groups {
 
   // What the group lacks
 
-  /** Whom a new group begins with: those who are in the room already, and the others who were chosen. */
-  async toBegin(chat: Uuid): Promise<{ inside: readonly Uuid[]; invited: readonly Uuid[] }> {
-    const chosen = await this.#chosenFor(chat);
-    const room = await this.#roomOf(chat);
-    const inside = (room?.people ?? [])
-      .map(({ account }) => account)
-      .filter((one) => one !== this.#self);
-    return {
-      inside: inside.filter((one) => chosen.has(one)),
-      invited: [...chosen].filter((one) => !inside.includes(one)),
-    };
+  /**
+   * Whom a new group begins with: those who are in the room already, and the others who were chosen. Null while it
+   * cannot begin: the server takes none without everybody who is in the room, and somebody in there was not chosen
+   * here.
+   */
+  async toBegin({
+    chat,
+    isRoomOther = false,
+  }: ChatRow): Promise<{ inside: readonly Uuid[]; invited: readonly Uuid[] } | null> {
+    if (isRoomOther) return null;
+    return this.#kept.move(async (move) => {
+      const chosen = await this.#chosenFor(chat);
+      const room = await this.#roomOf(chat);
+      const inside = (room?.people ?? [])
+        .map(({ account }) => account)
+        .filter((one) => one !== this.#self);
+      const question = questionOf({ comeIn: inside.filter((one) => !chosen.has(one)) });
+      this.#asks(move, chat, question, []);
+      if (question !== null) return null;
+      return { inside, invited: [...chosen].filter((one) => !inside.includes(one)) };
+    });
+  }
+  /** What the room asks as it stands now. One that was asked before and is the same keeps its answer. */
+  #asks(
+    move: Move,
+    chat: Uuid,
+    question: GroupQuestion | null,
+    declined: readonly GroupQuestion[],
+  ): void {
+    const { asked = null, declined: before = [] } = move.chat(chat) ?? {};
+    const keysOf = (all: readonly GroupQuestion[]): string => JSON.stringify(all.map((q) => q.key));
+    if (keysOf(before) !== keysOf(declined)) move.changeChat(chat, { declined });
+    // What a period asks comes first, and ends with a period.
+    if (asked?.period != null || asked?.question.key === question?.key) return;
+    const open: GroupAsked | null = question && { question, period: null, answer: null };
+    move.changeChat(chat, { asked: open });
   }
 
   /**
    * How a group stands, and what this device has to change in it: what the core asks for by itself, and who by the
    * word of the room belongs in or out. Nobody comes in by that word alone: either the keys have them as invited
-   * already, or the person of this device has chosen them. Whoever is out of the room goes without a question.
+   * already, or the person of this device has chosen them. Somebody else who could come in now is asked about, by
+   * whoever may let them in. Whoever is out of the room goes without a question.
    */
-  async needs(chat: Uuid): Promise<{ status: ChatStatus; need: GroupNeed | null }> {
+  async needs(move: Move, chat: Uuid): Promise<{ status: ChatStatus; need: GroupNeed | null }> {
     const now = this.#now();
     const self = this.#self;
     const room = await this.#roomOf(chat);
@@ -376,17 +478,23 @@ export class Groups {
 
     const chosen = isLed ? await this.#chosenFor(chat) : new Set<Uuid>();
     const invites: Uuid[] = [];
+    const unknown: Uuid[] = [];
     const absent = new Set(status.absent.map(keyOf));
     for (const { account, stopped } of room.people) {
       const role = known.get(account) ?? null;
       const mayCome = role === 'invited' || (role === null && chosen.has(account));
-      if (account === self || stopped !== null || !mayCome) continue;
+      const isAsked = role === null && !mayCome && isLed;
+      if (account === self || stopped !== null || !(mayCome || isAsked)) continue;
       const { list } = await this.#core.lists.contact(account, now);
       const devices = (list?.devices ?? [])
         .map(({ device }) => ({ account, device }))
         .filter((one) => !absent.has(keyOf(one)));
       // Nobody can bring them in yet. The first keys they leave are news of the room again.
       if (devices.length === 0) continue;
+      if (isAsked) {
+        unknown.push(account);
+        continue;
+      }
       if (add.length + devices.length > PROTECTED_LIMITS.addPerChange) break;
       add.push(...devices);
       people.set(account, 'member');
@@ -397,6 +505,14 @@ export class Groups {
       people.set(account, 'invited');
       invites.push(account);
     }
+
+    const isUnknown = new Set(unknown);
+    const declined = (move.chat(chat)?.declined ?? []).flatMap(
+      (one) => withoutGone(one, (account) => isUnknown.has(account)) ?? [],
+    );
+    const isNo = new Set(declined.flatMap(({ comeIn }) => comeIn));
+    const question = questionOf({ comeIn: unknown.filter((one) => !isNo.has(one)) });
+    this.#asks(move, chat, question, declined);
 
     const need: GroupNeed = {
       ...{ add, remove: [...remove.values()] },

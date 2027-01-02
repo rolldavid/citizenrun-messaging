@@ -10,6 +10,8 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
+import type { GroupAsked } from './group-questions.ts';
+import type { GroupQuestion } from './group-views.ts';
 import type { OutgoingChange, OutgoingText } from './post.ts';
 
 // What this device keeps beside the records of the core. In a browser the names of the rows, the chat they
@@ -154,6 +156,12 @@ export type ChatRow = {
   isLeaving?: boolean;
   /** Of a group: the server names it no more, for this person is not in its room. */
   isOutside?: boolean;
+  /** Of a group: what it asks the person. */
+  asked?: GroupAsked | null;
+  /** Of a group: what was answered with no, and holds up nothing. */
+  declined?: readonly GroupQuestion[];
+  /** Of a group that was not begun yet: the room had other people than it was to begin with. */
+  isRoomOther?: boolean;
 };
 /** Who leads a group and who is asked in. Everybody else in it is a member. */
 export type GroupRoles = {

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import type { UnixSeconds, Uuid } from '../../../protected/types.ts';
 import type { Db, Tx } from '../../store/database.ts';
-import { createGroup, groupRooms } from '../../store/groups.ts';
+import { createGroup, groupRooms, transferGroup } from '../../store/groups.ts';
 import { host } from '../../store/testing/world.ts';
 import { noteRoomMoved } from '../queues.ts';
 
@@ -76,6 +76,15 @@ export class Rooms {
       return done;
     });
     this.#must(isDone, 'remove');
+  }
+  async handOver(room: Uuid, by: Uuid, account: Uuid): Promise<void> {
+    const { ref } = await this.#refOf(room, account);
+    const isDone = await this.#in(async (tx, now) => {
+      const done = await transferGroup(tx, { roomId: room, actorId: by, toRef: ref, now });
+      await noteRoomMoved(tx, room, [by, account]);
+      return done;
+    });
+    this.#must(isDone, 'hand over');
   }
   async leave(room: Uuid, account: Uuid): Promise<void> {
     const { epoch } = await this.#refOf(room, account);

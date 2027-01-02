@@ -441,6 +441,8 @@ export class Reader {
       people,
       ...(row.group === undefined ? {} : { group: rolesAfter(row.group, roster) }),
       ...(isOwn ? { ...CHANGE_IS_IN, wantsRenewal: false } : {}),
+      // Somebody else may have let in whom this person is asked about.
+      ...(row.asked != null || (row.declined ?? []).length > 0 ? { wantsChange: true } : {}),
     });
     if (row.kind === 'group' && came.length + left.length > 0) {
       this.#note(move, { type: 'people', chat, place, at, by: by.account, came, left });
