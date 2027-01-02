@@ -622,6 +622,24 @@ describe('a conversation she deletes after she came back', () => {
     },
   );
 
+  it('counts nothing as unread that never stood on a screen, when a new text comes', async () => {
+    const { ben, chat, id } = await lost();
+    const fresh = await comesBack(id, ben);
+    await world.pass(3_700);
+    const thread = await chatsOf(fresh.engine).thread({
+      chat: fresh.shown(chat),
+      before: null,
+      limit: 200,
+    });
+    const upTo = thread?.lines.at(-1)?.stands ?? null;
+    await chatsOf(fresh.engine).deleteChat({ chat: fresh.shown(chat), upTo });
+    await world.pass(60);
+    await ben.write(chat, 'new');
+    await world.pass(60);
+    expect(await words(fresh, chat)).toEqual(['new']);
+    expect(await unreadOf(fresh, chat)).toBe(1);
+  });
+
   it('does not bring back what came from the copy and was deleted', async () => {
     const { ann, ben, chat, id } = await talk();
     await ben.write(chat, 'she has read this');

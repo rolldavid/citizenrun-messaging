@@ -677,10 +677,6 @@ export class Reader {
   }
 
   /**
-   * The person has read what stands up to the newest text of the other one. The server hears of it, but for
-   * a request: whoever asks does not learn that it was looked at.
-   */
-  /**
    * Out of the copy a text comes without an unread mark, also when nobody had opened it on the device of before. So
    * its author is not told that it was seen when it comes once more, but with the next one that is read.
    */
@@ -691,6 +687,11 @@ export class Reader {
     }
     return false;
   }
+
+  /**
+   * The person has read what stands up to the newest text of the other one. The server hears of it, but for
+   * a request: whoever asks does not learn that it was looked at.
+   */
   hasRead(move: Move, chat: Uuid, message: Uuid): void {
     const row = move.chat(chat);
     if (row?.kind !== 'dm' || (row.read !== null && message <= row.read)) return;
@@ -933,7 +934,7 @@ export class Reader {
           move.put('notes', keyOfDropped(line.message), DROPPED, this.#now(), true);
           mayCome.push(line.message);
         }
-      } else if (isText && line.from.account !== this.#core.device.account) {
+      } else if (isText && !isOwn(line) && isOnScreen(line)) {
         unread += order > row.readPlace ? 1 : 0;
       }
     }
