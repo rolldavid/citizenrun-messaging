@@ -400,6 +400,10 @@ export const keyOfAgain = (by: Uuid, message: Uuid): string => `${AGAIN}/${by}/$
 export const DELETED = 'deleted';
 export const keyOfDeleted = (account: Uuid, message: Uuid): string =>
   `deleted/${account}/${message}`;
+export function textOfDeleted(key: string): { from: Uuid; message: Uuid } | null {
+  const [, from, message] = key.split('/');
+  return from === undefined || message === undefined ? null : { from, message };
+}
 /** In such a note: it came from the copy, where it has no hash. */
 export const OF_THE_COPY = true;
 /** A text that was sent a second time is shown once. */

@@ -16,7 +16,7 @@ const [FROM = 1, COUNT = 40] = (process.env['PROTECTED_SEEDS'] ?? '')
   .map(Number)
   .filter(Boolean);
 /** Seeds that found something once. They run with the first ones. */
-const FOUND = process.env['PROTECTED_SEEDS'] === undefined ? [100_030_055] : [];
+const FOUND = process.env['PROTECTED_SEEDS'] === undefined ? [100_030_055, 100_030_226] : [];
 const WRITE = 'POST /chat-copy/pieces';
 const TROUBLES = [
   [429, 'rate_limited'],

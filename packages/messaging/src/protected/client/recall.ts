@@ -7,6 +7,7 @@ import {
   DELETED,
   NO_DEVICE,
   OF_THE_COPY,
+  TAKEN_BACK,
   keyOfDeleted,
   isOnScreen,
   isPair,
@@ -80,6 +81,9 @@ export async function recallText(
     await staysDeleted(move, row, line);
     return 'deleted';
   }
+  // Its author has taken it back, and the device that put it into the copy has not heard of that.
+  if ((await move.get('notes', keyOfDeleted(line.from, line.message))) === TAKEN_BACK)
+    return 'deleted';
   const known = await move.textOf(chat, line.from, line.message);
   if (known.row !== null) return 'here';
   // Its author has sent it once more, and that one was faster than the copy.

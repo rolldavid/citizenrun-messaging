@@ -27,6 +27,7 @@ import { CLIENT_PACE } from './pace.ts';
 import { PostError, ServerFault } from './post.ts';
 import type { Post, StoredCopy, StoredPiece } from './post.ts';
 import { isFromBefore, recallChats, recallText } from './recall.ts';
+import { TAKEN_BACK, textOfDeleted } from './rows.ts';
 import type { Line, TextRow } from './rows.ts';
 import type { Checked } from './touch.ts';
 
@@ -757,6 +758,9 @@ export class Archive {
     if (this.#note === null) return;
     for (const { table, key, value } of [...move.changes.values()]) {
       if (table === 'notes' && key.startsWith('names/')) this.#isDue(true);
+      // Another device may have had it, and may be gone since: only this one can still tell the copy.
+      const taken = table === 'notes' && value === TAKEN_BACK ? textOfDeleted(key) : null;
+      if (taken !== null) this.#putGone(move, idOf({ a: 'text', line: taken }), taken.message);
       if (table !== 'texts') continue;
       const line = value as Line | null;
       if (line?.type === 'text' && isInCopy(line)) {
@@ -764,7 +768,8 @@ export class Archive {
         continue;
       }
       const was = (await this.#kept.get('texts', key)) as Line | null;
-      if (was?.type === 'text' && isInCopy(was)) this.#putGone(move, was);
+      if (was?.type === 'text' && isInCopy(was))
+        this.#putGone(move, idOfText(was), was.key, was.time);
     }
     if (move.chats.size > 0) this.#isDue(true);
   }
@@ -783,10 +788,9 @@ export class Archive {
     this.#isDue(false);
   }
   /** Another device may have put it there, unseen by this one: the server is asked before that is settled. */
-  #putGone(move: Move, row: TextRow): void {
-    const id = idOfText(row);
+  #putGone(move: Move, id: string, key: string, time: UnixSeconds = this.#now()): void {
     if (!this.#at.has(id)) this.#isLooked = false;
-    move.put('notes', `${DUE}/${id}`, DUE, row.time, { id, key: row.key, mark: this.#newId() });
+    move.put('notes', `${DUE}/${id}`, DUE, time, { id, key, mark: this.#newId() });
     this.#waits(move);
     this.#isDue(false);
   }
