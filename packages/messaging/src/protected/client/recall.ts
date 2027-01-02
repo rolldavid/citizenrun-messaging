@@ -8,6 +8,7 @@ import {
   DELETED,
   NO_DEVICE,
   OF_THE_COPY,
+  TAKEN_BACK,
   keyOfDeleted,
   isOnScreen,
   hasMark,
@@ -72,14 +73,20 @@ export async function recallText(
     await staysDeleted(move, row, line);
     return 'deleted';
   }
+  // Its author has taken it back, and the word for that was faster than the copy.
+  if ((await move.get('notes', keyOfDeleted(line.from, line.message))) === TAKEN_BACK)
+    return 'deleted';
   const known = await move.textOf(chat, line.from, line.message);
   if (known.row !== null) return 'here';
   // Its author has sent it once more, and that one was faster than the copy.
   const second = (await move.get('notes', keyOfAgain(line.from, line.message))) as Uuid | null;
   if (second !== null) {
     const { row: later } = await move.textOf(chat, line.from, second);
-    if (later !== null && isOnScreen(later) && isSameText(later.content, line.content))
-      return 'here';
+    if (later !== null && isOnScreen(later) && isSameText(later.content, line.content)) {
+      const isOfItself = later.content?.t === 'text' && later.content.writtenAt !== undefined;
+      if (line.from === account || !isOfItself || (later.place ?? 0) <= 0) return 'here';
+      await givesWay(move, chat, later);
+    }
   }
   const isOwn = line.from === account;
   if (await isRepeat(move, row, line, isOwn)) return 'here';
@@ -99,7 +106,8 @@ export async function recallText(
     writtenFor: isOwn ? writtenForIn(row, account) : null,
   };
   move.putText(text, order);
-  if (row.last === null || row.last.place < order) {
+  const newest = move.chat(chat)?.last ?? null;
+  if (newest === null || newest.place < order) {
     const last = { message, from: line.from, time, place: order, content };
     move.changeChat(chat, { last });
   }
@@ -129,6 +137,17 @@ async function isRepeat(
     }
   }
   return isShown;
+}
+/**
+ * One that went once more by itself came before the copy did. This person had the first one: it is not unread, and
+ * stands where it stood, above what was written after it.
+ */
+async function givesWay(move: Move, chat: Uuid, later: TextRow): Promise<void> {
+  const { unread = 0, readPlace = 0, isCleared = false } = move.chat(chat) ?? {};
+  await move.takeAway(chat, later);
+  move.putText({ ...later, isRepeat: true }, later.standsAt ?? later.place ?? 0);
+  const isUnread = unread > 0 && (later.place ?? 0) > readPlace;
+  move.changeChat(chat, { isCleared, ...(isUnread ? { unread: unread - 1 } : {}) });
 }
 /** It was deleted before it came out of the copy. It is known by its name from here on, and so is one sent again. */
 async function staysDeleted(move: Move, row: ChatRow, line: HistoryLine): Promise<void> {
