@@ -109,4 +109,23 @@ describe('somebody who comes back while the other one does nothing', () => {
     await world.pass(300);
     for (const who of [second, ben]) expect(await words(who, chat)).toEqual(all);
   });
+
+  it('hears nothing of a fresh start, and the one who started afresh goes on without a request', async () => {
+    const { ben, chat } = await lost();
+    const fresh = await world.device('ann', 'New phone');
+    const chats = chatsOf(fresh.engine);
+    await chats.startFresh(null);
+    await world.pass(60);
+    // An invitation by him would be one of somebody this phone does not know yet.
+    expect(world.office.asked(ben.account)).toEqual([]);
+    expect(await chats.list(null)).toMatchObject([
+      { chat, other: ben.account, state: 'active', isRequest: false },
+    ]);
+    await Promise.all([ben.write(chat, 'from ben'), fresh.write(chat, 'from ann')]);
+    await world.pass(600);
+    for (const who of [ben, fresh]) {
+      const all = await words(who, chat);
+      expect(all).toEqual(expect.arrayContaining(['from ann', 'from ben']));
+    }
+  });
 });

@@ -117,7 +117,7 @@ export type SignatureChecks = {
 export type ProtectedNote =
   /**
    * The own list, a pairing or the identity of the account `u` changed, or somebody they have an open chat with came back
-   * or started afresh, and has a device that can be brought into it.
+   * with a passkey, and has a device that can be brought into it.
    */
   | { t: 'chat_devices'; u: string }
   /** The chat `q` has something at the place `h`. `u`: whose it is; null for a group, which is looked up. */
