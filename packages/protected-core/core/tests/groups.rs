@@ -11,6 +11,7 @@ use protected_core::limits::GROUP_PEOPLE;
 use protected_core::lists::Class;
 use protected_core::recovery::PasskeySecret;
 use protected_core::wire::id_of;
+use serde::Deserialize;
 use serde_json::json;
 use zeroize::Zeroizing;
 
@@ -21,7 +22,8 @@ const CAT: usize = 2;
 const DAN: usize = 3;
 
 fn now() -> u64 {
-    std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()
+    let real = || std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    CLOCK.get().unwrap_or_else(real)
 }
 fn id(who: usize) -> Uid {
     Uid(id_of([who as u8 + 1; 16]))
@@ -3725,5 +3727,186 @@ fn a_yes_on_one_device_counts_on_those_that_came_in_before_and_after_it() {
     comes(&mut world, DAN);
     for who in [DAN, SECOND] {
         assert_eq!(world.hears(who, before).err(), Some(Error::RequestChanged));
+    }
+}
+
+/// The signature of the invitation says who let a device in. What the group's roster says of anybody proves nothing.
+#[test]
+fn whoever_let_a_device_in_is_named_until_the_yes() {
+    let mut world = World::new(4);
+    let invitation = world.start(&GROUP);
+    world.join(CAT, &invitation, 1).unwrap();
+    world.put_in(BEN, &invitation, 1, 1);
+    let named = |world: &World| world.status(BEN).brief.let_in_by;
+    let (ann, cat) = (world.device(ANN), world.device(CAT));
+    assert_eq!(named(&world), Some(ann));
+    world.restart(BEN);
+    assert_eq!(named(&world), Some(ann));
+    // Nobody else is named for what they do in it.
+    world.change(CAT, nothing()).unwrap();
+    for who in [CAT, BEN] {
+        world.read(who);
+    }
+    assert_eq!(named(&world), Some(ann));
+    // Lost, and let in again by somebody else.
+    world.skip(BEN, 3);
+    let again = ChangeInput {
+        add: vec![world.package(BEN)],
+        remove: vec![world.device(BEN)],
+        ..nothing()
+    };
+    world.queue.push(None);
+    world.phones[CAT]
+        .chat_skip(&CHAT.0, 3, false, now())
+        .unwrap();
+    let prepared = world.change(CAT, again).unwrap();
+    let place = world.queue.len() as u64;
+    world.put_in(BEN, &prepared.invitation.unwrap(), place, 1);
+    assert_eq!(named(&world), Some(cat));
+    assert_eq!(world.says_yes(BEN).unwrap().let_in_by, None);
+    world.restart(BEN);
+    assert_eq!(named(&world), None);
+    // Nobody let in who began it, and nobody is asked.
+    assert_eq!(world.status(ANN).brief.let_in_by, None);
+}
+
+/// What the core before this one has stored of a group, in every state a group can be in. It did not note who let
+/// a device in, and that is never taken for a word of anybody.
+#[derive(Deserialize)]
+struct StoredGroup {
+    now: u64,
+    entries: Vec<Raw>,
+    /// Whether it is a text, and its id.
+    queue: Vec<Option<(bool, Option<Uid>, Raw)>>,
+    /// Ann leads, Ben was asked, Cat was taken out, and Dan has lost his place.
+    phones: Vec<BTreeMap<String, Raw>>,
+    /// Ann once more, when she has begun the next period and nobody has answered.
+    starting: BTreeMap<String, Raw>,
+    attempt: Uid,
+}
+/// The bytes stand there in hexadecimal: in letters of every kind some of them look like the key of a service.
+fn from_hex(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Array(all) => all.into_iter().map(from_hex).collect(),
+        Value::Object(all) => match all.get("$b").and_then(Value::as_str) {
+            Some(hex) => {
+                let digits = |at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+                let bytes = (0..hex.len()).step_by(2).map(digits).collect();
+                serde_json::to_value(Raw(bytes)).unwrap()
+            }
+            None => all
+                .into_iter()
+                .map(|(key, one)| (key, from_hex(one)))
+                .collect(),
+        },
+        other => other,
+    }
+}
+// The time of a world that was stored.
+thread_local! { static CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) } }
+impl World {
+    fn stored(text: &str) -> (Self, StoredGroup) {
+        let stored: StoredGroup = serde_json::from_value(from_hex(text.parse().unwrap())).unwrap();
+        CLOCK.set(Some(stored.now));
+        let mut world = Self {
+            asked: BTreeMap::new(),
+            phones: Vec::new(),
+            kept: Vec::new(),
+            entries: stored.entries.clone(),
+            queue: Vec::new(),
+        };
+        for one in &stored.queue {
+            let kind = |is_text| match is_text {
+                true => EnvelopeKind::Text,
+                false => EnvelopeKind::Change,
+            };
+            let one = one.clone();
+            world
+                .queue
+                .push(one.map(|(is_text, id, bytes)| (kind(is_text), id, bytes)));
+        }
+        for records in &stored.phones {
+            let none = Core::open([9; 16], Class::Ios, key(), Vec::new(), None).unwrap();
+            let kept = records
+                .iter()
+                .map(|(key, one)| (key.clone(), Some(one.clone())));
+            world.phones.push(none);
+            world.kept.push(kept.collect());
+        }
+        for who in ALL {
+            world.restart(who);
+        }
+        (world, stored)
+    }
+}
+
+#[test]
+fn a_group_of_the_core_before_is_read_on_in_every_state() {
+    let (mut world, stored) = World::stored(include_str!("stored-groups.json"));
+    let states = ALL.map(|who| world.status(who).brief.state);
+    assert_eq!(
+        states,
+        [
+            ChatState::Active,
+            ChatState::Request,
+            ChatState::Out,
+            ChatState::Broken
+        ]
+    );
+    // It says nothing of who let Ben in, so nobody is named.
+    for who in ALL {
+        assert_eq!(world.status(who).brief.let_in_by, None);
+    }
+    // Ben reads on, his yes counts, and they write to each other.
+    assert_eq!(body(&world.next(BEN).unwrap()), "before Cat went");
+    assert!(matches!(world.read(BEN), Item::Change { .. }));
+    world.is_asked(BEN);
+    assert_eq!(world.says_yes(BEN).unwrap().state, ChatState::Active);
+    world.write(BEN, "here I am").unwrap();
+    assert_eq!(body(&world.read(ANN)), "here I am");
+    world.read(BEN);
+    // Dan is taken in again without a question, and Cat with one.
+    let again = ChangeInput {
+        add: vec![world.package(DAN), world.package(CAT)],
+        remove: vec![world.device(DAN)],
+        roster: vec![RoleChange {
+            account: id(CAT),
+            role: Some(Role::Member),
+        }],
+        ..nothing()
+    };
+    let invitation = world.change(ANN, again).unwrap().invitation.unwrap();
+    let place = world.queue.len() as u64;
+    world.put_in(DAN, &invitation, place, 1);
+    world.put_in(CAT, &invitation, place, 1);
+    assert_eq!(world.status(DAN).brief.state, ChatState::Active);
+    assert_eq!(world.status(DAN).brief.let_in_by, None);
+    world.is_asked(CAT);
+    assert_eq!(world.status(CAT).brief.let_in_by, Some(world.device(ANN)));
+    world.says_yes(CAT).unwrap();
+    world.read(ANN);
+    world.write(ANN, "all of us").unwrap();
+    for who in [CAT, DAN] {
+        assert_eq!(body(&world.read(who)), "all of us");
+    }
+    // The start that had no answer yet, taken by the server and not.
+    for is_taken in [true, false] {
+        world.kept[ANN] = BTreeMap::new();
+        for (key, one) in &stored.starting {
+            world.kept[ANN].insert(key.clone(), Some(one.clone()));
+        }
+        world.phones[ANN] = phone(id(ANN)).0;
+        world.phones[ANN].take_writes();
+        world.restart(ANN);
+        assert_eq!(world.status(ANN).brief.state, ChatState::Starting);
+        world.asked.insert(ANN, stored.attempt);
+        match is_taken {
+            true => world.started(ANN),
+            false => world.dropped(ANN),
+        }
+        let brief = world.status(ANN).brief;
+        let period = if is_taken { 2 } else { 1 };
+        assert_eq!((brief.state, brief.period), (ChatState::Active, period));
     }
 }
