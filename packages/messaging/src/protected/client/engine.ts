@@ -1508,7 +1508,7 @@ export class Engine {
       if (this.#isOfAll('reading', came)) {
         rowsOfFaults += 1;
         const { rowsOfFaultsPerRound: most } = CLIENT_PACE;
-        const isEnough = rowsOfFaults >= (this.#failures > most ? 1 : most);
+        const isEnough = rowsOfFaults >= (this.#failures >= most ? 1 : most);
         if (!this.#isWell || isEnough) throw new ServerFault();
         for (const { chat } of came.alone) still.add(chat);
         continue;

@@ -84,6 +84,31 @@ async function comesBack({ ann, chat }: Talk, other?: Device): Promise<Device> {
 const words = async (who: Device, chat: Uuid): Promise<string[]> =>
   (await who.reads(chat)).toSorted();
 
+describe('a server that fails on the copy alone', () => {
+  it.each(['while nothing else happens', 'after a device was taken off'])(
+    'is asked less and less often: %s',
+    async (when) => {
+      const all = await talk();
+      const { ann, web, chat } = all;
+      const { office } = world;
+      const isOfCopy = (route: string): boolean => route.includes('/chat-copy');
+      await ann.write(chat, 'not in the copy yet');
+      office.fault = (route, device) => (device === ann.id && isOfCopy(route) ? 'lost' : null);
+      if (when !== 'while nothing else happens') {
+        await chatsOf(ann.engine).removeDevice({ device: web.id });
+        web.kill();
+      }
+      office.asked();
+      await world.pass(HOUR);
+      expect(office.asked(ann.account).filter(isOfCopy).length).toBeLessThan(15);
+      await world.pass(HOUR);
+      const second = office.asked(ann.account).filter(isOfCopy);
+      expect(second.length).toBeGreaterThan(0);
+      expect(second.length).toBeLessThan(5);
+    },
+  );
+});
+
 describe('a copy whose named front is lost', () => {
   it('has every text of the open device again, without anybody doing anything', async () => {
     const all = await talk();
