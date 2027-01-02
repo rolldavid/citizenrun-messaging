@@ -207,7 +207,9 @@ describe('a piece and the front that names it', () => {
     const turned = asked.indexOf('POST /chat-copy');
     expect(turned).toBeGreaterThanOrEqual(0);
     expect(asked[turned + 1]).toBe('GET /chat-copy');
-    expect(asked.at(-1)).toBe('POST /chat-copy/pieces');
+    // Nothing goes under the new key before that look. What may be read after it is another matter.
+    expect(asked.indexOf('POST /chat-copy/pieces', turned)).toBeGreaterThan(turned + 1);
+    expect(asked.filter((route) => route.startsWith('POST')).at(-1)).toBe('POST /chat-copy/pieces');
     expect((await inCopy(ann)).texts).toEqual(['one', 'two', 'three']);
   });
 });

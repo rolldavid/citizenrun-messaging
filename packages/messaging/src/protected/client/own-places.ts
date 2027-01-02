@@ -271,12 +271,16 @@ export class OwnPlaces {
       }, isThere);
       await this.#touch.letGo();
       // The wish to leave stands until nothing is left here, also when the application is closed in between.
-      if (!isSelf) await this.#wantsNoMore(device);
+      if (isSelf) return;
+      await this.#wantsNoMore(device);
     } catch (error) {
       // A no is a no: the person hears it, and presses again if they still want it.
       if (isLasting(error)) await this.#wantsNoMore(device);
       throw error;
     }
+    // Whoever went may have written over something in the copy.
+    this.#archive.doubt();
+    this.#with.wantRound();
   }
   #wantsNoMore(one: Uuid): Promise<void> {
     return this.#kept.move((move) => {

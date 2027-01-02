@@ -1746,7 +1746,8 @@ export interface ProtectedCore {
 
     /**
      * The front as the server has it, null when there is none yet. An active device reads it before it
-     * writes its first one, and whenever another device was faster.
+     * writes its first one, and whenever another device was faster. An older one than the key names is taken
+     * as well, with `isBehind`, when this device has seen no newer one itself: nobody may have that one any more.
      *
      * Pieces this device made that this front does not name are in doubt from here on (`inDoubt` in `state`).
      */
