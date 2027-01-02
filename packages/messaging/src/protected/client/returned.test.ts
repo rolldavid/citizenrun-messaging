@@ -280,6 +280,23 @@ describe('what was written to a phone that is lost', () => {
     },
   );
 
+  it('is not seen because it came out of the copy, where nobody had opened it', async () => {
+    const { ann, ben, chat, id } = await talk();
+    await ben.write(chat, 'on her phone');
+    await world.pass(60);
+    await world.pass(3_600);
+    ann.kill();
+    const fresh = await comesBack(id, ben);
+    await world.pass(3_600);
+    expect(await words(fresh, chat)).toEqual(['one', 'two', 'on her phone']);
+    expect(await find(ben, chat, 'on her phone')).toMatchObject({ isSeen: false });
+    await ben.write(chat, 'a later one');
+    await world.pass(60);
+    await readAll(fresh, chat);
+    expect(await find(ben, chat, 'a later one')).toMatchObject({ isSeen: true });
+    expect(await find(ben, chat, 'on her phone')).toMatchObject({ isSeen: true });
+  });
+
   it('follows no list on which nobody came back, and asks for it once', async () => {
     const { ann, ben, chat } = await talk();
     await ann.write(chat, 'she wrote last');

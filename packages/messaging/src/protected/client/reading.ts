@@ -557,7 +557,8 @@ export class Reader {
       move.putText({ ...row, isRepeat: true }, place);
       const { unread = 0, readPlace = 0 } = before ?? {};
       move.changeChat(chat, { newestOther: { message, place } });
-      if (unread === 0 && readPlace > 0) {
+      const isOfCopy = await this.#isOfCopy(move, chat, from.account, content);
+      if (!isOfCopy && unread === 0 && readPlace > 0) {
         move.changeChat(chat, { readPlace: place });
         this.hasRead(move, chat, message);
       }
@@ -679,6 +680,17 @@ export class Reader {
    * The person has read what stands up to the newest text of the other one. The server hears of it, but for
    * a request: whoever asks does not learn that it was looked at.
    */
+  /**
+   * Out of the copy a text comes without an unread mark, also when nobody had opened it on the device of before. So
+   * its author is not told that it was seen when it comes once more, but with the next one that is read.
+   */
+  async #isOfCopy(move: Move, chat: Uuid, by: Uuid, content: ProtectedContent): Promise<boolean> {
+    for (const { message } of content.t === 'text' ? (content.again ?? []) : []) {
+      const { row } = await move.textOf(chat, by, message);
+      if (row !== null && isFromCopy(row)) return true;
+    }
+    return false;
+  }
   hasRead(move: Move, chat: Uuid, message: Uuid): void {
     const row = move.chat(chat);
     if (row?.kind !== 'dm' || (row.read !== null && message <= row.read)) return;
