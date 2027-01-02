@@ -3,6 +3,7 @@ import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import type { Uuid } from '../types.ts';
 import { chatsOf } from './chats.ts';
+import { CLIENT_PACE } from './pace.ts';
 
 // Every device is gone, and a passkey brings this person back in a new browser: on the same list, with the
 // people they knew and all that was written.
@@ -202,7 +203,8 @@ describe('somebody who comes back beside a device that is still there', () => {
     ann.kill();
     const fresh = await back();
     await fresh.write(chat, 'three');
-    await world.pass(600);
+    // After a minute it would wait no longer: alone.test.ts.
+    await world.pass(CLIENT_PACE.leftAloneSeconds - 20);
     expect(await words(fresh, chat)).toEqual(['me: one', 'other: two', 'me: three ...']);
     await ann.restart();
     await world.pass(600);
