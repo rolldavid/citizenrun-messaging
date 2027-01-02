@@ -281,8 +281,8 @@ export const ProtectedStorePartSchema = named(
   'ProtectedStorePart',
   z.discriminatedUnion('state', [
     z.object({ state: z.literal('open'), version: place, part: answered }),
-    z.object({ state: z.literal('aside') }),
-    z.object({ state: z.literal('over') }),
+    z.object({ state: z.literal('aside'), canBeLetIn: z.boolean().optional() }),
+    z.object({ state: z.literal('over'), canBeLetIn: z.boolean().optional() }),
     z.object({ state: z.literal('none') }),
   ]),
 );
@@ -304,6 +304,10 @@ export const ProtectedStoresAsideSchema = named(
 );
 export const ProtectedStoreOpenBodySchema = named(
   'ProtectedStoreOpenBody',
+  z.strictObject({ session: id }),
+);
+export const ProtectedStoreEndBodySchema = named(
+  'ProtectedStoreEndBody',
   z.strictObject({ session: id }),
 );
 

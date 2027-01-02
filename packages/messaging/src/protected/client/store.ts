@@ -71,9 +71,12 @@ export type StoreErrorCode =
 export class StoreError extends Error {
   override readonly name = 'StoreError';
   readonly code: StoreErrorCode;
-  constructor(code: StoreErrorCode) {
+  /** With `part_aside`: another device of this person is there to say yes. */
+  readonly canBeLetIn: boolean;
+  constructor(code: StoreErrorCode, canBeLetIn = false) {
     super(code);
     this.code = code;
+    this.canBeLetIn = canBeLetIn;
   }
 }
 

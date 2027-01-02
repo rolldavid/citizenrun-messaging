@@ -76,7 +76,7 @@ type Message =
   /** A page runs the engine: whatever is unanswered is asked again. */
   | { is: 'here'; shared: unknown; by: string }
   /** The engine could not be opened. */
-  | { is: 'not_here'; code: string };
+  | { is: 'not_here'; code: string; detail?: unknown };
 
 type Asked = {
   name: string;
@@ -122,7 +122,7 @@ export function oneOfMany(input: {
     error instanceof AskedError
       ? { code: error.code, detail: error.detail }
       : error instanceof StoreError
-        ? { code: error.code, detail: null }
+        ? { code: error.code, detail: error.canBeLetIn ? { canBeLetIn: true } : null }
         : { code: 'failed', detail: null };
   const settle = (id: string, how: (asked: Asked) => void): void => {
     const asked = unanswered.get(id);
@@ -169,10 +169,10 @@ export function oneOfMany(input: {
       },
     );
   };
-  const refuseAll = (code: string): void => {
+  const refuseAll = (code: string, detail: unknown = null): void => {
     for (const id of [...unanswered.keys()]) {
       settle(id, ({ reject }) => {
-        reject(new AskedError(code));
+        reject(new AskedError(code, detail));
       });
     }
   };
@@ -228,7 +228,7 @@ export function oneOfMany(input: {
         }
         return;
       case 'not_here':
-        refuseAll(message.code);
+        refuseAll(message.code, message.detail);
     }
   };
   if (channel !== null) {
@@ -253,9 +253,9 @@ export function oneOfMany(input: {
       opened = await open(tell);
     } catch (error) {
       // The lock is given on: another page may do better, as with a newer version of the application.
-      const { code } = failureOf(error);
-      post({ is: 'not_here', code });
-      refuseAll(code);
+      const { code, detail } = failureOf(error);
+      post({ is: 'not_here', code, detail });
+      refuseAll(code, detail);
       return;
     }
     // Closed while it was opening: it goes before the lock does.

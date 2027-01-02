@@ -11,11 +11,13 @@ import {
   carryStores,
   givePart,
   leaveStores,
+  mayEndAsker,
   openStore,
   readStoresAside,
   renewStoresAside,
   replayStoresAside,
   replayStoresBack,
+  sessionsForYes,
   setStoresAside,
   settleStoresSince,
   storesOfSession,
@@ -23,6 +25,7 @@ import {
 } from './stores.ts';
 import type { AsideCause, PartKeys } from './stores.ts';
 import { PROTECTED_PART_TABLES } from './tables.ts';
+import { secondPhone } from './testing/chats.ts';
 import { SECONDS, firstPhone, host, phone } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
 
@@ -865,5 +868,97 @@ describe('the tables of the parts', () => {
       'objects',
     );
     expect(left?.count).toBe(0);
+  });
+});
+
+describe('a browser that is closed', () => {
+  const forYes = (one: Session, store: Uuid, now = NOW, device: Uuid | null = null) =>
+    db().transaction((tx) =>
+      sessionsForYes(tx, {
+        ...{ accountId: one.account, sessionId: one.session, store, device, now },
+      }),
+    );
+  const ends = ({ account, session }: Session, store: Uuid, ofSession: Uuid, now = NOW) =>
+    db().transaction((tx) =>
+      mayEndAsker(tx, { accountId: account, sessionId: session, store, ofSession, now }),
+    );
+  /** Ann on a phone and a tablet, and a browser of hers that was logged out from elsewhere and asks again. */
+  async function closed() {
+    const ann = await firstPhone(db());
+    const tablet = await secondPhone(db(), ann);
+    const store = randomUUID();
+    await partOf(ann, store);
+    const { stores } = await everywhere(ann);
+    expect(stores).toEqual([store]);
+    const browser = signedIn(ann);
+    await ask(browser, store, { version: 2 });
+    return { ann, tablet, store, browser };
+  }
+
+  it('hears in which other sessions somebody can say yes', async () => {
+    const { ann, tablet, store, browser } = await closed();
+    const both = [ann.session, tablet.session].sort();
+    expect(await forYes(browser, store)).toEqual(both);
+    expect(await forYes(ann, store)).toEqual([tablet.session]);
+    // Its own entry on the list, where the same browser signed in a second time, is as closed as it is.
+    const { device } = tablet.core.device;
+    expect(await forYes(browser, store, NOW, device)).toEqual([ann.session]);
+    // One that is signed out cannot say it now.
+    await db().execute(
+      sql`update chat_devices set session_id = null where session_id = ${ann.session}::uuid`,
+    );
+    expect(await forYes(browser, store, NOW, device)).toEqual([]);
+  });
+
+  it('hears of none after thirty days, for another list, or for a store that is open', async () => {
+    const { ann, store, browser } = await closed();
+    expect(await forYes(browser, store, days(30))).toEqual([]);
+    const plain = randomUUID();
+    await partOf(ann, plain);
+    expect(await forYes(browser, plain)).toEqual([]);
+    const ben = await firstPhone(db());
+    expect(await forYes(signedIn(ben), store)).toEqual([]);
+    await startsFresh(ann);
+    expect(await forYes(browser, store)).toEqual([]);
+  });
+
+  it('may have its session ended by a device of the list, and its store stays as it was', async () => {
+    const { ann, store, browser } = await closed();
+    expect(await ends(ann, store, browser.session, days(10))).toEqual({ ok: true });
+    await leaves(browser);
+    await aside(ann, { sessionId: browser.session }, days(10));
+    // It waits no more, and the thirty days have not begun again.
+    expect(await ends(ann, store, browser.session, days(10))).toEqual({
+      ok: false,
+      code: 'not_found',
+    });
+    expect(await waiting(ann, days(10))).toEqual([]);
+    const next = signedIn(ann);
+    expect(await ask(next, store, { version: 2, now: days(29) })).toEqual({ state: 'aside' });
+    expect(await ask(next, store, { version: 2, now: days(30) })).toEqual({ state: 'over' });
+  });
+
+  it('has its session ended by nobody else, and no session that does not wait', async () => {
+    const { ann, tablet, store, browser } = await closed();
+    const none = { ok: false, code: 'not_found' };
+    const thief = signedIn(ann);
+    await ask(thief, store, { version: 2 });
+    expect(await ends(thief, store, browser.session)).toEqual({
+      ok: false,
+      code: 'device_not_active',
+    });
+    // Another account, one that never asked, another store.
+    expect(await ends(await firstPhone(db()), store, browser.session)).toEqual(none);
+    expect(await ends(ann, store, tablet.session)).toEqual(none);
+    expect(await ends(ann, randomUUID(), browser.session)).toEqual(none);
+    // Nor their own.
+    await ask(tablet, store, { version: 2 });
+    expect(await ends(tablet, store, tablet.session)).toEqual(none);
+    expect(await ends(ann, store, tablet.session)).toEqual({ ok: true });
+    // After a yes it waits no more, and after thirty days nobody is asked.
+    expect(await open(ann, store, NOW, browser.session)).toEqual({ ok: true });
+    expect(await ends(ann, store, browser.session)).toEqual(none);
+    const late = await closed();
+    expect(await ends(late.ann, late.store, late.browser.session, days(30))).toEqual(none);
   });
 });

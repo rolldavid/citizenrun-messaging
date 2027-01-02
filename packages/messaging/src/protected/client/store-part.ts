@@ -11,8 +11,11 @@ import { holdSecret } from './touch.ts';
 
 export type StorePart =
   | { state: 'open'; version: number; part: Uint8Array }
-  /** The person signed out everywhere: only a proof opens it again. */
-  | { state: 'aside' }
+  /**
+   * The person signed out everywhere: only a proof opens it again. `canBeLetIn`: another device of theirs is there
+   * to say yes. Missing means no.
+   */
+  | { state: 'aside'; canBeLetIn?: boolean }
   /** The time for that is over. */
   | { state: 'over' }
   /** The server has no such part to give. */
@@ -41,8 +44,9 @@ export function askedParts(request: (request: PostRequest) => Promise<unknown>):
         query: {},
         body: given,
         mostBytes: MOST_BYTES,
-      })) as { state?: unknown; version?: unknown; part?: unknown } | null;
-      const { state, version, part } = said ?? {};
+      })) as { state?: unknown; version?: unknown; part?: unknown; canBeLetIn?: unknown } | null;
+      const { state, version, part, canBeLetIn } = said ?? {};
+      if (state === 'aside' && canBeLetIn === true) return { state, canBeLetIn };
       if (state === 'aside' || state === 'over' || state === 'none') return { state };
       const bytes = typeof part === 'string' ? fromBase64Url(part) : null;
       if (state !== 'open' || typeof version !== 'number' || bytes === null) {

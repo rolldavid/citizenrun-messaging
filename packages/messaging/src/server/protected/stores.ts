@@ -551,6 +551,75 @@ export async function readStoresAside(
 }
 
 /**
+ * The sessions in which a device could say the yes for this store now, but for the one that asks: of a device that
+ * counts on the list under which the store was set aside. `device` is the one the store belongs to, where the
+ * application knows it: that browser is closed itself, also where its person signed in there a second time. For
+ * the words in the closed browser; the application leaves out those whose session is over. None once the thirty
+ * days are over, for then nobody can say it.
+ */
+export async function sessionsForYes(
+  tx: Tx,
+  input: { accountId: Uuid; sessionId: Uuid; store: Uuid; device: Uuid | null; now: Date },
+): Promise<Uuid[]> {
+  const { accountId, sessionId, store, device, now } = input;
+  // index: chat_stores_pkey, chat_identities_current, chat_devices_account
+  const rows = await tx.execute<{ id: Uuid }>(
+    sql`select d.session_id as id from chat_stores s
+        join chat_identities i on i.account_id = s.account_id and i.state = 'current'
+                              and i.identity = s.aside_identity
+        join chat_devices d on d.account_id = s.account_id and d.status = 'active'
+                           and d.session_id is not null and d.session_id <> ${sessionId}::uuid
+                           and d.id is distinct from ${device}::uuid
+        where s.account_id = ${accountId}::uuid and s.id = ${store}::uuid and ${mayBeOpened(now)}
+        order by d.session_id`,
+    'objects',
+  );
+  return rows.map(({ id }) => id);
+}
+
+/**
+ * After a no: whether the device of this session may end another one, `ofSession`, that waits for the store. The
+ * application ends it in the same transaction, as it ends any one from another device, and what it asked goes with
+ * it. The store stays aside as it was and keeps its days. Nobody ends their own session by this.
+ */
+export async function mayEndAsker(
+  tx: Tx,
+  input: { accountId: Uuid; sessionId: Uuid; store: Uuid; ofSession: Uuid; now: Date },
+): Promise<{ ok: true } | { ok: false; code: 'device_not_active' | 'not_found' }> {
+  const { accountId, sessionId, store, ofSession, now } = input;
+  if ((await holdDeviceOfSession(tx, input)) === null) {
+    return { ok: false, code: 'device_not_active' };
+  }
+  if (!(await holdAside(tx, { accountId, store, now }))) return { ok: false, code: 'not_found' };
+  // index: chat_store_asks_pkey
+  const asks = await tx.execute<{ one: number }>(
+    sql`select 1 as one from chat_store_asks
+        where account_id = ${accountId}::uuid and store_id = ${store}::uuid
+          and session_id = ${ofSession}::uuid and session_id <> ${sessionId}::uuid
+          and opened_at is null`,
+    'objects',
+  );
+  return asks.length > 0 ? { ok: true } : { ok: false, code: 'not_found' };
+}
+
+/** Holds a store about which a device of the list of now can still decide. False where there is none. */
+async function holdAside(
+  tx: Tx,
+  { accountId, store, now }: { accountId: Uuid; store: Uuid; now: Date },
+): Promise<boolean> {
+  // index: chat_stores_pkey, chat_identities_current
+  const held = await tx.execute<{ one: number }>(
+    sql`select 1 as one from chat_stores s
+        join chat_identities i on i.account_id = s.account_id and i.state = 'current'
+                              and i.identity = s.aside_identity
+        where s.account_id = ${accountId}::uuid and s.id = ${store}::uuid and ${mayBeOpened(now)}
+        for no key update of s`,
+    'objects',
+  );
+  return held.length > 0;
+}
+
+/**
  * Gives a store its part again, in the session that asked, `forSession`, as the question named it.
  * Only for a session with a device of the very list that was current when the store was set aside: whoever
  * has the mailbox alone can sign in and begin a new list, and gets nothing by that. The application makes
@@ -564,16 +633,7 @@ export async function openStore(
   if ((await holdDeviceOfSession(tx, input)) === null) {
     return { ok: false, code: 'device_not_active' };
   }
-  // index: chat_stores_pkey, chat_identities_current
-  const held = await tx.execute<{ one: number }>(
-    sql`select 1 as one from chat_stores s
-        join chat_identities i on i.account_id = s.account_id and i.state = 'current'
-                              and i.identity = s.aside_identity
-        where s.account_id = ${accountId}::uuid and s.id = ${store}::uuid and ${mayBeOpened(now)}
-        for no key update of s`,
-    'objects',
-  );
-  if (held.length === 0) return { ok: false, code: 'not_found' };
+  if (!(await holdAside(tx, { accountId, store, now }))) return { ok: false, code: 'not_found' };
   // index: chat_store_asks_pkey
   const opened = await tx.execute<never>(
     sql`update chat_store_asks set opened_at = ${at(now)}

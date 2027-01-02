@@ -484,6 +484,11 @@ describe('what the server says of a part', () => {
       { method: 'POST', path: '/protected-stores/part', query: {}, body: given, mostBytes: 4096 },
     ]);
     for (const state of ['aside', 'over', 'none']) expect(await said({ state })).toEqual({ state });
+    const mayAsk = { state: 'aside', canBeLetIn: true };
+    expect(await said(mayAsk)).toEqual(mayAsk);
+    for (const canBeLetIn of [false, 'yes', null]) {
+      expect(await said({ state: 'aside', canBeLetIn })).toEqual({ state: 'aside' });
+    }
     for (const wrong of [
       null,
       {},
@@ -530,6 +535,8 @@ describe('a store with a passkey', () => {
 
     says.answer = () => ({ state: 'aside' });
     await expect(indexedDbStore(host, NAME, second)).rejects.toEqual(new StoreError('part_aside'));
+    says.answer = () => ({ state: 'aside', canBeLetIn: true });
+    await expect(indexedDbStore(host, NAME, second)).rejects.toMatchObject({ canBeLetIn: true });
     for (const mine of ['one', 'two']) {
       const opened = await indexedDbStore(host, NAME, touched(mine));
       await isAllThere(opened);

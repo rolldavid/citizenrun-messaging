@@ -51,6 +51,9 @@ describe('the shapes of protected chats', () => {
     expectTypeOf<Of<typeof schemas.ProtectedStoresAsideSchema>>().toEqualTypeOf<
       Answer<'GET /protected-stores/aside'>
     >();
+    expectTypeOf<Of<typeof schemas.ProtectedStoreEndBodySchema>>().toEqualTypeOf<
+      Body<'POST /protected-stores/{id}/end'>
+    >();
     expectTypeOf<Of<typeof schemas.ProtectedPackagesBodySchema>>().toEqualTypeOf<
       Body<'POST /chat-devices/packages'>
     >();

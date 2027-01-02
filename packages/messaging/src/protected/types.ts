@@ -2363,14 +2363,15 @@ export type ProtectedRoutes = {
    * The server's part of the key of a browser's store, for the live session of its account. Never cached,
    * never logged. `version` is the one the store was sealed with, null for the newest; `isFirst` says that
    * nothing is sealed with it yet. `aside`: "Log out everywhere" was pressed elsewhere. `over`: thirty days
-   * ago. `none`: the server gives none, and a store that has none goes on without it.
+   * ago. `none`: the server gives none, and a store that has none goes on without it. `canBeLetIn`: another
+   * device of the list is signed in and can say yes to this browser. Missing means false.
    */
   'POST /protected-stores/part': {
     body: { store: Uuid; version: number | null; isFirst: boolean };
     answer:
       | { state: 'open'; version: number; part: Base64Url }
-      | { state: 'aside' }
-      | { state: 'over' }
+      | { state: 'aside'; canBeLetIn?: boolean | undefined }
+      | { state: 'over'; canBeLetIn?: boolean | undefined }
       | { state: 'none' };
   };
   /**
@@ -2397,6 +2398,11 @@ export type ProtectedRoutes = {
    * other. 403 `device_not_active`, 404 where that one has not asked or is over.
    */
   'POST /protected-stores/{id}/open': { body: { session: Uuid }; answer: null };
+  /**
+   * After a no: signs the session out that was shown, and no other. The store stays closed and keeps its days.
+   * 403 `device_not_active`, 404 where that one does not wait any more, is over, or is the one that says this.
+   */
+  'POST /protected-stores/{id}/end': { body: { session: Uuid }; answer: null };
   'POST /chat-devices/pairings': {
     body: { request: Uuid; offer: Base64Url };
     answer: { expiresAt: string };

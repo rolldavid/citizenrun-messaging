@@ -85,6 +85,17 @@ describe('one engine for all pages', () => {
     ]);
   });
 
+  it('says to every page whether another device can let this browser in', async () => {
+    const { page } = world();
+    const closed = (): Promise<never> => Promise.reject(new StoreError('part_aside', true));
+    const [first, second] = [page('first', undefined, closed), page('second', undefined, closed)];
+    const why = { code: 'part_aside', detail: { canBeLetIn: true } };
+    await Promise.all([
+      expect(first.ask('list', null)).rejects.toMatchObject(why),
+      expect(second.ask('list', null)).rejects.toMatchObject(why),
+    ]);
+  });
+
   it('runs in one page, and answers every page', async () => {
     const { page, did, most } = world();
     const [first, second] = [page('first'), page('second')];

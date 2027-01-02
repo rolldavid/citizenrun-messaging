@@ -232,6 +232,8 @@ const partName = (name: string, { store, version }: { store: string; version: nu
   JSON.stringify(['part', name, store, version]);
 
 const REFUSED = { aside: 'part_aside', over: 'part_over', none: 'part_missing' } as const;
+const refused = (given: Exclude<StorePart, { state: 'open' }>): StoreError =>
+  new StoreError(REFUSED[given.state], given.state === 'aside' && given.canBeLetIn === true);
 
 async function secondKey(
   host: IdbHost,
@@ -266,7 +268,7 @@ async function secondKey(
     // No answer says nothing about the rows.
   }
   if (given === undefined) throw new StoreError('part_missing');
-  if (given.state !== 'open') throw new StoreError(REFUSED[given.state]);
+  if (given.state !== 'open') throw refused(given);
   try {
     const by = await readWebKey(crypto, given.part, ['unwrapKey', 'decrypt']);
     const bytesOf = async () => {
@@ -300,11 +302,11 @@ async function move(
       await second.ask({ store, version: null, isFirst: true }),
       await second.ask({ store, version: null, isFirst: true }),
     ];
-    for (const { state } of [first, again]) {
-      if (state !== 'aside' && state !== 'over') continue;
+    for (const one of [first, again]) {
+      if (one.state !== 'aside' && one.state !== 'over') continue;
       // Else whoever keeps the next answer away would open it. Where the browser refuses that, it is closed today.
       await keepNext(database, { store, isShut: true }).catch(() => undefined);
-      throw new StoreError(REFUSED[state]);
+      throw refused(one);
     }
     if (first.state !== 'open' || again.state !== 'open') return null;
     const { version, part } = first;
