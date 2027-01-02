@@ -4,7 +4,7 @@ import type { GroupAct, GroupQuestion, GroupStand } from '../../protected/client
 import { httpPost } from '../../protected/client/http-post.ts';
 import type { PostRequest } from '../../protected/client/http-post.ts';
 import { kit } from '../../protected/testing/kit.ts';
-import { WorldAt } from '../../protected/testing/world.ts';
+import { WorldAt, lyingServer } from '../../protected/testing/world.ts';
 import type { Device } from '../../protected/testing/world.ts';
 import type { Uuid } from '../../protected/types.ts';
 import { checksOfTests } from './testing/checks.ts';
@@ -943,6 +943,40 @@ describe('roles in a private group', () => {
     await syncAll(world, ann, web);
     for (const one of [ann, web]) expect(await standOf(one, chat)).toEqual(OPEN);
     expect(rolesOf(web, chat)?.admins).toEqual([ben.account]);
+  });
+});
+
+describe('a server that says another thing about a private group', () => {
+  it('keeps the room it was first heard with, whatever the server says later', async () => {
+    const at = newWorld();
+    const { world } = at;
+    let swaps: readonly [Uuid, Uuid] | null = null;
+    lyingServer(world, (_account, _route, answer) => {
+      const text = JSON.stringify(answer) as string | undefined;
+      if (text === undefined || swaps === null) return answer;
+      const [one, other] = swaps;
+      const swapped = text
+        .replaceAll(one, '-')
+        .replaceAll(other, one)
+        .replaceAll('"-"', `"${other}"`);
+      return JSON.parse(swapped);
+    });
+    const ann = await world.device('ann');
+    const ben = await world.device('ben');
+    const cem = await world.device('cem');
+    const family = await begun(ann, [ben], at);
+    await joins(ben, family, ann, ann);
+    const work = await begun(cem, [ben], at);
+    await joins(ben, work, cem, cem);
+    const leads = async ({ room }: Made) =>
+      (await chatsOf(ben.engine).groupOf({ room, isOwner: false })).leads;
+    // Each group stands under the room of the other one from here on.
+    swaps = [family.room, work.room];
+    await syncAll(world, ben);
+    await world.pass(3_600);
+    await syncAll(world, ben);
+    expect(await leads(family)).toBe(ann.account);
+    expect(await leads(work)).toBe(cem.account);
   });
 });
 

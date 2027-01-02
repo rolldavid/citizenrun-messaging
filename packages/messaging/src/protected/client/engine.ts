@@ -1452,6 +1452,8 @@ export class Engine {
     // A text from tomorrow would make all that come until then look as if they had been read.
     const read = news.read !== null && this.#isFromNow(news.read) ? news.read : null;
     const isIn = isInvited(row, news);
+    // The room of a group is what the person finds it by, with its name and its page. It never becomes another one.
+    const room = row.kind === 'group' ? (row.room ?? news.room) : news.room;
     const outside =
       row.status === null && !row.isNew && !isIn ? { period: news.period, place: news.head } : null;
     if (
@@ -1462,7 +1464,7 @@ export class Engine {
       row.newestLists === news.lists &&
       (row.nextPeriod ?? null) === news.nextPeriod &&
       row.conversation === conversation &&
-      row.room === news.room &&
+      row.room === room &&
       row.isRequest === news.isRequest &&
       row.otherRead === news.otherRead &&
       (row.read ?? '') >= (read ?? '') &&
@@ -1472,7 +1474,7 @@ export class Engine {
     }
     // Somebody's devices are others than they were.
     if (news.lists > known.newestLists) this.rests.wake(news.chat);
-    const { room, isRequest, otherRead, isCleared } = news;
+    const { isRequest, otherRead, isCleared } = news;
     move.putChat({
       ...row,
       conversation,

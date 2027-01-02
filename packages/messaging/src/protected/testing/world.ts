@@ -22,7 +22,7 @@ export const say = (body: string): ProtectedContent => ({ t: 'text', body, files
  * data of any route, so a test names the route it means.
  */
 export function lyingServer(
-  world: World,
+  world: { readonly office: Pick<OfficeOfTests, 'host'> },
   change: (account: Uuid, route: string, answer: never) => unknown,
 ): void {
   const { office } = world;
