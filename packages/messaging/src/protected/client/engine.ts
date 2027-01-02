@@ -2745,7 +2745,9 @@ export class Engine {
         return tryOf(await this.#begin(row, null));
       }
       if (await this.#isNotToday(next)) return 'went';
-      if (!row.isNew && !(await this.#mayBeginAnew(row))) throw new Waits('not_in');
+      const mayBegin =
+        row.isNew || (await this.#mayBeginAnew(row)) || (await this.#isLeftAlone(row));
+      if (!mayBegin) throw new Waits('not_in');
       return tryOf(await this.#begin(row, next));
     }
     if (this.#toBeLetIn.has(chat)) {
@@ -2869,6 +2871,29 @@ export class Engine {
     return !(own?.devices ?? []).some(
       (one) => one.device !== device && inside.includes(one.device),
     );
+  }
+
+  /**
+   * A passkey brought this device back, it has something to send, and for a while none of the others has let it
+   * in: they sleep. The new chat has them all in it, and whichever wakes goes on there.
+   */
+  async #isLeftAlone(row: ChatRow): Promise<boolean> {
+    if (row.kind !== 'dm' || !row.isAccepted) return false;
+    const now = this.#host.now();
+    const devices = (await this.#core.lists.own(now))?.devices ?? [];
+    const self = devices.find(({ device }) => device === this.#core.device.device);
+    // Whoever was let in by another device is brought in by that one.
+    if (self === undefined || devices.some(({ device }) => device === self.addedBy)) return false;
+    const since = row.aloneSince ?? now;
+    if (row.aloneSince == null) {
+      await this.#kept.still(row, (move) => {
+        move.changeChat(row.chat, { aloneSince: since });
+        return Promise.resolve();
+      });
+    }
+    const left = since + CLIENT_PACE.leftAloneSeconds - now;
+    if (left > 0) this.#roundIn(left);
+    return left <= 0;
   }
 
   #isRenewalDue(row: ChatRow): boolean {
