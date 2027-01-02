@@ -1881,7 +1881,8 @@ function fakeCore(
       recall: (notes, isFormer) =>
         call(() => {
           const identity = identityOf(own) ?? refuse('device_not_active');
-          if (notes.some(({ listNumber }) => listNumber === 0)) return refuse('malformed');
+          const isNone = (number: number): boolean => number === 0 || number >= 2 ** 32;
+          if (notes.some(({ listNumber }) => isNone(listNumber))) return refuse('malformed');
           const writes = notes.flatMap((note): StateWrite[] => {
             const { comparedAt: at } = note;
             const before = recalled.get(note.account);

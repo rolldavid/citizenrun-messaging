@@ -4,6 +4,7 @@ import type {
   ArchiveLine,
   ArchivePiece,
   HeldPasskey,
+  OwnContactNote,
   ProtectedContent,
   ProtectedCore,
   RecoveryView,
@@ -20,6 +21,8 @@ import {
   lineOf,
   renewed,
   sumOf,
+  inPiece,
+  isKnown,
 } from './archive-lines.ts';
 import type { Lacks } from './devices.ts';
 import type { Kept, Move } from './kept.ts';
@@ -701,15 +704,15 @@ export class Archive {
   /** What stood on the devices of before stands here from now on. Whatever is here already stays as it is. */
   async #takeOver(
     move: Move,
-    lines: readonly ArchiveLine[],
+    all: readonly ArchiveLine[],
     cameAt: UnixSeconds,
     isNew: boolean,
   ): Promise<void> {
+    const lines = all.filter(isKnown);
     const contacts = lines.flatMap((line) => (isNew && line.a === 'contact' ? [line.note] : []));
     if (contacts.length > 0) {
-      move.took(await this.#core.lists.recall(contacts, false));
-      const names = contacts.flatMap(({ account, handle, name }) =>
-        handle === null || name === null ? [] : [{ account, handle, name }],
+      const names = (await this.#recall(move, contacts)).flatMap(({ account, handle, name }) =>
+        typeof handle === 'string' && typeof name === 'string' ? [{ account, handle, name }] : [],
       );
       await noteNames(move, names, this.#now());
     }
@@ -730,13 +733,26 @@ export class Archive {
       this.#isDue(false);
     }
   }
+  /** In one go; one by one where the core says that one of them cannot be. It costs none of the others. */
+  async #recall(move: Move, all: readonly OwnContactNote[]): Promise<readonly OwnContactNote[]> {
+    try {
+      move.took(await this.#core.lists.recall(all, false));
+      return all;
+    } catch (error) {
+      if (!hasCode(error, 'malformed')) throw error;
+      if (all.length <= 1) return [];
+    }
+    const taken: OwnContactNote[] = [];
+    for (const one of all) taken.push(...(await this.#recall(move, [one])));
+    return taken;
+  }
   /** Those lines are in that piece now. What was deleted here meanwhile has to leave it. */
   async #holds(
     move: Move,
     { number, revision }: { number: number; revision: number },
     lines: readonly ArchiveLine[],
   ): Promise<void> {
-    const ids = lines.map((line) => [idOf(line), sumOf(line)] as const);
+    const ids = lines.map(inPiece);
     this.#putPiece(move, { number, revision, ids, closed: null });
     for (const [id] of ids) {
       const held = (await move.get('notes', `${HELD}/${id}`)) as DueNote | null;
@@ -1016,7 +1032,7 @@ export class Archive {
     return true;
   }
   async #mapOf(number: number): Promise<Map<string, ArchiveLine>> {
-    return new Map((await this.#linesOf(number)).map((line) => [idOf(line), line]));
+    return new Map((await this.#linesOf(number)).map((line) => [inPiece(line)[0], line]));
   }
 
   async #send(plan: Plan, settled: Settled): Promise<void> {
@@ -1054,7 +1070,7 @@ export class Archive {
       move.took(await this.#core.recovery.taken(front.revision));
       for (const { number, revision, lines } of changed) {
         this.#lines.set(number, { revision, lines });
-        const ids = lines.map((line) => [idOf(line), sumOf(line)] as const);
+        const ids = lines.map(inPiece);
         this.#putPiece(move, { number, revision, ids, closed: null });
       }
       const highest = Math.max(note.highest, ...changed.map(({ number }) => number));
