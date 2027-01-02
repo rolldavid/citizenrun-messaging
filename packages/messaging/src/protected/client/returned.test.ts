@@ -737,8 +737,12 @@ describe('a list that is not as it was', () => {
     ann.kill();
     for (const body of many) await ben.write(chat, body);
     await world.pass(3_600);
-    const fresh = await comesBack(id, ben);
+    // His device hears of her return by itself and begins at once: the list changes while the others still wait.
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), id);
+    await world.pass(5);
     const before = (await words(fresh, chat)).length;
+    expect(before).toBeGreaterThan(2);
     expect(before).toBeLessThan(many.length);
     says = (said) =>
       said.list === null ? said : (changes[how]?.(said, said.list, fresh.id) ?? said);
