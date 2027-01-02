@@ -5,3 +5,4 @@ prototype/
 LICENSE
 # Written by a script.
 packages/key-log/src/server/wasm.ts
+packages/protected-core/core/tests/stored-groups.json
