@@ -31,8 +31,8 @@ export type GroupView = {
 export type GroupStand =
   /** The page of the invitation, also for whoever was out and is put in again. Nothing of the group is given out. */
   | { is: 'invited' }
-  /** This person was taken out, or has left and it is done. */
-  | { is: 'out' }
+  /** This person has left and it is done, or was taken out. What they read until then stays. */
+  | { is: 'out'; how: 'left' | 'removed' }
   /** "You are leaving this group." */
   | { is: 'leaving' }
   /** The room has no encrypted group yet: its owner's device begins one (`beginGroup`). For others: `joining`. */
@@ -122,7 +122,11 @@ export const roleIn = (
 
 function standIn(row: ChatRow): GroupStand {
   const { status, waitsForYes, isOutside, isLeaving, isNew, trouble } = row;
-  if (isOutside === true || (row.refusedAt ?? null) !== null) return { is: 'out' };
+  // Whoever has come in again since is asked no more how they went before.
+  const isOfBefore = !waitsForYes && (row.leftAt ?? 0) < (row.enteredAt ?? 0);
+  const hasLeft = isLeaving === true || (row.leftAt != null && !isOfBefore);
+  const out: GroupStand = { is: 'out', how: hasLeft ? 'left' : 'removed' };
+  if (isOutside === true || (row.refusedAt ?? null) !== null) return out;
   if (status !== null && waitsForYes) return { is: 'invited' };
   const { asked = null, declined = [] } = row;
   const is = asked?.answer === 'no' ? 'unanswered' : 'asked';
@@ -130,7 +134,7 @@ function standIn(row: ChatRow): GroupStand {
   if (asked !== null && asked.period !== null && asked.answer !== 'yes') {
     return { is, question: asked.question };
   }
-  if (trouble === 'not_in' && status?.state === 'out') return { is: 'out' };
+  if (trouble === 'not_in' && status?.state === 'out') return out;
   if (isLeaving === true) return { is: 'leaving' };
   // One whose keys came to an end here is let in again by any device of the group.
   if (status === null ? !isNew : status.state === 'broken') return { is: 'joining' };

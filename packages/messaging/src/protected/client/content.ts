@@ -64,11 +64,14 @@ export type OwnWord = Extract<
   { t: 'own_summary' | 'own_device' | 'own_cleared' }
 >;
 /**
- * Of a chat note this application reads one thing: that the person has said yes. In a chat of two to whoever
- * began it, and in a group to the invitation that is named.
+ * Of a chat note this application reads that the person has said yes: in a chat of two to whoever began it, and
+ * in a group to the invitation that is named. Of a group also that they have left it.
  */
 export type OwnAccepted = { t: 'own_chat'; chat: Uuid } & (
-  { kind: 'dm'; person: Uuid } | { kind: 'group'; request: ChatRequest }
+  | { kind: 'dm'; person: Uuid }
+  | { kind: 'group'; request: ChatRequest }
+  /** They have left the group, when it stood at that place. */
+  | { kind: 'group'; leftAt: number }
 );
 function requestOf(value: unknown): ChatRequest | null {
   if (!isFields(value)) return null;
@@ -87,6 +90,8 @@ export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
     const { kind, chat: id, person } = chat;
     if (!isId(id)) return null;
     if (kind === 'dm') return isId(person) ? { t, kind, chat: id, person } : null;
+    const { leftAt } = chat;
+    if (kind === 'group' && isCount(leftAt)) return { t, kind, chat: id, leftAt };
     const request = kind === 'group' ? requestOf(chat['request']) : null;
     return request === null ? null : { t, kind: 'group', chat: id, request };
   }

@@ -887,13 +887,13 @@ export class Reader {
   /**
    * Another device of this person has deleted the chat up to a place. What this one has not read yet is
    * read first, and deleted then: no text is kept back because of a number. A chat that is over brings
-   * nothing any more.
+   * nothing any more, and so does a group this person is out of.
    */
   async clearDue(move: Move, chat: Uuid): Promise<void> {
     const row = move.chat(chat);
     if (row === null || row.clearTo === null) return;
-    const { clearTo, status, isOver } = row;
-    if (!isOver && (status === null || status.place < clearTo)) return;
+    const { clearTo, status, isOver, isOutside = false } = row;
+    if (!isOver && !isOutside && (status === null || status.place < clearTo)) return;
     move.changeChat(chat, { clearTo: null });
     await this.clear(move, chat, Math.min(clearTo, status?.place ?? 0), false);
   }

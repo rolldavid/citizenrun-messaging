@@ -23,7 +23,7 @@ import { Archive } from './archive.ts';
 import { DeviceSetup } from './devices.ts';
 import type { SeenDevice } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
-import { rolesIn } from './group-views.ts';
+import { groupView, rolesIn } from './group-views.ts';
 import { Groups } from './groups.ts';
 import type { GroupNeed } from './groups.ts';
 import type { Errand } from './errands.ts';
@@ -375,6 +375,7 @@ export class Engine {
         },
         takePeriod: (chat) => this.#guarded(() => this.#takePeriod(chat)),
         deviceNames: () => this.places.deviceNames(),
+        tellOthers: (move, word) => this.#tellOthers(move, word),
         sync: () => void this.sync(),
         syncIn: (seconds) => {
           this.#roundIn(seconds);
@@ -756,7 +757,7 @@ export class Engine {
       });
     }
     await this.#kept.move(async (move) => {
-      this.#noteOutside(move, news, isAllNamed);
+      await this.#noteOutside(move, news, isAllNamed);
       for (const one of news) {
         if (!this.#isHeard(one)) continue;
         await this.#hear(move, one);
@@ -1395,12 +1396,13 @@ export class Engine {
     return neverOpened(row) && row.previous === null && !row.people.includes(person);
   }
   /** A group is named as long as this person is in its room, and an answer that is whole names all. */
-  #noteOutside(move: Move, news: readonly ChatNews[], isAllNamed: boolean): void {
+  async #noteOutside(move: Move, news: readonly ChatNews[], isAllNamed: boolean): Promise<void> {
     const named = new Set(news.map(({ chat }) => chat));
     for (const { chat, kind, isNew, isOutside = false } of this.#kept.chats.values()) {
       if (kind !== 'group' || isNew) continue;
       const isNow = !named.has(chat) && (isAllNamed || isOutside);
       if (isNow !== isOutside) move.changeChat(chat, { isOutside: isNow });
+      if (isNow) await this.#reader.clearDue(move, chat);
     }
   }
   async #hear(move: Move, news: ChatNews): Promise<void> {
@@ -2545,7 +2547,7 @@ export class Engine {
   }
 
   /**
-   * "Delete conversation": takes the texts of a chat of two away from this device, what was not sent yet
+   * "Delete conversation": takes the texts of a chat of two, or of a group this person is out of, away from this device, what was not sent yet
    * among them, and from the other devices of this person. The other one keeps theirs. A new text brings
    * the chat back, with that text alone. `upTo`: the newest line that was on the screen. What came in
    * behind it was seen by nobody, and stays.
@@ -2555,7 +2557,9 @@ export class Engine {
       const chat = this.#kept.chatOf(idOf(of));
       const row = move.chat(chat);
       if (row === null) return chat;
-      if (row.kind !== 'dm') throw new AskedError('not_of_two_people');
+      const isGroup =
+        row.kind === 'group' && groupView(row, this.#core.device.account).stand.is === 'out';
+      if (row.kind !== 'dm' && !isGroup) throw new AskedError('not_of_two_people');
       this.#mustBeAs(of, row);
       // One that could not be opened is declined up to where the server says that it stands.
       // Until the server has said that, this person had read so far on the device of before.
@@ -2581,7 +2585,8 @@ export class Engine {
       // Whose chat it is that never opened here, the server alone has said. To clear a stranger's is to
       // decline them, and this person has deleted a conversation with somebody they know.
       if (neverOpened(row) && !isAsked(row) && !row.isRequest) return chat;
-      putErrand(move, { do: 'cleared', chat, place });
+      // The server takes nothing of a group from somebody who is not in it.
+      if (!isGroup) putErrand(move, { do: 'cleared', chat, place });
       await this.#tellCleared(move, chat, place, mayCome);
       return chat;
     });
@@ -3517,7 +3522,8 @@ export class Engine {
     if (word.t === 'own_chat') {
       const { chat } = this.#kept.placeOf(word.chat, 0);
       if (word.kind === 'group') {
-        this.groups.saidElsewhere(move, chat, word.request);
+        if ('leftAt' in word) this.groups.leftElsewhere(move, chat, word.leftAt);
+        else this.groups.saidElsewhere(move, chat, word.request);
         this.#wantRound();
         return;
       }
@@ -3534,7 +3540,7 @@ export class Engine {
     if (word.t === 'own_cleared') {
       const { chat, place } = this.#kept.placeOf(word.chat, word.place);
       const row = move.chat(chat);
-      if (row?.kind !== 'dm') return;
+      if (row === null || row.kind === 'own') return;
       // What stood in a chat that another one has followed is above all that will come.
       if (place < 0) await this.#reader.clear(move, chat, place, false);
       else {

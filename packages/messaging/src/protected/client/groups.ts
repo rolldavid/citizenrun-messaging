@@ -20,7 +20,7 @@ import type { Kept, Move } from './kept.ts';
 import { AskedError } from './one-of-many.ts';
 import { PostError } from './post.ts';
 import type { PeopleOfChat } from './post.ts';
-import { isShutGroup, newChat, yesNote } from './rows.ts';
+import { isShutGroup, leftNote, newChat, yesNote } from './rows.ts';
 import type { ChatOnScreen, ChatRow } from './rows.ts';
 
 // Private groups. The room says who belongs into one, and that is the server's word: the keys take nobody in and
@@ -75,6 +75,8 @@ type Engine = {
   takePeriod: (chat: Uuid) => Promise<void>;
   /** The names of the person's own devices. */
   deviceNames: () => Promise<ReadonlyMap<Uuid, string>>;
+  /** Within a move. */
+  tellOthers: (move: Move, word: ProtectedContent) => Promise<void>;
   sync: () => void;
   /** Looks at everything again after that time. */
   syncIn: (seconds: number) => void;
@@ -329,6 +331,11 @@ export class Groups {
       if (row.status === null || row.isOutside === true || row.isLeaving === true) return false;
       const isOwner = row.group?.owner === this.#self;
       if (isOwner && row.people.length > 1) throw new AskedError('owner_must_transfer');
+      if (!row.waitsForYes) {
+        const { place } = row.status;
+        move.changeChat(chat, { leftAt: place });
+        await this.#with.tellOthers(move, leftNote(chat, place));
+      }
       if (row.waitsForYes || row.people.length < 2) return false;
       await this.#with.put(move, chat, message, { t: 'leave' });
       move.changeChat(chat, { isLeaving: true });
@@ -340,7 +347,7 @@ export class Groups {
     // One that may have arrived goes on by itself, and is not taken back.
     if (!(await this.#with.discard(message))) return;
     await this.#kept.move((move) => {
-      move.changeChat(chat, { isLeaving: false });
+      move.changeChat(chat, { isLeaving: false, leftAt: null });
       return Promise.resolve();
     });
     throw new PostError('no_answer');
@@ -416,7 +423,7 @@ export class Groups {
     const group = rolesIn(binding.roster);
     const now = { group, waitsForYes, isAccepted: !waitsForYes, isLeaving: false };
     const hasBeenIn = row.hasBeenIn === true || !waitsForYes;
-    const isHere = { isOutside: false, refusedAt: null, asked: null };
+    const isHere = { isOutside: false, refusedAt: null, asked: null, isCleared: false };
     // A later period shows nothing of the one before either, as long as nobody has said yes.
     const enteredAt = isShutGroup(row) ? (row.enteredAt ?? status.place) : status.place;
     return { row: { ...row, ...now, ...isHere, hasBeenIn, enteredAt }, status };
@@ -459,6 +466,12 @@ export class Groups {
     const { status } = move.took(await this.#core.chats.acceptRequest(chat, request, this.#now()));
     this.#forget(move, act);
     return status;
+  }
+  /** They have left on another device. One that has been let in since knows better. */
+  leftElsewhere(move: Move, chat: Uuid, leftAt: number): void {
+    const row = move.chat(chat);
+    if (row?.kind !== 'group' || row.status === null || (row.enteredAt ?? 0) > leftAt) return;
+    move.changeChat(chat, { leftAt });
   }
   /** What another device of this person has said yes to. It may be here before the group is, and stays. */
   saidElsewhere(move: Move, chat: Uuid, request: ChatRequest): void {
