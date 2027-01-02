@@ -495,17 +495,17 @@ export class Archive {
     if (key === undefined) throw new ServerFault(null, 'GET /chat-copy');
     return this.#kept.move(async (move) => {
       const now = this.#now();
-      const { copy } = await this.#core.recovery.state(now);
-      const isLater =
-        this.#note?.copy === there.copy && there.version > (copy?.version ?? Infinity);
-      const open = async (): Promise<boolean> =>
-        move.took(await this.#core.recovery.open(key.sealed, now)).opens;
-      const opens = await open().catch((error: unknown) => {
+      let opens = false;
+      try {
+        ({ opens } = move.took(await this.#core.recovery.open(key.sealed, now)));
+      } catch (error) {
         // A device that has gone since made this key, and nobody here heard of it before. No other will come: the
         // server waits for the next one, and this device makes it.
-        if (there.isDue && isLater && hasCode(error, 'archive_older')) return false;
-        throw error;
-      });
+        const isOfNote = there.isDue && this.#note?.copy === there.copy;
+        if (!isOfNote || !hasCode(error, 'archive_older')) throw error;
+        const { copy } = await this.#core.recovery.state(now);
+        if (there.version <= (copy?.version ?? Infinity)) throw error;
+      }
       const isOld = async (): Promise<boolean> =>
         (await this.#core.recovery.state(now)).copy?.isKeyOld !== false;
       if (!opens || there.isDue || (await isOld())) return false;
