@@ -47,6 +47,7 @@ struct Words {
     /// The newest first.
     values: Vec<(Option<LogValue>, u64)>,
     newest: u64,
+    oldest: u64,
 }
 struct Reads;
 impl Reads {
@@ -78,6 +79,7 @@ impl KeyLog for Reads {
         Ok(History {
             entries: words.values.into_iter().map(entry).collect(),
             newest: words.newest,
+            oldest: words.oldest,
         })
     }
 }
@@ -141,11 +143,22 @@ impl Server {
         }
     }
     fn history(&self, name: &LogName, newest: u64, values: &[Option<LogValue>]) -> LogProof {
+        self.history_from(name, 1, newest, values)
+    }
+    /// One that says of itself that it goes back to `oldest` and no further.
+    fn history_from(
+        &self,
+        name: &LogName,
+        oldest: u64,
+        newest: u64,
+        values: &[Option<LogValue>],
+    ) -> LogProof {
         let words = Words {
             name: name.clone(),
             state: self.state,
             values: values.iter().map(|value| (*value, 5)).collect(),
             newest,
+            oldest,
         };
         LogProof {
             kind: ProofType::History,
@@ -792,6 +805,54 @@ fn another_identity_is_foreign_unless_the_own_one_took_its_place() {
     assert_eq!(fresh.own(&before), Ok(OwnLog::Fine));
     assert_eq!(fresh.own(&before), Ok(OwnLog::Fine));
     assert_eq!(fresh.core.log_checked(&name), None);
+}
+
+/// A proof of the newest entry alone holds, whatever is below it. Somebody else's entry would stay hidden for good, for
+/// the next look begins where this one ended.
+#[test]
+fn a_first_look_takes_no_history_that_was_cut_short() {
+    let server = Server::new();
+    let (mut ann, thief) = (Phone::new(&server, ANN), Phone::new(&server, ANN));
+    let name = account(ANN);
+    let hidden = [ann.value(1), thief.value(1), ann.value(1)];
+    for seen in 1..hidden.len() {
+        let oldest = (hidden.len() - seen + 1) as u64;
+        let short = server.history_from(&name, oldest, 3, &hidden[..seen]);
+        assert_eq!(ann.own(&short), Err(Error::LogProofInvalid));
+        assert_eq!(ann.core.log_checked(&name), None);
+    }
+    // The name was given up in between: the log gives nothing from before that, and the proof covers it all the same.
+    let given_up = [ann.value(1), None];
+    let short = server.history_from(&name, 2, 3, &given_up);
+    assert_eq!(ann.own(&short), Err(Error::LogProofInvalid));
+    let foreign = Ok(OwnLog::ForeignEntry);
+    assert_eq!(ann.own(&server.history(&name, 3, &hidden)), foreign);
+
+    // Later it goes back to the one that was checked last, and no further.
+    let later = server.history_from(&name, 4, 4, &[ann.value(1)]);
+    assert_eq!(ann.own(&later), Ok(OwnLog::Fine));
+
+    // Nobody gets more than so many at once, and a name can have more.
+    let mut again = Phone::new(&server, ANN);
+    let many = vec![again.value(1); 60];
+    let short = server.history_from(&name, 41, 99, &many[..59]);
+    assert_eq!(again.own(&short), Err(Error::LogProofInvalid));
+    let full = server.history_from(&name, 40, 99, &many);
+    assert_eq!(again.own(&full), Ok(OwnLog::Fine));
+}
+
+#[test]
+fn a_handle_that_had_many_holders_is_looked_at_like_any_other() {
+    let server = Server::new();
+    let mut ann = Phone::new(&server, ANN);
+    let name = handle("ann");
+    let values = [holds(ANN), None];
+    let short = server.history_from(&name, 41, 99, &values);
+    let refused = ann.core.log_own(&name, &short, now()).err();
+    assert_eq!(refused, Some(Error::LogProofInvalid));
+    let full = server.history_from(&name, 40, 99, &values);
+    let (result, _) = ann.core.log_own(&name, &full, now()).unwrap();
+    assert_eq!(result, OwnLog::Fine);
 }
 
 #[test]

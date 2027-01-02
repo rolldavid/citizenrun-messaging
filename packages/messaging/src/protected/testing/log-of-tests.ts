@@ -35,6 +35,8 @@ export class LogOfTests {
   readonly damaged = new Set<string>();
   /** Names a server leaves out. */
   readonly leftOut = new Set<string>();
+  /** So many entries of a name it gives at once, the newest ones. */
+  givesAtMost = Infinity;
   /** When the last state was signed, for a log that stands still. */
   standsSince: UnixSeconds | null = null;
   readonly #values = new Map<string, Named[]>();
@@ -97,6 +99,9 @@ export class LogOfTests {
       this.#values.set(key, [...(this.#values.get(key) ?? []), { value, epoch }]);
     }
   }
+  valueOf(name: LogName): LogValue | null {
+    return this.#values.get(keyOf(name))?.at(-1)?.value ?? null;
+  }
   /** What a server writes there by itself. */
   write(name: LogName, value: LogValue | null, now: UnixSeconds): void {
     const epoch = this.#newest.state.epoch + 1;
@@ -109,7 +114,8 @@ export class LogOfTests {
     const values = this.#values.get(keyOf(name));
     if (!this.isOn || this.hasTooMany || values === undefined) return null;
     if (this.leftOut.has(keyOf(name))) return null;
-    const proof = answerOf(fakeLogProof(name, values, this.#newest.state, this.#signedAt(now)));
+    const at = this.#signedAt(now);
+    const proof = answerOf(fakeLogProof(name, values, this.#newest.state, at, this.givesAtMost));
     return this.damaged.has(keyOf(name)) ? { ...proof, bytes: proof.bytes.slice(0, 8) } : proof;
   }
   state(epoch: number | null, now: UnixSeconds): SignedLogStateAnswer | null {

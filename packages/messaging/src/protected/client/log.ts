@@ -502,9 +502,11 @@ export class KeyLog {
     if ((await this.#kept.get('notes', BEGUN)) === null) return;
     const now = this.#now();
     const own = await this.#core.lists.own(now);
-    const hadOne = values.some(
-      ({ value }) => value?.type === 'account' && value.identity !== own?.identity,
-    );
+    // A name that was given up had one before, and the log gives nothing from before that. Nor does it ever give more
+    // than so many, and an account of today does not have them.
+    const isOther = ({ value }: (typeof values)[number]): boolean =>
+      value?.type !== 'account' || value.identity !== own?.identity;
+    const hadOne = values.some(isOther) || values.length >= PROTECTED_LIMITS.logHistoryEntries;
     await this.#kept.move((move) => {
       move.put('notes', BEGUN, '', 0, null);
       if (hadOne) move.put('notes', HAD_LIST, '', 0, now);

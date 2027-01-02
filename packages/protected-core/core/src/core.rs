@@ -1484,6 +1484,9 @@ impl Core {
         let state = proof.signed.state;
         let log = self.fresh(&proof.signed, now)?;
         let history = log.proofs().history(&state, name, &proof.bytes.0, seen)?;
+        if seen.is_none() && !history.is_enough() {
+            return Err(Error::LogProofInvalid);
+        }
         let result = self.judge_own(name, &history, seen, proof.signed.time)?;
         self.learn_state(state)?;
         // Until the log has an entry of this device's own identity, everything in it is old.

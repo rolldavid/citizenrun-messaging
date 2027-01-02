@@ -68,6 +68,8 @@ export const PROTECTED_LIMITS = {
   ownEntryInLogSeconds: 2 * DAY,
   /** An older log state says nothing about now: the server is asked again. An honest log signs each hour. */
   logStateFreshSeconds: 6 * HOUR,
+  /** So many entries of one name the log gives at once. */
+  logHistoryEntries: 60,
   /** So often the log has to be silent about one name, so far apart and for a day, before it counts. */
   logMisses: 3,
   logMissApartSeconds: 3 * HOUR,

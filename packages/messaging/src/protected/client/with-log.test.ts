@@ -657,6 +657,52 @@ describe('a false identity', () => {
   });
 });
 
+describe('a history of the own name that the server cuts short', () => {
+  /** The log has an older list of this account, and the server says that there is none. */
+  async function begunAnew(): Promise<Device> {
+    const { ben } = await talk();
+    await ben.engine.places.addPasskey(ben.touch(1));
+    await world.pass(HOUR);
+    ben.kill();
+    const older = world.office.people.get(ben.account);
+    expect(older).toBeDefined();
+    world.office.people.delete(ben.account);
+    return device('ben', 'New phone');
+  }
+
+  it('is none, and the older list is found once it is whole', async () => {
+    log.givesAtMost = 1;
+    const fresh = await begunAnew();
+    await goesBy(30 * HOUR, fresh);
+    expect(await chatsOf(fresh.engine).device(null)).toMatchObject({ hadListAt: null });
+    expect((await chatsOf(fresh.engine).device(null)).ownInLog).not.toBe('fine');
+    log.givesAtMost = Infinity;
+    await goesBy(30 * HOUR, fresh);
+    const { hadListAt, ownInLog } = await chatsOf(fresh.engine).device(null);
+    expect([hadListAt !== null, ownInLog]).toEqual([true, 'fine']);
+  });
+
+  it('hides no stranger between two own entries', async () => {
+    log.givesAtMost = 1;
+    const { ben } = await talk();
+    await goesBy(HOUR, ben);
+    const name = { type: 'account', account: ben.account } as const;
+    const own = log.valueOf(name);
+    const strange = { identity: fakeHash('a stranger'), number: 1, listHash: fakeHash('one') };
+    log.write(name, { type: 'account', ...strange }, world.office.now);
+    log.write(name, own, world.office.now);
+    await goesBy(30 * HOUR, ben);
+    expect((await chatsOf(ben.engine).device(null)).ownInLog).not.toBe('fine');
+    log.givesAtMost = Infinity;
+    const said = new Set<unknown>();
+    for (let hour = 0; hour < 30; hour += 1) {
+      await goesBy(HOUR, ben);
+      said.add((await chatsOf(ben.engine).device(null)).ownInLog);
+    }
+    expect(said).toContain('foreign_entry');
+  });
+});
+
 describe('an account that begins its private chats by itself', () => {
   it.each([true, false])(
     'is told that there were devices before (were there: %s)',

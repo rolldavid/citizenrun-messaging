@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::Crypto;
 use crate::error::{Error, Result};
 use crate::json::{Hex, Raw, Uid};
+use crate::limits::LOG_HISTORY;
 use crate::text::LogState;
 use crate::wire::{Format, Hash, Writer};
 
@@ -72,6 +73,15 @@ pub struct History {
     pub entries: Vec<LogEntry>,
     /// The number of the newest entry of this name.
     pub newest: u64,
+    /// That of the oldest one the proof covers. 1: nothing was before.
+    pub oldest: u64,
+}
+impl History {
+    /// For whoever has checked nothing of this name yet. A server may end a proof wherever it likes, and it holds all
+    /// the same. So one that ends before the first entry counts only when it has as many as a log gives at once.
+    pub(crate) fn is_enough(&self) -> bool {
+        self.oldest <= 1 || self.newest.saturating_sub(self.oldest) + 1 >= LOG_HISTORY
+    }
 }
 
 /// What checks a proof against a state. It answers `log_proof_invalid` for whatever does not hold.
@@ -245,6 +255,7 @@ impl KeyLog for Akd {
         Ok(History {
             entries: found.entries.iter().map(entry_of).collect(),
             newest: found.newest,
+            oldest: found.oldest,
         })
     }
 }

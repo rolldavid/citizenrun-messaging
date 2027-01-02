@@ -30,6 +30,8 @@ let world: World;
 let log: Log;
 let keys: LogKeys;
 let isLogOn = true;
+/** It gives the newest entry of an own name and says nothing of the others. The proof holds. */
+let isCutShort = false;
 /** Accounts whose list the server shows as it was. */
 const shownAs = new Map<Uuid, number>();
 
@@ -82,7 +84,10 @@ async function answerOf(
     if (state === null) throw new ServerRefusal(404, 'not_found');
     return { ...state, signature: Buffer.from(state.signature).toString('base64url') };
   }
-  const known = (of: string): number | null => (query[of] === undefined ? null : Number(query[of]));
+  const known = (of: string): number | null => {
+    if (isCutShort) return Number.MAX_SAFE_INTEGER;
+    return query[of] === undefined ? null : Number(query[of]);
+  };
   if (route === 'GET /chat-log/own') {
     const proof = await reader.history(ofAccount(account), known('account'));
     if (proof === null) throw new ServerRefusal(404, 'not_found');
@@ -108,6 +113,7 @@ async function answerOf(
 beforeEach(async () => {
   world = new World();
   isLogOn = true;
+  isCutShort = false;
   shownAs.clear();
   logged.clear();
   const { pool } = await databases.make();
@@ -213,6 +219,32 @@ it('stops a chat of two while the server hides a change of the list', async () =
   expect(await stands(ann)).toBe(false);
   expect(await ben.reads(chat)).toContain('other: not yet');
 });
+
+it.each([false, true])(
+  'finds an older list of the own name though the server hides it (the name was given up: %s)',
+  async (isGivenUp) => {
+    const { ben } = await talk();
+    await ben.engine.places.addPasskey(ben.touch(1));
+    await world.pass(HOUR);
+    // Both entries of the list are in the log.
+    await write();
+    ben.kill();
+    world.office.people.delete(ben.account);
+    if (isGivenUp) {
+      log.app.set(ofAccount(ben.account), null);
+      await world.pass(HOUR);
+    }
+    isCutShort = true;
+    const fresh = await device('ben', 'New phone');
+    await goesBy(30 * HOUR, fresh);
+    const before = await chatsOf(fresh.engine).device(null);
+    expect([before.hadListAt, before.ownInLog]).toEqual([null, null]);
+    isCutShort = false;
+    await goesBy(30 * HOUR, fresh);
+    const { hadListAt, ownInLog } = await chatsOf(fresh.engine).device(null);
+    expect([hadListAt !== null, ownInLog]).toEqual([true, 'fine']);
+  },
+);
 
 it('lets nobody back on a list that is older than the log', async () => {
   const { ann } = await talk();

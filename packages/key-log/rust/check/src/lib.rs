@@ -70,6 +70,9 @@ pub struct History {
     pub entries: Vec<Entry>,
     /// The number of the newest entry, to be remembered and named with the next question.
     pub newest: u64,
+    /// The number of the oldest entry the proof covers, without a gap up to the newest. It may be among those
+    /// that stood before the name was given up.
+    pub oldest: u64,
     /// Whether the proof goes back to the first entry of the name.
     pub complete: bool,
 }
@@ -192,6 +195,7 @@ pub fn history(
     Ok(History {
         entries,
         newest,
+        oldest,
         complete,
     })
 }

@@ -278,6 +278,8 @@ type Proof = {
   state: LogState;
   /** The oldest first. */
   values: { value: LogValue | null; epoch: number }[];
+  /** So many older ones it says nothing of. */
+  before: number;
 };
 
 type StoredChat = {
@@ -446,14 +448,16 @@ export const fakeLogState = (state: LogState, time: UnixSeconds): SignedLogState
   signer: SIGNER,
   signature: toBytes({ is: 'signed', state, time }),
 });
-/** A proof as a server of a test hands it out. `values` are all of a name, the oldest first. */
+/** A proof as a server of a test hands it out. `values` are all of a name, the oldest first. It gives `most` of them. */
 export function fakeLogProof(
   name: LogName,
   values: { value: LogValue | null; epoch: number }[],
   state: LogState,
   time: UnixSeconds,
+  most = Infinity,
 ): LogProof {
-  const proof: Proof = { is: 'proof', name, state, values };
+  const before = Math.max(0, values.length - most);
+  const proof: Proof = { is: 'proof', name, state, values: values.slice(before), before };
   return { type: 'history', ...fakeLogState(state, time), bytes: toBytes(proof) };
 }
 
@@ -1398,12 +1402,20 @@ function fakeCore(
     if (proof.type !== 'history' || (name.type === 'account' && name.account !== account)) {
       return refuse('log_proof_invalid');
     }
-    const { values } = checkProof(name, proof, now);
+    const { values: given, before } = checkProof(name, proof, now);
     const checked = checkedOf(name);
-    if (values.length < Math.max(checked ?? 0, 1)) {
+    const count = before + given.length;
+    if (given.length === 0 || count < (checked ?? 0) || before > (checked ?? before)) {
       return refuse('log_proof_invalid');
     }
-    const since = values.slice(Math.min(checked ?? 0, values.length - 1));
+    // Whoever has checked nothing yet takes none that was cut short, unless it has as many as a log gives at once.
+    if (checked === null && before > 0 && given.length < PROTECTED_LIMITS.logHistoryEntries) {
+      return refuse('log_proof_invalid');
+    }
+    // What stood before a name was given up is in no proof.
+    const values = given.slice(Math.max(0, given.map(({ value }) => value).lastIndexOf(null)));
+    const isNew = Math.max(1, count - (checked ?? 0));
+    const since = values.slice(-isNew);
     const whose = since.map(({ value }) => whoseOf(name, value));
     const from = checked === null ? whose.indexOf('own') : 0;
     const newest = whose.at(-1);
@@ -1423,9 +1435,9 @@ function fakeCore(
     own.logHeardAt = now;
     if (checked !== null || from >= 0) {
       if (name.type === 'account') {
-        own.checked.account = values.length;
+        own.checked.account = count;
       } else {
-        own.checked.handle = { handle: name.handle.toLowerCase(), count: values.length };
+        own.checked.handle = { handle: name.handle.toLowerCase(), count };
       }
     }
     return {
