@@ -25,6 +25,8 @@ function newWorld() {
   worlds += 1;
   const world = new WorldAt(new Desk(db(), kit().start(), checksOfTests()), worlds);
   world.office.slowest = () => Math.min(...open.map(({ office }) => office.now));
+  // The real core holds the keys of whoever comes in against the clock of the computer.
+  kit().goesBy?.(() => world.office.now);
   open.push(world);
   return { world, rooms: new Rooms(db(), () => world.office.now) };
 }
