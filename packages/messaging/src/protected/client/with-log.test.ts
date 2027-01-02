@@ -10,6 +10,7 @@ import { noteWriter } from './asked.ts';
 import { fromBase64Url, toBase64Url } from './bytes.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
+import type { PostRequest } from './http-post.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { newChat } from './rows.ts';
 
@@ -98,6 +99,20 @@ async function write(from: Device, to: Device, chat: Uuid, words: string): Promi
   await world.settled();
   expect(await from.reads(chat)).toContain(`me: ${words}`);
   expect(await to.reads(chat)).toContain(`other: ${words}`);
+}
+/** A server that answers some requests with a no, or with nothing. */
+function refusesWhen(isIt: (request: PostRequest, account: Uuid) => void): void {
+  const host = world.office.host.bind(world.office);
+  world.office.host = (session) => {
+    const own = host(session);
+    return {
+      ...own,
+      request: async (request) => {
+        isIt(request, session.account);
+        return own.request(request);
+      },
+    };
+  };
 }
 /** A server that shows one of them only what was there at this moment of somebody else. */
 function hides(from: Uuid, of: Uuid): { isHiding: boolean } {
@@ -313,6 +328,68 @@ describe('a log that says nothing', () => {
     expect(await isTagged(ann, ben)).toBe(true);
   });
 
+  it.each(Object.keys(silences))(
+    'marks whom it confirmed once after two days, and not in an hour: %s',
+    async (silence) => {
+      const { ann, ben, chat } = await talk();
+      hides(ann.account, ben.account);
+      silences[silence]?.();
+      await ann.restart();
+      await ben.engine.places.addPasskey(ben.touch(1));
+      for (let hour = 0; hour < 40; hour += 4) {
+        await goesBy(4 * HOUR, ann, ben);
+        expect(await isTagged(ann, ben)).toBe(false);
+      }
+      await goesBy(4 * DAY, ann, ben);
+      expect(await isTagged(ann, ben)).toBe(true);
+      expect(await stands(ann, chat)).toBe(false);
+      log.isOn = true;
+    },
+  );
+
+  it('marks and stops nobody when there is no connection for days', async () => {
+    const { ann, ben, chat } = await talk();
+    const { fault } = world.office;
+    world.office.fault = (route, of) => (of === ann.id ? 'lost' : fault(route, of));
+    await ann.restart();
+    await goesBy(5 * DAY, ann, ben);
+    expect(await isTagged(ann, ben)).toBe(false);
+    world.office.fault = fault;
+    await goesBy(DAY, ann, ben);
+    expect(await isTagged(ann, ben)).toBe(false);
+    await write(ann, ben, chat, 'three');
+  });
+
+  it('marks and stops nobody when every second request fails', async () => {
+    const { ann, ben, chat } = await talk();
+    const { fault } = world.office;
+    let dice = 7;
+    world.office.fault = (route, of) => {
+      dice = (dice * 48_271) % 2_147_483_647;
+      return of === ann.id && dice % 2 === 0 ? 'lost' : fault(route, of);
+    };
+    await ann.restart();
+    for (let day = 0; day < 12; day += 1) {
+      await goesBy(DAY, ann, ben);
+      expect([day, await isTagged(ann, ben), await stands(ann, chat)]).toEqual([day, false, false]);
+    }
+    expect((await chatsOf(ann.engine).device(null)).ownInLog).toBe('fine');
+  });
+
+  it('marks nobody when the application itself was closed for weeks', async () => {
+    const { ann, ben, chat } = await talk();
+    ann.kill();
+    await goesBy(21 * DAY, ben);
+    log.isOn = false;
+    await ann.restart();
+    await goesBy(6 * HOUR, ann, ben);
+    expect(await isTagged(ann, ben)).toBe(false);
+    log.isOn = true;
+    await goesBy(DAY, ann, ben);
+    expect(await isTagged(ann, ben)).toBe(false);
+    await write(ann, ben, chat, 'three');
+  });
+
   it('is asked again when it is back, and nothing was shown', async () => {
     const { ann, ben: old, chat } = await talk();
     log.isOn = false;
@@ -462,6 +539,124 @@ describe('silence about one name alone', () => {
   });
 });
 
+describe('an excuse for one name alone', () => {
+  /** Ben's proof is left out, and this comes in place of an answer whenever he alone is asked for. */
+  function excuses(reader: Device, of: Device, excuse: () => never): void {
+    log.leftOut.add(nameKey({ type: 'account', account: of.account }));
+    refusesWhen(({ path, body }, account) => {
+      if (account !== reader.account || path !== '/chat-identities') return;
+      const { people } = body as { people: { account: Uuid }[] };
+      if (people.some((one) => one.account === of.account)) excuse();
+    });
+  }
+  /** The server calls him that, and leaves him out. The chat goes on all the same. */
+  function calls(reader: Device, of: Device, said: { isClosed: boolean; isSuspended: boolean }) {
+    lyingServer(
+      world,
+      (
+        account,
+        route,
+        answer: { lists?: { account: Uuid }[]; people?: { account: Uuid }[] } | null,
+      ) => {
+        if (account !== reader.account) return answer;
+        if (route === 'POST /chat-identities') {
+          const lists = answer?.lists ?? [];
+          return { ...answer, lists: lists.filter((one) => one.account !== of.account) };
+        }
+        for (const one of answer?.people ?? []) {
+          if (route.endsWith('/people') && one.account === of.account) Object.assign(one, said);
+        }
+        return answer;
+      },
+    );
+  }
+  const lies: Record<string, (ann: Device, ben: Device) => void> = {
+    'too many requests': (ann, ben) => {
+      excuses(ann, ben, () => {
+        throw new ServerRefusal(429, 'rate_limited', 60);
+      });
+    },
+    'a no': (ann, ben) => {
+      excuses(ann, ben, () => {
+        throw new ServerRefusal(403, 'forbidden');
+      });
+    },
+    'not now': (ann, ben) => {
+      excuses(ann, ben, () => {
+        throw new ServerRefusal(503, 'unavailable');
+      });
+    },
+    'a closed account': (ann, ben) => {
+      calls(ann, ben, { isClosed: true, isSuspended: false });
+    },
+    'a suspended account': (ann, ben) => {
+      calls(ann, ben, { isClosed: false, isSuspended: true });
+    },
+  };
+  it.each(Object.keys(lies))('hides him for no longer than silence does: %s', async (why) => {
+    const { ann, ben, chat } = await talk();
+    lies[why]?.(ann, ben);
+    await ann.restart();
+    for (let day = 0; day < 5; day += 1) {
+      await ben.write(chat, `of day ${String(day)}`);
+      await goesBy(DAY, ann, ben);
+    }
+    expect(await isTagged(ann, ben)).toBe(true);
+    await ann.write(chat, 'not sent');
+    await goesBy(HOUR, ann, ben);
+    expect(await stands(ann, chat)).toBe(true);
+    expect(await ben.reads(chat)).not.toContain('other: not sent');
+  });
+
+  it('leaves the mark on an identity that the log never confirmed', async () => {
+    const { ann, ben: old, chat } = await talk();
+    log.leftOut.add(nameKey({ type: 'account', account: old.account }));
+    const ben = await beginsAnew(old);
+    await goesBy(HOUR, ann, ben);
+    await write(ann, ben, chat, 'to the new phone');
+    await write(ben, ann, chat, 'from the new phone');
+    lies['a closed account']?.(ann, ben);
+    await ann.restart();
+    for (let day = 0; day < 5; day += 1) {
+      await ben.write(chat, `of day ${String(day)}`);
+      await goesBy(DAY, ann, ben);
+    }
+    expect(await isTagged(ann, ben)).toBe(true);
+  });
+
+  it('ends no look at anybody else, and none at the own name', async () => {
+    const { ann, ben } = await talk();
+    const cat = await device('cat');
+    world.office.handles.set(cat.account, 'cat');
+    await names(ann, [cat]);
+    await ann.write(await ann.engine.begin(cat.account), 'hello');
+    await goesBy(HOUR, ann, ben, cat);
+    lies['too many requests']?.(ann, ben);
+    await ann.restart();
+    const before = world.office.now;
+    await goesBy(3 * DAY, ann, ben, cat);
+    const { log: said } = await ann.engine.core.lists.contact(cat.account, world.office.now);
+    expect(said?.agreedAt).toBeGreaterThan(before + 2 * DAY);
+    const own = (await ann.engine.kept.get('notes', 'log/own')) as { at: number };
+    expect(own.at).toBeGreaterThan(before + DAY);
+  });
+
+  it('is none for somebody who was suspended now and then, and could write in between', async () => {
+    const { ann, ben, chat } = await talk();
+    for (let time = 0; time < 5; time += 1) {
+      world.office.stopped.set(ben.account, { isClosed: false, isSuspended: true });
+      log.leftOut.add(nameKey({ type: 'account', account: ben.account }));
+      await goesBy(30 * HOUR, ann);
+      world.office.stopped.delete(ben.account);
+      log.leftOut.clear();
+      await goesBy(26 * HOUR, ann, ben);
+      await write(ann, ben, chat, `after ${String(time)}`);
+      expect(await stands(ann, chat)).toBe(false);
+    }
+    expect(await isTagged(ann, ben)).toBe(false);
+  });
+});
+
 describe('the handle on the screen', () => {
   it('may be another one from one day to the next', async () => {
     const { ann, ben, chat } = await talk();
@@ -573,36 +768,43 @@ describe('a state of the log that a text names', () => {
     expect(await stands(ann, chat)).toBe(true);
   });
 
-  it('stops it after a day when the log does not know it, and goes on once it does', async () => {
-    const { ann, ben, chat } = await named();
-    const { epoch } = log.newest;
-    ann.kill();
-    await device('dan');
-    await world.pass(5 * MINUTE);
-    let isKeptBack = true;
-    const host = world.office.host.bind(world.office);
-    world.office.host = (session) => {
-      const own = host(session);
-      return {
-        ...own,
-        request: (request) =>
-          isKeptBack &&
-          request.path === '/chat-log/state' &&
-          request.query['epoch'] === String(epoch)
-            ? Promise.reject(new ServerRefusal(404, 'not_found'))
-            : own.request(request),
+  it.each([
+    [404, 'not_found'],
+    [429, 'rate_limited'],
+    [503, 'unavailable'],
+  ] as const)(
+    'stops it after a day when it is kept back with %i, and goes on',
+    async (status, code) => {
+      const { ann, ben, chat } = await named();
+      const { epoch } = log.newest;
+      ann.kill();
+      await device('dan');
+      await world.pass(5 * MINUTE);
+      let isKeptBack = true;
+      const host = world.office.host.bind(world.office);
+      world.office.host = (session) => {
+        const own = host(session);
+        return {
+          ...own,
+          request: (request) =>
+            isKeptBack &&
+            request.path === '/chat-log/state' &&
+            request.query['epoch'] === String(epoch)
+              ? Promise.reject(new ServerRefusal(status, code))
+              : own.request(request),
+        };
       };
-    };
-    await ann.restart();
-    await goesBy(20 * HOUR, ann, ben);
-    expect(await stands(ann, chat)).toBe(false);
-    await goesBy(DAY, ann, ben);
-    expect(await stands(ann, chat)).toBe(true);
-    isKeptBack = false;
-    await goesBy(7 * HOUR, ann, ben);
-    expect(await stands(ann, chat)).toBe(false);
-    await write(ann, ben, chat, 'four');
-  });
+      await ann.restart();
+      await goesBy(20 * HOUR, ann, ben);
+      expect(await stands(ann, chat)).toBe(false);
+      await goesBy(DAY, ann, ben);
+      expect(await stands(ann, chat)).toBe(true);
+      isKeptBack = false;
+      await goesBy(7 * HOUR, ann, ben);
+      expect(await stands(ann, chat)).toBe(false);
+      await write(ann, ben, chat, 'four');
+    },
+  );
 
   it('is waited for while the log is away, for a week', async () => {
     const { ann, ben, chat } = await named();
@@ -730,6 +932,31 @@ describe('the own name', () => {
   it('that the log does not have for days is noticed', async () => {
     const { ann } = await talk();
     log.leftOut.add(nameKey({ type: 'account', account: ann.account }));
+    await goesBy(4 * DAY, ann);
+    expect((await chatsOf(ann.engine).device(null)).ownInLog).toBe('not_there_yet');
+  });
+
+  it.each([
+    [429, 'rate_limited'],
+    [503, 'unavailable'],
+    [403, 'forbidden'],
+  ] as const)('that the log keeps back with %i is noticed as well', async (status, code) => {
+    const { ann } = await talk();
+    refusesWhen(({ path }) => {
+      if (path === '/chat-log/own') throw new ServerRefusal(status, code);
+    });
+    await ann.restart();
+    await goesBy(4 * DAY, ann);
+    expect((await chatsOf(ann.engine).device(null)).ownInLog).toBe('not_there_yet');
+  });
+  it('whose history never holds is noticed', async () => {
+    const { ann } = await talk();
+    lyingServer(world, (_account, route, answer: { account?: { bytes: string } }) => {
+      if (route === 'GET /chat-log/own' && answer.account !== undefined)
+        answer.account.bytes = 'AA';
+      return answer;
+    });
+    await ann.restart();
     await goesBy(4 * DAY, ann);
     expect((await chatsOf(ann.engine).device(null)).ownInLog).toBe('not_there_yet');
   });

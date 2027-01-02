@@ -9,10 +9,11 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
-import { BEGUN, askedOf } from './asked.ts';
+import { BEGUN, askedOf, noteInVain } from './asked.ts';
 import type { Asked } from './asked.ts';
 import type { Kept, Move } from './kept.ts';
 import type { Lists } from './lists.ts';
+import { waitingText } from './views.ts';
 import { namesOf, plainHandle } from './names.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError, ServerFault } from './post.ts';
@@ -31,6 +32,18 @@ const DAY = 86_400;
 type Open = { account: Uuid; of: readonly ('list' | 'handle')[] };
 const OPEN = `${GROUP}/open`;
 const openKey = (account: Uuid): string => `${OPEN}/${account}`;
+
+/**
+ * The server has given a reason why it says nothing of this person: blocked, suspended, closed. Then nobody writes in
+ * those chats any more. How far each of them was when it said so, and whether somebody wrote there after it once,
+ * until the log confirms this person again.
+ */
+type Excuse = { places: Readonly<Record<Uuid, number>>; wentOn: boolean };
+const excuseKey = (account: Uuid): string => `${GROUP}/excuse/${account}`;
+
+/** The log gave nothing that holds, from the first question to the last one, none of them longer than a day apart. */
+type Silence = { since: UnixSeconds; last: UnixSeconds };
+const SILENCE = `${GROUP}/silence`;
 
 /** Names asked for on one day. */
 type Today = { since: UnixSeconds; pairs: number; members: number };
@@ -135,14 +148,30 @@ export class KeyLog {
    * silent. Nobody is told more than that.
    */
   async isUnproved({ account, log }: ContactView): Promise<boolean> {
-    if (!this.#hasKeys || log === null || this.#isGone(account)) return false;
+    if (!this.#hasKeys || log === null || (await this.#isOverWith(account))) return false;
     if (log.says === 'differs') return true;
     const words = await this.#words();
     if (words.some((word) => word.account === account && word.isOther)) return true;
     const asked = await askedOf(this.#kept, account);
     // The first answer is a moment away.
     if (asked.at === 0 && !this.#isSilent) return false;
+    const excuse = await this.#excuseOf(account);
+    const isExcused = excuse !== null && !excuse.isMoved && !excuse.wentOn;
+    if (!isExcused && (await this.#isLongInVain(asked, log.agreedAt))) return true;
     return log.says !== 'agrees' || (asked.handle !== null && (await this.#wantsHandle(account)));
+  }
+
+  /** The log agreed once, and all that it was asked for some days since came to nothing. */
+  async #isLongInVain(
+    { at, doubts, vainSince = null }: Asked,
+    agreedAt: UnixSeconds | null,
+  ): Promise<boolean> {
+    const { logMarkAfterSeconds } = CLIENT_PACE;
+    if (!isOver(agreedAt ?? 0, logMarkAfterSeconds, this.#now())) return false;
+    const isVain = vainSince !== null && at - vainSince >= logMarkAfterSeconds;
+    if (isVain && doubts >= PROTECTED_LIMITS.logMisses) return true;
+    const silence = (await this.#kept.get('notes', SILENCE)) as Silence | null;
+    return silence !== null && silence.last - silence.since >= logMarkAfterSeconds;
   }
 
   /**
@@ -168,9 +197,17 @@ export class KeyLog {
       await this.#askAlone(again);
       const isThere = !this.#isSilent || (await this.#answers());
       if (isThere) {
-        await this.#lookAtPeople(new Set(again.map(({ account }) => account)));
-        await this.#lookAtOwn();
-        await this.#settleNamed();
+        // What the server refuses in one of them keeps nothing back of the others.
+        const parts = [
+          () => this.#lookAtPeople(new Set(again.map(({ account }) => account))),
+          () => this.#lookAtOwn(),
+          () => this.#settleNamed(),
+        ];
+        for (const part of parts) {
+          await part().catch((error: unknown) => {
+            if (!(error instanceof PostError)) throw error;
+          });
+        }
       }
       const next = this.#isSilent ? now + logSilentSeconds : await this.#nextDue();
       this.#nextAt = Math.max(next, now + logLookAgainSeconds);
@@ -288,7 +325,12 @@ export class KeyLog {
       const { peoplePerRequest } = PROTECTED_LIMITS;
       const part = due.filter((one) => one.isPair === isPair).map(({ account }) => account);
       for (let at = 0; at < part.length; at += peoplePerRequest) {
-        const said = await this.#ask(part.slice(at, at + peoplePerRequest), isPair);
+        const some = part.slice(at, at + peoplePerRequest);
+        // A request that failed has confirmed nobody. Each of them is asked for alone then.
+        const said = await this.#ask(some, isPair).catch((error: unknown) => {
+          if (!(error instanceof PostError)) throw error;
+          return new Map<Uuid, Open['of']>();
+        });
         for (const [account, of] of said) if (of.length === 0) confirmed.add(account);
       }
     }
@@ -320,6 +362,7 @@ export class KeyLog {
     }
     const isConfirmed = ({ account }: Open): boolean => said.get(account)?.length === 0;
     for (const one of before.filter(isConfirmed)) await this.#putOpen(one.account, null);
+    for (const [account, of] of said) if (of.length === 0) await this.#takeBackExcuse(account);
     await this.#countOpen(before.filter((one) => !isConfirmed(one)));
     return said;
   }
@@ -342,7 +385,8 @@ export class KeyLog {
   }
   /**
    * Silence about one name alone is none of the log. Each is asked for by itself, and what does not come stays
-   * open until the log confirms something else. "Too many" and a slow log are silent for everybody.
+   * open until the log confirms something else. "Too many" and a slow log are silent for everybody: whatever comes in
+   * place of an answer leaves the question open, and the own name is asked for right after it.
    */
   async #askAlone(doubtful: readonly Due[]): Promise<void> {
     for (const { account, isPair } of doubtful) {
@@ -350,11 +394,13 @@ export class KeyLog {
       try {
         of = (await this.#ask([account], isPair)).get(account);
       } catch (error) {
-        // An answer that never comes is none, also when it is this name alone that it does not come for.
-        const isNoAnswer = error instanceof PostError && error.code === 'no_answer';
-        if (isNoAnswer) await this.#putOpen(account, ['list']);
-        throw error;
+        if (!(error instanceof PostError)) throw error;
+        await this.#noteInVain(account);
+        await this.#putOpen(account, ['list']);
+        if (!(await this.#answers())) return;
+        continue;
       }
+      if (of === undefined) await this.#noteInVain(account);
       // Blocked, closed or suspended: then the chat has ended as well, and nobody waits for that list.
       if (of?.length !== 0) {
         const goesOn = await this.#goesOn(account);
@@ -364,17 +410,60 @@ export class KeyLog {
     }
     if (doubtful.length > 0 && (await this.#open()).length > 0) await this.#answers();
   }
-  #isGone(account: Uuid): boolean {
-    return [...this.#kept.chats.values()].some(
-      ({ kind, people, isGone }) => kind === 'dm' && isGone === true && people.includes(account),
+  #noteInVain(account: Uuid): Promise<void> {
+    return this.#kept.move((move) => noteInVain(move, account, this.#now()));
+  }
+  #chatsWith(account: Uuid): ChatRow[] {
+    return [...this.#kept.chats.values()].filter(
+      ({ kind, people, isNew }) => kind !== 'own' && !isNew && people.includes(account),
     );
+  }
+  /** The account is closed, by the server's word, and nobody has written there or wants to. */
+  async #isOverWith(account: Uuid): Promise<boolean> {
+    const rows = this.#chatsWith(account);
+    const pairs = rows.filter(({ kind }) => kind === 'dm');
+    if (!pairs.some(({ isGone }) => isGone === true)) return false;
+    for (const row of pairs) {
+      if ((await waitingText(this.#kept, row)) !== undefined) return false;
+    }
+    const excuse = await this.#excuseOf(account);
+    return excuse === null || !(excuse.isMoved || excuse.wentOn);
+  }
+  async #excuseOf(account: Uuid): Promise<(Excuse & { isMoved: boolean }) | null> {
+    const excuse = (await this.#kept.get('notes', excuseKey(account))) as Excuse | null;
+    if (excuse === null) return null;
+    const isMoved = this.#chatsWith(account).some(
+      ({ chat, status }) => (status?.place ?? 0) > (excuse.places[chat] ?? 0),
+    );
+    return { ...excuse, isMoved };
+  }
+  /** False: the chats stand still since the server gave its reason, or it has given it now. */
+  async #isExcuseOver(account: Uuid): Promise<boolean> {
+    const before = await this.#excuseOf(account);
+    const isMoved = before?.isMoved === true;
+    const places = Object.fromEntries(
+      this.#chatsWith(account).map(({ chat, status }) => [chat, status?.place ?? 0]),
+    );
+    const wentOn = isMoved || before?.wentOn === true;
+    // The next time it is as good as now: whoever was suspended twice, and wrote in between, is no lie.
+    await this.#kept.move((move) => {
+      move.put('notes', excuseKey(account), '', 0, { places, wentOn } satisfies Excuse);
+      return Promise.resolve();
+    });
+    return isMoved;
+  }
+  async #takeBackExcuse(account: Uuid): Promise<void> {
+    if ((await this.#kept.get('notes', excuseKey(account))) === null) return;
+    const { log } = await this.#core.lists.contact(account, this.#now());
+    if (log?.says !== 'agrees') return;
+    await this.#kept.move((move) => {
+      move.put('notes', excuseKey(account), '', 0, null);
+      return Promise.resolve();
+    });
   }
   /** Whether the server still has a chat with this person, by its own word. It also says whose account is closed. */
   async #goesOn(account: Uuid): Promise<boolean> {
-    const rows = [...this.#kept.chats.values()].filter(
-      ({ kind, people, isNew }) => kind !== 'own' && !isNew && people.includes(account),
-    );
-    for (const { chat, kind } of rows) {
+    for (const { chat, kind } of this.#chatsWith(account)) {
       try {
         const news = await this.#post.people(chat, 0);
         const person = news?.people.find((one) => one.account === account);
@@ -387,20 +476,34 @@ export class KeyLog {
         }
         if (person?.stopped === null) return true;
       } catch (error) {
-        if (!(error instanceof PostError) || error.code !== 'refused') throw error;
+        // Whatever it is that it does not say, it is no word that the chat goes on.
+        if (!(error instanceof PostError)) throw error;
       }
     }
-    return false;
+    return this.#isExcuseOver(account);
   }
   /** Whether it gives a proof that holds for the own name, which the server always shows to its person. */
   async #answers(): Promise<boolean> {
     const open = await this.#open();
     const proof = await this.#lists.ownProof();
     this.#isSilent = proof === null || !(await this.#holds(proof));
+    await this.#noteSilence();
     if (this.#isSilent) return false;
     this.#heard.add(this.#core.device.account);
     await this.#countOpen(open);
     return true;
+  }
+  async #noteSilence(): Promise<void> {
+    const now = this.#now();
+    const before = (await this.#kept.get('notes', SILENCE)) as Silence | null;
+    if (before === null && !this.#isSilent) return;
+    // An application that was closed for days has not asked in all that time.
+    const isOne = before !== null && !isOver(before.last, DAY, now);
+    const is: Silence = isOne ? { ...before, last: now } : { since: now, last: now };
+    await this.#kept.move((move) => {
+      move.put('notes', SILENCE, '', 0, this.#isSilent ? is : null);
+      return Promise.resolve();
+    });
   }
   async #holds(proof: LogProof): Promise<boolean> {
     const name: LogName = { type: 'account', account: this.#core.device.account };
@@ -446,17 +549,20 @@ export class KeyLog {
       handle: ofHandle === null ? null : await this.#core.log.checked(ofHandle),
     };
     const nothing = { at, result: before?.result ?? null, missingSince: null };
-    let given: Awaited<ReturnType<Post['ownInLog']>>;
-    try {
-      given = await this.#post.ownInLog(known);
-    } catch (error) {
-      if (!(error instanceof PostError) || error.code !== 'refused') throw error;
-      // The name is in no log yet. That is so for a minute, and not for days while the log goes on.
-      if (!(await this.#isStateOfNow())) return nothing;
+    /** The name is in no log yet, or is kept back. That is so for a minute, and not for days while the log goes on. */
+    const missing = async (): Promise<OwnLook> => {
+      if (!(await this.#isStateOfNow()) && !(await this.#answers())) return nothing;
       const since = before?.missingSince ?? at;
       const isLong = isOver(since, PROTECTED_LIMITS.ownEntryInLogSeconds, at) && since <= at;
       const result = isLong ? 'not_there_yet' : nothing.result;
       return { at, result, missingSince: Math.min(since, at) };
+    };
+    let given: Awaited<ReturnType<Post['ownInLog']>>;
+    try {
+      given = await this.#post.ownInLog(known);
+    } catch (error) {
+      if (!(error instanceof PostError)) throw error;
+      return missing();
     }
     const check = (name: LogName, proof: LogProof) =>
       this.#kept.move(async (move) =>
@@ -469,6 +575,7 @@ export class KeyLog {
       await this.#noteBefore(values);
     } catch (error) {
       if (!(error instanceof ProtectedError)) throw error;
+      if (error.code === 'log_proof_invalid') return missing();
       if (error.code !== 'list_older') return nothing;
       // An old state says it as well. Else the log has an entry of the own list that is not known here.
       if (!(await this.#holds(given.account))) return nothing;
@@ -527,8 +634,7 @@ export class KeyLog {
       await this.#kept.move(async (move) => move.took(await this.#core.log.settle(newest)));
       return Math.abs(this.#now() - newest.time) <= PROTECTED_LIMITS.logStateFreshSeconds;
     } catch (error) {
-      if (error instanceof ServerFault || error instanceof ProtectedError) return false;
-      if (error instanceof PostError && error.code === 'refused') return false;
+      if (error instanceof PostError || error instanceof ProtectedError) return false;
       throw error;
     }
   }
@@ -564,7 +670,7 @@ export class KeyLog {
           await this.#kept.move(async (move) => {
             for (const one of named.filter(isOfIt)) await this.#isOther(move, one, true);
           });
-        } else if (isNothing(error)) missing.push(epoch);
+        } else if (error instanceof PostError) missing.push(epoch);
         else throw error;
       }
     }
@@ -638,6 +744,3 @@ export class KeyLog {
     }
   }
 }
-/** The server knows no such thing. */
-const isNothing = (error: unknown): boolean =>
-  error instanceof PostError && error.code === 'refused' && error.reason === 'not_found';

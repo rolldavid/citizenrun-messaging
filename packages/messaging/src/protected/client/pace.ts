@@ -204,6 +204,8 @@ export const CLIENT_PACE = {
   logAloneAtOnce: 10,
   /** Two looks at the log are never closer together. */
   logLookAgainSeconds: 60,
+  /** Whom it confirmed once is marked as not confirmed when all questions of so many days were in vain. */
+  logMarkAfterSeconds: 2 * 24 * 3_600,
   /** While the log gives nothing that holds, it is asked again so often. */
   logSilentSeconds: 3_600,
   /** The same for the states that others have named, and so many of them at once. */

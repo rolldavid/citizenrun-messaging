@@ -310,7 +310,9 @@ export class Lists {
             const doubts = isConfirmed ? 0 : asked.doubts + 1;
             const confirmed = isHandleProved === true ? proven : asked.handle;
             const handle = confirmed ?? null;
-            putAsked(move, account, { ...asked, at: now, doubts, handle, wroteAt: null });
+            const vainSince = isConfirmed ? null : (asked.vainSince ?? now);
+            const is = { ...asked, at: now, doubts, handle, wroteAt: null, vainSince };
+            putAsked(move, account, is);
           }
           if ((before.log?.says === 'differs') !== (contact.log?.says === 'differs')) {
             await this.standAgain(move, account);

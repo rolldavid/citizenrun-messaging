@@ -14,6 +14,8 @@ export type Asked = {
   told: string | null;
   /** When this person first wrote in a group since then. Absent, or null: not since. */
   wroteAt?: UnixSeconds | null;
+  /** When the questions in a row that confirmed nothing began. Absent, or null: the last one did. */
+  vainSince?: UnixSeconds | null;
 };
 const NOBODY: Asked = { at: 0, doubts: 0, handle: null, told: null };
 /** This device has made the first list of the account, and the log has not yet said whether there was one before. */
@@ -27,6 +29,18 @@ export const askedOf = async (from: Pick<Kept, 'get'>, account: Uuid): Promise<A
 export async function noteWriter(move: Move, account: Uuid, at: UnixSeconds): Promise<void> {
   const asked = await askedOf(move, account);
   if (asked.wroteAt == null) putAsked(move, account, { ...asked, wroteAt: at });
+}
+/** A question that gave nothing of this person is one as well. */
+export async function noteInVain(move: Move, account: Uuid, now: UnixSeconds): Promise<void> {
+  const asked = await askedOf(move, account);
+  const vainSince = asked.vainSince ?? now;
+  putAsked(move, account, {
+    ...asked,
+    at: now,
+    doubts: asked.doubts + 1,
+    vainSince,
+    wroteAt: null,
+  });
 }
 export const putAsked = (move: Move, account: Uuid, asked: Asked): void => {
   move.put('notes', keyOf(account), GROUP, 0, asked);

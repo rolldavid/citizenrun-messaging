@@ -328,7 +328,7 @@ function unconfirmedOf(why: Why | null): ChatView['unconfirmed'] {
 function standingOf(
   { status, trouble, isNew, outside, isOver, isGone = false }: ChatRow,
   asks: boolean,
-  { other, why }: { other: Uuid | null; why: Why | null },
+  { other, why, isWaiting }: { other: Uuid | null; why: Why | null; isWaiting: boolean },
 ): Pick<ChatView, 'state' | 'waitsFor'> {
   // It can be written to: the next text begins another one.
   if (isOver && asks) return { state: 'request', waitsFor: [] };
@@ -347,7 +347,9 @@ function standingOf(
     return { state: asks ? 'request' : isOpen ? 'active' : 'starting', waitsFor: [] };
   }
   if (asks) return { state: 'request', waitsFor: [] };
-  const waitsFor = status.waitsFor.filter(({ reason }) => !isGone || reason !== 'log_differs');
+  // It is the server alone that calls the account closed. A text that waits is not left without a word.
+  const isHidden = isGone && !isWaiting;
+  const waitsFor = status.waitsFor.filter(({ reason }) => !isHidden || reason !== 'log_differs');
   const isOnlyGone = waitsFor.length === 0 && status.waitsFor.length > 0;
   return { state: isOnlyGone ? 'active' : status.state, waitsFor };
 }
@@ -357,6 +359,9 @@ function onItsWay({ state, waitsFor }: OutgoingRow): OutgoingState {
   return waitsFor !== null && (state === 'not_sent' || state === 'sending') ? 'waiting' : state;
 }
 const isBubble = ({ content, isDropped }: OutgoingRow): boolean => !isDropped && isShown(content);
+/** The newest text that waits here, and nothing else that is on its way. */
+export const waitingText = async (kept: Kept, row: ChatRow): Promise<OutgoingRow | undefined> =>
+  row.hasOutgoing ? (await kept.waiting(row.chat)).findLast(isBubble) : undefined;
 
 /** Null for what is in no list: the own group, a chat without a word, and one with a blocked person. */
 export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | null> {
@@ -367,7 +372,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
   if (other !== null && kept.blocked.has(other)) return null;
   // Nobody has said yet who is in it.
   if (kind === 'dm' && other === null && row.status === null) return null;
-  const waiting = row.hasOutgoing ? (await kept.waiting(chat)).findLast(isBubble) : undefined;
+  const waiting = await waitingText(kept, row);
   let last: ChatView['last'] = null;
   if (waiting !== undefined) {
     const { message, time, content } = waiting;
@@ -393,7 +398,11 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     room,
     other,
     people,
-    ...standingOf(row, asks, { other, why: kept.whyOf(chat) }),
+    ...standingOf(row, asks, {
+      other,
+      why: kept.whyOf(chat),
+      isWaiting: waiting !== undefined,
+    }),
     isNotOpened: !row.isOver && row.trouble === null && kept.isNotOpened(chat),
     unconfirmed: waiting === undefined ? null : unconfirmedOf(kept.whyOf(chat)),
     isTooOld: row.trouble === 'update',
