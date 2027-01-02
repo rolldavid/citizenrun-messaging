@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
-import type { Uuid } from '../types.ts';
+import type { ProtectedCore, Uuid } from '../types.ts';
 import { chatsOf } from './chats.ts';
 import { ServerRefusal } from './http-post.ts';
 import { CLIENT_PACE } from './pace.ts';
@@ -637,5 +637,63 @@ describe('a conversation she deletes after she came back', () => {
     await tablet.restart();
     await world.pass(3_600);
     expect(await words(fresh, chat)).toEqual(['from the tablet, never seen']);
+  });
+});
+
+// What his core says of her list is another thing once the first few texts have gone: each alone stops the rest.
+describe('a list that is not as it was', () => {
+  const many = Array.from({ length: 10 }, (_, at) => `text ${String(at)}`);
+  type Contact = Awaited<ReturnType<ProtectedCore['lists']['contact']>>;
+  type List = NonNullable<Contact['list']>;
+  const changes: Record<string, (said: Contact, list: List, device: Uuid) => Contact> = {
+    'is as before': (said) => said,
+    'has no passkey': (said, list) => ({ ...said, list: { ...list, hasRecoveryKey: false } }),
+    'has not the device that came back': (said, list, device) => ({
+      ...said,
+      list: { ...list, devices: list.devices.filter((one) => one.device !== device) },
+    }),
+    'stands there in two versions': (said) => ({ ...said, state: 'fraud' }),
+    'is of another identity': (said, list) => ({
+      ...said,
+      list: { ...list, identity: 'f'.repeat(list.identity.length) },
+    }),
+  };
+  it.each(Object.keys(changes))('lets nothing more go by itself: it %s', async (how) => {
+    let says = (said: Contact): Contact => said;
+    const ann = await world.device('ann');
+    const ben = await world.device('ben', undefined, (device) => {
+      device.openCore = async (...input) => {
+        const core = await world.openCore(...input);
+        const { contact } = core.lists;
+        core.lists.contact = async (...asked) => says(await contact.apply(core.lists, asked));
+        return core;
+      };
+    });
+    const chat = await ann.engine.begin(ben.account);
+    await ann.write(chat, 'one');
+    await world.pass(60);
+    await chatsOf(ben.engine).accept({ chat: ben.shown(chat) });
+    await ben.write(chat, 'two');
+    await ann.engine.places.addPasskey(ann.touch(1));
+    await world.pass(600);
+    const { id } = ann;
+    ann.kill();
+    for (const body of many) await ben.write(chat, body);
+    await world.pass(3_600);
+    const fresh = await comesBack(id, ben);
+    const before = (await words(fresh, chat)).length;
+    expect(before).toBeLessThan(many.length);
+    says = (said) =>
+      said.list === null ? said : (changes[how]?.(said, said.list, fresh.id) ?? said);
+    await world.pass(1_200);
+    const unsure = (await linesOf(ben, chat)).filter(({ mayBeUnread }) => mayBeUnread);
+    if (how === 'is as before') {
+      expect(await words(fresh, chat)).toEqual(['one', 'two', ...many]);
+      expect(unsure).toEqual([]);
+      return;
+    }
+    expect((await words(fresh, chat)).length).toBe(before);
+    // And he is told of each of the others.
+    expect(unsure.length).toBe(2 + many.length - before);
   });
 });
