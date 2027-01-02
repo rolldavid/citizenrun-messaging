@@ -31,13 +31,45 @@ export function questionOf(given: Partial<Omit<GroupQuestion, 'key'>>): GroupQue
   return { ...all, key: JSON.stringify([lead, ...named]) };
 }
 
-/** What of a question still holds, by who stands in the room. Null when nothing is left of it. */
-export function withoutGone(
-  question: GroupQuestion,
-  isOpen: (account: Uuid) => boolean,
+/** In what the room and the keys differ now, as far as the person of this device could end it. */
+export type Differs = {
+  lead: GroupQuestion['lead'];
+  comeIn: readonly Uuid[];
+  admins: readonly Uuid[];
+  noAdmins: readonly Uuid[];
+};
+type Kind = 'comeIn' | 'admins' | 'noAdmins';
+
+/** What of a question still holds. Null when nothing is left of it. */
+export function stillAsked(question: GroupQuestion, differs: Differs): GroupQuestion | null {
+  const left = (kind: Kind): readonly Uuid[] =>
+    question[kind].filter((one) => differs[kind].includes(one));
+  const isLed = question.lead?.next === differs.lead?.next;
+  const now = questionOf({
+    ...question,
+    lead: isLed ? question.lead : null,
+    ...{ comeIn: left('comeIn'), admins: left('admins'), noAdmins: left('noAdmins') },
+  });
+  return now?.key === question.key ? question : now;
+}
+/**
+ * The question of a room, without what was answered with no. One thing at a time, for a no is to all of it: who
+ * leads, then who comes in, then the roles.
+ */
+export function questionOfRoom(
+  differs: Differs,
+  declined: readonly GroupQuestion[],
 ): GroupQuestion | null {
-  const comeIn = question.comeIn.filter(isOpen);
-  return comeIn.length === question.comeIn.length ? question : questionOf({ ...question, comeIn });
+  const open = (kind: Kind): Uuid[] => {
+    const isNo = new Set(declined.flatMap((one) => one[kind]));
+    return differs[kind].filter((one) => !isNo.has(one));
+  };
+  const isLeadOpen = !declined.some(({ lead }) => lead !== null);
+  return (
+    questionOf({ lead: isLeadOpen ? differs.lead : null }) ??
+    questionOf({ comeIn: open('comeIn') }) ??
+    questionOf({ admins: open('admins'), noAdmins: open('noAdmins') })
+  );
 }
 
 /** `roster`: of the group as this device knows it. `names`: of the person's own devices. */

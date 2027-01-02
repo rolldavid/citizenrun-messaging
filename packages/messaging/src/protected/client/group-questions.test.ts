@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { OfferedPeriod, Role, Uuid } from '../types.ts';
-import { questionOf, questionOfPeriod, withoutGone } from './group-questions.ts';
+import type { GroupQuestion } from './group-views.ts';
+import { questionOf, questionOfPeriod, questionOfRoom, stillAsked } from './group-questions.ts';
 
 const [ANN, BEN, CEM, DAN] = ['ann', 'ben', 'cem', 'dan'] as [Uuid, Uuid, Uuid, Uuid];
 const ROSTER: readonly { account: Uuid; role: Role }[] = [
@@ -15,6 +16,7 @@ const offered = (given: Partial<OfferedPeriod>): OfferedPeriod => ({
 });
 const asked = (given: Partial<OfferedPeriod>) =>
   questionOfPeriod(offered(given), ROSTER, CEM, new Map([['tablet', 'iPad']]));
+const NONE = { lead: null, comeIn: [], admins: [], noAdmins: [] };
 const NOTHING = { lead: null, comeIn: [], admins: [], noAdmins: [], gone: [], back: [] };
 
 describe('the question of a period', () => {
@@ -78,8 +80,29 @@ describe('a question', () => {
   it('goes on without whoever has left the room, and ends with the last', () => {
     const question = questionOf({ comeIn: [BEN, DAN] });
     if (question === null) throw new Error('This names two people.');
-    expect(withoutGone(question, () => true)).toBe(question);
-    expect(withoutGone(question, (one) => one === DAN)).toEqual(questionOf({ comeIn: [DAN] }));
-    expect(withoutGone(question, () => false)).toBeNull();
+    expect(stillAsked(question, { ...NONE, comeIn: [BEN, CEM, DAN] })).toBe(question);
+    expect(stillAsked(question, { ...NONE, comeIn: [DAN] })).toEqual(questionOf({ comeIn: [DAN] }));
+    expect(stillAsked(question, NONE)).toBeNull();
+  });
+
+  it('asks about one thing after the other, and not again about what was answered with no', () => {
+    const lead = { now: ANN, next: BEN };
+    const all = { lead, comeIn: [DAN], admins: [CEM], noAdmins: [] };
+    const asked: (GroupQuestion | null)[] = [];
+    for (let at = 0; at < 4; at += 1) {
+      const no = asked.flatMap((one) => one ?? []);
+      asked.push(questionOfRoom(all, no));
+    }
+    expect(asked).toEqual([
+      questionOf({ lead }),
+      questionOf({ comeIn: [DAN] }),
+      questionOf({ admins: [CEM] }),
+      null,
+    ]);
+    // Somebody else who leads by now is another question, and the no to the one before is over.
+    const next = { ...all, lead: { now: ANN, next: CEM } };
+    const no = asked.flatMap((one) => (one === null ? [] : (stillAsked(one, next) ?? [])));
+    expect(no).toHaveLength(2);
+    expect(questionOfRoom(next, no)).toEqual(questionOf({ lead: next.lead }));
   });
 });

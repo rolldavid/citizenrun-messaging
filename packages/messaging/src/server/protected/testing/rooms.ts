@@ -94,6 +94,15 @@ export class Rooms {
       await noteAccountMoved(tx, account);
     });
   }
+  async giveRole(room: Uuid, by: Uuid, account: Uuid, role: 'admin' | 'member'): Promise<void> {
+    const { ref } = await this.#refOf(room, account);
+    const isDone = await this.#in(async (tx, now) => {
+      const done = await rooms.setGroupRole(tx, { roomId: room, actorId: by, ref, role, now });
+      await noteRoomMoved(tx, room, [account]);
+      return done;
+    });
+    this.#must(isDone, 'give a role');
+  }
   async handOver(room: Uuid, by: Uuid, account: Uuid): Promise<void> {
     const { ref } = await this.#refOf(room, account);
     const isDone = await this.#in(async (tx, now) => {

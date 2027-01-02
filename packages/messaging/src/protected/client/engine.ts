@@ -376,6 +376,9 @@ export class Engine {
         takePeriod: (chat) => this.#guarded(() => this.#takePeriod(chat)),
         deviceNames: () => this.places.deviceNames(),
         sync: () => void this.sync(),
+        syncIn: (seconds) => {
+          this.#roundIn(seconds);
+        },
         shownAs: (shown) => this.shownAs(shown),
       },
     });
@@ -808,7 +811,8 @@ export class Engine {
         const isIn = one.kind === 'group' && one.status?.state === 'active' && !one.waitsForYes;
         if (isIn && this.groups.isToLookAt(one)) this.#roomsToLookAt.add(chat);
         const hasMoved = one.newestLists > one.lists || this.#roomsToLookAt.has(chat);
-        if (isIn && hasMoved && one.trouble === null) move.changeChat(chat, { wantsChange: true });
+        const isDue = hasMoved || this.groups.isToAsk(one);
+        if (isIn && isDue && one.trouble === null) move.changeChat(chat, { wantsChange: true });
       }
       await this.#tellOthers(move, ...(await this.groups.hearAndTell(move)));
     });

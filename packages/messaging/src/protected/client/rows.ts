@@ -169,6 +169,8 @@ export type ChatRow = {
   toldYes?: Hash | null;
   /** Of a group: what it asks the person. */
   asked?: GroupAsked | null;
+  /** Of a group: what would be asked, and since when. Another device of this person may be at it. */
+  toAsk?: { key: string; since: UnixSeconds } | null;
   /** Of a group: what was answered with no, and holds up nothing. */
   declined?: readonly GroupQuestion[];
   /** Of a group that was not begun yet: the room had other people than it was to begin with. */

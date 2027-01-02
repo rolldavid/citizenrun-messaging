@@ -12,8 +12,8 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
-import { questionOf, questionOfPeriod, withoutGone } from './group-questions.ts';
-import type { GroupAsked } from './group-questions.ts';
+import { questionOf, questionOfPeriod, questionOfRoom, stillAsked } from './group-questions.ts';
+import type { Differs, GroupAsked } from './group-questions.ts';
 import { groupView, roleIn, rolesIn } from './group-views.ts';
 import type { GroupAct, GroupPeople, GroupQuestion, GroupView } from './group-views.ts';
 import type { Kept, Move } from './kept.ts';
@@ -42,7 +42,22 @@ const ACTS = 'group_acts';
 const ROOMS = 'group_rooms';
 const SAID = 'group_said';
 const DAY = 24 * 3_600;
+/** So long another device of this person has to do what was pressed there, before this one asks about it. */
+const OTHERS_FIRST_SECONDS = 30;
 const keyOf = ({ account, device }: DeviceRef): string => `${account}/${device}`;
+
+/** What the person does with a yes, as if they had pressed it themselves. */
+function actsOf(question: GroupQuestion, chat: ChatOnScreen): GroupAct[] {
+  const { lead, comeIn, admins, noAdmins } = question;
+  const gets = (role: 'admin' | 'member') => (person: Uuid) =>
+    ({ do: 'role', chat, person, role }) as const;
+  return [
+    ...(comeIn.length === 0 ? [] : [{ do: 'invite', chat, people: comeIn } as const]),
+    ...(lead?.next == null ? [] : [{ do: 'handOver', chat, person: lead.next } as const]),
+    ...admins.map(gets('admin')),
+    ...noAdmins.map(gets('member')),
+  ];
+}
 
 /** What the engine does for them. */
 type Engine = {
@@ -61,6 +76,8 @@ type Engine = {
   /** The names of the person's own devices. */
   deviceNames: () => Promise<ReadonlyMap<Uuid, string>>;
   sync: () => void;
+  /** Looks at everything again after that time. */
+  syncIn: (seconds: number) => void;
   shownAs: (shown: ChatOnScreen) => Uuid;
 };
 
@@ -278,9 +295,9 @@ export class Groups {
       const question = isOpen ? asked.question : declined.find((one) => one.key === key);
       if (question === undefined) throw new AskedError('question_changed');
       if (isYes) {
-        const { comeIn } = question;
-        const made = { do: 'invite', chat: { kind: 'group', chat }, people: comeIn } as const;
-        this.#note(move, this.#with.newId(), made);
+        for (const made of actsOf(question, { kind: 'group', chat })) {
+          this.#note(move, this.#with.newId(), made);
+        }
         move.changeChat(chat, {
           ...(isOpen ? { asked: null } : {}),
           declined: declined.filter((one) => one !== question),
@@ -523,25 +540,77 @@ export class Groups {
         .map(({ account }) => account)
         .filter((one) => one !== this.#self);
       const question = questionOf({ comeIn: inside.filter((one) => !chosen.has(one)) });
-      this.#asks(move, chat, question, []);
+      await this.#asks(move, chat, question, []);
       if (question !== null) return null;
       return { inside, invited: [...chosen].filter((one) => !inside.includes(one)) };
     });
   }
   /** What the room asks as it stands now. One that was asked before and is the same keeps its answer. */
-  #asks(
+  async #asks(
     move: Move,
     chat: Uuid,
     question: GroupQuestion | null,
     declined: readonly GroupQuestion[],
-  ): void {
+  ): Promise<void> {
     const { asked = null, declined: before = [] } = move.chat(chat) ?? {};
     const keysOf = (all: readonly GroupQuestion[]): string => JSON.stringify(all.map((q) => q.key));
     if (keysOf(before) !== keysOf(declined)) move.changeChat(chat, { declined });
     // What a period asks comes first, and ends with a period.
-    if (asked?.period != null || asked?.question.key === question?.key) return;
+    if (asked?.period != null) return;
+    if (question === null && move.chat(chat)?.toAsk != null) move.changeChat(chat, { toAsk: null });
+    if (asked?.question.key === question?.key) return;
+    if (question !== null && (await this.#othersFirst(move, chat, question))) return;
     const open: GroupAsked | null = question && { question, period: null, answer: null };
-    move.changeChat(chat, { asked: open });
+    move.changeChat(chat, { asked: open, toAsk: null });
+  }
+
+  /** Whoever has pressed something on another device is not asked about it here while that one is at it. */
+  async #othersFirst(move: Move, chat: Uuid, { key }: GroupQuestion): Promise<boolean> {
+    const row = move.chat(chat);
+    const now = this.#now();
+    const own = await this.#core.lists.own(now);
+    if (row === null || row.isNew || (own?.devices.length ?? 0) < 2) return false;
+    const since = row.toAsk?.key === key ? row.toAsk.since : now;
+    if (since <= now - OTHERS_FIRST_SECONDS) return false;
+    move.changeChat(chat, { asked: null, toAsk: { key, since } });
+    this.#with.syncIn(OTHERS_FIRST_SECONDS);
+    return true;
+  }
+  isToAsk({ toAsk = null }: ChatRow): boolean {
+    return toAsk !== null && toAsk.since <= this.#now() - OTHERS_FIRST_SECONDS;
+  }
+
+  /**
+   * What the keys do not say yet of those in the room, and the owner alone may change. `given`: the person has done
+   * it here. The rest may be asked about.
+   */
+  async #rolesToGive(
+    chat: Uuid,
+    people: Room['people'],
+    known: ReadonlyMap<Uuid, Role>,
+  ): Promise<{ given: { account: Uuid; role: Role }[]; asks: Omit<Differs, 'comeIn'> }> {
+    const acts = (await this.#acts()).flatMap(({ made, at }) =>
+      (made.do === 'role' || made.do === 'handOver') && this.#kept.chatOf(made.chat.chat) === chat
+        ? [{ person: made.person, role: made.do === 'role' ? made.role : ('owner' as const), at }]
+        : [],
+    );
+    const self = this.#self;
+    const given: { account: Uuid; role: Role }[] = [];
+    const admins: Uuid[] = [];
+    const noAdmins: Uuid[] = [];
+    let lead: Differs['lead'] = null;
+    for (const { account, role, stopped } of people) {
+      const now = known.get(account) ?? null;
+      const isSame = now === null || now === 'invited' || now === role;
+      if (account === self || stopped !== null || isSame) continue;
+      if (acts.some((one) => one.person === account && one.role === role)) {
+        given.push({ account, role });
+        // Whoever led is an admin from then on.
+        if (role === 'owner') given.push({ account: self, role: 'admin' });
+      } else if (role === 'owner') lead = { now: self, next: account };
+      else (role === 'admin' ? admins : noAdmins).push(account);
+    }
+    return { given, asks: { lead, admins, noAdmins } };
   }
 
   /**
@@ -620,18 +689,27 @@ export class Groups {
       invites.push(account);
     }
 
-    const isUnknown = new Set(unknown);
+    const nobody: Omit<Differs, 'comeIn'> = { lead: null, admins: [], noAdmins: [] };
+    const roles =
+      own === 'owner'
+        ? await this.#rolesToGive(
+            chat,
+            room.people.filter(({ account }) => !people.has(account)),
+            known,
+          )
+        : { given: [], asks: nobody };
+    const rolesGiven = roles.given;
+    for (const { account, role } of rolesGiven) people.set(account, role);
+    const differs = { ...roles.asks, comeIn: unknown };
     const declined = (move.chat(chat)?.declined ?? []).flatMap(
-      (one) => withoutGone(one, (account) => isUnknown.has(account)) ?? [],
+      (one) => stillAsked(one, differs) ?? [],
     );
-    const isNo = new Set(declined.flatMap(({ comeIn }) => comeIn));
-    const question = questionOf({ comeIn: unknown.filter((one) => !isNo.has(one)) });
-    this.#asks(move, chat, question, declined);
+    await this.#asks(move, chat, questionOfRoom(differs, declined), declined);
 
     const need: GroupNeed = {
       ...{ add, remove: [...remove.values()] },
       roster: [...people].map(([account, role]) => ({ account, role })),
-      ...{ invites, rolesGiven: [] },
+      ...{ invites, rolesGiven },
     };
     const isAny = add.length + need.remove.length + need.roster.length > 0;
     return { status, need: isAny ? need : null };

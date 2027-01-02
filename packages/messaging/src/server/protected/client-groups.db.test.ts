@@ -787,6 +787,125 @@ describe('who belongs in a private group by the word of the server', () => {
   });
 });
 
+describe('roles in a private group', () => {
+  const rolesOf = (who: Device, chat: Uuid) => who.chat(chat).group;
+  const all = async (at: Awaited<ReturnType<typeof three>>) => {
+    await syncAll(at.world, at.ann, at.ben, at.cem);
+    await at.world.pass(60);
+  };
+
+  it('gives and takes back a role as it was pressed, and nobody is asked', async () => {
+    const at = await three();
+    const { rooms, room, chat, ann, ben, cem } = at;
+    for (const role of ['admin', 'member'] as const) {
+      const ask = { do: 'role', chat: shownAs(chat), person: ben.account, role } as const;
+      const { act } = await chatsOf(ann.engine).act(ask);
+      await rooms.giveRole(room, ann.account, ben.account, role);
+      await chatsOf(ann.engine).acted({ act, isTaken: true });
+      await all(at);
+      for (const one of [ann, ben, cem]) {
+        expect(await standOf(one, chat)).toEqual(OPEN);
+        expect(rolesOf(one, chat)).toMatchObject({
+          owner: ann.account,
+          admins: role === 'admin' ? [ben.account] : [],
+        });
+      }
+    }
+  });
+
+  it('asks about a role that only the room has, and a yes can follow a no', async () => {
+    const at = await three();
+    const { world, rooms, room, chat, ann, ben, cem } = at;
+    await rooms.giveRole(room, ann.account, ben.account, 'admin');
+    await all(at);
+    const stand = await standOf(ann, chat);
+    expect(stand).toMatchObject({ is: 'asked', question: { admins: [ben.account], comeIn: [] } });
+    for (const one of [ben, cem]) expect(await standOf(one, chat)).toEqual(OPEN);
+    if (stand?.is !== 'asked') throw new Error('Ann is asked.');
+    const answer = (isYes: boolean) =>
+      chatsOf(ann.engine).answerGroup({ chat: shownAs(chat), key: stand.question.key, isYes });
+    await answer(false);
+    await world.pass(60);
+    expect(await standOf(ann, chat)).toEqual({ is: 'open', declined: [stand.question] });
+    expect(rolesOf(ann, chat)?.admins).toEqual([]);
+    await answer(true);
+    await all(at);
+    for (const one of [ann, ben, cem]) {
+      expect(await standOf(one, chat)).toEqual(OPEN);
+      expect(rolesOf(one, chat)?.admins).toEqual([ben.account]);
+    }
+  });
+
+  it('hands the group over, and whoever led is an admin from then on', async () => {
+    const at = await three();
+    const { world, rooms, room, chat, ann, ben, cem } = at;
+    const ask = { do: 'handOver', chat: shownAs(chat), person: ben.account } as const;
+    const { act } = await chatsOf(ann.engine).act(ask);
+    await rooms.handOver(room, ann.account, ben.account);
+    await chatsOf(ann.engine).acted({ act, isTaken: true });
+    await all(at);
+    for (const one of [ann, ben, cem]) {
+      expect(await standOf(one, chat)).toEqual(OPEN);
+      expect(rolesOf(one, chat)).toMatchObject({ owner: ben.account, admins: [ann.account] });
+    }
+    // Ben leads now: what he presses counts, and Ann may leave.
+    await expect(chatsOf(ann.engine).act(ask)).rejects.toMatchObject({ code: 'not_allowed' });
+    await chatsOf(ann.engine).leaveGroup({ chat: shownAs(chat) });
+    await rooms.leave(room, ann.account);
+    await all(at);
+    await world.pass(60);
+    expect(ben.chat(chat).people).not.toContain(ann.account);
+  });
+
+  it('asks who led whether somebody else does now, when only the room says so', async () => {
+    const at = await three();
+    const { rooms, room, chat, ann, ben, cem } = at;
+    await rooms.handOver(room, ann.account, ben.account);
+    await all(at);
+    const stand = await standOf(ann, chat);
+    const lead = { now: ann.account, next: ben.account };
+    expect(stand).toMatchObject({ is: 'asked', question: { lead, admins: [], noAdmins: [] } });
+    if (stand?.is !== 'asked') throw new Error('Ann is asked.');
+    const { key } = stand.question;
+    await chatsOf(ann.engine).answerGroup({ chat: shownAs(chat), key, isYes: true });
+    await all(at);
+    for (const one of [ann, ben, cem]) {
+      expect(await standOf(one, chat)).toEqual(OPEN);
+      expect(rolesOf(one, chat)?.owner).toBe(ben.account);
+    }
+  });
+
+  it('leaves it to the device on which something was pressed, and asks later on the other', async () => {
+    const at = await three();
+    const { world, rooms, room, chat, ann, ben } = at;
+    const web = await world.device('ann', 'Browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ann.engine).readCode({ text });
+    await chatsOf(ann.engine).connect({ request });
+    await world.pass(600);
+    expect(await standOf(web, chat)).toEqual(OPEN);
+    // The phone has no connection when the browser hears of it.
+    world.office.fault = (_, device) => (device === ann.id ? 'lost' : null);
+    await rooms.giveRole(room, ann.account, ben.account, 'admin');
+    await web.engine.sync();
+    await world.settled();
+    expect(await standOf(web, chat)).toEqual(OPEN);
+    await world.pass(60);
+    expect(await standOf(web, chat)).toMatchObject({ is: 'asked' });
+    // Once one of them has done it, nobody is asked any more.
+    world.office.fault = () => null;
+    const ask = { do: 'role', chat: shownAs(chat), person: ben.account, role: 'admin' } as const;
+    await chatsOf(ann.engine).acted({
+      ...(await chatsOf(ann.engine).act(ask)),
+      isTaken: true,
+    });
+    await world.pass(600);
+    await syncAll(world, ann, web);
+    for (const one of [ann, web]) expect(await standOf(one, chat)).toEqual(OPEN);
+    expect(rolesOf(web, chat)?.admins).toEqual([ben.account]);
+  });
+});
+
 describe('a private group on two devices of one person', () => {
   /** Ben reads on a phone and in a browser. Ann has invited him, and he has not answered. */
   async function onTwo() {
