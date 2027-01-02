@@ -20,7 +20,7 @@ import type { Kept, Move } from './kept.ts';
 import { AskedError } from './one-of-many.ts';
 import { PostError } from './post.ts';
 import type { PeopleOfChat } from './post.ts';
-import { isPassedGroup, isShutGroup, leftNote, newChat, yesNote } from './rows.ts';
+import { isPassedGroup, isShutGroup, leftNote, newChat, pressNote, yesNote } from './rows.ts';
 import type { ChatOnScreen, ChatRow } from './rows.ts';
 
 // Private groups. The room says who belongs into one, and that is the server's word: the keys take nobody in and
@@ -45,6 +45,10 @@ const DAY = 24 * 3_600;
 /** So long another device of this person has to do what was pressed there, before this one asks about it. */
 const OTHERS_FIRST_SECONDS = 30;
 const keyOf = ({ account, device }: DeviceRef): string => `${account}/${device}`;
+
+type PressInGroup = Exclude<GroupAct, { room: Uuid }>;
+const peopleIn = (made: PressInGroup): readonly Uuid[] =>
+  'people' in made ? made.people : [made.person];
 
 /** What the person does with a yes, as if they had pressed it themselves. */
 function actsOf(question: GroupQuestion, chat: ChatOnScreen): GroupAct[] {
@@ -192,10 +196,14 @@ export class Groups {
     const act = this.#with.newId();
     if ('chat' in made) {
       const chat = this.#with.shownAs(made.chat);
-      await this.#kept.move((move) => {
+      await this.#kept.move(async (move) => {
         this.#mustBeAllowed(move.chat(chat), made);
+        const people = peopleIn(made);
+        await this.#endActs(move, chat, people, made.do);
         this.#note(move, act, { ...made, chat: { kind: 'group', chat } });
-        return Promise.resolve();
+        // Nothing that was pressed elsewhere before lets somebody in against that.
+        if (made.do === 'invite') return;
+        await this.#with.tellOthers(move, pressNote(chat, made.do, people));
       });
       return { act };
     }
@@ -217,6 +225,73 @@ export class Groups {
     // The person's other devices hear of a yes.
     if (made.do === 'join') this.#with.sync();
     return { act };
+  }
+  /**
+   * The last press about somebody is the one that counts, here and on the person's other devices. Whoever is taken
+   * out comes back by no word of the room alone, also when their account was suspended then.
+   */
+  async #endActs(
+    move: Move,
+    chat: Uuid,
+    people: readonly Uuid[],
+    by: 'invite' | 'remove' | 'role' | 'handOver',
+  ): Promise<void> {
+    if (by === 'remove') {
+      const { rested = [] } = move.chat(chat) ?? {};
+      if (rested.length > 0) {
+        move.changeChat(chat, { rested: rested.filter((one) => !people.includes(one)) });
+      }
+    }
+    await this.#leaveActs(
+      move,
+      chat,
+      (made, person) => !people.includes(person) && !(by === 'handOver' && made.do === 'handOver'),
+    );
+  }
+  /** Of what was pressed about this group only that stays of which `isLeft` says so, person by person. */
+  async #leaveActs(
+    move: Move,
+    chat: Uuid,
+    isLeft: (made: PressInGroup, person: Uuid) => boolean,
+  ): Promise<void> {
+    for (const { act, at, made } of await this.#acts()) {
+      if (!('chat' in made) || this.#kept.chatOf(made.chat.chat) !== chat) continue;
+      const people = peopleIn(made);
+      const left = people.filter((person) => isLeft(made, person));
+      if (left.length === people.length) continue;
+      if (left.length === 0 || !('people' in made)) this.#forget(move, act);
+      else
+        move.put('notes', `${ACTS}/${act}`, ACTS, at, { act, at, made: { ...made, people: left } });
+    }
+  }
+  /**
+   * What was pressed is used up once the keys say it, and says nothing of the next time. Whoever is out of them was
+   * taken out by somebody, or has left: no earlier press lets them in again. `roster`: who came, changed or left.
+   */
+  async rolesMoved(
+    move: Move,
+    chat: Uuid,
+    roster: readonly { account: Uuid; role: Role | null }[],
+  ): Promise<void> {
+    const roles = new Map(roster.map(({ account, role }) => [account, role]));
+    await this.#leaveActs(move, chat, (made, person) => {
+      const role = roles.get(person);
+      if (role === undefined) return true;
+      if (role === null || made.do === 'invite') return false;
+      if (made.do === 'remove') return true;
+      return role !== (made.do === 'role' ? made.role : 'owner');
+    });
+  }
+  /** Another device of this person: something was pressed about these people there. */
+  async pressedElsewhere(
+    move: Move,
+    chat: Uuid,
+    { pressed, people }: { pressed: PressInGroup['do']; people: readonly Uuid[] },
+  ): Promise<void> {
+    if (move.chat(chat)?.kind !== 'group') return;
+    await this.#endActs(move, chat, people, pressed);
+    if (pressed !== 'remove') return;
+    this.#note(move, this.#with.newId(), { do: 'remove', chat: { kind: 'group', chat }, people });
   }
   #mustBeAllowed(row: ChatRow | null, made: Exclude<GroupAct, { room: Uuid }>): void {
     if (row?.kind !== 'group') throw new ProtectedError('unknown_chat');
@@ -430,6 +505,7 @@ export class Groups {
     if (yes !== null) status = await this.#saysYes(move, yes, status);
     if (status.request !== null) status = (await this.#asSaid(move, row.chat)) ?? status;
     const waitsForYes = status.request !== null;
+    await this.rolesMoved(move, row.chat, binding.roster);
     const group = rolesIn(binding.roster);
     const now = { group, waitsForYes, isAccepted: !waitsForYes, isLeaving: false };
     const hasBeenIn = row.hasBeenIn === true || !waitsForYes;
@@ -679,11 +755,16 @@ export class Groups {
     // Whoever goes because their account is suspended comes in again by itself when that is over: they belonged
     // in here by the keys, and nobody has taken them out of the room.
     const before = move.chat(chat)?.rested ?? [];
+    const isTakenOut = new Set(
+      (await this.#acts()).flatMap(({ made }) =>
+        made.do === 'remove' && this.#kept.chatOf(made.chat.chat) === chat ? made.people : [],
+      ),
+    );
     const rested = room.people.flatMap(({ account, stopped }) => {
       const role = known.get(account) ?? null;
       const isIn = role !== null && role !== 'invited';
       const isResting = isIn ? stopped === 'suspended' : role === null && before.includes(account);
-      return isResting && account !== self ? [account] : [];
+      return isResting && account !== self && !isTakenOut.has(account) ? [account] : [];
     });
     if (rested.join() !== before.join()) move.changeChat(chat, { rested });
     const chosen = new Set(isLed ? [...(await this.#chosenFor(chat)), ...rested] : []);

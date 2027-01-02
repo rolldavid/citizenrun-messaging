@@ -65,13 +65,16 @@ export type OwnWord = Extract<
 >;
 /**
  * Of a chat note this application reads that the person has said yes: in a chat of two to whoever began it, and
- * in a group to the invitation that is named. Of a group also that they have left it.
+ * in a group to the invitation that is named. Of a group also that they have left it, and
+ * whom they have pressed something about.
  */
 export type OwnAccepted = { t: 'own_chat'; chat: Uuid } & (
   | { kind: 'dm'; person: Uuid }
   | { kind: 'group'; request: ChatRequest }
   /** They have left the group, when it stood at that place. */
   | { kind: 'group'; leftAt: number; name: string | null }
+  /** They have pressed something about these people. */
+  | { kind: 'group'; pressed: 'remove' | 'role' | 'handOver'; people: readonly Uuid[] }
 );
 function requestOf(value: unknown): ChatRequest | null {
   if (!isFields(value)) return null;
@@ -90,7 +93,10 @@ export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
     const { kind, chat: id, person } = chat;
     if (!isId(id)) return null;
     if (kind === 'dm') return isId(person) ? { t, kind, chat: id, person } : null;
-    const { leftAt, name: called } = chat;
+    const { leftAt, name: called, pressed, people } = chat;
+    const isPressed = pressed === 'remove' || pressed === 'role' || pressed === 'handOver';
+    if (kind === 'group' && isPressed && Array.isArray(people))
+      return { t, kind, chat: id, pressed, people: people.filter(isId) };
     if (kind === 'group' && isCount(leftAt))
       return { t, kind, chat: id, leftAt, name: isText(called, NAME) ? called : null };
     const request = kind === 'group' ? requestOf(chat['request']) : null;

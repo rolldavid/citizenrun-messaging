@@ -423,6 +423,7 @@ export class Engine {
       now,
       ownNote: (move, text) => this.#words.heard(move, text),
       hasMissed: (move, chat, since) => this.#again.sayAgain(move, chat, since),
+      rolesMoved: (move, chat, roster) => this.groups.rolesMoved(move, chat, roster),
     });
     this.#devices = new DeviceSetup({
       ...{ core, kept, store: host.store, post, now, mayBegin },
@@ -4217,6 +4218,7 @@ export class Engine {
         const { binding } = await this.#core.chats.status(chat, now);
         people = binding.roster.flatMap((one) => (one.role === 'invited' ? [] : [one.account]));
         begun = { ...row, group: rolesIn(binding.roster) };
+        await this.groups.rolesMoved(move, chat, binding.roster);
       }
       await this.#reader.joined(move, begun, { ...status, place: prepared.place }, people, now);
       if (row.previous !== null) await this.#takeOver(move, row.previous, chat);

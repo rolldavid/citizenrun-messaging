@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { chatsOf } from '../../protected/client/chats.ts';
-import type { GroupQuestion, GroupStand } from '../../protected/client/group-views.ts';
+import type { GroupAct, GroupQuestion, GroupStand } from '../../protected/client/group-views.ts';
 import { httpPost } from '../../protected/client/http-post.ts';
 import type { PostRequest } from '../../protected/client/http-post.ts';
 import { kit } from '../../protected/testing/kit.ts';
@@ -943,6 +943,158 @@ describe('roles in a private group', () => {
     await syncAll(world, ann, web);
     for (const one of [ann, web]) expect(await standOf(one, chat)).toEqual(OPEN);
     expect(rolesOf(web, chat)?.admins).toEqual([ben.account]);
+  });
+});
+
+describe('a press in a private group counts once', () => {
+  type Press = Exclude<GroupAct, { room: Uuid }>;
+  type Ask = Press extends infer One ? (One extends Press ? Omit<One, 'chat'> : never) : never;
+  /** Pressed, done by the room, and told. */
+  async function presses(who: Device, chat: Uuid, ask: Ask, room: () => Promise<unknown>) {
+    const { act } = await chatsOf(who.engine).act({ ...ask, chat: shownAs(chat) });
+    await room();
+    await chatsOf(who.engine).acted({ act, isTaken: true });
+  }
+  const nothing = () => Promise.resolve();
+  /** The server writes somebody into the room, and nobody has pressed anything. */
+  async function writesIn({ rooms, room }: Pick<Three, 'rooms' | 'room'>, by: Device, who: Device) {
+    await rooms.invite(room, by.account, [who.account]);
+    await rooms.accept(room, who.account);
+  }
+  type Three = Awaited<ReturnType<typeof three>>;
+
+  it('lets nobody in again who was invited and taken out on the same day', async () => {
+    const at = await three();
+    const { world, rooms, room, chat, ann, ben } = at;
+    const dan = await world.device('dan');
+    await invites(ann, at, dan);
+    await joins(dan, at, ann, ann, ben);
+    expect(ann.chat(chat).people).toContain(dan.account);
+    await presses(ann, chat, { do: 'remove', people: [dan.account] }, () =>
+      rooms.leave(room, dan.account),
+    );
+    await world.pass(60);
+    await syncAll(world, ben, dan);
+    expect(ann.chat(chat).people).not.toContain(dan.account);
+    await writesIn(at, ann, dan);
+    await syncAll(world, ann);
+    await world.pass(60);
+    expect(await standOf(ann, chat)).toMatchObject({
+      is: 'asked',
+      question: { comeIn: [dan.account] },
+    });
+    expect(ann.chat(chat).people).not.toContain(dan.account);
+  });
+
+  it('asks about somebody whose invitation was taken back', async () => {
+    const at = newWorld();
+    const ann = await at.world.device('ann');
+    const ben = await at.world.device('ben');
+    const made = await begun(ann, [ben], at);
+    const { world, rooms, room, chat } = made;
+    await presses(ann, chat, { do: 'remove', people: [ben.account] }, () =>
+      rooms.revoke(room, ann.account, ben.account),
+    );
+    await world.pass(60);
+    await writesIn(made, ann, ben);
+    await syncAll(world, ann);
+    await world.pass(60);
+    expect(await standOf(ann, chat)).toMatchObject({
+      is: 'asked',
+      question: { comeIn: [ben.account] },
+    });
+  });
+
+  it('asks about a role that was given and taken back before', async () => {
+    const at = await three();
+    const { world, rooms, room, chat, ann, ben, cem } = at;
+    for (const role of ['admin', 'member'] as const) {
+      await presses(ann, chat, { do: 'role', person: ben.account, role }, () =>
+        rooms.giveRole(room, ann.account, ben.account, role),
+      );
+      await syncAll(world, ann, ben, cem);
+      await world.pass(60);
+    }
+    await rooms.giveRole(room, ann.account, ben.account, 'admin');
+    await syncAll(world, ann, ben, cem);
+    await world.pass(60);
+    expect(await standOf(ann, chat)).toMatchObject({
+      is: 'asked',
+      question: { admins: [ben.account] },
+    });
+    expect(ann.chat(chat).group?.admins).toEqual([]);
+  });
+
+  it('asks about somebody to whom the group was handed over and who gave it back', async () => {
+    const at = await three();
+    const { world, rooms, room, chat, ann, ben, cem } = at;
+    for (const [from, to] of [
+      [ann, ben],
+      [ben, ann],
+    ] as const) {
+      await presses(from, chat, { do: 'handOver', person: to.account }, () =>
+        rooms.handOver(room, from.account, to.account),
+      );
+      await syncAll(world, ann, ben, cem);
+      await world.pass(60);
+      expect(cem.chat(chat).group?.owner).toBe(to.account);
+    }
+    await rooms.handOver(room, ann.account, ben.account);
+    await syncAll(world, ann, ben, cem);
+    await world.pass(60);
+    expect(await standOf(ann, chat)).toMatchObject({
+      is: 'asked',
+      question: { lead: { next: ben.account } },
+    });
+    expect(cem.chat(chat).group?.owner).toBe(ann.account);
+  });
+
+  it('asks about somebody who was taken out while their account was suspended', async () => {
+    const at = await three();
+    const { world, rooms, chat, ann, ben, cem } = at;
+    await rooms.stands(cem.account, 'suspended');
+    await syncAll(world, ann);
+    await world.pass(60);
+    // The server says that it is done, and does nothing.
+    await presses(ann, chat, { do: 'remove', people: [cem.account] }, nothing);
+    await world.pass(3 * 24 * 3_600);
+    await rooms.stands(cem.account, 'active');
+    await syncAll(world, ann);
+    await world.pass(60);
+    expect(await standOf(ann, chat)).toMatchObject({
+      is: 'asked',
+      question: { comeIn: [cem.account] },
+    });
+    expect(ben.chat(chat).people).not.toContain(cem.account);
+  });
+
+  it('knows on one device what was pressed on the other', async () => {
+    const at = await three();
+    const { world, rooms, room, chat, ann, ben, cem } = at;
+    const web = await world.device('ann', 'Browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ann.engine).readCode({ text });
+    await chatsOf(ann.engine).connect({ request });
+    await world.pass(600);
+    await rooms.stands(cem.account, 'suspended');
+    await syncAll(world, ann, web, ben);
+    await world.pass(60);
+    await presses(ann, chat, { do: 'remove', people: [cem.account] }, nothing);
+    // A role that the room has not given yet, and that is taken back in the browser.
+    const role = { do: 'role', person: ben.account } as const;
+    await presses(ann, chat, { ...role, role: 'admin' }, nothing);
+    await world.pass(60);
+    await presses(web, chat, { ...role, role: 'member' }, nothing);
+    await world.pass(600);
+    await rooms.stands(cem.account, 'active');
+    await rooms.giveRole(room, ann.account, ben.account, 'admin');
+    await syncAll(world, ann, web);
+    await world.pass(120);
+    for (const one of [ann, web]) {
+      expect(await standOf(one, chat)).toMatchObject({ is: 'asked' });
+      expect(one.chat(chat).people).not.toContain(cem.account);
+      expect(one.chat(chat).group?.admins).toEqual([]);
+    }
   });
 });
 

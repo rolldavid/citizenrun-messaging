@@ -119,6 +119,7 @@ export class OwnWords {
       const { chat } = this.#kept.placeOf(word.chat, 0);
       if (word.kind === 'group') {
         if ('leftAt' in word) this.#with.groups().leftElsewhere(move, chat, word);
+        else if ('pressed' in word) await this.#with.groups().pressedElsewhere(move, chat, word);
         else this.#with.groups().saidElsewhere(move, chat, word.request);
         this.#with.wantRound();
         return;

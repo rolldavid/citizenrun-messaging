@@ -79,6 +79,8 @@ export type Halt =
 
 /** What the own devices tell each other. The engine reads it. */
 export type OwnNote = (move: Move, text: OpenedText) => Promise<void>;
+/** Who came into a group, changed or left. */
+export type RolesMoved = (move: Move, chat: Uuid, roster: OpenedChange['roster']) => Promise<void>;
 /** The other one of two people has missed something this person wrote in this chat after that time. */
 export type HasMissed = (move: Move, chat: Uuid, since: UnixSeconds | null) => Promise<void>;
 
@@ -88,18 +90,21 @@ export class Reader {
   readonly #now: () => UnixSeconds;
   readonly #ownNote: OwnNote;
   readonly #hasMissed: HasMissed;
+  readonly #rolesMoved: RolesMoved;
   constructor(input: {
     core: ProtectedCore;
     kept: Kept;
     now: () => UnixSeconds;
     ownNote: OwnNote;
     hasMissed: HasMissed;
+    rolesMoved: RolesMoved;
   }) {
     this.#core = input.core;
     this.#kept = input.kept;
     this.#now = input.now;
     this.#ownNote = input.ownNote;
     this.#hasMissed = input.hasMissed;
+    this.#rolesMoved = input.rolesMoved;
   }
 
   /** Opens what came of one chat, as far as it goes. Null when all of it was read. */
@@ -389,7 +394,7 @@ export class Reader {
         return;
       }
       case 'change':
-        this.#change(move, chat, at, item);
+        await this.#change(move, chat, at, item);
         await this.#cameBack(move, chat, item);
         return;
       case 'out':
@@ -420,12 +425,12 @@ export class Reader {
     }
   }
 
-  #change(
+  async #change(
     move: Move,
     chat: Uuid,
     at: UnixSeconds,
     { by, isOwn, place, roster }: OpenedChange,
-  ): void {
+  ): Promise<void> {
     const row = move.chat(chat);
     if (row === null) return;
     const members = roster.filter(({ role }) => role !== null && role !== 'invited');
@@ -444,6 +449,7 @@ export class Reader {
       // Somebody else may have let in whom this person is asked about.
       ...(row.asked != null || (row.declined ?? []).length > 0 ? { wantsChange: true } : {}),
     });
+    if (row.kind === 'group' && roster.length > 0) await this.#rolesMoved(move, chat, roster);
     if (row.kind === 'group' && came.length + left.length > 0) {
       this.#note(move, { type: 'people', chat, place, at, by: by.account, came, left });
     }

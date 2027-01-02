@@ -555,21 +555,30 @@ export const AWAITING_REPLY = 'awaiting_reply';
  */
 export const restsForAnswer = ({ state, refusal, content }: OutgoingRow): boolean =>
   state === 'refused' && refusal === AWAITING_REPLY && content.t === 'remove';
+/** What they hear of a press about somebody in a group: what was pressed about them before is over. */
+export const pressNote = (
+  chat: Uuid,
+  pressed: 'remove' | 'role' | 'handOver',
+  people: readonly Uuid[],
+) => ({ t: 'own_chat', chat: { ...ofGroup(chat), pressed, people } }) as const;
+const ofGroup = (chat: Uuid) => ({
+  ...{
+    chat,
+    person: null,
+    kind: 'group' as const,
+    period: 0,
+    isRequest: false,
+    waitsForYes: false,
+  },
+  ...{ request: null, readPlace: 0, clearedAt: null, mutedUntil: null, pinnedAt: null },
+});
 /** What they hear of a group this person has left: one that was not there then is told nothing by the server. */
 export const leftNote = (chat: Uuid, leftAt: number, name: string | null) =>
   ({
     t: 'own_chat',
     chat: {
-      ...{
-        chat,
-        person: null,
-        kind: 'group' as const,
-        period: 0,
-        isRequest: false,
-        waitsForYes: false,
-      },
-      ...{ request: null, leftAt, name, people: [], readPlace: 0 },
-      ...{ clearedAt: null, mutedUntil: null, pinnedAt: null },
+      ...ofGroup(chat),
+      ...{ leftAt, name, people: [] },
     },
   }) as const;
 /** What the other devices of this person hear of a chat they have said yes to. `person`: of two the other one. */
