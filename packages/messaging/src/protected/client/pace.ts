@@ -114,6 +114,11 @@ export const CLIENT_PACE = {
    * than the half minute after which the application says so again.
    */
   inFrontSeconds: 20,
+  /**
+   * While somebody whom a group has invited has not come in, whoever may let them in asks the server by itself: a
+   * frame that says so can be lost.
+   */
+  invitedAgainSeconds: 300,
   /** A text older than this is not sent without a question to the server, and then to the person. */
   askAgainAfterSeconds: 24 * 3_600,
   /** So long after it was written a text that was deleted here is known when it comes once more. */

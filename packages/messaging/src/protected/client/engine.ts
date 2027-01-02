@@ -183,6 +183,8 @@ export class Engine {
   readonly #devices: DeviceSetup;
   readonly #errands: Errands;
   readonly groups: Groups;
+  /** When the server was asked last what is new. */
+  #roundAt: UnixSeconds = 0;
   /** Groups whose room is to be asked for again, whatever number the server gives it. */
   readonly #roomsToLookAt = new Set<Uuid>();
   readonly #archive: Archive;
@@ -598,7 +600,13 @@ export class Engine {
 
   /** The server says that a chat has something new. It is only a hint: what counts is what is read. */
   heard(chat: Uuid, head: number): void {
-    if ((this.#kept.chats.get(chat)?.status?.place ?? -1) >= head) return;
+    const row = this.#kept.chats.get(chat);
+    if (row !== undefined && (row.status?.place ?? -1) >= head) {
+      // Nothing new stands in it. So somebody came into its room, left it or has another role.
+      // A thousand people hear of it. Those ask who can do something about it, and several frames are one round.
+      if (this.groups.leads(row)) this.#roundIn(1);
+      return;
+    }
     this.#knowHead(chat, head);
     this.#heardOf.add(chat);
     this.#listen();
@@ -647,10 +655,17 @@ export class Engine {
   }
   /**
    * This chat is on the screen, and the application in front. When its first text waits for somebody without
-   * a device, that person alone is looked for: it takes no keys, and nobody is told.
+   * a device, that person alone is looked for: it takes no keys, and nobody is told. Of a group: whether somebody
+   * who was invited has said yes.
    */
   async inFront(of: Uuid): Promise<void> {
     const chat = this.#kept.chatOf(of);
+    const row = this.#kept.chats.get(chat);
+    if (this.#state === 'ready' && row !== undefined && this.groups.waitsForSomebody(row)) {
+      const isDue = this.#host.now() - this.#roundAt >= CLIENT_PACE.inFrontSeconds;
+      if (isDue) await this.sync();
+      return;
+    }
     const why = this.rests.whyOf(chat);
     if (this.#state !== 'ready' || why?.reason !== 'no_protected_device') return;
     const { account } = why;
@@ -734,6 +749,7 @@ export class Engine {
     });
     if (await this.places.endsSoon()) return;
     const begun = this.#host.now();
+    this.#roundAt = begun;
     // A no to one question does not keep the texts of the others waiting.
     const refusals: PostError[] = [];
     const unlessRefused = async (work: () => Promise<void>): Promise<void> => {
@@ -885,6 +901,9 @@ export class Engine {
     await this.places.tellOfOwn();
     const pause = this.rests.nextAfter(begun);
     if (pause !== null) this.#roundIn(pause);
+    if ([...this.#kept.chats.values()].some((row) => this.groups.waitsForSomebody(row))) {
+      this.#roundIn(CLIENT_PACE.invitedAgainSeconds);
+    }
     if (this.#kept.isBroken) throw new ProtectedError('internal');
     const [refusal] = refusals;
     if (refusal !== undefined) throw refusal;

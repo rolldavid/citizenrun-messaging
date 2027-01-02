@@ -115,6 +115,15 @@ export class Groups {
     if (roleIn(group, this.#self) === 'member') return false;
     return (this.#lookedAt.get(chat) ?? 0) <= this.#now() - DAY;
   }
+  /** This person lets people into this group, or takes them out: a word of its room is for them. */
+  leads({ group, status, waitsForYes, isOutside }: ChatRow): boolean {
+    const isIn = group !== undefined && status != null && !waitsForYes && isOutside !== true;
+    return isIn && roleIn(group, this.#self) !== 'member';
+  }
+  /** An invitation is open in this group, and this person may let in whoever says yes. */
+  waitsForSomebody(row: ChatRow): boolean {
+    return this.leads(row) && (row.group?.invited.length ?? 0) > 0;
+  }
   /** The server has named the people of a group. Within the move that takes the number of their lists. */
   heard(move: Move, chat: Uuid, { lists, people, invited }: PeopleOfChat): void {
     const room: Room = { lists, people, invited };

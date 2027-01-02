@@ -187,7 +187,8 @@ export interface ProtectedChats {
   /**
    * This chat is on the screen and the application in front. It is said when that begins, and every 30
    * seconds while its last text waits for `no_protected_device`: the text then goes within that time once
-   * the other person has a device. For any other chat it does nothing.
+   * the other person has a device. For a group it is said every 30 seconds as long as it is there, its page or its
+   * texts: whoever has said yes is let in within that time. For any other chat it does nothing.
    */
   inFront: (ask: { chat: ChatOnScreen }) => Promise<null>;
   /** A frame of the server: a chat has something new. */

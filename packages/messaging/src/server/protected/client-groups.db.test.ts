@@ -955,6 +955,68 @@ describe('roles in a private group', () => {
   });
 });
 
+describe('somebody who has said yes', () => {
+  async function afterJoin() {
+    const at = newWorld();
+    const ann = await at.world.device('ann');
+    const ben = await at.world.device('ben');
+    const made = await begun(ann, [ben], at);
+    await at.world.pass(600);
+    const join = { do: 'join', room: made.room, inviter: ann.account } as const;
+    const { act } = await chatsOf(ben.engine).act(join);
+    await made.rooms.accept(made.room, ben.account);
+    await chatsOf(ben.engine).acted({ act, isTaken: true });
+    expect(ann.chat(made.chat).people).toEqual([ann.account]);
+    at.world.office.asked();
+    return { ...made, ann, ben };
+  }
+  const LIST = 'GET /chat-queues';
+  const listsOf = ({ world }: Made, who: Device) =>
+    world.office.asked(who.account).filter((route) => route === LIST).length;
+
+  it('is let in by a frame that says nothing else', async () => {
+    const made = await afterJoin();
+    const { world, chat, ann, ben } = made;
+    const { place = 0 } = ann.chat(chat).status ?? {};
+    for (let time = 0; time < 3; time += 1) ann.engine.heard(chat, place);
+    await world.pass(2);
+    expect(ann.chat(chat).people).toContain(ben.account);
+    expect(listsOf(made, ann)).toBeLessThanOrEqual(2);
+  });
+
+  it('is let in within a minute while the group is on the screen of whoever leads', async () => {
+    const { world, chat, ann, ben } = await afterJoin();
+    for (let time = 0; time < 2; time += 1) {
+      await chatsOf(ann.engine).inFront({ chat: shownAs(chat) });
+      await world.pass(30);
+    }
+    expect(ann.chat(chat).people).toContain(ben.account);
+  });
+
+  it('is let in within five minutes wherever that person is', async () => {
+    const made = await afterJoin();
+    const { world, chat, ann, ben } = made;
+    await world.pass(301);
+    expect(ann.chat(chat).people).toContain(ben.account);
+    await world.pass(60);
+    world.office.asked();
+    // Nobody is waited for any more, and nothing is asked.
+    await world.pass(3_600);
+    expect(listsOf(made, ann)).toBe(0);
+  });
+
+  it('makes nobody else ask', async () => {
+    const made = await three();
+    const { world, chat, ben } = made;
+    await world.pass(600);
+    world.office.asked();
+    const { place = 0 } = ben.chat(chat).status ?? {};
+    ben.engine.heard(chat, place);
+    await world.pass(60);
+    expect(world.office.asked(ben.account)).toEqual([]);
+  });
+});
+
 describe('a server that says another thing about a private group', () => {
   it('keeps the room it was first heard with, whatever the server says later', async () => {
     const at = newWorld();
