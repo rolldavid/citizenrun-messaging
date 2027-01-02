@@ -19,7 +19,7 @@ import type { GroupAct, GroupPeople, GroupQuestion, GroupView } from './group-vi
 import type { Kept, Move } from './kept.ts';
 import { AskedError } from './one-of-many.ts';
 import { PostError } from './post.ts';
-import type { PersonOfChat } from './post.ts';
+import type { PeopleOfChat } from './post.ts';
 import { isShutGroup, newChat, yesNote } from './rows.ts';
 import type { ChatOnScreen, ChatRow } from './rows.ts';
 
@@ -27,12 +27,8 @@ import type { ChatOnScreen, ChatRow } from './rows.ts';
 // give no role by it alone. So what the person of this device has chosen is noted here, before the room hears
 // of it, and a change goes only as far as the room and these notes, or the keys themselves, allow.
 
-/** Who is in the room, as the server said it last. */
-type Room = {
-  people: readonly Pick<PersonOfChat, 'account' | 'role' | 'stopped'>[];
-  /** Named to those alone who lead. */
-  invited: readonly Uuid[];
-};
+/** Who is in the room, as the server said it last. `lists` 0: as the application said it, before there was a chat. */
+type Room = PeopleOfChat;
 type Noted = { act: Uuid; at: UnixSeconds; made: GroupAct };
 
 /** What a change brings into the group beside what the core asks for by itself. */
@@ -97,15 +93,12 @@ export class Groups {
     return (this.#lookedAt.get(chat) ?? 0) <= this.#now() - DAY;
   }
   /** The server has named the people of a group. Within the move that takes the number of their lists. */
-  heard(move: Move, chat: Uuid, people: readonly PersonOfChat[], invited: readonly Uuid[]): void {
-    const room: Room = {
-      people: people.map(({ account, role, stopped }) => ({ account, role, stopped })),
-      invited,
-    };
+  heard(move: Move, chat: Uuid, { lists, people, invited }: PeopleOfChat): void {
+    const room: Room = { lists, people, invited };
     move.put('notes', `${ROOMS}/${chat}`, ROOMS, 0, room);
     this.#lookedAt.set(chat, this.#now());
   }
-  async #roomOf(chat: Uuid): Promise<Room | null> {
+  async roomOf(chat: Uuid): Promise<Room | null> {
     return (await this.#kept.get('notes', `${ROOMS}/${chat}`)) as Room | null;
   }
   /** A choice counts for a day: what has not become of it by then is asked about once more. */
@@ -155,10 +148,11 @@ export class Groups {
       if (known === null || known.isNew) {
         const inside = people.filter((one) => one !== self);
         const named: Room = {
-          people: [
-            { account: self, role: 'owner', stopped: null },
-            ...inside.map((account) => ({ account, role: 'member' as const, stopped: null })),
-          ],
+          lists: 0,
+          people: [self, ...inside].map((account) => ({
+            ...{ account, role: account === self ? 'owner' : 'member' },
+            ...{ identity: null, number: null, devices: [], absent: [], stopped: null },
+          })),
           invited: chosen.filter((one) => !inside.includes(one)),
         };
         move.put('notes', `${ROOMS}/${chat}`, ROOMS, 0, named);
@@ -348,7 +342,7 @@ export class Groups {
     return this.#kept.look(async () => {
       const row = this.#kept.chats.get(chat);
       if (row?.kind !== 'group' || row.waitsForYes) return null;
-      const room = await this.#roomOf(chat);
+      const room = await this.roomOf(chat);
       if (row.status === null || row.group === undefined) {
         return { isWhole: false, people: [], invited: [] };
       }
@@ -524,7 +518,7 @@ export class Groups {
     if (isRoomOther) return null;
     return this.#kept.move(async (move) => {
       const chosen = await this.#chosenFor(chat);
-      const room = await this.#roomOf(chat);
+      const room = await this.roomOf(chat);
       const inside = (room?.people ?? [])
         .map(({ account }) => account)
         .filter((one) => one !== this.#self);
@@ -559,7 +553,7 @@ export class Groups {
   async needs(move: Move, chat: Uuid): Promise<{ status: ChatStatus; need: GroupNeed | null }> {
     const now = this.#now();
     const self = this.#self;
-    const room = await this.#roomOf(chat);
+    const room = await this.roomOf(chat);
     const inRoom = new Map(room?.people.map((one) => [one.account, one]) ?? []);
     const names = room === null ? null : [...inRoom.keys()];
     const status = await this.#core.chats.status(chat, now, names);
@@ -586,7 +580,17 @@ export class Groups {
       }
     }
 
-    const chosen = isLed ? await this.#chosenFor(chat) : new Set<Uuid>();
+    // Whoever goes because their account is suspended comes in again by itself when that is over: they belonged
+    // in here by the keys, and nobody has taken them out of the room.
+    const before = move.chat(chat)?.rested ?? [];
+    const rested = room.people.flatMap(({ account, stopped }) => {
+      const role = known.get(account) ?? null;
+      const isIn = role !== null && role !== 'invited';
+      const isResting = isIn ? stopped === 'suspended' : role === null && before.includes(account);
+      return isResting && account !== self ? [account] : [];
+    });
+    if (rested.join() !== before.join()) move.changeChat(chat, { rested });
+    const chosen = new Set(isLed ? [...(await this.#chosenFor(chat)), ...rested] : []);
     const invites: Uuid[] = [];
     const unknown: Uuid[] = [];
     const absent = new Set(status.absent.map(keyOf));

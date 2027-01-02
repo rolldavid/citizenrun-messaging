@@ -475,8 +475,9 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
       await send('POST /chat-queues/{id}/removals', { id: chat, body });
     },
 
-    async people(chat, since) {
-      const query: Record<string, number> = since === 0 ? {} : { known: since };
+    async people(chat, since, isPart = false) {
+      const known = since === 0 ? {} : { known: since };
+      const query = isPart && since > 0 ? { ...known, only: 'moved' as const } : known;
       const route = 'GET /chat-queues/{id}/people';
       const answer = await send(route, { id: chat, query });
       if (answer === null) return null;
@@ -490,7 +491,9 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
       const invited = answer.people.flatMap(({ account, role }) =>
         role === 'invited' ? [account] : [],
       );
-      return { lists: answer.lists, people, invited };
+      const { gone, count } = answer;
+      const moved = gone === undefined || count === undefined ? null : { gone, count };
+      return { lists: answer.lists, people, invited, moved };
     },
     async lists(known) {
       const people = known.map(({ account, identity, number }) => ({

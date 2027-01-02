@@ -82,6 +82,8 @@ export function isFetched(value: unknown, after: number): value is FetchedQueue 
 
 const PEOPLE = shapedAs({
   lists: isCount,
+  gone: (value) => value === undefined || listOf(isId)(value),
+  count: (value) => value === undefined || isCount(value),
   people: listOf(
     shapedAs({
       account: isId,

@@ -89,8 +89,7 @@ async function invites(who: Device, { rooms, room, chat }: Made, ...others: Devi
   await chatsOf(who.engine).acted({ act, isTaken: true });
 }
 /** Ann leads, Ben and Cem have joined. */
-async function three() {
-  const at = newWorld();
+async function three(at = newWorld()) {
   const ann = await at.world.device('ann');
   const ben = await at.world.device('ben');
   const cem = await at.world.device('cem');
@@ -696,6 +695,95 @@ describe('"Not now"', () => {
     await chatsOf(ann.engine).acted({ act, isTaken: true });
     await world.pass(60);
     expect(ann.chat(chat).group?.invited).toEqual([]);
+  });
+});
+
+describe('who belongs in a private group by the word of the server', () => {
+  const peopleOf = async (who: Device, chat: Uuid) =>
+    (await chatsOf(who.engine).peopleOfGroup({ chat: shownAs(chat) }))?.people ?? [];
+
+  it('takes out whose account is suspended, and lets them in again without a question', async () => {
+    const { world, rooms, chat, ann, ben, cem } = await three();
+    await rooms.stands(cem.account, 'suspended');
+    await syncAll(world, ann, ben);
+    await world.pass(60);
+    const isCem = { account: cem.account, role: 'member' };
+    // They stay in the list, and nobody hears why but those who lead.
+    expect(await peopleOf(ann, chat)).toContainEqual(
+      expect.objectContaining({ ...isCem, isSuspended: true, isJoining: true }),
+    );
+    expect(await peopleOf(ben, chat)).toContainEqual(
+      expect.objectContaining({ ...isCem, isSuspended: null }),
+    );
+    for (const one of [ann, ben]) {
+      const { devices } = await one.engine.kept.look(() =>
+        one.engine.core.chats.status(chat, world.office.now),
+      );
+      expect(devices.map(({ account }) => account)).not.toContain(cem.account);
+    }
+    await ben.write(chat, 'without waiting');
+    await world.pass(60);
+    expect(await words(ann, chat)).toEqual(['other: without waiting']);
+
+    await rooms.stands(cem.account, 'active');
+    await syncAll(world, ann, ben, cem);
+    await world.pass(60);
+    expect(await standOf(ann, chat)).toEqual(OPEN);
+    expect(await peopleOf(ann, chat)).toContainEqual(
+      expect.objectContaining({ ...isCem, isSuspended: false, isJoining: false }),
+    );
+    // They were out of it, so their own yes is asked for.
+    expect(await standOf(cem, chat)).toEqual({ is: 'invited' });
+  });
+
+  it('follows whoever leads now when the account of the one who led is closed', async () => {
+    const { world, rooms, room, chat, ann, ben, cem } = await three();
+    await rooms.handOver(room, ann.account, ben.account);
+    await rooms.stands(ann.account, 'deleted');
+    await syncAll(world, ben, cem);
+    await world.pass(600);
+    for (const one of [ben, cem]) {
+      expect(one.chat(chat).group).toMatchObject({ owner: ben.account, admins: [] });
+      expect(one.chat(chat).people).not.toContain(ann.account);
+      expect(await standOf(one, chat)).toEqual(OPEN);
+    }
+    await cem.write(chat, 'Ben leads');
+    await world.pass(60);
+    expect(await words(ben, chat)).toEqual(['other: Ben leads']);
+  });
+
+  it('asks for those alone of whom something moved', async () => {
+    const at = newWorld();
+    const { office } = at.world;
+    const answers: { of: Uuid; query: object; people: number }[] = [];
+    const host = office.host.bind(office);
+    office.host = (session) => {
+      const own = host(session);
+      const request = async (asked: PostRequest): Promise<unknown> => {
+        const answer = (await own.request(asked)) as { people?: readonly unknown[] } | null;
+        if (/^.chat-queues.[^/]+.people$/.test(asked.path)) {
+          const people = answer?.people?.length ?? 0;
+          answers.push({ of: session.account, query: asked.query, people });
+        }
+        return answer;
+      };
+      return { ...own, request };
+    };
+    const made = await three(at);
+    const { world, rooms, room, chat, ann, ben, cem } = made;
+    await world.pass(600);
+    answers.length = 0;
+    await rooms.leave(room, cem.account);
+    await syncAll(world, ann, ben);
+    await world.pass(600);
+    const ofBen = answers.filter(({ of }) => of === ben.account);
+    expect(ofBen.length).toBeGreaterThan(0);
+    for (const { query } of ofBen) expect(query).toMatchObject({ only: 'moved' });
+    expect(ofBen.every(({ people }) => people < 2)).toBe(true);
+    const left = [ann.account, ben.account].sort();
+    for (const one of [ann, ben]) {
+      expect((await peopleOf(one, chat)).map(({ account }) => account).sort()).toEqual(left);
+    }
   });
 });
 

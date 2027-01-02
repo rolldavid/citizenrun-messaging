@@ -250,6 +250,13 @@ export type PersonOfChat = {
    */
   stopped: 'closed' | 'suspended' | null;
 };
+export type PeopleOfChat = {
+  /** The number all of this stands for. */
+  lists: number;
+  people: readonly PersonOfChat[];
+  /** Named to those alone who lead. */
+  invited: readonly Uuid[];
+};
 export interface Post {
   /** Every chat of this device. */
   chats(): Promise<{
@@ -312,12 +319,8 @@ export interface Post {
   people(
     chat: Uuid,
     since: number,
-  ): Promise<{
-    lists: number;
-    people: readonly PersonOfChat[];
-    /** Whom a group has asked in, for those who lead it. */
-    invited: readonly Uuid[];
-  } | null>;
+    isPart?: boolean,
+  ): Promise<(PeopleOfChat & { moved: { gone: readonly Uuid[]; count: number } | null }) | null>;
   /** What is new of the lists of these people. Who has no protected device is left out. */
   lists(known: readonly KnownList[]): Promise<{
     lists: readonly PersonsLists[];

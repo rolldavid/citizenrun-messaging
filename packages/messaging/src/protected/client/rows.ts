@@ -163,6 +163,8 @@ export type ChatRow = {
   hasBeenIn?: boolean;
   /** Of a group: "Not now" was pressed then, and the room has not said yet that this person is out of it. */
   refusedAt?: UnixSeconds | null;
+  /** Of a group: whoever was taken out of the keys while their account is suspended, and is in the room still. */
+  rested?: readonly Uuid[];
   /** Of a group: the state (`moment`) up to which the person's other devices know of the yes. */
   toldYes?: Hash | null;
   /** Of a group: what it asks the person. */

@@ -347,8 +347,11 @@ export class Engine {
         // A word for the keys of before could not go while the others were named.
         if (move.chat(chat)?.isOver === false) await this.#again.sayAgain(move, chat);
       },
-      heard: (move, chat, people, invited) => {
-        this.groups.heard(move, chat, people, invited);
+      rooms: {
+        of: (chat) => this.groups.roomOf(chat),
+        heard: (move, chat, room) => {
+          this.groups.heard(move, chat, room);
+        },
       },
     });
     this.groups = new Groups({
@@ -2652,8 +2655,11 @@ export class Engine {
         return;
       }
       if (error instanceof PostError && (error.code === 'no_answer' || error.code === 'later')) {
+        // Another device begins a new period of the group, and the server says for how long it may.
+        const isGroup = this.#kept.chats.get(chat)?.kind === 'group';
+        const later = isGroup && error.afterSeconds !== null ? 'group' : 'later';
         const reason =
-          error.code !== 'later' ? 'offline' : PAUSES.includes(error.reason) ? 'paused' : 'later';
+          error.code !== 'later' ? 'offline' : PAUSES.includes(error.reason) ? 'paused' : later;
         await this.#letWait(chat, new Waits(reason));
       }
       throw error;

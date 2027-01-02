@@ -4,7 +4,7 @@ import type { UnixSeconds, Uuid } from '../../../protected/types.ts';
 import type { Db, Tx } from '../../store/database.ts';
 import { createGroup, groupRooms, transferGroup } from '../../store/groups.ts';
 import { host } from '../../store/testing/world.ts';
-import { noteRoomMoved } from '../queues.ts';
+import { noteAccountMoved, noteRoomMoved } from '../queues.ts';
 
 // The rooms of private groups, as the application's routes change them: who is in it, who is invited and who
 // leads. Each of these is one request of a person, and the chat of the room hears that it moved.
@@ -86,6 +86,13 @@ export class Rooms {
       return done;
     });
     this.#must(isDone, 'remove');
+  }
+  /** An account is suspended, closed for good, or stands again. */
+  async stands(account: Uuid, status: 'active' | 'suspended' | 'deleted'): Promise<void> {
+    await this.#in(async (tx) => {
+      await tx.execute(sql`update users set status = ${status} where id = ${account}::uuid`);
+      await noteAccountMoved(tx, account);
+    });
   }
   async handOver(room: Uuid, by: Uuid, account: Uuid): Promise<void> {
     const { ref } = await this.#refOf(room, account);

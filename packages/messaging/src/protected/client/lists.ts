@@ -4,7 +4,7 @@ import { stepAfter } from './errors.ts';
 import type { Kept, Move } from './kept.ts';
 import { checkable } from './log-keys.ts';
 import { ServerFault } from './post.ts';
-import type { KnownList, PersonOfChat, PersonsLists, Post } from './post.ts';
+import type { KnownList, PeopleOfChat, PersonsLists, Post } from './post.ts';
 import { keyOfNote } from './rows.ts';
 import type { ChatRow, NoteRow, WaitReason } from './rows.ts';
 import { inParts } from './rests.ts';
@@ -13,7 +13,16 @@ import { unsureAfterKeys } from './unsure.ts';
 /** What came of learning somebody's list. */
 export type Learned = 'known' | 'held' | 'stopped';
 
+/** `people`: those of whom there is something new. `room`: everybody. */
+type Moved = { people: PeopleOfChat['people']; room: PeopleOfChat };
+
 const held = (before: Learned): Learned => (before === 'stopped' ? before : 'held');
+
+/** Who is in the groups of this device, as the server said it last. */
+export type RoomsKept = {
+  of: (chat: Uuid) => Promise<PeopleOfChat | null>;
+  heard: (move: Move, chat: Uuid, room: PeopleOfChat) => void;
+};
 
 /** The lists of the people this device writes to. The core judges them; this only carries them. */
 export class Lists {
@@ -25,13 +34,7 @@ export class Lists {
   readonly #ownMoved: () => Promise<void>;
   /** Somebody has other keys in this chat of two, perhaps those of before. */
   readonly #hasOtherKeys: (move: Move, chat: Uuid) => Promise<void>;
-  /** The server has said who is in a group, and whom it has asked in. */
-  readonly #heard: (
-    move: Move,
-    chat: Uuid,
-    people: readonly PersonOfChat[],
-    invited: readonly Uuid[],
-  ) => void;
+  readonly #rooms: RoomsKept;
   /** Whose newest list this device could not take the last time it asked. */
   readonly #refused = new Set<Uuid>();
   /** Those of them for whom the server failed, and gave no list at all. */
@@ -43,12 +46,7 @@ export class Lists {
     now: () => UnixSeconds;
     ownMoved: () => Promise<void>;
     hasOtherKeys: (move: Move, chat: Uuid) => Promise<void>;
-    heard: (
-      move: Move,
-      chat: Uuid,
-      people: readonly PersonOfChat[],
-      invited: readonly Uuid[],
-    ) => void;
+    rooms: RoomsKept;
   }) {
     this.#core = input.core;
     this.#kept = input.kept;
@@ -56,7 +54,7 @@ export class Lists {
     this.#now = input.now;
     this.#ownMoved = input.ownMoved;
     this.#hasOtherKeys = input.hasOtherKeys;
-    this.#heard = input.heard;
+    this.#rooms = input.rooms;
   }
 
   /** The first of them whose list is waited for, and whether it is this device's clock that is wrong. */
@@ -96,6 +94,43 @@ export class Lists {
   }
 
   /**
+   * The people of a group of whom something moved, with those this device knows: a thousand are not read again
+   * because one has come. `isRoom`: whoever is invited raises no number, so it is asked as if one thing less were
+   * known. Null: all of them have to be asked for.
+   */
+  async #moved(chat: Uuid, isRoom: boolean): Promise<Moved | 'nothing' | null> {
+    const before = await this.#rooms.of(chat);
+    const since = before === null ? 0 : before.lists - (isRoom ? 1 : 0);
+    if (before === null || since < 1) return null;
+    const news = await this.#post.people(chat, since, true);
+    if (news === null) return 'nothing';
+    const { moved, people, ...rest } = news;
+    if (moved === null) return { people, room: news };
+    const all = new Map(before.people.map((one) => [one.account, one]));
+    for (const account of moved.gone) all.delete(account);
+    for (const one of people) all.set(one.account, one);
+    const self = this.#core.device.account;
+    const isOther = before.people.find(({ account }) => account === self)?.role;
+    // Whoever leads from now on hears more of the others than before.
+    if (all.size !== moved.count || all.get(self)?.role !== isOther) return null;
+    return { people, room: { ...rest, people: [...all.values()] } };
+  }
+  /** Null: nothing moved since. */
+  async #peopleOf(
+    was: ChatRow | undefined,
+    chat: Uuid,
+    { isAgain, isBehind, isRoom }: { isAgain: boolean; isBehind: boolean; isRoom: boolean },
+  ): Promise<Moved | null> {
+    if (was?.kind === 'group' && !isAgain && !isBehind) {
+      const moved = await this.#moved(chat, isRoom);
+      if (moved !== null) return moved === 'nothing' ? null : moved;
+    }
+    const isAll = isAgain || was?.kind === 'group';
+    const news = await this.#post.people(chat, isAll ? 0 : (was?.lists ?? 0));
+    return news && { people: news.people, room: news };
+  }
+
+  /**
    * Reads what is new of a chat's people. Everything counts as new when `isAgain`. A list that cannot be
    * taken is asked for again the next time. `isBehind`: the server says they changed and has nothing newer
    * than the number this device goes by, as after it was set back to an earlier day. Its number counts
@@ -104,14 +139,14 @@ export class Lists {
    */
   async read(chat: Uuid, isAgain = false, isBehind = false, isRoom = false): Promise<Learned> {
     const was = this.#kept.chats.get(chat);
-    const since = isAgain || isRoom ? 0 : (was?.lists ?? 0);
-    const news = await this.#post.people(chat, since);
-    if (news === null) {
+    const answer = await this.#peopleOf(was, chat, { isAgain, isBehind, isRoom });
+    if (answer === null) {
       if (!isAgain && was !== undefined) await this.#isNewest(was);
       return 'known';
     }
+    const { room: news } = answer;
     const wanted: KnownList[] = [];
-    for (const { account, identity, number } of news.people) {
+    for (const { account, identity, number } of answer.people) {
       if (number === null) continue;
       if (account === this.#core.device.account) {
         const own = await this.#core.lists.own(this.#now());
@@ -134,7 +169,7 @@ export class Lists {
         if (row.lists > news.lists && !isBehind) return;
         if (isBehind) move.changeChat(chat, { newestLists: news.lists });
         move.changeChat(chat, { lists: news.lists, wantsChange: true });
-        if (isGroup) this.#heard(move, chat, news.people, news.invited);
+        if (isGroup) this.#rooms.heard(move, chat, news);
         if (row.status === null || row.status.state === 'broken') return;
         const absent = news.people.flatMap(({ account, absent: devices }) =>
           devices.map((device) => ({ account, device })),
