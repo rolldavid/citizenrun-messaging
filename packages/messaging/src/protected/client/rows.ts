@@ -85,8 +85,13 @@ export type ChatRow = {
   hasOutgoing: boolean;
   /** Texts here are to go once more by themselves (`goesTo`), the next of them at this time. */
   goesOnAt?: UnixSeconds | null;
-  /** When the newest text was written that was deleted here with the conversation. */
+  /** When the newest text of somebody else was written that was deleted with the conversation: for the copy. */
   clearedAt?: UnixSeconds | null;
+  /**
+   * The same as the copy said it to a device that came back: up to there a device of before had everything. What
+   * was deleted here since is known by its name alone, for an older text may come after a newer one.
+   */
+  clearedThen?: UnixSeconds | null;
   unread: number;
   readPlace: number;
   /** The newest text of somebody else that this device holds. */
@@ -387,6 +392,12 @@ export const BELOW = 0.000_01;
 export const AGAIN = 'again';
 /** Under which id somebody has sent a text a second time that is not here. */
 export const keyOfAgain = (by: Uuid, message: Uuid): string => `${AGAIN}/${by}/${message}`;
+/** The note that a text was deleted here with its conversation, by the name of the text. */
+export const DELETED = 'deleted';
+export const keyOfDeleted = (account: Uuid, message: Uuid): string =>
+  `deleted/${account}/${message}`;
+/** In such a note: it came from the copy, where it has no hash. */
+export const OF_THE_COPY = true;
 /** A text that was sent a second time is shown once. */
 export const isOnScreen = ({ sentAgainAs, isRepeat }: TextRow): boolean =>
   sentAgainAs === undefined && isRepeat !== true;

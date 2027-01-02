@@ -536,3 +536,89 @@ describe('what was written to a phone that is lost', () => {
     expect(await find(ben, chat, 'an old one')).toMatchObject({ mayBeUnread: true });
   });
 });
+
+// What is deleted is what stood on a screen of hers, and nothing else.
+describe('a conversation she deletes after she came back', () => {
+  const deletes = (who: Device, chat: Uuid) =>
+    chatsOf(who.engine).deleteChat({ chat: who.shown(chat) });
+
+  it.each(['only looks', 'writes first', 'deletes in the first second'])(
+    'leaves out nothing that she never saw, a week later: she %s',
+    async (how) => {
+      const { ben, chat, id } = await lost('meet me at nine', 'bring the keys');
+      ben.kill();
+      const fresh = await comesBack(id, null);
+      await world.pass(how === 'deletes in the first second' ? 1 : 86_400);
+      if (how === 'writes first') {
+        await fresh.write(chat, 'I am back');
+        await world.pass(60);
+      }
+      await deletes(fresh, chat);
+      await world.pass(7 * 86_400);
+      await ben.restart();
+      await world.pass(3_600);
+      expect(await words(fresh, chat)).toEqual(['meet me at nine', 'bring the keys']);
+      expect(await unreadOf(fresh, chat)).toBe(2);
+      // He does not read "Seen" before she has.
+      expect(await find(ben, chat, 'meet me at nine')).toMatchObject({ isSeen: false });
+      await readAll(fresh, chat);
+      expect(await find(ben, chat, 'meet me at nine')).toMatchObject({ isSeen: true });
+    },
+  );
+
+  it('does not bring back what came from the copy and was deleted', async () => {
+    const { ann, ben, chat, id } = await talk();
+    await ben.write(chat, 'she has read this');
+    await world.pass(600);
+    // Her phone has it in the copy, and he has no word that she read it.
+    ann.kill();
+    const fresh = await comesBack(id, null);
+    await world.pass(600);
+    expect(await words(fresh, chat)).toContain('she has read this');
+    await deletes(fresh, chat);
+    await ben.engine.look();
+    await world.pass(3_600);
+    expect(await words(fresh, chat)).toEqual([]);
+    // Nor in the chat that comes after this one is lost.
+    world.office.chats.delete(chat);
+    await ben.write(chat, 'after the loss');
+    await world.pass(3_600);
+    expect(await words(fresh, chat)).toEqual(['after the loss']);
+  });
+
+  it('does not bring back what was deleted on the phone before it was lost', async () => {
+    const { ann, ben, chat, id } = await talk();
+    await ben.write(chat, 'deleted on the phone');
+    await world.pass(600);
+    await deletes(ann, chat);
+    await world.pass(600);
+    ann.kill();
+    await ben.write(chat, 'never seen');
+    await world.pass(600);
+    const fresh = await comesBack(id, ben);
+    await world.pass(3_600);
+    expect(await words(fresh, chat)).toEqual(['never seen']);
+  });
+
+  it('leaves out nothing of his other device that is older than what she deleted', async () => {
+    const { ann, ben, chat, id } = await talk();
+    const tablet = await world.device('ben', 'Tablet');
+    const { text } = await chatsOf(tablet.engine).showCode(null);
+    const { request } = await chatsOf(ben.engine).readCode({ text });
+    await chatsOf(ben.engine).connect({ request });
+    await world.pass(600);
+    ann.kill();
+    await tablet.write(chat, 'from the tablet, never seen');
+    await world.pass(600);
+    tablet.kill();
+    const fresh = await comesBack(id, ben);
+    await ben.write(chat, 'from his phone, later');
+    await world.pass(600);
+    expect(await words(fresh, chat)).toContain('from his phone, later');
+    await deletes(fresh, chat);
+    await world.pass(600);
+    await tablet.restart();
+    await world.pass(3_600);
+    expect(await words(fresh, chat)).toEqual(['from the tablet, never seen']);
+  });
+});

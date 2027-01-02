@@ -99,6 +99,8 @@ export class Returns {
     const [was, now] = [move.chat(from), move.chat(to)];
     const clearedAt = Math.max(was?.clearedAt ?? 0, now?.clearedAt ?? 0);
     if (clearedAt > 0) move.changeChat(to, { clearedAt });
+    const clearedThen = Math.max(was?.clearedThen ?? 0, now?.clearedThen ?? 0);
+    if (clearedThen > 0) move.changeChat(to, { clearedThen });
     if (was?.isCopyCleared === true) move.changeChat(to, { isCopyCleared: true });
   }
 }

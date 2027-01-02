@@ -18,6 +18,9 @@ import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
 import {
+  DELETED,
+  OF_THE_COPY,
+  keyOfDeleted,
   AGAIN,
   BELOW,
   NO_DEVICE,
@@ -53,7 +56,6 @@ const keyOfDropped = (message: Uuid): string => `dropped/${message}`;
 async function orderOf(move: Move, { chat, key }: TextRow): Promise<number> {
   return (await move.lines(chat)).find((one) => one.key === key)?.order ?? 0;
 }
-const DELETED = 'deleted';
 /** Whether this is the text that is named so. */
 const isNamed = (text: TextRow, message: Uuid, mark: Hash | null): boolean =>
   text.message === message && hasMark(text, mark, 'dm');
@@ -71,7 +73,6 @@ export const noteSaid = (move: Move, message: Uuid, said: Said): void => {
   move.put('notes', keyOfSaid(message), SAID, said.at, said);
 };
 const keyOfRemoved = (message: Uuid): string => `${REMOVED}/${message}`;
-const keyOfDeleted = (account: Uuid, message: Uuid): string => `deleted/${account}/${message}`;
 
 /** Why reading stands still before a place. */
 export type Halt =
@@ -522,7 +523,7 @@ export class Reader {
     if (known === null) {
       // The same one, and no other text under its id.
       const deleted = await move.get('notes', keyOfDeleted(from.account, message));
-      if (deleted === contentHash || deleted === TAKEN_BACK) return;
+      if ([contentHash, TAKEN_BACK, OF_THE_COPY].includes(deleted as never)) return;
     }
     const there = move.chat(chat);
     const then = known === null ? await this.#standsThen(move, chat, from.account, content) : null;
@@ -626,9 +627,9 @@ export class Reader {
     if (!isBack || writtenAt > self.since) return null;
     if (now - writtenAt > CLIENT_PACE.wordsAgainSeconds + CLIENT_PACE.newIdAfterSeconds)
       return null;
-    const { clearedAt = null, isCopyCleared = false } = move.chat(chat) ?? {};
-    // Deleted since this device came back, maybe before it knew of any text: all of then is gone with it.
-    if (isCopyCleared || writtenAt <= (clearedAt ?? 0)) return 'deleted';
+    // Deleted on a device of before. What was deleted here is known by its name, and nothing else is gone with it:
+    // this one may never have been on a screen.
+    if (writtenAt <= (move.chat(chat)?.clearedThen ?? 0)) return 'deleted';
     const next = lines.findIndex(({ line }) => line.type === 'text' && line.time > writtenAt);
     if (next < 0) return { time: writtenAt };
     const above = lines[next - 1];
@@ -899,7 +900,7 @@ export class Reader {
       const stands = Math.floor(isText ? (line.standsAt ?? line.place ?? order) : line.place);
       if (stands <= place || (here && isText && line.place === null)) {
         move.put('texts', key, chat, order, null);
-        if (isText) clearedAt = Math.max(clearedAt, line.time);
+        if (isText && !isOwn(line)) clearedAt = Math.max(clearedAt, line.time);
         if (isText && line.message === row.last?.message) isLastGone = true;
         if (isText && row.kind === 'dm') this.#stillRemoved(move, row, line);
         if (isText && isOwn(line) && line.state !== 'sending') {
@@ -908,6 +909,9 @@ export class Reader {
         if (isText && line.contentHash !== null) {
           const name = keyOfDeleted(line.from.account, line.message);
           move.put('notes', name, DELETED, line.time, line.contentHash);
+        } else if (isText && !isOwn(line)) {
+          const name = keyOfDeleted(line.from.account, line.message);
+          move.put('notes', name, DELETED, line.time, OF_THE_COPY);
         } else if (isText && isOwn(line) && (line.state !== 'sending' || line.stood != null)) {
           // Its place was not read yet, or it was to go once more: it may still come from the server.
           move.put('notes', keyOfDropped(line.message), DROPPED, this.#now(), true);
@@ -955,20 +959,7 @@ export class Reader {
       move.put('notes', keyOfDropped(message), DROPPED, this.#now(), true);
       const text = await move.ownText(message);
       if (text?.chat !== chat) continue;
-      move.put('texts', text.key, chat, 0, null);
-      const last = move.chat(chat)?.last;
-      if (last?.message !== message) continue;
-      const before = (await move.lines(chat)).findLast(
-        ({ line }) => line.type === 'text' && line.place !== null && line.message !== message,
-      )?.line;
-      if (before?.type !== 'text' || before.place === null) {
-        move.changeChat(chat, { last: null, isCleared: true });
-        continue;
-      }
-      const { from, time, place, content } = before;
-      move.changeChat(chat, {
-        last: { message: before.message, from: from.account, time, place, content },
-      });
+      await move.takeAway(chat, text);
     }
   }
   /**
