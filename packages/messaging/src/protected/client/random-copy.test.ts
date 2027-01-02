@@ -160,6 +160,11 @@ async function run(seed: number): Promise<void> {
   faults = 0;
   for (const device of [ben, ...alive()]) await open(device);
   for (let hour = 0; hour < 4; hour += 1) await world.pass(3_600);
+  // Six hours after it came a browser looks at the copy once more. One that began just now may finish.
+  const sinces = await Promise.all(
+    alive().map(async (device) => (await device.engine.places.copy()).waitsSince),
+  );
+  if (sinces.some((since) => since !== null && since > office.now - 60)) await world.pass(600);
   // Nothing says that something waits while nobody works on it.
   for (const device of alive()) expect((await device.engine.places.copy()).waitsSince).toBe(null);
   const truth = wordsIn(await ben.reads(chat));
