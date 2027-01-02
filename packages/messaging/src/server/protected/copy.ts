@@ -314,7 +314,9 @@ export async function judgeCopy(
   const current = await holdCopy(tx, list.account);
   const isAside = current !== null && (isReset || losesPasskeys(list));
   if (copy === null) {
-    return { ok: true, step: { current, isAside, keys: null, isDue: false } };
+    // Whoever comes without one would never get one: nobody else knows that it is missing.
+    const isDue = idsWithKey(list).includes(list.newest.device);
+    return { ok: true, step: { current, isAside, keys: null, isDue } };
   }
   const refuse = (judged: Judged): { ok: true; step: CopyStep } | Judged =>
     isReset || goesWith(list.newest) !== null || isByPasskey(list)

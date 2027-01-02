@@ -729,6 +729,17 @@ describe('the keys of a copy', () => {
     expect(await read(one, { device: comer })).toMatchObject([{ version: 2, isDue: true }]);
   });
 
+  it('are due where somebody comes without one, and the next ones are for that device too', async () => {
+    const { one, key } = await withCopy();
+    const comer = randomUUID();
+    expect(await sign(one, { action: 'add', device: comer, by: key })).toMatchObject({ ok: true });
+    expect(await read(one, { device: comer })).toEqual([]);
+    expect(await read(one)).toMatchObject([{ version: 1, isDue: true }]);
+    expect(await write(one, piece(0, 2, 1, 2))).toMatchObject(no('copy_missing'));
+    expect(await turn(one, turned(2, idOf(one), key, comer))).toEqual({ ok: true });
+    expect(await read(one, { device: comer })).toMatchObject([{ version: 2, isDue: false }]);
+  });
+
   it('are never those of now for a removed passkey, whatever is sealed to it', async () => {
     const { one, key } = await withCopy();
     // The seal is there, and it is not what holds it back.
@@ -1024,7 +1035,8 @@ describe('the pieces of a copy', () => {
   it('that two devices bring at once are those of the first', async () => {
     const { one, key } = await withCopy();
     const tablet = randomUUID();
-    await sign(one, { action: 'add', device: tablet, by: key });
+    const copy = { version: 1, from: 1, keys: keysFor(5, tablet) };
+    await sign(one, { action: 'add', device: tablet, by: key, copy });
     const mine = await hold(one, { number: 1 });
     const again = await hold(one, { number: 1 });
     const theirs = await hold(one, { number: 1, device: tablet });
@@ -1307,7 +1319,7 @@ describe('what no device of the list sealed', () => {
     }
 
     // Somebody comes onto the list meanwhile.
-    const { entry, passkey } = await addPasskey(core, 2, SECONDS);
+    const { entry, passkey, copy } = await addPasskey(core, 2, SECONDS);
     const entered = await db().transaction((tx) =>
       addEntry(tx, {
         accountId: one.account,
@@ -1315,6 +1327,7 @@ describe('what no device of the list sealed', () => {
         entry,
         expected: 2,
         passkey: { credential: bytes(9, 2), sealed: passkey.sealed },
+        copy,
         now: NOW,
       }),
     );

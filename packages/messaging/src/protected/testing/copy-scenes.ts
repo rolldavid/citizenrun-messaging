@@ -154,6 +154,40 @@ export function copyScenes(newWorld: () => Any, empty: (world: Any, chat: Uuid) 
     );
   });
 
+  describe('a browser that is let in while the key of the copy is not settled', () => {
+    it('gets one all the same, and what is written there alone is in the copy', async () => {
+      const all = await talk();
+      const { world, old, ben, chat } = all;
+      const phone = await connect(all);
+      // It goes by itself, and the other one makes the next key without ever hearing that it arrived.
+      const isOfOld = isFor(old);
+      let hasTurned = false;
+      world.office.fault = (route, device) => {
+        if (!isOfOld(route, device)) return null;
+        if (hasTurned) return 'lost';
+        hasTurned = route === 'POST /chat-copy';
+        return hasTurned ? 'unanswered' : null;
+      };
+      await chatsOf(phone.engine).leave({ withoutCopy: true });
+      phone.kill();
+      await ben.write(chat, 'three');
+      await world.pass(600);
+      expect(hasTurned).toBe(true);
+      const browser = await connect(all);
+      world.office.fault = () => null;
+      await ben.write(chat, 'four');
+      await world.pass(2 * HOUR);
+      old.kill();
+      await browser.write(chat, 'five');
+      await world.pass(2 * HOUR);
+      expect(await told(browser)).toMatchObject({ state: 'ready', isBehind: false });
+      const has = await textsOf(browser, chat);
+      expect(has).toContain('five');
+      const fresh = await back(all, [browser]);
+      expect(await textsOf(fresh, chat)).toEqual(expect.arrayContaining(has));
+    });
+  });
+
   describe('whoever comes back with a passkey alone', () => {
     it('is told nothing when everything is there', async () => {
       const all = await talk();

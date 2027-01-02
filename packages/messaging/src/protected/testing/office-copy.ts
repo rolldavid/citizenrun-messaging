@@ -160,6 +160,9 @@ export class OfficeCopies {
         if (!isKept) throw error;
         isDue = true;
       }
+    } else {
+      // Whoever comes without a key gets one with the next version.
+      isDue = list.some(({ device }) => device === newest.device);
     }
 
     const now = this.#now();
