@@ -26,7 +26,7 @@ import { Errands, putErrand } from './errands.ts';
 import type { Errand } from './errands.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
-import { isShown, maySend, namesBefore, readOwnWord } from './content.ts';
+import { isShown, maySend, readOwnWord, sentNow } from './content.ts';
 import { Kept, neverOpened } from './kept.ts';
 import type { Move } from './kept.ts';
 import { requestOf } from './link-code.ts';
@@ -341,6 +341,8 @@ export class Engine {
       now,
       ownNote: (move, text) => this.#ownWord(move, text),
       hasMissed: (move, chat, since) => this.#again.sayAgain(move, chat, since),
+      hasReturned: (move, chat, place, device) =>
+        this.#again.hasReturned(move, chat, place, device),
     });
     this.#devices = new DeviceSetup({
       ...{ core, kept, store: host.store, post, now, mayBegin },
@@ -755,6 +757,7 @@ export class Engine {
       }
       return Promise.resolve();
     });
+    await this.#followReturns();
     let renewals = 0;
     const work = [...this.#kept.chats.values()].map((row) => {
       const isDue = this.#isRenewalDue(row);
@@ -2061,10 +2064,7 @@ export class Engine {
       const before = await this.#kept.outgoing(chat);
       const again = {
         ...{ chat, message: sentAgainAs, files, replyTo, writtenFor },
-        content:
-          content.t === 'text'
-            ? { ...content, again: namesBefore({ message, mark: markOf(text) }, content) }
-            : content,
+        content: content.t === 'text' ? sentNow({ message, mark: markOf(text) }, content) : content,
       };
       await this.#put(move, again, (before.at(-1)?.number ?? 0) + 1);
       return chat;
@@ -2375,8 +2375,11 @@ export class Engine {
       // Counted in another chat it says nothing here: seen a little later is no harm, seen by nobody is.
       const place = this.#kept.orderIn(chat, upTo);
       // One that waits does not tell which of the others were there to be seen.
-      if (place === null || place >= UNPLACED || place <= row.readPlace) return false;
-      await this.#seen(move, chat, place);
+      if (place === null || place >= UNPLACED) return false;
+      if (place <= row.readPlace && row.unread === 0) return false;
+      if (place > row.readPlace) await this.#seen(move, chat, place);
+      // One that came late may stand above what was read before.
+      else await this.#countUnread(move, chat, row.readPlace);
       const message = await this.#newestSeen(move, chat, row.readPlace);
       if (message !== null) this.#reader.hasRead(move, chat, message);
       return row.kind === 'dm';
@@ -2397,7 +2400,9 @@ export class Engine {
     const unread = others.filter(({ line }) => line.type === 'text' && isOnScreen(line)).length;
     // Behind the last one that is shown there may be one that is not, and was read all the same.
     // The lines of a chat this one has followed stand below 0.
-    const last = unread === 0 ? (others.at(-1)?.order ?? readPlace) : readPlace;
+    // So was one that came late and stands above it, by the time it was written.
+    const newest = move.chat(chat)?.newestOther?.place ?? 0;
+    const last = unread === 0 ? Math.max(others.at(-1)?.order ?? readPlace, newest) : readPlace;
     move.changeChat(chat, { readPlace: Math.max(readPlace, last), unread });
   }
   /** The newest text of the other one that was seen, above the place seen before. */
@@ -2508,6 +2513,7 @@ export class Engine {
         const done = await step();
         steps += 1;
         if (done === 'nothing_left') {
+          if (await this.#goesOn(chat)) continue;
           this.#waitsNoMore(chat);
           return;
         }
@@ -2538,6 +2544,45 @@ export class Engine {
     }
   }
 
+  /**
+   * The list of the other one is another than the chat goes by, and a text of this person has no answer: a device
+   * may have come back in the place of the one that had it. The chat follows their list although nobody writes.
+   * Once it has, nothing more is done until their list moves again.
+   */
+  async #followReturns(): Promise<void> {
+    const rows = [...this.#kept.chats.values()].filter(
+      (row) =>
+        row.kind === 'dm' &&
+        row.status?.state === 'active' &&
+        row.newestLists > row.lists &&
+        row.trouble === null &&
+        row.pending === null &&
+        row.takenAt === null &&
+        !row.wantsChange &&
+        !row.isOver &&
+        !row.waitsForYes &&
+        !isAsked(row),
+    );
+    for (const row of rows) {
+      await this.#kept.still(row, async (move, now) => {
+        const from = this.#host.now() - CLIENT_PACE.wordsAgainSeconds;
+        const all = await unanswered(move, now);
+        if (all.some(({ line }) => line.time >= from)) {
+          move.changeChat(row.chat, { wantsChange: true });
+        }
+      });
+    }
+  }
+  /** The next few texts for somebody who came back, when it is time for them. */
+  async #goesOn(chat: Uuid): Promise<boolean> {
+    const row = this.#kept.chats.get(chat);
+    if (row?.goesOnAt == null || row.status?.state !== 'active' || row.trouble !== null)
+      return false;
+    const isAny = await this.#kept.move((move) => this.#again.goOn(move, chat));
+    const next = this.#kept.chats.get(chat)?.goesOnAt ?? null;
+    if (next !== null) this.#roundIn(Math.max(1, next - this.#host.now()));
+    return isAny;
+  }
   /**
    * A chat whose texts wait is looked at again after a pause that grows, whatever they wait for: nothing
    * in this makes a device ask, or encrypt, every few seconds for hours. What the person does, or what
@@ -4174,7 +4219,9 @@ export class Engine {
         move.put('texts', keyOfNote(note), to, order - above, note);
       } else if (line.place !== null) {
         const place = line.place - above;
-        move.putText({ ...withoutGivenPlace(line), chat: to, place }, place);
+        const { standsAt } = line;
+        const stands = standsAt === undefined ? {} : { standsAt: standsAt - above };
+        move.putText({ ...withoutGivenPlace(line), chat: to, place, ...stands }, place);
       } else if (!outgoing.has(line.message)) {
         // The server had it, and its place was never read: it stays among those it was written with.
         move.putText({ ...line, chat: to }, order - above);
@@ -4539,6 +4586,11 @@ export class Engine {
   async #moveTexts(move: Move, from: Uuid, to: Uuid, up = 0): Promise<void> {
     if (!hasSamePeople(move, from, to)) return;
     await this.#again.putTogether(move, from, to, null);
+    // What was deleted in the one before stays deleted, also where its author sends it once more.
+    const [was, now] = [move.chat(from), move.chat(to)];
+    const clearedAt = Math.max(was?.clearedAt ?? 0, now?.clearedAt ?? 0);
+    if (clearedAt > 0) move.changeChat(to, { clearedAt });
+    if (was?.isCopyCleared === true) move.changeChat(to, { isCopyCleared: true });
     move.leaveFor(from, to, up);
   }
   /**

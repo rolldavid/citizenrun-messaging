@@ -128,6 +128,14 @@ export const CLIENT_PACE = {
    */
   wordsAgainSeconds: 30 * 24 * 3_600,
   wordsAgainAtOnce: 50,
+  /**
+   * Somebody came back with a passkey: what they may not have read goes once more by itself, so many at once and
+   * so long after the ones before. A text that is written meanwhile waits for these few at most.
+   */
+  returnedAtOnce: 3,
+  returnedAgainSeconds: 20,
+  /** And so many of the newest for one return. The others say that they may not have been read. */
+  returnedMost: 200,
   /** So often a word goes once more because the other one missed something. */
   wordsAgainMost: 3,
   /**

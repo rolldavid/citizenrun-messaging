@@ -17,6 +17,7 @@ function chatFrom(note: OwnChatNote): ChatRow | null {
     ...newChat(chat, kind),
     ...{ people, isRequest, waitsForYes, readPlace },
     isAccepted: !waitsForYes,
+    ...(note.clearedAt == null ? {} : { clearedAt: note.clearedAt }),
     outside: { period, place: 0 },
   };
 }

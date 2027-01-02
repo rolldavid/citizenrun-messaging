@@ -81,6 +81,10 @@ export type ChatRow = {
   last: LastLine | null;
   /** Something of this person may be on its way there. */
   hasOutgoing: boolean;
+  /** Texts here are to go once more by themselves (`goesTo`), the next of them at this time. */
+  goesOnAt?: UnixSeconds | null;
+  /** When the newest text was written that was deleted here with the conversation. */
+  clearedAt?: UnixSeconds | null;
   unread: number;
   readPlace: number;
   /** The newest text of somebody else that this device holds. */
@@ -335,6 +339,12 @@ export type TextRow = {
   sentAgainAs?: Uuid;
   /** Its author has sent it before, and the text from then is shown here. This one is not. */
   isRepeat?: true;
+  /** The order of its line, where that is not its place in the chat: it was written long before it came there. */
+  standsAt?: number;
+  /** Of an own text: it is to go once more by itself, for this device that came back with a passkey. */
+  goesTo?: Uuid;
+  /** The devices for which it has gone so, under this id or one before. */
+  wentTo?: readonly Uuid[];
   /** Where it stands in its chat while it waits to go once more: there again, should it not go. */
   stood?: {
     chat: Uuid;
@@ -361,6 +371,17 @@ export function withoutGivenPlace(line: TextRow): TextRow {
 }
 /** Nobody can say any more from which device a text of the sealed copy came. */
 export const NO_DEVICE: Uuid = '00000000-0000-0000-0000-000000000000';
+/** Where a text stands in its chat, and not on the screen. */
+export const placeIn = ({ order, line }: { order: number; line: TextRow }): number =>
+  line.standsAt === undefined ? order : (line.place ?? order);
+/** It goes no more by itself. */
+export function staysHere(line: TextRow): TextRow {
+  const row = { ...line };
+  delete row.goesTo;
+  return row;
+}
+/** A little below the one it stands for, or below the line before it. */
+export const BELOW = 0.000_01;
 export const AGAIN = 'again';
 /** Under which id somebody has sent a text a second time that is not here. */
 export const keyOfAgain = (by: Uuid, message: Uuid): string => `${AGAIN}/${by}/${message}`;

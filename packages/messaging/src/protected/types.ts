@@ -1049,6 +1049,11 @@ export type ProtectedContent =
       body: string | null;
       files: readonly ProtectedFile[];
       again?: readonly TextBefore[];
+      /**
+       * It goes once more by itself, for a device that came back with a passkey: when it was written. There it stands
+       * at that time. Without it, it is a text of now.
+       */
+      writtenAt?: UnixSeconds;
     } & Stored)
   /** `user`: the profile of a member. Where a press leads is built from kind, slug and id alone. */
   | {

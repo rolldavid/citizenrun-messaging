@@ -84,27 +84,39 @@ describe('somebody who comes back with a passkey', () => {
     expect(chats.map(({ isRequest }) => isRequest).toSorted()).toEqual([false, true]);
   });
 
-  it('may delete a conversation before its texts are there, and it stays deleted', async () => {
-    const { ann, ben, chat } = await talk();
-    ann.kill();
-    world.office.fault = (route) => (route === 'GET /chat-copy/pieces' ? 'lost' : null);
-    const fresh = await world.device('ann', 'New browser');
-    await fresh.engine.places.comeBack(fresh.touch(1), null).catch(() => undefined);
-    let answered = 0;
-    // The people and the chats come, and the texts do not.
-    world.office.fault = (route) =>
-      route === 'GET /chat-copy/pieces' && answered++ > 0 ? 'lost' : null;
-    await fresh.engine.sync();
-    await world.settled();
-    expect(await fresh.reads(chat)).toEqual([]);
-    await fresh.engine.deleteChat(fresh.shown(chat));
-    world.office.fault = () => null;
-    await world.pass(3_600);
-    expect(await fresh.reads(chat)).toEqual([]);
-    await ben.write(chat, 'three');
-    await world.pass(600);
-    expect(await fresh.reads(chat)).toEqual(['other: three']);
-  });
+  it.each([false, true])(
+    'may delete a conversation before its texts are there, and it stays deleted (the chat was lost: %s)',
+    async (isLost) => {
+      const { ann, ben, chat } = await talk();
+      // What is of today goes again under its own id when a chat is lost.
+      await world.pass(2 * 86_400);
+      ann.kill();
+      world.office.fault = (route) => (route === 'GET /chat-copy/pieces' ? 'lost' : null);
+      const fresh = await world.device('ann', 'New browser');
+      await fresh.engine.places.comeBack(fresh.touch(1), null).catch(() => undefined);
+      let answered = 0;
+      // The people and the chats come, and the texts do not.
+      world.office.fault = (route) =>
+        route === 'GET /chat-copy/pieces' && answered++ > 0 ? 'lost' : null;
+      await fresh.engine.sync();
+      await world.settled();
+      expect(await fresh.reads(chat)).toEqual([]);
+      await fresh.engine.deleteChat(fresh.shown(chat));
+      if (isLost) {
+        // The chat that follows it knows as well that it was deleted.
+        world.office.chats.delete(chat);
+        await fresh.write(chat, 'from now on');
+        await world.pass(60);
+      }
+      world.office.fault = () => null;
+      await world.pass(3_600);
+      const mine = isLost ? ['me: from now on'] : [];
+      expect(await fresh.reads(chat)).toEqual(mine);
+      await ben.write(chat, 'three');
+      await world.pass(600);
+      expect(await fresh.reads(chat)).toEqual([...mine, 'other: three']);
+    },
+  );
 
   it.each([true, false])(
     'may delete it before the server has named it (was read: %s)',

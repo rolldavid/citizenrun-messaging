@@ -219,7 +219,7 @@ export class Move {
         throw new ProtectedError('binding_mismatch');
       }
     }
-    this.put('texts', row.key, row.chat, order, row);
+    this.put('texts', row.key, row.chat, row.standsAt ?? order, row);
   }
   outgoing(message: Uuid): Promise<OutgoingRow | null> {
     return this.get('outgoing', message) as Promise<OutgoingRow | null>;
