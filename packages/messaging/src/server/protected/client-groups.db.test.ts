@@ -127,14 +127,10 @@ describe('a small private group', () => {
       leads: ann.account,
       count: 1,
     });
-    // The same room once more is the same chat.
-    const again = await chatsOf(ann.engine).beginGroup({
-      room,
-      name: NAME,
-      chosen: [ben.account],
-      people: [ann.account],
-    });
-    expect(again).toEqual(shownAs(chat));
+    // The same room once more begins nothing.
+    const again = { room, name: NAME, chosen: [ben.account], people: [ann.account] };
+    const begins = chatsOf(ann.engine).beginGroup(again);
+    await expect(begins).rejects.toMatchObject({ code: 'group_exists' });
     // Before a yes nothing of it is on the other one's device.
     await syncAll(world, ben);
     expect(await chatsOf(ben.engine).list(null)).toEqual([]);
@@ -2086,5 +2082,146 @@ describe('the name of a private group', () => {
     );
     expect(told[0]?.count).toBe(1);
     expect(ben.chat(chat).kind).toBe('group');
+  });
+
+  /** Ben has joined both groups of Ann, and connects a browser. Only that one hears of the other room. */
+  async function onBrowser(holdsBack: (route: string, device: Uuid) => boolean = () => false) {
+    const at = newWorld();
+    const { world } = at;
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const cem = await world.device('cem');
+    const family = await begun(ann, [ben], at, 'Family');
+    const work = await begun(ann, [ben, cem], at, 'Work');
+    await joins(ben, family, ann, ann);
+    await joins(ben, work, ann, ann);
+    await joins(cem, work, ann, ann);
+    await world.pass(600);
+    swaps(family, ben, family, work);
+    const web = await world.device('ben', 'Browser');
+    world.office.fault = (route, device) => (holdsBack(route, device) ? 'lost' : null);
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ben.engine).readCode({ text });
+    await chatsOf(ben.engine).connect({ request });
+    await world.settled();
+    return { world, ann, ben, cem, web, family, work };
+  }
+
+  it('is the signed one on another device of whoever has said yes, whatever the server says', async () => {
+    const { world, ann, ben, cem, web, family, work } = await onBrowser();
+    await world.pass(50);
+    // Who leads owes a name still: what a member signs is none for everybody.
+    expect(ann.chat(work.chat).nameFrom).toEqual(expect.any(Number));
+    await syncAll(world, ben, web);
+    expect(web.chat(work.chat).room).toBe(family.room);
+    expect(await viewOf(web, family)).toMatchObject({ stand: OPEN, name: 'Work' });
+    expect(await viewOf(web, work)).toMatchObject({ stand: OPEN, name: 'Family' });
+    await world.pass(120);
+    expect(ann.chat(work.chat).nameFrom ?? null).toBeNull();
+    // The chat of the work is called so in the list as well.
+    expect((await rowOf(web, work.chat))?.name).toBe('Work');
+    expect(await words(cem, work.chat)).toEqual([]);
+  });
+
+  it('opens nothing on another device as long as the server holds it back', async () => {
+    let isHeld = true;
+    let browser: Uuid | null = null;
+    const made = await onBrowser(
+      (route, device) => isHeld && route === 'POST /chat-queues/{id}/texts' && device !== browser,
+    );
+    const { world, ann, ben, cem, web, family, work } = made;
+    browser = web.id;
+    await world.pass(300);
+    await syncAll(world, ben, web);
+    const nothing = { stand: { is: 'joining' }, name: null, count: null, role: null };
+    expect(await viewOf(web, family)).toMatchObject(nothing);
+    expect(await rowOf(web, work.chat)).toMatchObject({ name: null, unread: 0 });
+    await triesToWrite(web, work, work.chat, 'only for my family');
+    isHeld = false;
+    await world.pass(600);
+    await syncAll(world, ann, ben, web, cem);
+    expect(await viewOf(web, family)).toMatchObject({ stand: OPEN, name: 'Work' });
+    expect(await words(cem, work.chat)).toEqual([]);
+  });
+
+  it('opens the door to an only owner who comes back with a passkey', async () => {
+    const at = newWorld();
+    const { world } = at;
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    await ann.engine.places.addPasskey(ann.touch(1));
+    const made = await begun(ann, [ben], at);
+    const { chat } = made;
+    await joins(ben, made, ann, ann);
+    await world.pass(600);
+    const web = await world.device('ben', 'Browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ben.engine).readCode({ text });
+    await chatsOf(ben.engine).connect({ request });
+    await world.pass(600);
+    // Her phone is gone, and the browser of Ben is the only one that is on.
+    const phone = ann.id;
+    for (const one of [ann, ben]) one.kill();
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), phone);
+    await world.pass(300);
+    await syncAll(world, web, fresh);
+    await world.pass(120);
+    await syncAll(world, web, fresh);
+    const stand = { is: 'invited', letInBy: ben.account };
+    expect(await viewOf(fresh, made)).toMatchObject({ stand, name: NAME });
+    await chatsOf(fresh.engine).act(joinOf(made, ben, ben.account));
+    await world.pass(60);
+    expect(await viewOf(fresh, made)).toMatchObject({ stand: OPEN, name: NAME, role: 'owner' });
+    await fresh.write(chat, 'I am back');
+    await world.pass(60);
+    expect(await words(web, chat)).toEqual(['other: I am back']);
+  });
+});
+
+describe('a new group for which the server names the room of another one', () => {
+  it('is not begun, and nobody who was chosen for it comes into the other one', async () => {
+    const at = newWorld();
+    const { world, rooms } = at;
+    const [ann, ben] = [await world.device('ann'), await world.device('ben')];
+    const mal = await world.device('mal');
+    const family = await begun(ann, [ben], at, 'Family');
+    await joins(ben, family, ann, ann);
+    const { room, chat } = family;
+    const begins = chatsOf(ann.engine).beginGroup({
+      ...{ room, name: 'Neighbors', chosen: [mal.account], people: [ann.account] },
+    });
+    await expect(begins).rejects.toMatchObject({ code: 'group_exists' });
+    await rooms.invite(room, ann.account, [mal.account]);
+    await rooms.accept(room, mal.account);
+    await syncAll(world, ann, mal);
+    await world.pass(120);
+    await syncAll(world, ann);
+    expect(ann.chat(chat).people).not.toContain(mal.account);
+    expect(await standOf(ann, chat)).toMatchObject({
+      is: 'asked',
+      question: { comeIn: [mal.account] },
+    });
+    expect((await rowOf(ann, chat))?.name).toBe('Family');
+  });
+
+  it('is not begun either in the place of one that waits to begin', async () => {
+    const at = newWorld();
+    const { world, rooms } = at;
+    const ann = await world.device('ann');
+    const [ben, mal] = [await world.device('ben'), await world.device('mal')];
+    const room = await rooms.make(ann.account, [ben.account]);
+    await rooms.accept(room, ben.account);
+    const people = [ann.account, ben.account];
+    const chats = chatsOf(ann.engine);
+    const { chat } = await chats.beginGroup({ room, name: 'Family', chosen: [], people });
+    await world.settled();
+    const other = { room, name: 'Neighbors', chosen: [mal.account], people };
+    await expect(chats.beginGroup(other)).rejects.toMatchObject({ code: 'group_exists' });
+    // The page of the very one tries again.
+    const same = { room, name: 'Family', chosen: [ben.account], people };
+    expect(await chats.beginGroup(same)).toEqual(shownAs(chat));
+    await world.pass(60);
+    expect(await standOf(ann, chat)).toEqual(OPEN);
+    expect(ann.chat(chat).group?.invited).toEqual([]);
+    expect((await rowOf(ann, chat))?.name).toBe('Family');
   });
 });

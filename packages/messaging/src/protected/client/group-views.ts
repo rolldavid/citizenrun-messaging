@@ -1,5 +1,5 @@
 import type { RosterMember, Uuid } from '../types.ts';
-import { isShutGroup } from './rows.ts';
+import { isNameless, isShutGroup } from './rows.ts';
 import type { ChatOnScreen, ChatRow, GroupRoles, SignedName } from './rows.ts';
 
 // What a screen draws of a private group beside the chat itself, and what it may say about one. Names, pictures
@@ -37,7 +37,7 @@ export type GroupView = {
   /**
    * What the group is called, signed by those who lead it. This is the one to show, whatever the server calls the
    * room. While `stand` is `invited` or `joining`: as the person in `letInBy` has signed it, and null before they
-   * have. Null: nobody has signed one that this device knows of, and the name of the room is all there is.
+   * have. Null: no name is signed here that counts. What the server calls the room is its word alone then.
    */
   name: string | null;
 };
@@ -184,6 +184,7 @@ function standIn(row: ChatRow): GroupStand {
   if (isLeaving === true) return { is: 'leaving' };
   // One whose keys came to an end here is let in again by a device of whoever leads.
   if (status?.state === 'broken') return { is: 'waiting' };
+  if (isNameless(row)) return { is: 'joining' };
   if (status === null && !isNew) return { is: 'joining' };
   // A yes to a period that could not be fetched yet: it comes by itself.
   if (asked !== null && asked.period !== null) return { is: 'joining' };
@@ -195,7 +196,8 @@ function standIn(row: ChatRow): GroupStand {
 export function groupView(row: ChatRow, self: Uuid): GroupView {
   const { status, group = null, people, isNew } = row;
   // What a group says of itself is no word of whoever invited: the page has what the room says.
-  const isIn = (status !== null || isNew) && group !== null && !isShutGroup(row);
+  const isIn =
+    (status !== null || isNew) && group !== null && !isShutGroup(row) && !isNameless(row);
   const stand = standIn(row);
   const isShut = isShutGroup(row) && stand.is !== 'out';
   return {
@@ -203,6 +205,8 @@ export function groupView(row: ChatRow, self: Uuid): GroupView {
     role: isIn ? roleIn(group, self) : null,
     leads: isIn ? group.owner : null,
     count: isIn ? people.length : null,
-    name: isShut ? standsFor(row).name : (row.name ?? row.roomName ?? null),
+    name: isShut
+      ? standsFor(row).name
+      : (row.name ?? (isNameless(row) ? null : row.nameBefore) ?? null),
   };
 }

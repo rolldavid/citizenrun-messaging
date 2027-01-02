@@ -983,7 +983,7 @@ export class Reader {
       newestOther,
       unread,
       isOver: row.isOver || isAsked(row),
-      ...(row.kind === 'group' ? { roomName: null } : {}),
+      ...(row.kind === 'group' ? { nameBefore: null } : {}),
       // Whoever is still in the group goes on knowing what it is called.
       ...(hasGone ? { name: null } : {}),
     });

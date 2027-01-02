@@ -75,6 +75,8 @@ import {
   isAsked,
   isInAgain,
   isInvited,
+  isNameless,
+  isShutGroup,
   isDeclined,
   isPair,
   isSameEnvelope,
@@ -2182,6 +2184,8 @@ export class Engine {
       const row = move.chat(chat);
       if (row === null) throw new ProtectedError('unknown_chat');
       this.#mustBeAs(input.chat, row);
+      // Nobody knows yet which group it is, and the page has no bar.
+      if (isShutGroup(row) || isNameless(row)) throw new AskedError('not_allowed');
       // Whoever writes has read what stands there now, and not what comes before the text goes out.
       const { newestOther } = row;
       const isRead = newestOther !== null && newestOther.place > row.readPlace;
@@ -3031,7 +3035,10 @@ export class Engine {
     }
     const isHeld = next?.sealed?.isBack === true && now.status.waitsFor.length > 0;
     // What was typed waits behind the question. A text the server may have already goes on.
-    const isShut = now.asked != null || (now.takenOut ?? []).length > 0;
+    const isShut =
+      now.asked != null ||
+      (now.takenOut ?? []).length > 0 ||
+      (isNameless(now) && next !== undefined && isShown(next.content));
     if (next?.sealed === null && !isRenewal && !now.wantsChange && isShut) {
       throw new Waits('group');
     }

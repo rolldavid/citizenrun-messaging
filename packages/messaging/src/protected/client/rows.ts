@@ -170,8 +170,8 @@ export type ChatRow = {
   group?: GroupRoles;
   /** Of a group: this person has said in it that they leave. */
   isLeaving?: boolean;
-  /** Of a group: what the application said last that its room is called. The server's word, and no claim of the keys. */
-  roomName?: string | null;
+  /** Of a group: what it was called, by its people, when this person was in it before. */
+  nameBefore?: string | null;
   /**
    * Of a group this device cannot follow any more: since when, and the keys with which it asks to be taken
    * in again. `at`: when the server heard of it, null before.
@@ -324,6 +324,17 @@ export const NO_YES: Partial<ChatRow> = {
 };
 export const isShutGroup = ({ kind, status, waitsForYes }: ChatRow): boolean =>
   kind === 'group' && status !== null && waitsForYes;
+/**
+ * A group this person is in, and nobody whose word counts has signed here what it is called. The server could show it
+ * under the room of another one. Nothing of it is given out, and nothing is written to it.
+ */
+export const isNameless = ({ kind, status, waitsForYes, isOutside, name }: ChatRow): boolean =>
+  kind === 'group' &&
+  status !== null &&
+  status.state !== 'out' &&
+  !waitsForYes &&
+  isOutside !== true &&
+  name === null;
 /** A group they said no to, or were asked into and are not any more, and have never been in. */
 export const isPassedGroup = ({ kind, waitsForYes, ...row }: ChatRow): boolean =>
   kind === 'group' &&

@@ -236,6 +236,10 @@ export class Groups {
     const chosen = ask.chosen.filter((one) => one !== self);
     const chat = await this.#kept.move((move) => {
       const known = this.#chatOf(room);
+      // Which room a new group has is the server's word. Who was chosen for this one comes into no other.
+      const isThis = (row: ChatRow): boolean =>
+        row.isNew && (row.name === null || row.name === lineOf(ask.name));
+      if (known !== null && !isThis(known)) throw new AskedError('group_exists');
       const chat = known?.chat ?? this.#with.newId();
       if (known === null) {
         const group = { owner: self, admins: [], invited: [] };
@@ -243,19 +247,17 @@ export class Groups {
         move.putChat({ ...newChat(chat, 'group'), ...isMine, room, group, people: [self] });
       }
       this.#isCalled(move, chat, ask.name);
-      if (known === null || known.isNew) {
-        const inside = people.filter((one) => one !== self);
-        const named: Room = {
-          lists: 0,
-          people: [self, ...inside].map((account) => ({
-            ...{ account, role: account === self ? 'owner' : 'member' },
-            ...{ identity: null, number: null, devices: [], absent: [], stopped: null },
-          })),
-          invited: chosen.filter((one) => !inside.includes(one)),
-        };
-        move.put('notes', `${ROOMS}/${chat}`, ROOMS, 0, named);
-        if (known?.isRoomOther === true) move.changeChat(chat, { isRoomOther: false });
-      }
+      const inside = people.filter((one) => one !== self);
+      const named: Room = {
+        lists: 0,
+        people: [self, ...inside].map((account) => ({
+          ...{ account, role: account === self ? 'owner' : 'member' },
+          ...{ identity: null, number: null, devices: [], absent: [], stopped: null },
+        })),
+        invited: chosen.filter((one) => !inside.includes(one)),
+      };
+      move.put('notes', `${ROOMS}/${chat}`, ROOMS, 0, named);
+      if (known?.isRoomOther === true) move.changeChat(chat, { isRoomOther: false });
       if (chosen.length > 0) {
         const made = { do: 'invite', chat: { kind: 'group', chat }, people: chosen } as const;
         this.#note(move, this.#with.newId(), made);
@@ -489,7 +491,7 @@ export class Groups {
     move.changeChat(chat, {
       ...{ status: null, pending: null, outside: { period, place }, trouble: null },
       ...{ isOutside: true, refusedAt: null, asked: null, declined: [], unread: 0 },
-      ...{ name: null, roomName: row.hasBeenIn === true ? (row.roomName ?? null) : null },
+      name: row.hasBeenIn === true ? (row.nameBefore ?? null) : null,
       last: last !== null && last.place < enteredAt ? last : null,
     });
   }
@@ -559,7 +561,7 @@ export class Groups {
       if (!row.waitsForYes) {
         const { place } = row.status;
         move.changeChat(chat, { leftAt: place });
-        await this.#with.tellOthers(move, leftNote(chat, place, row.name ?? row.roomName ?? null));
+        await this.#with.tellOthers(move, leftNote(chat, place, row.name));
       }
       if (row.waitsForYes || row.people.length < 2) return false;
       await this.#with.put(move, chat, message, { t: 'leave' });
@@ -578,14 +580,11 @@ export class Groups {
     throw new PostError('no_answer');
   }
 
-  /** What the room of a group is called. Kept for when the server does not say it any more, and nobody signs it. */
+  /** What the server calls the room of a group. Where the person has called it so here, the answer about that was lost. */
   async called({ room, name }: { room: Uuid; name: string }): Promise<void> {
     await this.#kept.move(async (move) => {
       const row = this.#chatOf(room);
-      if (row === null || row.roomName === name || isPassedGroup(row)) return;
-      move.changeChat(row.chat, { roomName: name });
-      // The person has called it so here, and the answer of the room was lost.
-      await this.#renames(move, row.chat, lineOf(name));
+      if (row !== null && !isPassedGroup(row)) await this.#renames(move, row.chat, lineOf(name));
     });
   }
 
@@ -643,6 +642,16 @@ export class Groups {
       this.#with.syncIn(pause);
     }
   }
+  /**
+   * Whether a name this person has signed counts for all who are in the group, or for their own devices: on one of
+   * those they have said yes to it.
+   */
+  #counts({ group }: ChatRow, { account }: DeviceRef): boolean {
+    return account === this.#self || this.#isLed(group, account);
+  }
+  #isLed(group: ChatRow['group'], account: Uuid): boolean {
+    return group !== undefined && roleIn(group, account) !== 'member';
+  }
   /** Somebody has signed the name. True: it is another one from here on, for everybody who is in the group. */
   named(move: Move, chat: Uuid, one: SignedName): boolean {
     const row = move.chat(chat);
@@ -651,11 +660,13 @@ export class Groups {
     if (isShut) {
       const others = (row.signed ?? []).filter(({ account }) => account !== one.account);
       move.changeChat(chat, { signed: [...others, one] });
-    } else if (row.nameFrom != null) move.changeChat(chat, { nameFrom: null });
-    const isLed = row.group !== undefined && roleIn(row.group, one.account) !== 'member';
+    } else if (row.nameFrom != null && this.#isLed(row.group, one.account)) {
+      // The word of a member is none for the devices of others that are in the group at once.
+      move.changeChat(chat, { nameFrom: null });
+    }
     // What is said again to those who came may be older than what the group is called by now.
     const counts = one.isNew || (row.name === null && !isShut);
-    if (!isLed || !counts || row.name === one.name) return false;
+    if (!this.#counts(row, one) || !counts || row.name === one.name) return false;
     move.changeChat(chat, { name: one.name });
     return !isShut && row.name !== null;
   }
@@ -736,7 +747,7 @@ export class Groups {
           ...NO_YES,
           ...{ letInBy, saidYes: yes !== null, agreedTo: before.agreedTo ?? null },
           // What it was called before was said to somebody who was in it then.
-          ...{ name: null, roomName: row.name ?? row.roomName ?? null },
+          ...{ name: null, nameBefore: row.name ?? row.nameBefore ?? null },
         }
       : NO_YES;
     const { invitedHere = [] } = move.chat(row.chat) ?? row;
@@ -860,7 +871,7 @@ export class Groups {
   ): void {
     const row = move.chat(chat);
     if (row?.kind !== 'group' || row.status === null || (row.enteredAt ?? 0) > leftAt) return;
-    move.changeChat(chat, { leftAt, roomName: name ?? row.roomName ?? null });
+    move.changeChat(chat, { leftAt, name: row.name ?? name });
   }
   /** What another device of this person has said yes to. It may be here before the group is, and stays. */
   saidElsewhere(move: Move, chat: Uuid, request: ChatRequest): void {
@@ -908,7 +919,9 @@ export class Groups {
   #isIn(move: Move, status: ChatBrief, agreed: string | null = null): void {
     move.stands(status.chat, status);
     const row = move.chat(status.chat);
-    const name = row === null ? null : (row.name ?? agreed ?? standsFor(row).name);
+    // Of a yes on another device it is not known to which name it was: somebody who let this one in could say any.
+    const signed = row?.signed?.findLast((one) => this.#counts(row, one)) ?? null;
+    const name = row?.name ?? agreed ?? signed?.name ?? null;
     const isSaid = { waitsForYes: false, isAccepted: true, isRequest: false, hasBeenIn: true };
     move.changeChat(status.chat, { ...isSaid, ...NO_YES, name });
   }

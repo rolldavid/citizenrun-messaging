@@ -102,7 +102,7 @@ export interface ProtectedChats {
   }) => Promise<null>;
   /**
    * What the server calls the room of a private group, whenever it names it. A group is called what is signed in it,
-   * and this is given back only where nothing is. Of a room without a chat here nothing is kept.
+   * and this is kept nowhere. It says that the room has taken a new name whose answer was lost.
    */
   sawGroup: (ask: { room: Uuid; name: string }) => Promise<null>;
   numbers: (ask: { person: Uuid }) => Promise<NumbersView>;
@@ -206,7 +206,8 @@ export interface ProtectedChats {
   /**
    * After the room was made, and whenever its owner opens a group whose `stand` is `notBegun`. `chosen`: whom
    * the person has picked with this very press. `people`: whom the room names as in it. The same room again
-   * gives the same chat.
+   * gives the same chat, as long as it waits to begin under the same name. Fails with `group_exists` when this device
+   * has another group for that room, or one that is begun already: nothing was begun then, and nobody invited.
    */
   beginGroup: (ask: {
     room: Uuid;

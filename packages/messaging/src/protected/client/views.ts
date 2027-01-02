@@ -31,6 +31,7 @@ import {
   hasMark,
   isAsked,
   isDeclined,
+  isNameless,
   isOnScreen,
   isPassedGroup,
   isShutGroup,
@@ -363,7 +364,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
   // Nobody has said yet who is in it.
   if (kind === 'dm' && other === null && row.status === null) return null;
   const waiting = row.hasOutgoing ? (await kept.waiting(chat)).findLast(isBubble) : undefined;
-  const isShut = isShutGroup(row);
+  const isShut = isShutGroup(row) || isNameless(row);
   let last: ChatView['last'] = null;
   if (waiting !== undefined) {
     const { message, time, content } = waiting;
@@ -444,7 +445,7 @@ export async function threadView(
   const view = row === undefined ? null : await chatView(kept, row);
   if (view === null) return null;
   const asked = before === null ? null : kept.orderIn(chat, before);
-  const isShut = row !== undefined && isShutGroup(row);
+  const isShut = row !== undefined && (isShutGroup(row) || isNameless(row));
   const order = isShut ? Math.min(asked ?? Infinity, row.enteredAt ?? 0) : asked;
   // Counted in a chat that is none of these two any more: there is no page before it here.
   if (before !== null && asked === null) return { chat: view, lines: [], hasBefore: false };
