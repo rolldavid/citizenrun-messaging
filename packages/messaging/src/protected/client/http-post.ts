@@ -192,7 +192,7 @@ const newsOf = (queue: QueueAnswer): ChatNews => ({
   otherRead: queue.otherRead,
   cleared: queue.cleared,
   isCleared: queue.isCleared,
-  asking: (queue.rejoins ?? [])
+  asking: queue.rejoins
     .filter(isAsking)
     .map(({ account, device, package: bytes }) => ({ account, device, package: bytesOf(bytes) })),
 });
