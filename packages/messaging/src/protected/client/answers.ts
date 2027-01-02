@@ -52,6 +52,8 @@ const QUEUE = shapedAs({
   isCleared: isYesOrNo,
   lists: isCount,
 });
+/** One that makes no sense asks for nothing. Nobody else's chat stands still for it. */
+export const isAsking = shapedAs({ account: isId, device: isId, package: isBytes });
 export const isQueue = (value: unknown): value is QueueAnswer => QUEUE(value);
 
 type FetchedQueue = ProtectedRoutes['POST /chat-queues/envelopes']['answer']['queues'][number];

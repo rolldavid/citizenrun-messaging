@@ -225,6 +225,8 @@ export class Engine {
   /** Chats this very application cannot read any further. The next one that is opened tries again. */
   readonly #needUpdate = new Set<Uuid>();
   readonly #heardOf = new Set<Uuid>();
+  /** Of a group this device waits to be taken into again: the newest change it has looked for itself in. */
+  readonly #changedAt = new Map<Uuid, number>();
   #isListening = false;
   readonly #noRenewalBefore = new Map<Uuid, UnixSeconds>();
   #round: Promise<void> | null = null;
@@ -813,6 +815,7 @@ export class Engine {
     }
     await this.#kept.move(async (move) => {
       await this.#noteOutside(move, news, isAllNamed);
+      for (const one of news) this.groups.hearsAsking(one);
       for (const one of news) {
         if (!this.#isHeard(one)) continue;
         await this.#hear(move, one);
@@ -872,7 +875,10 @@ export class Engine {
         const { chat } = one;
         const isIn = one.kind === 'group' && one.status?.state === 'active' && !one.waitsForYes;
         if (isIn && this.groups.isToLookAt(one)) this.#roomsToLookAt.add(chat);
-        const hasMoved = one.newestLists > one.lists || this.#roomsToLookAt.has(chat);
+        const hasMoved =
+          one.newestLists > one.lists ||
+          this.#roomsToLookAt.has(chat) ||
+          this.groups.askingIn(chat, one.status?.place ?? 0).length > 0;
         // A round that came in between has taken away the clock that was set for it.
         const pause = isIn ? this.groups.goesOnIn(one) : null;
         if (pause !== null && pause > 0) this.#roundIn(pause);
@@ -1698,6 +1704,14 @@ export class Engine {
   /** Reads one chat as far as it goes, and does what it asks for on the way. */
   async #read(chat: Uuid, arrived: readonly Arrived[]): Promise<void> {
     let tried: number | null = null;
+    const { kind, status = null, asksAgain = null } = this.#kept.chats.get(chat) ?? {};
+    // Somebody has changed a group that this device waits to be taken into again. It may have been for it.
+    const isWaiting = kind === 'group' && status?.state === 'broken' && asksAgain !== null;
+    const changed = arrived.findLast((one) => 'kind' in one && one.kind === 'change')?.place ?? 0;
+    if (isWaiting && changed > (this.#changedAt.get(chat) ?? 0)) {
+      this.#changedAt.set(chat, changed);
+      this.#wantRound();
+    }
     for (;;) {
       const halt = await this.#reader.read(chat, arrived);
       if (halt?.step !== 'update') await this.#isUpdated(chat);
@@ -2893,6 +2907,9 @@ export class Engine {
       await this.#letGo(next);
       return 'went';
     }
+    if (row.kind === 'group' && row.status?.state === 'broken' && row.isOutside !== true) {
+      return this.#asksAgain(row, next);
+    }
     if (isAsked(row)) {
       // Whatever has become of its group: before the person says yes nothing is sent or begun here.
       if (next === undefined) return 'nothing_left';
@@ -2933,8 +2950,6 @@ export class Engine {
       throw new Waits('later');
     }
     if (row.status.state === 'broken') {
-      // In a group others are still in it: one of them takes this device in again.
-      if (row.kind === 'group') throw new Waits('not_in');
       this.#mustPauseForPeriod(row);
       return tryOf(await this.#begin(row, null));
     }
@@ -3009,6 +3024,33 @@ export class Engine {
         move.changeChat(chat, { wantsChange: false });
     });
     return 'went';
+  }
+
+  /**
+   * A group this device cannot follow any more. The others are still in it, and a device of whoever leads takes this
+   * one in again with the keys it leaves there.
+   */
+  async #asksAgain(row: ChatRow, next: OutgoingRow | undefined): Promise<Done> {
+    const { chat, asksAgain: before = null } = row;
+    const now = this.#host.now();
+    if (before === null || (before.at ?? now) <= now - CLIENT_PACE.asksAgainSeconds) {
+      await this.#kept.still(row, async (move) => {
+        await this.#kept.open(chat);
+        const { package: bytes } = move.took(await this.#core.chats.askAgain(chat, now));
+        move.changeChat(chat, { asksAgain: { since: before?.since ?? now, at: null, bytes } });
+      });
+      return 'went';
+    }
+    if (before.at === null) {
+      await this.#post.askAgain(chat, before.bytes);
+      await this.#kept.still(row, (move) => {
+        move.changeChat(chat, { asksAgain: { ...before, at: now } });
+        return Promise.resolve();
+      });
+      return 'went';
+    }
+    if (next === undefined) return 'nothing_left';
+    throw new Waits('not_in');
   }
 
   /**

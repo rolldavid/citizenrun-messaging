@@ -777,6 +777,13 @@ export class Desk implements OfficeOfTests {
         tookInChat(await this.#rules.writes.startPeriod(tx, input));
         return this.#queue(tx, device, id);
       }),
+    'POST /chat-queues/{id}/rejoin': async (me, { id, body }) => {
+      await this.#as(me, async (tx, device) => {
+        const input = { queueId: id, device, package: bytesOf(body.package), now: this.#date() };
+        tookInChat(await this.#rules.writes.askAgain(tx, input));
+      });
+      return null;
+    },
     'GET /chat-queues/{id}/invitation': async (me, { id, query }) => {
       const at = await this.#at(me);
       const place = Number(query['place']);

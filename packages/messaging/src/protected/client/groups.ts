@@ -1,5 +1,6 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type {
+  DevicePackage,
   ChangeInput,
   ChatBinding,
   ChatBrief,
@@ -19,7 +20,7 @@ import type { GroupAct, GroupPeople, GroupQuestion, GroupView } from './group-vi
 import type { Kept, Move } from './kept.ts';
 import { AskedError } from './one-of-many.ts';
 import { PostError } from './post.ts';
-import type { PeopleOfChat } from './post.ts';
+import type { ChatNews, PeopleOfChat } from './post.ts';
 import { CLIENT_PACE } from './pace.ts';
 import {
   NO_YES,
@@ -62,6 +63,10 @@ const INVITATION = 30 * DAY;
 const OTHERS_FIRST_SECONDS = 30;
 const keyOf = ({ account, device }: DeviceRef): string => `${account}/${device}`;
 
+type Asking = { head: number; devices: readonly DevicePackage[] };
+const NOBODY_ASKS: Asking = { head: 0, devices: [] };
+/** The keys of a device, by what is in them. */
+const nameOf = ({ device, package: bytes }: DevicePackage): string => `${device} ${bytes.join()}`;
 /** A yes to an invitation that was pressed here. */
 type Yes = { act: Uuid; inviter: Uuid };
 type PressInGroup = Exclude<GroupAct, { room: Uuid }>;
@@ -112,6 +117,10 @@ export class Groups {
   readonly #with: Engine;
   /** When the server was last asked who is in the room of a group. */
   readonly #lookedAt = new Map<Uuid, UnixSeconds>();
+  /** Devices that cannot follow any more, and where their group stood when the server named them. */
+  readonly #asking = new Map<Uuid, Asking>();
+  /** Groups in which such keys could not be used: one device at a time from then on, and none of these. */
+  readonly #useless = new Map<Uuid, Set<string>>();
   /** When this device has heard of an invitation last. */
   invitedAt: UnixSeconds = 0;
   constructor(input: { core: ProtectedCore; kept: Kept; now: () => UnixSeconds; with: Engine }) {
@@ -122,6 +131,35 @@ export class Groups {
   }
   get #self(): Uuid {
     return this.#core.device.account;
+  }
+
+  // Devices that cannot follow any more
+
+  hearsAsking({ chat, kind, head, asking }: ChatNews): void {
+    const devices = asking.filter(({ device }) => device !== this.#core.device.device);
+    if (kind !== 'group' || devices.length === 0) this.#asking.delete(chat);
+    else this.#asking.set(chat, { head, devices });
+  }
+  /**
+   * Those that whoever leads is still to take in: what the device has missed of who is in the group counts by their
+   * word. Behind the place at which the server named them somebody may have done it, and its next answer tells: keys
+   * open once, and a second time would throw the device out again.
+   */
+  askingIn(chat: Uuid, place: number): readonly DevicePackage[] {
+    const { head, devices } = this.#asking.get(chat) ?? NOBODY_ASKS;
+    const row = this.#kept.chats.get(chat);
+    if (place > head || row === undefined || !this.leads(row)) return [];
+    const useless = this.#useless.get(chat);
+    if (useless === undefined) return devices;
+    return devices.filter((one) => !useless.has(nameOf(one))).slice(0, 1);
+  }
+  /** The core could not use what these have left. Nobody else in the group waits for it. */
+  cannotUse(chat: Uuid, devices: readonly DevicePackage[]): void {
+    if (devices.length === 0) return;
+    const useless = this.#useless.get(chat) ?? new Set();
+    const [one, ...others] = devices;
+    if (one !== undefined && others.length === 0) useless.add(nameOf(one));
+    this.#useless.set(chat, useless);
   }
 
   // What is known of a room, and what was chosen here
@@ -611,7 +649,13 @@ export class Groups {
     const isAccepted = !waitsForYes;
     const now = { group, waitsForYes, isAccepted, isLeaving: false, invitedHere, ...open };
     const hasBeenIn = row.hasBeenIn === true || !waitsForYes;
-    const isHere = { isOutside: false, refusedAt: null, asked: null, isCleared: false };
+    const isHere = {
+      isOutside: false,
+      refusedAt: null,
+      asked: null,
+      isCleared: false,
+      asksAgain: null,
+    };
     // A later period shows nothing of the one before either, as long as nobody has said yes.
     const enteredAt = isShutGroup(row) ? (row.enteredAt ?? status.place) : status.place;
     return { row: { ...row, ...now, ...isHere, hasBeenIn, enteredAt }, status };
@@ -968,6 +1012,16 @@ export class Groups {
       if (role === null) invites.push(account);
     }
     if (JSON.stringify(comers) !== JSON.stringify(before)) move.changeChat(chat, { comers });
+    // One that lost its place goes out and comes in again with the same change.
+    for (const { account, device } of this.askingIn(chat, status.place)) {
+      const one = { account, device };
+      const isIn = status.devices.some((each) => keyOf(each) === keyOf(one));
+      const mayStay = inRoom.get(account)?.stopped === null && !people.has(account);
+      if (!isIn || !mayStay || remove.has(keyOf(one))) continue;
+      if (add.length >= PROTECTED_LIMITS.addPerChange) break;
+      add.push(one);
+      remove.set(keyOf(one), one);
+    }
     for (const account of room.invited) {
       if (!chosen.has(account) || known.has(account) || people.has(account)) continue;
       people.set(account, 'invited');

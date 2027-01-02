@@ -57,6 +57,11 @@ export type GroupStand =
    * by itself.
    */
   | { is: 'joining' }
+  /**
+   * This device cannot follow the group any more, and waits for a device of whoever leads to take it in again. What
+   * was written before stands there, and what is typed waits.
+   */
+  | { is: 'waiting' }
   /** As many devices as the group can hold are in it. */
   | { is: 'noRoom' }
   /** In the place of the bar. What was typed waits behind it. */
@@ -157,8 +162,9 @@ function standIn(row: ChatRow): GroupStand {
   }
   if (trouble === 'not_in' && status?.state === 'out') return out;
   if (isLeaving === true) return { is: 'leaving' };
-  // One whose keys came to an end here is let in again by any device of the group.
-  if (status === null ? !isNew : status.state === 'broken') return { is: 'joining' };
+  // One whose keys came to an end here is let in again by a device of whoever leads.
+  if (status?.state === 'broken') return { is: 'waiting' };
+  if (status === null && !isNew) return { is: 'joining' };
   // A yes to a period that could not be fetched yet: it comes by itself.
   if (asked !== null && asked.period !== null) return { is: 'joining' };
   if (isNew && row.isRoomOther === true) return { is: 'notBegun' };

@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { chatsOf } from '../../protected/client/chats.ts';
 import type { GroupAct, GroupQuestion, GroupStand } from '../../protected/client/group-views.ts';
@@ -8,6 +9,7 @@ import { WorldAt, lyingServer } from '../../protected/testing/world.ts';
 import type { Device } from '../../protected/testing/world.ts';
 import type { Uuid } from '../../protected/types.ts';
 import { checksOfTests } from './testing/checks.ts';
+import { endEnvelopes } from './ending.ts';
 import { Desk } from './testing/desk.ts';
 import { Rooms } from './testing/rooms.ts';
 import { protectedDatabase } from './testing/world.ts';
@@ -1303,6 +1305,84 @@ describe('a yes to the invitation of one person', () => {
     await syncAll(world, ann, ben);
     await world.pass(60);
     expect(await standOf(ben, chat)).toEqual(OPEN);
+  });
+});
+
+describe('a device that cannot follow its private group any more', () => {
+  const BAR = { is: 'waiting' };
+  /** Ben's device was off for so long that the server has dropped a change it never read. */
+  async function behind() {
+    const made = await three();
+    const { world, rooms, room, chat, ann, ben, cem } = made;
+    await ann.write(chat, 'before');
+    await world.pass(60);
+    ben.kill();
+    const dan = await world.device('dan');
+    await invites(ann, made, dan);
+    await world.pass(60);
+    await syncAll(world, cem);
+    await rooms.decline(room, dan.account);
+    for (const one of [ann, cem]) one.kill();
+    await world.pass(61 * 24 * 3_600);
+    const now = new Date(world.office.now * 1_000);
+    await db().transaction((tx) => endEnvelopes(tx, { now, after: null, chats: 1_000 }));
+    await ben.restart();
+    await world.pass(60);
+    expect(await standOf(ben, chat)).toEqual(BAR);
+    return { ...made, dan };
+  }
+
+  it('is taken in again by whoever leads, and its person is asked once more', async () => {
+    const { world, room, chat, ann, ben, cem } = await behind();
+    await ben.write(chat, 'typed meanwhile');
+    await world.pass(60);
+    // A member leaves it to her.
+    await cem.restart();
+    await world.pass(600);
+    expect(await standOf(ben, chat)).toEqual(BAR);
+    await ann.restart();
+    await world.pass(120);
+    // It cannot tell whether he was out of the group meanwhile.
+    expect(await standOf(ben, chat)).toEqual({ is: 'invited', letInBy: ann.account });
+    const { account } = ann;
+    await chatsOf(ben.engine).act({ do: 'join', room, inviter: account, letInBy: account });
+    await world.pass(60);
+    expect(await standOf(ben, chat)).toEqual(OPEN);
+    await ann.write(chat, 'there you are');
+    await world.pass(60);
+    for (const one of [ann, cem]) {
+      expect(await words(one, chat)).toContain('other: typed meanwhile');
+    }
+    const texts = ['other: before', 'me: typed meanwhile', 'other: there you are'];
+    expect(await words(ben, chat)).toEqual(texts);
+    // Once is enough: nobody takes it out and in again after that.
+    const { place = 0 } = ben.chat(chat).status ?? {};
+    await syncAll(world, ann, cem, ben);
+    await world.pass(3_600);
+    await syncAll(world, ann, cem, ben);
+    expect(ben.chat(chat).status?.place).toBe(place);
+  });
+
+  it('holds up nobody else when its keys cannot be used', async () => {
+    const made = await behind();
+    const { world, chat, ann, ben, cem } = made;
+    // The server has put the keys of another device there.
+    const put = await db().execute(
+      sql`update chat_cursors set rejoin_package = ${Buffer.from('of nobody')}
+          where queue_id = ${chat}::uuid and rejoin_package is not null`,
+    );
+    expect(put).toMatchObject({ rowCount: 1 });
+    await ann.restart();
+    await cem.restart();
+    await world.pass(120);
+    const eve = await world.device('eve');
+    await invites(ann, made, eve);
+    await joins(eve, made, ann, ann);
+    expect(await standOf(eve, chat)).toEqual(OPEN);
+    await ann.write(chat, 'hello Eve');
+    await world.pass(60);
+    expect(await words(eve, chat)).toEqual(['other: hello Eve']);
+    expect(await standOf(ben, chat)).toEqual(BAR);
   });
 });
 

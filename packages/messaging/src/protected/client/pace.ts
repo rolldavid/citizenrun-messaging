@@ -114,6 +114,8 @@ export const CLIENT_PACE = {
    * than the half minute after which the application says so again.
    */
   inFrontSeconds: 20,
+  /** Keys with which a device asks to be taken in again last 84 days. Long before that it leaves new ones. */
+  asksAgainSeconds: 30 * 24 * 3_600,
   /** So long the devices of the others leave it to those of whoever has invited somebody into a group. */
   inviterFirstSeconds: 60,
   /**

@@ -51,6 +51,8 @@ export type ChatNews = {
   cleared: number;
   /** No text has come since then. */
   isCleared: boolean;
+  /** Devices in it that cannot follow any more, each with the keys it asks to be taken in again with. */
+  asking: readonly DevicePackage[];
 };
 
 export type Arrived = { place: number; at: UnixSeconds } & (
@@ -305,6 +307,8 @@ export interface Post {
   text(chat: Uuid, text: OutgoingText): Promise<{ place: number }>;
   /** The same change again is answered with `read_first`: the queue says whether it is there. */
   change(chat: Uuid, prepared: PreparedChange, lists: number): Promise<{ place: number }>;
+  /** This device cannot follow any more. A device of whoever leads takes it in again with this package. */
+  askAgain(chat: Uuid, bytes: Uint8Array): Promise<void>;
   /**
    * A new chat, with the server's news of it. Another chat than the one asked for: these two people have
    * one already.

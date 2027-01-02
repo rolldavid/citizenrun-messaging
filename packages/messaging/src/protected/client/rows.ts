@@ -157,6 +157,11 @@ export type ChatRow = {
   isLeaving?: boolean;
   /** Of a group: what the application said last that its room is called. The server's word, and no claim of the keys. */
   roomName?: string | null;
+  /**
+   * Of a group this device cannot follow any more: since when, and the keys with which it asks to be taken
+   * in again. `at`: when the server heard of it, null before.
+   */
+  asksAgain?: { since: UnixSeconds; at: UnixSeconds | null; bytes: Uint8Array } | null;
   /** Of a group: where it stood when this person left it, here or on another device. */
   leftAt?: number | null;
   /** Of a group: the server names it no more, for this person is not in its room. */

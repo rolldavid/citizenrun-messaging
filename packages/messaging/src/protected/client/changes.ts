@@ -1,8 +1,8 @@
 // What a chat has to change in its group, and the change as it is made. How it is posted is the engine's.
 import { PROTECTED_LIMITS } from '../types.ts';
-import type { ChatStatus, ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
+import type { ChatStatus, DeviceRef, ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
 import type { DeviceKeys } from './device-keys.ts';
-import { asUnusable } from './engine-parts.ts';
+import { Unusable, asUnusable } from './engine-parts.ts';
 import type { GroupNeed, Groups } from './groups.ts';
 import type { Kept, Move } from './kept.ts';
 import type { ChatRow } from './rows.ts';
@@ -49,11 +49,19 @@ export class Changes {
     return { status, need: needed === null ? null : { ...needed, invites: [], rolesGiven: [] } };
   }
   /** Brings the group to the lists of its people, or gives it new keys. */
-  async make({ chat, period, epoch }: ChatStatus, need: GroupNeed | null): Promise<'went'> {
+  async make({ chat, period, epoch, place }: ChatStatus, need: GroupNeed | null): Promise<'went'> {
     const adding = need?.add.slice(0, PROTECTED_LIMITS.addPerChange) ?? [];
     const remove = need?.remove ?? [];
     if (adding.length + remove.length + (need?.roster.length ?? 0) > 0) this.#with.mustPause(chat);
-    const add = await this.#keys.of(chat, chat, adding);
+    // A device that asks to be taken in again has left the keys for it with the chat.
+    const asking = this.#groups
+      .askingIn(chat, place)
+      .filter(({ device }) => remove.some((one) => one.device === device));
+    const isAsking = ({ device }: DeviceRef): boolean =>
+      asking.some((one) => one.device === device);
+    const others = adding.filter((one) => !isAsking(one));
+    const again = asking.filter(({ device }) => adding.some((one) => one.device === device));
+    const add = [...(await this.#keys.of(chat, chat, others)), ...again];
     const missing = adding.filter(({ device }) => !add.some((one) => one.device === device));
     // Nobody is said to be in a group without a device that comes with it.
     const inside = new Set(add.map(({ account }) => account));
@@ -89,7 +97,10 @@ export class Changes {
         const behind = status?.place ?? 0;
         move.changeChat(chat, { pending: { way: 'change', prepared, lists, behind } });
       })
-      .catch((error: unknown) => this.#with.unlessUnusable(chat, error));
+      .catch((error: unknown) => {
+        if (error instanceof Unusable) this.#groups.cannotUse(chat, again);
+        return this.#with.unlessUnusable(chat, error);
+      });
     return 'went';
   }
 }

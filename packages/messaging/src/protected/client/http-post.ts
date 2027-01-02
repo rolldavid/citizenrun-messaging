@@ -19,7 +19,16 @@ import type {
   UnixSeconds,
   Uuid,
 } from '../types.ts';
-import { isCount, isFetched, isList, isPeople, isQueue, isRaw, nameIn } from './answers.ts';
+import {
+  isCount,
+  isFetched,
+  isList,
+  isPeople,
+  isAsking,
+  isQueue,
+  isRaw,
+  nameIn,
+} from './answers.ts';
 import { fromBase64Url, toBase64Url } from './bytes.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError, SIGNED_OUT, ServerFault, TOO_OLD, WAIT_AFTER_RETURN } from './post.ts';
@@ -183,6 +192,9 @@ const newsOf = (queue: QueueAnswer): ChatNews => ({
   otherRead: queue.otherRead,
   cleared: queue.cleared,
   isCleared: queue.isCleared,
+  asking: (queue.rejoins ?? [])
+    .filter(isAsking)
+    .map(({ account, device, package: bytes }) => ({ account, device, package: bytesOf(bytes) })),
 });
 const textOf = (text: OutgoingText): TextBody => ({
   message: text.message,
@@ -452,6 +464,10 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
       const body = await changeOf(prepared, lists);
       const route = 'POST /chat-queues/{id}/changes';
       return placeIn(route, await send(route, { id: chat, body }));
+    },
+    async askAgain(chat, bytes) {
+      const body = { package: toBase64Url(bytes) };
+      await send('POST /chat-queues/{id}/rejoin', { id: chat, body });
     },
     async start(chat, { way, prepared, previousPlace, kind, person, room, text }) {
       const start = {

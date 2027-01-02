@@ -126,6 +126,7 @@ const ROUTES: Partial<Record<ProtectedRoute, Shape>> = {
     kind: 'write',
     body: shapes.ProtectedPlaceBodySchema,
   },
+  'POST /chat-queues/{id}/rejoin': { kind: 'write', body: shapes.ProtectedRejoinBodySchema },
   'POST /chat-queues/{id}/read': { kind: 'write', body: shapes.ProtectedReadBodySchema },
   'POST /chat-queues/{id}/cleared': { kind: 'write', body: shapes.ProtectedPlaceBodySchema },
   'POST /chat-queues/{id}/removals': { kind: 'write', body: shapes.ProtectedRemovalBodySchema },
