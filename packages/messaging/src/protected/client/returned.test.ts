@@ -664,8 +664,8 @@ describe('a list that is not as it was', () => {
     const ben = await world.device('ben', undefined, (device) => {
       device.openCore = async (...input) => {
         const core = await world.openCore(...input);
-        const { contact } = core.lists;
-        core.lists.contact = async (...asked) => says(await contact.apply(core.lists, asked));
+        const contact = core.lists.contact.bind(core.lists);
+        core.lists.contact = async (...asked) => says(await contact(...asked));
         return core;
       };
     });
