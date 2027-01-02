@@ -1,6 +1,5 @@
 import { PROTECTED_LIMITS, ProtectedError } from '../types.ts';
 import type {
-  ChatBinding,
   Hash,
   ChatBrief,
   ChatRequest,
@@ -10,7 +9,6 @@ import type {
   DeviceRef,
   LinkRequestView,
   OpenCore,
-  OpenedText,
   ProtectedContent,
   ProtectedCore,
   RosterMember,
@@ -24,12 +22,31 @@ import { DeviceSetup } from './devices.ts';
 import type { SeenDevice } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
 import { groupView, rolesIn } from './group-views.ts';
+import {
+  Waits,
+  begunHere,
+  wroteFirst,
+  OlderLists,
+  Unusable,
+  briefOf,
+  asUnusable,
+  IN_THE_CHAT,
+  isSettled,
+  knownLists,
+  hasNewLists,
+  placeOf,
+  mayGo,
+  isStuck,
+  hasSamePeople,
+  NotForThem,
+  isGroupFor,
+} from './engine-parts.ts';
 import { Groups } from './groups.ts';
 import type { GroupNeed } from './groups.ts';
 import type { Errand } from './errands.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
-import { isShown, maySend, namesBefore, readOwnWord } from './content.ts';
+import { isShown, maySend, namesBefore } from './content.ts';
 import { Kept, neverOpened } from './kept.ts';
 import type { Move } from './kept.ts';
 import { requestOf } from './link-code.ts';
@@ -39,7 +56,8 @@ import { LOG_KEYS } from './log-keys.ts';
 import { AskedError } from './one-of-many.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { OwnSteps } from './own-steps.ts';
-import { NAMES, OwnPlaces } from './own-places.ts';
+import { OwnPlaces } from './own-places.ts';
+import { OwnWords } from './own-words.ts';
 import { numberOfNext } from './periods.ts';
 import { PAUSES, PostError, ServerFault, TOO_OLD, isWaitAfterReturn, stopsAll } from './post.ts';
 import { Rests, inParts, pauseUntil } from './rests.ts';
@@ -67,7 +85,6 @@ import {
   withMark,
   withoutGivenPlace,
   writtenForIn,
-  yesNote,
 } from './rows.ts';
 import type {
   ChatOnScreen,
@@ -76,7 +93,6 @@ import type {
   NoteRow,
   OutgoingRow,
   TextRow,
-  WaitReason,
   WrittenFor,
 } from './rows.ts';
 import { StoreError } from './store.ts';
@@ -152,20 +168,6 @@ const isForPeople = (error: unknown): boolean =>
   error instanceof ProtectedError &&
   (error.code === 'roster_differs' || error.code === 'list_older');
 
-/** Ends the work on a chat for now, with the reason its texts wait for. */
-class Waits extends Error {
-  readonly reason: WaitReason;
-  readonly account: Uuid | null;
-  /** Not to be tried before. */
-  readonly afterSeconds: number | null;
-  constructor(reason: WaitReason, account: Uuid | null = null, afterSeconds: number | null = null) {
-    super(reason);
-    this.reason = reason;
-    this.account = account;
-    this.afterSeconds = afterSeconds;
-  }
-}
-
 /** The protected chats of one device: one instance for an account and a device, see `one-of-many.ts`. */
 export class Engine {
   readonly #host: EngineHost;
@@ -174,6 +176,7 @@ export class Engine {
   readonly #post: Post;
   readonly #lists: Lists;
   readonly #reader: Reader;
+  readonly #words: OwnWords;
   readonly #again: Again;
   readonly #devices: DeviceSetup;
   readonly #errands: Errands;
@@ -375,7 +378,7 @@ export class Engine {
         },
         takePeriod: (chat) => this.#guarded(() => this.#takePeriod(chat)),
         deviceNames: () => this.places.deviceNames(),
-        tellOthers: (move, word) => this.#tellOthers(move, word),
+        tellOthers: (move, word) => this.#words.tellOthers(move, word),
         sync: () => void this.sync(),
         syncIn: (seconds) => {
           this.#roundIn(seconds);
@@ -383,11 +386,27 @@ export class Engine {
         shownAs: (shown) => this.shownAs(shown),
       },
     });
+    this.#words = new OwnWords({
+      ...{ core, kept, now },
+      with: {
+        own: () => this.#own,
+        deviceName: host.deviceName,
+        put: (move, chat, content, number) =>
+          this.#put(move, { chat, message: host.newMessageId(), content }, number),
+        otherOf: (row) => this.#again.otherOf(row),
+        groups: () => this.groups,
+        reader: () => this.#reader,
+        devices: () => this.#devices,
+        wantRound: () => {
+          this.#wantRound();
+        },
+      },
+    });
     this.#reader = new Reader({
       core,
       kept,
       now,
-      ownNote: (move, text) => this.#ownWord(move, text),
+      ownNote: (move, text) => this.#words.heard(move, text),
       hasMissed: (move, chat, since) => this.#again.sayAgain(move, chat, since),
     });
     this.#devices = new DeviceSetup({
@@ -418,9 +437,9 @@ export class Engine {
         readFirst: (chat) => this.#readFirst(chat),
         attemptOf: (change) => this.#attemptOf(change),
         bringUpToDate: (move) => {
-          this.#bringUpToDate(move);
+          this.#words.bringUpToDate(move);
         },
-        welcome: (move, own) => this.#welcome(move, own),
+        welcome: (move, own) => this.#words.welcome(move, own),
         retryLater: (after) => {
           this.#retryLater(after);
         },
@@ -815,7 +834,7 @@ export class Engine {
         const isDue = hasMoved || this.groups.isToAsk(one);
         if (isIn && isDue && one.trouble === null) move.changeChat(chat, { wantsChange: true });
       }
-      await this.#tellOthers(move, ...(await this.groups.hearAndTell(move)));
+      await this.#words.tellOthers(move, ...(await this.groups.hearAndTell(move)));
     });
     let renewals = 0;
     const work = [...this.#kept.chats.values()].map((row) => {
@@ -2004,7 +2023,12 @@ export class Engine {
         // The others bring it into the chats once they have heard its name.
         if (isOwn && known.kind === 'own') {
           const before = await this.#kept.outgoing(chat);
-          await this.#tellOwn(move, chat, this.#nameWord(), (before.at(-1)?.number ?? 0) + 1);
+          await this.#words.tellOwn(
+            move,
+            chat,
+            this.#words.nameWord(),
+            (before.at(-1)?.number ?? 0) + 1,
+          );
         }
         await this.#again.sayAgain(move, chat);
         await this.#reader.clearDue(move, chat);
@@ -2287,14 +2311,14 @@ export class Engine {
       if (known.status === null) {
         // Its keys come with the next text of either side.
         move.changeChat(chat, { isRequest: false, isAccepted: true });
-        await this.#tellAccepted(move, chat, null);
+        await this.#words.tellAccepted(move, chat, null);
         return chat;
       }
       await this.#kept.open(chat);
       const { status, request } = await this.#saysYes(move, chat);
       move.stands(chat, status);
       move.changeChat(chat, { isRequest: false, isAccepted: true });
-      await this.#tellAccepted(move, chat, request);
+      await this.#words.tellAccepted(move, chat, request);
       // Now the other one may see how far this person has read.
       const message = await this.#newestSeen(move, chat, 0);
       if (message !== null) this.#reader.hasRead(move, chat, message);
@@ -2579,7 +2603,7 @@ export class Engine {
         move.changeChat(chat, { hiddenTo });
       }
       if (place === 0) {
-        if (mayCome.length > 0) await this.#tellCleared(move, chat, place, mayCome);
+        if (mayCome.length > 0) await this.#words.tellCleared(move, chat, place, mayCome);
         return chat;
       }
       // Whose chat it is that never opened here, the server alone has said. To clear a stranger's is to
@@ -2587,7 +2611,7 @@ export class Engine {
       if (neverOpened(row) && !isAsked(row) && !row.isRequest) return chat;
       // The server takes nothing of a group from somebody who is not in it.
       if (!isGroup) putErrand(move, { do: 'cleared', chat, place });
-      await this.#tellCleared(move, chat, place, mayCome);
+      await this.#words.tellCleared(move, chat, place, mayCome);
       return chat;
     });
     void this.#guarded(async () => {
@@ -2597,33 +2621,6 @@ export class Engine {
       await this.#inBothTurns(chat, () => this.#work(chat, false));
     });
   }
-  /** The other devices of this person hear it from this one. By the server's word they delete nothing. */
-  #tellCleared(
-    move: Move,
-    chat: Uuid,
-    place: number,
-    mayCome: readonly Uuid[] = [],
-  ): Promise<void> {
-    const onTheirWay = mayCome.slice(-CLIENT_PACE.onTheirWayInAWord);
-    const word = { t: 'own_cleared', chat, place } as const;
-    return this.#tellOthers(move, onTheirWay.length === 0 ? word : { ...word, onTheirWay });
-  }
-  /** Nor do they accept anybody by it. */
-  async #tellAccepted(move: Move, chat: Uuid, request: ChatRequest | null): Promise<void> {
-    const row = move.chat(chat);
-    const person = row?.kind === 'dm' ? this.#again.otherOf(row) : null;
-    if (row === null || person === null) return;
-    await this.#tellOthers(move, yesNote(row, person, request));
-  }
-  async #tellOthers(move: Move, ...words: readonly ProtectedContent[]): Promise<void> {
-    const own = this.#own;
-    const list = await this.#core.lists.own(this.now());
-    if (own === null || (list?.devices.length ?? 0) < 2) return;
-    const before = await this.#kept.outgoing(own);
-    const number = (before.at(-1)?.number ?? 0) + 1;
-    for (const [at, word] of words.entries()) await this.#tellOwn(move, own, word, number + at);
-  }
-
   /** Everything a chat has to tell the server, one step after the other. */
   async #work(chat: Uuid, mayRenew: boolean): Promise<void> {
     const step = async (): Promise<Done> => {
@@ -3471,113 +3468,6 @@ export class Engine {
     this.#wantRound();
     void this.sync();
   }
-  #nameWord(): ProtectedContent {
-    const { device } = this.#core.device;
-    return { t: 'own_device', device, name: this.#host.deviceName };
-  }
-  #tellOwn(move: Move, chat: Uuid, content: ProtectedContent, number: number): Promise<void> {
-    return this.#put(move, { chat, message: this.#host.newMessageId(), content }, number);
-  }
-  async #welcome(move: Move, own: Uuid): Promise<void> {
-    // The new device waits for these words.
-    const before = await this.#kept.outgoing(own);
-    const number = before.at(-1)?.number ?? 0;
-    const chats = [...this.#kept.chats.values()].filter(({ kind }) => kind !== 'own').length;
-    // Whom this person has accepted already does not ask on the new device.
-    const open = [...this.#kept.chats.values()].filter(
-      (row) => row.kind === 'dm' && row.status !== null && !row.waitsForYes && !row.isOver,
-    );
-    const words = [
-      this.#nameWord(),
-      ...open.flatMap((row) => {
-        const person = this.#again.otherOf(row);
-        return person === null ? [] : [yesNote(row, person, null)];
-      }),
-      { t: 'own_summary', contacts: 0, chats } as const,
-    ];
-    for (const [at, word] of words.entries()) {
-      await this.#tellOwn(move, own, word, number + 1 + at);
-    }
-  }
-  /** Every chat is brought to the own list, although nobody writes. */
-  #bringUpToDate(move: Move): void {
-    for (const { chat, status } of this.#kept.chats.values()) {
-      if (status !== null) move.changeChat(chat, { wantsChange: true });
-    }
-  }
-
-  /** What another device of this person says, in the own group. */
-  async #ownWord(move: Move, { content, from }: OpenedText): Promise<void> {
-    const word = readOwnWord(content);
-    const self = this.#core.device.device;
-    const own = this.#own;
-    if (word === null || own === null || from.device === self) return;
-    if (word.t === 'own_summary') {
-      if (this.#devices.state !== 'waiting') return;
-      this.#devices.state = 'active';
-      await this.#tellOwn(move, own, this.#nameWord(), 1);
-      this.#wantRound();
-      return;
-    }
-    if (word.t === 'own_chat') {
-      const { chat } = this.#kept.placeOf(word.chat, 0);
-      if (word.kind === 'group') {
-        if ('leftAt' in word) this.groups.leftElsewhere(move, chat, word.leftAt);
-        else this.groups.saidElsewhere(move, chat, word.request);
-        this.#wantRound();
-        return;
-      }
-      // The word may be here before the chat is.
-      const people = [this.#core.device.account, word.person];
-      if (move.chat(chat) === null) move.putChat({ ...newChat(chat, 'dm'), people });
-      const row = move.chat(chat);
-      // The server may have given that id to a chat with somebody else.
-      if (row?.kind !== 'dm' || !isPair(row.people, people)) return;
-      move.changeChat(chat, { isAccepted: true });
-      this.#wantRound();
-      return;
-    }
-    if (word.t === 'own_cleared') {
-      const { chat, place } = this.#kept.placeOf(word.chat, word.place);
-      const row = move.chat(chat);
-      if (row === null || row.kind === 'own') return;
-      // What stood in a chat that another one has followed is above all that will come.
-      if (place < 0) await this.#reader.clear(move, chat, place, false);
-      else {
-        move.changeChat(chat, { clearTo: Math.max(row.clearTo ?? 0, place) });
-        await this.#reader.clearDue(move, chat);
-      }
-      await this.#reader.dropped(move, chat, word.onTheirWay ?? []);
-      return;
-    }
-    if (word.device !== from.device) return;
-    const key = `${NAMES}/${word.device}`;
-    const isNew = (await this.#kept.get('notes', key)) === null;
-    move.put('notes', key, NAMES, 0, [word.device, word.name]);
-    const devices = (await this.#core.lists.own(this.now()))?.devices ?? [];
-    const at = devices.findIndex(({ device }) => device === word.device);
-    const added = devices[at];
-    if (added === undefined) return;
-    // One that came back with a passkey was let in by nobody, and any other device brings it in.
-    const cameBack = !devices.some(
-      ({ device }) => device === added.addedBy && device !== added.device,
-    );
-    if (added.addedBy === self || (cameBack && isNew)) {
-      // It is here, and has left packages. Whoever let it in brings it into the chats.
-      this.#bringUpToDate(move);
-    }
-    if (
-      added.addedBy !== self &&
-      isNew &&
-      at > devices.findIndex(({ device }) => device === self)
-    ) {
-      // It has not heard this one's name yet; whoever let it in has told theirs.
-      const before = await this.#kept.outgoing(own);
-      await this.#tellOwn(move, own, this.#nameWord(), (before.at(-1)?.number ?? 0) + 1);
-    }
-    this.#wantRound();
-  }
-
   // Changes
 
   /** How a chat stands, and what this device has to change in it. Within a move, with the chat open. */
@@ -5015,82 +4905,6 @@ const isStranger = (row: ChatRow | undefined): boolean => {
   if (row.kind === 'group') return false;
   const { waitsForYes, hasOutgoing, previous } = row;
   return waitsForYes && !hasOutgoing && previous === null;
-};
-/** A chat this device begins waits for nobody's yes here. */
-const begunHere = (chat: Uuid): ChatRow => ({
-  ...newChat(chat, 'dm'),
-  isNew: true,
-  waitsForYes: false,
-});
-/** Within a move. This person writes to somebody who has not asked on this screen: that is a yes. */
-const wroteFirst = (move: Move, chat: Uuid): void => {
-  const row = move.chat(chat);
-  if (row?.waitsForYes === true && !isAsked(row)) move.changeChat(chat, { isAccepted: true });
-};
-/** Thrown within a move, so that nothing of the chat is taken over. */
-class OlderLists extends Error {
-  readonly people: readonly Uuid[];
-  constructor(people: readonly Uuid[]) {
-    super('older_lists');
-    this.people = people;
-  }
-}
-/** What was asked for a change cannot be used: a package that is over, or none at all. */
-class Unusable extends Error {
-  readonly reason: string;
-  constructor(reason: string) {
-    super(reason);
-    this.reason = reason;
-  }
-}
-/** What a row keeps of it. */
-function briefOf(status: ChatStatus): ChatBrief {
-  const { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt } = status;
-  return { chat, state, request, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
-}
-const asUnusable = (error: unknown): never => {
-  if (!(error instanceof ProtectedError) || stepAfter(error.code) !== 'pass') throw error;
-  throw new Unusable(error.code);
-};
-/** What only a chat that is there can bring. */
-const IN_THE_CHAT: readonly WaitReason[] = ['not_in', 'no_protected_device', 'lists_missing'];
-/** In its group. Whoever was taken out can be brought in again, also at a place that was passed since. */
-const isInside = (row: ChatRow | undefined): boolean =>
-  row?.status != null && row.trouble !== 'not_in';
-/** In its group, and not put in once more since. */
-const isSettled = (row: ChatRow | undefined, news: ChatNews): boolean =>
-  isInside(row) && row !== undefined && !isInAgain(row, news);
-/** The newest version of its people's lists this device has read or heard of. */
-const knownLists = ({ lists, newestLists }: ChatRow): number => Math.max(lists, newestLists);
-/** It was stopped for what a list says, and there is a newer one. */
-const hasNewLists = ({ trouble, lists, newestLists }: ChatRow): boolean =>
-  trouble === 'stopped' && newestLists > lists;
-const placeOf = ({ status, outside }: ChatRow): number => status?.place ?? outside?.place ?? 0;
-
-/** Needs no question, however old it is: the person has answered it, or it is no text. */
-const mayGo = ({ isWanted, content }: OutgoingRow): boolean => isWanted || !isShown(content);
-
-const isStuck = (state: OutgoingRow['state']): boolean =>
-  state === 'ask_again' || state === 'refused';
-/**
- * Whether what stands in one chat may go into another. Asked wherever anything does, within the move that
- * does it: whose a chat was may have changed since it was chosen.
- */
-function hasSamePeople(move: Move, from: Uuid, to: Uuid): boolean {
-  const one = move.chat(from);
-  const two = move.chat(to);
-  if (one === null || two === null || one.kind !== two.kind) return false;
-  return one.kind === 'dm' ? isPair(one.people, two.people) : one.kind === 'own';
-}
-/** Somebody is in the group a text was not written for. */
-class NotForThem extends Error {}
-/** By the group of the core alone, whatever a row or the server says. */
-const isGroupFor = (binding: ChatBinding, writtenFor: WrittenFor, self: Uuid): boolean => {
-  if (binding.kind !== writtenFor.kind) return false;
-  const others = binding.roster.map(({ account }) => account).filter((one) => one !== self);
-  if (writtenFor.kind === 'group') return binding.chat === writtenFor.chat;
-  if (writtenFor.kind === 'own') return others.length === 0;
-  return others.length === 1 && others[0] === writtenFor.person;
 };
 /** From a screen always as it was shown. By its id alone only within, and in tests. */
 export type Named = Uuid | ChatOnScreen;
