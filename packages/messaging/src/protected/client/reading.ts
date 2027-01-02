@@ -428,12 +428,12 @@ export class Reader {
     if (move.chat(chat)?.kind !== 'dm') return;
     for (const { account, device } of added) {
       if (account === self) continue;
-      const all = await this.#broughtBack(account);
+      const all = await this.broughtBack(account);
       if (all.includes(device)) await this.#hasReturned(move, chat, place, device);
     }
   }
   /** Devices on the signed list of somebody that none of the others there has let in, the newest last. */
-  async #broughtBack(account: Uuid): Promise<Uuid[]> {
+  async broughtBack(account: Uuid): Promise<Uuid[]> {
     const { list } = await this.#core.lists.contact(account, this.#now());
     const devices = list?.devices ?? [];
     return devices
@@ -1102,7 +1102,7 @@ export class Reader {
       // Somebody who came back with a passkey may have written first, and began the chat anew with that.
       const other = people.find((one) => one !== this.#core.device.account);
       const isOfTwo = row.kind === 'dm' && other !== undefined;
-      const back = isOfTwo ? (await this.#broughtBack(other)).at(-1) : undefined;
+      const back = isOfTwo ? (await this.broughtBack(other)).at(-1) : undefined;
       if (back !== undefined) await this.#hasReturned(move, row.chat, status.place, back);
       await unsureAfterEnd(move, row.chat);
       this.#note(move, { type: 'restarted', chat: row.chat, place: status.place, at });

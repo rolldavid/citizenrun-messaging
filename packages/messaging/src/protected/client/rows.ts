@@ -66,6 +66,8 @@ export type ChatRow = {
   /** The version of its people's lists this device has read, and the newest it heard of. */
   lists: number;
   newestLists: number;
+  /** The version of the lists in which this device has looked for somebody who came back with a passkey. */
+  lookedLists?: number;
   /** The lowest number the server takes for the next period, after a restore; missing or null: one more. */
   nextPeriod?: number | null;
   /** A text came since the keys of the chat were renewed. */

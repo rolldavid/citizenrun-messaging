@@ -2545,9 +2545,10 @@ export class Engine {
   }
 
   /**
-   * The list of the other one is another than the chat goes by, and a text of this person has no answer: a device
-   * may have come back in the place of the one that had it. The chat follows their list although nobody writes.
-   * Once it has, nothing more is done until their list moves again.
+   * The list of the other one is another than the chat goes by, and a passkey may have brought a device back. The
+   * chat follows their list although nobody writes: that device cannot write before it is in the chat, and what
+   * went to the one in whose place it came may not have been read. For a text without an answer nobody looks first
+   * who it was. Their list is looked at once for each of its versions.
    */
   async #followReturns(): Promise<void> {
     const rows = [...this.#kept.chats.values()].filter(
@@ -2571,7 +2572,22 @@ export class Engine {
           move.changeChat(row.chat, { wantsChange: true });
         }
       });
+      await this.#followReturned(row);
     }
+  }
+  async #followReturned({ chat, newestLists, lookedLists = 0 }: ChatRow): Promise<void> {
+    const row = this.#kept.chats.get(chat);
+    const other = row === undefined ? null : this.#again.otherOf(row);
+    if (row === undefined || other === null || row.wantsChange || newestLists <= lookedLists)
+      return;
+    if ((await this.#lists.meet(other)) !== 'known') return;
+    const back = await this.#reader.broughtBack(other);
+    await this.#kept.still(row, async (move) => {
+      await this.#kept.open(chat);
+      const { devices } = await this.#core.chats.status(chat, this.#host.now());
+      const isOut = back.some((device) => !devices.some((one) => one.device === device));
+      move.changeChat(chat, { lookedLists: newestLists, ...(isOut ? { wantsChange: true } : {}) });
+    });
   }
   /** The next few texts for somebody who came back, when it is time for them. */
   async #goesOn(chat: Uuid): Promise<boolean> {

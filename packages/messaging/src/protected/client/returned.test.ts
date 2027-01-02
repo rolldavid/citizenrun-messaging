@@ -220,6 +220,42 @@ describe('what was written to a phone that is lost', () => {
     expect(await words(fresh, chat)).toContain('while she was away');
   });
 
+  it('keeps nobody waiting who came back, also when nothing was left to answer', async () => {
+    const { ann, ben, chat } = await talk();
+    await ann.write(chat, 'she wrote last');
+    await world.pass(600);
+    // Her phone is off for good, and she has not said that it is lost: it stays on her list.
+    ann.kill();
+    const fresh = await comesBack(null, ben);
+    await fresh.write(chat, 'from the new browser');
+    await world.pass(600);
+    expect(await words(ben, chat)).toEqual([
+      'one',
+      'two',
+      'she wrote last',
+      'from the new browser',
+    ]);
+    expect(await find(fresh, chat, 'from the new browser')).toMatchObject({ state: 'sent' });
+  });
+
+  it('follows no list on which nobody came back, and asks for it once', async () => {
+    const { ann, ben, chat } = await talk();
+    await ann.write(chat, 'she wrote last');
+    await world.pass(600);
+    const web = await world.device('ann', 'Second browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ann.engine).readCode({ text });
+    // Her phone goes before it has brought the other one into the chat.
+    world.office.fault = (route, device) =>
+      device === ann.id && route === 'POST /chat-queues/{id}/changes' ? 'lost' : null;
+    await chatsOf(ann.engine).connect({ request });
+    world.office.asked();
+    await world.pass(3_600);
+    const asked = world.office.asked(ben.account);
+    expect(asked).not.toContain('POST /chat-queues/{id}/changes');
+    expect(asked.filter((route) => route === 'POST /chat-identities').length).toBeLessThan(3);
+  });
+
   it('goes to nobody who came by the code of another device', async () => {
     const { ann, ben, chat } = await talk();
     await ben.write(chat, 'not answered');
