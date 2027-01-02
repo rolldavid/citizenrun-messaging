@@ -57,14 +57,18 @@ export class Returns {
           move.changeChat(row.chat, { wantsChange: true });
         }
       });
-      if (this.#isToLook(row.chat)) {
+      if (await this.#isToLook(row.chat)) {
         await this.#parts.byItself(row.chat, () => this.#followOne(row));
       }
     }
   }
-  #isToLook(chat: Uuid): boolean {
+  async #isToLook(chat: Uuid): Promise<boolean> {
     const row = this.#parts.kept.chats.get(chat);
-    return row !== undefined && !row.wantsChange && row.newestLists > (row.lookedLists ?? 0);
+    if (row === undefined || row.wantsChange || row.newestLists <= (row.lookedLists ?? 0))
+      return false;
+    // A text that is to go asks for their list itself, with pauses of its own, and brings the chat to it.
+    const waiting = await this.#parts.kept.outgoing(chat);
+    return waiting.every(({ state }) => state === 'ask_again' || state === 'refused');
   }
   async #followOne(row: ChatRow): Promise<void> {
     const { chat, newestLists } = row;
