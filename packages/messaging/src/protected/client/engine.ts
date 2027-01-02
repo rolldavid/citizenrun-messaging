@@ -348,6 +348,7 @@ export class Engine {
     });
     this.#returns = new Returns({
       ...{ core, kept, now, again: this.#again, lists: this.#lists, reader: this.#reader },
+      byItself: (chat, work) => this.#byItself('returned', chat, work),
       roundIn: (seconds) => {
         this.#roundIn(seconds);
       },

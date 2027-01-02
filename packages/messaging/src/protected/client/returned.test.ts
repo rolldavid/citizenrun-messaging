@@ -3,6 +3,7 @@ import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
 import type { Uuid } from '../types.ts';
 import { chatsOf } from './chats.ts';
+import { ServerRefusal } from './http-post.ts';
 import { CLIENT_PACE } from './pace.ts';
 
 // Ann has lost her phone with what it had not put into the copy, and comes back with her passkey. What Ben wrote to
@@ -237,6 +238,47 @@ describe('what was written to a phone that is lost', () => {
     ]);
     expect(await find(fresh, chat, 'from the new browser')).toMatchObject({ state: 'sent' });
   });
+
+  it.each(['lost', 'refused', 'internal'])(
+    'keeps nobody else waiting while her list cannot be had: %s',
+    async (how) => {
+      const { ann, ben, chat } = await talk();
+      const cid = await world.device('cid');
+      const other = await ben.engine.begin(cid.account);
+      await ben.write(other, 'hello');
+      await world.pass(60);
+      await chatsOf(cid.engine).accept({ chat: cid.shown(other) });
+      await ann.write(chat, 'she wrote last');
+      await world.pass(600);
+      ann.kill();
+      let isPutOff = true;
+      world.office.fault = (route, device) => {
+        if (device !== ben.id) return null;
+        // This text goes with a later round, and not at once when it is written.
+        if (isPutOff && route === 'POST /chat-queues/{id}/texts') {
+          return new ServerRefusal(429, 'rate_limited', 30);
+        }
+        if (route !== 'POST /chat-identities') return null;
+        if (how === 'lost') return 'lost';
+        return how === 'refused'
+          ? new ServerRefusal(400, 'validation_failed')
+          : new ServerRefusal(500, 'internal');
+      };
+      const fresh = await comesBack(null, ben);
+      await ben.write(other, 'for the other one');
+      isPutOff = false;
+      world.office.asked();
+      await world.pass(600);
+      expect(await words(cid, other)).toEqual(['hello', 'for the other one']);
+      const asked = world.office.asked(ben.account);
+      expect(asked.filter((route) => route === 'POST /chat-identities').length).toBeLessThan(20);
+      // And it follows her list once it can be had.
+      world.office.fault = () => null;
+      await fresh.write(chat, 'from the new browser');
+      await world.pass(2 * 3_600);
+      expect(await words(ben, chat)).toContain('from the new browser');
+    },
+  );
 
   it('follows no list on which nobody came back, and asks for it once', async () => {
     const { ann, ben, chat } = await talk();

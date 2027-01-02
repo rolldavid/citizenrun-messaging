@@ -3,6 +3,7 @@ import type { Again } from './again.ts';
 import type { Kept, Move } from './kept.ts';
 import type { Lists } from './lists.ts';
 import { CLIENT_PACE } from './pace.ts';
+import { PostError } from './post.ts';
 import type { Reader } from './reading.ts';
 import { isAsked } from './rows.ts';
 import type { ChatRow } from './rows.ts';
@@ -18,6 +19,8 @@ type Parts = {
   again: Again;
   lists: Lists;
   reader: Reader;
+  /** When it fails for one chat, that chat alone rests, and the round goes on. */
+  byItself: (chat: Uuid, work: () => Promise<void>) => Promise<void>;
   /** A round of the engine, so many seconds from now. */
   roundIn: (seconds: number) => void;
 };
@@ -54,15 +57,25 @@ export class Returns {
           move.changeChat(row.chat, { wantsChange: true });
         }
       });
-      await this.#followOne(row);
+      if (this.#isToLook(row.chat)) {
+        await this.#parts.byItself(row.chat, () => this.#followOne(row));
+      }
     }
   }
-  async #followOne({ chat, newestLists, lookedLists = 0 }: ChatRow): Promise<void> {
+  #isToLook(chat: Uuid): boolean {
     const row = this.#parts.kept.chats.get(chat);
-    const other = row === undefined ? null : this.#parts.again.otherOf(row);
-    if (row === undefined || other === null || row.wantsChange || newestLists <= lookedLists)
-      return;
-    if ((await this.#parts.lists.meet(other)) !== 'known') return;
+    return row !== undefined && !row.wantsChange && row.newestLists > (row.lookedLists ?? 0);
+  }
+  async #followOne(row: ChatRow): Promise<void> {
+    const { chat, newestLists } = row;
+    const other = this.#parts.again.otherOf(row);
+    if (other === null) return;
+    const learned = await this.#parts.lists.meet(other).catch((error: unknown) => {
+      // Whatever else the round asks for has an answer of its own. Nobody waits because this one is lost.
+      const isLost = error instanceof PostError && error.code === 'no_answer';
+      throw isLost ? new PostError('later', null, null, error.route) : error;
+    });
+    if (learned !== 'known') return;
     const back = await this.#parts.reader.broughtBack(other);
     await this.#parts.kept.still(row, async (move) => {
       await this.#parts.kept.open(chat);
