@@ -1,5 +1,6 @@
 import type { Hash, Uuid } from '../types.ts';
 import type { Move } from './kept.ts';
+import { placeIn } from './rows.ts';
 import type { ChatRow, TextRow } from './rows.ts';
 
 // Which own texts may not have been read. "Sent" says that the server has a text, and that the person it
@@ -51,21 +52,26 @@ export async function unsureAfterLoss(move: Move, chat: Uuid): Promise<void> {
 }
 /**
  * A passkey brought the other one back at `place`, and another device of theirs may be lost with what it had not
- * read. What they have read since then says nothing of texts from before: this device may hear of it first.
+ * read: the own texts from before it that nobody has answered. What the server says they have read counts only for
+ * one from before: this device may hear of a later one first.
  */
-export async function unsureAfterReturn(move: Move, chat: Uuid, place: number): Promise<void> {
+export async function unreadBefore(
+  move: Move,
+  chat: Uuid,
+  place: number,
+): Promise<{ order: number; line: TextRow }[]> {
   const row = move.chat(chat);
-  if (row?.kind !== 'dm') return;
+  if (row?.kind !== 'dm') return [];
   const { otherRead } = row;
-  const { row: read } =
-    otherRead === null ? { row: null } : await move.textOf(chat, move.device.account, otherRead);
-  const isFromBefore = read?.place != null && read.place < place;
+  const read = otherRead === null ? null : await move.ownText(otherRead);
+  const isFromBefore = read?.chat === chat && read.place !== null && read.place < place;
   const all = await unanswered(move, isFromBefore ? row : { ...row, otherRead: null });
-  for (const { order, line } of all) {
-    if (line.removedAt === undefined && order < place) {
-      move.putText({ ...line, isUnsure: 'end' }, order);
-    }
-  }
+  const waits = (await ownTexts(move, chat)).filter(({ line }) => line.goesTo !== undefined);
+  const isWaiting = new Set(waits.map(({ line }) => line.message));
+  return [
+    ...waits,
+    ...all.filter((one) => placeIn(one) < place && !isWaiting.has(one.line.message)),
+  ].filter(({ line }) => line.removedAt === undefined && line.sentAgainAs === undefined);
 }
 /** Own texts the server took, and of which the other one has not said that they had read them. */
 export async function unanswered(
@@ -73,11 +79,11 @@ export async function unanswered(
   { chat, answered = 0, otherRead }: ChatRow,
 ): Promise<{ order: number; line: TextRow }[]> {
   return (await ownTexts(move, chat)).filter(
-    ({ order, line }) =>
-      line.state === 'sent' &&
-      line.isUnsure == null &&
-      order > answered &&
-      line.message > (otherRead ?? ''),
+    (one) =>
+      one.line.state === 'sent' &&
+      one.line.isUnsure == null &&
+      placeIn(one) > answered &&
+      one.line.message > (otherRead ?? ''),
   );
 }
 
@@ -91,7 +97,9 @@ export async function unsureAfterEnd(move: Move, chat: Uuid): Promise<void> {
   // Those of a chat before this one lie below its first place, and were judged when that one ended.
   const { answered = 0 } = row;
   for (const { order, line } of await ownTexts(move, chat)) {
-    const isSent = line.state === 'sent' && order > answered;
-    if (isSent && line.isUnsure == null) move.putText({ ...line, isUnsure: 'end' }, order);
+    const isSent = line.state === 'sent' && placeIn({ order, line }) > answered;
+    // What goes once more by itself is not in doubt before that has failed.
+    if (isSent && line.goesTo === undefined && line.isUnsure == null)
+      move.putText({ ...line, isUnsure: 'end' }, order);
   }
 }

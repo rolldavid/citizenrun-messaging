@@ -1627,3 +1627,189 @@ fn a_piece_that_was_read_stays_named_when_an_own_one_was_refused() {
     world.seen(0).unwrap();
     has_all(&mut world, by);
 }
+
+/// A browser is taken off by a phone that did not know its last front. The new key names the one before that,
+/// and the server keeps only the last one of each writer: so it has neither, and goes back to one of the phone,
+/// if that ever wrote one.
+fn named_and_lost(is_first_there: bool) -> (World, Uid, usize) {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.piece(0, 1, &text("first"));
+    if is_first_there {
+        world.front(0, "first");
+    }
+    let first = world.pieces.get(&0).cloned();
+    let (other, _) = world.comes(by, 9);
+    world.seen(other).unwrap();
+    let (web, _) = world.comes(by, 9);
+    world.seen(web).unwrap();
+    world.piece(web, 2, &text("of the browser"));
+    world.front(web, "known to the phone");
+    world.seen(0).unwrap();
+    world.front(web, "known to nobody");
+    world.removes(0, web);
+    world.pieces.remove(&0);
+    if let Some(first) = first {
+        world.pieces.insert(0, first);
+    }
+    (world, by, other)
+}
+fn is_key_old(world: &World, at: usize) -> bool {
+    let state = world.devices[at].recovery_state(NOW).unwrap();
+    state.copy.unwrap().is_key_old
+}
+
+/// The phone knew the front that is lost, the other device never saw it. Whichever of them looks first goes on
+/// from what there is, and no new key is needed for it.
+#[test]
+fn a_named_front_that_nobody_has_any_more_stops_nobody() {
+    for is_first_there in [true, false] {
+        for is_phone in [true, false] {
+            let (mut world, by, other) = named_and_lost(is_first_there);
+            let (at, next) = if is_phone { (0, other) } else { (other, 0) };
+            world.open(at).unwrap();
+            let seen = world.seen(at).unwrap();
+            assert_eq!(
+                seen.as_ref().map(|front| &front.data[..]),
+                is_first_there.then_some("first")
+            );
+            assert!(seen.is_none_or(|front| front.is_behind));
+            let state = world.devices[at].recovery_state(NOW).unwrap();
+            assert!(!is_key_old(&world, at));
+            // Nobody is told that all is well while there is no front.
+            assert_eq!(state.state == RecoveryState::Ready, is_first_there);
+            world.piece(at, 3, &text("goes on"));
+            world.front(at, "new");
+            assert_eq!(world.pieces[&0].revision, 1 + u32::from(is_first_there));
+
+            world.open(next).unwrap();
+            assert_eq!(world.seen(next).unwrap().unwrap().data, "new");
+            assert!(!is_key_old(&world, next));
+            world.front(next, "goes on");
+            assert_eq!(world.version, 2);
+            let (back, front) = world.comes(by, 9);
+            let front = front.unwrap();
+            assert!(front.data == "goes on" && !front.is_damaged);
+            assert_eq!(world.read(back, 1).unwrap(), text("first"));
+            assert_eq!(world.read(back, 3).unwrap(), text("goes on"));
+            // What the phone knew of the lost front is named again, and so it is there for everybody.
+            if is_phone {
+                assert_eq!(world.read(back, 2).unwrap(), text("of the browser"));
+            }
+        }
+    }
+}
+
+/// The one there is was written by another device that has gone, and neither this device nor the key knows it.
+/// It may have been written after that: the next one follows on it, and nothing of what it says is taken in.
+#[test]
+fn the_front_of_a_device_that_went_is_not_taken_for_one_that_is_lost() {
+    for turns_first in [true, false] {
+        let mut world = World::new();
+        let by = world.add_passkey(0, 9);
+        world.piece(0, 1, &text("first"));
+        let (gone, _) = world.comes(by, 9);
+        let (web, _) = world.comes(by, 9);
+        world.seen(gone).unwrap();
+        let strange = world.devices[gone].recovery_front("strange", NOW).unwrap();
+        world.removes(0, gone);
+        for at in [0, web] {
+            world.open(at).unwrap();
+            world.seen(at).unwrap();
+        }
+        world.front(web, "two");
+        world.front(web, "known to the phone");
+        world.seen(0).unwrap();
+        world.removes(0, web);
+        world.pieces.insert(0, strange);
+        world.open(0).unwrap();
+
+        if turns_first {
+            // The next key names none of it, so the server goes back behind it. There was nothing before.
+            assert!(world.turn(0).is_none());
+            world.pieces.remove(&0);
+            assert!(world.seen(0).unwrap().is_none());
+        } else {
+            let seen = world.seen(0).unwrap().unwrap();
+            assert!(seen.is_damaged && seen.is_behind && seen.data.is_empty());
+            assert_eq!(state(&world.devices[0], NOW), RecoveryState::Stale);
+        }
+        world.front(0, "new");
+        let revision = if turns_first { 1 } else { 2 };
+        assert_eq!(world.pieces[&0].revision, revision);
+        let (back, front) = world.comes(by, 9);
+        assert_eq!(front.unwrap().data, "new");
+        assert_eq!(world.read(back, 1).unwrap(), text("first"));
+    }
+}
+
+/// A server that gives an older front again and again. What this device has seen of a device that is there
+/// binds as before, and brings no new key either.
+#[test]
+fn an_older_front_than_the_one_that_was_seen_brings_no_new_key() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    world.front(0, "one");
+    let one = world.pieces[&0].clone();
+    world.front(0, "two");
+    let two = world.pieces[&0].clone();
+    let (other, _) = world.comes(by, 9);
+    world.seen(other).unwrap();
+    world.front(0, "three");
+    // The key names the third one, which the other device has not seen.
+    world.turn(0);
+    world.open(other).unwrap();
+    for at in [0, other] {
+        for older in [Some(&one), None] {
+            let older = older.map(|piece| &piece.bytes.0[..]);
+            let refused = world.devices[at].recovery_seen(older).err();
+            assert_eq!(refused, Some(Error::ArchiveOlder));
+            assert!(!is_key_old(&world, at));
+        }
+    }
+    // It has seen the second one. Going back to that is told, and it goes no further back after it.
+    let third = world.pieces.insert(0, two).unwrap();
+    for _ in 0..3 {
+        assert!(world.seen(other).unwrap().unwrap().is_behind);
+        assert!(!is_key_old(&world, other));
+    }
+    let refused = world.devices[other].recovery_seen(Some(&one.bytes.0)).err();
+    assert_eq!(refused, Some(Error::ArchiveOlder));
+    assert!(!is_key_old(&world, other));
+    // Once the server is honest again, it goes on with everything.
+    world.pieces.insert(0, third);
+    assert_eq!(world.seen(other).unwrap().unwrap().data, "three");
+}
+
+/// The server took a key whose answer was lost, and the entry after it brings another one for the same version.
+#[test]
+fn the_key_that_the_server_has_takes_the_place_of_an_own_one_of_the_same_version() {
+    let mut world = World::new();
+    let by = world.add_passkey(0, 9);
+    let (one, _) = world.comes(by, 9);
+    let (two, _) = world.comes(by, 9);
+    world.piece(0, 1, r#"[{"id":1}]"#);
+    world.front(0, "");
+    let (keys, _) = world.devices[0].recovery_turn(1, None).unwrap();
+    world.take_keys(Some(keys));
+    world.again(0);
+
+    let gone = world.id(one).0;
+    let made = world.devices[0].list_remove(gone, None, NOW).unwrap();
+    let another = made.copy.expect("a key of its own");
+    assert_eq!((another.version, world.version), (2, 2));
+    world.take(&made.signed.entry, None);
+
+    for at in [0, two] {
+        world.open(at).unwrap();
+    }
+    world.turn(0);
+    assert_eq!(world.version, 3);
+    world.seen(0).unwrap();
+    world.piece(0, 2, r#"[{"id":2}]"#);
+    world.front(0, "");
+    world.open(two).unwrap();
+    world.seen(two).unwrap();
+    assert_eq!(world.read(two, 1).unwrap(), r#"[{"id":1}]"#);
+    assert_eq!(world.read(two, 2).unwrap(), r#"[{"id":2}]"#);
+}

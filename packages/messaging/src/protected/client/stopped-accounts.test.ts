@@ -27,7 +27,8 @@ it.each([
   const absent = vi.spyOn(chats, 'absent');
   world.office.stopped.set(ben.account, said);
   const person = world.office.people.get(ben.account);
-  if (person !== undefined) person.version += 1;
+  // The server has one count for all of it, and the one of a chat is never below the day somebody came into it.
+  if (person !== undefined) person.version = ann.chat(chat).newestLists + 1;
   await ann.engine.sync();
   await ann.write(chat, 'second');
   await world.settled();

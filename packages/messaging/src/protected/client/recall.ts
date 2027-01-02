@@ -3,7 +3,16 @@ import { orderOfCopied } from './archive-lines.ts';
 import { fromBase64Url } from './bytes.ts';
 import { isSameText } from './content.ts';
 import type { Move } from './kept.ts';
-import { NO_DEVICE, isOnScreen, keyOfAgain, newChat, writtenForIn } from './rows.ts';
+import {
+  DELETED,
+  NO_DEVICE,
+  OF_THE_COPY,
+  keyOfDeleted,
+  isOnScreen,
+  keyOfAgain,
+  newChat,
+  writtenForIn,
+} from './rows.ts';
 import type { ChatRow, TextRow } from './rows.ts';
 
 // What a device that came back takes over from the sealed copy: the chats first, so that nobody who writes is
@@ -17,6 +26,7 @@ function chatFrom(note: OwnChatNote): ChatRow | null {
     ...newChat(chat, kind),
     ...{ people, isRequest, waitsForYes, readPlace },
     isAccepted: !waitsForYes,
+    ...(note.clearedAt == null ? {} : { clearedAt: note.clearedAt, clearedThen: note.clearedAt }),
     outside: { period, place: 0 },
   };
 }
@@ -56,7 +66,10 @@ export async function recallText(
   if (row === null || row.kind === 'own') return 'unknown';
   if (!row.people.includes(line.from)) return 'unknown';
   // The conversation was deleted here since this device came back.
-  if (row.cleared > 0 || row.isCopyCleared === true) return 'deleted';
+  if (row.cleared > 0 || row.isCopyCleared === true) {
+    await staysDeleted(move, row, line);
+    return 'deleted';
+  }
   const known = await move.textOf(chat, line.from, line.message);
   if (known.row !== null) return 'here';
   // Its author has sent it once more, and that one was faster than the copy.
@@ -88,6 +101,20 @@ export async function recallText(
     move.changeChat(chat, { last });
   }
   return 'taken';
+}
+/** It was deleted before it came out of the copy. It is known by its name from here on, and so is one sent again. */
+async function staysDeleted(move: Move, row: ChatRow, line: HistoryLine): Promise<void> {
+  if (line.from === move.device.account) return;
+  const { chat } = row;
+  move.put('notes', keyOfDeleted(line.from, line.message), DELETED, line.time, OF_THE_COPY);
+  const second = (await move.get('notes', keyOfAgain(line.from, line.message))) as Uuid | null;
+  if (second === null) return;
+  const { row: shown } = await move.textOf(chat, line.from, second);
+  // One of that time alone: what its author has sent once more by hand is a text of now.
+  if (shown?.standsAt === undefined && shown?.time !== line.time) return;
+  const isUnread = row.unread > 0 && (shown.place ?? 0) > row.readPlace;
+  await move.takeAway(chat, shown);
+  if (isUnread) move.changeChat(chat, { unread: row.unread - 1 });
 }
 /** Whether a text can no longer come to this device in any other way. */
 export const isFromBefore = (line: HistoryLine, cameAt: UnixSeconds): boolean =>

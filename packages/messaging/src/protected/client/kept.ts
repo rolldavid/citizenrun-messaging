@@ -119,6 +119,22 @@ export class Move {
     this.put('chats', chat, '', 0, null);
   }
 
+  /** A text is not shown any more, and the newest line of its chat is another one when it was this. */
+  async takeAway(chat: Uuid, { key, message }: TextRow): Promise<void> {
+    this.put('texts', key, chat, 0, null);
+    if (this.chat(chat)?.last?.message !== message) return;
+    const before = (await this.lines(chat)).findLast(
+      ({ line }) => line.type === 'text' && line.place !== null && line.message !== message,
+    )?.line;
+    if (before?.type !== 'text' || before.place === null) {
+      this.changeChat(chat, { last: null, isCleared: true });
+      return;
+    }
+    const { from, time, place, content } = before;
+    this.changeChat(chat, {
+      last: { message: before.message, from: from.account, time, place, content },
+    });
+  }
   /** Whoever still asks for the first chat gets the second. `up`: so far its lines were moved up there. */
   leaveFor(from: Uuid, to: Uuid, up = 0): void {
     const row = this.chat(from);
@@ -219,7 +235,7 @@ export class Move {
         throw new ProtectedError('binding_mismatch');
       }
     }
-    this.put('texts', row.key, row.chat, order, row);
+    this.put('texts', row.key, row.chat, row.standsAt ?? order, row);
   }
   outgoing(message: Uuid): Promise<OutgoingRow | null> {
     return this.get('outgoing', message) as Promise<OutgoingRow | null>;

@@ -116,6 +116,15 @@ export const namesBefore = (
   one: TextBefore,
   { again = [] }: { again?: readonly TextBefore[] },
 ): readonly TextBefore[] => [...again, one].slice(-PROTECTED_LIMITS.textsBefore);
+/** One the person sends once more stands where a text of now stands, whenever the one before was written. */
+export function sentNow(
+  one: TextBefore,
+  content: Extract<ProtectedContent, { t: 'text' }>,
+): ProtectedContent {
+  const text = { ...content, again: namesBefore(one, content) };
+  delete text.writtenAt;
+  return text;
+}
 /** Whether two texts say the same. Only then may one stand for the other. */
 export const isSameText = (one: ProtectedContent | null, two: ProtectedContent | null): boolean =>
   one?.t === 'text' &&
@@ -136,7 +145,12 @@ export function readContent(value: unknown, handles: number): ProtectedContent |
       if (known.length !== read.length || known.length > PROTECTED_LIMITS.filesPerText) return null;
       if (body === null && known.length === 0) return null;
       const again = readBefore(value['again']);
-      return { t, body, files: known, ...(again.length === 0 ? {} : { again }) };
+      const writtenAt = value['writtenAt'];
+      const isOfThen = again.length > 0 && isCount(writtenAt);
+      return {
+        ...{ t, body, files: known, ...(again.length === 0 ? {} : { again }) },
+        ...(isOfThen ? { writtenAt } : {}),
+      };
     }
     case 'shared': {
       const { kind, id } = value;

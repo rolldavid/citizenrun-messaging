@@ -51,8 +51,8 @@ export function orderOfCopied({ chat, time, place }: HistoryLine, into: Uuid, at
   return time - 2 * COPIED + Math.min(at, 9_999) / 10_000;
 }
 /** The place the server gave a text in its chat. Null for one from before a loss: the places began again since. */
-function placeOf({ place, givenPlace }: TextRow): number | null {
-  const given = givenPlace ?? place;
+function placeOf({ place, givenPlace, standsAt }: TextRow): number | null {
+  const given = givenPlace ?? standsAt ?? place;
   return given !== null && given > 0 ? given : null;
 }
 /** A text as it is to stand in the copy. What another version of this library wrote beside it stays. */
@@ -84,7 +84,7 @@ export function chatNoteOf(row: ChatRow, self: Uuid): OwnChatNote {
     people: [...people].sort(),
     person: kind === 'dm' ? (people.find((one) => one !== self) ?? null) : null,
     period: status?.period ?? outside?.period ?? 0,
-    clearedAt: null,
+    clearedAt: row.clearedAt ?? null,
     mutedUntil: null,
     pinnedAt: null,
   };
@@ -137,7 +137,11 @@ export function joined(there: ArchiveLine, here: ArchiveLine): ArchiveLine {
     // A yes on one of them is a yes.
     const waitsForYes = was.waitsForYes && now.waitsForYes;
     const person = now.person ?? was.person;
-    return { a: 'chat', note: { ...newest, person, waitsForYes, readPlace: now.readPlace } };
+    const clearedAt = Math.max(was.clearedAt ?? 0, now.clearedAt ?? 0) || null;
+    return {
+      a: 'chat',
+      note: { ...newest, person, waitsForYes, clearedAt, readPlace: now.readPlace },
+    };
   }
   return here;
 }

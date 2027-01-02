@@ -6,6 +6,7 @@ import type { Kept } from './kept.ts';
 import { AskedError } from './one-of-many.ts';
 import { isLasting } from './own-steps.ts';
 import type { OwnSteps } from './own-steps.ts';
+import { CLIENT_PACE } from './pace.ts';
 import { PostError, isWaitAfterReturn } from './post.ts';
 import { holdSecret } from './touch.ts';
 import type { PasskeyCheck, Touch } from './touch.ts';
@@ -235,12 +236,17 @@ export class OwnPlaces {
    * The new keys name the front this device knows, and the server goes back to that one: what the device that
    * goes has written since would be lost with it. Whatever fails here keeps nobody on the list.
    */
-  async #seeCopy(): Promise<void> {
-    try {
-      await this.#with.copied();
-      await this.#archive.see();
-    } catch {
-      this.#archive.doubt();
+  async looksAtCopy(): Promise<void> {
+    for (let tries = 1; tries <= CLIENT_PACE.looksBeforeRemoval; tries += 1) {
+      try {
+        await this.#with.copied();
+        await this.#archive.see();
+        return;
+      } catch (error) {
+        this.#archive.doubt();
+        // One that is lost on the way is asked again at once: with an older front the copy may be lost.
+        if (!(error instanceof PostError) || error.code !== 'no_answer') return;
+      }
     }
   }
   async #removeNow(device: Uuid): Promise<void> {
@@ -254,7 +260,7 @@ export class OwnPlaces {
       const own = await this.#core.lists.own(this.#now());
       return own?.devices.some((one) => one.device === device) === true;
     };
-    await this.#seeCopy();
+    await this.looksAtCopy();
     try {
       await this.#steps.do(async (move) => {
         if (isSelf && (await move.get('notes', keyOf(device))) === null) throw new Stays();
@@ -265,12 +271,16 @@ export class OwnPlaces {
       }, isThere);
       await this.#touch.letGo();
       // The wish to leave stands until nothing is left here, also when the application is closed in between.
-      if (!isSelf) await this.#wantsNoMore(device);
+      if (isSelf) return;
+      await this.#wantsNoMore(device);
     } catch (error) {
       // A no is a no: the person hears it, and presses again if they still want it.
       if (isLasting(error)) await this.#wantsNoMore(device);
       throw error;
     }
+    // Whoever went may have written over something in the copy.
+    this.#archive.doubt();
+    this.#with.wantRound();
   }
   #wantsNoMore(one: Uuid): Promise<void> {
     return this.#kept.move((move) => {
@@ -385,7 +395,7 @@ export class OwnPlaces {
       (await this.#core.recovery.state(this.#now())).passkeys.some(
         ({ device }) => device === passkey,
       );
-    await this.#seeCopy();
+    await this.looksAtCopy();
     try {
       await this.#steps.do(async (move) => {
         const { entry, copy } = move.took(

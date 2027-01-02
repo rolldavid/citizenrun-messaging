@@ -13,6 +13,8 @@ export const CLIENT_PACE = {
   packagesAgainSeconds: 24 * 3_600,
   /** Tries of one text or change in a row while others are faster. Then it waits its turn. */
   triesInARow: 6,
+  /** How often the copy is looked at right before a device is taken off, when the answer is lost each time. */
+  looksBeforeRemoval: 3,
   /**
    * Changes of a chat in a row that the server refused, or took and gave to nobody. Then the text that
    * waits for one is "not sent". Between them pass the waits of `retrySeconds`.
@@ -128,6 +130,14 @@ export const CLIENT_PACE = {
    */
   wordsAgainSeconds: 30 * 24 * 3_600,
   wordsAgainAtOnce: 50,
+  /**
+   * Somebody came back with a passkey: what they may not have read goes once more by itself, so many at once and
+   * so long after the ones before. A text that is written meanwhile waits for these few at most.
+   */
+  returnedAtOnce: 3,
+  returnedAgainSeconds: 20,
+  /** And so many of the newest for one return. The others say that they may not have been read. */
+  returnedMost: 200,
   /** So often a word goes once more because the other one missed something. */
   wordsAgainMost: 3,
   /**

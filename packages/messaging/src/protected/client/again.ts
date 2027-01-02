@@ -1,9 +1,11 @@
-import type { ProtectedContent, ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
+import type { ListView, ProtectedContent, ProtectedCore, UnixSeconds, Uuid } from '../types.ts';
 import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
+import { namesBefore } from './content.ts';
 import { noteSaid, REMOVED, saidAgain } from './reading.ts';
-import { UNPLACED, markOf } from './rows.ts';
+import { BELOW, UNPLACED, isOnScreen, markOf, placeIn, staysHere } from './rows.ts';
 import type { ChatRow, OutgoingRow, RemovedText, TextRow, WrittenFor } from './rows.ts';
+import { unreadBefore } from './unsure.ts';
 
 // What goes once more because the other one may not have had it: texts of a chat the server has lost, and
 // words that took a text back. And what stands again, as it was, when it does not go after all.
@@ -57,9 +59,11 @@ export class Again {
    * One that was to go once more did not. It was sent before, and may not have been read. `isEnd`: it was
    * no end of the chat after all, so nothing is another thing than it was.
    */
-  async letStand(move: Move, { message }: OutgoingRow, isEnd = true): Promise<void> {
-    move.dropOutgoing(message);
+  async letStand(move: Move, row: OutgoingRow, isEnd = true): Promise<void> {
+    const { message } = row;
     const text = await move.ownText(message);
+    if (text?.standsAt !== undefined) return this.#givesBack(move, row, text);
+    move.dropOutgoing(message);
     if (text === null) return;
     const isUnsure = isEnd ? 'end' : (text.stood?.isUnsure ?? null);
     await this.standsAgain(move, { ...text, letStandIn: text.chat }, isUnsure);
@@ -87,6 +91,130 @@ export class Again {
       last = order;
     }
     move.putText(now, last + Math.min(0.0001, (next - last) / 2));
+  }
+  /** One for somebody who came back did not go: the one it stands for is shown again, and may not have been read. */
+  async #givesBack(move: Move, row: OutgoingRow, text: TextRow): Promise<void> {
+    // It may be on its way. The server is asked before it is forgotten.
+    if (row.sealed === null) move.dropOutgoing(row.message);
+    else move.putOutgoing({ ...row, isDropped: true });
+    move.put('texts', text.key, text.chat, 0, null);
+    for (const { order, line } of await move.lines(text.chat)) {
+      if (line.type !== 'text' || line.sentAgainAs !== text.message) continue;
+      const first: TextRow = { ...line, isUnsure: 'end' };
+      delete first.sentAgainAs;
+      move.putText(first, order);
+    }
+  }
+  /** The chat goes on as another one. Whatever was still to go for somebody who came back goes no more by itself. */
+  async goesNoMore(move: Move, chat: Uuid): Promise<void> {
+    if (move.chat(chat)?.goesOnAt == null) return;
+    for (const row of await move.waiting(chat)) {
+      const text = row.isDropped ? null : await move.ownText(row.message);
+      if (text?.standsAt !== undefined) await this.#givesBack(move, row, text);
+    }
+    for (const { order, line } of await move.lines(chat)) {
+      if (line.type !== 'text' || line.goesTo === undefined) continue;
+      move.putText({ ...staysHere(line), isUnsure: 'end' }, order);
+    }
+    move.changeChat(chat, { goesOnAt: null });
+  }
+  /**
+   * `device` of the other one came into the chat at `place`, and a passkey of theirs had put it on their list. What
+   * they may not have read goes once more by itself, to the identity it was written for and to no other. That comes
+   * before everything else: a server can show another one, with a passkey and a device that came back. Each text
+   * goes once for each such device, from the device that wrote it. The others say that they may not have been read.
+   */
+  async hasReturned(move: Move, chat: Uuid, place: number, device: Uuid): Promise<void> {
+    const all = (await unreadBefore(move, chat, place)).sort((one, two) => one.order - two.order);
+    const going = all.filter(({ line }) => this.#mayGoTo(line, device));
+    const goes = new Set(going.slice(-CLIENT_PACE.returnedMost).map(({ line }) => line.message));
+    for (const { order, line } of all) {
+      const rest = staysHere(line);
+      const isIt = goes.has(line.message) && (await this.#isFor(move, chat, line, device));
+      move.putText(isIt ? { ...rest, goesTo: device } : { ...rest, isUnsure: 'end' }, order);
+      if (isIt) move.changeChat(chat, { goesOnAt: this.#parts.now() });
+    }
+    await this.sayAgain(move, chat);
+    this.#parts.wantRound();
+  }
+  /** The list of the other one as it is known now; null for somebody to whom nothing goes by itself. */
+  async #listOf(move: Move, chat: Uuid): Promise<ListView | null> {
+    const row = move.chat(chat);
+    const other = row?.kind === 'dm' ? this.otherOf(row) : null;
+    if (row === null || other === null || row.isOver || row.waitsForYes) return null;
+    if (this.#parts.kept.blocked.has(other)) return null;
+    // To a request without an answer only a few texts go, and the person has sent those.
+    if (!row.isAccepted && row.answered === undefined) return null;
+    const { state, list } = await this.#parts.core.lists.contact(other, this.#parts.now());
+    return state === 'fraud' ? null : list;
+  }
+  /** It was written for this very identity, and the device stands on its list, where a passkey is as well. */
+  async #isFor(
+    move: Move,
+    chat: Uuid,
+    { sealedFor = null }: TextRow,
+    device: Uuid,
+  ): Promise<boolean> {
+    const list = await this.#listOf(move, chat);
+    if (list === null || sealedFor === null || sealedFor !== list.identity) return false;
+    return list.hasRecoveryKey && list.devices.some((one) => one.device === device);
+  }
+  #mayGoTo(line: TextRow, device: Uuid): boolean {
+    const { content, files, from, time, wentTo = [] } = line;
+    if (from.device !== this.#parts.core.device.device || wentTo.includes(device)) return false;
+    if (content?.t !== 'text' || content.files.length + files.length > 0) return false;
+    const isRecent = this.#parts.now() - time <= CLIENT_PACE.wordsAgainSeconds;
+    return isRecent && line.writtenFor !== null && line.removedAt === undefined;
+  }
+  /**
+   * The next few of them, the oldest first, each under a new id that names the one before. The line stays where it
+   * stood and as it was. Only while nothing else of this chat waits. True when there was any.
+   */
+  async goOn(move: Move, chat: Uuid): Promise<boolean> {
+    const at = move.chat(chat)?.goesOnAt ?? null;
+    const now = this.#parts.now();
+    if (at === null || at - now > CLIENT_PACE.returnedAgainSeconds) return false;
+    if (at > now || (await move.waiting(chat)).length > 0) return false;
+    let number = 0;
+    let isAnyLeft = false;
+    for (const { order, line } of await move.lines(chat)) {
+      if (line.type !== 'text' || line.goesTo === undefined) continue;
+      if (number === CLIENT_PACE.returnedAtOnce) {
+        isAnyLeft = true;
+        break;
+      }
+      const { goesTo, ...first } = line;
+      const { content, writtenFor, sealedFor = null } = line;
+      const isIt = this.#mayGoTo(line, goesTo) && (await this.#isFor(move, chat, line, goesTo));
+      if (!isIt || content?.t !== 'text' || writtenFor === null) {
+        const isGone = line.removedAt !== undefined || !isOnScreen(line) || content === null;
+        move.putText(isGone ? first : { ...first, isUnsure: 'end' }, order);
+        continue;
+      }
+      number += 1;
+      const message = this.#parts.newMessageId();
+      const again = namesBefore({ message: line.message, mark: markOf(line) }, content);
+      const written = { ...content, again, writtenAt: line.time };
+      const { from, time, replyTo, replyMark = null, wentTo = [] } = line;
+      const row = waitsNew(chat, writtenFor, message, written);
+      move.putOutgoing({ ...row, number, time: now, replyTo, replyMark, goesAgain: false });
+      move.putText({ ...first, sentAgainAs: message }, order);
+      move.putText(
+        {
+          ...{ type: 'text', key: message, chat, message, writtenFor, from, time, sealedFor },
+          ...{ place: null, replyTo, replyMark, content: written, files: [], state: 'sending' },
+          ...{ contentHash: null, removeToken: null, standsAt: order + BELOW },
+          wentTo: [...wentTo, goesTo],
+        },
+        order + BELOW,
+      );
+    }
+    const isAny = number > 0;
+    move.changeChat(chat, {
+      goesOnAt: isAny || isAnyLeft ? now + CLIENT_PACE.returnedAgainSeconds : null,
+      ...(isAny ? { hasOutgoing: true } : {}),
+    });
+    return isAny;
   }
   /** What was to go once more stays as it was: the server lets no other chat begin. */
   async standStill(move: Move, chat: Uuid): Promise<void> {
@@ -172,6 +300,7 @@ export class Again {
    * has taken back does not go, nor anything to somebody who is blocked. They stand before all that waits.
    */
   async goAgain(move: Move, chat: Uuid): Promise<boolean> {
+    await this.goesNoMore(move, chat);
     const old = move.chat(chat);
     const now = this.#parts.now();
     const { account } = this.#parts.core.device;
@@ -205,7 +334,9 @@ export class Again {
       const { message, time, content, files, sealedFor = null, isUnsure = null } = line;
       if (line.removedAt !== undefined) continue;
       const isDoubtful =
-        isUnsure === 'end' || isUnsure === 'place' || (line.state === 'sent' && order > answered);
+        isUnsure === 'end' ||
+        isUnsure === 'place' ||
+        (line.state === 'sent' && placeIn({ order, line }) > answered);
       if (back.has(message) || line.letStandIn === chat) continue;
       const isOfToday = now - time <= CLIENT_PACE.newIdAfterSeconds;
       const isTheirs = sealedFor !== null && sealedFor === list?.identity;

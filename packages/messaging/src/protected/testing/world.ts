@@ -2,7 +2,7 @@ import { toBase64Url } from '../client/bytes.ts';
 import { Engine } from '../client/engine.ts';
 import type { EngineNews } from '../client/engine.ts';
 import { httpPost } from '../client/http-post.ts';
-import { onScreen } from '../client/rows.ts';
+import { isOnScreen, onScreen } from '../client/rows.ts';
 import type { ChatOnScreen, Line } from '../client/rows.ts';
 import { memoryStore } from '../client/store-memory.ts';
 import type { DeviceStore } from '../client/store.ts';
@@ -359,9 +359,15 @@ export class Device {
     const { kept } = this.engine;
     return (await kept.lines(kept.chatOf(chat))).map(({ line }) => line);
   }
-  /** What a person reads: the words, by whom they are, and what the lines between them say. */
+  /**
+   * What a person reads: the words, by whom they are, and what the lines between them say. A text that went more
+   * than once is kept more than once and shown once.
+   */
   async reads(chat: Uuid): Promise<string[]> {
-    return (await this.lines(chat)).map((line) => {
+    const shown = (await this.lines(chat)).filter(
+      (line) => line.type !== 'text' || isOnScreen(line),
+    );
+    return shown.map((line) => {
       if (line.type !== 'text') return `(${line.type})`;
       const who = line.from.account === this.account ? 'me' : 'other';
       const words =

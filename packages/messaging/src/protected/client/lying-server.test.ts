@@ -1082,6 +1082,11 @@ describe('at the door', () => {
     const other = isNew ? dora : eve;
     const wrong = isNew ? await ann.engine.begin(dora.account) : chats.hers;
     const before = isNew ? [] : await eve.reads(chats.hers);
+    // She has heard of a newer list of his, and has to ask for it before anything is encrypted.
+    await ann.engine.kept.move((move) => {
+      move.changeChat(chats.his, { newestLists: ann.chat(chats.his).lists + 1 });
+      return Promise.resolve();
+    });
     world.office.fault = (_route, device) => (device === ann.id ? 'lost' : null);
     const message = await ann.write(chats.his, 'for ben only');
     await ann.engine.kept.move(async (move) => {

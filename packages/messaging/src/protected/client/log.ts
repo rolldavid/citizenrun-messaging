@@ -13,7 +13,7 @@ import { BEGUN, askedOf, noteInVain } from './asked.ts';
 import type { Asked } from './asked.ts';
 import type { Kept, Move } from './kept.ts';
 import type { Lists } from './lists.ts';
-import { waitingText } from './views.ts';
+import { hasTextWaiting } from './views.ts';
 import { namesOf, plainHandle } from './names.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError, ServerFault } from './post.ts';
@@ -424,7 +424,7 @@ export class KeyLog {
     const pairs = rows.filter(({ kind }) => kind === 'dm');
     if (!pairs.some(({ isGone }) => isGone === true)) return false;
     for (const row of pairs) {
-      if ((await waitingText(this.#kept, row)) !== undefined) return false;
+      if (await hasTextWaiting(this.#kept, row)) return false;
     }
     const excuse = await this.#excuseOf(account);
     return excuse === null || !(excuse.isMoved || excuse.wentOn);

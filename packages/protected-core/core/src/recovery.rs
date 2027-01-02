@@ -140,6 +140,25 @@ impl Copy {
         let is_behind = self.shelf.is_ahead_of(piece) || is_of_gone && !is_harmless;
         (is_behind, is_of_gone && !is_behind)
     }
+    /// Whether the key names another front than the one there is, and none that is older. The server has that one
+    /// no more: it was the last but one of a device that has gone. Or it keeps it back. The one there is counts
+    /// then, and the person is told, for without it nothing would ever be written again. What this device saw
+    /// itself of a device on the list binds all the same.
+    fn is_named_missing(&self, list: &List, piece: Option<&Piece>) -> bool {
+        let Some(named) = self.key.front else {
+            return false;
+        };
+        let is_closed = |one: &Piece| matches!(one.plain, Err(Error::CopyKeyUnavailable));
+        let is_past = piece.is_none_or(|one| {
+            one.is != named && one.is.revision <= named.revision && !is_closed(one)
+        });
+        let binding = self.shelf.binding(list);
+        is_past && binding.is_none_or(|is| piece.is_some_and(|one| one.is.revision >= is.revision))
+    }
+    /// Of a device that has gone, and this device never saw it. It may have been written after that.
+    fn is_strange(&self, piece: &Piece) -> bool {
+        !piece.is_here && self.shelf.front != Some(piece.is)
+    }
     /// What opened a piece of its version is the seed of it, by the word of whoever wrote it.
     fn learn_from(&mut self, list: &List, by: &Uid, opens: Option<(u32, Seed)>) {
         if let Some((version, seed)) = opens {
@@ -989,6 +1008,13 @@ impl Core {
         }
         let version = copy.key.version();
         let is_due = copy.key.at < own.left_at() || version != copy.newest || from != version;
+        // One of a device that has gone and that nobody knows: the next key names none of it, and the server goes
+        // back behind it.
+        let is_passed = !is_due
+            && copy.is_named_missing(&own, piece.as_ref())
+            && piece.as_ref().is_some_and(|one| copy.is_strange(one));
+        let piece = piece.filter(|_| !is_passed);
+        let is_none = piece.is_none();
         let view = match piece {
             None => {
                 copy.shelf.doubt();
@@ -1020,10 +1046,10 @@ impl Core {
             }
         };
         // Without a front at the server the key names none of a device that has gone.
-        let front = if front.is_some() {
-            copy.shelf.front
-        } else {
+        let front = if is_none {
             copy.shelf.binding(&own)
+        } else {
+            copy.shelf.front
         };
         let key = copy.key.clone();
         let key = key.turned(&self.crypto, from, own.number(), front)?;
@@ -1160,20 +1186,32 @@ impl Core {
         let piece = front.map(|bytes| self.open_own(FRONT, bytes)).transpose()?;
         let own = self.own()?.clone();
         let copy = self.copy_mut()?;
+        let is_missing = copy.is_named_missing(&own, piece.as_ref());
+        let mut key = copy.key.clone();
+        if is_missing {
+            key.front = None;
+        }
         let seen = match piece {
             None => {
-                copy.shelf.take_none(&own, &copy.key)?;
+                copy.shelf.take_none(&own, &key)?;
+                // So it is stale, whatever front there was before.
+                copy.written_at = 0;
                 None
             }
-            Some(piece) => {
+            Some(mut piece) => {
+                // Only its place is taken, for the next one follows on it. Nothing of what it says is.
+                let is_strange = is_missing && copy.is_strange(&piece);
+                if is_strange {
+                    (piece.plain, piece.opens) = (Err(Error::ArchiveDamaged), None);
+                }
                 let (time, by, opens) = (piece.time, piece.by, piece.opens.clone());
                 let (is_behind, is_unconfirmed) = copy.doubts(&own, &piece, copy.newest);
-                let data = copy.shelf.take_front(&own, &copy.key, piece, false)?;
+                let data = copy.shelf.take_front(&own, &key, piece, is_strange)?;
                 copy.learn_from(&own, &by, opens);
                 copy.written_at = opened_at(time, &data);
                 Some(FrontView {
-                    is_behind,
-                    is_unconfirmed,
+                    is_behind: is_behind || is_missing,
+                    is_unconfirmed: is_unconfirmed && !is_missing,
                     ..copy.shelf.view(data)
                 })
             }

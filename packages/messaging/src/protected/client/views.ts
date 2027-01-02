@@ -1,3 +1,4 @@
+import { PROTECTED_LIMITS } from '../types.ts';
 import type {
   ChatKind,
   ChatState,
@@ -32,6 +33,7 @@ import {
   keyOfText,
   onScreen,
   restsForAnswer,
+  keyOfAgain,
 } from './rows.ts';
 
 // What a screen draws of the protected chats: plain data, times in seconds, no key and no handle of the
@@ -358,10 +360,14 @@ function standingOf(
 function onItsWay({ state, waitsFor }: OutgoingRow): OutgoingState {
   return waitsFor !== null && (state === 'not_sent' || state === 'sending') ? 'waiting' : state;
 }
-const isBubble = ({ content, isDropped }: OutgoingRow): boolean => !isDropped && isShown(content);
-/** The newest text that waits here, and nothing else that is on its way. */
-export const waitingText = async (kept: Kept, row: ChatRow): Promise<OutgoingRow | undefined> =>
-  row.hasOutgoing ? (await kept.waiting(row.chat)).findLast(isBubble) : undefined;
+const isText = ({ content, isDropped }: OutgoingRow): boolean => !isDropped && isShown(content);
+/** One that goes once more by itself is no news: its line stands where it stood. */
+const isOfThen = ({ content }: OutgoingRow): boolean =>
+  content.t === 'text' && content.writtenAt !== undefined;
+const isBubble = (row: OutgoingRow): boolean => isText(row) && !isOfThen(row);
+/** Something the person wrote waits here, and not only what the device sends by itself. */
+export const hasTextWaiting = async (kept: Kept, row: ChatRow): Promise<boolean> =>
+  row.hasOutgoing && (await kept.waiting(row.chat)).some(isText);
 
 /** Null for what is in no list: the own group, a chat without a word, and one with a blocked person. */
 export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | null> {
@@ -372,7 +378,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
   if (other !== null && kept.blocked.has(other)) return null;
   // Nobody has said yet who is in it.
   if (kind === 'dm' && other === null && row.status === null) return null;
-  const waiting = await waitingText(kept, row);
+  const waiting = row.hasOutgoing ? (await kept.waiting(chat)).findLast(isBubble) : undefined;
   let last: ChatView['last'] = null;
   if (waiting !== undefined) {
     const { message, time, content } = waiting;
@@ -401,7 +407,7 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     ...standingOf(row, asks, {
       other,
       why: kept.whyOf(chat),
-      isWaiting: waiting !== undefined,
+      isWaiting: await hasTextWaiting(kept, row),
     }),
     isNotOpened: !row.isOver && row.trouble === null && kept.isNotOpened(chat),
     unconfirmed: waiting === undefined ? null : unconfirmedOf(kept.whyOf(chat)),
@@ -527,6 +533,30 @@ async function seenUpTo(kept: Kept, { chat, otherRead }: ChatRow): Promise<numbe
   const read = otherRead === null ? null : ((await kept.get('texts', otherRead)) as Line | null);
   return read?.chat === chat ? read.place : null;
 }
+/** The text that is shown for one that was sent more than once. */
+async function shownFor(kept: Kept, chat: Uuid, text: TextRow): Promise<TextRow> {
+  const by = text.from.account;
+  const textOf = async (message: Uuid): Promise<TextRow | null> => {
+    for (const key of [message, keyOfText(chat, by, message)]) {
+      const one = (await kept.get('texts', key)) as TextRow | null;
+      if (one?.chat === chat && one.from.account === by) return one;
+    }
+    return null;
+  };
+  let shown = text;
+  for (let steps = 0; steps < PROTECTED_LIMITS.textsBefore && !isOnScreen(shown); steps += 1) {
+    const before = shown.content?.t === 'text' ? (shown.content.again ?? []) : [];
+    const ids = shown.sentAgainAs === undefined ? before.map(({ message }) => message) : [];
+    const all = await Promise.all(
+      [...ids, ...(shown.sentAgainAs === undefined ? [] : [shown.sentAgainAs])].map(textOf),
+    );
+    const next =
+      all.find((one) => one !== null && isOnScreen(one)) ?? all.find((one) => one !== null);
+    if (next == null) break;
+    shown = next;
+  }
+  return isOnScreen(shown) ? shown : text;
+}
 /** The text that is answered, by its id and its mark. Null when it is not here. */
 async function answeredBy(
   kept: Kept,
@@ -538,10 +568,22 @@ async function answeredBy(
   const isIt = (text: TextRow | null): text is TextRow =>
     text?.chat === chat && (replyMark === undefined || hasMark(text, replyMark, kind));
   const near = page.get(message) ?? null;
-  if (isIt(near)) return near;
+  if (isIt(near)) return shownFor(kept, chat, near);
   for (const key of [message, ...people.map((one) => keyOfText(chat, one, message))]) {
     const text = (await kept.get('texts', key)) as TextRow | null;
-    if (isIt(text)) return text;
+    if (isIt(text)) return shownFor(kept, chat, text);
+  }
+  // The one that is meant never came here, and its author has sent it once more.
+  for (const one of people) {
+    const second = (await kept.get('notes', keyOfAgain(one, message))) as Uuid | null;
+    if (second === null) continue;
+    for (const key of [second, keyOfText(chat, one, second)]) {
+      const text = (await kept.get('texts', key)) as TextRow | null;
+      if (text?.chat !== chat || text.from.account !== one || text.content?.t !== 'text') continue;
+      const names = text.content.again?.find((before) => before.message === message);
+      const isNamed = replyMark == null || names?.mark === replyMark;
+      if (names !== undefined && isNamed) return shownFor(kept, chat, text);
+    }
   }
   return null;
 }
@@ -557,7 +599,10 @@ async function textView(
   const from = row.from.account;
   const isOwn = from === kept.core.device.account;
   const isHidden = kept.blocked.has(from);
-  const waiting = place === null ? outgoing.find((one) => one.message === message) : undefined;
+  // Of one that goes once more by itself nobody is told: as before, the server has the one from then.
+  const isThen = row.standsAt !== undefined || row.goesTo !== undefined;
+  const waiting =
+    place === null && !isThen ? outgoing.find((one) => one.message === message) : undefined;
   const isOver = kept.chats.get(chat)?.isOver === true;
   const isGivenUp = (word: OutgoingRow): boolean =>
     word.state === 'refused' && (isOver || !restsForAnswer(word));
@@ -578,7 +623,7 @@ async function textView(
     const answered = await answeredBy(kept, row, row.replyTo, page);
     const by = answered?.from.account ?? null;
     replyTo = {
-      message: row.replyTo,
+      message: answered?.message ?? row.replyTo,
       from: by,
       content: by !== null && kept.blocked.has(by) ? null : (answered?.content ?? null),
     };
@@ -598,7 +643,13 @@ async function textView(
     state,
     mayBeUnread,
     wentAgain: state === 'sent' && row.wentAgain === true,
-    isSeen: state === 'sent' && !mayBeUnread && place !== null && seen !== null && place <= seen,
+    isSeen:
+      state === 'sent' &&
+      !mayBeUnread &&
+      row.goesTo === undefined &&
+      place !== null &&
+      seen !== null &&
+      place <= seen,
     waitsFor: waiting?.waitsFor?.reason ?? null,
     refusal: waiting?.refusal ?? null,
     removal: removing === undefined ? null : isGivenUp(removing) ? 'refused' : 'waiting',

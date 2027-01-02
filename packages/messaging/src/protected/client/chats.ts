@@ -321,13 +321,14 @@ export function chatsOf(engine: Engine): ProtectedChats {
     },
     stay: async () => ({ isLeaving: await engine.places.stay() }),
     async copy() {
-      const { recovery, isComing, isBehind, isDamaged, isFull, closed } =
+      const { recovery, isFilling, isComing, isBehind, isDamaged, isFull, closed } =
         await engine.places.copy();
       const leaving = await engine.places.leavingPasskey();
       const own = (await core.lists.own(engine.now()))?.devices ?? [];
       const self = own.find(({ device }) => device === core.device.device);
       return {
-        state: recovery.state,
+        // "Ready" is said of all that is here, and not of a part.
+        state: isFilling && recovery.state === 'ready' ? 'stale' : recovery.state,
         passkeys: recovery.passkeys.map((one) => ({ ...one, isLeaving: one.device === leaving })),
         needsTouch: self?.isNew === true && self.addedBy !== self.device,
         ...{ isComing, isBehind, isDamaged, isFull, closed },
