@@ -116,20 +116,40 @@ describe('a passkey and the rules of the server', () => {
     expect(await isIn(ann)).toBe(false);
   });
 
-  it('bring somebody back a second time, with what the first new browser wrote', async () => {
-    const { world, ann, ben, chat } = await talk();
-    ann.kill();
-    const first = await back(world);
-    // For an hour after a return nobody else changes the list, and the copy waits with it.
-    await world.pass(3_700);
-    await first.write(chat, 'three');
-    await ben.write(chat, 'four');
-    await world.pass(300);
-    first.kill();
-    await emptyQueue(chat);
-    const second = await back(world);
-    expect(await textsOf(second, chat)).toEqual(['one', 'two', 'three', 'four']);
-  });
+  it.each([
+    { how: 'taken at once', fault: null },
+    { how: 'taken late', fault: 'lost' },
+    { how: 'taken, and nobody says so', fault: 'unanswered' },
+  ] as const)(
+    'bring somebody back a second time, with the order of the other screens, when a text was $how',
+    async ({ fault }) => {
+      const { world, ann, ben, chat } = await talk();
+      ann.kill();
+      const first = await back(world);
+      // For an hour after a return nobody else changes the list, and the copy waits with it.
+      await world.pass(3_700);
+      const { id } = first;
+      const until = world.office.now + 20;
+      world.office.fault = (route, device) =>
+        device === id && route.endsWith('/texts') && world.office.now < until ? fault : null;
+      await first.write(chat, 'three');
+      // By the time it was written the next one is the later of the two, whatever the server says.
+      await world.pass(5);
+      await ben.write(chat, 'four');
+      await world.pass(300);
+      // The server says which of the two was first, and not the one who wrote: the browser that came back has to
+      // bring the chat up to date before its text can go.
+      const shown = await first.reads(chat);
+      const texts = await textsOf(first, chat);
+      expect([...texts].sort()).toEqual(['four', 'one', 'three', 'two']);
+      expect(texts.slice(0, 2)).toEqual(['one', 'two']);
+      expect(await textsOf(ben, chat)).toEqual(texts);
+      first.kill();
+      await emptyQueue(chat);
+      const second = await back(world);
+      expect(await second.reads(chat)).toEqual(shown);
+    },
+  );
 
   it('bring somebody back beside a phone that stays, and take it off with a touch', async () => {
     const { world, ann, ben, chat } = await talk();

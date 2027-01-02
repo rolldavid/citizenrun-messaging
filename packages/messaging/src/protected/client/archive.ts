@@ -281,8 +281,14 @@ export class Archive {
       if (this.#note !== null) await this.#forget();
       return;
     }
-    // Nobody has seen the passkey open anything: the person touches it once more first.
-    if (state === 'unfinished') return;
+    // Nobody has seen the passkey open anything: the person touches it once more first, and `check` asks for all
+    // of it again. Until then there is nothing to do, and no time at which to try.
+    if (state === 'unfinished') {
+      this.dueSince = null;
+      this.#isLooked = true;
+      this.#lookedAt = this.#now();
+      return;
+    }
     const since = this.dueSince;
     this.dueSince = null;
     try {
