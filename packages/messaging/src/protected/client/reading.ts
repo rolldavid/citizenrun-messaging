@@ -681,10 +681,6 @@ export class Reader {
   }
 
   /**
-   * The person has read what stands up to the newest text of the other one. The server hears of it, but for
-   * a request: whoever asks does not learn that it was looked at.
-   */
-  /**
    * Out of the copy a text comes without an unread mark, also when nobody had opened it on the device of before. So
    * its author is not told that it was seen when it comes once more, but with the next one that is read.
    */
@@ -695,6 +691,11 @@ export class Reader {
     }
     return false;
   }
+
+  /**
+   * The person has read what stands up to the newest text of the other one. The server hears of it, but for
+   * a request: whoever asks does not learn that it was looked at.
+   */
   hasRead(move: Move, chat: Uuid, message: Uuid): void {
     const row = move.chat(chat);
     if (row?.kind !== 'dm' || (row.read !== null && message <= row.read)) return;
@@ -913,7 +914,11 @@ export class Reader {
     for (const { key, order, line } of await move.lines(chat)) {
       const isText = line.type === 'text';
       // A line that belongs to a text stands a little below it, and goes with it.
-      const stands = Math.floor(isText ? (line.standsAt ?? line.place ?? order) : line.place);
+      // On another device a text of the copy was deleted by the place that it has in this chat.
+      const given = !here && isText ? line.givenPlace : undefined;
+      const stands = Math.floor(
+        given ?? (isText ? (line.standsAt ?? line.place ?? order) : line.place),
+      );
       if (stands <= place || (here && isText && line.place === null)) {
         move.put('texts', key, chat, order, null);
         if (isText && !isOwn(line)) clearedAt = Math.max(clearedAt, line.time);
@@ -933,7 +938,7 @@ export class Reader {
           move.put('notes', keyOfDropped(line.message), DROPPED, this.#now(), true);
           mayCome.push(line.message);
         }
-      } else if (isText && line.from.account !== this.#core.device.account) {
+      } else if (isText && !isOwn(line) && isOnScreen(line)) {
         unread += order > row.readPlace ? 1 : 0;
       }
     }
@@ -987,9 +992,11 @@ export class Reader {
     const row = move.chat(chat);
     if (row === null || row.clearTo === null) return;
     const { clearTo, status, isOver } = row;
-    if (!isOver && (status === null || status.place < clearTo)) return;
+    // One that came back and was not let in yet has of it what the copy had, and reads no further for now.
+    const isCopied = status === null && row.isOfCopy === true;
+    if (!isCopied && !isOver && (status === null || status.place < clearTo)) return;
     move.changeChat(chat, { clearTo: null });
-    await this.clear(move, chat, Math.min(clearTo, status?.place ?? 0), false);
+    await this.clear(move, chat, isCopied ? clearTo : Math.min(clearTo, status?.place ?? 0), false);
   }
 
   /** A text has its place now: it is the newest of its chat, and an own one is on its way no more. */

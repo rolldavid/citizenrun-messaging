@@ -1788,7 +1788,7 @@ fn the_key_that_the_server_has_takes_the_place_of_an_own_one_of_the_same_version
     let by = world.add_passkey(0, 9);
     let (one, _) = world.comes(by, 9);
     let (two, _) = world.comes(by, 9);
-    world.piece(0, 1, r#"[{"id":1}]"#);
+    world.piece(0, 1, r#"[{"a":"1"}]"#);
     world.front(0, "");
     let (keys, _) = world.devices[0].recovery_turn(1, None).unwrap();
     world.take_keys(Some(keys));
@@ -1806,10 +1806,10 @@ fn the_key_that_the_server_has_takes_the_place_of_an_own_one_of_the_same_version
     world.turn(0);
     assert_eq!(world.version, 3);
     world.seen(0).unwrap();
-    world.piece(0, 2, r#"[{"id":2}]"#);
+    world.piece(0, 2, r#"[{"a":"2"}]"#);
     world.front(0, "");
     world.open(two).unwrap();
     world.seen(two).unwrap();
-    assert_eq!(world.read(two, 1).unwrap(), r#"[{"id":1}]"#);
-    assert_eq!(world.read(two, 2).unwrap(), r#"[{"id":2}]"#);
+    assert_eq!(world.read(two, 1).unwrap(), r#"[{"a":"1"}]"#);
+    assert_eq!(world.read(two, 2).unwrap(), r#"[{"a":"2"}]"#);
 }

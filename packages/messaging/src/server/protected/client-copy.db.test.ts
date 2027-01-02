@@ -100,6 +100,24 @@ describe('a passkey and the rules of the server', () => {
     }
   });
 
+  it('let somebody write at once while the other one only has the application open', async () => {
+    const { world, ann, ben, chat } = await talk();
+    const { id: phone } = ann;
+    ann.kill();
+    await ben.write(chat, 'she has not read this');
+    await world.pass(600);
+    world.office.asked();
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), phone);
+    await fresh.write(chat, 'I am back');
+    // He does nothing at all.
+    await world.pass(20);
+    const all = ['one', 'two', 'she has not read this', 'I am back'];
+    expect(await textsOf(ben, chat)).toEqual(all);
+    await world.pass(3_600);
+    for (const who of [fresh, ben]) expect(await textsOf(who, chat)).toEqual(all);
+  });
+
   it('put the new browser in the place of the phone that is lost', async () => {
     const { world, ann, ben, chat } = await talk();
     const { id: phone } = ann;

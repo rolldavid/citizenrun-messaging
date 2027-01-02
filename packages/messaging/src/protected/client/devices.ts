@@ -70,6 +70,14 @@ type ComingBack = {
   /** The number of the entry before it. */
   expected: number;
   gone: Uuid | null;
+  /** Absent in a note of an older version. */
+  lacks?: Lacks;
+};
+/** What the core says of the copy at the return. It says so once: the next look goes by what was taken then. */
+export type Lacks = {
+  /** The newest texts may be missing, or there was nothing at all. */
+  isBehind: boolean;
+  isDamaged: boolean;
 };
 const COMING_BACK = 'coming-back';
 /** This device came back with a passkey, and the person has not said "Done" since. */
@@ -159,7 +167,7 @@ export class DeviceSetup {
   /** The passkey has to be touched once more: another device changed the list before the answer came. */
   wantsTouch = false;
   /** In the transaction with which this device is on the list again. */
-  readonly #cameBack: (move: Move) => void;
+  readonly #cameBack: (move: Move, lacks: Lacks) => void;
   get isClockWrong(): boolean {
     return this.#kept.isClockWrong;
   }
@@ -179,7 +187,7 @@ export class DeviceSetup {
     newId: () => Uuid;
     /** Whether this application has the keys of the log. */
     hasLog: boolean;
-    cameBack: (move: Move) => void;
+    cameBack: (move: Move, lacks: Lacks) => void;
     /** Whether this device begins a list by itself where the server says that there is none. */
     mayBegin: boolean;
   }) {
@@ -533,7 +541,7 @@ export class DeviceSetup {
           const before = (await move.get('notes', COMING_BACK)) as ComingBack | null;
           // The person chose another device to go: the server has not taken the first entry.
           if (before !== null && before.gone !== gone) await this.#giveUp(move, before.entry);
-          const { entry, copy } = move.took(
+          const { entry, copy, front } = move.took(
             await this.#core.recovery.restore(
               held,
               {
@@ -544,7 +552,12 @@ export class DeviceSetup {
               this.#now(),
             ),
           );
-          const coming = { entry, copy, expected: entries.length, gone };
+          // A copy is never without a front for long, also where there is no chat: then something is missing.
+          const lacks = {
+            isBehind: front === null || front.isBehind,
+            isDamaged: front?.isDamaged === true,
+          };
+          const coming = { entry, copy, expected: entries.length, gone, lacks };
           move.put('notes', COMING_BACK, '', 0, coming);
           return coming;
         });
@@ -570,13 +583,13 @@ export class DeviceSetup {
     await this.#isIn(coming);
     return true;
   }
-  async #isIn({ entry, gone }: ComingBack): Promise<void> {
+  async #isIn({ entry, gone, lacks }: ComingBack): Promise<void> {
     const at = this.#now();
     const returned = { at, until: at + PROTECTED_AFTER_RETURN, gone };
     await this.#kept.move(async (move) => {
       move.took(await this.#core.lists.accepted(entry));
       await this.#beginsAnew(move);
-      this.#cameBack(move);
+      this.#cameBack(move, lacks ?? { isBehind: false, isDamaged: false });
       move.put('notes', RETURNED, '', 0, returned);
       move.put('notes', COMING_BACK, '', 0, null);
     });

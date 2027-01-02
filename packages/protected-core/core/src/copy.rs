@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::types::HpkeKeyPair;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{value::RawValue, Value};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{Crypto, Sealed};
@@ -873,14 +873,30 @@ pub fn add_older(index: &mut Index, older: &Index) {
     }
 }
 
-/// One JSON array of objects. What stands in them is the client's.
+/// An object that says of what kind it is. What stands in it is the client's.
+fn is_line(line: &Value) -> bool {
+    let kind = line.get("a").and_then(Value::as_str);
+    kind.is_some_and(|kind| !kind.is_empty())
+}
+/// One JSON array of lines, and nothing else goes into a piece.
 pub fn check_lines(lines: &str) -> Result<()> {
     let lines: Vec<Value> = serde_json::from_str(lines).map_err(|_| Error::Malformed)?;
-    if lines.iter().all(Value::is_object) {
+    if lines.iter().all(is_line) {
         Ok(())
     } else {
         Err(Error::Malformed)
     }
+}
+/// The lines of a piece as they were written. A device of the list may have put anything there: one that is no line
+/// costs nothing of what stands beside it. Each is read by itself, and keeps every letter and number it had.
+fn lines_in(text: &str) -> Result<String> {
+    let all: Vec<&RawValue> = serde_json::from_str(text).map_err(|_| Error::ArchiveDamaged)?;
+    let is_one = |one: &&&RawValue| serde_json::from_str(one.get()).is_ok_and(|one| is_line(&one));
+    let lines: Vec<&str> = all.iter().filter(is_one).map(|one| one.get()).collect();
+    if lines.len() == all.len() {
+        return Ok(text.into());
+    }
+    Ok(format!("[{}]", lines.join(",")))
 }
 
 /// What a device knows of the newest state of the copy.
@@ -1026,8 +1042,8 @@ impl Shelf {
         if is_later && !piece.is_here || !is_later && named != Some(&is) {
             return Err(Error::ArchiveDamaged);
         }
-        let lines = String::from_utf8(plain).map_err(|_| Error::ArchiveDamaged)?;
-        check_lines(&lines).map_err(damaged)?;
+        // Bytes that are no letters spoil the line they stand in, and no other.
+        let lines = lines_in(&String::from_utf8_lossy(&plain))?;
         let ahead = self.ahead.get(&number);
         if is_later && ahead.is_none_or(|ahead| ahead.revision <= is.revision) {
             self.ahead.insert(number, is);
@@ -1286,6 +1302,113 @@ mod tests {
         *changed.last_mut().unwrap() ^= 1;
         let refused = take(&mut shelf, &changed, true);
         assert_eq!(refused, Err(Error::ArchiveDamaged));
+    }
+
+    /// The same numbers each time, so that a run that fails can be looked at.
+    struct Dice(u64);
+    impl Dice {
+        fn below(&mut self, most: usize) -> usize {
+            let next = self.0.wrapping_mul(6_364_136_223_846_793_005);
+            self.0 = next.wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(self.0 >> 33).unwrap() % most
+        }
+    }
+    /// What an honest client writes, with all that could be changed on the way: numbers, spaces, escapes, an order.
+    const GOOD: [&str; 6] = [
+        r#"{"a":"text","line":{"chat":"c","time":1798761600,"place":12.50,"content":{"t":"text","body":"one"}}}"#,
+        r#"{"a":"text","line":{"z":1,"a":2, "body":"a \" quote, a \\ and ] } [ {","big":12345678901234567890123}}"#,
+        r#"{"a":"contact","note":{"account":"x","name":"\u00e4\ud83d\ude00 ä😀","listNumber":1}}"#,
+        r#"{"a":"chat","note":{"people":[],"clearedAt":null}}"#,
+        r#"{"note":null,"a":"of a later version"}"#,
+        r#"{"a":"x","a":"twice"}"#,
+    ];
+    /// What a program with a fault, or a thief, could put between them.
+    const BAD: [&str; 14] = [
+        "5",
+        "null",
+        "true",
+        r#""text""#,
+        "[]",
+        "{}",
+        r#"[{"a":"text"}]"#,
+        r#"{"a":""}"#,
+        r#"{"a":5}"#,
+        r#"{"a":null,"line":{}}"#,
+        r#"{"A":"text"}"#,
+        r#"{"line":{"a":"text"}}"#,
+        r#"{"a":"text","line":"half \ud83d"}"#,
+        r#"{"a":"text","line":1e999}"#,
+    ];
+
+    #[test]
+    fn what_is_no_line_costs_nothing_of_what_stands_beside_it() {
+        let crypto = Crypto::default();
+        let (list, keys) = begun(&crypto);
+        let key = CopyKey::new(&crypto, 1).unwrap();
+        let read = |plain: &[u8]| {
+            let sealed = key.seal_piece(&crypto, &list, (1, 1), plain, (&OWN, &keys), NOW);
+            let piece = key.open_piece(&crypto, &list, 1, &sealed.unwrap())?;
+            Shelf::default()
+                .take_piece(1, piece)
+                .map(|(_, lines)| lines)
+        };
+        for good in GOOD {
+            assert_eq!(check_lines(&format!("[{good}]")), Ok(()), "{good}");
+        }
+        for bad in BAD {
+            let refused = check_lines(&format!("[{bad}]"));
+            assert_eq!(refused, Err(Error::Malformed), "{bad}");
+        }
+        let long = format!(r#"{{"b":"{}"}}"#, "x".repeat(200_000));
+        let deep = format!("{}{}", "[".repeat(5_000), "]".repeat(5_000));
+        let mut dice = Dice(7);
+        for _ in 0..2_000 {
+            let (mut all, mut honest) = (Vec::new(), Vec::new());
+            for _ in 0..dice.below(8) {
+                if dice.below(2) == 0 {
+                    let one = GOOD[dice.below(GOOD.len())];
+                    all.push(one);
+                    honest.push(one);
+                } else {
+                    all.push(match dice.below(40) {
+                        0 => &long,
+                        1 => &deep,
+                        other => BAD[other % BAD.len()],
+                    });
+                }
+            }
+            let text = format!("[{}]", all.join(","));
+            let want = format!("[{}]", honest.join(","));
+            assert!(
+                read(text.as_bytes()) == Ok(want),
+                "{}",
+                &text[..text.len().min(900)]
+            );
+        }
+        // Bytes that are no letters, in a line of their own.
+        let spoilt = [b"[".as_slice(), GOOD[0].as_bytes(), b",\"\xff\xfe\"]"].concat();
+        assert_eq!(read(&spoilt), Ok(format!("[{}]", GOOD[0])));
+    }
+
+    /// Whoever wrote it has signed it, so nothing was lost on the way: it never was a whole one.
+    #[test]
+    fn a_piece_that_is_cut_off_or_changed_anywhere_is_damaged_or_gives_lines_alone() {
+        let text = format!("[{}]", GOOD.join(","));
+        for at in (0..text.len()).filter(|at| text.is_char_boundary(*at)) {
+            assert_eq!(lines_in(&text[..at]), Err(Error::ArchiveDamaged), "{at}");
+        }
+        let mut dice = Dice(11);
+        for _ in 0..20_000 {
+            let mut bytes = text.clone().into_bytes();
+            for _ in 0..=dice.below(3) {
+                let at = dice.below(bytes.len());
+                bytes[at] = b"[]{},:\"\\0a \xff"[dice.below(12)];
+            }
+            let changed = String::from_utf8_lossy(&bytes);
+            if let Ok(lines) = lines_in(&changed) {
+                assert_eq!(check_lines(&lines), Ok(()), "{changed}");
+            }
+        }
     }
 
     /// Every order of what speaks about a version that no key of its own named.

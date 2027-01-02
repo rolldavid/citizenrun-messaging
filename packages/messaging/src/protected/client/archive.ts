@@ -4,6 +4,7 @@ import type {
   ArchiveLine,
   ArchivePiece,
   HeldPasskey,
+  OwnContactNote,
   ProtectedContent,
   ProtectedCore,
   RecoveryView,
@@ -20,13 +21,17 @@ import {
   lineOf,
   renewed,
   sumOf,
+  inPiece,
+  isKnown,
 } from './archive-lines.ts';
+import type { Lacks } from './devices.ts';
 import type { Kept, Move } from './kept.ts';
 import { noteNames } from './names.ts';
 import { CLIENT_PACE } from './pace.ts';
 import { PostError, ServerFault } from './post.ts';
 import type { Post, StoredCopy, StoredPiece } from './post.ts';
 import { isFromBefore, recallChats, recallText } from './recall.ts';
+import { TAKEN_BACK, textOfDeleted } from './rows.ts';
 import type { Line, TextRow } from './rows.ts';
 import type { Checked } from './touch.ts';
 
@@ -41,6 +46,8 @@ import type { Checked } from './touch.ts';
 const COPY = 'copy';
 const PIECES = 'copy/piece';
 const DUE = 'copy/due';
+/** Since when there was no moment at which everything that is here was in the copy. */
+const WAITS = 'copy/waits';
 /** Texts that are gone from here, while a piece that may hold them does not open. */
 const HELD = 'copy/held';
 /** What this device itself last thought of a person or a chat, as a sum. */
@@ -64,6 +71,11 @@ type CopyNote = {
   cameAt: UnixSeconds | null;
   isBehind: boolean;
   isDamaged: boolean;
+  /**
+   * Of a device that came back with a passkey: what was missing in the copy then. Nothing that comes later says
+   * whether those texts were ever there, so it stays.
+   */
+  lacks?: Lacks;
 };
 /** `ids`: the lines in it, each with a sum of what may change in it. */
 type PieceNote = {
@@ -95,10 +107,14 @@ export type ArchiveView = {
   isComing: boolean;
   isBehind: boolean;
   isDamaged: boolean;
+  /** This device came back with a passkey to less than there was, and no text is in the copy yet. */
+  isEmpty: boolean;
   /** Pieces that do not open. They are tried again with every new key. */
   closed: number;
   /** The front takes no more pieces: what is written now is not in the copy. */
   isFull: boolean;
+  /** Since when something of here waits to go into it. Null when everything is in it. */
+  waitsSince: UnixSeconds | null;
 };
 export type ArchiveInput = {
   core: ProtectedCore;
@@ -209,6 +225,8 @@ export class Archive {
   #hasNotes = true;
   /** Since when something waits to go into the copy. */
   dueSince: UnixSeconds | null = null;
+  /** The same over every start of the application and every try that failed. */
+  #waitsSince: UnixSeconds | null = null;
 
   constructor(input: ArchiveInput) {
     this.#core = input.core;
@@ -227,9 +245,14 @@ export class Archive {
     const [due] = await this.#kept.list('notes', DUE, { limit: 1 });
     if (due !== undefined || this.#note?.fill != null || this.#toCheck().length > 0) {
       this.dueSince = this.#now();
+      await this.#kept.move((move) => {
+        this.#waits(move);
+        return Promise.resolve();
+      });
     }
   }
   async #load(): Promise<void> {
+    this.#waitsSince = (await this.#kept.get('notes', WAITS)) as UnixSeconds | null;
     this.#note = (await this.#kept.get('notes', COPY)) as CopyNote | null;
     for (const all of [this.#pieces, this.#at]) all.clear();
     for (const { value } of await this.#kept.list('notes', PIECES)) this.#knows(value as PieceNote);
@@ -247,16 +270,18 @@ export class Archive {
       recovery,
       isFilling: this.#note?.fill != null || isNewKey || this.#toCheck().length > 0,
       isComing: this.#note?.cameAt != null && (this.#doubtful.size > 0 || this.#isFirstLookDue()),
-      isBehind: this.#note?.isBehind ?? false,
-      isDamaged: this.#note?.isDamaged ?? false,
+      isBehind: this.#note?.isBehind === true || this.#note?.lacks?.isBehind === true,
+      isDamaged: this.#note?.isDamaged === true || this.#note?.lacks?.isDamaged === true,
+      isEmpty: this.#note?.lacks?.isBehind === true && !this.#hasTexts(),
       closed: [...this.#pieces.values()].filter(({ closed }) => closed !== null).length,
       isFull: this.#isFull,
+      waitsSince: this.#waitsSince,
     };
   }
 
   /** In the transaction with which this device is on the list again. */
-  cameBack(move: Move): void {
-    move.put('notes', RECALL, '', 0, true);
+  cameBack(move: Move, lacks: Lacks): void {
+    move.put('notes', RECALL, '', 0, lacks);
   }
   /**
    * Whom this person wrote with, before the server is asked who that is: else everybody would be met for the
@@ -285,7 +310,7 @@ export class Archive {
   async bringUpToDate(): Promise<void> {
     const { passkeys, state } = await this.#state();
     if (passkeys.length === 0) {
-      if (this.#note !== null) await this.#forget();
+      if (this.#note !== null || this.#waitsSince !== null) await this.#forget();
       return;
     }
     // Nobody has seen the passkey open anything: the person touches it once more first, and `check` asks for all
@@ -299,7 +324,15 @@ export class Archive {
     const since = this.dueSince;
     this.dueSince = null;
     try {
+      // There is none yet, and everything waits for it.
+      if (this.#note === null && this.#waitsSince === null) {
+        await this.#kept.move((move) => {
+          this.#waits(move);
+          return Promise.resolve();
+        });
+      }
       await this.#tryToBring();
+      await this.#restsNow();
     } catch (error) {
       // What was written in the memory may not be on the disk.
       this.dueSince = since ?? this.#now();
@@ -333,6 +366,25 @@ export class Archive {
       }
     }
     throw new ServerFault(null, 'POST /chat-copy/pieces');
+  }
+  /** In the transaction that leaves something for later. */
+  #waits(move: Move): void {
+    if (this.#waitsSince !== null) return;
+    this.#waitsSince = this.#now();
+    move.put('notes', WAITS, '', 0, this.#waitsSince);
+  }
+  /** Something may have come in the meantime. Then it waits no longer than the one before it. */
+  async #restsNow(): Promise<void> {
+    if (this.#waitsSince === null) return;
+    await this.#kept.move(async (move) => {
+      const [due] = await this.#kept.list('notes', DUE, { limit: 1 });
+      if (due !== undefined || this.#note?.fill != null || this.#toCheck().length > 0) {
+        this.#isDue(false);
+        return;
+      }
+      this.#waitsSince = null;
+      move.put('notes', WAITS, '', 0, null);
+    });
   }
   #state(): Promise<RecoveryView> {
     return this.#kept.look(() => this.#core.recovery.state(this.#now()));
@@ -466,7 +518,9 @@ export class Archive {
     // that was and when it last wrote is known to nobody here. Each is read once, and what it lacks goes in again.
     if (note.version !== there.version) {
       for (const piece of [...this.#pieces.values()]) {
-        if (piece.isGone !== true) this.#putPiece(move, { ...piece, isToCheck: true });
+        if (piece.isGone === true) continue;
+        this.#putPiece(move, { ...piece, isToCheck: true });
+        this.#waits(move);
       }
       this.#lines.clear();
     }
@@ -492,7 +546,10 @@ export class Archive {
   #fillAgain(move: Move): void {
     if (this.#note === null) return;
     const chats = this.#chatsToFill();
-    if (chats.length > 0) this.#putNote(move, { ...this.#note, fill: { chats, after: null } });
+    if (chats.length > 0) {
+      this.#putNote(move, { ...this.#note, fill: { chats, after: null } });
+      this.#waits(move);
+    }
     this.#isDue(true);
   }
   #chatsToFill(): Uuid[] {
@@ -503,17 +560,21 @@ export class Archive {
   }
   /** Another copy than the one this device knew: everything that is here is looked at once. */
   async #startNote(move: Move, there: StoredCopy, cameLater: boolean): Promise<void> {
+    // An older version noted no more than that there was a return.
+    const lacks = (await move.get('notes', RECALL)) as Lacks | true | null;
     await this.#clear(move);
     const chats = this.#chatsToFill();
+    if (chats.length > 0) this.#waits(move);
     this.#putNote(move, {
       copy: there.copy,
       version: there.version,
       highest: 0,
       base: [],
       fill: chats.length === 0 ? null : { chats, after: null },
-      cameAt: cameLater && this.#note === null ? this.#now() : null,
+      cameAt: (cameLater || lacks !== null) && this.#note === null ? this.#now() : null,
       isBehind: false,
       isDamaged: false,
+      ...(lacks === null || lacks === true ? {} : { lacks }),
     });
     this.#hasNotes = true;
   }
@@ -525,7 +586,9 @@ export class Archive {
     await this.#kept.move(async (move) => {
       await this.#clear(move);
       move.put('notes', COPY, '', 0, null);
+      move.put('notes', WAITS, '', 0, null);
     });
+    this.#waitsSince = null;
     this.#note = null;
     this.dueSince = null;
   }
@@ -641,15 +704,15 @@ export class Archive {
   /** What stood on the devices of before stands here from now on. Whatever is here already stays as it is. */
   async #takeOver(
     move: Move,
-    lines: readonly ArchiveLine[],
+    all: readonly ArchiveLine[],
     cameAt: UnixSeconds,
     isNew: boolean,
   ): Promise<void> {
+    const lines = all.filter(isKnown);
     const contacts = lines.flatMap((line) => (isNew && line.a === 'contact' ? [line.note] : []));
     if (contacts.length > 0) {
-      move.took(await this.#core.lists.recall(contacts, false));
-      const names = contacts.flatMap(({ account, handle, name }) =>
-        handle === null || name === null ? [] : [{ account, handle, name }],
+      const names = (await this.#recall(move, contacts)).flatMap(({ account, handle, name }) =>
+        typeof handle === 'string' && typeof name === 'string' ? [{ account, handle, name }] : [],
       );
       await noteNames(move, names, this.#now());
     }
@@ -666,8 +729,22 @@ export class Archive {
       const id = idOf(line);
       const due: DueNote = { id, key: line.line.message, mark: this.#newId() };
       move.put('notes', `${DUE}/${id}`, DUE, line.line.time, due);
+      this.#waits(move);
       this.#isDue(false);
     }
+  }
+  /** In one go; one by one where the core says that one of them cannot be. It costs none of the others. */
+  async #recall(move: Move, all: readonly OwnContactNote[]): Promise<readonly OwnContactNote[]> {
+    try {
+      move.took(await this.#core.lists.recall(all, false));
+      return all;
+    } catch (error) {
+      if (!hasCode(error, 'malformed')) throw error;
+      if (all.length <= 1) return [];
+    }
+    const taken: OwnContactNote[] = [];
+    for (const one of all) taken.push(...(await this.#recall(move, [one])));
+    return taken;
   }
   /** Those lines are in that piece now. What was deleted here meanwhile has to leave it. */
   async #holds(
@@ -675,13 +752,14 @@ export class Archive {
     { number, revision }: { number: number; revision: number },
     lines: readonly ArchiveLine[],
   ): Promise<void> {
-    const ids = lines.map((line) => [idOf(line), sumOf(line)] as const);
+    const ids = lines.map(inPiece);
     this.#putPiece(move, { number, revision, ids, closed: null });
     for (const [id] of ids) {
       const held = (await move.get('notes', `${HELD}/${id}`)) as DueNote | null;
       if (held === null) continue;
       move.put('notes', `${HELD}/${id}`, '', 0, null);
       move.put('notes', `${DUE}/${id}`, DUE, 0, held);
+      this.#waits(move);
     }
   }
   /** The lines of a piece as the server has them. */
@@ -708,6 +786,9 @@ export class Archive {
     if (this.#note === null) return;
     for (const { table, key, value } of [...move.changes.values()]) {
       if (table === 'notes' && key.startsWith('names/')) this.#isDue(true);
+      // Another device may have had it, and may be gone since: only this one can still tell the copy.
+      const taken = table === 'notes' && value === TAKEN_BACK ? textOfDeleted(key) : null;
+      if (taken !== null) this.#putGone(move, idOf({ a: 'text', line: taken }), taken.message);
       if (table !== 'texts') continue;
       const line = value as Line | null;
       if (line?.type === 'text' && isInCopy(line)) {
@@ -715,7 +796,8 @@ export class Archive {
         continue;
       }
       const was = (await this.#kept.get('texts', key)) as Line | null;
-      if (was?.type === 'text' && isInCopy(was)) this.#putGone(move, was);
+      if (was?.type === 'text' && isInCopy(was))
+        this.#putGone(move, idOfText(was), was.key, was.time);
     }
     if (move.chats.size > 0) this.#isDue(true);
   }
@@ -730,13 +812,14 @@ export class Archive {
     if (this.#hasSame(id, row)) return;
     const due: DueNote = { id, key: row.key, mark: this.#newId() };
     move.put('notes', `${DUE}/${id}`, DUE, row.time, due);
+    this.#waits(move);
     this.#isDue(false);
   }
   /** Another device may have put it there, unseen by this one: the server is asked before that is settled. */
-  #putGone(move: Move, row: TextRow): void {
-    const id = idOfText(row);
+  #putGone(move: Move, id: string, key: string, time: UnixSeconds = this.#now()): void {
     if (!this.#at.has(id)) this.#isLooked = false;
-    move.put('notes', `${DUE}/${id}`, DUE, row.time, { id, key: row.key, mark: this.#newId() });
+    move.put('notes', `${DUE}/${id}`, DUE, time, { id, key, mark: this.#newId() });
+    this.#waits(move);
     this.#isDue(false);
   }
   #hasSame(id: string, row: TextRow & { content: ProtectedContent }): boolean {
@@ -747,6 +830,9 @@ export class Archive {
     if (piece === undefined || !this.#isOpen(number)) return false;
     const has = piece.ids.find(([one]) => one === id);
     return isThere(has?.[1], { a: 'text', line: lineOf(row) });
+  }
+  #hasTexts(): boolean {
+    return [...this.#pieces.values()].some(({ ids }) => ids.some(([id]) => id.startsWith('text/')));
   }
   #hasClosed(): boolean {
     return [...this.#pieces.values()].some(({ closed }) => closed !== null);
@@ -946,7 +1032,7 @@ export class Archive {
     return true;
   }
   async #mapOf(number: number): Promise<Map<string, ArchiveLine>> {
-    return new Map((await this.#linesOf(number)).map((line) => [idOf(line), line]));
+    return new Map((await this.#linesOf(number)).map((line) => [inPiece(line)[0], line]));
   }
 
   async #send(plan: Plan, settled: Settled): Promise<void> {
@@ -984,7 +1070,7 @@ export class Archive {
       move.took(await this.#core.recovery.taken(front.revision));
       for (const { number, revision, lines } of changed) {
         this.#lines.set(number, { revision, lines });
-        const ids = lines.map((line) => [idOf(line), sumOf(line)] as const);
+        const ids = lines.map(inPiece);
         this.#putPiece(move, { number, revision, ids, closed: null });
       }
       const highest = Math.max(note.highest, ...changed.map(({ number }) => number));

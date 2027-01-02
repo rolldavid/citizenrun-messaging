@@ -86,7 +86,7 @@ it('is taken from the real core, and nothing that no device sealed for its place
   await core.lists.accepted(setup.entry);
 
   await core.recovery.seen(null, at);
-  const lines = [{ text: 'a word' }] as never;
+  const lines = [{ a: 'text', line: 'a word' }] as never;
   const piece = await core.recovery.piece({ number: 1, revision: 1, lines }, at);
   const front = await core.recovery.front('names', at);
   const wrong = { ...piece, bytes: piece.bytes.with(-1, piece.bytes.at(-1) === 1 ? 2 : 1) };
@@ -178,7 +178,7 @@ it('leaves room in one write for the largest piece and the largest front there c
   expect(await front(over)).toBeNull();
 
   const piece = async (length: number) => {
-    const lines = [{ text: 'a'.repeat(length) }] as never;
+    const lines = [{ a: 'text', line: 'a'.repeat(length) }] as never;
     return (await core.recovery.piece({ number: 1, revision: 1, lines }, at)).bytes.length;
   };
   const sealing = (await piece(60_000)) - 60_000;

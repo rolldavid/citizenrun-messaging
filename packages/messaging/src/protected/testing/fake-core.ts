@@ -83,7 +83,7 @@ import {
   viewInLog,
   type InLog,
 } from './fake-in-log.ts';
-import { fakeRecovery } from './fake-recovery.ts';
+import { HALF_A_SIGN, fakeRecovery } from './fake-recovery.ts';
 
 export { FAKE_MARK, fakeHash, forgeFake, readFake } from './fake-lists.ts';
 
@@ -2013,7 +2013,8 @@ function fakeCore(
       recall: (notes, isFormer) =>
         call(() => {
           const identity = identityOf(own) ?? refuse('device_not_active');
-          if (notes.some(({ listNumber }) => listNumber === 0)) return refuse('malformed');
+          const isNone = (number: number): boolean => number === 0 || number >= 2 ** 32;
+          if (notes.some(({ listNumber }) => isNone(listNumber))) return refuse('malformed');
           const writes = notes.flatMap((note): StateWrite[] => {
             const { comparedAt: at } = note;
             const before = recalled.get(note.account);
@@ -2250,7 +2251,7 @@ function fakeCore(
             moment: fakeHash(JSON.stringify([start.chat, start.period, id()])),
             entered: old === undefined || isLost(old) ? [] : old.entered,
             running: old?.running ?? 0,
-            onTheirWay: [],
+            onTheirWay: old?.onTheirWay ?? [],
             markKeys: old?.markKeys ?? {},
             void: old?.void ?? [],
             heard: old?.heard ?? {},
@@ -2446,11 +2447,7 @@ function fakeCore(
         }),
       unsent: (id, message) =>
         call(() => {
-          const chat = chatOf(id);
-          for (const sealed of chat.onTheirWay) {
-            if (sealed.message === message) chat.void.push(sealed.running);
-          }
-          chat.onTheirWay = chat.onTheirWay.filter((sealed) => sealed.message !== message);
+          letGo(chatOf(id), message);
           return { writes: [chatRecord(id)] };
         }),
       seal: (seal: SealInput) =>
@@ -2486,7 +2483,9 @@ function fakeCore(
           }
           const stored = 'stored' in content ? content.stored.length : 0;
           if (stored !== seal.files.length) return refuse('malformed');
+          if (HALF_A_SIGN.test(JSON.stringify(content))) return refuse('malformed');
           const markKey = (chat.markKeys[seal.message] ??= id());
+          letGo(chat, seal.message);
           chat.running += 1;
           chat.onTheirWay.push({ message: seal.message, running: chat.running });
           chat.sent += 1;
@@ -2742,6 +2741,12 @@ function fakeCore(
     return key.startsWith('app/') ? key : refuse('malformed');
   }
 
+  /** The server refused this text, or it is sealed again under the same id. Its numbers stand for nothing. */
+  function letGo(chat: StoredChat, message: Uuid): void {
+    const isIt = (sealed: { message: Uuid }): boolean => sealed.message === message;
+    chat.void.push(...chat.onTheirWay.filter(isIt).map(({ running }) => running));
+    chat.onTheirWay = chat.onTheirWay.filter((sealed) => !isIt(sealed));
+  }
   /** A chat as it counts: an own start changes nothing in it before the server has taken that. */
   function settledOf(chat: StoredChat | undefined): StoredChat | undefined {
     if (chat === undefined || chat.before === null) return chat;
@@ -2922,7 +2927,7 @@ function fakeCore(
       ...(waitsForYes ? { askedAt: join.place } : {}),
       ...(waitsForYes && binding.kind === 'group' ? { letInBy: tree.by } : {}),
       running: old?.running ?? 0,
-      onTheirWay: [],
+      onTheirWay: old?.onTheirWay ?? [],
       markKeys: old?.markKeys ?? {},
       void: old?.void ?? [],
       heard: old?.heard ?? {},

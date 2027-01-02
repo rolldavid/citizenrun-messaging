@@ -583,6 +583,63 @@ describe('a conversation she deletes after she came back', () => {
     },
   );
 
+  it.each(['opened', 'never opened'])(
+    'takes it from her other device too, before he has let anybody in: there it was %s',
+    async (how) => {
+      const { ann, ben, chat, id } = await talk();
+      await ben.write(chat, 'she deletes this');
+      await world.pass(600);
+      ann.kill();
+      let other = ann;
+      if (how === 'never opened') {
+        ben.kill();
+        other = await comesBack(id, null, 'Tablet');
+        await world.pass(600);
+        expect(await words(other, chat)).toContain('she deletes this');
+      } else {
+        // Nobody has had this one on a screen, and the copy has not got it.
+        await ben.write(chat, 'nobody has seen this');
+        await world.pass(60);
+        ben.kill();
+      }
+      const fresh = await comesBack(null, null);
+      await world.pass(600);
+      expect(fresh.chat(chat).status).toBe(null);
+      expect(await words(fresh, chat)).toEqual(['one', 'two', 'she deletes this']);
+      await deletes(fresh, chat);
+      await world.pass(600);
+      if (how === 'opened') await other.restart();
+      await world.pass(600);
+      const rest = how === 'opened' ? ['nobody has seen this'] : [];
+      expect(await words(other, chat)).toEqual(rest);
+      await ben.restart();
+      await world.pass(3_600);
+      await ben.write(chat, 'later');
+      await world.pass(3_600);
+      expect(await words(other, chat)).toEqual([...rest, 'later']);
+      expect(await words(fresh, chat)).toContain('later');
+      expect(await words(fresh, chat)).not.toContain('she deletes this');
+    },
+  );
+
+  it('counts nothing as unread that never stood on a screen, when a new text comes', async () => {
+    const { ben, chat, id } = await lost();
+    const fresh = await comesBack(id, ben);
+    await world.pass(3_700);
+    const thread = await chatsOf(fresh.engine).thread({
+      chat: fresh.shown(chat),
+      before: null,
+      limit: 200,
+    });
+    const upTo = thread?.lines.at(-1)?.stands ?? null;
+    await chatsOf(fresh.engine).deleteChat({ chat: fresh.shown(chat), upTo });
+    await world.pass(60);
+    await ben.write(chat, 'new');
+    await world.pass(60);
+    expect(await words(fresh, chat)).toEqual(['new']);
+    expect(await unreadOf(fresh, chat)).toBe(1);
+  });
+
   it('does not bring back what came from the copy and was deleted', async () => {
     const { ann, ben, chat, id } = await talk();
     await ben.write(chat, 'she has read this');
@@ -680,8 +737,12 @@ describe('a list that is not as it was', () => {
     ann.kill();
     for (const body of many) await ben.write(chat, body);
     await world.pass(3_600);
-    const fresh = await comesBack(id, ben);
+    // His device hears of her return by itself and begins at once: the list changes while the others still wait.
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), id);
+    await world.pass(5);
     const before = (await words(fresh, chat)).length;
+    expect(before).toBeGreaterThan(2);
     expect(before).toBeLessThan(many.length);
     says = (said) =>
       said.list === null ? said : (changes[how]?.(said, said.list, fresh.id) ?? said);

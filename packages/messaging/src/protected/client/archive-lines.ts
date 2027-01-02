@@ -7,6 +7,7 @@ import type {
   Uuid,
 } from '../types.ts';
 import { toBase64Url } from './bytes.ts';
+import { isCount, isFields, isId, readContent, whole } from './content.ts';
 import type { Kept } from './kept.ts';
 import { namesOf } from './names.ts';
 import { isOnScreen, markOf } from './rows.ts';
@@ -15,12 +16,66 @@ import type { ChatRow, TextRow } from './rows.ts';
 // What a line of the sealed copy says, and how it is known again.
 
 type Named = ArchiveLine | { a: 'text'; line: Pick<HistoryLine, 'from' | 'message'> };
+
+const isOrNull = (is: (value: unknown) => boolean, value: unknown): boolean =>
+  value === null || value === undefined || is(value);
+const isString = (value: unknown): value is string => typeof value === 'string';
+const isHash = (value: unknown): boolean => isString(value) && /^[0-9a-f]{96}$/.test(value);
+const isYesOrNo = (value: unknown): boolean => typeof value === 'boolean';
+const isAll = (is: (value: unknown) => boolean, value: unknown): boolean =>
+  Array.isArray(value) && value.every(is);
+function isContact(note: unknown): boolean {
+  if (!isFields(note)) return false;
+  const { account, identity, listNumber, listHash, firstSeen, comparedAt } = note;
+  const isList = isHash(identity) && isHash(listHash) && isCount(listNumber) && listNumber > 0;
+  const isSeen = isCount(firstSeen) && isOrNull(isCount, comparedAt);
+  const names = [note['handle'], note['name'], note['picture']];
+  return isId(account) && isList && isSeen && names.every((one) => isOrNull(isString, one));
+}
+function isChat(note: unknown): boolean {
+  if (!isFields(note)) return false;
+  const { chat, kind, person, people, period, isRequest, waitsForYes, readPlace } = note;
+  const isOne = isId(chat) && (kind === 'dm' || kind === 'group') && isOrNull(isId, person);
+  const isAnswered = isOrNull(isYesOrNo, isRequest) && isOrNull(isYesOrNo, waitsForYes);
+  const isRead =
+    isCount(period) && isOrNull(Number.isFinite, readPlace) && isOrNull(isCount, note['clearedAt']);
+  return isOne && isAnswered && isRead && isAll(isId, people);
+}
+function isText(line: unknown): boolean {
+  if (!isFields(line)) return false;
+  const { chat, message, from, time, place, replyTo, replyMark, mark, content, files } = line;
+  const isOne = isId(chat) && isId(message) && isId(from) && isCount(time);
+  const isPlaced = isOrNull(Number.isFinite, place) && isOrNull(isId, replyTo);
+  const isMarked = isOrNull(isString, replyMark) && isOrNull(isString, mark);
+  if (!isOne || !isPlaced || !isMarked || !Array.isArray(files) || !files.every(isString))
+    return false;
+  return readContent(content, files.length) !== null;
+}
+/**
+ * Whether this version knows what the line says. Any device of the list could write into the copy, one that was
+ * taken off since as well, and a later version may write what this one has never heard of. The core does not look
+ * into it. Such a line is passed over, and stays in its piece as it is when that is written again.
+ */
+export function isKnown(line: ArchiveLine): boolean {
+  const { a, note, line: text } = line as { a: unknown; note?: unknown; line?: unknown };
+  if (a === 'contact') return isContact(note);
+  return a === 'chat' ? isChat(note) : a === 'text' && isText(text);
+}
 /** Its name in every device's copy. */
 export function idOf(line: Named): string {
   if (line.a === 'contact') return `contact/${line.note.account}`;
   if (line.a === 'chat') return `chat/${line.note.chat}`;
   return `text/${line.line.from}/${line.line.message}`;
 }
+/** The same of whatever stands in a piece, and with it what may change there. */
+export const inPiece = (line: ArchiveLine): readonly [id: string, sum: string] =>
+  isKnown(line) ? [idOf(line), sumOf(line)] : [otherOf(JSON.stringify(line)), ''];
+const numberOf = (text: string): string => {
+  let sum = 0;
+  for (const letter of text) sum = (Math.imul(sum, 31) + (letter.codePointAt(0) ?? 0)) | 0;
+  return sum.toString(36);
+};
+const otherOf = (text: string): string => `other/${String(text.length)}/${numberOf(text)}`;
 const PLACED = '/';
 /**
  * Another one says that the line has changed. A text changes only in the mark others name it by, and once when
@@ -33,11 +88,7 @@ export function sumOf(line: ArchiveLine): string {
   }
   // How far the person has read changes with every text, and goes with whatever else does.
   const note = line.a === 'chat' ? { ...line.note, readPlace: 0 } : line.note;
-  let sum = 0;
-  for (const letter of JSON.stringify(note)) {
-    sum = (Math.imul(sum, 31) + (letter.codePointAt(0) ?? 0)) | 0;
-  }
-  return sum.toString(36);
+  return numberOf(JSON.stringify(note));
 }
 
 // Texts from the copy stand above all that is read in the chat itself: those with a place by their places, and
@@ -100,8 +151,8 @@ export async function contactNoteOf(
     ...{ account, identity: list.identity, listNumber: list.number, listHash: list.hash },
     firstSeen: firstSeen ?? 0,
     comparedAt: compared?.stillTrue === true ? compared.at : null,
-    handle: names?.now.handle ?? null,
-    name: names?.now.name ?? null,
+    handle: whole(names?.now.handle ?? null),
+    name: whole(names?.now.name ?? null),
     picture: null,
   };
 }

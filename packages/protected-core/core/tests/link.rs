@@ -230,9 +230,12 @@ fn both_write_to_the_copy(old: &mut Core, new: &mut Core, copy: &Option<CopyKeys
     assert_eq!(new.recovery_read(1, &piece.bytes.0).unwrap().1, "[]");
     let seen = new.recovery_seen(Some(&front.bytes.0)).unwrap().unwrap();
     assert_eq!(seen.data, "one");
-    let piece = new.recovery_piece(1, 2, "[{}]", now()).unwrap();
+    let piece = new.recovery_piece(1, 2, r#"[{"a":"x"}]"#, now()).unwrap();
     let front = new.recovery_front("two", now()).unwrap();
-    assert_eq!(old.recovery_read(1, &piece.bytes.0).unwrap().1, "[{}]");
+    assert_eq!(
+        old.recovery_read(1, &piece.bytes.0).unwrap().1,
+        r#"[{"a":"x"}]"#
+    );
     let seen = old.recovery_seen(Some(&front.bytes.0)).unwrap().unwrap();
     assert_eq!((&seen.data[..], seen.pieces[0].revision), ("two", 2));
 }

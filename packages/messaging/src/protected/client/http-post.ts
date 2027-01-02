@@ -619,8 +619,10 @@ export function httpPost(given: HttpPostHost, thisDevice: () => DeviceRef): Post
           highest: one.highest,
           keys: one.keys.map(keyOf),
           moreKeys: one.moreKeys,
-          fronts: one.fronts.flatMap(smallPieceOf),
-          moreFronts: one.moreFronts,
+          // Where none counts now, the server still gives the kept ones of before, and no key of now names them.
+          ...(one.asideUntil === null && one.revisions.front === null
+            ? { fronts: [], moreFronts: false }
+            : { fronts: one.fronts.flatMap(smallPieceOf), moreFronts: one.moreFronts }),
           isAside: one.asideUntil !== null,
           entries: one.entries?.map(bytesOf) ?? null,
         })),

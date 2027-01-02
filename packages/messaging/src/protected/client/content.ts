@@ -5,9 +5,9 @@ import type { ProtectedContent, ProtectedFile, TextBefore, Uuid } from '../types
 // be another one. Only what is known is taken over, and nothing beside it.
 
 type Fields = Readonly<Record<string, unknown>>;
-const isFields = (value: unknown): value is Fields =>
+export const isFields = (value: unknown): value is Fields =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
-const isCount = (value: unknown): value is number =>
+export const isCount = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const isText = (value: unknown, most: number): value is string =>
   typeof value === 'string' && value.length <= most;
@@ -25,7 +25,7 @@ const isSlug = (value: unknown): value is string =>
   /^[a-z0-9._-]+$/.test(value) &&
   value !== '.' &&
   value !== '..';
-const isId = (value: unknown): value is Uuid =>
+export const isId = (value: unknown): value is Uuid =>
   typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 
 const BODY = PROTECTED_LIMITS.textCharacters;
@@ -97,6 +97,17 @@ const isWholeIn = (value: unknown): boolean =>
   typeof value === 'string'
     ? isWhole(value)
     : typeof value !== 'object' || value === null || Object.values(value).every(isWholeIn);
+
+/** With a sign in the place of each half of one: a name may have been cut there, and nobody has checked it. */
+export const whole = <T>(value: T): T => {
+  if (isWholeIn(value)) return value;
+  const text = JSON.stringify(value, (_, one: unknown) =>
+    typeof one === 'string'
+      ? Array.from(one, (sign) => (isWhole(sign) ? sign : '\ufffd')).join('')
+      : one,
+  );
+  return JSON.parse(text) as T;
+};
 
 /** Whether it can be read at the other end. What cannot is not taken: it would never leave. */
 export const maySend = (content: ProtectedContent, files: number): boolean =>
