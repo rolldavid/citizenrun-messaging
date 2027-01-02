@@ -53,6 +53,7 @@ import {
   isOnScreen,
   UNPLACED,
   isAsked,
+  isInAgain,
   isInvited,
   isDeclined,
   isPair,
@@ -66,6 +67,7 @@ import {
   withMark,
   withoutGivenPlace,
   writtenForIn,
+  yesNote,
 } from './rows.ts';
 import type {
   ChatOnScreen,
@@ -145,12 +147,12 @@ type BlockedWord = { person: Uuid; isBlocked: boolean };
 type EndOfChat = Pick<ChatNews, 'chat' | 'head' | 'invitedAt' | 'period'>;
 type BlockedAsk = { waited: readonly Extract<Errand, { do: 'block' }>[]; words: BlockedWord[] };
 
-/** Ends the work on a chat for now, with the reason its texts wait for. */
 /** A group is refused for who is in it, or for what the lists of its people say. */
 const isForPeople = (error: unknown): boolean =>
   error instanceof ProtectedError &&
   (error.code === 'roster_differs' || error.code === 'list_older');
 
+/** Ends the work on a chat for now, with the reason its texts wait for. */
 class Waits extends Error {
   readonly reason: WaitReason;
   readonly account: Uuid | null;
@@ -771,7 +773,7 @@ export class Engine {
     }
     const invited = news.filter((one) => {
       const row = this.#kept.chats.get(one.chat);
-      return isInvited(row, one) && row?.isOver !== true && !isInside(row);
+      return isInvited(row, one) && row?.isOver !== true && !isSettled(row, one);
     });
     const unknown = invited.filter((one) => this.#isUnknown(one.chat));
     for (const one of invited) {
@@ -787,7 +789,7 @@ export class Engine {
     await unlessRefused(() => this.#fetch(known, !this.#isWell));
     // The group of the own devices follows their list, although nobody writes in it: one that came back with a
     // passkey waits for that.
-    await this.#kept.move((move) => {
+    await this.#kept.move(async (move) => {
       const row = this.#own === null ? null : move.chat(this.#own);
       if (row?.status?.state === 'active' && row.newestLists > row.lists && row.trouble === null) {
         move.changeChat(row.chat, { wantsChange: true });
@@ -798,7 +800,7 @@ export class Engine {
         const hasMoved = one.newestLists > one.lists || this.#roomsToLookAt.has(chat);
         if (isIn && hasMoved && one.trouble === null) move.changeChat(chat, { wantsChange: true });
       }
-      return Promise.resolve();
+      await this.#tellOthers(move, ...(await this.groups.hearAndTell(move)));
     });
     let renewals = 0;
     const work = [...this.#kept.chats.values()].map((row) => {
@@ -923,11 +925,12 @@ export class Engine {
     await this.#errands.run();
   }
   /** Joins a chat this device was invited to. One it does not get into rests, as any that fails. */
-  #takeIn({ chat, invitedAt, period }: ChatNews): Promise<void> {
+  #takeIn(news: ChatNews): Promise<void> {
+    const { chat, invitedAt, period } = news;
     return this.#byItself('reading', chat, () =>
       this.#inTurn(chat, async () => {
         // It may have been done while this one waited for its turn.
-        if (isInside(this.#kept.chats.get(chat))) return;
+        if (isSettled(this.#kept.chats.get(chat), news)) return;
         await this.#lists.read(chat);
         await this.#join(chat, invitedAt ?? 0, period);
         const { status = null, trouble = null, asked = null } = this.#kept.chats.get(chat) ?? {};
@@ -1514,6 +1517,7 @@ export class Engine {
         const row = this.#kept.chats.get(chat);
         const head = this.#heads.get(chat) ?? (isAll ? Infinity : 0);
         return row?.status == null ||
+          row.isOutside === true ||
           this.rests.isResting('reading', chat) ||
           (row.trouble !== null && !this.#mayBeUpdated(row) && !this.#mayTakeNext(row)) ||
           still.has(chat) ||
@@ -1862,12 +1866,14 @@ export class Engine {
    * by a change it has read, may be brought in again where it was. The answer is who was in it before.
    */
   async #comesAfter(
-    { state, period: known }: NonNullable<ChatRow['status']>,
+    { status, kind }: ChatRow,
     chat: Uuid,
     period: number,
   ): Promise<readonly RosterMember[]> {
-    if (period < known || (period === known && state !== 'out'))
-      throw new ProtectedError('wrong_period');
+    const { state, period: known } = status ?? { state: null, period: 0 };
+    // Of a group it may have missed that it was taken out. The core asks the person once more there.
+    const mayBeOut = state === 'out' || (kind === 'group' && state !== null);
+    if (period < known || (period === known && !mayBeOut)) throw new ProtectedError('wrong_period');
     return (await this.#core.chats.status(chat, this.#host.now())).binding.roster;
   }
   /** Of such a chat nothing is shown. The next text to this person begins its next period. */
@@ -1928,8 +1934,12 @@ export class Engine {
         const expected = { chat, kind: known.kind, period, people };
         // The core compares with the period before, and has it only of a chat that is open.
         if (known.status !== null) await this.#kept.open(chat);
-        const former =
-          known.status === null ? null : await this.#comesAfter(known.status, chat, period);
+        const { place: at } = invitation;
+        if (known.status?.state === 'active' && isInAgain(known, { invitedAt: at, period })) {
+          // It lets a device into the same period alone that has lost its place there.
+          move.took(await this.#core.chats.skip(chat, at - 1, true, now));
+        }
+        const former = known.status === null ? null : await this.#comesAfter(known, chat, period);
         const join = () => this.#core.chats.join({ ...invitation, expected, now });
         const row = known;
         const joined = await join().catch(async (error: unknown) => {
@@ -2583,14 +2593,15 @@ export class Engine {
     const row = move.chat(chat);
     const person = row?.kind === 'dm' ? this.#again.otherOf(row) : null;
     if (row === null || person === null) return;
-    await this.#tellOthers(move, acceptedNote(row, person, request));
+    await this.#tellOthers(move, yesNote(row, person, request));
   }
-  async #tellOthers(move: Move, word: ProtectedContent): Promise<void> {
+  async #tellOthers(move: Move, ...words: readonly ProtectedContent[]): Promise<void> {
     const own = this.#own;
     const list = await this.#core.lists.own(this.now());
     if (own === null || (list?.devices.length ?? 0) < 2) return;
     const before = await this.#kept.outgoing(own);
-    await this.#tellOwn(move, own, word, (before.at(-1)?.number ?? 0) + 1);
+    const number = (before.at(-1)?.number ?? 0) + 1;
+    for (const [at, word] of words.entries()) await this.#tellOwn(move, own, word, number + at);
   }
 
   /** Everything a chat has to tell the server, one step after the other. */
@@ -3457,7 +3468,7 @@ export class Engine {
       this.#nameWord(),
       ...open.flatMap((row) => {
         const person = this.#again.otherOf(row);
-        return person === null ? [] : [acceptedNote(row, person, null)];
+        return person === null ? [] : [yesNote(row, person, null)];
       }),
       { t: 'own_summary', contacts: 0, chats } as const,
     ];
@@ -3487,6 +3498,11 @@ export class Engine {
     }
     if (word.t === 'own_chat') {
       const { chat } = this.#kept.placeOf(word.chat, 0);
+      if (word.kind === 'group') {
+        this.groups.saidElsewhere(move, chat, word.request);
+        this.#wantRound();
+        return;
+      }
       // The word may be here before the chat is.
       const people = [this.#core.device.account, word.person];
       if (move.chat(chat) === null) move.putChat({ ...newChat(chat, 'dm'), people });
@@ -4995,29 +5011,6 @@ class OlderLists extends Error {
     this.people = people;
   }
 }
-/** What the other devices of this person hear of a chat that is no request any more. */
-const acceptedNote = (
-  { chat, status, outside, readPlace, people }: ChatRow,
-  person: Uuid,
-  request: ChatRequest | null,
-) =>
-  ({
-    t: 'own_chat',
-    chat: {
-      chat,
-      kind: 'dm',
-      person,
-      period: status?.period ?? outside?.period ?? 0,
-      isRequest: false,
-      waitsForYes: false,
-      request,
-      people,
-      readPlace: Math.max(readPlace, 0),
-      clearedAt: null,
-      mutedUntil: null,
-      pinnedAt: null,
-    },
-  }) as const;
 /** What was asked for a change cannot be used: a package that is over, or none at all. */
 class Unusable extends Error {
   readonly reason: string;
@@ -5040,6 +5033,9 @@ const IN_THE_CHAT: readonly WaitReason[] = ['not_in', 'no_protected_device', 'li
 /** In its group. Whoever was taken out can be brought in again, also at a place that was passed since. */
 const isInside = (row: ChatRow | undefined): boolean =>
   row?.status != null && row.trouble !== 'not_in';
+/** In its group, and not put in once more since. */
+const isSettled = (row: ChatRow | undefined, news: ChatNews): boolean =>
+  isInside(row) && row !== undefined && !isInAgain(row, news);
 /** The newest version of its people's lists this device has read or heard of. */
 const knownLists = ({ lists, newestLists }: ChatRow): number => Math.max(lists, newestLists);
 /** It was stopped for what a list says, and there is a newer one. */

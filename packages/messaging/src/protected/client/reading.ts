@@ -467,6 +467,8 @@ export class Reader {
     }
     if (content.t === 'leave') {
       this.#note(move, { type: 'left', chat, place, at, by: from.account });
+      // Said on another device of this person.
+      if (from.account === this.#core.device.account) move.changeChat(chat, { isLeaving: true });
       return;
     }
     if (place <= (move.chat(chat)?.cleared ?? 0)) return;

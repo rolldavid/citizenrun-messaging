@@ -1,5 +1,5 @@
 import { PROTECTED_LIMITS } from '../types.ts';
-import type { ProtectedContent, ProtectedFile, TextBefore, Uuid } from '../types.ts';
+import type { ChatRequest, ProtectedContent, ProtectedFile, TextBefore, Uuid } from '../types.ts';
 
 // What another device wrote is signed by it, and may still be anything: the application of the sender may
 // be another one. Only what is known is taken over, and nothing beside it.
@@ -63,17 +63,32 @@ export type OwnWord = Extract<
   ProtectedContent,
   { t: 'own_summary' | 'own_device' | 'own_cleared' }
 >;
-/** Of a chat note this application reads one thing: that the person has accepted who began it. */
-export type OwnAccepted = { t: 'own_chat'; chat: Uuid; person: Uuid };
+/**
+ * Of a chat note this application reads one thing: that the person has said yes. In a chat of two to whoever
+ * began it, and in a group to the invitation that is named.
+ */
+export type OwnAccepted = { t: 'own_chat'; chat: Uuid } & (
+  { kind: 'dm'; person: Uuid } | { kind: 'group'; request: ChatRequest }
+);
+function requestOf(value: unknown): ChatRequest | null {
+  if (!isFields(value)) return null;
+  const { period, place, moment } = value;
+  return isCount(period) && isCount(place) && isText(moment, HASH)
+    ? { period, place, moment }
+    : null;
+}
 export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
   if (!isFields(value)) return null;
   const { t, contacts, chats, device, name, chat, place, onTheirWay } = value;
   if (t === 'own_summary')
     return isCount(contacts) && isCount(chats) ? { t, contacts, chats } : null;
   if (t === 'own_chat') {
-    if (!isFields(chat) || chat['kind'] !== 'dm' || chat['isRequest'] !== false) return null;
-    const { chat: id, person } = chat;
-    return isId(id) && isId(person) ? { t, chat: id, person } : null;
+    if (!isFields(chat) || chat['isRequest'] !== false) return null;
+    const { kind, chat: id, person } = chat;
+    if (!isId(id)) return null;
+    if (kind === 'dm') return isId(person) ? { t, kind, chat: id, person } : null;
+    const request = kind === 'group' ? requestOf(chat['request']) : null;
+    return request === null ? null : { t, kind: 'group', chat: id, request };
   }
   if (t === 'own_cleared') {
     if (!isId(chat) || !isCount(place)) return null;

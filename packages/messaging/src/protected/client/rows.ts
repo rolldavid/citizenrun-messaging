@@ -1,6 +1,7 @@
 import type {
   ChatBrief,
   ChatKind,
+  ChatRequest,
   DevicePackage,
   DeviceRef,
   Hash,
@@ -156,6 +157,8 @@ export type ChatRow = {
   isLeaving?: boolean;
   /** Of a group: the server names it no more, for this person is not in its room. */
   isOutside?: boolean;
+  /** Of a group: the state (`moment`) up to which the person's other devices know of the yes. */
+  toldYes?: Hash | null;
   /** Of a group: what it asks the person. */
   asked?: GroupAsked | null;
   /** Of a group: what was answered with no, and holds up nothing. */
@@ -236,6 +239,19 @@ export function isInvited(
   const isBegunHere = pending !== null && pending.way !== 'change';
   return !isBegunHere || invitedAt >= pending.prepared.place;
 }
+/**
+ * A group this device was out of without having read of it: whoever is not in the room is given nothing, and after
+ * their return nothing of before. An invitation for a device that is in the group says so.
+ */
+export const isInAgain = (
+  { kind, status }: ChatRow,
+  { invitedAt, period }: { invitedAt: number | null; period: number },
+): boolean =>
+  kind === 'group' &&
+  status !== null &&
+  invitedAt !== null &&
+  (status.state === 'broken' ||
+    (status.state === 'active' && period === status.period && invitedAt > status.place));
 /** It has ended, and nothing of it is left here: it was declined. The next text begins another one. */
 export const isDeclined = ({ isOver, cleared, newestOther }: ChatRow): boolean =>
   isOver && cleared > 0 && newestOther === null;
@@ -516,3 +532,26 @@ export const AWAITING_REPLY = 'awaiting_reply';
  */
 export const restsForAnswer = ({ state, refusal, content }: OutgoingRow): boolean =>
   state === 'refused' && refusal === AWAITING_REPLY && content.t === 'remove';
+/** What the other devices of this person hear of a chat they have said yes to. `person`: of two the other one. */
+export const yesNote = (
+  { chat, kind, status, outside, readPlace, people }: ChatRow,
+  person: Uuid | null,
+  request: ChatRequest | null,
+) =>
+  ({
+    t: 'own_chat',
+    chat: {
+      chat,
+      kind,
+      person,
+      period: status?.period ?? outside?.period ?? 0,
+      isRequest: false,
+      waitsForYes: false,
+      request,
+      people,
+      readPlace: Math.max(readPlace, 0),
+      clearedAt: null,
+      mutedUntil: null,
+      pinnedAt: null,
+    },
+  }) as const;

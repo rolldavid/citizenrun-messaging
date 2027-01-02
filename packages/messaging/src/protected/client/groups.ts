@@ -3,6 +3,7 @@ import type {
   ChangeInput,
   ChatBinding,
   ChatBrief,
+  ChatRequest,
   ChatStatus,
   DeviceRef,
   ProtectedContent,
@@ -19,7 +20,7 @@ import type { Kept, Move } from './kept.ts';
 import { AskedError } from './one-of-many.ts';
 import { PostError } from './post.ts';
 import type { PersonOfChat } from './post.ts';
-import { newChat } from './rows.ts';
+import { newChat, yesNote } from './rows.ts';
 import type { ChatOnScreen, ChatRow } from './rows.ts';
 
 // Private groups. The room says who belongs into one, and that is the server's word: the keys take nobody in and
@@ -43,6 +44,7 @@ export type GroupNeed = {
 
 const ACTS = 'group_acts';
 const ROOMS = 'group_rooms';
+const SAID = 'group_said';
 const DAY = 24 * 3_600;
 const keyOf = ({ account, device }: DeviceRef): string => `${account}/${device}`;
 
@@ -179,6 +181,8 @@ export class Groups {
       this.#note(move, act, made);
       if (made.do === 'join') await this.#isThereAlready(move, made);
     });
+    // The person's other devices hear of a yes.
+    if (made.do === 'join') this.#with.sync();
     return { act };
   }
   #mustBeAllowed(row: ChatRow | null, made: Exclude<GroupAct, { room: Uuid }>): void {
@@ -340,6 +344,7 @@ export class Groups {
     let status = given;
     const yes = status.request === null ? null : await this.#yesTo(row.room, binding);
     if (yes !== null) status = await this.#saysYes(move, yes, status);
+    if (status.request !== null) status = (await this.#asSaid(move, row.chat)) ?? status;
     const waitsForYes = status.request !== null;
     const group = rolesIn(binding.roster);
     const now = { group, waitsForYes, isAccepted: !waitsForYes, isLeaving: false };
@@ -384,6 +389,50 @@ export class Groups {
     this.#forget(move, act);
     return status;
   }
+  /** What another device of this person has said yes to. It may be here before the group is, and stays. */
+  saidElsewhere(move: Move, chat: Uuid, request: ChatRequest): void {
+    move.put('notes', `${SAID}/${chat}`, SAID, 0, request);
+  }
+  /**
+   * Takes that yes, when it is one to the invitation that is open here. The core compares the two: another one,
+   * also an older one of the same group, changes nothing, and the page goes on asking.
+   */
+  async #asSaid(move: Move, chat: Uuid): Promise<ChatBrief | null> {
+    const said = (await this.#kept.get('notes', `${SAID}/${chat}`)) as ChatRequest | null;
+    if (said === null) return null;
+    try {
+      const taken = await this.#core.chats.acceptRequest(chat, said, this.#now());
+      // That device knows.
+      move.changeChat(chat, { toldYes: said.moment ?? null });
+      return move.took(taken).status;
+    } catch (error) {
+      if (error instanceof ProtectedError && error.code === 'request_changed') return null;
+      throw error;
+    }
+  }
+  /** The groups whose yes came from another device, and those whose yes the other devices do not know yet. */
+  async hearAndTell(move: Move): Promise<ProtectedContent[]> {
+    const words: ProtectedContent[] = [];
+    for (const { chat, kind, waitsForYes, status } of [...this.#kept.chats.values()]) {
+      if (kind !== 'group' || status === null) continue;
+      if (waitsForYes && (await this.#kept.get('notes', `${SAID}/${chat}`)) !== null) {
+        await this.#kept.open(chat);
+        const taken = await this.#asSaid(move, chat);
+        if (taken !== null) this.#isIn(move, taken);
+      }
+      const row = move.chat(chat);
+      const said = row?.waitsForYes === false ? (row.status?.said ?? null) : null;
+      if (row === null || said?.moment === undefined || row.toldYes === said.moment) continue;
+      move.changeChat(chat, { toldYes: said.moment });
+      // Who is in it the group says itself, and a thousand of them would not fit.
+      words.push(yesNote({ ...row, people: [] }, null, said));
+    }
+    return words;
+  }
+  #isIn(move: Move, status: ChatBrief): void {
+    move.stands(status.chat, status);
+    move.changeChat(status.chat, { waitsForYes: false, isAccepted: true, isRequest: false });
+  }
   /** The group was faster than the yes: it stands here already, and waits for it. */
   async #isThereAlready(move: Move, made: Extract<GroupAct, { do: 'join' }>): Promise<void> {
     const row = this.#chatOf(made.room);
@@ -396,8 +445,7 @@ export class Groups {
     );
     if (request === null || !isIn) return;
     const { status } = move.took(await this.#core.chats.acceptRequest(chat, request, this.#now()));
-    move.stands(chat, status);
-    move.changeChat(chat, { waitsForYes: false, isAccepted: true, isRequest: false });
+    this.#isIn(move, status);
   }
 
   // What the group lacks
