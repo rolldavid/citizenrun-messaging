@@ -88,7 +88,7 @@ const stands = async (reader: Device, chat: Uuid): Promise<boolean> =>
   (await view(reader, chat)).waitsFor.some(({ reason }) => reason === 'log_differs');
 const isTagged = async (reader: Device, of: Device): Promise<boolean> => {
   const c = await reader.engine.core.lists.contact(of.account, world.office.now);
-  return reader.engine.isUnproved(c);
+  return reader.engine.log.isUnproved(c);
 };
 async function write(from: Device, to: Device, chat: Uuid, words: string): Promise<void> {
   // A new phone does not know of the yes that was given on the one before.

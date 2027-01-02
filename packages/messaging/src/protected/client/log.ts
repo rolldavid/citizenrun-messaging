@@ -102,6 +102,12 @@ export class KeyLog {
   readonly #hasKeys: boolean;
   /** Another device of this person may have changed the own list: it is read again. */
   readonly #readOwnList: () => Promise<void>;
+  readonly #later: (seconds: number, work: () => void) => () => void;
+  readonly #mayAsk: () => boolean;
+  readonly #run: (work: () => Promise<void>) => Promise<void>;
+  #asking: Promise<void> | null = null;
+  #cancel: (() => void) | null = null;
+  #isClosed = false;
   #nextAt: UnixSeconds = 0;
   /** It gave nothing that holds the last time. Then it is asked for the own name first. */
   #isSilent = false;
@@ -119,6 +125,11 @@ export class KeyLog {
     lists: Lists;
     now: () => UnixSeconds;
     hasKeys: boolean;
+    later: (seconds: number, work: () => void) => () => void;
+    /** Whether the engine is well, open and on the list of its person. */
+    mayAsk: () => boolean;
+    /** Takes whatever fails in it as the engine takes a fault, and tells the screens what has changed. */
+    run: (work: () => Promise<void>) => Promise<void>;
     readOwnList: () => Promise<void>;
   }) {
     this.#core = input.core;
@@ -127,7 +138,32 @@ export class KeyLog {
     this.#lists = input.lists;
     this.#now = input.now;
     this.#hasKeys = input.hasKeys;
+    this.#later = input.later;
+    this.#mayAsk = input.mayAsk;
+    this.#run = input.run;
     this.#readOwnList = input.readOwnList;
+  }
+  /** Beside the rounds of the engine, one look at a time. Each one says when the next is due. */
+  ask(): void {
+    if (this.#isClosed || this.#asking !== null || !this.#mayAsk()) return;
+    this.#cancel?.();
+    this.#cancel = null;
+    this.#asking = this.#run(async () => {
+      const seconds = await this.#look();
+      if (this.#isClosed || seconds === null) return;
+      this.#cancel = this.#later(Math.max(1, seconds), () => {
+        this.#cancel = null;
+        this.ask();
+      });
+    }).finally(() => {
+      this.#asking = null;
+    });
+  }
+  /** Nothing is asked from here on. Done when the last look is. */
+  async close(): Promise<void> {
+    this.#isClosed = true;
+    this.#cancel?.();
+    await this.#asking;
   }
   /** A proof that holds, with any list this device has read. */
   heard(account: Uuid): void {
@@ -145,7 +181,7 @@ export class KeyLog {
 
   /**
    * Whether the devices of somebody are not confirmed: the log was asked, and does not stand behind them or is
-   * silent. Nobody is told more than that.
+   * silent. Nobody is told more than that. See `PersonView.isUnproved`.
    */
   async isUnproved({ account, log }: ContactView): Promise<boolean> {
     if (!this.#hasKeys || log === null || (await this.#isOverWith(account))) return false;
@@ -175,10 +211,10 @@ export class KeyLog {
   }
 
   /**
-   * At the end of a round. Nothing of it stops a round, and whatever fails is asked for another time. Gives the
-   * seconds until the next look.
+   * Nothing of it stops a round, and whatever fails is asked for another time. Gives the seconds until the next
+   * look.
    */
-  async look(): Promise<number | null> {
+  async #look(): Promise<number | null> {
     if (!this.#hasKeys) return null;
     const now = this.#now();
     const { logLookAgainSeconds, logSilentSeconds } = CLIENT_PACE;

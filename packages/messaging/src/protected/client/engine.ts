@@ -5,7 +5,6 @@ import type {
   ChatBrief,
   ChatRequest,
   ChatStatus,
-  ContactView,
   LogKeys,
   Comparison,
   DevicePackage,
@@ -168,10 +167,7 @@ export class Engine {
   readonly #kept: Kept;
   readonly #post: Post;
   readonly #lists: Lists;
-  readonly #log: KeyLog;
-  /** The log of keys is asked beside the rounds. */
-  #asking: Promise<void> | null = null;
-  #cancelAsking: (() => void) | null = null;
+  readonly log: KeyLog;
   readonly #reader: Reader;
   readonly #again: Again;
   readonly #returns: Returns;
@@ -294,7 +290,7 @@ export class Engine {
     );
     await engine.#fromTooOld();
     await engine.#archive.begin();
-    await engine.#log.begin();
+    await engine.log.begin();
     return engine;
   }
   /** Versions before took it for a no to the text that the server wanted a newer one, and asked the person. */
@@ -345,7 +341,7 @@ export class Engine {
       },
       hasLog: host.logKeys != null,
       onProof: (account) => {
-        this.#log.heard(account);
+        this.log.heard(account);
       },
       standsAgain: (move, row) => this.#standsAgain(move, row),
       hasOtherKeys: async (move, chat) => {
@@ -353,9 +349,18 @@ export class Engine {
         if (move.chat(chat)?.isOver === false) await this.#again.sayAgain(move, chat);
       },
     });
-    this.#log = new KeyLog({
+    this.log = new KeyLog({
       ...{ core, kept, post, now, lists: this.#lists },
       hasKeys: host.logKeys != null,
+      later: host.later,
+      mayAsk: () => this.#isWell && !this.#isClosed && this.#devices.state === 'active',
+      run: async (work) => {
+        const before = JSON.stringify(this.device);
+        const heard = work();
+        // That it went well says nothing of the rounds: they keep their pauses.
+        await heard.catch(() => this.#guarded(() => heard));
+        this.#tellOfDevice(before);
+      },
       readOwnList: async () => {
         this.#devices.doubt();
         await this.#devices.ready();
@@ -475,18 +480,14 @@ export class Engine {
     return {
       ...this.#devices.seen,
       changesFrom,
-      ownInLog: this.#log.own,
-      hadListAt: this.#log.hadListAt,
+      ownInLog: this.log.own,
+      hadListAt: this.log.hadListAt,
     };
-  }
-  /** See `PersonView.isUnproved`. */
-  isUnproved(contact: ContactView): Promise<boolean> {
-    return this.#log.isUnproved(contact);
   }
   /** What the screen calls somebody may have changed: their handle is held against the log. */
   sawNames(): void {
-    this.#log.lookSoon();
-    this.#askLog();
+    this.log.lookSoon();
+    this.log.ask();
   }
   /** What `device` answers has changed: each page is told once. */
   #tellOfDevice(before: string): void {
@@ -559,12 +560,12 @@ export class Engine {
     this.#cancelReport?.();
     this.#cancelAsk?.();
     this.#cancelCopy?.();
-    this.#cancelAsking?.();
+    const asked = this.log.close();
     this.#onRoundWanted?.();
     await this.#round;
     await this.#meeting;
     await this.#copying;
-    await this.#asking;
+    await asked;
     await Promise.all(this.#turns.values());
     await this.#kept.settled();
   }
@@ -856,7 +857,7 @@ export class Engine {
     if (await this.places.endsSoon()) return;
     this.#reportLater();
     this.#copyLater();
-    this.#askLog();
+    this.log.ask();
     await this.places.tellOfOwn();
     const pause = this.rests.nextAfter(begun);
     if (pause !== null) this.#roundIn(pause);
@@ -920,32 +921,6 @@ export class Engine {
     return this.#copying;
   }
 
-  /** Beside the rounds as well. Whatever fails in it is asked for again later, and nobody is told of it. */
-  #askLog(): void {
-    if (this.#isClosed || !this.#isWell || this.#asking !== null) return;
-    if (this.#devices.state !== 'active') return;
-    this.#cancelAsking?.();
-    this.#cancelAsking = null;
-    const before = JSON.stringify(this.device);
-    this.#asking = this.#log
-      .look()
-      .then((seconds) => {
-        this.#tellOfDevice(before);
-        if (this.#isClosed || seconds === null) return;
-        this.#cancelAsking = this.#host.later(Math.max(1, seconds), () => {
-          this.#cancelAsking = null;
-          this.#askLog();
-        });
-      })
-      .catch((error: unknown) =>
-        this.#guarded(() => {
-          throw error;
-        }),
-      )
-      .finally(() => {
-        this.#asking = null;
-      });
-  }
   /** What the log says of somebody has changed. A chat of two stands for it or goes on; a group never stands. */
   async #standsAgain(move: Move, { chat, kind, hasOutgoing }: ChatRow): Promise<void> {
     if (kind === 'group') move.changeChat(chat, { wantsChange: true });

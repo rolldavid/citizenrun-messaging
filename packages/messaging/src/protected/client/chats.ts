@@ -213,7 +213,7 @@ export function chatsOf(engine: Engine): ProtectedChats {
     personView(contact, {
       named: await namesOf(kept, contact.account),
       alsoNamed: await isAlsoNamed(kept, contact.account),
-      isUnproved: await engine.isUnproved(contact),
+      isUnproved: await engine.log.isUnproved(contact),
     });
   const personOf = async (account: Uuid): Promise<PersonView> =>
     viewOf(await core.lists.contact(account, engine.now()));
