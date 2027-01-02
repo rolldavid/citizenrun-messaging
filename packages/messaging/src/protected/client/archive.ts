@@ -41,6 +41,8 @@ import type { Checked } from './touch.ts';
 const COPY = 'copy';
 const PIECES = 'copy/piece';
 const DUE = 'copy/due';
+/** Since when there was no moment at which everything that is here was in the copy. */
+const WAITS = 'copy/waits';
 /** Texts that are gone from here, while a piece that may hold them does not open. */
 const HELD = 'copy/held';
 /** What this device itself last thought of a person or a chat, as a sum. */
@@ -99,6 +101,8 @@ export type ArchiveView = {
   closed: number;
   /** The front takes no more pieces: what is written now is not in the copy. */
   isFull: boolean;
+  /** Since when something of here waits to go into it. Null when everything is in it. */
+  waitsSince: UnixSeconds | null;
 };
 export type ArchiveInput = {
   core: ProtectedCore;
@@ -209,6 +213,8 @@ export class Archive {
   #hasNotes = true;
   /** Since when something waits to go into the copy. */
   dueSince: UnixSeconds | null = null;
+  /** The same over every start of the application and every try that failed. */
+  #waitsSince: UnixSeconds | null = null;
 
   constructor(input: ArchiveInput) {
     this.#core = input.core;
@@ -227,9 +233,14 @@ export class Archive {
     const [due] = await this.#kept.list('notes', DUE, { limit: 1 });
     if (due !== undefined || this.#note?.fill != null || this.#toCheck().length > 0) {
       this.dueSince = this.#now();
+      await this.#kept.move((move) => {
+        this.#waits(move);
+        return Promise.resolve();
+      });
     }
   }
   async #load(): Promise<void> {
+    this.#waitsSince = (await this.#kept.get('notes', WAITS)) as UnixSeconds | null;
     this.#note = (await this.#kept.get('notes', COPY)) as CopyNote | null;
     for (const all of [this.#pieces, this.#at]) all.clear();
     for (const { value } of await this.#kept.list('notes', PIECES)) this.#knows(value as PieceNote);
@@ -251,6 +262,7 @@ export class Archive {
       isDamaged: this.#note?.isDamaged ?? false,
       closed: [...this.#pieces.values()].filter(({ closed }) => closed !== null).length,
       isFull: this.#isFull,
+      waitsSince: this.#waitsSince,
     };
   }
 
@@ -285,7 +297,7 @@ export class Archive {
   async bringUpToDate(): Promise<void> {
     const { passkeys, state } = await this.#state();
     if (passkeys.length === 0) {
-      if (this.#note !== null) await this.#forget();
+      if (this.#note !== null || this.#waitsSince !== null) await this.#forget();
       return;
     }
     // Nobody has seen the passkey open anything: the person touches it once more first, and `check` asks for all
@@ -299,7 +311,15 @@ export class Archive {
     const since = this.dueSince;
     this.dueSince = null;
     try {
+      // There is none yet, and everything waits for it.
+      if (this.#note === null && this.#waitsSince === null) {
+        await this.#kept.move((move) => {
+          this.#waits(move);
+          return Promise.resolve();
+        });
+      }
       await this.#tryToBring();
+      await this.#restsNow();
     } catch (error) {
       // What was written in the memory may not be on the disk.
       this.dueSince = since ?? this.#now();
@@ -333,6 +353,25 @@ export class Archive {
       }
     }
     throw new ServerFault(null, 'POST /chat-copy/pieces');
+  }
+  /** In the transaction that leaves something for later. */
+  #waits(move: Move): void {
+    if (this.#waitsSince !== null) return;
+    this.#waitsSince = this.#now();
+    move.put('notes', WAITS, '', 0, this.#waitsSince);
+  }
+  /** Something may have come in the meantime. Then it waits no longer than the one before it. */
+  async #restsNow(): Promise<void> {
+    if (this.#waitsSince === null) return;
+    await this.#kept.move(async (move) => {
+      const [due] = await this.#kept.list('notes', DUE, { limit: 1 });
+      if (due !== undefined || this.#note?.fill != null || this.#toCheck().length > 0) {
+        this.#isDue(false);
+        return;
+      }
+      this.#waitsSince = null;
+      move.put('notes', WAITS, '', 0, null);
+    });
   }
   #state(): Promise<RecoveryView> {
     return this.#kept.look(() => this.#core.recovery.state(this.#now()));
@@ -466,7 +505,9 @@ export class Archive {
     // that was and when it last wrote is known to nobody here. Each is read once, and what it lacks goes in again.
     if (note.version !== there.version) {
       for (const piece of [...this.#pieces.values()]) {
-        if (piece.isGone !== true) this.#putPiece(move, { ...piece, isToCheck: true });
+        if (piece.isGone === true) continue;
+        this.#putPiece(move, { ...piece, isToCheck: true });
+        this.#waits(move);
       }
       this.#lines.clear();
     }
@@ -492,7 +533,10 @@ export class Archive {
   #fillAgain(move: Move): void {
     if (this.#note === null) return;
     const chats = this.#chatsToFill();
-    if (chats.length > 0) this.#putNote(move, { ...this.#note, fill: { chats, after: null } });
+    if (chats.length > 0) {
+      this.#putNote(move, { ...this.#note, fill: { chats, after: null } });
+      this.#waits(move);
+    }
     this.#isDue(true);
   }
   #chatsToFill(): Uuid[] {
@@ -505,6 +549,7 @@ export class Archive {
   async #startNote(move: Move, there: StoredCopy, cameLater: boolean): Promise<void> {
     await this.#clear(move);
     const chats = this.#chatsToFill();
+    if (chats.length > 0) this.#waits(move);
     this.#putNote(move, {
       copy: there.copy,
       version: there.version,
@@ -525,7 +570,9 @@ export class Archive {
     await this.#kept.move(async (move) => {
       await this.#clear(move);
       move.put('notes', COPY, '', 0, null);
+      move.put('notes', WAITS, '', 0, null);
     });
+    this.#waitsSince = null;
     this.#note = null;
     this.dueSince = null;
   }
@@ -666,6 +713,7 @@ export class Archive {
       const id = idOf(line);
       const due: DueNote = { id, key: line.line.message, mark: this.#newId() };
       move.put('notes', `${DUE}/${id}`, DUE, line.line.time, due);
+      this.#waits(move);
       this.#isDue(false);
     }
   }
@@ -682,6 +730,7 @@ export class Archive {
       if (held === null) continue;
       move.put('notes', `${HELD}/${id}`, '', 0, null);
       move.put('notes', `${DUE}/${id}`, DUE, 0, held);
+      this.#waits(move);
     }
   }
   /** The lines of a piece as the server has them. */
@@ -730,6 +779,7 @@ export class Archive {
     if (this.#hasSame(id, row)) return;
     const due: DueNote = { id, key: row.key, mark: this.#newId() };
     move.put('notes', `${DUE}/${id}`, DUE, row.time, due);
+    this.#waits(move);
     this.#isDue(false);
   }
   /** Another device may have put it there, unseen by this one: the server is asked before that is settled. */
@@ -737,6 +787,7 @@ export class Archive {
     const id = idOfText(row);
     if (!this.#at.has(id)) this.#isLooked = false;
     move.put('notes', `${DUE}/${id}`, DUE, row.time, { id, key: row.key, mark: this.#newId() });
+    this.#waits(move);
     this.#isDue(false);
   }
   #hasSame(id: string, row: TextRow & { content: ProtectedContent }): boolean {

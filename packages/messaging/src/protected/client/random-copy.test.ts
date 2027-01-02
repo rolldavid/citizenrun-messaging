@@ -160,6 +160,8 @@ async function run(seed: number): Promise<void> {
   faults = 0;
   for (const device of [ben, ...alive()]) await open(device);
   for (let hour = 0; hour < 4; hour += 1) await world.pass(3_600);
+  // Nothing says that something waits while nobody works on it.
+  for (const device of alive()) expect((await device.engine.places.copy()).waitsSince).toBe(null);
   const truth = wordsIn(await ben.reads(chat));
   expect(truth).toEqual(expect.arrayContaining(['one', 'two']));
   expect(wordsIn(await ann.reads(chat))).toEqual(truth);

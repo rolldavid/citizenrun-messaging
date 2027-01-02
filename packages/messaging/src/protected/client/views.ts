@@ -143,6 +143,11 @@ export type CopyView = {
   isFull: boolean;
   /** Parts that do not open here. They are tried again with every new key. */
   closed: number;
+  /**
+   * For more than a day something of this device has not got into it, since then. The device keeps trying by itself,
+   * so nothing is said before (null), nor when `isFull` says why.
+   */
+  waitsSince: UnixSeconds | null;
 };
 
 export type ChatView = {

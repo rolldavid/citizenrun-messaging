@@ -152,6 +152,42 @@ describe('the copy of the chats', () => {
     expect((await inCopy(ann)).texts).toEqual(['one', 'two', 'three']);
   });
 
+  it('says since when something has not got into it, after a day and not before', async () => {
+    const { ann, ben, chat } = await talk();
+    const said = async () => {
+      const { state, waitsSince } = await chatsOf(ann.engine).copy(null);
+      return { state, waitsSince };
+    };
+    await ann.engine.places.addPasskey(ann.touch(1));
+    await world.pass(60);
+    expect(await said()).toEqual({ state: 'ready', waitsSince: null });
+    expect((await ann.engine.places.copy()).waitsSince).toBe(null);
+    const { id } = ann;
+    world.office.fault = (route, device) =>
+      device === id && route.startsWith('POST /chat-copy') ? 'lost' : null;
+    await ann.write(chat, 'three');
+    const since = world.office.now;
+    // Neither another text nor another start of the application begins the day anew.
+    for (let hour = 0; hour < 23; hour += 1) {
+      await world.pass(3_600);
+      if (hour % 6 === 0) await ben.write(chat, `at ${String(hour)}`);
+      if (hour === 11) await ann.restart();
+      expect(await said()).toEqual({ state: 'ready', waitsSince: null });
+    }
+    await ann.restart();
+    await world.pass(3_700);
+    const told = await said();
+    expect(told.state).toBe('stale');
+    expect(Math.abs((told.waitsSince ?? 0) - since)).toBeLessThan(60);
+    world.office.fault = () => null;
+    await world.pass(2 * 3_600);
+    expect(await said()).toEqual({ state: 'ready', waitsSince: null });
+    expect((await ann.engine.places.copy()).waitsSince).toBe(null);
+    expect((await inCopy(ann)).texts).toEqual(
+      expect.arrayContaining(['three', 'at 0', 'at 6', 'at 12', 'at 18']),
+    );
+  });
+
   it('waits for the hour after somebody came back, and says nothing of it', async () => {
     const { ann, chat } = await talk();
     await ann.engine.places.addPasskey(ann.touch(1));
