@@ -147,6 +147,10 @@ struct Meta {
     /// The place at which this device was let in, while the yes is open. Not there in a record of an older version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked_at: Option<u64>,
+    /// Of a group, while the yes is open: whose device let this one in, by its signature. Not there in a record of
+    /// an older version, which says nothing of who it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    let_in_by: Option<DeviceRef>,
     /// Of a group: the states in which a device of this person came in, as far as this device has read them, the
     /// newest last. Since the last time the person was out, or may have been. They name what a yes is said to.
     /// Not there in a record of an older version.
@@ -547,6 +551,9 @@ pub struct ChatBrief {
     /// Of a group the person has said yes to: what the other own devices are told, so that nobody asks there.
     /// Another one when one more of them came in.
     pub said: Option<Request>,
+    /// Of a group, as long as there is a `request`: the device that let this one in, by its signature. None where
+    /// that is not known, which is never a word for anybody.
+    pub let_in_by: Option<DeviceRef>,
     pub chat: Uid,
     pub state: ChatState,
     pub period: u32,
@@ -1320,6 +1327,7 @@ impl Core {
             chat: Uid(*id),
             request: chat.request(),
             said: chat.said(),
+            let_in_by: chat.meta.let_in_by,
             state,
             period: chat.binding.period,
             epoch: chat.group.as_ref().map_or(0, |g| g.epoch().as_u64()),
@@ -1780,6 +1788,7 @@ impl Core {
             takes: None,
             waits_for_yes: false,
             asked_at: None,
+            let_in_by: None,
             entered: Vec::new(),
             out_at: None,
             renew_at: 0,
@@ -1955,10 +1964,12 @@ impl Core {
         let waits_for_yes = old
             .as_ref()
             .map_or(is_by_others, |old| old.waits_for_yes || is_put_in);
+        let is_asked = waits_for_yes && binding.kind == Kind::Group;
         let mut meta = Meta {
             state: ChatState::Active,
             waits_for_yes,
             asked_at: waits_for_yes.then_some(input.place),
+            let_in_by: is_asked.then(|| by.name.into()),
             place: input.place,
             renew_at,
             ..Self::meta(old, &binding, &roster)?
@@ -2061,6 +2072,7 @@ impl Core {
         }
         chat.meta.waits_for_yes = false;
         chat.meta.asked_at = None;
+        chat.meta.let_in_by = None;
         self.save_chat(id)?;
         self.brief(id, now)
     }
