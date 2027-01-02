@@ -31,6 +31,8 @@ import {
   isAsked,
   isDeclined,
   isOnScreen,
+  isPassedGroup,
+  isShutGroup,
   keyOfText,
   onScreen,
   restsForAnswer,
@@ -350,11 +352,12 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
   // Nobody has said yet who is in it.
   if (kind === 'dm' && other === null && row.status === null) return null;
   const waiting = row.hasOutgoing ? (await kept.waiting(chat)).findLast(isBubble) : undefined;
+  const isShut = isShutGroup(row);
   let last: ChatView['last'] = null;
   if (waiting !== undefined) {
     const { message, time, content } = waiting;
     last = { message, from: account, isOwn: true, time, content, state: onItsWay(waiting) };
-  } else if (row.last !== null) {
+  } else if (row.last !== null && !(isShut && row.last.place >= (row.enteredAt ?? 0))) {
     const { message, from, time, content } = row.last;
     const isOwn = from === account;
     last = {
@@ -381,9 +384,9 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
     isTooOld: row.trouble === 'update',
     isRequest: asks,
     hasEnded: asks && row.isOver,
-    name,
+    name: isShut ? null : name,
     last,
-    unread,
+    unread: isShut ? 0 : unread,
     readPlace,
     orderDiffers: row.orderDiffersAt !== null,
     group: kind === 'group' ? groupView(row, account) : null,
@@ -392,7 +395,8 @@ export async function chatView(kept: Kept, row: ChatRow): Promise<ChatView | nul
 
 /** Newest first. A chat somebody has begun and not written in is not among them, nor a deleted one. */
 export async function listView(kept: Kept): Promise<ChatView[]> {
-  const rows = [...kept.chats.values()].filter(
+  const rows = [...kept.chats.values()].filter((row) => !isPassedGroup(row));
+  const shown = rows.filter(
     ({
       chat,
       status,
@@ -415,7 +419,7 @@ export async function listView(kept: Kept): Promise<ChatView[]> {
         hasOutgoing ||
         (kept.isNotOpened(chat) && !isOver)),
   );
-  const chats = await Promise.all(rows.map((row) => chatView(kept, row)));
+  const chats = await Promise.all(shown.map((row) => chatView(kept, row)));
   return chats
     .filter((chat) => chat !== null)
     .sort((a, b) => (b.last?.time ?? 0) - (a.last?.time ?? 0) || (a.chat < b.chat ? -1 : 1));
@@ -428,9 +432,11 @@ export async function threadView(
   const row = kept.chats.get(chat);
   const view = row === undefined ? null : await chatView(kept, row);
   if (view === null) return null;
-  const order = before === null ? null : kept.orderIn(chat, before);
+  const asked = before === null ? null : kept.orderIn(chat, before);
+  const isShut = row !== undefined && isShutGroup(row);
+  const order = isShut ? Math.min(asked ?? Infinity, row.enteredAt ?? 0) : asked;
   // Counted in a chat that is none of these two any more: there is no page before it here.
-  if (before !== null && order === null) return { chat: view, lines: [], hasBefore: false };
+  if (before !== null && asked === null) return { chat: view, lines: [], hasBefore: false };
   const read = await kept.lines(chat, {
     ...(order === null ? {} : { before: order }),
     limit: limit + 1,

@@ -68,6 +68,16 @@ export class Rooms {
     });
     this.#must(outcome === 'joined', outcome);
   }
+  async decline(room: Uuid, account: Uuid): Promise<void> {
+    const invitationId = await this.#invitationOf(room, account);
+    await this.#in((tx, now) =>
+      rooms.declineInvitation(tx, { invitationId, userId: account, now }),
+    );
+  }
+  async revoke(room: Uuid, by: Uuid, account: Uuid): Promise<void> {
+    const invitationId = await this.#invitationOf(room, account);
+    await this.#in((tx, now) => rooms.revokeInvitation(tx, { invitationId, actorId: by, now }));
+  }
   async remove(room: Uuid, by: Uuid, account: Uuid): Promise<void> {
     const { ref } = await this.#refOf(room, account);
     const isDone = await this.#in(async (tx, now) => {

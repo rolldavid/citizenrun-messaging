@@ -122,7 +122,7 @@ export const roleIn = (
 
 function standIn(row: ChatRow): GroupStand {
   const { status, waitsForYes, isOutside, isLeaving, isNew, trouble } = row;
-  if (isOutside === true) return { is: 'out' };
+  if (isOutside === true || (row.refusedAt ?? null) !== null) return { is: 'out' };
   if (status !== null && waitsForYes) return { is: 'invited' };
   const { asked = null, declined = [] } = row;
   const is = asked?.answer === 'no' ? 'unanswered' : 'asked';

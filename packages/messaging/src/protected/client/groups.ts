@@ -20,7 +20,7 @@ import type { Kept, Move } from './kept.ts';
 import { AskedError } from './one-of-many.ts';
 import { PostError } from './post.ts';
 import type { PersonOfChat } from './post.ts';
-import { newChat, yesNote } from './rows.ts';
+import { isShutGroup, newChat, yesNote } from './rows.ts';
 import type { ChatOnScreen, ChatRow } from './rows.ts';
 
 // Private groups. The room says who belongs into one, and that is the server's word: the keys take nobody in and
@@ -56,6 +56,8 @@ type Engine = {
   discard: (message: Uuid) => Promise<boolean>;
   /** Brings a chat forward at once, and ends when nothing more can be done for it now. */
   work: (chat: Uuid) => Promise<void>;
+  /** No key of this chat stays on the device. Within a move. */
+  forgetKeys: (move: Move, chat: Uuid) => Promise<void>;
   /** The room of this chat may have moved, whatever number the server has given it. */
   lookAt: (chat: Uuid) => void;
   /** Takes the period the person has just said yes to. */
@@ -71,6 +73,8 @@ export class Groups {
   readonly #kept: Kept;
   readonly #now: () => UnixSeconds;
   readonly #with: Engine;
+  /** When the server was last asked who is in the room of a group. */
+  readonly #lookedAt = new Map<Uuid, UnixSeconds>();
   constructor(input: { core: ProtectedCore; kept: Kept; now: () => UnixSeconds; with: Engine }) {
     this.#core = input.core;
     this.#kept = input.kept;
@@ -83,6 +87,15 @@ export class Groups {
 
   // What is known of a room, and what was chosen here
 
+  /**
+   * The server says nothing when an invitation has run out, and names whoever has declined one until then. Whoever
+   * leads asks once a day who is still invited, as long as the keys name somebody.
+   */
+  isToLookAt({ chat, group }: ChatRow): boolean {
+    if (group === undefined || group.invited.length === 0) return false;
+    if (roleIn(group, this.#self) === 'member') return false;
+    return (this.#lookedAt.get(chat) ?? 0) <= this.#now() - DAY;
+  }
   /** The server has named the people of a group. Within the move that takes the number of their lists. */
   heard(move: Move, chat: Uuid, people: readonly PersonOfChat[], invited: readonly Uuid[]): void {
     const room: Room = {
@@ -90,6 +103,7 @@ export class Groups {
       invited,
     };
     move.put('notes', `${ROOMS}/${chat}`, ROOMS, 0, room);
+    this.#lookedAt.set(chat, this.#now());
   }
   async #roomOf(chat: Uuid): Promise<Room | null> {
     return (await this.#kept.get('notes', `${ROOMS}/${chat}`)) as Room | null;
@@ -179,7 +193,13 @@ export class Groups {
         if (!('chat' in one.made) && one.made.room === made.room) this.#forget(move, one.act);
       }
       this.#note(move, act, made);
-      if (made.do === 'join') await this.#isThereAlready(move, made);
+      const row = this.#chatOf(made.room);
+      if (made.do === 'join') {
+        if (row !== null) move.changeChat(row.chat, { refusedAt: null });
+        await this.#isThereAlready(move, made);
+      } else if (row !== null && isShutGroup(row)) {
+        move.changeChat(row.chat, { refusedAt: this.#now() });
+      }
     });
     // The person's other devices hear of a yes.
     if (made.do === 'join') this.#with.sync();
@@ -201,15 +221,51 @@ export class Groups {
   /** How the request to the room went. */
   async acted({ act, isTaken }: { act: Uuid; isTaken: boolean }): Promise<void> {
     const noted = (await this.#kept.get('notes', `${ACTS}/${act}`)) as Noted | null;
-    if (!isTaken) {
-      await this.#kept.move((move) => {
+    const row =
+      noted !== null && noted.made.do === 'decline' ? this.#chatOf(noted.made.room) : null;
+    const isRefused = (row?.refusedAt ?? null) !== null;
+    if (!isTaken || isRefused) {
+      await this.#kept.move(async (move) => {
         this.#forget(move, act);
-        return Promise.resolve();
+        if (row === null || !isRefused) return;
+        if (isTaken) await this.#letGo(move, row.chat);
+        else move.changeChat(row.chat, { refusedAt: null });
       });
-      return;
+      if (!isTaken) return;
     }
     if (noted !== null && 'chat' in noted.made) this.#with.lookAt(noted.made.chat.chat);
     this.#with.sync();
+  }
+
+  /**
+   * "Not now" has arrived: the keys go, and with them everything that came since this device was let in. What the
+   * person read while they were in the group before stays.
+   */
+  async #letGo(move: Move, chat: Uuid): Promise<void> {
+    const row = move.chat(chat);
+    if (row === null || !isShutGroup(row)) return;
+    const { status, enteredAt = 0, last } = row;
+    for (const { key, order, line } of await move.lines(chat)) {
+      if (line.place !== null && order >= enteredAt) move.put('texts', key, chat, order, null);
+    }
+    await this.#with.forgetKeys(move, chat);
+    const { period = 0, place = 0 } = status ?? {};
+    move.changeChat(chat, {
+      ...{ status: null, pending: null, outside: { period, place }, trouble: null },
+      ...{ isOutside: true, refusedAt: null, asked: null, declined: [], unread: 0 },
+      last: last !== null && last.place < enteredAt ? last : null,
+    });
+  }
+  /**
+   * A "Not now" whose answer was lost. The room says by now that this person is out of it, or the press counts no
+   * more and the page of the invitation stands there again.
+   */
+  async #endRefusals(move: Move): Promise<void> {
+    for (const { chat, refusedAt = null, isOutside } of [...this.#kept.chats.values()]) {
+      if (refusedAt === null) continue;
+      if (isOutside === true) await this.#letGo(move, chat);
+      else if (refusedAt <= this.#now() - DAY) move.changeChat(chat, { refusedAt: null });
+    }
   }
 
   /** The answer to the question that was on the screen, and to no other. A yes can follow a no. */
@@ -348,7 +404,11 @@ export class Groups {
     const waitsForYes = status.request !== null;
     const group = rolesIn(binding.roster);
     const now = { group, waitsForYes, isAccepted: !waitsForYes, isLeaving: false };
-    return { row: { ...row, ...now, isOutside: false, asked: null }, status };
+    const hasBeenIn = row.hasBeenIn === true || !waitsForYes;
+    const isHere = { isOutside: false, refusedAt: null, asked: null };
+    // A later period shows nothing of the one before either, as long as nobody has said yes.
+    const enteredAt = isShutGroup(row) ? (row.enteredAt ?? status.place) : status.place;
+    return { row: { ...row, ...now, ...isHere, hasBeenIn, enteredAt }, status };
   }
   /**
    * A period was refused for its people. Within the move, with the chat open. True: the person has said yes to
@@ -412,6 +472,7 @@ export class Groups {
   }
   /** The groups whose yes came from another device, and those whose yes the other devices do not know yet. */
   async hearAndTell(move: Move): Promise<ProtectedContent[]> {
+    await this.#endRefusals(move);
     const words: ProtectedContent[] = [];
     for (const { chat, kind, waitsForYes, status } of [...this.#kept.chats.values()]) {
       if (kind !== 'group' || status === null) continue;
@@ -431,7 +492,8 @@ export class Groups {
   }
   #isIn(move: Move, status: ChatBrief): void {
     move.stands(status.chat, status);
-    move.changeChat(status.chat, { waitsForYes: false, isAccepted: true, isRequest: false });
+    const isSaid = { waitsForYes: false, isAccepted: true, isRequest: false, hasBeenIn: true };
+    move.changeChat(status.chat, isSaid);
   }
   /** The group was faster than the yes: it stands here already, and waits for it. */
   async #isThereAlready(move: Move, made: Extract<GroupAct, { do: 'join' }>): Promise<void> {

@@ -157,6 +157,12 @@ export type ChatRow = {
   isLeaving?: boolean;
   /** Of a group: the server names it no more, for this person is not in its room. */
   isOutside?: boolean;
+  /** Of a group: where this device was let in last. What stands from there on is given out after a yes alone. */
+  enteredAt?: number;
+  /** Of a group: this person has been in it before, and what they read then stays theirs. */
+  hasBeenIn?: boolean;
+  /** Of a group: "Not now" was pressed then, and the room has not said yet that this person is out of it. */
+  refusedAt?: UnixSeconds | null;
   /** Of a group: the state (`moment`) up to which the person's other devices know of the yes. */
   toldYes?: Hash | null;
   /** Of a group: what it asks the person. */
@@ -252,6 +258,15 @@ export const isInAgain = (
   invitedAt !== null &&
   (status.state === 'broken' ||
     (status.state === 'active' && period === status.period && invitedAt > status.place));
+/** A group this person has not said yes to. Whoever was in it before keeps the lines of then. */
+export const isShutGroup = ({ kind, status, waitsForYes }: ChatRow): boolean =>
+  kind === 'group' && status !== null && waitsForYes;
+/** A group they said no to, or were asked into and are not any more, and have never been in. */
+export const isPassedGroup = ({ kind, waitsForYes, ...row }: ChatRow): boolean =>
+  kind === 'group' &&
+  waitsForYes &&
+  row.hasBeenIn !== true &&
+  (row.isOutside === true || row.refusedAt != null);
 /** It has ended, and nothing of it is left here: it was declined. The next text begins another one. */
 export const isDeclined = ({ isOver, cleared, newestOther }: ChatRow): boolean =>
   isOver && cleared > 0 && newestOther === null;

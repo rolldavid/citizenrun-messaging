@@ -365,6 +365,11 @@ export class Engine {
         lookAt: (chat) => {
           this.#roomsToLookAt.add(chat);
         },
+        forgetKeys: async (move, chat) => {
+          await this.#kept.open(chat);
+          move.took(await this.#core.chats.forget(chat));
+          this.#kept.isOpen(chat, false);
+        },
         takePeriod: (chat) => this.#guarded(() => this.#takePeriod(chat)),
         deviceNames: () => this.places.deviceNames(),
         sync: () => void this.sync(),
@@ -795,8 +800,10 @@ export class Engine {
         move.changeChat(row.chat, { wantsChange: true });
       }
       // So do groups: whoever has joined waits for a device that lets theirs in.
-      for (const { chat, ...one } of this.#kept.chats.values()) {
+      for (const one of this.#kept.chats.values()) {
+        const { chat } = one;
         const isIn = one.kind === 'group' && one.status?.state === 'active' && !one.waitsForYes;
+        if (isIn && this.groups.isToLookAt(one)) this.#roomsToLookAt.add(chat);
         const hasMoved = one.newestLists > one.lists || this.#roomsToLookAt.has(chat);
         if (isIn && hasMoved && one.trouble === null) move.changeChat(chat, { wantsChange: true });
       }
@@ -1518,6 +1525,7 @@ export class Engine {
         const head = this.#heads.get(chat) ?? (isAll ? Infinity : 0);
         return row?.status == null ||
           row.isOutside === true ||
+          (row.refusedAt ?? null) !== null ||
           this.rests.isResting('reading', chat) ||
           (row.trouble !== null && !this.#mayBeUpdated(row) && !this.#mayTakeNext(row)) ||
           still.has(chat) ||
