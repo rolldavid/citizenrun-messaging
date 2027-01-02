@@ -44,6 +44,7 @@ import type { Failing, InParts, Rest } from './rests.ts';
 import type { Arrived, ChatNews, OutgoingChange, OutgoingText, Post } from './post.ts';
 import { Reader } from './reading.ts';
 import type { Halt } from './reading.ts';
+import { Returns } from './returns.ts';
 import { unanswered, unsureAfterEnd, unsureAfterLoss } from './unsure.ts';
 import {
   AWAITING_REPLY,
@@ -165,6 +166,7 @@ export class Engine {
   readonly #lists: Lists;
   readonly #reader: Reader;
   readonly #again: Again;
+  readonly #returns: Returns;
   readonly #devices: DeviceSetup;
   readonly #errands: Errands;
   readonly #archive: Archive;
@@ -343,6 +345,12 @@ export class Engine {
       hasMissed: (move, chat, since) => this.#again.sayAgain(move, chat, since),
       hasReturned: (move, chat, place, device) =>
         this.#again.hasReturned(move, chat, place, device),
+    });
+    this.#returns = new Returns({
+      ...{ core, kept, now, again: this.#again, lists: this.#lists, reader: this.#reader },
+      roundIn: (seconds) => {
+        this.#roundIn(seconds);
+      },
     });
     this.#devices = new DeviceSetup({
       ...{ core, kept, store: host.store, post, now, mayBegin },
@@ -758,7 +766,7 @@ export class Engine {
       }
       return Promise.resolve();
     });
-    await this.#followReturns();
+    await this.#returns.follow();
     let renewals = 0;
     const work = [...this.#kept.chats.values()].map((row) => {
       const isDue = this.#isRenewalDue(row);
@@ -2514,7 +2522,7 @@ export class Engine {
         const done = await step();
         steps += 1;
         if (done === 'nothing_left') {
-          if (await this.#goesOn(chat)) continue;
+          if (await this.#returns.goesOn(chat)) continue;
           this.#waitsNoMore(chat);
           return;
         }
@@ -2545,61 +2553,6 @@ export class Engine {
     }
   }
 
-  /**
-   * The list of the other one is another than the chat goes by, and a passkey may have brought a device back. The
-   * chat follows their list although nobody writes: that device cannot write before it is in the chat, and what
-   * went to the one in whose place it came may not have been read. For a text without an answer nobody looks first
-   * who it was. Their list is looked at once for each of its versions.
-   */
-  async #followReturns(): Promise<void> {
-    const rows = [...this.#kept.chats.values()].filter(
-      (row) =>
-        row.kind === 'dm' &&
-        row.status?.state === 'active' &&
-        row.newestLists > row.lists &&
-        row.trouble === null &&
-        row.pending === null &&
-        row.takenAt === null &&
-        !row.wantsChange &&
-        !row.isOver &&
-        !row.waitsForYes &&
-        !isAsked(row),
-    );
-    for (const row of rows) {
-      await this.#kept.still(row, async (move, now) => {
-        const from = this.#host.now() - CLIENT_PACE.wordsAgainSeconds;
-        const all = await unanswered(move, now);
-        if (all.some(({ line }) => line.time >= from)) {
-          move.changeChat(row.chat, { wantsChange: true });
-        }
-      });
-      await this.#followReturned(row);
-    }
-  }
-  async #followReturned({ chat, newestLists, lookedLists = 0 }: ChatRow): Promise<void> {
-    const row = this.#kept.chats.get(chat);
-    const other = row === undefined ? null : this.#again.otherOf(row);
-    if (row === undefined || other === null || row.wantsChange || newestLists <= lookedLists)
-      return;
-    if ((await this.#lists.meet(other)) !== 'known') return;
-    const back = await this.#reader.broughtBack(other);
-    await this.#kept.still(row, async (move) => {
-      await this.#kept.open(chat);
-      const { devices } = await this.#core.chats.status(chat, this.#host.now());
-      const isOut = back.some((device) => !devices.some((one) => one.device === device));
-      move.changeChat(chat, { lookedLists: newestLists, ...(isOut ? { wantsChange: true } : {}) });
-    });
-  }
-  /** The next few texts for somebody who came back, when it is time for them. */
-  async #goesOn(chat: Uuid): Promise<boolean> {
-    const row = this.#kept.chats.get(chat);
-    if (row?.goesOnAt == null || row.status?.state !== 'active' || row.trouble !== null)
-      return false;
-    const isAny = await this.#kept.move((move) => this.#again.goOn(move, chat));
-    const next = this.#kept.chats.get(chat)?.goesOnAt ?? null;
-    if (next !== null) this.#roundIn(Math.max(1, next - this.#host.now()));
-    return isAny;
-  }
   /**
    * A chat whose texts wait is looked at again after a pause that grows, whatever they wait for: nothing
    * in this makes a device ask, or encrypt, every few seconds for hours. What the person does, or what
@@ -4603,11 +4556,7 @@ export class Engine {
   async #moveTexts(move: Move, from: Uuid, to: Uuid, up = 0): Promise<void> {
     if (!hasSamePeople(move, from, to)) return;
     await this.#again.putTogether(move, from, to, null);
-    // What was deleted in the one before stays deleted, also where its author sends it once more.
-    const [was, now] = [move.chat(from), move.chat(to)];
-    const clearedAt = Math.max(was?.clearedAt ?? 0, now?.clearedAt ?? 0);
-    if (clearedAt > 0) move.changeChat(to, { clearedAt });
-    if (was?.isCopyCleared === true) move.changeChat(to, { isCopyCleared: true });
+    this.#returns.staysDeleted(move, from, to);
     move.leaveFor(from, to, up);
   }
   /**
