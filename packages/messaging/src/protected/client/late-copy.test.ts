@@ -28,6 +28,16 @@ async function talk(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
 }
 const words = async (who: Device, chat: Uuid): Promise<string[]> =>
   (await who.reads(chat)).filter((line) => !line.startsWith('('));
+/** What the page draws, and no line that is only kept. */
+const onScreen = async (who: Device, chat: Uuid): Promise<{ by: Uuid; body: string | null }[]> =>
+  (
+    (await chatsOf(who.engine).thread({ chat: who.shown(chat), before: null, limit: 50 }))?.lines ??
+    []
+  ).flatMap((line) =>
+    line.type === 'text'
+      ? [{ by: line.from, body: line.content?.t === 'text' ? line.content.body : null }]
+      : [],
+  );
 const copyOf = (who: Device) => chatsOf(who.engine).copy(null);
 
 describe('a browser that comes back beside an open phone', () => {
@@ -315,6 +325,48 @@ describe('the order after a return', () => {
       expect(await words(await comesBack(id), all.chat)).toEqual(before);
     },
   );
+  const delays = [
+    { how: 'taken at once', fault: null, seconds: 0 },
+    { how: 'lost for a moment', fault: 'lost', seconds: 20 },
+    { how: 'lost for a while', fault: 'lost', seconds: 400 },
+    { how: 'taken, and nobody says so', fault: 'unanswered', seconds: 20 },
+    { how: 'taken, and nobody says so for a while', fault: 'unanswered', seconds: 400 },
+  ] as const;
+  it.each(delays)(
+    'is the same on all three screens when a text was $how',
+    async ({ fault, seconds }) => {
+      const { ann, ben, chat } = await talk();
+      ann.kill();
+      const first = await world.device('ann', 'New browser');
+      await first.engine.places.comeBack(first.touch(1), null);
+      await world.pass(4_000);
+      const { id } = first;
+      // His next text brings the browser into the chat. Before that its own would wait, whatever becomes of it.
+      await ben.write(chat, 'after the return');
+      await world.pass(60);
+      const until = world.office.now + seconds;
+      world.office.fault = (route, device) =>
+        device === id && route.endsWith('/texts') && world.office.now < until ? fault : null;
+      await first.write(chat, 'three');
+      // By the time it was written the next one is the later of the two, whatever the server says.
+      await world.pass(5);
+      await ben.write(chat, 'four');
+      await world.pass(900);
+      const shown = await onScreen(first, chat);
+      expect(shown.map(({ body }) => body).slice(0, 3)).toEqual(['one', 'two', 'after the return']);
+      expect(shown).toHaveLength(5);
+      // Only a text that the server took late stands below the one that was written after it.
+      expect(shown.at(-1)?.body).toBe(fault === 'lost' ? 'three' : 'four');
+      const bens = (await onScreen(ben, chat)).map(({ body }) => body);
+      expect(bens).toEqual(shown.map(({ body }) => body));
+      first.kill();
+      const second = await world.device('ann', 'Another browser');
+      await second.engine.places.comeBack(second.touch(1), null);
+      await world.pass(3_600);
+      expect(await onScreen(second, chat)).toEqual(shown);
+    },
+  );
+
   it('is the same in a copy that the device which came back makes itself', async () => {
     const all = await talk();
     all.ben.clockOff = -30;
