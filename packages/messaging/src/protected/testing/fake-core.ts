@@ -70,7 +70,7 @@ import {
   type Book,
   type Entry,
 } from './fake-lists.ts';
-import { fakeRecovery } from './fake-recovery.ts';
+import { HALF_A_SIGN, fakeRecovery } from './fake-recovery.ts';
 
 export { FAKE_MARK, fakeHash, forgeFake, readFake } from './fake-lists.ts';
 
@@ -2351,6 +2351,7 @@ function fakeCore(
           }
           const stored = 'stored' in content ? content.stored.length : 0;
           if (stored !== seal.files.length) return refuse('malformed');
+          if (HALF_A_SIGN.test(JSON.stringify(content))) return refuse('malformed');
           const markKey = (chat.markKeys[seal.message] ??= id());
           letGo(chat, seal.message);
           chat.running += 1;

@@ -122,8 +122,7 @@ export function lineOf(row: TextRow & { content: HistoryLine['content'] }): Hist
   const { chat, message, from, time, replyTo, replyMark = null, content, files } = row;
   const place = placeOf(row);
   return {
-    ...{ chat, message, from: from.account, time, replyTo, replyMark, mark: markOf(row) },
-    content: whole(content),
+    ...{ chat, message, from: from.account, time, replyTo, replyMark, mark: markOf(row), content },
     ...(place === null ? {} : { place }),
     files: files.map(toBase64Url),
   };

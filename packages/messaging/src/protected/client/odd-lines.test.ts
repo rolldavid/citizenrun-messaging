@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { World } from '../testing/world.ts';
 import type { Device } from '../testing/world.ts';
+import { ProtectedError } from '../types.ts';
 import type { ArchiveLine, Uuid } from '../types.ts';
 import { chatsOf } from './chats.ts';
 import { namesOf } from './names.ts';
@@ -168,25 +169,33 @@ describe('half a letter', () => {
         const people = [{ account: ben.account, handle: 'ben', name: `Ben ${HALF}` }];
         await chatsOf(ann.engine).sawNames({ people });
       } else {
-        // His application lets it through.
+        // His application lets it through, and the core of his device does not.
         const { chats } = ben.engine.core;
         const seal = chats.seal.bind(chats);
+        const refused: string[] = [];
         chats.seal = (input) =>
-          seal({ ...input, content: { t: 'text', body: `half ${HALF}`, files: [] } });
+          seal({ ...input, content: { t: 'text', body: `half ${HALF}`, files: [] } }).catch(
+            (error: unknown) => {
+              refused.push(error instanceof ProtectedError ? error.code : 'another one');
+              throw error;
+            },
+          );
         await ben.write(chat, 'half');
         await world.pass(60);
         chats.seal = seal;
+        expect(new Set(refused)).toEqual(new Set(['malformed']));
       }
       await world.pass(HOUR);
       await ben.write(chat, 'after it');
       await world.pass(HOUR);
       expect(await told(ann)).toEqual(FINE);
+      const truth = await words(ann, chat);
       const fresh = await back(all, [ann, web]);
       const has = await words(fresh, chat);
-      expect(has).toEqual(expect.arrayContaining(['me: one', 'other: two', 'other: after it']));
+      expect(has).toEqual(truth);
+      expect(has).toEqual(['me: one', 'other: after it', 'other: two']);
       const names = await namesOf(fresh.engine.kept, ben.account);
       if (where === 'a name') expect(names?.now).toEqual({ handle: 'ben', name: 'Ben \ufffd' });
-      else expect(has).toContain('other: half \ufffd');
     },
   );
 });

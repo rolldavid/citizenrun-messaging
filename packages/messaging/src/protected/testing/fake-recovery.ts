@@ -461,7 +461,7 @@ const isLine = (line: unknown): line is ArchiveLine =>
   typeof line.a === 'string' &&
   line.a !== '';
 /** Written out, half a sign is an escape of its own. */
-const HALF_A_SIGN = /(?<!\\)(?:\\\\)*\\u[dD][89a-fA-F]/;
+export const HALF_A_SIGN = /(?<!\\)(?:\\\\)*\\u[dD][89a-fA-F]/;
 /** One that is no line costs nothing of what stands beside it. */
 const linesIn = (text: string): ArchiveLine[] => (JSON.parse(text) as unknown[]).filter(isLine);
 function takePiece(shelf: Shelf, piece: OpenedPiece) {

@@ -98,7 +98,7 @@ const isWholeIn = (value: unknown): boolean =>
     ? isWhole(value)
     : typeof value !== 'object' || value === null || Object.values(value).every(isWholeIn);
 
-/** With a sign in the place of each half of one. Another application may let one through, and no name was asked. */
+/** With a sign in the place of each half of one: a name may have been cut there, and nobody has checked it. */
 export const whole = <T>(value: T): T => {
   if (isWholeIn(value)) return value;
   const text = JSON.stringify(value, (_, one: unknown) =>
