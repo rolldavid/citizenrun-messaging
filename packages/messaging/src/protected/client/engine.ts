@@ -2452,6 +2452,7 @@ export class Engine {
       // One that waits stands below all others, and does not tell which of them were there to be seen.
       const isPlaced = seen !== null && seen < UNPLACED;
       const place = isPlaced ? Math.min(Math.max(Math.floor(seen), 0), newest) : newest;
+      const known = neverOpened(row) ? await this.#knownTo(move, row) : 0;
       const mayCome = await this.#reader.clear(move, chat, place, true);
       move.changeChat(chat, { isCopyCleared: true });
       if (row.status === null && place > placeOf(row)) {
@@ -2460,6 +2461,10 @@ export class Engine {
       if (row.trouble === 'update') {
         const hiddenTo = Math.max(place + 1, this.#heads.get(chat) ?? 0);
         move.changeChat(chat, { hiddenTo });
+      }
+      if (neverOpened(row) && row.isOfCopy === true && !isAsked(row) && !row.isRequest) {
+        await this.#tellCleared(move, chat, known, mayCome);
+        return chat;
       }
       if (place === 0) {
         if (mayCome.length > 0) await this.#tellCleared(move, chat, place, mayCome);
@@ -2478,6 +2483,14 @@ export class Engine {
       await this.#errands.run();
       await this.#inBothTurns(chat, () => this.#work(chat, false));
     });
+  }
+  /** How far a chat that never opened here goes by the word of the sealed copy. The server's is none. */
+  async #knownTo(move: Move, { chat, cleared, readPlace }: ChatRow): Promise<number> {
+    const given = (await move.lines(chat)).map(({ line }) =>
+      line.type === 'text' ? Math.floor(line.givenPlace ?? 0) : 0,
+    );
+    // Once it was deleted here, how far it was read is what the server had said.
+    return Math.max(0, cleared > 0 ? 0 : readPlace, ...given);
   }
   /** The other devices of this person hear it from this one. By the server's word they delete nothing. */
   #tellCleared(

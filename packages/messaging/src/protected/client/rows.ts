@@ -63,6 +63,8 @@ export type ChatRow = {
    * known at that time.
    */
   isCopyCleared?: boolean;
+  /** The sealed copy has said whose chat this is, and not the server alone. */
+  isOfCopy?: boolean;
   /** The version of its people's lists this device has read, and the newest it heard of. */
   lists: number;
   newestLists: number;

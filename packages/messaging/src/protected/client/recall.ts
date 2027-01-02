@@ -9,6 +9,7 @@ import {
   OF_THE_COPY,
   keyOfDeleted,
   isOnScreen,
+  isPair,
   keyOfAgain,
   newChat,
   writtenForIn,
@@ -26,6 +27,7 @@ function chatFrom(note: OwnChatNote): ChatRow | null {
     ...newChat(chat, kind),
     ...{ people, isRequest, waitsForYes, readPlace },
     isAccepted: !waitsForYes,
+    isOfCopy: true,
     ...(note.clearedAt == null ? {} : { clearedAt: note.clearedAt, clearedThen: note.clearedAt }),
     outside: { period, place: 0 },
   };
@@ -40,7 +42,14 @@ export function recallChats(move: Move, notes: readonly OwnChatNote[]): void {
     if (kind === 'dm' && person !== null) withPerson.set(person, chat);
   }
   for (const note of notes) {
-    if (move.chat(note.chat) !== null) continue;
+    const there = move.chat(note.chat);
+    if (there !== null) {
+      const isSame =
+        note.person !== null && isPair(there.people, [move.device.account, note.person]);
+      if (there.kind === 'dm' && note.kind === 'dm' && isSame)
+        move.changeChat(note.chat, { isOfCopy: true });
+      continue;
+    }
     const row = chatFrom(note);
     if (row === null) continue;
     const later = note.person === null ? undefined : withPerson.get(note.person);
@@ -65,8 +74,9 @@ export async function recallText(
   const { account } = move.device;
   if (row === null || row.kind === 'own') return 'unknown';
   if (!row.people.includes(line.from)) return 'unknown';
-  // The conversation was deleted here since this device came back.
-  if (row.cleared > 0 || row.isCopyCleared === true) {
+  // The conversation was deleted since this device came back, here or up to a place on another one.
+  const isAbove = line.chat === chat && line.place !== undefined && line.place > row.cleared;
+  if (row.isCopyCleared === true || (row.cleared > 0 && !isAbove)) {
     await staysDeleted(move, row, line);
     return 'deleted';
   }

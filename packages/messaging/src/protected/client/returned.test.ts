@@ -583,6 +583,45 @@ describe('a conversation she deletes after she came back', () => {
     },
   );
 
+  it.each(['opened', 'never opened'])(
+    'takes it from her other device too, before he has let anybody in: there it was %s',
+    async (how) => {
+      const { ann, ben, chat, id } = await talk();
+      await ben.write(chat, 'she deletes this');
+      await world.pass(600);
+      ann.kill();
+      let other = ann;
+      if (how === 'never opened') {
+        ben.kill();
+        other = await comesBack(id, null, 'Tablet');
+        await world.pass(600);
+        expect(await words(other, chat)).toContain('she deletes this');
+      } else {
+        // Nobody has had this one on a screen, and the copy has not got it.
+        await ben.write(chat, 'nobody has seen this');
+        await world.pass(60);
+        ben.kill();
+      }
+      const fresh = await comesBack(null, null);
+      await world.pass(600);
+      expect(fresh.chat(chat).status).toBe(null);
+      expect(await words(fresh, chat)).toEqual(['one', 'two', 'she deletes this']);
+      await deletes(fresh, chat);
+      await world.pass(600);
+      if (how === 'opened') await other.restart();
+      await world.pass(600);
+      const rest = how === 'opened' ? ['nobody has seen this'] : [];
+      expect(await words(other, chat)).toEqual(rest);
+      await ben.restart();
+      await world.pass(3_600);
+      await ben.write(chat, 'later');
+      await world.pass(3_600);
+      expect(await words(other, chat)).toEqual([...rest, 'later']);
+      expect(await words(fresh, chat)).toContain('later');
+      expect(await words(fresh, chat)).not.toContain('she deletes this');
+    },
+  );
+
   it('does not bring back what came from the copy and was deleted', async () => {
     const { ann, ben, chat, id } = await talk();
     await ben.write(chat, 'she has read this');
