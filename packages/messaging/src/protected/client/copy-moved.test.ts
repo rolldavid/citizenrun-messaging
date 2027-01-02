@@ -93,6 +93,78 @@ describe('a key of the copy that another device has made', () => {
     expect(await phone.reads(chat)).toContain('me: three');
   });
 
+  it('does not stop the copy for good when the device that made it is taken off unseen', async () => {
+    const all = await two();
+    const { phone, web, ben, chat } = all;
+    const { id } = phone;
+    phone.kill();
+    await turns(all);
+    await turns(all);
+    // The looks at the copy are lost on the way, and the change of the list arrives.
+    world.office.fault = (route, device) =>
+      device === id && route.includes('/chat-copy') ? 'lost' : null;
+    await phone.restart();
+    await chatsOf(phone.engine).removeDevice({ device: web.id });
+    expect(await listOf(phone)).toEqual([id]);
+    web.kill();
+    world.office.fault = () => null;
+    await ben.write(chat, 'three');
+    await world.pass(3_600);
+    expect(world.office.copies.current(phone.account)).toMatchObject({ isDue: false });
+    expect((await phone.engine.places.copy()).waitsSince).toBe(null);
+
+    const tablet = await world.device('ann', 'Tablet');
+    const { text } = await chatsOf(tablet.engine).showCode(null);
+    const { request } = await chatsOf(phone.engine).readCode({ text });
+    await chatsOf(phone.engine).connect({ request });
+    expect(await listOf(phone)).toContain(tablet.id);
+
+    // No device is left: the passkey alone brings every text back.
+    const truth = await phone.reads(chat);
+    for (const device of [phone, tablet]) device.kill();
+    world.office.chats.get(chat)?.envelopes.splice(0);
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), null);
+    await world.pass(900);
+    expect(await fresh.reads(chat)).toEqual(truth);
+  });
+
+  it('lets a device in right after one is taken off whose last fronts nobody here had seen', async () => {
+    const { phone, web, ben, chat } = await two();
+    const { id } = phone;
+    const copy = world.office.copies.current(phone.account);
+    const front = (): number => copy?.pieces.get(0)?.revision ?? 0;
+    // The browser alone is open, and writes one front after the other.
+    const writes = async (words: string): Promise<void> => {
+      const before = front();
+      await ben.write(chat, words);
+      await world.pass(600);
+      expect(front()).toBeGreaterThan(before);
+    };
+    phone.kill();
+    await writes('two');
+    await phone.restart();
+    await world.pass(600);
+    phone.kill();
+    await writes('three');
+    await writes('four');
+    world.office.fault = (route, device) =>
+      device === id && route.includes('/chat-copy') ? 'lost' : null;
+    await phone.restart();
+    const last = front();
+    await chatsOf(phone.engine).removeDevice({ device: web.id });
+    web.kill();
+    expect(front()).toBeLessThan(last);
+    // It has tried a few times, and rests now for longer and longer.
+    await world.pass(900);
+    world.office.fault = () => null;
+    const tablet = await world.device('ann', 'Tablet');
+    const { text } = await chatsOf(tablet.engine).showCode(null);
+    const { request } = await chatsOf(phone.engine).readCode({ text });
+    await chatsOf(phone.engine).connect({ request });
+    expect(await listOf(phone)).toContain(tablet.id);
+  });
+
   it('is asked for a few times only, and nothing of it stays', async () => {
     const { phone, web } = await two();
     const tablet = await world.device('ann', 'Tablet');

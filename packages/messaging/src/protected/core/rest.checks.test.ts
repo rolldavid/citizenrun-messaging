@@ -9,3 +9,4 @@ await import('../client/late-answers.test.ts');
 await import('../client/same-request.test.ts');
 await import('../client/stopped-accounts.test.ts');
 await import('../client/back-unseen.test.ts');
+await import('../client/copy-moved.test.ts');

@@ -382,6 +382,7 @@ export class Engine {
         readLists: (chat) => this.#lists.read(chat),
         readFirst: (chat) => this.#readFirst(chat),
         seeCopy: () => this.places.looksAtCopy(),
+        bringCopy: () => this.places.seeCopy(),
         attemptOf: (change) => this.#attemptOf(change),
         bringUpToDate: (move) => {
           this.#bringUpToDate(move);

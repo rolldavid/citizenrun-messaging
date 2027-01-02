@@ -64,6 +64,8 @@ export type StepsWith = {
   readFirst: (chat: Uuid) => Promise<void>;
   /** Learns the key and the front that the sealed copy has now. */
   seeCopy: () => Promise<void>;
+  /** And writes its front, whatever pause it has. */
+  bringCopy: () => Promise<void>;
   attemptOf: (change: { attempt?: Uuid }) => Uuid;
   /** Every chat is brought to the own list, although nobody writes. */
   bringUpToDate: (move: Move) => void;
@@ -208,7 +210,9 @@ export class OwnSteps {
         if (error.code === 'no_answer') continue;
         if (isOfCopy || error.said === 'copy_moved') {
           // Or another device gave the copy a new key: what goes with this step is of the one before.
-          await this.#with.seeCopy();
+          // Or the server went back to a front of before, with somebody who has gone: a key names no later one than
+          // it has, so this device writes its own first.
+          await (isOfCopy ? this.#with.bringCopy() : this.#with.seeCopy());
           if (step.do === 'passkey') {
             // The same bytes would be refused for ever, and no other change could go before them. Another one for
             // the same number is signed only when the person asks again: this is only the word of the server.
