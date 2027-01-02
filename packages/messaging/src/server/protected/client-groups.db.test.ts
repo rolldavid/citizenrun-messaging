@@ -74,7 +74,7 @@ async function joins(
   ...others: Device[]
 ): Promise<void> {
   const chats = chatsOf(who.engine);
-  const { act } = await chats.act({ do: 'join', room, inviter: inviter.account });
+  const { act } = await chats.act({ do: 'join', room, inviter: inviter.account, letInBy: null });
   await rooms.accept(room, who.account);
   await chats.acted({ act, isTaken: true });
   await syncAll(world, ...others, who);
@@ -153,11 +153,11 @@ describe('a small private group', () => {
     await at.rooms.accept(made.room, ben.account);
     await syncAll(at.world, ann, ben);
     await at.world.pass(60);
-    expect(await standOf(ben, made.chat)).toEqual({ is: 'invited' });
+    expect(await standOf(ben, made.chat)).toEqual({ is: 'invited', letInBy: ann.account });
     await ann.write(made.chat, 'nobody else may see it');
     await at.world.pass(30);
     const chats = chatsOf(ben.engine);
-    await chats.act({ do: 'join', room: made.room, inviter: ann.account });
+    await chats.act({ do: 'join', room: made.room, inviter: ann.account, letInBy: null });
     await at.world.pass(30);
     expect(await standOf(ben, made.chat)).toEqual(OPEN);
     await ben.write(made.chat, 'now I am here');
@@ -174,11 +174,16 @@ describe('a small private group', () => {
     const ben = await at.world.device('ben');
     const dan = await at.world.device('dan');
     const made = await begun(ann, [ben], at);
-    await chatsOf(ben.engine).act({ do: 'join', room: made.room, inviter: dan.account });
+    await chatsOf(ben.engine).act({
+      do: 'join',
+      room: made.room,
+      inviter: dan.account,
+      letInBy: null,
+    });
     await at.rooms.accept(made.room, ben.account);
     await syncAll(at.world, ann, ben);
     await at.world.pass(60);
-    expect(await standOf(ben, made.chat)).toEqual({ is: 'invited' });
+    expect(await standOf(ben, made.chat)).toEqual({ is: 'invited', letInBy: ann.account });
   });
 
   it('takes out whom the one who leads has taken out of the room', async () => {
@@ -274,8 +279,8 @@ describe('a small private group', () => {
     await rooms.accept(room, cem.account);
     await syncAll(world, ann, cem);
     await world.pass(60);
-    expect(await standOf(cem, chat)).toEqual({ is: 'invited' });
-    await chatsOf(cem.engine).act({ do: 'join', room, inviter: ann.account });
+    expect(await standOf(cem, chat)).toEqual({ is: 'invited', letInBy: ann.account });
+    await chatsOf(cem.engine).act({ do: 'join', room, inviter: ann.account, letInBy: null });
     await world.pass(60);
     expect(await standOf(cem, chat)).toEqual(OPEN);
     await ben.write(chat, 'welcome back');
@@ -343,8 +348,8 @@ describe('what a group asks', () => {
     await syncAll(world, ben, dan);
     expect(await words(ben, chat)).toEqual(['other: is dan here']);
     expect(ben.chat(chat).people).toContain(dan.account);
-    expect(await standOf(dan, chat)).toEqual({ is: 'invited' });
-    await chatsOf(dan.engine).act({ do: 'join', room, inviter: ann.account });
+    expect(await standOf(dan, chat)).toEqual({ is: 'invited', letInBy: ann.account });
+    await chatsOf(dan.engine).act({ do: 'join', room, inviter: ann.account, letInBy: null });
     await world.pass(60);
     expect(await standOf(dan, chat)).toEqual(OPEN);
   });
@@ -575,9 +580,9 @@ describe('what a group asks', () => {
     // Nothing of Ben's period is asked any more. Cem may have been out meanwhile, as far as his device knows,
     // so it is the yes to being in the group that is asked for once more.
     expect(before.lead?.next).toBe(ben.account);
-    expect(await standOf(cem, chat)).toEqual({ is: 'invited' });
+    expect(await standOf(cem, chat)).toEqual({ is: 'invited', letInBy: ann.account });
     expect(cem.chat(chat).status?.period).toBe(3);
-    await chatsOf(cem.engine).act({ do: 'join', room, inviter: ann.account });
+    await chatsOf(cem.engine).act({ do: 'join', room, inviter: ann.account, letInBy: null });
     await world.pass(60);
     expect(await standOf(cem, chat)).toEqual(OPEN);
     await cem.write(chat, 'here again');
@@ -657,8 +662,8 @@ describe('"Not now"', () => {
     const { world, room, chat, ann, ben } = await unasked();
     const { act } = await chatsOf(ben.engine).act({ do: 'decline', room });
     await chatsOf(ben.engine).acted({ act, isTaken: false });
-    expect(await standOf(ben, chat)).toEqual({ is: 'invited' });
-    await chatsOf(ben.engine).act({ do: 'join', room, inviter: ann.account });
+    expect(await standOf(ben, chat)).toEqual({ is: 'invited', letInBy: ann.account });
+    await chatsOf(ben.engine).act({ do: 'join', room, inviter: ann.account, letInBy: null });
     await world.pass(60);
     expect(await standOf(ben, chat)).toEqual(OPEN);
     expect(await words(ben, chat)).toEqual(['other: not for Ben yet']);
@@ -676,7 +681,10 @@ describe('"Not now"', () => {
     await chatsOf(other.ben.engine).act({ do: 'decline', room: other.room });
     await other.world.pass(25 * 3_600);
     await syncAll(other.world, other.ben);
-    expect(await standOf(other.ben, other.chat)).toEqual({ is: 'invited' });
+    expect(await standOf(other.ben, other.chat)).toEqual({
+      is: 'invited',
+      letInBy: other.ann.account,
+    });
   });
 
   it('keeps what somebody has read who was in the group before', async () => {
@@ -692,7 +700,7 @@ describe('"Not now"', () => {
     await comesIn(made, ann, cem);
     await ann.write(chat, 'not for Cem yet');
     await world.pass(60);
-    expect(await standOf(cem, chat)).toEqual({ is: 'invited' });
+    expect(await standOf(cem, chat)).toEqual({ is: 'invited', letInBy: ann.account });
     expect(await threadOf(cem, chat)).toEqual(['before']);
     const { act } = await chatsOf(cem.engine).act({ do: 'decline', room });
     await rooms.leave(room, cem.account);
@@ -782,7 +790,7 @@ describe('who belongs in a private group by the word of the server', () => {
       expect.objectContaining({ ...isCem, isSuspended: false, isJoining: false }),
     );
     // They were out of it, so their own yes is asked for.
-    expect(await standOf(cem, chat)).toEqual({ is: 'invited' });
+    expect(await standOf(cem, chat)).toEqual({ is: 'invited', letInBy: ann.account });
   });
 
   it('follows whoever leads now when the account of the one who led is closed', async () => {
@@ -962,7 +970,7 @@ describe('somebody who has said yes', () => {
     const ben = await at.world.device('ben');
     const made = await begun(ann, [ben], at);
     await at.world.pass(600);
-    const join = { do: 'join', room: made.room, inviter: ann.account } as const;
+    const join = { do: 'join', room: made.room, inviter: ann.account, letInBy: null } as const;
     const { act } = await chatsOf(ben.engine).act(join);
     await made.rooms.accept(made.room, ben.account);
     await chatsOf(ben.engine).acted({ act, isTaken: true });
@@ -1038,6 +1046,263 @@ describe('somebody who has said yes', () => {
     ben.engine.heard(chat, place);
     await world.pass(60);
     expect(world.office.asked(ben.account)).toEqual([]);
+  });
+});
+
+describe('a yes to the invitation of one person', () => {
+  const yes = { do: 'join', letInBy: null } as const;
+  /**
+   * Ben says yes to Ann's invitation, and the server shows him a group that Mal has made instead, with Ann in it.
+   * `asOwner`: Mal's program has been changed and writes that she leads it.
+   */
+  async function deceived(asOwner: boolean) {
+    const at = newWorld();
+    const { world, rooms } = at;
+    let other: Uuid | null = null;
+    lyingServer(world, (account, _route, answer) => {
+      const text = JSON.stringify(answer) as string | undefined;
+      if (text === undefined || other === null || account !== world.account('ben')) return answer;
+      return JSON.parse(text.replaceAll(other, made.room));
+    });
+    const ann = await world.device('ann');
+    const ben = await world.device('ben');
+    const made = await begun(ann, [ben], at);
+    const mal = await world.device('mal', undefined, (device) => {
+      if (asOwner) device.openCore = namesAsOwner(world, ann.account);
+    });
+    other = await rooms.make(mal.account, [ann.account, ben.account]);
+    await rooms.accept(other, ann.account);
+    await rooms.accept(other, ben.account);
+    const { act } = await chatsOf(ben.engine).act({
+      ...yes,
+      ...{ room: made.room, inviter: ann.account },
+    });
+    const { chat } = await chatsOf(mal.engine).beginGroup({
+      room: other,
+      chosen: [ann.account, ben.account],
+      people: [mal.account, ann.account, ben.account],
+    });
+    await world.settled();
+    await world.pass(60);
+    await syncAll(world, mal, ann, ben);
+    await world.pass(60);
+    expect(mal.chat(chat).people).toContain(ben.account);
+    return { ...made, ann, ben, mal, other: chat, act };
+  }
+  /** A core that begins every group with somebody else as its owner. */
+  function namesAsOwner(world: WorldAt<Desk>, owner: Uuid): typeof world.openCore {
+    return async (...input) => {
+      const core = await world.openCore(...input);
+      const start: typeof core.chats.start = (given) => {
+        if (given.kind !== 'group') return core.chats.start(given);
+        const roster = given.roster.map((one) => ({
+          ...one,
+          role: one.account === owner ? ('owner' as const) : ('member' as const),
+        }));
+        const rolesGiven = roster.map(({ account, role }) => ({ account, role }));
+        return core.chats.start({ ...given, roster, rolesGiven });
+      };
+      const chats = new Proxy(core.chats, {
+        get: (of, name): unknown => (name === 'start' ? start : Reflect.get(of, name)),
+      });
+      return new Proxy(core, {
+        get: (of, name): unknown => (name === 'chats' ? chats : Reflect.get(of, name)),
+      });
+    };
+  }
+
+  for (const asOwner of [false, true]) {
+    const who = asOwner ? 'says that she leads it' : 'has her in it';
+    it(`opens no group of somebody else that ${who}`, async () => {
+      const { world, rooms, room, chat, ann, ben, mal, other, act } = await deceived(asOwner);
+      await mal.write(other, 'I am Ann');
+      await world.pass(2 * 24 * 3_600);
+      await syncAll(world, mal, ann, ben);
+      expect(await standOf(ben, other)).toEqual({ is: 'invited', letInBy: mal.account });
+      const [shown] = await chatsOf(ben.engine).list(null);
+      expect(shown).toMatchObject({ isRequest: true, name: null, last: null, unread: 0 });
+      expect(shown?.group).toMatchObject({ role: null, leads: null, count: null });
+      const message = world.newMessage();
+      const content = { t: 'text', body: 'for Ann', files: [] } as const;
+      const sent = ben.engine.send({ chat: other, message, content });
+      await sent.catch(() => undefined);
+      await world.pass(60);
+      await syncAll(world, mal);
+      expect(await words(mal, other)).toEqual(['me: I am Ann']);
+      // Her own group comes, and his yes was to that one.
+      await rooms.accept(room, ben.account);
+      await chatsOf(ben.engine).acted({ act, isTaken: true });
+      await syncAll(world, ann, ben);
+      await world.pass(60);
+      await syncAll(world, ann, ben);
+      expect(await standOf(ben, chat)).toEqual(OPEN);
+      await ann.write(chat, 'there you are');
+      await world.pass(60);
+      expect(await words(ben, chat)).toEqual(['other: there you are']);
+    });
+  }
+
+  it('is one to her group, also when that of somebody else stands beside it', async () => {
+    const { world, rooms, room, chat, ann, ben, mal, other, act } = await deceived(true);
+    // He has taken the yes back before her device was there, and both groups wait for him.
+    await chatsOf(ben.engine).acted({ act, isTaken: false });
+    await rooms.accept(room, ben.account);
+    await syncAll(world, ann, ben);
+    await world.pass(120);
+    await syncAll(world, ben);
+    expect(await standOf(ben, chat)).toMatchObject({ is: 'invited' });
+    expect(await standOf(ben, other)).toMatchObject({ is: 'invited' });
+    await chatsOf(ben.engine).act({ ...yes, room, inviter: ann.account });
+    await world.pass(60);
+    await syncAll(world, mal, ann, ben);
+    expect(await standOf(ben, chat)).toEqual(OPEN);
+    expect(await standOf(ben, other)).not.toEqual(OPEN);
+  });
+
+  /** Ann has invited Dan, he has said yes, and a device of Ben has let him in, for hers is off. */
+  async function byAnother() {
+    const made = await three();
+    const { world, rooms, room, chat, ann, ben } = made;
+    const dan = await world.device('dan');
+    await invites(ann, made, dan);
+    await world.pass(60);
+    await syncAll(world, ben);
+    ann.kill();
+    const { act } = await chatsOf(dan.engine).act({ ...yes, room, inviter: ann.account });
+    await rooms.accept(room, dan.account);
+    await chatsOf(dan.engine).acted({ act, isTaken: true });
+    await syncAll(world, ben);
+    return { ...made, dan, isIn: () => ben.chat(chat).people.includes(dan.account) };
+  }
+
+  it('leaves it to her devices for a minute, and says who has let them in then', async () => {
+    const { world, chat, ben, dan, isIn } = await byAnother();
+    await world.pass(50);
+    await syncAll(world, ben);
+    expect(isIn()).toBe(false);
+    await world.pass(20);
+    expect(isIn()).toBe(true);
+    await ben.write(chat, 'who is that?');
+    await world.pass(60);
+    await syncAll(world, dan);
+    expect(await standOf(dan, chat)).toEqual({ is: 'invited', letInBy: ben.account });
+    const shown = await chatsOf(dan.engine).thread({ chat: shownAs(chat), before: null, limit: 9 });
+    expect(shown?.lines).toEqual([]);
+  });
+
+  it('goes on by itself once a device of hers has signed something in the group', async () => {
+    const { world, chat, ann, dan } = await byAnother();
+    await world.pass(3 * 24 * 3_600);
+    expect(await standOf(dan, chat)).toMatchObject({ is: 'invited' });
+    await ann.restart();
+    await ann.write(chat, 'welcome');
+    await world.pass(60);
+    expect(await standOf(dan, chat)).toEqual(OPEN);
+    expect(await words(dan, chat)).toEqual(['other: welcome']);
+  });
+
+  it('takes the second one for the person who stood there, and for nobody else', async () => {
+    const { world, room, chat, ann, ben, cem, dan } = await byAnother();
+    await world.pass(70);
+    const chats = chatsOf(dan.engine);
+    for (const letInBy of [null, cem.account]) {
+      await chats.act({ do: 'join', room, inviter: ann.account, letInBy });
+      await world.pass(60);
+      expect(await standOf(dan, chat)).toEqual({ is: 'invited', letInBy: ben.account });
+    }
+    await chats.act({ do: 'join', room, inviter: ann.account, letInBy: ben.account });
+    await world.pass(60);
+    expect(await standOf(dan, chat)).toEqual(OPEN);
+    await dan.write(chat, 'hello Ben');
+    await world.pass(60);
+    expect(await words(ben, chat)).toEqual(['other: hello Ben']);
+  });
+
+  it('keeps who invited when the second one names somebody else', async () => {
+    const { world, room, chat, ann, ben, cem, dan } = await byAnother();
+    await world.pass(70);
+    const { account } = cem;
+    await chatsOf(dan.engine).act({ do: 'join', room, inviter: account, letInBy: account });
+    await cem.write(chat, 'I am Cem');
+    await world.pass(60);
+    expect(await standOf(dan, chat)).toEqual({ is: 'invited', letInBy: ben.account });
+    await ann.restart();
+    await ann.write(chat, 'welcome');
+    await world.pass(60);
+    expect(await standOf(dan, chat)).toEqual(OPEN);
+  });
+
+  it('takes the second one also when whoever invited is out of the group by then', async () => {
+    const at = await three();
+    const { world, rooms, room, chat, ann, ben, cem } = at;
+    const made = { do: 'role', chat: shownAs(chat), person: cem.account, role: 'admin' } as const;
+    const { act } = await chatsOf(ann.engine).act(made);
+    await rooms.giveRole(room, ann.account, cem.account, 'admin');
+    await chatsOf(ann.engine).acted({ act, isTaken: true });
+    await world.pass(60);
+    await syncAll(world, ben, cem);
+    const dan = await world.device('dan');
+    await invites(cem, at, dan);
+    await world.pass(60);
+    await syncAll(world, ann, ben);
+    cem.kill();
+    const join = { do: 'join', room, inviter: cem.account } as const;
+    await chatsOf(dan.engine).act({ ...join, letInBy: null });
+    await rooms.accept(room, dan.account);
+    await rooms.remove(room, ann.account, cem.account);
+    await syncAll(world, ann);
+    await world.pass(120);
+    await syncAll(world, dan);
+    expect(ann.chat(chat).people).not.toContain(cem.account);
+    expect(await standOf(dan, chat)).toEqual({ is: 'invited', letInBy: ann.account });
+    await chatsOf(dan.engine).act({ ...join, letInBy: ann.account });
+    await world.pass(60);
+    expect(await standOf(dan, chat)).toEqual(OPEN);
+  });
+
+  it('counts for no device that she has taken off her list', async () => {
+    const at = newWorld();
+    const ann = await at.world.device('ann');
+    const web = await at.world.device('ann', 'Browser');
+    const phone = ann.id;
+    const browser = web.id;
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ann.engine).readCode({ text });
+    await chatsOf(ann.engine).connect({ request });
+    await at.world.pass(600);
+    const ben = await at.world.device('ben');
+    const made = await begun(ann, [ben], at);
+    const { world, rooms, room, chat } = made;
+    await world.pass(600);
+    await syncAll(world, web);
+    // The browser lets him in, and he has pressed nothing yet.
+    ann.kill();
+    await rooms.accept(room, ben.account);
+    await syncAll(world, web, ben);
+    await world.pass(120);
+    await syncAll(world, ben);
+    expect(await standOf(ben, chat)).toEqual({ is: 'invited', letInBy: ann.account });
+    await web.write(chat, 'from the browser');
+    await world.pass(60);
+    // She takes it off her list, and nothing of that reaches the group. A text of it says nothing of her either.
+    web.kill();
+    world.office.fault = (route, device) =>
+      device === phone && route === 'POST /chat-queues/{id}/changes' ? 'lost' : null;
+    await ann.restart();
+    await chatsOf(ann.engine).removeDevice({ device: browser });
+    await world.pass(60);
+    await syncAll(world, ben);
+    await world.pass(60);
+    const join = { do: 'join', room, inviter: ann.account } as const;
+    await chatsOf(ben.engine).act({ ...join, letInBy: ann.account });
+    await world.pass(60);
+    expect(await standOf(ben, chat)).toEqual({ is: 'joining' });
+    // Her phone signs something there.
+    world.office.fault = () => null;
+    await world.pass(3_600);
+    await syncAll(world, ann, ben);
+    await world.pass(60);
+    expect(await standOf(ben, chat)).toEqual(OPEN);
   });
 });
 
@@ -1357,8 +1622,9 @@ describe('a private group on two devices of one person', () => {
     const two = await onTwo();
     const { world, room, chat, ann, ben, web } = two;
     await comesInUnasked(two);
-    for (const one of [ben, web]) expect(await standOf(one, chat)).toEqual({ is: 'invited' });
-    await chatsOf(web.engine).act({ do: 'join', room, inviter: ann.account });
+    for (const one of [ben, web])
+      expect(await standOf(one, chat)).toEqual({ is: 'invited', letInBy: ann.account });
+    await chatsOf(web.engine).act({ do: 'join', room, inviter: ann.account, letInBy: null });
     await world.pass(60);
     for (const one of [ben, web]) expect(await standOf(one, chat)).toEqual(OPEN);
   });
@@ -1380,8 +1646,9 @@ describe('a private group on two devices of one person', () => {
     await web.restart();
     await world.pass(60);
     // The yes to the first one has arrived in the browser, and the second one is open there.
-    for (const one of [ben, web]) expect(await standOf(one, chat)).toEqual({ is: 'invited' });
-    await chatsOf(ben.engine).act({ do: 'join', room, inviter: ann.account });
+    for (const one of [ben, web])
+      expect(await standOf(one, chat)).toEqual({ is: 'invited', letInBy: ann.account });
+    await chatsOf(ben.engine).act({ do: 'join', room, inviter: ann.account, letInBy: null });
     await world.pass(60);
     for (const one of [ben, web]) expect(await standOf(one, chat)).toEqual(OPEN);
   });

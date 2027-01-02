@@ -1,5 +1,6 @@
 import { ProtectedError } from '../types.ts';
 import type {
+  DeviceRef,
   ChatBrief,
   Hash,
   Opened,
@@ -18,6 +19,7 @@ import type { Kept, Move } from './kept.ts';
 import { CLIENT_PACE } from './pace.ts';
 import type { Arrived } from './post.ts';
 import {
+  isShutGroup,
   AGAIN,
   NO_DEVICE,
   UNPLACED,
@@ -80,7 +82,12 @@ export type Halt =
 /** What the own devices tell each other. The engine reads it. */
 export type OwnNote = (move: Move, text: OpenedText) => Promise<void>;
 /** Who came into a group, changed or left. */
-export type RolesMoved = (move: Move, chat: Uuid, roster: OpenedChange['roster']) => Promise<void>;
+export type RolesMoved = (
+  move: Move,
+  chat: Uuid,
+  roster: OpenedChange['roster'],
+  by: Uuid | null,
+) => Promise<void>;
 /** The other one of two people has missed something this person wrote in this chat after that time. */
 export type HasMissed = (move: Move, chat: Uuid, since: UnixSeconds | null) => Promise<void>;
 
@@ -386,6 +393,7 @@ export class Reader {
             message: null,
           });
         }
+        this.#signed(move, chat, item.from);
         await this.#compareOrder(move, chat, item);
         await this.#hadRead(move, chat, item);
         if (item.from.account !== this.#core.device.account) await this.hasAnswered(move, chat);
@@ -394,6 +402,7 @@ export class Reader {
         return;
       }
       case 'change':
+        this.#signed(move, chat, item.by);
         await this.#change(move, chat, at, item);
         await this.#cameBack(move, chat, item);
         return;
@@ -404,6 +413,18 @@ export class Reader {
       case 'unreadable':
         this.#note(move, { type: 'unreadable', chat, place, at });
     }
+  }
+
+  /**
+   * Before the yes to a group: whoever signed a text or a change that this device has opened in it belongs to it. What
+   * came another way says nothing of that, nor does the group's own list: anybody can write names there.
+   */
+  #signed(move: Move, chat: Uuid, by: DeviceRef): void {
+    const row = move.chat(chat);
+    if (row === null || !isShutGroup(row)) return;
+    const others = (row.signers ?? []).filter(({ account }) => account !== by.account);
+    const { account, device } = by;
+    move.changeChat(chat, { signers: [...others, { account, device }] });
   }
 
   /**
@@ -449,7 +470,9 @@ export class Reader {
       // Somebody else may have let in whom this person is asked about.
       ...(row.asked != null || (row.declined ?? []).length > 0 ? { wantsChange: true } : {}),
     });
-    if (row.kind === 'group' && roster.length > 0) await this.#rolesMoved(move, chat, roster);
+    if (row.kind === 'group' && roster.length > 0) {
+      await this.#rolesMoved(move, chat, roster, by.account);
+    }
     if (row.kind === 'group' && came.length + left.length > 0) {
       this.#note(move, { type: 'people', chat, place, at, by: by.account, came, left });
     }

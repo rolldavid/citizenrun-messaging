@@ -114,6 +114,8 @@ export const CLIENT_PACE = {
    * than the half minute after which the application says so again.
    */
   inFrontSeconds: 20,
+  /** So long the devices of the others leave it to those of whoever has invited somebody into a group. */
+  inviterFirstSeconds: 60,
   /**
    * While somebody whom a group has invited has not come in, whoever may let them in asks the server by itself: a
    * frame that says so can be lost. Often for a while after an invitation and after the person has opened the

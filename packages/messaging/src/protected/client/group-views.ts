@@ -1,4 +1,5 @@
 import type { RosterMember, Uuid } from '../types.ts';
+import { isShutGroup } from './rows.ts';
 import type { ChatOnScreen, ChatRow, GroupRoles } from './rows.ts';
 
 // What a screen draws of a private group beside the chat itself, and what it may say about one. Names, pictures
@@ -12,18 +13,22 @@ export type GroupAct =
   | { do: 'role'; chat: ChatOnScreen; person: Uuid; role: 'admin' | 'member' }
   /** The one who led is an admin from then on. */
   | { do: 'handOver'; chat: ChatOnScreen; person: Uuid }
-  /** "Join". `inviter`: whose name stood there. The yes counts for a group they are in, and for no other. */
-  | { do: 'join'; room: Uuid; inviter: Uuid }
+  /**
+   * "Join". `inviter`: whose name stood there. The yes counts by itself for the group one of their devices has let
+   * this one into, or has signed something in since. `letInBy`: what the page's stand said, null included. Where
+   * somebody else stood there by name, the yes is one to being let in by them, and by nobody else.
+   */
+  | { do: 'join'; room: Uuid; inviter: Uuid; letInBy: Uuid | null }
   /** "Not now", and with it the keys of a group that somebody put this person into go from this device. */
   | { do: 'decline'; room: Uuid };
 
 export type GroupView = {
   stand: GroupStand;
-  /** Of this person, by the keys. Null before this device is in the group. */
+  /** Of this person, by the keys. Null before this device is in the group and the person has said yes. */
   role: 'owner' | 'admin' | 'member' | null;
-  /** Who leads by the keys. */
+  /** Who leads by the keys. Null as long as `role` is. */
   leads: Uuid | null;
-  /** Without the invited. Null before this device is in the group: the page has the room's number then. */
+  /** Without the invited. Null as long as `role` is: the page has the room's number then. */
   count: number | null;
   /**
    * What `sawGroup` was told last. Null: nothing yet. For a group the server names no more; while it does, the
@@ -34,15 +39,23 @@ export type GroupView = {
 
 /** What stands in the place of the message bar, or takes the place of the page. One at a time, in this order. */
 export type GroupStand =
-  /** The page of the invitation, also for whoever was out and is put in again. Nothing of the group is given out. */
-  | { is: 'invited' }
+  /**
+   * The page of the invitation, also for whoever was out and is put in again. Nothing of the group is given out.
+   * `letInBy`: whose device has let this one in. Null before anybody did, and where nobody can say. Somebody else
+   * than who invited stands on the page by name, also after "Join": it asks once more then, and goes on by itself
+   * as soon as a device of whoever invited has signed something in the group.
+   */
+  | { is: 'invited'; letInBy: Uuid | null }
   /** This person has left and it is done, or was taken out. What they read until then stays. */
   | { is: 'out'; how: 'left' | 'removed' }
   /** "You are leaving this group." */
   | { is: 'leaving' }
   /** The room has no encrypted group yet: its owner's device begins one (`beginGroup`). For others: `joining`. */
   | { is: 'notBegun' }
-  /** The person said yes, and no device of the group has let this one in yet. It comes by itself. */
+  /**
+   * The person said yes, and no device of the group has let this one in yet, or nobody can say whose did. It comes
+   * by itself.
+   */
   | { is: 'joining' }
   /** As many devices as the group can hold are in it. */
   | { is: 'noRoom' }
@@ -132,7 +145,10 @@ function standIn(row: ChatRow): GroupStand {
   const hasLeft = isLeaving === true || (row.leftAt != null && !isOfBefore);
   const out: GroupStand = { is: 'out', how: hasLeft ? 'left' : 'removed' };
   if (isOutside === true || (row.refusedAt ?? null) !== null) return out;
-  if (status !== null && waitsForYes) return { is: 'invited' };
+  if (status !== null && waitsForYes) {
+    const { letInBy = null, saidYes = false } = row;
+    return saidYes && letInBy === null ? { is: 'joining' } : { is: 'invited', letInBy };
+  }
   const { asked = null, declined = [] } = row;
   const is = asked?.answer === 'no' ? 'unanswered' : 'asked';
   // A period it does not take says nothing of whether this person is in the group.
@@ -152,7 +168,8 @@ function standIn(row: ChatRow): GroupStand {
 /** Of a row that is a group. */
 export function groupView(row: ChatRow, self: Uuid): GroupView {
   const { status, group = null, people, isNew } = row;
-  const isIn = (status !== null || isNew) && group !== null;
+  // What a group says of itself is no word of whoever invited: the page has what the room says.
+  const isIn = (status !== null || isNew) && group !== null && !isShutGroup(row);
   return {
     stand: standIn(row),
     role: isIn ? roleIn(group, self) : null,

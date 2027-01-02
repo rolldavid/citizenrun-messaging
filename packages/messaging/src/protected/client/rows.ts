@@ -165,6 +165,21 @@ export type ChatRow = {
   enteredAt?: number;
   /** Of a group: this person has been in it before, and what they read then stays theirs. */
   hasBeenIn?: boolean;
+  /**
+   * Of a group, while it waits for a yes: whose device has let this one in, by its signature, when that device is on
+   * the newest list of theirs that is known here.
+   */
+  letInBy?: Uuid | null;
+  /** The same: of each person the device whose text or change this one has opened last, since it was let in. */
+  signers?: readonly DeviceRef[];
+  /** The same: the person has said yes to an invitation, and nothing shows yet that this is the group of it. */
+  saidYes?: boolean;
+  /** With it: who stood there then as the one who has let this one in. Being let in by them is what was agreed to. */
+  agreedTo?: Uuid | null;
+  /** Of a group: whom this person has invited, as long as the keys have them as invited. Their device goes first. */
+  invitedHere?: readonly Uuid[];
+  /** Of a group: who was invited by somebody else and has said yes, and since when this device knows. */
+  comers?: readonly { account: Uuid; since: UnixSeconds }[];
   /** Of a group: "Not now" was pressed then, and the room has not said yet that this person is out of it. */
   refusedAt?: UnixSeconds | null;
   /**
@@ -270,6 +285,13 @@ export const isInAgain = (
   (status.state === 'broken' ||
     (status.state === 'active' && period === status.period && invitedAt > status.place));
 /** A group this person has not said yes to. Whoever was in it before keeps the lines of then. */
+/** Nothing of a yes is left. */
+export const NO_YES: Partial<ChatRow> = {
+  letInBy: null,
+  signers: [],
+  saidYes: false,
+  agreedTo: null,
+};
 export const isShutGroup = ({ kind, status, waitsForYes }: ChatRow): boolean =>
   kind === 'group' && status !== null && waitsForYes;
 /** A group they said no to, or were asked into and are not any more, and have never been in. */
