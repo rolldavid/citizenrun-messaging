@@ -3,7 +3,6 @@ import type {
   Hash,
   ChatBrief,
   ChatRequest,
-  ChatStatus,
   Comparison,
   DevicePackage,
   DeviceRef,
@@ -18,6 +17,8 @@ import type {
 } from '../types.ts';
 import { Again, NOT_ACCEPTED, waitsNew } from './again.ts';
 import { Archive } from './archive.ts';
+import { Changes } from './changes.ts';
+import { DeviceKeys } from './device-keys.ts';
 import { DeviceSetup } from './devices.ts';
 import type { SeenDevice } from './devices.ts';
 import { Errands, putErrand } from './errands.ts';
@@ -42,7 +43,6 @@ import {
   isGroupFor,
 } from './engine-parts.ts';
 import { Groups } from './groups.ts';
-import type { GroupNeed } from './groups.ts';
 import type { Errand } from './errands.ts';
 import { stepAfter } from './errors.ts';
 import type { Step } from './errors.ts';
@@ -177,6 +177,8 @@ export class Engine {
   readonly #lists: Lists;
   readonly #reader: Reader;
   readonly #words: OwnWords;
+  readonly #keys: DeviceKeys;
+  readonly #changes: Changes;
   readonly #again: Again;
   readonly #devices: DeviceSetup;
   readonly #errands: Errands;
@@ -384,6 +386,19 @@ export class Engine {
           this.#roundIn(seconds);
         },
         shownAs: (shown) => this.shownAs(shown),
+      },
+    });
+    this.#keys = new DeviceKeys({
+      ...{ core, kept, post, now },
+      with: { newId: () => host.newId(), lookedAt: () => this.#lookedAt },
+    });
+    this.#changes = new Changes({
+      ...{ core, kept, now, keys: this.#keys, groups: this.groups },
+      with: {
+        mustPause: (chat) => {
+          this.#mustPause(chat);
+        },
+        unlessUnusable: (chat, error) => this.#unlessUnusable(chat, error),
       },
     });
     this.#words = new OwnWords({
@@ -2233,7 +2248,7 @@ export class Engine {
       move.putOutgoing({ ...row, state: 'not_sent', isWanted: true, refusal: null });
       move.changeChat(row.chat, { refusals: null });
       if (['keys_later', 'keys_missing'].includes(row.waitsFor?.reason ?? '')) {
-        await this.#mayAskOnceMore(move, move.chat(row.chat)?.people ?? []);
+        await this.#keys.mayAskOnceMore(move, move.chat(row.chat)?.people ?? []);
       }
       return row.chat;
     });
@@ -2918,14 +2933,14 @@ export class Engine {
     }
     const { status, need } = await this.#kept.move(async (move) => {
       await this.#kept.open(chat);
-      return this.#needs(move, now);
+      return this.#changes.needs(move, now);
     });
     const [wait] = status.waitsFor;
     if (wait?.reason === 'lists_missing' && (await this.#lists.read(chat, true)) === 'held') {
       throw this.#withoutList(row.people);
     }
     if (wait !== undefined) throw new Waits(wait.reason, wait.account);
-    if (need !== null || isRenewal) return this.#change(status, need);
+    if (need !== null || isRenewal) return this.#changes.make(status, need);
     if (next !== undefined && !now.wantsChange) {
       // The core goes on by itself once the lists are right again: nothing in the chat says so, and the
       // server may not have the chat any more.
@@ -2944,7 +2959,7 @@ export class Engine {
     await this.#kept.still(now, async (move) => {
       await this.#kept.open(chat);
       // Asked once more: a device may have come since.
-      if ((await this.#needs(move, now)).need === null)
+      if ((await this.#changes.needs(move, now)).need === null)
         move.changeChat(chat, { wantsChange: false });
     });
     return 'went';
@@ -3470,61 +3485,6 @@ export class Engine {
   }
   // Changes
 
-  /** How a chat stands, and what this device has to change in it. Within a move, with the chat open. */
-  async #needs(
-    move: Move,
-    { chat, kind }: Pick<ChatRow, 'chat' | 'kind'>,
-  ): Promise<{ status: ChatStatus; need: GroupNeed | null }> {
-    if (kind === 'group') return this.groups.needs(move, chat);
-    const status = await this.#core.chats.status(chat, this.#host.now());
-    const { needed } = status;
-    return { status, need: needed === null ? null : { ...needed, invites: [], rolesGiven: [] } };
-  }
-  /** Brings the group to the lists of its people, or gives it new keys. */
-  async #change({ chat, period, epoch }: ChatStatus, need: GroupNeed | null): Promise<'went'> {
-    const adding = need?.add.slice(0, PROTECTED_LIMITS.addPerChange) ?? [];
-    const remove = need?.remove ?? [];
-    if (adding.length + remove.length + (need?.roster.length ?? 0) > 0) this.#mustPause(chat);
-    const add = await this.#packages(chat, chat, adding);
-    const missing = adding.filter(({ device }) => !add.some((one) => one.device === device));
-    // Nobody is said to be in a group without a device that comes with it.
-    const inside = new Set(add.map(({ account }) => account));
-    const late = new Set(missing.map(({ account }) => account).filter((one) => !inside.has(one)));
-    const roster =
-      need?.roster.filter(({ account, role }) => role !== 'member' || !late.has(account)) ?? [];
-    const { invites = [], rolesGiven = [] } = need ?? {};
-    await this.#kept
-      .move(async (move) => {
-        const row = move.chat(chat);
-        if (row?.status == null || row.pending !== null) return;
-        await this.#kept.open(chat);
-        const now = this.#host.now();
-        const { status: is, need: asks } = await this.#needs(move, row);
-        // The packages stay with the chat, and the next step looks at what it needs now.
-        const isAnother = JSON.stringify(asks) !== JSON.stringify(need);
-        if (is.period !== period || is.epoch !== epoch || isAnother) return;
-        if (missing.length > 0) {
-          // Texts go on without them. They are taken in once they have left a package.
-          const { status } = move.took(
-            await this.#core.chats.absent(chat, [...is.absent, ...missing], now),
-          );
-          move.stands(chat, status);
-          if (add.length + remove.length + roster.length === 0) return;
-        }
-        const word = { invites, rolesGiven };
-        const { prepared } = move.took(
-          await this.#core.chats
-            .change({ chat, add, remove, roster, ...word, now })
-            .catch(asUnusable),
-        );
-        const { lists = 0, status } = move.chat(chat) ?? {};
-        const behind = status?.place ?? 0;
-        move.changeChat(chat, { pending: { way: 'change', prepared, lists, behind } });
-      })
-      .catch((error: unknown) => this.#unlessUnusable(chat, error));
-    return 'went';
-  }
-
   async #postChange(
     chat: Uuid,
     pending: Extract<OutgoingChange, { way: 'change' }>,
@@ -3717,169 +3677,6 @@ export class Engine {
     const pause = pauseUntil(notBefore, this.#host.now(), Math.max(...CLIENT_PACE.retrySeconds));
     if (pause > 0) throw new Waits('later', null, pause);
   }
-  /**
-   * One package of each device that has left some. Those that were asked for before and brought no device
-   * in stand in the row `by`, and are taken first.
-   */
-  async #packages(
-    by: Uuid,
-    chat: Uuid | null,
-    devices: readonly DeviceRef[],
-    /** Before the next question when nobody had left keys. In a chat that stands the server says when. */
-    emptyPauses: readonly number[] = [],
-  ): Promise<readonly DevicePackage[]> {
-    if (devices.length === 0) return [];
-    const was = this.#kept.chats.get(by);
-    const spare = was?.spare ?? null;
-    const now = this.#host.now();
-    const isFresh = Math.abs(now - (spare?.since ?? 0)) <= CLIENT_PACE.sparePackagesSeconds;
-    const kept = (isFresh ? (spare?.packages ?? []) : []).filter((one) =>
-      devices.some(({ account, device }) => account === one.account && device === one.device),
-    );
-    const others = devices.filter(({ device }) => !kept.some((one) => one.device === device));
-    if (others.length === 0) return kept;
-    const since = kept.length > 0 && spare !== null ? spare.since : now;
-    const given = await this.#askForKeys(
-      { by, chat, devices: others, emptyPauses },
-      (move, fresh) => {
-        const there = move.chat(by);
-        if (was === undefined || there === null || !isStill(was, there)) return;
-        move.changeChat(by, { spare: { packages: [...kept, ...fresh], since } });
-      },
-    );
-    return [...kept, ...given];
-  }
-  /**
-   * Each question takes a key of a device away, and the server gives only so many a day. This device keeps
-   * count itself, also over a restart, and does not ask where nothing can come of it. One whose answer was
-   * lost is asked again as the same request, which takes nothing more. With the answer its id is over: the
-   * same keys would come again, and no key may go into two chats. `keep` runs in the step that ends it.
-   */
-  async #askForKeys(
-    ask: {
-      by: Uuid;
-      chat: Uuid | null;
-      devices: readonly DeviceRef[];
-      emptyPauses: readonly number[];
-    },
-    keep: (move: Move, packages: readonly DevicePackage[]) => void,
-  ): Promise<readonly DevicePackage[]> {
-    const { by, chat, emptyPauses } = ask;
-    const devices = [...ask.devices].sort((a, b) => (a.device < b.device ? -1 : 1));
-    const { account } = this.#core.device;
-    const { keyRequestsPerDay, emptyKeysPerDay } = CLIENT_PACE;
-    const people = [...new Set(devices.map((one) => one.account))].filter((one) => one !== account);
-    const now = this.#host.now();
-    // Looked at and counted in one, before it is asked: the answer may be lost, and another chat with the
-    // same person may ask at the same time.
-    const request = await this.#kept.move(async (move) => {
-      const before = (await move.get('notes', `${KEY_REQUEST}/${by}`)) as KeyRequest | null;
-      const age = now - (before?.at ?? 0);
-      const isSame =
-        before?.chat === chat &&
-        before.devices.join() === devices.map(({ device }) => device).join() &&
-        age >= 0 &&
-        age < CLIENT_PACE.sameRequestSeconds;
-      if (isSame) return before.request;
-      for (const person of people) {
-        const key = `${KEY_REQUESTS}/${person}`;
-        const known = this.#requestsOf(await move.get('notes', key));
-        const { times, empty, pause } = known;
-        for (const [some, most] of [
-          [times, keyRequestsPerDay],
-          [empty, emptyKeysPerDay],
-        ] as const) {
-          const [first = now] = some;
-          if (some.length >= most) throw new Waits('keys_later', person, first + DAY - now);
-        }
-        const last = empty.at(-1);
-        if (last !== undefined) {
-          const { newKeysOnLookSeconds, newKeysOnLookPart, newKeysOnLookPerDay } = CLIENT_PACE;
-          const soonest = Math.max(newKeysOnLookSeconds, pause * newKeysOnLookPart);
-          const isLook = this.#lookedAt - last >= soonest && empty.length < newKeysOnLookPerDay;
-          const wait = isLook ? 0 : last + pause - now;
-          if (wait > 0) throw new Waits('keys_missing', person, wait);
-        }
-        // Until there is an answer it counts as one that brings keys.
-        move.put('notes', key, KEY_REQUESTS, 0, { ...known, times: [...times, now] });
-      }
-      const fresh = this.#host.newId();
-      const named = devices.map(({ device }) => device);
-      const asked: KeyRequest = { request: fresh, chat, devices: named, at: now };
-      move.put('notes', `${KEY_REQUEST}/${by}`, KEY_REQUEST, 0, asked);
-      return fresh;
-    });
-    try {
-      const given = await this.#post.packages(chat, devices, request);
-      // One for each device that was asked for. The core can use no device twice.
-      const packages = devices.flatMap(
-        (one) =>
-          given.find(({ account: of, device }) => of === one.account && device === one.device) ??
-          [],
-      );
-      const empty = people.filter((person) => !packages.some((one) => one.account === person));
-      await this.#kept.move(async (move) => {
-        move.put('notes', `${KEY_REQUEST}/${by}`, KEY_REQUEST, 0, null);
-        keep(move, packages);
-        for (const person of empty) {
-          const key = `${KEY_REQUESTS}/${person}`;
-          const known = this.#requestsOf(await move.get('notes', key));
-          const last = emptyPauses.at(-1);
-          if (last === undefined) continue;
-          const pause = emptyPauses[known.empty.length] ?? last;
-          const times = known.times.slice(0, -1);
-          const asked: KeyRequests = { times, empty: [...known.empty, now], pause };
-          move.put('notes', key, KEY_REQUESTS, 0, asked);
-        }
-      });
-      return packages;
-    } catch (error) {
-      if (error instanceof PostError && !['no_answer', 'later'].includes(error.code)) {
-        await this.#kept.move((move) => {
-          move.put('notes', `${KEY_REQUEST}/${by}`, KEY_REQUEST, 0, null);
-          return Promise.resolve();
-        });
-      }
-      if (!(error instanceof PostError) || error.code !== 'later' || stopsAll(error)) throw error;
-      // It took nothing: the server says when to come again, and may be right about it before the day is over.
-      await this.#kept.move(async (move) => {
-        for (const person of people) {
-          const key = `${KEY_REQUESTS}/${person}`;
-          const known = this.#requestsOf(await move.get('notes', key));
-          const times = known.times.filter((at) => at !== now);
-          move.put('notes', key, KEY_REQUESTS, 0, { ...known, times });
-        }
-      });
-      if (PAUSES.includes(error.reason)) throw error;
-      // Another device of this person may have asked as well.
-      const [person = null] = people;
-      throw new Waits('keys_later', person, error.afterSeconds ?? DAY / keyRequestsPerDay);
-    }
-  }
-  /** Those of the last day. A time that is still to come was noted by a wrong clock. */
-  #requestsOf(value: unknown): KeyRequests {
-    const { times = [], empty = [], pause = 0 } = (value ?? {}) as Partial<KeyRequests>;
-    const now = this.#host.now();
-    const ofToday = (all: readonly UnixSeconds[]) =>
-      all.filter((at) => at <= now && at > now - DAY);
-    return { times: ofToday(times), empty: ofToday(empty), pause };
-  }
-  /** The person asks for it: the server decides then, and one press is one question. */
-  async #mayAskOnceMore(move: Move, people: readonly Uuid[]): Promise<void> {
-    for (const person of people) {
-      const key = `${KEY_REQUESTS}/${person}`;
-      const { times, empty } = this.#requestsOf(await move.get('notes', key));
-      const { keyRequestsPerDay, emptyKeysPerDay } = CLIENT_PACE;
-      const isUsedUp = times.length >= keyRequestsPerDay || empty.length >= emptyKeysPerDay;
-      if (!isUsedUp && empty.length === 0) continue;
-      const asked: KeyRequests = {
-        times: times.slice(1 - keyRequestsPerDay),
-        empty: empty.slice(1 - emptyKeysPerDay),
-        pause: 0,
-      };
-      move.put('notes', key, KEY_REQUESTS, 0, asked);
-    }
-  }
   /** The core could not use what it was given. The next try asks for other packages. */
   async #unlessUnusable(chat: Uuid, error: unknown): Promise<void> {
     const hasBroken = error instanceof ProtectedError && error.code === 'internal';
@@ -3973,7 +3770,7 @@ export class Engine {
     const by = row.previous ?? chat;
     this.#mustPause(by);
     const emptyPauses = person === null ? [] : CLIENT_PACE.emptyKeysSeconds;
-    const packages = await this.#packages(by, known, devices, emptyPauses);
+    const packages = await this.#keys.of(by, known, devices, emptyPauses);
     if (person !== null && !packages.some((one) => one.account === person)) {
       throw new Waits('keys_missing', person, emptyPauses[0]);
     }
@@ -4475,7 +4272,7 @@ export class Engine {
       const emptyPauses = kind === 'own' ? [] : emptyKeysSeconds;
       const ask = { by, chat: null, devices, emptyPauses };
       try {
-        const given = await this.#askForKeys(ask, (move, packages) => {
+        const given = await this.#keys.ask(ask, (move, packages) => {
           if (move.chat(by) === null || !isFor(packages)) return;
           move.changeChat(by, { spare: { packages, since: this.#host.now() } });
         });
@@ -4880,24 +4677,7 @@ const MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9
 const WRONG_PERSON = 'wrong_person';
 /** Of a change the server did not take without a word that says why, or took and gave to nobody. */
 const CHANGE_LOST = 'change_lost';
-const DAY = 24 * 3_600;
 const RESTS = 'rests';
-const KEY_REQUESTS = 'key_requests';
-type KeyRequests = {
-  times: readonly UnixSeconds[];
-  /** Those that brought no keys. */
-  empty: readonly UnixSeconds[];
-  /** Seconds after the last one of these. */
-  pause: number;
-};
-/** The one of a chat that no answer has come to yet. */
-const KEY_REQUEST = 'key_request';
-type KeyRequest = {
-  request: Uuid;
-  chat: Uuid | null;
-  devices: readonly Uuid[];
-  at: UnixSeconds;
-};
 /** Whether a chat was begun by somebody this person has never accepted, as far as this device knows. */
 const isStranger = (row: ChatRow | undefined): boolean => {
   if (row === undefined) return true;
