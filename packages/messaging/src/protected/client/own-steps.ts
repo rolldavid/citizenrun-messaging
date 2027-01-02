@@ -62,6 +62,8 @@ export type StepsWith = {
   work: (chat: Uuid) => Promise<void>;
   readLists: (chat: Uuid) => Promise<unknown>;
   readFirst: (chat: Uuid) => Promise<void>;
+  /** Learns the key and the front that the sealed copy has now. */
+  seeCopy: () => Promise<void>;
   attemptOf: (change: { attempt?: Uuid }) => Uuid;
   /** Every chat is brought to the own list, although nobody writes. */
   bringUpToDate: (move: Move) => void;
@@ -193,13 +195,27 @@ export class OwnSteps {
         else await this.#post.entry(step.entry, step.expected, step);
       } catch (error) {
         if (!(error instanceof PostError)) throw error;
-        if (error.code === 'refused') await this.#dropStep(own, step, true);
+        // The keys beside the entry are not those of the copy the server has: this device made two for one version,
+        // and never heard that the first had arrived. The list has nothing against the step itself.
+        const isOfCopy = step.do === 'let_in' && error.said === 'copy_invalid';
+        const mayGoAgain = isOfCopy && tries + 1 < CLIENT_PACE.triesInARow;
+        if (error.code === 'refused' && !mayGoAgain) await this.#dropStep(own, step, true);
         // With a reason of its own it was the server that said so, before it stored anything.
         if (error.code === 'later' && error.reason !== null) this.#untaken = step;
-        if (error.code !== 'no_answer' && error.code !== 'read_first') throw error;
+        if (!mayGoAgain && error.code !== 'no_answer' && error.code !== 'read_first') throw error;
         const found = await this.#lookForStep(own, step);
         if (found !== null) return found;
         if (error.code === 'no_answer') continue;
+        if (isOfCopy || error.said === 'copy_moved') {
+          // Or another device gave the copy a new key: what goes with this step is of the one before.
+          await this.#with.seeCopy();
+          if (step.do === 'passkey') {
+            // The same bytes would be refused for ever, and no other change could go before them. Another one for
+            // the same number is signed only when the person asks again: this is only the word of the server.
+            await this.#dropStep(own, step, true);
+            throw new PostError('refused', 'copy_moved', null, error.route);
+          }
+        }
         // The list is what it was: another change of the own group came first.
         await this.#with.readFirst(own);
         if (step.do === 'let_in') step = await this.#makeAgain(own, step);

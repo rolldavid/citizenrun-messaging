@@ -2,6 +2,7 @@ import {
   PROTECTED_LIMITS,
   ProtectedError,
   type ArchiveFront,
+  type ArchiveLine,
   type CopyKeys,
   type DeviceClass,
   type EntryWithCopy,
@@ -399,6 +400,26 @@ function takeFront(
   doubt(shelf);
   return piece.text;
 }
+/**
+ * Whether the key names another front than the one there is, and none that is older: nobody has that one any more,
+ * or the server keeps it back. The one there is counts then, and the person is told. What this device saw itself of
+ * a device on the list binds all the same.
+ */
+function isNamedMissing(
+  entries: readonly Entry[],
+  { shelf, key }: Copy,
+  piece: OpenedPiece | null,
+): boolean {
+  const named = key.front;
+  if (named === null) return false;
+  const binding = bindingOf(shelf, entries);
+  if (binding !== null && (piece?.revision ?? 0) < binding.revision) return false;
+  if (piece === null) return true;
+  return !isNamed(named, piece) && piece.revision <= named.revision && !piece.hasNoKey;
+}
+/** Of a device that has gone, and this device never saw it. It may have been written after that. */
+const isStrange = ({ shelf }: Copy, piece: OpenedPiece): boolean =>
+  !piece.isHere && !isNamed(shelf.front, piece);
 type Doubts = { isBehind: boolean; isUnconfirmed: boolean };
 /**
  * Whether something newer than this front is missing, and else whether only its writer has left. In doubt it
@@ -414,8 +435,8 @@ function doubtsOf(entries: readonly Entry[], copy: Copy, piece: OpenedPiece, fro
   const isBehind = isAhead || (isOfGone && !isHarmless);
   return { isBehind, isUnconfirmed: isOfGone && !isBehind };
 }
-function takeNone(entries: readonly Entry[], shelf: Shelf, key: Key): void {
-  if (bindingOf(shelf, entries) !== null || key.front !== null) refuse('archive_older');
+function takeNone(entries: readonly Entry[], shelf: Shelf, hint: Named | null): void {
+  if (bindingOf(shelf, entries) !== null || hint !== null) refuse('archive_older');
   shelf.isKnown = true;
   shelf.front = null;
   shelf.by = null;
@@ -432,6 +453,17 @@ function settle(shelf: Shelf, number: number, wasInDoubt: boolean): void {
   if (wasInDoubt) shelf.doubts = without(shelf.doubts, number);
   else shelf.made = without(shelf.made, number);
 }
+/** As the real one: an object that says of what kind it is. What stands in it is the client's. */
+const isLine = (line: unknown): line is ArchiveLine =>
+  typeof line === 'object' &&
+  line !== null &&
+  'a' in line &&
+  typeof line.a === 'string' &&
+  line.a !== '';
+/** Written out, half a sign is an escape of its own. */
+export const HALF_A_SIGN = /(?<!\\)(?:\\\\)*\\u[dD][89a-fA-F]/;
+/** One that is no line costs nothing of what stands beside it. */
+const linesIn = (text: string): ArchiveLine[] => (JSON.parse(text) as unknown[]).filter(isLine);
 function takePiece(shelf: Shelf, piece: OpenedPiece) {
   const { text } = piece;
   if (text === null) return refuse(piece.hasNoKey ? 'copy_key_unavailable' : 'archive_damaged');
@@ -637,7 +669,7 @@ export function fakeRecovery(host: RecoveryHost) {
     const { identity } = fromBytes<Piece>(bytes, 'piece');
     const linesOf = ({ revision, text }: { revision: number; text: string }) => ({
       revision,
-      lines: JSON.parse(text) as [],
+      lines: linesIn(text),
     });
     if (former !== null && former.entries[0]?.identity === identity) {
       const piece = openPiece(former.entries, former.key, number, bytes);
@@ -1090,13 +1122,20 @@ export function fakeRecovery(host: RecoveryHost) {
             putCopy({ ...newCopy(unknownKey(id)), isTaken: true });
           }
           const copy = kept.copy ?? refuse('copy_key_unavailable');
-          const piece = bytes === null ? null : openPiece(entries, copy.key, 0, bytes);
+          const there = bytes === null ? null : openPiece(entries, copy.key, 0, bytes);
           if (!copy.isTaken) return refuse('copy_key_unavailable');
           const isDue =
             copy.key.at < leftAt(entries) ||
             versionOf(copy.key) !== copy.newest ||
             from !== versionOf(copy.key);
           const { shelf } = copy;
+          // One of a device that has gone and that nobody knows: the next key names none of it.
+          const isPassed =
+            !isDue &&
+            isNamedMissing(entries, copy, there) &&
+            there !== null &&
+            isStrange(copy, there);
+          const piece = isPassed ? null : there;
           let front: ArchiveFront | null = null;
           if (piece === null) {
             doubt(shelf);
@@ -1124,13 +1163,20 @@ export function fakeRecovery(host: RecoveryHost) {
       call(() => {
         host.mustBeActive();
         const copy = copyNow();
-        if (bytes === null) {
-          takeNone(list(), copy.shelf, copy.key);
+        const there = bytes === null ? null : openPiece(list(), copy.key, 0, bytes);
+        const isMissing = isNamedMissing(list(), copy, there);
+        const hint = isMissing ? null : copy.key.front;
+        if (there === null) {
+          takeNone(list(), copy.shelf, hint);
+          copy.writtenAt = 0;
           return { writes: [written()], front: null };
         }
-        const piece = openPiece(list(), copy.key, 0, bytes);
-        const doubts = doubtsOf(list(), copy, piece, copy.newest);
-        const data = takeFront(list(), copy.shelf, copy.key.front, piece, false);
+        // Only the place of a strange one is taken, and nothing of what it says.
+        const isPassed = isMissing && isStrange(copy, there);
+        const piece = isPassed ? { ...there, text: null, opens: null } : there;
+        const of = doubtsOf(list(), copy, piece, copy.newest);
+        const doubts = { ...of, isBehind: of.isBehind || isMissing };
+        const data = takeFront(list(), copy.shelf, hint, piece, isPassed);
         learnFrom(copy, piece);
         copy.writtenAt = data === null ? 0 : piece.time;
         return { writes: [written()], front: frontOf(copy.shelf, data, doubts) };
@@ -1153,6 +1199,7 @@ export function fakeRecovery(host: RecoveryHost) {
     piece: ({ number, revision, lines }, now) =>
       call(() => {
         const text = JSON.stringify(lines);
+        if (!lines.every(isLine) || HALF_A_SIGN.test(text)) return refuse('malformed');
         const isCount = Math.max(number, revision) <= PROTECTED_LIMITS.turnMax;
         if (number === 0 || !isCount || sizeOf(text) > PROTECTED_LIMITS.archivePieceBytes) {
           return refuse('malformed');

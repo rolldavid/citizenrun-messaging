@@ -7,7 +7,7 @@ import { timestamptz as at } from '../store/params.ts';
 import type { ActiveDevice } from './sessions.ts';
 import { after, bytesParam } from './bytes.ts';
 import type { ProtectedHost } from './host.ts';
-import { noteAccountMoved } from './queues.ts';
+import { noteAccountMoved, tellOthersOfDevice } from './queues.ts';
 
 // The packages a device leaves here so that others can bring it into a chat while it is away. Each goes
 // out once; the last resort one goes out when no other is left, as often as it is asked for.
@@ -58,7 +58,7 @@ export function checkedPackage(
   }
 }
 
-export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'emit' | 'newId'>) {
+export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'emit' | 'newId' | 'store'>) {
   /** Stores what the device sent. The newest `packagesPerDevice` stay, and the newest last resort one. */
   async function storePackages(
     tx: Tx,
@@ -115,6 +115,7 @@ export function keyPackages(host: Pick<ProtectedHost, 'checks' | 'emit' | 'newId
       // looked before this.
       await noteAccountMoved(tx, device.accountId);
       await host.emit(tx, { t: 'chat_devices', u: device.accountId });
+      await tellOthersOfDevice(tx, host, device, now);
     }
     return { ok: true, left: await countPackages(tx, device.id, now) };
   }

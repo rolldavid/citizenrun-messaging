@@ -26,18 +26,19 @@ async function talk(): Promise<{ ann: Device; ben: Device; chat: Uuid }> {
   await world.pass(60);
   return { ann, ben, chat };
 }
-const words = async (who: Device, chat: Uuid): Promise<string[]> =>
-  (await who.reads(chat)).filter((line) => !line.startsWith('('));
 /** What the page draws, and no line that is only kept. */
-const onScreen = async (who: Device, chat: Uuid): Promise<{ by: Uuid; body: string | null }[]> =>
+const words = async (who: Device, chat: Uuid): Promise<string[]> =>
   (
     (await chatsOf(who.engine).thread({ chat: who.shown(chat), before: null, limit: 50 }))?.lines ??
     []
-  ).flatMap((line) =>
-    line.type === 'text'
-      ? [{ by: line.from, body: line.content?.t === 'text' ? line.content.body : null }]
-      : [],
-  );
+  ).flatMap((line) => {
+    if (line.type !== 'text') return [];
+    const body = line.content?.t === 'text' ? line.content.body : '(removed)';
+    const isMine = line.from === who.account;
+    return [`${isMine ? 'me' : 'other'}: ${body ?? ''}${line.state === 'sending' ? ' ...' : ''}`];
+  });
+const bodies = (lines: readonly string[]): string[] =>
+  lines.map((line) => line.replace(/^\w+: /, ''));
 const copyOf = (who: Device) => chatsOf(who.engine).copy(null);
 
 describe('a browser that comes back beside an open phone', () => {
@@ -198,7 +199,7 @@ describe('a text to a phone that is lost', () => {
     await world.pass(600);
   };
 
-  it.each(ways)('may not have been read, also when later ones were (%s)', async (how) => {
+  it.each(ways)('comes once more, and is seen only when it was read there (%s)', async (how) => {
     const { ann, ben, chat } = await talk();
     const { id } = ann;
     await world.pass(600);
@@ -208,12 +209,18 @@ describe('a text to a phone that is lost', () => {
     const fresh = await back(id, how);
     await ben.write(chat, 'later');
     await world.pass(3_600);
-    await markAll(fresh, chat);
-    expect(await find(ben, chat, 'to the lost phone')).toMatchObject({
-      mayBeUnread: true,
-      isSeen: false,
-    });
-    expect(await find(ben, chat, 'later')).toMatchObject({ mayBeUnread: false, isSeen: true });
+    expect(await words(fresh, chat)).toEqual([
+      'me: one',
+      'other: two',
+      'other: to the lost phone',
+      'other: later',
+    ]);
+    for (const isSeen of [false, true]) {
+      if (isSeen) await markAll(fresh, chat);
+      for (const body of ['to the lost phone', 'later']) {
+        expect(await find(ben, chat, body)).toMatchObject({ mayBeUnread: false, isSeen });
+      }
+    }
   });
 
   it.each(ways)(
@@ -252,11 +259,18 @@ describe('a text to a phone that is lost', () => {
     await laptop.write(chat, 'later');
     await world.pass(600);
     await markAll(fresh, chat);
+    const [line, later] = ['to the lost phone', 'later'];
+    // Only the device that wrote it sends it once more. Until that one is open it may not have been read.
+    expect(await words(fresh, chat)).not.toContain(`other: ${line}`);
+    expect(await find(laptop, chat, line)).toMatchObject({ mayBeUnread: true, isSeen: false });
+    expect(await find(laptop, chat, later)).toMatchObject({ mayBeUnread: false, isSeen: true });
     await ben.restart();
     await world.pass(600);
-    for (const who of [laptop, ben]) {
-      const line = await find(who, chat, 'to the lost phone');
-      expect(line).toMatchObject({ mayBeUnread: true, isSeen: false });
+    expect((await words(fresh, chat)).filter((one) => one === `other: ${line}`)).toHaveLength(1);
+    for (const isSeen of [false, true]) {
+      if (isSeen) await markAll(fresh, chat);
+      for (const who of [laptop, ben])
+        expect(await find(who, chat, line)).toMatchObject({ mayBeUnread: false, isSeen });
     }
   });
 
@@ -352,18 +366,17 @@ describe('the order after a return', () => {
       await world.pass(5);
       await ben.write(chat, 'four');
       await world.pass(900);
-      const shown = await onScreen(first, chat);
-      expect(shown.map(({ body }) => body).slice(0, 3)).toEqual(['one', 'two', 'after the return']);
+      const shown = await words(first, chat);
+      expect(bodies(shown).slice(0, 3)).toEqual(['one', 'two', 'after the return']);
       expect(shown).toHaveLength(5);
       // Only a text that the server took late stands below the one that was written after it.
-      expect(shown.at(-1)?.body).toBe(fault === 'lost' ? 'three' : 'four');
-      const bens = (await onScreen(ben, chat)).map(({ body }) => body);
-      expect(bens).toEqual(shown.map(({ body }) => body));
+      expect(shown.at(-1)).toBe(fault === 'lost' ? 'me: three' : 'other: four');
+      expect(bodies(await words(ben, chat))).toEqual(bodies(shown));
       first.kill();
       const second = await world.device('ann', 'Another browser');
       await second.engine.places.comeBack(second.touch(1), null);
       await world.pass(3_600);
-      expect(await onScreen(second, chat)).toEqual(shown);
+      expect(await words(second, chat)).toEqual(shown);
     },
   );
 

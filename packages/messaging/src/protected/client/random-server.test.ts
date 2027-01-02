@@ -214,7 +214,8 @@ const OFTEN = [
   'lying: taken back while both write',
   'lying: taken back while both write, the chat lost',
   'lying: the chat of the two is lost',
-  'queues miscounts',
+  'queues brings_nobody_in',
+  'queues forgets_some',
   'queues turns_requests',
 ];
 /** What two hundred runs have for sure. */
@@ -243,8 +244,7 @@ const SELDOM = [
   'no answer: the application: accept',
   'packages gives_others',
   'packages repeats',
-  'queues brings_nobody_in',
-  'queues forgets_some',
+  'queues miscounts',
   'queues names_others',
 ];
 /** What only a round of a thousand runs has for sure. */

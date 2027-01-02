@@ -3,6 +3,7 @@ import type { SQL } from 'drizzle-orm';
 import type { ChatKind, Uuid } from '../../protected/types.ts';
 import type { Db, Tx } from '../store/database.ts';
 import { shownAsOpen } from '../store/groups.ts';
+import { timestamptz as at } from '../store/params.ts';
 import { idArray } from '../store/sql.ts';
 import type { ProtectedHost } from './host.ts';
 
@@ -382,6 +383,43 @@ export async function emitQueue(
     }
   }
   await host.emit(tx, { t: 'chat_queue', q: queue.id, h, u: told });
+}
+
+/** So many people are told at most, those of the newest chats. The others hear of it when they look. */
+const PEOPLE_TOLD = 500;
+/** A device that came back is news for so long. When it has new keys months later it is not. */
+const BACK_IS_NEWS_SECONDS = 24 * 3_600;
+
+/**
+ * Somebody came back with a passkey, and their device can be brought into their chats from now on. Nobody but the other one of a chat may be awake to do so. They are told that there is something to ask for, and
+ * not what or of whom: everybody with an open chat of two with this person, and nobody of two who are blocked. A
+ * device that was let in by another one is brought in by that one, and the others hear nothing of it: each of them may
+ * ask for somebody's keys a few times a day alone. Nor do they after a fresh start: that device begins the chats anew
+ * with its first text and waits for nobody, and it knows nobody yet, so that an invitation would be a request to it.
+ */
+export async function tellOthersOfDevice(
+  tx: Tx,
+  host: Pick<ProtectedHost, 'emit' | 'store'>,
+  device: { accountId: string; id: string },
+  now: Date,
+): Promise<void> {
+  const a = sql`${device.accountId}::uuid`;
+  const since = at(new Date(now.getTime() - BACK_IS_NEWS_SECONDS * 1_000));
+  // index: chat_identities_current, conversations_user_a, conversations_user_b, chat_queues_conversation
+  const people = await tx.execute<{ id: string }>(
+    sql`select p.id from conversations c
+        cross join lateral (select case when c.user_a = ${a} then c.user_b else c.user_a end as id) p
+        where (c.user_a = ${a} or c.user_b = ${a}) and c.status = 'active'
+          and exists (select 1 from chat_identities i
+                      where i.account_id = ${a} and i.state = 'current'
+                        and i.list_number > 1 and i.returned_id = ${device.id}::uuid
+                        and i.returned_at > ${since})
+          and exists (select 1 from chat_queues q where q.conversation_id = c.id)
+          and ${host.store.visibleTo(device.accountId, sql`p.id`)}
+        order by c.last_message_at desc nulls last, c.id limit ${PEOPLE_TOLD}`,
+    'objects',
+  );
+  for (const { id } of people) await host.emit(tx, { t: 'chat_devices', u: id });
 }
 
 /** Whether a request that waits for this person is among those they find. */

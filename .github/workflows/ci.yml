@@ -56,17 +56,6 @@ jobs:
   core:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    services:
-      postgres:
-        # 17-alpine
-        image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
-        env:
-          # Reached by this one job alone, and gone with it.
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
-          --health-retries 20
     defaults:
       run:
         working-directory: packages/protected-core
@@ -118,9 +107,6 @@ jobs:
       - run: node check/node/check.mjs
       - run: node web/test/keys.mjs
       - run: node web/test/chats.mjs
-      - run: pnpm -w test:checks
-        env:
-          MESSAGING_TEST_SERVER: postgresql://postgres@localhost:5432/postgres
       - name: Write from one browser worker to another
         run: BROWSER="$(command -v google-chrome)" node web/test/run.mjs
       # Both built modules, so that nobody has to build them to try them.
@@ -132,6 +118,61 @@ jobs:
             packages/protected-core/check/dist
           if-no-files-found: error
           retention-days: 14
+
+  # The tests with the core as it was built above, in parts. The last part has every file that no other one names.
+  checks:
+    needs: core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # For the artifact of the run itself.
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: devices
+            files: core/devices.checks core/rest.checks
+          - part: chats
+            files: core/engine.checks core/lost.checks
+          - part: others
+            files: >-
+              --exclude=**/core/devices.checks.test.ts --exclude=**/core/rest.checks.test.ts
+              --exclude=**/core/engine.checks.test.ts --exclude=**/core/lost.checks.test.ts
+    services:
+      postgres:
+        # 17-alpine
+        image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          # Reached by this one job alone, and gone with it.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Get the built core
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --name "protected-core-$GITHUB_SHA" --dir packages/protected-core
+      - name: Test with it
+        env:
+          FILES: ${{ matrix.files }}
+          MESSAGING_TEST_SERVER: postgresql://postgres@localhost:5432/postgres
+        # Each word is an argument of its own, and no pattern is for the shell.
+        run: |
+          set -f
+          pnpm exec vitest run --config vitest.checks.config.ts $FILES
 
   # The two jobs for phones take long: on main they run when the core or this file changed, and always
   # for a version and by hand.

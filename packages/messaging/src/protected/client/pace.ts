@@ -13,6 +13,10 @@ export const CLIENT_PACE = {
   packagesAgainSeconds: 24 * 3_600,
   /** Tries of one text or change in a row while others are faster. Then it waits its turn. */
   triesInARow: 6,
+  /** So long a device that a passkey brought back waits for the others to let it in, before it begins anew. */
+  leftAloneSeconds: 60,
+  /** How often the copy is looked at right before a device is taken off, when the answer is lost each time. */
+  looksBeforeRemoval: 3,
   /**
    * Changes of a chat in a row that the server refused, or took and gave to nobody. Then the text that
    * waits for one is "not sent". Between them pass the waits of `retrySeconds`.
@@ -140,6 +144,14 @@ export const CLIENT_PACE = {
    */
   wordsAgainSeconds: 30 * 24 * 3_600,
   wordsAgainAtOnce: 50,
+  /**
+   * Somebody came back with a passkey: what they may not have read goes once more by itself, so many at once and
+   * so long after the ones before. A text that is written meanwhile waits for these few at most.
+   */
+  returnedAtOnce: 3,
+  returnedAgainSeconds: 20,
+  /** And so many of the newest for one return. The others say that they may not have been read. */
+  returnedMost: 200,
   /** So often a word goes once more because the other one missed something. */
   wordsAgainMost: 3,
   /**
@@ -187,6 +199,8 @@ export const CLIENT_PACE = {
   /** The server takes four with the front, and so many bytes together. */
   copyPiecesPerWrite: 2,
   copyWriteBytes: 128 * 1024,
+  /** So long the sealed copy may lack something of here before the person is told: most of it heals by itself. */
+  copyWaitsSeconds: 24 * 3_600,
   /** Looks at the copy after a return, in seconds since then. */
   copyLooksAfterReturn: [60, 300, 3_600, 6 * 3_600, 24 * 3_600, 7 * 24 * 3_600],
   copyLinesAtOnce: 200,

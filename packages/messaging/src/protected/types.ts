@@ -1056,6 +1056,11 @@ export type ProtectedContent =
       body: string | null;
       files: readonly ProtectedFile[];
       again?: readonly TextBefore[];
+      /**
+       * It goes once more by itself, for a device that came back with a passkey: when it was written. There it stands
+       * at that time. Without it, it is a text of now.
+       */
+      writtenAt?: UnixSeconds;
     } & Stored)
   /** `user`: the profile of a member. Where a press leads is built from kind, slug and id alone. */
   | {
@@ -1748,7 +1753,8 @@ export interface ProtectedCore {
 
     /**
      * The front as the server has it, null when there is none yet. An active device reads it before it
-     * writes its first one, and whenever another device was faster.
+     * writes its first one, and whenever another device was faster. An older one than the key names is taken
+     * as well, with `isBehind`, when this device has seen no newer one itself: nobody may have that one any more.
      *
      * Pieces this device made that this front does not name are in doubt from here on (`inDoubt` in `state`).
      */
@@ -1759,7 +1765,8 @@ export interface ProtectedCore {
     /**
      * Any piece at any time, in any order. `archive_older`: the front names a later one. A later one than the
      * front names counts as long as the device that wrote it is on the list. A piece of the former copy that
-     * `readFormer` opened is read as well.
+     * `readFormer` opened is read as well. Whatever in it is no object with a kind (`a`) is left out. What the
+     * others say was written by any device of the list, and is for the caller to check.
      */
     read(
       number: number,
@@ -1768,7 +1775,8 @@ export interface ProtectedCore {
     /**
      * A new piece, or a known one written again: `revision` is one more than the one before, 1 for the first.
      * It goes to the server in one request with the `front` that names it, and never without one. Without an
-     * answer, or after a refusal: `seen`, and `found` with what the server has.
+     * answer, or after a refusal: `seen`, and `found` with what the server has. `malformed`: one of the lines
+     * names no kind, or there is half a sign in it.
      */
     piece(
       input: { number: number; revision: number; lines: readonly ArchiveLine[] },

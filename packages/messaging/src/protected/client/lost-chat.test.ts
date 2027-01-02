@@ -382,7 +382,13 @@ describe('a text its author took back', () => {
     await ann.engine.sendAgain(pin);
     await hours(1, ann, ben);
     const now = await chatWith(ann, ben);
-    expect((await read(ben, ann)).filter((line) => line.includes('PIN'))).toHaveLength(2);
+    // Kept twice, and shown once.
+    const kept = async (): Promise<number> =>
+      (await ben.lines(await chatWith(ben, ann))).filter(
+        (line) => line.type === 'text' && JSON.stringify(line.content).includes('PIN'),
+      ).length;
+    expect(await kept()).toBe(2);
+    expect((await read(ben, ann)).filter((line) => line.includes('PIN'))).toHaveLength(1);
     const thread = await chatsOf(ann.engine).thread({
       chat: ann.shown(now),
       before: null,
@@ -395,6 +401,7 @@ describe('a text its author took back', () => {
     if (again?.type !== 'text') throw new Error('It was sent again.');
     await ann.engine.remove(now, again.message);
     await hours(2, ann, ben);
+    expect(await kept()).toBe(0);
     expect((await read(ben, ann)).filter((line) => line.includes('PIN'))).toEqual([]);
     expect((await read(ann, ben)).filter((line) => line.includes('PIN'))).toEqual([]);
   });

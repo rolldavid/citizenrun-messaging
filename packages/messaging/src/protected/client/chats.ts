@@ -13,6 +13,7 @@ import { isAlsoNamed, namesOf, noteNames } from './names.ts';
 import type { NamesView } from './names.ts';
 import { AskedError } from './one-of-many.ts';
 import type { Engine as AskedEngine, OneOfMany } from './one-of-many.ts';
+import { CLIENT_PACE } from './pace.ts';
 import { PostError } from './post.ts';
 import { StoreError } from './store.ts';
 import type { ChatOnScreen, LineStand } from './rows.ts';
@@ -186,9 +187,10 @@ export interface ProtectedChats {
   sync: (ask: null) => Promise<null>;
   /**
    * This chat is on the screen and the application in front. It is said when that begins, and every 30
-   * seconds while its last text waits for `no_protected_device`: the text then goes within that time once
-   * the other person has a device. For a group it is said every 30 seconds as long as it is there, its page or its
-   * texts: whoever has said yes is let in within that time. For any other chat it does nothing.
+   * seconds for as long as it is so. Frames may be lost: within that time a text that waits for
+   * `no_protected_device` goes once the other person has a device, what came is shown, somebody who came back
+   * with a passkey is let in, and so is whoever has said yes to a group. For a group its page counts as well as its
+   * texts. It costs one request each time.
    */
   inFront: (ask: { chat: ChatOnScreen }) => Promise<null>;
   /** A frame of the server: a chat has something new. */
@@ -366,16 +368,32 @@ export function chatsOf(engine: Engine): ProtectedChats {
     },
     stay: async () => ({ isLeaving: await engine.places.stay() }),
     async copy() {
-      const { recovery, isComing, isBehind, isDamaged, isFull, closed } =
-        await engine.places.copy();
+      const {
+        recovery,
+        isFilling,
+        isEmpty,
+        isComing,
+        isBehind,
+        isDamaged,
+        isFull,
+        closed,
+        ...rest
+      } = await engine.places.copy();
+      // Another word says so already, or there is none that anything could go into.
+      const mayWait =
+        !isFull && !['off', 'only_this_device', 'unfinished'].includes(recovery.state);
+      const since = mayWait ? rest.waitsSince : null;
+      const isLong = since !== null && engine.now() - since >= CLIENT_PACE.copyWaitsSeconds;
       const leaving = await engine.places.leavingPasskey();
       const own = (await core.lists.own(engine.now()))?.devices ?? [];
       const self = own.find(({ device }) => device === core.device.device);
       return {
-        state: recovery.state,
+        // "Ready" is said of all that is here, and not of a part.
+        state:
+          (isFilling || isLong || isEmpty) && recovery.state === 'ready' ? 'stale' : recovery.state,
         passkeys: recovery.passkeys.map((one) => ({ ...one, isLeaving: one.device === leaving })),
         needsTouch: self?.isNew === true && self.addedBy !== self.device,
-        ...{ isComing, isBehind, isDamaged, isFull, closed },
+        ...{ isComing, isBehind, isDamaged, isFull, closed, waitsSince: isLong ? since : null },
       };
     },
     comeBack: async ({ secret, gone }) => ({ passkey: await engine.places.comeBack(secret, gone) }),

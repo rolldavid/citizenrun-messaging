@@ -23,6 +23,7 @@ const KEYS_AT_ONCE = 5;
 const VERSIONS_MAX = 256;
 const ASIDE_SECONDS = 30 * 86_400;
 const PIECES_AT_ONCE = 512 * 1_024;
+const FRONTS_AT_ONCE = 128 * 1_024;
 
 type Key = { version: number; to: Uuid; sealed: Base64Url; goneAt: UnixSeconds | null };
 type Piece = CopyPieceRef & { data: Base64Url; by: Uuid };
@@ -283,23 +284,19 @@ export class OfficeCopies {
     }
   }
   /** A last front of somebody who has gone, and that the new keys do not name: the one before it counts again. */
-  #leaveFrontOfGone(
-    account: Uuid,
-    { pieces, former }: Copy,
-    named: number,
-    entries: readonly Base64Url[],
-  ): void {
+  #leaveFrontOfGone(account: Uuid, copy: Copy, named: number, entries: readonly Base64Url[]): void {
     const list = listedIn(kit().read(account, entries.map(bytesOf)));
     const isThere = (by: Uuid): boolean => list.some(({ device }) => device === by);
+    const { pieces } = copy;
     const front = pieces.get(0);
     if (front === undefined || isThere(front.by) || front.revision <= named) return;
-    const [back] = former
-      .filter(({ by, revision }) => isThere(by) || revision <= named)
+    const [back] = copy.former
+      .filter((one) => !isOfSame(one, front) && (isThere(one.by) || one.revision <= named))
       .toSorted((one, two) => two.key - one.key || two.revision - one.revision);
-    former.unshift(front);
     pieces.delete(0);
+    keepFront(copy, front);
     if (back === undefined) return;
-    former.splice(former.indexOf(back), 1);
+    copy.former = copy.former.filter((one) => one !== back);
     pieces.set(0, back);
   }
   #takeKeys(account: Uuid, copy: Copy, stay: readonly Uuid[]): void {
@@ -364,13 +361,14 @@ export class OfficeCopies {
         const versions = [...new Set(keys.map(({ version }) => version))].slice(0, KEYS_AT_ONCE);
         const first = keys.filter(({ version }) => versions.includes(version));
         const fronts = this.#frontsOf(copy, keys[0]?.version ?? 0, null);
+        const atOnce = givenAtOnce(fronts, copy.pieces.get(0), FRONTS_AT_ONCE);
         answers.push({
           ...state,
           copy: copy.id,
           keys: first.map((one) => this.#keyAnswer(account, one)),
           moreKeys: first.length < keys.length,
-          fronts: fronts.slice(0, 1).map(answerOf),
-          moreFronts: fronts.length > 1,
+          fronts: atOnce.map(answerOf),
+          moreFronts: atOnce.length < fronts.length,
           updatedAt: isoOf(copy.updatedAt),
           asideUntil: copy.asideAt === null ? null : isoOf(copy.asideAt + ASIDE_SECONDS),
           entries: copy.asideAt === null ? null : copy.entries,
@@ -400,10 +398,9 @@ export class OfficeCopies {
     },
     fronts: (account: Uuid, reader: CopyReader, id: Uuid, before: number) => {
       const { copy, keys } = this.#found(account, reader, id);
-      return {
-        fronts: this.#frontsOf(copy, keys[0]?.version ?? 0, before).map(answerOf),
-        more: false,
-      };
+      const fronts = this.#frontsOf(copy, keys[0]?.version ?? 0, before);
+      const atOnce = givenAtOnce(fronts, undefined, PIECES_AT_ONCE);
+      return { fronts: atOnce.map(answerOf), more: atOnce.length < fronts.length };
     },
     pieces: (account: Uuid, reader: CopyReader, id: Uuid, before: number, limit: number) => {
       const { copy, keys } = this.#found(account, reader, id);
@@ -455,8 +452,8 @@ export class OfficeCopies {
       for (const { number, revision, key, data } of pieces) {
         const before = copy.pieces.get(number);
         if (number === 0 && before !== undefined) {
-          const isOfThem = (one: Piece): boolean => one.key === before.key && one.by === before.by;
-          copy.former = [before, ...copy.former.filter((one) => !isOfThem(one))];
+          keepFront(copy, before);
+          copy.former = copy.former.filter((one) => !isOfSame(one, { key, by: device }));
         }
         copy.pieces.set(number, { number, revision, key, data, by: device });
       }
@@ -464,6 +461,22 @@ export class OfficeCopies {
       copy.updatedAt = this.#now();
     },
   };
+}
+/** Of one device under one key the last front alone is kept, as the real server does it. */
+const isOfSame = (one: Piece, { key, by }: Pick<Piece, 'key' | 'by'>): boolean =>
+  one.key === key && one.by === by;
+/** The one that counts and the kept ones of the newest key, and those of further keys while there is room for all. */
+function givenAtOnce(all: readonly Piece[], now: Piece | undefined, most: number): Piece[] {
+  const kept = all.filter((one) => one !== now);
+  const isFirst = (one: Piece): boolean => one === now || one.key === kept[0]?.key;
+  const upTo = ({ key }: Piece): number =>
+    all
+      .filter((one) => one === now || one.key >= key)
+      .reduce((sum, { data }) => sum + bytesOf(data).length, 0);
+  return all.filter((one) => isFirst(one) || upTo(one) <= most);
+}
+function keepFront(copy: Copy, front: Piece): void {
+  copy.former = [front, ...copy.former.filter((one) => !isOfSame(one, front))];
 }
 const answerOf = ({ number, revision, key, data }: Piece): CopyPieceAnswer => ({
   ...{ number, revision, key, data },

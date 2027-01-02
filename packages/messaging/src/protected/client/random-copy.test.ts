@@ -15,6 +15,8 @@ const [FROM = 1, COUNT = 40] = (process.env['PROTECTED_SEEDS'] ?? '')
   .split(':')
   .map(Number)
   .filter(Boolean);
+/** Seeds that found something once. They run with the first ones. */
+const FOUND = process.env['PROTECTED_SEEDS'] === undefined ? [100_030_055, 100_030_226] : [];
 const WRITE = 'POST /chat-copy/pieces';
 const TROUBLES = [
   [429, 'rate_limited'],
@@ -158,6 +160,8 @@ async function run(seed: number): Promise<void> {
   faults = 0;
   for (const device of [ben, ...alive()]) await open(device);
   for (let hour = 0; hour < 4; hour += 1) await world.pass(3_600);
+  // Nothing says that something waits while nobody works on it.
+  for (const device of alive()) expect((await device.engine.places.copy()).waitsSince).toBe(null);
   const truth = wordsIn(await ben.reads(chat));
   expect(truth).toEqual(expect.arrayContaining(['one', 'two']));
   expect(wordsIn(await ann.reads(chat))).toEqual(truth);
@@ -178,7 +182,8 @@ describe('a copy that two devices write over a bad server', () => {
     'brings every text back to a passkey alone',
     async () => {
       const failed: string[] = [];
-      for (let seed = FROM; seed < FROM + COUNT; seed += 1) {
+      const seeds = [...Array.from({ length: COUNT }, (_, at) => FROM + at), ...FOUND];
+      for (const seed of seeds) {
         await run(seed).catch((error: unknown) => {
           failed.push(`seed ${String(seed)}: ${error instanceof Error ? error.message : 'broke'}`);
         });
@@ -198,6 +203,6 @@ describe('a copy that two devices write over a bad server', () => {
         expect([what, (happened.get(what) ?? 0) > 0]).toEqual([what, true]);
       }
     },
-    Math.max(60_000, COUNT * 3_000),
+    Math.max(60_000, (COUNT + FOUND.length) * 3_000),
   );
 });

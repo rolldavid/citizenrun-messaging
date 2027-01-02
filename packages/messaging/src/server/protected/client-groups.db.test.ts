@@ -148,6 +148,20 @@ describe('a small private group', () => {
     expect(world.office.refused).toEqual([]);
   });
 
+  it('shows a text whose frame was lost within a minute while the group is on the screen', async () => {
+    const { world, chat, ann, ben } = await three();
+    world.office.hasFrames = false;
+    await ann.write(chat, 'nobody was told');
+    await world.pass(15);
+    world.office.hasFrames = true;
+    expect(await words(ben, chat)).toEqual([]);
+    for (let time = 0; time < 2; time += 1) {
+      await chatsOf(ben.engine).inFront({ chat: shownAs(chat) });
+      await world.pass(30);
+    }
+    expect(await words(ben, chat)).toEqual(['other: nobody was told']);
+  });
+
   it('shows the page of the invitation to whoever has not said yes on this device', async () => {
     const at = newWorld();
     const ann = await at.world.device('ann');

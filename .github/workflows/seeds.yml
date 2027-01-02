@@ -1,7 +1,8 @@
 name: seeds
 
-# The random test of two people over a server that lies, for as many seeds as are asked for. By hand
-# alone. A run that fails prints its seed and its steps; `PROTECTED_SEEDS=<seed>:1` runs it again.
+# The random tests: two people over a server that lies, and the sealed copy that two devices write. For as
+# many seeds as are asked for, and by hand alone. A run that fails prints its seed and its steps;
+# `PROTECTED_SEEDS=<seed>:1` runs it again.
 
 on:
   workflow_dispatch:
@@ -12,6 +13,10 @@ on:
         type: number
       count:
         description: How many in each of the ten parts, with the core of tests
+        default: 1000
+        type: number
+      copy:
+        description: How many in each of the ten parts, of the sealed copy that two devices write
         default: 1000
         type: number
       real:
@@ -27,6 +32,7 @@ permissions:
 env:
   FROM: ${{ inputs.from }}
   COUNT: ${{ inputs.count }}
+  COPY: ${{ inputs.copy }}
   REAL: ${{ inputs.real }}
 
 jobs:
@@ -92,6 +98,11 @@ jobs:
         run: |
           export PROTECTED_SEEDS="$((FROM + PART * COUNT)):$COUNT"
           pnpm exec vitest run --silent=false packages/messaging/src/protected/client/random-server.test.ts
+      - name: The sealed copy, with the core of tests
+        if: ${{ !cancelled() && inputs.copy > 0 }}
+        run: |
+          export PROTECTED_SEEDS="$((FROM + PART * COPY)):$COPY"
+          pnpm exec vitest run --silent=false packages/messaging/src/protected/client/random-copy.test.ts
       # The artifact of this very run, made from the same commit.
       - name: Get the built core
         if: ${{ !cancelled() && inputs.real > 0 }}

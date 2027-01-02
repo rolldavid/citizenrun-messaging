@@ -264,6 +264,26 @@ describe('a server that fails on everything of a kind', () => {
     const last = await Promise.all(others.map(async (one) => (await ann.reads(one.chat)).at(-1)));
     expect(last).toEqual(others.map(() => 'other: to Ann'));
   });
+
+  it('is asked for one row of chats in a round once three rounds have failed', async () => {
+    const { ann, others } = await crowd(true);
+    world.office.hasFrames = false;
+    eves = { chat: '', account: '' };
+    const asked = new Map<number, number>();
+    way = (route, answer) => {
+      if (route !== 'POST /chat-queues/envelopes') return answer;
+      asked.set(world.office.now, (asked.get(world.office.now) ?? 0) + 1);
+      return fail();
+    };
+    for (const one of others) await one.who.write(one.chat, 'to Ann');
+    isBad = true;
+    await ann.engine.sync();
+    await world.pass(600);
+    // A round in which everything still rested lies between the first two and the next three.
+    const later = [...asked.values()].slice(5);
+    expect(later.filter((count) => count > CLIENT_PACE.faultsInARow)).toEqual([]);
+    expect(asked.size).toBeGreaterThan(6);
+  });
 });
 
 describe('a list of chats with a row that names no chat', () => {

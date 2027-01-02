@@ -20,6 +20,8 @@ export type Failing =
   | 'accepting'
   | 'leaving'
   | 'gathering'
+  /** Whether a passkey has brought somebody back is looked up. The chat itself goes on. */
+  | 'returned'
   /** What stands in a chat the server names no more is asked for. */
   | 'lost'
   | 'reading'

@@ -66,9 +66,15 @@ export type ChatRow = {
    * known at that time.
    */
   isCopyCleared?: boolean;
+  /** The sealed copy has said whose chat this is, and not the server alone. */
+  isOfCopy?: boolean;
+  /** Since when a text here waits for another own device to let this one in. */
+  aloneSince?: UnixSeconds | null;
   /** The version of its people's lists this device has read, and the newest it heard of. */
   lists: number;
   newestLists: number;
+  /** The version of the lists in which this device has looked for somebody who came back with a passkey. */
+  lookedLists?: number;
   /** The lowest number the server takes for the next period, after a restore; missing or null: one more. */
   nextPeriod?: number | null;
   /** A text came since the keys of the chat were renewed. */
@@ -84,6 +90,15 @@ export type ChatRow = {
   last: LastLine | null;
   /** Something of this person may be on its way there. */
   hasOutgoing: boolean;
+  /** Texts here are to go once more by themselves (`goesTo`), the next of them at this time. */
+  goesOnAt?: UnixSeconds | null;
+  /** When the newest text of somebody else was written that was deleted with the conversation: for the copy. */
+  clearedAt?: UnixSeconds | null;
+  /**
+   * The same as the copy said it to a device that came back: up to there a device of before had everything. What
+   * was deleted here since is known by its name alone, for an older text may come after a newer one.
+   */
+  clearedThen?: UnixSeconds | null;
   unread: number;
   readPlace: number;
   /** The newest text of somebody else that this device holds. */
@@ -424,6 +439,12 @@ export type TextRow = {
   sentAgainAs?: Uuid;
   /** Its author has sent it before, and the text from then is shown here. This one is not. */
   isRepeat?: true;
+  /** The order of its line, where that is not its place in the chat: it was written long before it came there. */
+  standsAt?: number;
+  /** Of an own text: it is to go once more by itself, for this device that came back with a passkey. */
+  goesTo?: Uuid;
+  /** The devices for which it has gone so, under this id or one before. */
+  wentTo?: readonly Uuid[];
   /** Where it stands in its chat while it waits to go once more: there again, should it not go. */
   stood?: {
     chat: Uuid;
@@ -450,9 +471,30 @@ export function withoutGivenPlace(line: TextRow): TextRow {
 }
 /** Nobody can say any more from which device a text of the sealed copy came. */
 export const NO_DEVICE: Uuid = '00000000-0000-0000-0000-000000000000';
+/** Where a text stands in its chat, and not on the screen. */
+export const placeIn = ({ order, line }: { order: number; line: TextRow }): number =>
+  line.standsAt === undefined ? order : (line.place ?? order);
+/** It goes no more by itself. */
+export function staysHere(line: TextRow): TextRow {
+  const row = { ...line };
+  delete row.goesTo;
+  return row;
+}
+/** A little below the one it stands for, or below the line before it. */
+export const BELOW = 0.000_01;
 export const AGAIN = 'again';
 /** Under which id somebody has sent a text a second time that is not here. */
 export const keyOfAgain = (by: Uuid, message: Uuid): string => `${AGAIN}/${by}/${message}`;
+/** The note that a text was deleted here with its conversation, by the name of the text. */
+export const DELETED = 'deleted';
+export const keyOfDeleted = (account: Uuid, message: Uuid): string =>
+  `deleted/${account}/${message}`;
+export function textOfDeleted(key: string): { from: Uuid; message: Uuid } | null {
+  const [, from, message] = key.split('/');
+  return from === undefined || message === undefined ? null : { from, message };
+}
+/** In such a note: it came from the copy, where it has no hash. */
+export const OF_THE_COPY = true;
 /** A text that was sent a second time is shown once. */
 export const isOnScreen = ({ sentAgainAs, isRepeat }: TextRow): boolean =>
   sentAgainAs === undefined && isRepeat !== true;

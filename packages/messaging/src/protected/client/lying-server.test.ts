@@ -931,6 +931,35 @@ describe('what was read', () => {
     expect(await listOf(ben)).toHaveLength(1);
   });
 
+  it('stays on her phone when a browser deletes it as the chat of somebody else', async () => {
+    const { ann, ben, eve } = await people();
+    const chat = await ann.engine.begin(eve.account);
+    await ann.write(chat, 'for eve');
+    await eve.engine.sync();
+    await eve.engine.accept(chat);
+    await eve.write(chat, 'from eve');
+    await ann.engine.places.addPasskey(ann.touch(1));
+    await world.pass(600);
+    ann.kill();
+    eve.kill();
+    // The browser hears of the chat from the server alone, and only then from the copy.
+    lieTo(ann, { queue: (queue) => ({ ...queue, person: ben.account, isRequest: false }) });
+    world.office.fault = (route) => (route === 'GET /chat-copy/pieces' ? 'lost' : null);
+    const fresh = await world.device('ann', 'New browser');
+    await fresh.engine.places.comeBack(fresh.touch(1), null);
+    await world.pass(60);
+    world.office.fault = () => null;
+    await world.pass(3_700);
+    const [named] = await listOf(fresh);
+    expect(named?.other).toBe(ben.account);
+    await chatsOf(fresh.engine).deleteChat({ chat: fresh.shown(chat) });
+    await world.pass(600);
+    lies = null;
+    await ann.restart();
+    await world.pass(600);
+    expect(await ann.reads(chat)).toEqual(['me: for eve', 'other: from eve']);
+  });
+
   it('stays when the server does not name the chat any more', async () => {
     const { ann, ben } = await people();
     const chat = await ann.engine.begin(ben.account);
@@ -1082,6 +1111,11 @@ describe('at the door', () => {
     const other = isNew ? dora : eve;
     const wrong = isNew ? await ann.engine.begin(dora.account) : chats.hers;
     const before = isNew ? [] : await eve.reads(chats.hers);
+    // She has heard of a newer list of his, and has to ask for it before anything is encrypted.
+    await ann.engine.kept.move((move) => {
+      move.changeChat(chats.his, { newestLists: ann.chat(chats.his).lists + 1 });
+      return Promise.resolve();
+    });
     world.office.fault = (_route, device) => (device === ann.id ? 'lost' : null);
     const message = await ann.write(chats.his, 'for ben only');
     await ann.engine.kept.move(async (move) => {
