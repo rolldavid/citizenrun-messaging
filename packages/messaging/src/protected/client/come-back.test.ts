@@ -85,13 +85,19 @@ describe('somebody who comes back with a passkey', () => {
     expect(chats.map(({ isRequest }) => isRequest).toSorted()).toEqual([false, true]);
   });
 
-  it.each([false, true])(
-    'may delete a conversation before its texts are there, and it stays deleted (the chat was lost: %s)',
-    async (isLost) => {
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    'may delete a conversation before its texts are there, and it stays deleted (the chat was lost: %s, his application is open: %s)',
+    async (isLost, isOpen) => {
       const { ann, ben, chat } = await talk();
       // What is of today goes again under its own id when a chat is lost.
       await world.pass(2 * 86_400);
       ann.kill();
+      if (!isOpen) ben.kill();
       world.office.fault = (route) => (route === 'GET /chat-copy/pieces' ? 'lost' : null);
       const fresh = await world.device('ann', 'New browser');
       await fresh.engine.places.comeBack(fresh.touch(1), null).catch(() => undefined);
@@ -101,8 +107,12 @@ describe('somebody who comes back with a passkey', () => {
         route === 'GET /chat-copy/pieces' && answered++ > 0 ? 'lost' : null;
       await fresh.engine.sync();
       await world.settled();
-      expect(await fresh.reads(chat)).toEqual([]);
+      // His device hears at once that she is back, and sends once more what she has not answered. The copy brings
+      // neither that text nor the first one.
+      expect(await fresh.reads(chat)).toEqual(isOpen ? ['other: two'] : []);
       await fresh.engine.deleteChat(fresh.shown(chat));
+      expect(await fresh.reads(chat)).toEqual([]);
+      if (!isOpen) await ben.restart();
       if (isLost) {
         // The chat that follows it knows as well that it was deleted.
         world.office.chats.delete(chat);
@@ -111,7 +121,9 @@ describe('somebody who comes back with a passkey', () => {
       }
       world.office.fault = () => null;
       await world.pass(3_600);
-      const mine = isLost ? ['me: from now on'] : [];
+      // No text comes back. When his application was closed, what he sent once more came after she had deleted the
+      // conversation: it is not shown, but he had written in the chat that was lost, and a line says that it began anew.
+      const mine = isLost ? [...(isOpen ? [] : ['(restarted)']), 'me: from now on'] : [];
       expect(await fresh.reads(chat)).toEqual(mine);
       await ben.write(chat, 'three');
       await world.pass(600);
