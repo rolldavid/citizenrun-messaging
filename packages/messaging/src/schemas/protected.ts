@@ -82,6 +82,8 @@ export const ProtectedTextBodySchema = named(
     removeHash: hash,
     // Each file may have a small picture of its own.
     files: z.array(id).max(2 * PROTECTED_LIMITS.filesPerText),
+    /** It is no word to anybody: nobody is woken. */
+    isQuiet: z.boolean().optional(),
   }),
 );
 

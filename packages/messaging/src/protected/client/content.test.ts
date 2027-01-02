@@ -30,6 +30,7 @@ describe('what another device wrote', () => {
       { t: 'remove', message: ID, mark: null },
       { t: 'remove', message: ID, mark: MARK },
       { t: 'group_name', name: 'Neighbors' },
+      { t: 'group_name', name: 'Neighbors', isNew: true },
       { t: 'leave' },
     ]) {
       expect(readContent({ ...content, ...more }, 0)).toEqual(content);

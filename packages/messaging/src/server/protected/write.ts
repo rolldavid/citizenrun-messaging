@@ -53,6 +53,8 @@ export type TextIn = {
   sendNumber: number;
   removeHash: Hash;
   files: readonly Uuid[];
+  /** By the word of the device that wrote it: nobody is woken for it. */
+  isQuiet?: boolean | undefined;
 };
 
 export type InvitationIn = {
@@ -481,7 +483,9 @@ export function protectedWrites(
       await emitQueue(tx, host, queue, { place: stored.place, isText: true });
       if (!may.isRequest) {
         const { id, kind } = queue;
-        await host.wake(tx, { queueId: id, kind, place: stored.place, from: device.accountId });
+        if (text.isQuiet !== true) {
+          await host.wake(tx, { queueId: id, kind, place: stored.place, from: device.accountId });
+        }
       }
     }
     return stored;

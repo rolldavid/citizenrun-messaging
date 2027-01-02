@@ -101,8 +101,8 @@ export interface ProtectedChats {
     people: readonly { account: Uuid; handle: string; name: string }[];
   }) => Promise<null>;
   /**
-   * What the server calls the room of a private group, whenever it names it. `GroupView.name` gives it back once the
-   * server does not. Of a room without a chat here nothing is kept.
+   * What the server calls the room of a private group, whenever it names it. A group is called what is signed in it,
+   * and this is given back only where nothing is. Of a room without a chat here nothing is kept.
    */
   sawGroup: (ask: { room: Uuid; name: string }) => Promise<null>;
   numbers: (ask: { person: Uuid }) => Promise<NumbersView>;
@@ -210,6 +210,8 @@ export interface ProtectedChats {
    */
   beginGroup: (ask: {
     room: Uuid;
+    /** As the person has typed it, and the room took it. */
+    name: string;
     chosen: readonly Uuid[];
     people: readonly Uuid[];
   }) => Promise<ChatOnScreen>;

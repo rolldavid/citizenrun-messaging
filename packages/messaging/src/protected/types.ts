@@ -1079,7 +1079,11 @@ export type ProtectedContent =
    * version, it counts in a chat of two and not in a group.
    */
   | { t: 'remove'; message: Uuid; mark?: Hash | null }
-  | { t: 'group_name'; name: string }
+  /**
+   * What a group is called, signed by somebody in it. It follows each change that lets somebody in, for whoever came
+   * with it. `isNew`: the group is called so from here on.
+   */
+  | { t: 'group_name'; name: string; isNew?: boolean }
   /** This person leaves; any other device takes the devices out. */
   | { t: 'leave' }
   /** "I'll help", sent by the helper's own device. */
@@ -2205,6 +2209,8 @@ export type TextBody = {
   lists: number;
   removeHash: Hash;
   files: readonly Uuid[];
+  /** It is no word to anybody: the server wakes nobody for it. */
+  isQuiet?: boolean | undefined;
 };
 export type EnvelopeAnswer = {
   place: number;

@@ -190,12 +190,19 @@ export type ChatRow = {
    * the newest list of theirs that is known here.
    */
   letInBy?: Uuid | null;
-  /** The same: of each person the device whose text or change this one has opened last, since it was let in. */
-  signers?: readonly DeviceRef[];
+  /** The same: the names of the group that were signed in it since this device was let in, of each person the last. */
+  signed?: readonly SignedName[];
   /** The same: the person has said yes to an invitation, and nothing shows yet that this is the group of it. */
   saidYes?: boolean;
   /** With it: who stood there then as the one who has let this one in. Being let in by them is what was agreed to. */
   agreedTo?: Uuid | null;
+  /** The same: the yes was to another name than the one that is signed here, or to somebody else. It is asked again. */
+  isOther?: boolean;
+  /**
+   * Of a group: somebody else has let people in, and has not signed its name for them. From then on a device of
+   * whoever leads does.
+   */
+  nameFrom?: UnixSeconds | null;
   /** Of a group: whom this person has invited, as long as the keys have them as invited. Their device goes first. */
   invitedHere?: readonly Uuid[];
   /** Of a group: who was invited by somebody else and has said yes, and since when this device knows. */
@@ -218,6 +225,8 @@ export type ChatRow = {
   /** Of a group that was not begun yet: the room had other people than it was to begin with. */
   isRoomOther?: boolean;
 };
+/** What a group is called, by the word of a device in it. `isNew`: from there on. */
+export type SignedName = DeviceRef & { name: string; isNew: boolean };
 /** Who leads a group and who is asked in. Everybody else in it is a member. */
 export type GroupRoles = {
   owner: Uuid | null;
@@ -308,9 +317,10 @@ export const isInAgain = (
 /** Nothing of a yes is left. */
 export const NO_YES: Partial<ChatRow> = {
   letInBy: null,
-  signers: [],
+  signed: [],
   saidYes: false,
   agreedTo: null,
+  isOther: false,
 };
 export const isShutGroup = ({ kind, status, waitsForYes }: ChatRow): boolean =>
   kind === 'group' && status !== null && waitsForYes;

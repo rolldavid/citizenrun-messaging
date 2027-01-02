@@ -1,24 +1,28 @@
 import type { RosterMember, Uuid } from '../types.ts';
 import { isShutGroup } from './rows.ts';
-import type { ChatOnScreen, ChatRow, GroupRoles } from './rows.ts';
+import type { ChatOnScreen, ChatRow, GroupRoles, SignedName } from './rows.ts';
 
 // What a screen draws of a private group beside the chat itself, and what it may say about one. Names, pictures
-// and the name of the group are the application's, from the room: here are account ids alone.
+// are the application's: here are account ids alone. The name of a group is signed by those who are in it.
 
 /** What the person of this device has just chosen with a press. Never filled from an answer of the server. */
 export type GroupAct =
-  | { do: 'invite'; chat: ChatOnScreen; people: readonly Uuid[] }
+  /** `name`: what the page of the group called it. It counts only where nobody has signed a name yet. */
+  | { do: 'invite'; chat: ChatOnScreen; people: readonly Uuid[]; name?: string }
+  /** Another name for the group, by whoever leads. Each device signs it once the room has taken it. */
+  | { do: 'rename'; chat: ChatOnScreen; name: string }
   /** Also an invitation that is taken back. */
   | { do: 'remove'; chat: ChatOnScreen; people: readonly Uuid[] }
   | { do: 'role'; chat: ChatOnScreen; person: Uuid; role: 'admin' | 'member' }
   /** The one who led is an admin from then on. */
   | { do: 'handOver'; chat: ChatOnScreen; person: Uuid }
   /**
-   * "Join". `inviter`: whose name stood there. The yes counts by itself for the group one of their devices has let
-   * this one into, or has signed something in since. `letInBy`: what the page's stand said, null included. Where
-   * somebody else stood there by name, the yes is one to being let in by them, and by nobody else.
+   * "Join". `name`: of the group, as it stood there: `GroupView.name`, and where that was null the room's.
+   * `inviter`: whose name stood there. The yes counts by itself for a group in which one of their devices has signed
+   * that very name since this one was let in. `letInBy`: what the page's stand said, null included. Where somebody
+   * else stood there by name, the yes is one to them as well, and to nobody else.
    */
-  | { do: 'join'; room: Uuid; inviter: Uuid; letInBy: Uuid | null }
+  | { do: 'join'; room: Uuid; name: string; inviter: Uuid; letInBy: Uuid | null }
   /** "Not now", and with it the keys of a group that somebody put this person into go from this device. */
   | { do: 'decline'; room: Uuid };
 
@@ -31,8 +35,9 @@ export type GroupView = {
   /** Without the invited. Null as long as `role` is: the page has the room's number then. */
   count: number | null;
   /**
-   * What `sawGroup` was told last. Null: nothing yet. For a group the server names no more; while it does, the
-   * name of the room is the one to show.
+   * What the group is called, signed by those who lead it. This is the one to show, whatever the server calls the
+   * room. While `stand` is `invited` or `joining`: as the person in `letInBy` has signed it, and null before they
+   * have. Null: nobody has signed one that this device knows of, and the name of the room is all there is.
    */
   name: string | null;
 };
@@ -41,9 +46,11 @@ export type GroupView = {
 export type GroupStand =
   /**
    * The page of the invitation, also for whoever was out and is put in again. Nothing of the group is given out.
-   * `letInBy`: whose device has let this one in. Null before anybody did, and where nobody can say. Somebody else
-   * than who invited stands on the page by name, also after "Join": it asks once more then, and goes on by itself
-   * as soon as a device of whoever invited has signed something in the group.
+   * `letInBy`: whose device has let this one in, or who of those that lead has signed the name of the group where that
+   * one has not. Null before anybody did, and where nobody can say. Somebody else than who invited stands on the page
+   * by name, also after "Join": it asks once more then, and goes on by itself as soon as a device of whoever invited
+   * has signed the name that was on the page. It asks once more as well when the name that is signed is another one
+   * than the person has said yes to: `GroupView.name` has it.
    */
   | { is: 'invited'; letInBy: Uuid | null }
   /** This person has left and it is done, or was taken out. What they read until then stays. */
@@ -53,8 +60,8 @@ export type GroupStand =
   /** The room has no encrypted group yet: its owner's device begins one (`beginGroup`). For others: `joining`. */
   | { is: 'notBegun' }
   /**
-   * The person said yes, and no device of the group has let this one in yet, or nobody can say whose did. It comes
-   * by itself.
+   * The person said yes, and no device of the group has let this one in yet, or nobody can say whose did, or the name
+   * of the group is still on its way. It comes by itself.
    */
   | { is: 'joining' }
   /**
@@ -143,6 +150,19 @@ export const roleIn = (
 ): NonNullable<GroupView['role']> =>
   account === owner ? 'owner' : admins.includes(account) ? 'admin' : 'member';
 
+/**
+ * Who stands on the page of an invitation, and the name of the group by their word: whoever has let this device in,
+ * or somebody who leads when that one has signed no name.
+ */
+export function standsFor({ letInBy = null, signed = [], group }: ChatRow): {
+  letInBy: Uuid | null;
+  name: string | null;
+} {
+  const isLed = ({ account }: SignedName): boolean =>
+    group !== undefined && roleIn(group, account) !== 'member';
+  const by = signed.find(({ account }) => account === letInBy) ?? signed.findLast(isLed);
+  return by === undefined ? { letInBy, name: null } : { letInBy: by.account, name: by.name };
+}
 function standIn(row: ChatRow): GroupStand {
   const { status, waitsForYes, isOutside, isLeaving, isNew, trouble } = row;
   // Whoever has come in again since is asked no more how they went before.
@@ -151,8 +171,8 @@ function standIn(row: ChatRow): GroupStand {
   const out: GroupStand = { is: 'out', how: hasLeft ? 'left' : 'removed' };
   if (isOutside === true || (row.refusedAt ?? null) !== null) return out;
   if (status !== null && waitsForYes) {
-    const { letInBy = null, saidYes = false } = row;
-    return saidYes && letInBy === null ? { is: 'joining' } : { is: 'invited', letInBy };
+    const isAgreed = row.saidYes === true && row.isOther !== true;
+    return isAgreed ? { is: 'joining' } : { is: 'invited', letInBy: standsFor(row).letInBy };
   }
   const { asked = null, declined = [] } = row;
   const is = asked?.answer === 'no' ? 'unanswered' : 'asked';
@@ -176,11 +196,13 @@ export function groupView(row: ChatRow, self: Uuid): GroupView {
   const { status, group = null, people, isNew } = row;
   // What a group says of itself is no word of whoever invited: the page has what the room says.
   const isIn = (status !== null || isNew) && group !== null && !isShutGroup(row);
+  const stand = standIn(row);
+  const isShut = isShutGroup(row) && stand.is !== 'out';
   return {
-    stand: standIn(row),
+    stand,
     role: isIn ? roleIn(group, self) : null,
     leads: isIn ? group.owner : null,
     count: isIn ? people.length : null,
-    name: row.roomName ?? null,
+    name: isShut ? standsFor(row).name : (row.name ?? row.roomName ?? null),
   };
 }

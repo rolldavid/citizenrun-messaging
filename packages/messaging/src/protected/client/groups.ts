@@ -7,6 +7,7 @@ import type {
   ChatRequest,
   ChatStatus,
   DeviceRef,
+  OpenedChange,
   ProtectedContent,
   ProtectedCore,
   Role,
@@ -15,7 +16,7 @@ import type {
 } from '../types.ts';
 import { questionOf, questionOfPeriod, questionOfRoom, stillAsked } from './group-questions.ts';
 import type { Differs, GroupAsked } from './group-questions.ts';
-import { groupView, roleIn, rolesIn } from './group-views.ts';
+import { groupView, roleIn, rolesIn, standsFor } from './group-views.ts';
 import type { GroupAct, GroupPeople, GroupQuestion, GroupView } from './group-views.ts';
 import type { Kept, Move } from './kept.ts';
 import { AskedError } from './one-of-many.ts';
@@ -31,7 +32,7 @@ import {
   pressNote,
   yesNote,
 } from './rows.ts';
-import type { ChatOnScreen, ChatRow, PressedElsewhere } from './rows.ts';
+import type { ChatOnScreen, ChatRow, PressedElsewhere, SignedName } from './rows.ts';
 
 // Private groups. The room says who belongs into one, and that is the server's word: the keys take nobody in and
 // give no role by it alone. So what the person of this device has chosen is noted here, before the room hears
@@ -68,13 +69,17 @@ const NOBODY_ASKS: Asking = { head: 0, devices: [] };
 /** The keys of a device, by what is in them. */
 const nameOf = ({ device, package: bytes }: DevicePackage): string => `${device} ${bytes.join()}`;
 /** A yes to an invitation that was pressed here. */
-type Yes = { act: Uuid; inviter: Uuid };
+type Yes = { act: Uuid } & Pick<Extract<GroupAct, { do: 'join' }>, 'inviter' | 'name'>;
 type PressInGroup = Exclude<GroupAct, { room: Uuid }>;
+/** One that is about people. The name is about nobody. */
+type PressOnPeople = Exclude<PressInGroup, { do: 'rename' }>;
 const peopleIn = (made: PressInGroup): readonly Uuid[] =>
-  'people' in made ? made.people : [made.person];
+  'people' in made ? made.people : 'person' in made ? [made.person] : [];
+/** A name as the room keeps it. */
+const lineOf = (name: string): string => name.normalize('NFC').replace(/\s+/gu, ' ').trim();
 
 /** What the person does with a yes, as if they had pressed it themselves. */
-function actsOf(question: GroupQuestion, chat: ChatOnScreen): PressInGroup[] {
+function actsOf(question: GroupQuestion, chat: ChatOnScreen): PressOnPeople[] {
   const { lead, comeIn, admins, noAdmins } = question;
   const gets = (role: 'admin' | 'member') => (person: Uuid) =>
     ({ do: 'role', chat, person, role }) as const;
@@ -222,6 +227,7 @@ export class Groups {
   /** Keeps the group, and begins it. It stands here before the first request, so a lost one loses nothing. */
   async begin(ask: {
     room: Uuid;
+    name: string;
     chosen: readonly Uuid[];
     people: readonly Uuid[];
   }): Promise<ChatOnScreen> {
@@ -236,6 +242,7 @@ export class Groups {
         const isMine = { isNew: true, isAccepted: true, waitsForYes: false };
         move.putChat({ ...newChat(chat, 'group'), ...isMine, room, group, people: [self] });
       }
+      this.#isCalled(move, chat, ask.name);
       if (known === null || known.isNew) {
         const inside = people.filter((one) => one !== self);
         const named: Room = {
@@ -266,6 +273,15 @@ export class Groups {
       const chat = this.#with.shownAs(made.chat);
       await this.#kept.move(async (move) => {
         this.#mustBeAllowed(move.chat(chat), made);
+        if (made.do === 'rename') {
+          this.#note(move, act, {
+            ...made,
+            chat: { kind: 'group', chat },
+            name: lineOf(made.name),
+          });
+          return;
+        }
+        if (made.do === 'invite' && made.name !== undefined) this.#isCalled(move, chat, made.name);
         await this.#press(move, act, chat, made);
       });
       return { act };
@@ -274,12 +290,12 @@ export class Groups {
     await this.#kept.move(async (move) => {
       // The last word about an invitation is the one that counts. Who invited stays, when the page named somebody
       // else by then.
-      let noted = made;
+      let noted: GroupAct = made.do === 'join' ? { ...made, name: lineOf(made.name) } : made;
       for (const one of before) {
         if ('chat' in one.made || one.made.room !== made.room) continue;
         this.#forget(move, one.act);
         if (made.do === 'join' && made.letInBy !== null && one.made.do === 'join') {
-          noted = { ...made, inviter: one.made.inviter };
+          noted = { ...made, name: lineOf(made.name), inviter: one.made.inviter };
         }
       }
       this.#note(move, act, noted);
@@ -295,7 +311,7 @@ export class Groups {
     if (made.do === 'join') this.#with.sync();
     return { act };
   }
-  async #press(move: Move, act: Uuid, chat: Uuid, made: PressInGroup): Promise<void> {
+  async #press(move: Move, act: Uuid, chat: Uuid, made: PressOnPeople): Promise<void> {
     const people = peopleIn(made);
     const { takenOut = [] } = move.chat(chat) ?? {};
     await this.#endActs(move, chat, people, made.do);
@@ -408,7 +424,9 @@ export class Groups {
     const isAllowed =
       role === 'owner' ||
       (role === 'admin' &&
-        (made.do === 'invite' || (made.do === 'remove' && !made.people.some(isOwners))));
+        (made.do === 'invite' ||
+          made.do === 'rename' ||
+          (made.do === 'remove' && !made.people.some(isOwners))));
     if (!isAllowed) throw new AskedError('not_allowed');
   }
 
@@ -438,6 +456,8 @@ export class Groups {
       const { made } = noted;
       const chat = this.#with.shownAs(made.chat);
       this.#with.lookAt(chat);
+      if (made.do === 'rename')
+        await this.#kept.move((move) => this.#renames(move, chat, made.name));
       if (made.do === 'remove') {
         const { people } = made;
         await this.#kept.move(async (move) => {
@@ -469,7 +489,7 @@ export class Groups {
     move.changeChat(chat, {
       ...{ status: null, pending: null, outside: { period, place }, trouble: null },
       ...{ isOutside: true, refusedAt: null, asked: null, declined: [], unread: 0 },
-      roomName: row.hasBeenIn === true ? (row.roomName ?? null) : null,
+      ...{ name: null, roomName: row.hasBeenIn === true ? (row.roomName ?? null) : null },
       last: last !== null && last.place < enteredAt ? last : null,
     });
   }
@@ -539,7 +559,7 @@ export class Groups {
       if (!row.waitsForYes) {
         const { place } = row.status;
         move.changeChat(chat, { leftAt: place });
-        await this.#with.tellOthers(move, leftNote(chat, place, row.roomName ?? null));
+        await this.#with.tellOthers(move, leftNote(chat, place, row.name ?? row.roomName ?? null));
       }
       if (row.waitsForYes || row.people.length < 2) return false;
       await this.#with.put(move, chat, message, { t: 'leave' });
@@ -558,14 +578,86 @@ export class Groups {
     throw new PostError('no_answer');
   }
 
-  /** What the room of a group is called. Kept for when the server does not say it any more. */
+  /** What the room of a group is called. Kept for when the server does not say it any more, and nobody signs it. */
   async called({ room, name }: { room: Uuid; name: string }): Promise<void> {
-    await this.#kept.move((move) => {
+    await this.#kept.move(async (move) => {
       const row = this.#chatOf(room);
-      const isNew = row !== null && row.roomName !== name && !isPassedGroup(row);
-      if (isNew) move.changeChat(row.chat, { roomName: name });
-      return Promise.resolve();
+      if (row === null || row.roomName === name || isPassedGroup(row)) return;
+      move.changeChat(row.chat, { roomName: name });
+      // The person has called it so here, and the answer of the room was lost.
+      await this.#renames(move, row.chat, lineOf(name));
     });
+  }
+
+  // The name of a group. It is signed by those who are in it, for the server could say of one that it is another.
+
+  /** Only where nobody has signed another one. */
+  #isCalled(move: Move, chat: Uuid, name: string): void {
+    if (move.chat(chat)?.name === null) move.changeChat(chat, { name: lineOf(name) });
+  }
+  async #signs(move: Move, chat: Uuid, isNew: boolean, name: string | null): Promise<void> {
+    if (name === null) return;
+    const content = { t: 'group_name', name, ...(isNew ? { isNew } : {}) } as const;
+    await this.#with.put(move, chat, this.#with.newMessageId(), content);
+    this.#with.syncIn(1);
+  }
+  /** The person has pressed that, and the room has taken it. Once. */
+  async #renames(move: Move, chat: Uuid, name: string): Promise<void> {
+    for (const { act, made } of await this.#acts()) {
+      if (made.do !== 'rename' || made.name !== name) continue;
+      if (this.#kept.chatOf(made.chat.chat) !== chat) continue;
+      this.#forget(move, act);
+      await this.#signs(move, chat, true, name);
+    }
+  }
+  /** Within the move in which this device has begun it. `isShared`: another device is in it already. */
+  async begun(
+    move: Move,
+    chat: Uuid,
+    roster: OpenedChange['roster'],
+    isShared: boolean,
+  ): Promise<void> {
+    await this.rolesMoved(move, chat, roster, this.#self);
+    if (isShared) await this.#signs(move, chat, false, move.chat(chat)?.name ?? null);
+  }
+  /**
+   * A change is in the group. Whoever came with it is told the name by who has let them in, and also by who has
+   * invited them: without that no yes counts. What a device has signed that is off the list is worth nothing any more,
+   * so the person's others sign it. And where the one who had to has not, somebody else who leads does.
+   */
+  async changed(move: Move, chat: Uuid, change: OpenedChange): Promise<void> {
+    const { by, isOwn, added, removed, roster } = change;
+    const { invitedHere = [] } = move.chat(chat) ?? {};
+    if (roster.length > 0) await this.rolesMoved(move, chat, roster, by.account);
+    const row = move.chat(chat);
+    if (row === null || row.waitsForYes) return;
+    const self = this.#self;
+    const isIn = (one: Uuid): boolean =>
+      roster.some(({ account, role }) => account === one && role !== null && role !== 'invited');
+    const isMine = isOwn ? added.length > 0 : by.account !== self && invitedHere.some(isIn);
+    if (isMine || removed.some(({ account }) => account === self)) {
+      await this.#signs(move, chat, false, row.name);
+    } else if (!isOwn && added.length > 0 && this.leads(row)) {
+      const { inviterFirstSeconds: pause } = CLIENT_PACE;
+      move.changeChat(chat, { nameFrom: row.nameFrom ?? this.#now() + pause });
+      this.#with.syncIn(pause);
+    }
+  }
+  /** Somebody has signed the name. True: it is another one from here on, for everybody who is in the group. */
+  named(move: Move, chat: Uuid, one: SignedName): boolean {
+    const row = move.chat(chat);
+    if (row === null) return false;
+    const isShut = isShutGroup(row);
+    if (isShut) {
+      const others = (row.signed ?? []).filter(({ account }) => account !== one.account);
+      move.changeChat(chat, { signed: [...others, one] });
+    } else if (row.nameFrom != null) move.changeChat(chat, { nameFrom: null });
+    const isLed = row.group !== undefined && roleIn(row.group, one.account) !== 'member';
+    // What is said again to those who came may be older than what the group is called by now.
+    const counts = one.isNew || (row.name === null && !isShut);
+    if (!isLed || !counts || row.name === one.name) return false;
+    move.changeChat(chat, { name: one.name });
+    return !isShut && row.name !== null;
   }
   view({ room, isOwner }: { room: Uuid; isOwner: boolean }): GroupView {
     const row = this.#chatOf(room);
@@ -620,9 +712,9 @@ export class Groups {
   // Joining
 
   /**
-   * This device has been let into a group. A yes the person has said here to the group of that room counts when it is
-   * the group of whoever invited them. Without one the page of the invitation stands there, and nothing of this device
-   * goes into the group.
+   * This device has been let into a group. A yes the person has said here to the group of that room counts as soon as
+   * its name is signed by whoever invited them. Until then the page of the invitation stands there, and nothing of this
+   * device goes into the group.
    */
   async joined(
     move: Move,
@@ -632,18 +724,20 @@ export class Groups {
     let status = given;
     // What was said before this person was out of it was said to another invitation.
     const wasOut = row.status?.state === 'out' || row.isOutside === true;
-    const before = { ...row, ...(wasOut ? NO_YES : {}), signers: [] };
+    const before = { ...row, ...(wasOut ? NO_YES : {}) };
     const letInBy = await this.#isListed(status.letInBy ?? null);
     const yes = status.request === null ? null : await this.#yesTo(before);
-    if (yes !== null && (await this.#isToThis({ ...before, letInBy }, yes.inviter))) {
-      status = await this.#saysYes(move, yes, status);
-    }
     if (status.request !== null) status = (await this.#asSaid(move, row.chat)) ?? status;
     const waitsForYes = status.request !== null;
     await this.rolesMoved(move, row.chat, binding.roster, null);
     const group = rolesIn(binding.roster);
     const open = waitsForYes
-      ? { letInBy, signers: [], saidYes: yes !== null, agreedTo: before.agreedTo ?? null }
+      ? {
+          ...NO_YES,
+          ...{ letInBy, saidYes: yes !== null, agreedTo: before.agreedTo ?? null },
+          // What it was called before was said to somebody who was in it then.
+          ...{ name: null, roomName: row.name ?? row.roomName ?? null },
+        }
       : NO_YES;
     const { invitedHere = [] } = move.chat(row.chat) ?? row;
     const isAccepted = !waitsForYes;
@@ -694,7 +788,9 @@ export class Groups {
       const noted = value as Noted;
       const { act, made } = noted;
       if (made.do !== 'join' || made.room !== room) continue;
-      if (saidYes || !isOver(noted, this.#now())) return { act, inviter: made.inviter };
+      if (saidYes || !isOver(noted, this.#now())) {
+        return { act, inviter: made.inviter, name: made.name };
+      }
     }
     return null;
   }
@@ -710,18 +806,16 @@ export class Groups {
     return isOn ? device.account : null;
   }
   /**
-   * Whether a yes is one to this group. It is, when a device of whoever invited has let this one in, or has signed
-   * something in it since: a name in a list proves nothing. And it is, when the person was shown who has let them in,
-   * and has said yes to that. Not before the newest lists are read: one of the devices may be off hers.
+   * Whether a yes is one to this group. It is, when whoever invited has signed in it, since this device was let in,
+   * the very name that stood on the page: the room is the server's word, and an account in a list proves nothing. And
+   * it is, when the person was shown who stands for the group, has said yes to that, and that one has signed it.
    */
-  async #isToThis(
-    { letInBy = null, signers = [], agreedTo = null, lists, newestLists }: ChatRow,
-    inviter: Uuid,
-  ): Promise<boolean> {
-    if (newestLists > lists) return false;
-    if (letInBy !== null && (letInBy === inviter || letInBy === agreedTo)) return true;
-    const signer = signers.find(({ account }) => account === inviter) ?? null;
-    return (await this.#isListed(signer)) !== null;
+  #isToThis(row: ChatRow, { inviter, name }: Yes): boolean {
+    const { signed = [], agreedTo = null } = row;
+    const isBy = (one: Uuid): boolean =>
+      signed.some((each) => each.account === one && each.name === name);
+    if (isBy(inviter)) return true;
+    return agreedTo !== null && agreedTo === standsFor(row).letInBy && isBy(agreedTo);
   }
   /** A group that waits for the person: lists that came since may say another thing of who is in it. */
   isWaiting(row: ChatRow): boolean {
@@ -735,12 +829,23 @@ export class Groups {
     const status = await this.#core.chats.status(chat, this.#now());
     if (status.request === null) return;
     const letInBy = await this.#isListed(status.letInBy ?? null);
-    const yes = pressed ?? (row.saidYes === true ? await this.#yesTo(row) : null);
-    if (letInBy !== (row.letInBy ?? null) || (yes !== null) !== (row.saidYes ?? false)) {
-      move.changeChat(chat, { letInBy, saidYes: yes !== null });
+    const signed: SignedName[] = [];
+    for (const one of row.signed ?? []) {
+      if ((await this.#isListed(one)) !== null) signed.push(one);
     }
-    if (yes === null || !(await this.#isToThis({ ...row, letInBy }, yes.inviter))) return;
-    this.#isIn(move, await this.#saysYes(move, yes, status));
+    const yes = pressed ?? (row.saidYes === true ? await this.#yesTo(row) : null);
+    const is = { ...row, letInBy, signed };
+    // Not before the newest lists are read: one of the devices may be off its list, and another one is not known yet.
+    const isSure = row.newestLists <= row.lists;
+    const isOpen = isSure && yes !== null && this.#isToThis(is, yes);
+    const isOther = yes !== null && !isOpen && standsFor(is).name !== null;
+    const now = {
+      ...{ letInBy, saidYes: yes !== null },
+      ...(isSure ? { signed, isOther } : {}),
+    };
+    if (JSON.stringify({ ...row, ...now }) !== JSON.stringify(row)) move.changeChat(chat, now);
+    if (yes === null || !isOpen) return;
+    this.#isIn(move, await this.#saysYes(move, yes, status), yes.name);
   }
   async #saysYes(move: Move, { act }: Yes, { chat, request }: ChatBrief): Promise<ChatBrief> {
     const { status } = move.took(await this.#core.chats.acceptRequest(chat, request, this.#now()));
@@ -799,10 +904,13 @@ export class Groups {
     }
     return words;
   }
-  #isIn(move: Move, status: ChatBrief): void {
+  /** `name`: what the person has agreed to. Whoever leads may have called it another thing since. */
+  #isIn(move: Move, status: ChatBrief, agreed: string | null = null): void {
     move.stands(status.chat, status);
+    const row = move.chat(status.chat);
+    const name = row === null ? null : (row.name ?? agreed ?? standsFor(row).name);
     const isSaid = { waitsForYes: false, isAccepted: true, isRequest: false, hasBeenIn: true };
-    move.changeChat(status.chat, { ...isSaid, ...NO_YES });
+    move.changeChat(status.chat, { ...isSaid, ...NO_YES, name });
   }
   /**
    * The group was faster than the yes: it stands here already, and waits for it. Where the page said who let this
@@ -811,7 +919,7 @@ export class Groups {
   async #isThereAlready(
     move: Move,
     act: Uuid,
-    { room, inviter, letInBy }: Extract<GroupAct, { do: 'join' }>,
+    { room, name, inviter, letInBy }: Extract<GroupAct, { do: 'join' }>,
   ): Promise<void> {
     const shown = this.#chatOf(room)?.chat;
     // Somebody else may have made a group under this room. The yes is to one of them, and that one shows it.
@@ -819,7 +927,7 @@ export class Groups {
       const { chat } = row;
       if (row.room !== room || !this.isWaiting(row)) continue;
       move.changeChat(chat, { saidYes: true, agreedTo: chat === shown ? letInBy : null });
-      await this.#looksAgain(move, chat, { act, inviter });
+      await this.#looksAgain(move, chat, { act, inviter, name });
       if (move.chat(chat)?.waitsForYes === false) return;
     }
   }
@@ -883,11 +991,12 @@ export class Groups {
    * In how many seconds this device goes on with what it has left to others for a while: to let in whom another one
    * has invited, and to ask about somebody. Null where it waits for nothing.
    */
-  goesOnIn({ comers = [], group, toAsk = null }: ChatRow): number | null {
+  goesOnIn({ comers = [], group, toAsk = null, nameFrom = null }: ChatRow): number | null {
     const from = comers
       .filter(({ account }) => group?.invited.includes(account) === true)
       .map(({ since }) => since + CLIENT_PACE.inviterFirstSeconds);
     if (toAsk !== null) from.push(toAsk.since + OTHERS_FIRST_SECONDS);
+    if (nameFrom !== null) from.push(nameFrom);
     return from.length === 0 ? null : Math.max(0, Math.min(...from) - this.#now());
   }
 
@@ -939,6 +1048,11 @@ export class Groups {
     const status = await this.#core.chats.status(chat, now, names);
     // The server takes nothing more from somebody who is out.
     if (room === null || !inRoom.has(self)) return { status, need: null };
+    const { name = null, nameFrom = null } = move.chat(chat) ?? {};
+    if (nameFrom !== null && nameFrom <= now) {
+      move.changeChat(chat, { nameFrom: null });
+      await this.#signs(move, chat, false, name);
+    }
     const { roster } = status.binding;
     const known = new Map(roster.map(({ account, role }) => [account, role]));
     const own = known.get(self) ?? 'invited';

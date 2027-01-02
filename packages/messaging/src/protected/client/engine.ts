@@ -432,7 +432,7 @@ export class Engine {
       now,
       ownNote: (move, text) => this.#words.heard(move, text),
       hasMissed: (move, chat, since) => this.#again.sayAgain(move, chat, since),
-      rolesMoved: (move, chat, roster, by) => this.groups.rolesMoved(move, chat, roster, by),
+      groups: () => this.groups,
       hasReturned: (move, chat, place, device) =>
         this.#again.hasReturned(move, chat, place, device),
     });
@@ -657,7 +657,7 @@ export class Engine {
           row.newestLists > row.lists ||
           (isAsked(row) && row.last?.from === account) ||
           // Whoever invited may have signed something in the group by now.
-          (row.waitsForYes && row.saidYes === true && (row.signers ?? []).length > 0);
+          (row.waitsForYes && row.saidYes === true && (row.signed ?? []).length > 0);
         if (rows.some(isWanting)) this.#wantRound();
       }
       this.#reportLater();
@@ -3458,7 +3458,11 @@ export class Engine {
   ): Promise<OutgoingText> {
     const { message, period, epoch, envelope, sendNumber, removeHash, removeToken, mark } = text;
     const { uploads } = row;
-    const sealed = { message, period, epoch, envelope, sendNumber, removeHash, lists, uploads };
+    const isQuiet = row.content.t === 'group_name';
+    const sealed = {
+      ...{ message, period, epoch, envelope, sendNumber, removeHash, lists, uploads },
+      ...(isQuiet ? { isQuiet } : {}),
+    };
     move.putOutgoing({ ...row, state: 'sending', waitsFor: null, sealed });
     const shown = await move.ownText(message);
     if (shown !== null) {
@@ -4374,10 +4378,9 @@ export class Engine {
       let begun = row;
       let { people } = row;
       if (row.kind === 'group') {
-        const { binding } = await this.#core.chats.status(chat, now);
+        const { binding, devices } = await this.#core.chats.status(chat, now);
         people = binding.roster.flatMap((one) => (one.role === 'invited' ? [] : [one.account]));
-        const { account } = this.#core.device;
-        await this.groups.rolesMoved(move, chat, binding.roster, account);
+        await this.groups.begun(move, chat, binding.roster, devices.length > 1);
         begun = { ...(move.chat(chat) ?? row), group: rolesIn(binding.roster) };
       }
       await this.#reader.joined(move, begun, { ...status, place: prepared.place }, people, now);

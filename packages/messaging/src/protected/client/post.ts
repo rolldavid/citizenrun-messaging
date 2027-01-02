@@ -177,6 +177,8 @@ export type OutgoingText = Pick<
 > & {
   lists: number;
   uploads: readonly Uuid[];
+  /** It is no word to anybody: no phone rings for it. */
+  isQuiet?: boolean;
   /** The server said no to it for now: it has nothing of it, and gets the same once more. */
   isBack?: boolean;
   /** So often it said that a change came first, and gave none. */

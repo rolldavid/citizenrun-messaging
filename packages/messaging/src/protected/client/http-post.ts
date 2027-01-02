@@ -205,6 +205,7 @@ const textOf = (text: OutgoingText): TextBody => ({
   lists: text.lists,
   removeHash: text.removeHash,
   files: text.uploads,
+  ...(text.isQuiet === true ? { isQuiet: true } : {}),
 });
 
 const copyBodyOf = ({ version, from, keys }: CopyKeys): CopyBody => ({

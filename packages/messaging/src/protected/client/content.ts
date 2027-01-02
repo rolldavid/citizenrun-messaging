@@ -211,8 +211,9 @@ export function readContent(value: unknown, handles: number): ProtectedContent |
       return isId(message) && (mark === null || isText(mark, HASH)) ? { t, message, mark } : null;
     }
     case 'group_name': {
-      const { name } = value;
-      return isText(name, NAME) && name.trim() !== '' ? { t, name } : null;
+      const { name, isNew } = value;
+      const is = isNew === true ? { isNew } : {};
+      return isText(name, NAME) && name.trim() !== '' ? { t, name, ...is } : null;
     }
     case 'leave':
       return { t };
