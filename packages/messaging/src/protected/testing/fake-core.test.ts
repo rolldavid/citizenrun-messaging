@@ -1348,7 +1348,9 @@ describe('the core of tests', () => {
     cat.keep((await anew()).writes);
     await isAsked();
     // A yes to that one counts no more once she was taken out and put in again, in the same period.
-    const shown = (await cat.core.chats.status(group, NOW)).request;
+    const { request: shown, letInBy } = await cat.core.chats.status(group, NOW);
+    // Whose device let hers in stands there as long as the question does.
+    expect(letInBy).toEqual(refOf(ann));
     expect(shown).toMatchObject({ period: 1, place, moment: expect.any(String) as string });
     const other = await putIn('member');
     await cat.read(group);
@@ -1359,7 +1361,7 @@ describe('the core of tests', () => {
     }
     await isAsked();
     const { status } = await saysYes(cat.core, group);
-    expect(status).toMatchObject({ state: 'active', request: null });
+    expect(status).toMatchObject({ state: 'active', request: null, letInBy: null });
     // Her device is out and has read it. That she was taken out and put in again after that, under the same
     // number, is hidden by no false place: the epoch of the group says it.
     await putIn(null);

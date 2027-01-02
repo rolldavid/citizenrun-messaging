@@ -789,6 +789,13 @@ export type ChatBrief = {
    * nobody has said yes here or an own start waits, and where an older version stored the group.
    */
   said?: ChatRequest | null;
+  /**
+   * Of a group, as long as there is a `request`: the device that let this one in, by the signature of the
+   * invitation. Null, or not there, where nobody knows: never a word for anybody. What the roster says of somebody
+   * proves nothing, for whoever makes a group writes it. Whether the device is on that person's newest list is
+   * for the caller to look at. It is for this device alone: never in a log or an error, nor to the server.
+   */
+  letInBy?: DeviceRef | null;
   period: number;
   epoch: number;
   /** The last place read. */

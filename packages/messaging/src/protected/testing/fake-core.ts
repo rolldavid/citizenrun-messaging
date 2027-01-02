@@ -278,6 +278,8 @@ type StoredChat = {
   waitsForYes: boolean;
   /** The place at which this device was let in, while the yes is open. */
   askedAt?: number;
+  /** Of a group, while the yes is open: whose device let this one in. */
+  letInBy?: DeviceRef;
   /** The same for all devices in one state of the group, and for no other state. */
   moment: string;
   /** Of a group: the states in which an own device came in, the newest last. */
@@ -903,6 +905,7 @@ function fakeCore(
       state,
       request: openRequest(chat),
       said: saidOf(chat),
+      letInBy: chat.letInBy ?? null,
       period: chat.binding.period,
       epoch: chat.epoch,
       place: chat.place,
@@ -926,9 +929,12 @@ function fakeCore(
 
   const briefOf = (chatId: Uuid, now: number): ChatBrief => {
     const whole = wholeOf(chatId, now);
-    const { chat, state, request, said = null, period, epoch, place } = whole;
+    const { chat, state, request, said = null, letInBy = null, period, epoch, place } = whole;
     const { waitsFor, isChangeNeeded, renewAt } = whole;
-    return { chat, state, request, said, period, epoch, place, waitsFor, isChangeNeeded, renewAt };
+    return {
+      ...{ chat, state, request, said, letInBy, period, epoch, place },
+      ...{ waitsFor, isChangeNeeded, renewAt },
+    };
   };
 
   /** With which package a device is brought in. */
@@ -2214,6 +2220,7 @@ function fakeCore(
           if (found.waitsForYes && !isOpen(found, request)) return refuse('request_changed');
           found.waitsForYes = false;
           delete found.askedAt;
+          delete found.letInBy;
           return { writes: [chatRecord(chat)], status: briefOf(chat, now) };
         }),
       change: (change) =>
@@ -2764,6 +2771,7 @@ function fakeCore(
       state: 'active',
       waitsForYes,
       ...(waitsForYes ? { askedAt: join.place } : {}),
+      ...(waitsForYes && binding.kind === 'group' ? { letInBy: tree.by } : {}),
       running: old?.running ?? 0,
       onTheirWay: [],
       markKeys: old?.markKeys ?? {},
