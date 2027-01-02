@@ -5,7 +5,7 @@ import { DAY_MS, NOW, later, toldOf } from '../store/testing/world.ts';
 import { chatPoints } from './people.ts';
 import { noteAccountMoved, readPeople } from './queues.ts';
 import { readEnvelopes, readQueueOfDevice } from './read.ts';
-import { change, group, messageId, person, say, two } from './testing/chats.ts';
+import { change, group, leavePackages, messageId, person, say, two } from './testing/chats.ts';
 import { host, protectedDatabase } from './testing/world.ts';
 import type { Phone } from './testing/world.ts';
 import { sessionsToWake } from './waking.ts';
@@ -194,6 +194,50 @@ describe('a person in a chat', () => {
     });
     expect(seen).toMatchObject({ isInside: false, person: ann.account });
   });
+
+  it.each([
+    ['active', null, 'started afresh', 1],
+    ['active', null, 'came back', 1],
+    ['active', null, 'came back long ago', 0],
+    ['active', null, 'was linked', 0],
+    ['request', null, 'came back', 0],
+    ['active', 'who is told', 'came back', 0],
+    ['active', 'who has the device', 'came back', 0],
+  ] as const)(
+    'hears of a device of the other one (%s, blocked by: %s, %s: %i)',
+    async (status, blocker, how, times) => {
+      const { ann, ben } = await two(db(), status);
+      if (blocker !== null) await (blocker === 'who is told' ? block(ben, ann) : block(ann, ben));
+      const told = async () =>
+        (await toldOf(db(), ben.account)).filter(
+          (note) => 't' in note && (note.t as string) === 'chat_devices',
+        );
+      const before = (await told()).length;
+      const leavesFirst = async (): Promise<void> => {
+        await db().execute(
+          sql`delete from chat_key_packages where device_id = ${ann.core.device.device}::uuid`,
+        );
+        await leavePackages(db(), ann);
+      };
+      const hours = how === 'came back' ? 0 : 25;
+      const isBack = how.startsWith('came back');
+      if (how !== 'started afresh') {
+        await db().execute(
+          sql`update chat_identities set list_number = 2,
+                returned_id = ${isBack ? ann.core.device.device : null}::uuid,
+                returned_at = ${isBack ? new Date(NOW.getTime() - hours * 3_600_000).toISOString() : null}::timestamptz
+              where account_id = ${ann.account}::uuid`,
+        );
+      }
+      await leavesFirst();
+      const all = await told();
+      expect(all.length - before).toBe(times);
+      // It names nobody but the one who is told. New keys of the same device are no news to others.
+      if (times > 0) expect(all.at(-1)).toEqual({ t: 'chat_devices', u: ben.account });
+      await leavePackages(db(), ann);
+      expect((await told()).length - before).toBe(times);
+    },
+  );
 
   it('comes with the identity whose list it is', async () => {
     const { ann, ben, chat } = await two(db());

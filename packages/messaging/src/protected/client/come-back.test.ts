@@ -201,6 +201,8 @@ describe('somebody who comes back beside a device that is still there', () => {
   it('is let in once the other one is opened again', async () => {
     const { ann, ben, chat } = await talk();
     ann.kill();
+    // His application would let her in, if it were open.
+    ben.kill();
     const fresh = await back();
     await fresh.write(chat, 'three');
     // After a minute it would wait no longer: alone.test.ts.
@@ -208,6 +210,8 @@ describe('somebody who comes back beside a device that is still there', () => {
     expect(await words(fresh, chat)).toEqual(['me: one', 'other: two', 'me: three ...']);
     await ann.restart();
     await world.pass(600);
+    await ben.restart();
+    await world.pass(60);
     expect(await words(ben, chat)).toEqual(['other: one', 'me: two', 'other: three']);
     expect(await words(ann, chat)).toEqual(['me: one', 'other: two', 'me: three']);
   });

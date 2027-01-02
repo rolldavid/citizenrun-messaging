@@ -77,14 +77,15 @@ describe('a first text to somebody who has no device yet', () => {
     expect(world.office.asked(ann.account)).toEqual(['POST /chat-identities']);
     expect(world.office.keyRequests).toEqual([]);
   });
-  it('does nothing in a chat whose text waits for something else, or that has none', async () => {
+  it('asks for nobody in a chat whose text waits for something else, or that has none', async () => {
     const [ann, ben] = [await world.device('ann'), await world.device('ben')];
     const chat = await ann.engine.begin(ben.account);
     await ann.write(chat, 'hello');
     await world.pass(60);
     world.office.asked();
     await chatsOf(ann.engine).inFront({ chat: ann.shown(chat) });
-    expect(world.office.asked()).toEqual([]);
+    // Only what is new: a frame may have been lost.
+    expect(world.office.asked()).toEqual(['GET /chat-queues']);
   });
 });
 

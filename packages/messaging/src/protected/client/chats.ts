@@ -181,8 +181,9 @@ export interface ProtectedChats {
   sync: (ask: null) => Promise<null>;
   /**
    * This chat is on the screen and the application in front. It is said when that begins, and every 30
-   * seconds while its last text waits for `no_protected_device`: the text then goes within that time once
-   * the other person has a device. For any other chat it does nothing.
+   * seconds for as long as it is so. Frames may be lost: within that time a text that waits for
+   * `no_protected_device` goes once the other person has a device, what came is shown, and somebody who came back
+   * with a passkey is let in. It costs one request each time.
    */
   inFront: (ask: { chat: ChatOnScreen }) => Promise<null>;
   /** A frame of the server: a chat has something new. */

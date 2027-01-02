@@ -186,6 +186,8 @@ export class Engine {
   #lookedAt: UnixSeconds = 0;
   /** Who had no device, and when they were last looked for. */
   readonly #lookedFor = new Map<Uuid, UnixSeconds>();
+  /** The chat that was last asked for what is new because it is on the screen. */
+  #lookedInto: { chat: Uuid; at: UnixSeconds } | null = null;
   readonly #heads = new Map<Uuid, number>();
   /**
    * The same of a chat that was deleted before it opened here: only what was named since the question that is to
@@ -576,12 +578,18 @@ export class Engine {
   }
   /**
    * This chat is on the screen, and the application in front. When its first text waits for somebody without
-   * a device, that person alone is looked for: it takes no keys, and nobody is told.
+   * a device, that person alone is looked for: it takes no keys, and nobody is told. Otherwise the server is
+   * asked what is new: a frame may have been lost, and the other one may have come back with a passkey and wait
+   * for this device to let them in.
    */
   async inFront(of: Uuid): Promise<void> {
     const chat = this.#kept.chatOf(of);
     const why = this.rests.whyOf(chat);
-    if (this.#state !== 'ready' || why?.reason !== 'no_protected_device') return;
+    if (this.#state !== 'ready') return;
+    if (why?.reason !== 'no_protected_device') {
+      await this.#looksInto(chat);
+      return;
+    }
     const { account } = why;
     const now = this.#host.now();
     const last = account === null ? undefined : this.#lookedFor.get(account);
@@ -596,6 +604,15 @@ export class Engine {
       throw error;
     }
     this.#waitsNoMore(chat);
+    await this.sync();
+  }
+  /** One question after a quiet while: what rests goes on resting. */
+  async #looksInto(chat: Uuid): Promise<void> {
+    const now = this.#host.now();
+    const last = this.#lookedInto?.chat === chat ? this.#lookedInto.at : null;
+    const isRecent = last !== null && last <= now && now - last < CLIENT_PACE.inFrontSeconds;
+    if (isRecent || this.#kept.chats.get(chat)?.status == null) return;
+    this.#lookedInto = { chat, at: now };
     await this.sync();
   }
   /**
