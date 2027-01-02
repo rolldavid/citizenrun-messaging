@@ -3784,11 +3784,30 @@ struct StoredGroup {
     starting: BTreeMap<String, Raw>,
     attempt: Uid,
 }
+/// The bytes stand there in hexadecimal: in letters of every kind some of them look like the key of a service.
+fn from_hex(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Array(all) => all.into_iter().map(from_hex).collect(),
+        Value::Object(all) => match all.get("$b").and_then(Value::as_str) {
+            Some(hex) => {
+                let digits = |at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+                let bytes = (0..hex.len()).step_by(2).map(digits).collect();
+                serde_json::to_value(Raw(bytes)).unwrap()
+            }
+            None => all
+                .into_iter()
+                .map(|(key, one)| (key, from_hex(one)))
+                .collect(),
+        },
+        other => other,
+    }
+}
 // The time of a world that was stored.
 thread_local! { static CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) } }
 impl World {
     fn stored(text: &str) -> (Self, StoredGroup) {
-        let stored: StoredGroup = serde_json::from_str(text).unwrap();
+        let stored: StoredGroup = serde_json::from_value(from_hex(text.parse().unwrap())).unwrap();
         CLOCK.set(Some(stored.now));
         let mut world = Self {
             asked: BTreeMap::new(),
