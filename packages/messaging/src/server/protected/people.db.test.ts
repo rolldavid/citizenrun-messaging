@@ -196,7 +196,7 @@ describe('a person in a chat', () => {
   });
 
   it.each([
-    ['active', null, 'started afresh', 1],
+    ['active', null, 'started afresh', 0],
     ['active', null, 'came back', 1],
     ['active', null, 'came back long ago', 0],
     ['active', null, 'was linked', 0],

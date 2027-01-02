@@ -391,11 +391,11 @@ const PEOPLE_TOLD = 500;
 const BACK_IS_NEWS_SECONDS = 24 * 3_600;
 
 /**
- * Somebody came back with a passkey or has started afresh, and their device can be brought into their chats from now
- * on. Nobody but the other one of a chat may be awake to do so. They are told that there is something to ask for, and
+ * Somebody came back with a passkey, and their device can be brought into their chats from now on. Nobody but the other one of a chat may be awake to do so. They are told that there is something to ask for, and
  * not what or of whom: everybody with an open chat of two with this person, and nobody of two who are blocked. A
  * device that was let in by another one is brought in by that one, and the others hear nothing of it: each of them may
- * ask for somebody's keys a few times a day alone.
+ * ask for somebody's keys a few times a day alone. Nor do they after a fresh start: that device begins the chats anew
+ * with its first text and waits for nobody, and it knows nobody yet, so that an invitation would be a request to it.
  */
 export async function tellOthersOfDevice(
   tx: Tx,
@@ -412,8 +412,8 @@ export async function tellOthersOfDevice(
         where (c.user_a = ${a} or c.user_b = ${a}) and c.status = 'active'
           and exists (select 1 from chat_identities i
                       where i.account_id = ${a} and i.state = 'current'
-                        and (i.list_number = 1 or (i.returned_id = ${device.id}::uuid
-                                                     and i.returned_at > ${since})))
+                        and i.list_number > 1 and i.returned_id = ${device.id}::uuid
+                        and i.returned_at > ${since})
           and exists (select 1 from chat_queues q where q.conversation_id = c.id)
           and ${host.store.visibleTo(device.accountId, sql`p.id`)}
         order by c.last_message_at desc nulls last, c.id limit ${PEOPLE_TOLD}`,
