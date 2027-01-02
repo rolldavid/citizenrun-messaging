@@ -4,11 +4,13 @@ import { fromBase64Url } from './bytes.ts';
 import { isSameText } from './content.ts';
 import type { Move } from './kept.ts';
 import {
+  AGAIN,
   DELETED,
   NO_DEVICE,
   OF_THE_COPY,
   keyOfDeleted,
   isOnScreen,
+  hasMark,
   keyOfAgain,
   newChat,
   writtenForIn,
@@ -79,8 +81,9 @@ export async function recallText(
     if (later !== null && isOnScreen(later) && isSameText(later.content, line.content))
       return 'here';
   }
-  const { message, time, replyTo, replyMark = null, mark = null, content } = line;
   const isOwn = line.from === account;
+  if (await isRepeat(move, row, line, isOwn)) return 'here';
+  const { message, time, replyTo, replyMark = null, mark = null, content } = line;
   const order = orderOfCopied(line, chat, at);
   const text: TextRow = {
     type: 'text',
@@ -101,6 +104,31 @@ export async function recallText(
     move.changeChat(chat, { last });
   }
   return 'taken';
+}
+/**
+ * One its author had sent before, under another id. The copy may have both, for another device may show the other one
+ * of the two. Here one is shown, as in the chat itself: of the other one the first, and of the own ones the second.
+ */
+async function isRepeat(
+  move: Move,
+  { chat, kind }: ChatRow,
+  { from, message, content, time }: HistoryLine,
+  isOwn: boolean,
+): Promise<boolean> {
+  let isShown = false;
+  for (const { message: first, mark } of content.t === 'text' ? (content.again ?? []) : []) {
+    const { row: known } = await move.textOf(chat, from, first);
+    if (known === null) move.put('notes', keyOfAgain(from, first), AGAIN, time, message);
+    else if (
+      isOnScreen(known) &&
+      hasMark(known, mark, kind) &&
+      isSameText(known.content, content)
+    ) {
+      if (isOwn) move.putText({ ...known, sentAgainAs: message }, known.place ?? 0);
+      else isShown = true;
+    }
+  }
+  return isShown;
 }
 /** It was deleted before it came out of the copy. It is known by its name from here on, and so is one sent again. */
 async function staysDeleted(move: Move, row: ChatRow, line: HistoryLine): Promise<void> {

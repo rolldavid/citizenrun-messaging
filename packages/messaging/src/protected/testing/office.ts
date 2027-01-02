@@ -805,7 +805,19 @@ export class Office implements OfficeOfTests {
       const singles = this.#singlesOf(me.device()).slice(0, PROTECTED_LIMITS.packagesPerDevice);
       const last = this.packages.get(me.device())?.filter(({ lastResort }) => lastResort) ?? [];
       this.packages.set(me.device(), [...singles, ...last]);
-      if (isFirst) this.#tell(me.account, { type: 'chat_devices' });
+      if (isFirst && person !== undefined) {
+        this.#tell(me.account, { type: 'chat_devices' });
+        // Whoever came back or has started afresh: a linked device is brought in by the one that let it in.
+        const { returned = null, entries } = person;
+        const isBack = returned?.device === me.device() && this.now - returned.at < 86_400;
+        for (const chat of isBack || entries.length === 1 ? this.chats.values() : []) {
+          const isOpen = chat.kind === 'dm' && chat.people.has(me.account) && chat.asked === null;
+          for (const other of isOpen ? chat.people.keys() : []) {
+            if (other === me.account || this.#isBlocked(other, me.account)) continue;
+            this.#tell(other, { type: 'chat_devices' });
+          }
+        }
+      }
       return { left: singles.length };
     },
     'POST /chat-identities': (me, { body }) => ({
