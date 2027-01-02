@@ -847,8 +847,11 @@ export class Engine {
         const isIn = one.kind === 'group' && one.status?.state === 'active' && !one.waitsForYes;
         if (isIn && this.groups.isToLookAt(one)) this.#roomsToLookAt.add(chat);
         const hasMoved = one.newestLists > one.lists || this.#roomsToLookAt.has(chat);
-        const isDue = hasMoved || this.groups.isToAsk(one);
-        if (isIn && isDue && one.trouble === null) move.changeChat(chat, { wantsChange: true });
+        const isToAsk = this.groups.isToAsk(one);
+        if (!isIn || one.trouble !== null || !(hasMoved || isToAsk)) continue;
+        move.changeChat(chat, { wantsChange: true });
+        // A text that waits for the question has put the chat off.
+        if (isToAsk) this.rests.wake(chat);
       }
       await this.#words.tellOthers(move, ...(await this.groups.hearAndTell(move)));
     });
@@ -2927,7 +2930,8 @@ export class Engine {
     }
     const isHeld = next?.sealed?.isBack === true && now.status.waitsFor.length > 0;
     // What was typed waits behind the question. A text the server may have already goes on.
-    if (next?.sealed === null && !isRenewal && !now.wantsChange && now.asked != null) {
+    const isShut = now.asked != null || (now.takenOut ?? []).length > 0;
+    if (next?.sealed === null && !isRenewal && !now.wantsChange && isShut) {
       throw new Waits('group');
     }
     if (next !== undefined && !isRenewal && !now.wantsChange && !isHeld) {

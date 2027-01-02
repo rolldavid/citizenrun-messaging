@@ -1,5 +1,6 @@
 import { PROTECTED_LIMITS } from '../types.ts';
 import type { ChatRequest, ProtectedContent, ProtectedFile, TextBefore, Uuid } from '../types.ts';
+import type { PressedElsewhere } from './rows.ts';
 
 // What another device wrote is signed by it, and may still be anything: the application of the sender may
 // be another one. Only what is known is taken over, and nothing beside it.
@@ -74,7 +75,7 @@ export type OwnAccepted = { t: 'own_chat'; chat: Uuid } & (
   /** They have left the group, when it stood at that place. */
   | { kind: 'group'; leftAt: number; name: string | null }
   /** They have pressed something about these people. */
-  | { kind: 'group'; pressed: 'remove' | 'role' | 'handOver'; people: readonly Uuid[] }
+  | ({ kind: 'group' } & PressedElsewhere)
 );
 function requestOf(value: unknown): ChatRequest | null {
   if (!isFields(value)) return null;
@@ -83,6 +84,8 @@ function requestOf(value: unknown): ChatRequest | null {
     ? { period, place, moment }
     : null;
 }
+const PRESSES: readonly unknown[] = ['invite', 'remove', 'role', 'handOver'];
+const isPress = (value: unknown): value is PressedElsewhere['pressed'] => PRESSES.includes(value);
 export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
   if (!isFields(value)) return null;
   const { t, contacts, chats, device, name, chat, place, onTheirWay } = value;
@@ -94,9 +97,10 @@ export function readOwnWord(value: unknown): OwnWord | OwnAccepted | null {
     if (!isId(id)) return null;
     if (kind === 'dm') return isId(person) ? { t, kind, chat: id, person } : null;
     const { leftAt, name: called, pressed, people } = chat;
-    const isPressed = pressed === 'remove' || pressed === 'role' || pressed === 'handOver';
-    if (kind === 'group' && isPressed && Array.isArray(people))
-      return { t, kind, chat: id, pressed, people: people.filter(isId) };
+    if (kind === 'group' && isPress(pressed) && Array.isArray(people)) {
+      const isDone = chat['isDone'] === true;
+      return { t, kind, chat: id, pressed, people: people.filter(isId), isDone };
+    }
     if (kind === 'group' && isCount(leftAt))
       return { t, kind, chat: id, leftAt, name: isText(called, NAME) ? called : null };
     const request = kind === 'group' ? requestOf(chat['request']) : null;

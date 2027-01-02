@@ -169,6 +169,11 @@ export type ChatRow = {
   refusedAt?: UnixSeconds | null;
   /** Of a group: whoever was taken out of the keys while their account is suspended, and is in the room still. */
   rested?: readonly Uuid[];
+  /**
+   * Of a group: whom this person has taken out, by the room's own answer, as long as the keys have them still.
+   * Nothing is written to the group meanwhile.
+   */
+  takenOut?: readonly Uuid[];
   /** Of a group: the state (`moment`) up to which the person's other devices know of the yes. */
   toldYes?: Hash | null;
   /** Of a group: what it asks the person. */
@@ -555,12 +560,17 @@ export const AWAITING_REPLY = 'awaiting_reply';
  */
 export const restsForAnswer = ({ state, refusal, content }: OutgoingRow): boolean =>
   state === 'refused' && refusal === AWAITING_REPLY && content.t === 'remove';
-/** What they hear of a press about somebody in a group: what was pressed about them before is over. */
-export const pressNote = (
-  chat: Uuid,
-  pressed: 'remove' | 'role' | 'handOver',
-  people: readonly Uuid[],
-) => ({ t: 'own_chat', chat: { ...ofGroup(chat), pressed, people } }) as const;
+/**
+ * What they hear of a press about somebody in a group: what was pressed about them before is over. `isDone`: the
+ * room has said that it is so.
+ */
+export const pressNote = (chat: Uuid, { pressed, people, isDone }: PressedElsewhere) =>
+  ({ t: 'own_chat', chat: { ...ofGroup(chat), pressed, people, isDone } }) as const;
+export type PressedElsewhere = {
+  pressed: 'invite' | 'remove' | 'role' | 'handOver';
+  people: readonly Uuid[];
+  isDone: boolean;
+};
 const ofGroup = (chat: Uuid) => ({
   ...{
     chat,

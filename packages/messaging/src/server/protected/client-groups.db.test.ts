@@ -980,6 +980,98 @@ describe('a server that says another thing about a private group', () => {
   });
 });
 
+describe('a person who was taken out, and whom the server keeps in the room', () => {
+  /** Ann presses "Take out", and the server says that it is done and does nothing. */
+  async function keptIn() {
+    const at = await three();
+    const { world, chat, ann, ben, cem } = at;
+    const { act } = await chatsOf(ann.engine).act({
+      ...{ do: 'remove', chat: shownAs(chat), people: [cem.account] },
+    });
+    await chatsOf(ann.engine).acted({ act, isTaken: true });
+    await world.pass(60);
+    await ann.write(chat, 'Cem is out now');
+    await world.pass(60);
+    await syncAll(world, ann, ben, cem);
+    return at;
+  }
+  const comesIn = ({ account }: Device) => ({ question: { comeIn: [account] } });
+
+  it('is asked about, and nothing that was typed goes out meanwhile', async () => {
+    const { world, chat, ann, cem } = await keptIn();
+    const stand = await standOf(ann, chat);
+    expect(stand).toMatchObject({ is: 'asked', ...comesIn(cem) });
+    expect(await words(cem, chat)).toEqual([]);
+    // A no changes nothing of that: they would read it.
+    const { key } = (stand as { question: GroupQuestion }).question;
+    await chatsOf(ann.engine).answerGroup({ chat: shownAs(chat), key, isYes: false });
+    await world.pass(6 * 3_600);
+    await syncAll(world, ann, cem);
+    expect(await standOf(ann, chat)).toMatchObject({ is: 'unanswered', ...comesIn(cem) });
+    expect(await words(cem, chat)).toEqual([]);
+    // The yes that follows it is an invitation.
+    await chatsOf(ann.engine).answerGroup({ chat: shownAs(chat), key, isYes: true });
+    await world.pass(60);
+    await syncAll(world, ann, cem);
+    expect(await standOf(ann, chat)).toEqual(OPEN);
+    expect(await words(cem, chat)).toEqual(['other: Cem is out now']);
+  });
+
+  it('goes as soon as the room says so, and then what was typed goes out', async () => {
+    const { world, rooms, room, chat, ann, ben, cem } = await keptIn();
+    await rooms.leave(room, cem.account);
+    await syncAll(world, ann);
+    await world.pass(60);
+    await syncAll(world, ann, ben, cem);
+    expect(await standOf(ann, chat)).toEqual(OPEN);
+    expect(await words(ben, chat)).toEqual(['other: Cem is out now']);
+    expect(await words(cem, chat)).toEqual([]);
+  });
+
+  it('holds back what is typed on the other device of whoever pressed it as well', async () => {
+    const at = await three();
+    const { world, chat, ann, cem } = at;
+    const web = await world.device('ann', 'Browser');
+    const { text } = await chatsOf(web.engine).showCode(null);
+    const { request } = await chatsOf(ann.engine).readCode({ text });
+    await chatsOf(ann.engine).connect({ request });
+    await world.pass(600);
+    const made = { do: 'remove', chat: shownAs(chat), people: [cem.account] } as const;
+    const { act } = await chatsOf(ann.engine).act(made);
+    await chatsOf(ann.engine).acted({ act, isTaken: true });
+    // Before either of the two has asked anything.
+    await ann.write(chat, 'not for Cem');
+    await syncAll(world, web);
+    await web.write(chat, 'nor this');
+    await world.pass(5);
+    await syncAll(world, cem);
+    expect(await words(cem, chat)).toEqual([]);
+    await world.pass(60);
+    await syncAll(world, ann, web);
+    await syncAll(world, cem);
+    for (const one of [ann, web])
+      expect(await standOf(one, chat)).toMatchObject({ is: 'asked', ...comesIn(cem) });
+    expect(await words(cem, chat)).toEqual([]);
+  });
+
+  it('comes in by no yes to an invitation that was taken back', async () => {
+    const at = newWorld();
+    const ann = await at.world.device('ann');
+    const ben = await at.world.device('ben');
+    const { world, rooms, room, chat } = await begun(ann, [ben], at);
+    const made = { do: 'remove', chat: shownAs(chat), people: [ben.account] } as const;
+    const { act } = await chatsOf(ann.engine).act(made);
+    await chatsOf(ann.engine).acted({ act, isTaken: true });
+    await rooms.accept(room, ben.account);
+    await syncAll(world, ann);
+    await world.pass(60);
+    await syncAll(world, ann);
+    expect(ann.chat(chat).group?.invited).toEqual([]);
+    expect(ann.chat(chat).people).not.toContain(ben.account);
+    expect(await standOf(ann, chat)).toMatchObject({ is: 'asked', ...comesIn(ben) });
+  });
+});
+
 describe('a press in a private group counts once', () => {
   type Press = Exclude<GroupAct, { room: Uuid }>;
   type Ask = Press extends infer One ? (One extends Press ? Omit<One, 'chat'> : never) : never;
